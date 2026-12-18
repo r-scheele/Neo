@@ -160,11 +160,15 @@ test("the signed-in canonical participant can manage choices through the private
   const path = `/workspace/profile-memory/${actor.workspaceId}`;
   assert.equal((await webResponseForRequest(db, env, "GET", path))?.status, 401);
   const get = () => webResponseForRequest(db, env, "GET", path, undefined, { cookie });
+  // A valid participant session is not enough when the server cannot sign memory forms.
+  assert.equal((await webResponseForRequest(db, { ...env, AUTH_SESSION_SECRET: undefined }, "GET", path, undefined, { cookie }))?.status, 401);
   const post = (body: URLSearchParams) => webResponseForRequest(db, env, "POST", path, body.toString(),
     { cookie, contentType: "application/x-www-form-urlencoded" });
   async function form(action: string) {
     const response = await get();
-    assert.equal(response?.headers?.["Cache-Control"], "private, no-store");
+    // Signed memory forms are confirmation tokens: never transformed or compressed.
+    assert.equal(response?.headers?.["Cache-Control"], "private, no-store, no-transform");
+    assert.equal(response?.compress, false);
     const html = String(response?.body);
     const matches = [...html.matchAll(/<form\b[\s\S]*?<\/form>/g)];
     const source = matches.find(([text]) => text.includes('name="category" value="preference"') && text.includes(`name="action" value="${action}"`));

@@ -8,13 +8,14 @@ import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
-import { escapeHtml as escape, neoApplicationDefinitionHref, programmeHtmlResponse } from "./neo-programme-pages";
+import { escapeHtml as escape, neoApplicationDefinitionHref, programmeHtmlResponse, webText, type NeoWebCopy } from "./neo-programme-pages";
+import { workspaceWebCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
 export async function neoApplicationEditingResponse(db: AppDatabase, secret: string | undefined, input: {
   workspaceId: string; definitionId: string; method: "GET" | "POST"; step?: string; versionId?: string;
-  report: boolean; offset?: string; body: string; resolveSession: NeoProgrammeSessionResolver; contentType?: string;
+  report: boolean; copyConfig?: string; offset?: string; body: string; resolveSession: NeoProgrammeSessionResolver; contentType?: string;
 }): Promise<WebResponse> {
   const definitionHref = neoApplicationDefinitionHref(input.workspaceId, input.definitionId);
   const base = `${definitionHref}/edit`;
@@ -31,20 +32,25 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
   const actor = {
     ...session, workspaceId: input.workspaceId, definitionId: input.definitionId,
   };
+  const loadCopy = async () => workspaceWebCopy(input.copyConfig, await readNeoWorkspaceLocale(db, actor.workspaceId) ?? undefined);
   try {
     if (input.method === "GET") {
       if (input.report) {
         if (input.offset === undefined) {
           await authorizeNeoApplicationPaymentReport(db, actor);
-          return programmeHtmlResponse(200, `<h1>Incomplete payments</h1><section class="panel">
-            <a href="${reportHref}?offset=0">View incomplete payments</a></section>`, "Incomplete payments");
+          const copy = await loadCopy();
+          const t = webText(copy);
+          return programmeHtmlResponse(200, `<h1>${t("Incomplete payments")}</h1><section class="panel">
+            <a href="${reportHref}?offset=0">${t("View incomplete payments")}</a></section>`, copy.localized("web.Incomplete payments", "Incomplete payments"), copy);
         }
         const offset = /^\d{1,5}$/.test(input.offset) ? Number(input.offset) : NaN;
         const report = await reportUnpaidRegistrations(db, actor, offset);
-        return programmeHtmlResponse(200, renderReport(reportHref, report), "Incomplete payments");
+        const copy = await loadCopy();
+        return programmeHtmlResponse(200, renderReport(reportHref, report, copy), copy.localized("web.Incomplete payments", "Incomplete payments"), copy);
       }
       const editor = await loadNeoApplicationEditor(db, actor, input.versionId);
-      return programmeHtmlResponse(200, renderEditor(base, editor), "Edit application");
+      const copy = await loadCopy();
+      return programmeHtmlResponse(200, renderEditor(base, editor, copy), copy.localized("web.Edit application", "Edit application"), copy);
     }
     if (!html && contentType !== "application/json") return errorReply(415, "Use the editing form or send JSON.");
     if (Buffer.byteLength(input.body) > 8_192) return errorReply(413, "The request is too large.");
@@ -70,9 +76,11 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
           : html && /^\d{1,5}$/.test(String(data.offset)) ? Number(data.offset) : NaN;
       const result = await previewNeoApplicationEdit(db, actor, { ...edit, offset }, secret);
       if (!html) return json(200, result);
+      const copy = await loadCopy();
+      const title = result.kind === "report" ? "Incomplete payments" : "Review application change";
       return programmeHtmlResponse(200, result.kind === "report"
-        ? renderReport(reportHref, result)
-        : renderReview(base, edit, result), result.kind === "report" ? "Incomplete payments" : "Review application change");
+        ? renderReport(reportHref, result, copy)
+        : renderReview(base, edit, result, copy), copy.localized(`web.${title}`, title), copy);
     }
     if (input.step === "publish" && Object.keys(data).length === 4 && Object.hasOwn(data, "token") && Object.hasOwn(data, "action")) {
       const { version } = await confirmNeoApplicationEdit(db, actor, { ...edit, token: data.token, action: data.action }, secret);
@@ -102,19 +110,20 @@ export async function neoApplicationEditingResponse(db: AppDatabase, secret: str
   }
 }
 
-function renderEditor(base: string, { version, versions, historic, editable }: Awaited<ReturnType<typeof loadNeoApplicationEditor>>) {
+function renderEditor(base: string, { version, versions, historic, editable }: Awaited<ReturnType<typeof loadNeoApplicationEditor>>, copy: NeoWebCopy) {
+  const t = webText(copy);
   const { definition } = version;
-  return `<header><h1>${historic ? "Application version" : "Edit application"}</h1>
-    <p>${escape(definition.identity.name)} · Version ${version.versionNumber}</p></header>
+  return `<header><h1>${t(historic ? "Application version" : "Edit application")}</h1>
+    <p>${escape(definition.identity.name)} · ${t("Version {number}", { number: copy.number(version.versionNumber) })}</p></header>
     ${historic
-    ? `<section class="panel"><a href="${base}">Back to the latest version</a>
-      <details open><summary>Published definition</summary><pre>${escape(JSON.stringify(definition, null, 2))}</pre></details></section>`
+    ? `<section class="panel"><a href="${base}">${t("Back to the latest version")}</a>
+      <details open><summary>${t("Published definition")}</summary><pre>${escape(JSON.stringify(definition, null, 2))}</pre></details></section>`
     : `<section class="panel">${editable ? `<form action="${base}/preview" method="post">
-      <label>Form<select name="formKey">${definition.forms.map(({ key, title }) => `<option value="${escape(key)}">${escape(title)}</option>`).join("")}</select></label>
-      <label class="application-description">What would you like to change or check?<textarea name="request" rows="4" maxlength="500" required></textarea></label>
-      <button>Preview request</button></form>` : "<p>This application is retired.</p>"}</section>`}
-    <section class="panel"><h2>Published versions</h2><ul>${versions.map(({ id, version_number }) =>
-      `<li><a href="${base}?version=${encodeURIComponent(id)}">Version ${version_number}</a></li>`).join("")}</ul></section>`;
+      <label>${t("Form")}<select name="formKey">${definition.forms.map(({ key, title }) => `<option value="${escape(key)}">${escape(title)}</option>`).join("")}</select></label>
+      <label class="application-description">${t("What would you like to change or check?")}<textarea name="request" rows="4" maxlength="500" required></textarea></label>
+      <button>${t("Preview request")}</button></form>` : `<p>${t("This application is retired.")}</p>`}</section>`}
+    <section class="panel"><h2>${t("Published versions")}</h2><ul>${versions.map(({ id, version_number }) =>
+      `<li><a href="${base}?version=${encodeURIComponent(id)}">${t("Version {number}", { number: copy.number(version_number) })}</a></li>`).join("")}</ul></section>`;
 }
 
 type Preview = Extract<Awaited<ReturnType<typeof previewNeoApplicationEdit>>, { kind: "preview" }>;
@@ -126,31 +135,33 @@ function editFields(edit: EditInput) {
     <input type="hidden" name="formKey" value="${escape(edit.formKey)}">`;
 }
 
-function renderReview(base: string, edit: EditInput, result: Preview) {
+function renderReview(base: string, edit: EditInput, result: Preview, copy: NeoWebCopy) {
+  const t = webText(copy);
   const { summary, affectedPages, migrationPaths, compatibility, publish } = result;
-  return `<header><h1>Review application change</h1><p>${escape(result.definition.identity.name)}</p></header>
-    <section class="panel"><h2>Proposed change</h2><p>${escape(summary)}</p>
-    <p>Published changes apply to future programme runs. Existing runs and submissions keep their original version.</p>
-    ${migrationPaths.length ? '<p role="status"><strong>This change needs a migration before it can be published.</strong></p>' : ""}
+  return `<header><h1>${t("Review application change")}</h1><p>${escape(result.definition.identity.name)}</p></header>
+    <section class="panel"><h2>${t("Proposed change")}</h2><p>${t(summary)}</p>
+    <p>${t("Published changes apply to future programme runs. Existing runs and submissions keep their original version.")}</p>
+    ${migrationPaths.length ? `<p role="status"><strong>${t("This change needs a migration before it can be published.")}</strong></p>` : ""}
     ${compatibility.changes.length ? `<ul>${compatibility.changes.map(({ description, path }) =>
-      `<li>${escape(description)}${migrationPaths.includes(path) ? ` <code style="overflow-wrap:anywhere">${escape(path)}</code>` : ""}</li>`).join("")}</ul>` : ""}
-    ${affectedPages.length ? `<h2>Affected pages</h2><ul>${affectedPages.map(({ title }) => `<li>${escape(title)}</li>`).join("")}</ul>` : ""}
+      `<li>${t(description)}${migrationPaths.includes(path) ? ` <code style="overflow-wrap:anywhere">${escape(path)}</code>` : ""}</li>`).join("")}</ul>` : ""}
+    ${affectedPages.length ? `<h2>${t("Affected pages")}</h2><ul>${affectedPages.map(({ title }) => `<li>${escape(title)}</li>`).join("")}</ul>` : ""}
     ${publish ? `<form action="${base}/publish" method="post">${editFields(edit)}
       <input type="hidden" name="action" value="${publish.action}"><input type="hidden" name="token" value="${escape(publish.token)}">
-      <button>Publish changes</button></form>` : ""}
-    <p><a href="${base}">${publish ? "Cancel" : "Back to application editing"}</a></p></section>`;
+      <button>${t("Publish changes")}</button></form>` : ""}
+    <p><a href="${base}">${t(publish ? "Cancel" : "Back to application editing")}</a></p></section>`;
 }
 
-function renderReport(reportHref: string, { rows, hasMore, offset }: Report) {
-  const page = (next: number, label: string) => `<p><a href="${reportHref}?offset=${next}">${label}</a></p>`;
-  return `<header><h1>Incomplete payments</h1></header><section class="panel">
-    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th scope="col">Registration</th><th scope="col">Programme</th><th scope="col">Payment</th></tr></thead>
+function renderReport(reportHref: string, { rows, hasMore, offset }: Report, copy: NeoWebCopy) {
+  const t = webText(copy);
+  const page = (next: number, label: string) => `<p><a href="${reportHref}?offset=${next}">${t(label)}</a></p>`;
+  return `<header><h1>${t("Incomplete payments")}</h1></header><section class="panel">
+    ${rows.length ? `<div class="table-wrap"><table><thead><tr><th scope="col">${t("Registration")}</th><th scope="col">${t("Programme")}</th><th scope="col">${t("Payment")}</th></tr></thead>
     <tbody>${rows.map(({ id, programme, paymentStatus }) => `<tr><td>${escape(id)}</td><td>${escape(programme)}</td>
-    <td>${escape(paymentStatus.replaceAll("_", " "))}</td></tr>`).join("")}</tbody></table></div>` : "<p>No registrations with incomplete payments on this page.</p>"}
+    <td>${t(paymentStatus.replaceAll("_", " "))}</td></tr>`).join("")}</tbody></table></div>` : `<p>${t("No registrations with incomplete payments on this page.")}</p>`}
     ${offset ? page(Math.max(0, offset - 100), "Previous results") : ""}
     ${hasMore && offset < 10_000 ? page(offset + 100, "Next results") : ""}
-    ${hasMore && offset >= 10_000 ? "<p>The report has more matching registrations than can be displayed here.</p>" : ""}
-    <p><a href="${reportHref}">Back to incomplete payments</a></p></section>`;
+    ${hasMore && offset >= 10_000 ? `<p>${t("The report has more matching registrations than can be displayed here.")}</p>` : ""}
+    <p><a href="${reportHref}">${t("Back to incomplete payments")}</a></p></section>`;
 }
 
 function json(status: number, body: unknown): WebResponse {

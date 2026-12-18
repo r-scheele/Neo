@@ -313,9 +313,9 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     assert.deepEqual(await db.queryOne("SELECT COUNT(*) AS count FROM neo_programme_payment_events WHERE submission_id = $1", [submission.id]), { count: 1 });
     assert.deepEqual((await loadNeoGeneratedPage(db, financePage)).components[0]?.content, {
       kind: "summary", items: [
-        { label: "Verified payments", value: "NGN 50,000.00" },
-        { label: "Refunds", value: "NGN 0.00" },
-        { label: "Net received", value: "NGN 50,000.00" },
+        { label: "Verified payments", value: "NGN 50,000.00", money: { minorUnits: "5000000", currency: "NGN" } },
+        { label: "Refunds", value: "NGN 0.00", money: { minorUnits: "0", currency: "NGN" } },
+        { label: "Net received", value: "NGN 50,000.00", money: { minorUnits: "5000000", currency: "NGN" } },
       ],
     });
     const server = createAppServer({
@@ -370,9 +370,9 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     const refundedPage = await loadNeoGeneratedPage(db, financePage);
     assert.deepEqual(refundedPage.components[0]?.content, {
       kind: "summary", items: [
-        { label: "Verified payments", value: "NGN 50,000.00" },
-        { label: "Refunds", value: "NGN 20,000.00" },
-        { label: "Net received", value: "NGN 30,000.00" },
+        { label: "Verified payments", value: "NGN 50,000.00", money: { minorUnits: "5000000", currency: "NGN" } },
+        { label: "Refunds", value: "NGN 20,000.00", money: { minorUnits: "2000000", currency: "NGN" } },
+        { label: "Net received", value: "NGN 30,000.00", money: { minorUnits: "3000000", currency: "NGN" } },
       ],
     });
     assert.match(renderNeoGeneratedPage(refundedPage, "/workspace/programmes/workspace/instance", "finance"),

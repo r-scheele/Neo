@@ -1,8 +1,9 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import { sellerSessionContext } from "../commerce/seller-auth";
 import { HOMES_MOBILE_SESSION_COOKIE, resolveHomesMobileSession } from "../homes/homes-mobile-auth";
 import type { AppDatabase } from "../shared/db";
+import { verifyNeoWebCsrf } from "./neo-web-csrf";
 
 export type NeoProgrammeSession = { actorUserId: string; sessionId: string };
 export type NeoProgrammeSessionResolver = (seller: boolean) => Promise<NeoProgrammeSession | undefined>;
@@ -23,9 +24,9 @@ export async function resolveNeoProgrammeSession(
   return { actorUserId: session.userId, sessionId: session.sessionId };
 }
 
-/** A per-session form token for programme pages; empty when the server has no session secret. */
-export function neoProgrammeFormToken(secret: string | undefined, purpose: readonly string[]): string {
-  return secret ? createHmac("sha256", secret).update(JSON.stringify(purpose)).digest("base64url") : "";
+/** Derives the server-side proof, which must be masked separately for each rendered form. */
+export function neoProgrammeFormProof(secret: string, purpose: readonly string[]): Buffer {
+  return createHmac("sha256", secret).update(JSON.stringify(purpose)).digest();
 }
 
 /**
@@ -33,11 +34,10 @@ export function neoProgrammeFormToken(secret: string | undefined, purpose: reado
  * "invalid" means the request shape is wrong; "forbidden" means the token does not match.
  */
 export function readNeoProgrammeForm(
-  request: { body?: string; contentType?: string }, token: string,
+  request: { body?: string; contentType?: string }, proof: Buffer | undefined,
 ): { form: URLSearchParams } | { error: "invalid" | "forbidden" } {
-  if (!token || !request.contentType?.toLowerCase().startsWith("application/x-www-form-urlencoded")
+  if (!proof || !request.contentType?.toLowerCase().startsWith("application/x-www-form-urlencoded")
     || Buffer.byteLength(request.body ?? "") > 8192) return { error: "invalid" };
   const form = new URLSearchParams(request.body);
-  const supplied = Buffer.from(form.get("csrf") ?? "");
-  return supplied.length === token.length && timingSafeEqual(supplied, Buffer.from(token)) ? { form } : { error: "forbidden" };
+  return verifyNeoWebCsrf(proof, form.get("csrf")) ? { form } : { error: "forbidden" };
 }

@@ -251,8 +251,8 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await startServer();
     const register = `/register/${workspace.id}/${instance.id}`;
     const join = `${register}/join?${new URLSearchParams({ token: link.token, page: FORM.pageKey, form: FORM.formKey })}`;
-    const request = (path: string, cookie?: string, body?: URLSearchParams) => fetch(origin + path, {
-      redirect: "manual", method: body ? "POST" : "GET", headers: cookie ? { cookie } : {}, body,
+    const request = (path: string, cookie?: string, body?: URLSearchParams, headers?: Record<string, string>) => fetch(origin + path, {
+      redirect: "manual", method: body ? "POST" : "GET", headers: { ...headers, ...(cookie && { cookie }) }, body,
     });
     const opened = await request(join);
     assert.equal(opened.status, 303);
@@ -405,9 +405,31 @@ test("Abuja football registration, mock collection, organiser decisions and Post
       ?? assert.fail("the first team must appear in the organiser review queue");
     assert.equal((await request(taskPath, outsiderCookie)).status, 404);
     assert.match(await (await request(dashboardPath, organiserCookie)).text(), new RegExp(`href="${reviews}">Review applications`));
-    const card = await (await request(taskPath, organiserCookie)).text();
+    const gzip = { "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin" };
+    const cardResponse = await request(taskPath, organiserCookie, undefined, gzip);
+    assert.equal(cardResponse.status, 200);
+    assert.equal(cardResponse.headers.get("content-encoding"), "gzip");
+    assert.equal(cardResponse.headers.get("cache-control"), "private, no-store");
+    assert.equal(cardResponse.headers.get("vary"), "Accept-Encoding, Sec-Fetch-Site");
+    const card = await cardResponse.text();
     assert.match(card, /Abuja Team 1/);
     assert.match(card, /Players · 18/);
+    await db.execute("UPDATE neo_workspaces SET locale = 'ha-NG' WHERE id = $1", [workspace.id]);
+    const crossSiteCard = await request(taskPath, organiserCookie, undefined, { ...gzip, "Sec-Fetch-Site": "cross-site" });
+    assert.equal(crossSiteCard.status, 200);
+    assert.equal(crossSiteCard.headers.get("content-encoding"), null);
+    assert.equal(crossSiteCard.headers.get("cache-control"), "private, no-store");
+    assert.equal(crossSiteCard.headers.get("vary"), "Accept-Encoding, Sec-Fetch-Site");
+    assert.equal(crossSiteCard.headers.get("content-language"), "ha-NG");
+    const localisedCard = await crossSiteCard.text();
+    assert.match(localisedCard, /<html lang="ha-NG" dir="ltr">/);
+    assert.match(localisedCard, /<span lang="en" dir="ltr">Preview decision<\/span>/);
+    await db.execute("UPDATE neo_workspaces SET locale = 'en-NG' WHERE id = $1", [workspace.id]);
+    const csrf = field(card, "csrf");
+    const alternateCsrf = field(localisedCard, "csrf");
+    assert.match(csrf, /^[A-Za-z0-9_-]{86}$/);
+    assert.match(alternateCsrf, /^[A-Za-z0-9_-]{86}$/);
+    assert.notEqual(csrf, alternateCsrf);
     assert.equal((await request(`${taskPath}/preview`, organiserCookie)).status, 405);
     assert.equal((await request(`${taskPath}/confirm`, organiserCookie)).status, 405);
     assert.equal((await request(taskPath, organiserCookie, new URLSearchParams())).status, 405);
@@ -423,9 +445,15 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     await stopServer();
     await startServer();
     assert.equal((await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: "forged", decision: "approve" }))).status, 403);
-    const previewed = await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }));
+    const tamperedCsrf = (alternateCsrf[0] === "A" ? "B" : "A") + alternateCsrf.slice(1);
+    assert.equal((await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: tamperedCsrf, decision: "approve" }))).status, 403);
+    const previewed = await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: alternateCsrf, decision: "approve" }), gzip);
     assert.equal(previewed.status, 200);
+    assert.equal(previewed.headers.get("content-encoding"), null);
+    assert.equal(previewed.headers.get("cache-control"), "private, no-store, no-transform");
     let previewHtml = await previewed.text();
+    assert.match(field(previewHtml, "csrf"), /^[A-Za-z0-9_-]{86}$/);
+    assert.notEqual(field(previewHtml, "csrf"), alternateCsrf);
     const previewFirst = async () => (await request(`${taskPath}/preview`, organiserCookie, new URLSearchParams({ csrf: field(card, "csrf"), decision: "approve" }))).text();
     const confirmWith = (html: string, overrides: Record<string, string> = {}) => request(`${taskPath}/confirm`, organiserCookie, new URLSearchParams({
       csrf: field(html, "csrf"), confirmation: field(html, "confirmation"), token: field(html, "token"), ...overrides,

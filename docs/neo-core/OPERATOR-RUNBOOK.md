@@ -81,6 +81,42 @@ See [Migration runner](../../platform/neo-api/src/shared/db.ts), [startup](../..
 
 The saved drill verifies synthetic PostgreSQL recovery at the pinned revision. The live restart, rollback and sandbox procedures above were checked against source. Managed backups, restore of files outside PostgreSQL, external delivery, production recovery time and acceptable data loss remain unverified. Track the remaining #167 security, privacy and observability checks separately.
 
+## Generated web pages on slow connections
+
+Staff programme pages, review pages and reports use the authorised workspace's
+locale and timezone, with direction derived from the locale. Registration and
+status pages first check the applicant's supported browser languages and then
+use the workspace preference. Unsupported languages fall back to English with
+a notice. An invalid timezone falls back to Africa/Lagos with a separate notice.
+
+Use `NEO_PUBLIC_REGISTRATION_COPY` for copy overrides. Its JSON accepts
+`locale`, `timeZone`, `dir` and a `messages` object. These three settings
+override preferences on public registration only. To let a workspace's
+applicants receive draft Hausa, add its workspace ID to the
+`draftHausaWorkspaces` array. If the array is absent or the workspace is
+missing from it, the public pages skip draft Hausa even if the requested or
+workspace locale is Hausa. Hausa pages label the draft in Hausa and English.
+
+Existing `ui.*`, `validation.*`, `status.*` and registration data keys still
+work. Staff interface keys use `web.<English label>`, for example
+`web.Programme reports`. Staff pages use those overrides when the public
+copy config has no locale or its locale matches the workspace's. Generated
+titles can use `data.<workspace ID>.<instance ID>.page.<page key>.title`.
+Use the definition ID in place of the instance ID for a programme preview.
+Leave template placeholders such as `{date}` and `{number}` intact. The server
+escapes configured text and formats NGN minor units without rounding away kobo.
+
+Pages work with standard links and forms. Eligible GET responses support
+gzip for same-origin and direct navigations (`Sec-Fetch-Site: same-origin`
+or `none`). Requests without this header receive plain HTML. Grant- and
+session-bound pages use `private, no-store`. Pages containing publish
+confirmation tokens are served without gzip. The pages
+load no image assets. Browser document uploads use the smaller of the
+configured field limit and 5 MB. Save a draft before uploading. If the
+connection drops, reopen the page to check for the file or retry the same
+submission. The upload reuses its receipt when replayed with the same
+operation and file. A retry sends the whole file.
+
 ## Local browser fixture execution (#171)
 
 The browser control plane is opt-in. A local or test workspace owner can start
