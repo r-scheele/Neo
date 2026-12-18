@@ -22,6 +22,7 @@ import { reconcileProviderCommandSucceeded } from "../src/shared/provider-runtim
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { mockProgrammePaystack, programmeSandboxSecret } from "./neo-core-public-payment-fixture";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 
 test("signed WhatsApp registration starts, resumes, and confirms one participant's portal draft without storing links", { timeout: 120_000 }, async (t) => {
   const db = openDatabase(testPostgresDatabaseUrl(), { schema: `test_neo_wa_${randomUUID().replaceAll("-", "")}` });
@@ -685,7 +686,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
     assert.equal((await asWeb(freshLink)).status, 303);
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('starter-v1','starter',1,'Starter','{"messages":1,"automation_runs":1}')`);
-    await createNeoWorkspaceBilling(db).change({ ...actor, operationId: "activate", transition: {
+    await confirmTestBillingChange(createNeoWorkspaceBilling(db), { ...actor, operationId: "activate", transition: {
       kind: "activate", planVersionId: "starter-v1",
       period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
     } });

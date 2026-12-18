@@ -61,8 +61,8 @@ export async function startSyntheticDocumentServer(schema: string, privateUpload
   };
 }
 
-export async function seedPublicDocumentRegistration(db: AppDatabase) {
-  const owner = await createUser(db, { phoneNumber: "+2348014700148", name: "Admissions Lead", roles: ["merchant_owner"] });
+export async function seedPublicDocumentRegistration(db: AppDatabase, phoneNumber = "+2348014700148") {
+  const owner = await createUser(db, { phoneNumber, name: "Admissions Lead", roles: ["merchant_owner"] });
   const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Training Academy", environment: "test" });
   const actor = { workspaceId: workspace.id, actorUserId: owner.id };
   const definition = structuredClone(NEO_TRAINING_ACADEMY_EXAMPLE);

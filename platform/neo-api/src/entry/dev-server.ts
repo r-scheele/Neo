@@ -318,9 +318,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         await purgeExpiredProfileMemory(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
         });
-        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
+        const logCleanupFailure = (error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
-        });
+        };
+        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
         await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
         });
@@ -967,7 +968,7 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   }
   if (parts[0] !== "workspace" && parts[0] !== "seller") return undefined;
   if (parts[1] === "documents") return "document_download";
-  if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions")) {
+  if (parts[1] === "programmes" && (parts[3] === "create" || parts[3] === "definitions" || parts[3] === "templates")) {
     return "application_definition";
   }
   if (parts[1] === "reports" || parts[1] === "programmes" || parts[1] === "reviews" || (parts[0] === "workspace" && parts.length === 1)) {

@@ -32,7 +32,7 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
   deterministic(phase: "fast_path" | "fallback"): T | undefined;
   call(model: Model): Promise<{ value: T; usage?: Usage }>;
   clock?: () => Date;
-}): Promise<{ kind: "model" | "deterministic"; value: T } | { kind: "budget_unavailable" | "replay" }> {
+}): Promise<{ kind: "model" | "deterministic"; value: T } | { kind: "budget_unavailable" | "plan_limit" | "replay" }> {
   const { workspaceId, actorUserId, operation, policy } = input;
   await resolveNeoCoreTenantContext(db, { workspaceId, actorUserId, permission: "programme.manage" });
   const hash = (...parts: string[]) => createHmac("sha256", input.secret).update(JSON.stringify(parts)).digest("hex");
@@ -49,14 +49,14 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
     return { kind: "deterministic", value: direct };
   }
 
-  const fallback = async () => {
+  const fallback = async (reason: "budget_unavailable" | "plan_limit" = "budget_unavailable") => {
     const value = input.deterministic("fallback");
     if (value !== undefined) {
       await evidence("deterministic_fallback");
       return { kind: "deterministic", value } as const;
     }
     await evidence("refused");
-    return { kind: "budget_unavailable" } as const;
+    return { kind: reason } as const;
   };
   if (!policy) {
     await evidence("policy_unavailable");
@@ -70,7 +70,7 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
   }
   const reserved = await reserveNeoModelUsage(db, scope, policy, quotes, now);
   if (reserved.kind === "replay") return reserved;
-  if (reserved.kind !== "reserved") return await fallback();
+  if (reserved.kind !== "reserved") return await fallback(reserved.kind);
 
   const quote = reserved.quote;
   const model = quote.route === "primary" ? policy.primary : policy.fallback!;

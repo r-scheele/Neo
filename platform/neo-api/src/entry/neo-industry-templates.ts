@@ -1,4 +1,3 @@
-import { sellerSessionContext } from "../commerce/seller-auth";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import { IndustryTemplateError, instantiateIndustryTemplate, listIndustryTemplates, previewIndustryTemplate } from "../neo-core/industry-template-onboarding";
 import { NeoMembershipError } from "../neo-core/membership";
@@ -7,14 +6,16 @@ import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import { NeoWorkflowError } from "../neo-core/workflow-store";
 import type { AppDatabase } from "../shared/db";
 import { PlatformDomainConfirmationError } from "../shared/platform/domain-confirmation";
+import type { NeoProgrammeSessionResolver } from "./neo-programme-session";
 import type { WebResponse } from "./web";
 
-export async function neoIndustryTemplateResponse(db: AppDatabase, secret: string | undefined, input: {
-  method: "GET" | "POST"; workspaceId: string; step?: string; cookie?: string; body: string; contentType?: string;
+export async function neoIndustryTemplateResponse(db: AppDatabase, input: {
+  method: "GET" | "POST"; workspaceId: string; step?: string; body: string; contentType?: string;
+  resolveSession: NeoProgrammeSessionResolver;
 }): Promise<WebResponse> {
-  const session = await sellerSessionContext(db, input.cookie, secret);
+  const session = await input.resolveSession(true);
   if (!session) return reply(401, { message: "Sign in to set up a template." });
-  const actor = { workspaceId: input.workspaceId, actorUserId: session.user.id, sessionId: session.session.id };
+  const actor = { workspaceId: input.workspaceId, actorUserId: session.actorUserId, sessionId: session.sessionId };
   try {
     if (input.method === "GET") return reply(200, await listIndustryTemplates(db, actor));
     if (input.contentType?.split(";")[0]?.trim().toLowerCase() !== "application/json") {

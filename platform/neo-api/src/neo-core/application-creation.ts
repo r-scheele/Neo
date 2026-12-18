@@ -38,10 +38,12 @@ type PlannerDecision =
   | { kind: "needs_input"; missing: Question[] }
   | { kind: "unsupported" }
   | { kind: "budget_unavailable" }
+  | { kind: "plan_limit" }
   | { kind: "replay" };
 export type NeoApplicationCreationPlanner = DomainPlannerProvider<PlannerTurn, unknown>;
 export const NEO_APPLICATION_PLANNER_STATUS = {
   budget_unavailable: Symbol("application planner budget unavailable"),
+  plan_limit: Symbol("application planner plan limit"),
   replay: Symbol("application planner replay"),
 };
 
@@ -83,6 +85,7 @@ const plannerRegistration = defineDomainPlanner<"neo-application-creation", Plan
   createRequest: (turn) => turn,
   decode(output) {
     if (output === NEO_APPLICATION_PLANNER_STATUS.budget_unavailable) return { kind: "budget_unavailable" };
+    if (output === NEO_APPLICATION_PLANNER_STATUS.plan_limit) return { kind: "plan_limit" };
     if (output === NEO_APPLICATION_PLANNER_STATUS.replay) return { kind: "replay" };
     if (!output || typeof output !== "object" || Object.getPrototypeOf(output) !== Object.prototype
       || Object.values(Object.getOwnPropertyDescriptors(output)).some((value) => value.get || value.set)) {
@@ -129,6 +132,9 @@ export async function previewNeoApplicationCreation(
   }
   if (decision.kind === "budget_unavailable") {
     return { kind: "budget_unavailable", message: "Neo could not prepare a draft for this request." } as const;
+  }
+  if (decision.kind === "plan_limit") {
+    return { kind: "plan_limit", message: "Review or upgrade the workspace plan to continue using AI to create applications." } as const;
   }
   if (decision.kind === "replay") {
     return { kind: "replay", message: "Neo already attempted this description. Use your previous preview if you have it, or change the description." } as const;
