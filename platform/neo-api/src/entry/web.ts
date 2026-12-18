@@ -202,6 +202,7 @@ type WebRequestContext = {
   identityProvider?: IdentityProvider;
   payoutProvider?: PayoutProvider;
   paymentProvider?: import("../shared/payments").PaymentProvider;
+  programmeSandboxPayments?: import("../shared/payments").PaymentProvider;
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
@@ -448,6 +449,7 @@ export async function webResponseForRequest(
     return await neoPublicRegistrationResponse(db, env, method, parts, url.searchParams, {
       body: rawBody, cookie: request?.cookie, contentType: request?.contentType,
       storage: request?.uploadStorage, inspect: request?.inspectNeoDocument,
+      programmeSandboxPayments: request?.programmeSandboxPayments,
     });
   }
   const textBody = bodyText(rawBody);
