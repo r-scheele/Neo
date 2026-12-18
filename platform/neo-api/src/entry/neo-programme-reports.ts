@@ -87,7 +87,9 @@ export async function neoProgrammeReportResponse(
     const selection = selectionFrom(search);
     if (search.get("view") === "insights") {
       if (format !== "html" && format !== "json") return failure(400, "Choose html or json for insights.");
-      const result = await readNeoProgrammeInsights(db, actor, { selection, fromMonth, throughMonth },
+      const summaryLength = search.get("summaryLength");
+      if (summaryLength !== null && summaryLength !== "brief" && summaryLength !== "standard") return failure(400, "Choose a brief or standard summary.");
+      const result = await readNeoProgrammeInsights(db, actor, { selection, fromMonth, throughMonth, summaryLength: summaryLength ?? undefined },
         { selectHighlights: request.selectInsightHighlights });
       if (format === "json") return { status: 200, headers, contentType: "application/json; charset=utf-8", body: JSON.stringify(result) };
       const copy = await loadCopy();
@@ -100,7 +102,8 @@ export async function neoProgrammeReportResponse(
     const { options, truncated } = await listNeoReportProgrammes(db, actor);
     const copy = report || options.length ? await loadCopy() : workspaceWebCopy();
     const t = webText(copy);
-    return html(`<h1>${t("Programme reports")}</h1><p><a href="${path}/schedules">${t("Scheduled reports")}</a></p>
+    return html(`<h1>${t("Programme reports")}</h1><nav><a href="${path}/schedules">${t("Scheduled reports")}</a>
+      <a href="/${seller ? "seller" : "workspace"}/profile-memory/${workspaceId}">${t("Profile memory")}</a></nav>
       <form action="${path}" method="get"><fieldset><legend>${t("Programmes (choose up to ten)")}</legend>
       ${options.map(({ id, name }) => `<label><input type="checkbox" name="programme" value="${escapeHtml(id)}"${selection.instanceIds.includes(id) ? " checked" : ""}> ${escapeHtml(name)}</label>`).join("") || `<p>${t("No programmes available.")}</p>`}
       ${truncated ? `<p>${t("Showing the first 100 programmes.")}</p>` : ""}</fieldset>
