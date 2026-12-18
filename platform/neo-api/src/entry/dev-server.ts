@@ -365,11 +365,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const verification = NEO_APPLICATION_VERIFICATION_PATH.exec(url.pathname);
     const cookie = headerValue(request.headers.cookie);
     const authorization = headerValue(request.headers.authorization);
-    const neoOperation = neoCoreHttpOperation(request.method, url.pathname);
+    const operation = neoCoreHttpOperation(request.method, url.pathname);
+    const malformedPath = operation === "malformed_path";
+    const neoOperation = malformedPath ? undefined : operation;
     const neoRequest = neoOperation && neoCoreTelemetry.request(neoOperation, startedAt);
     const requestId = neoRequest?.requestId
-      ?? requestCorrelationId(verification ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
-    const logPath = verification
+      ?? requestCorrelationId(verification || malformedPath ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
+    const logPath = malformedPath ? "/invalid-path" : verification
       ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
       : url.pathname;
     const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
@@ -392,6 +394,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       response.writeHead(status, { "content-type": contentType, "x-request-id": requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
       response.end(body);
     };
+
+    if (malformedPath) {
+      send(400, "application/json", JSON.stringify({ ok: false, error: "Invalid request path." }), { "Cache-Control": "private, no-store" });
+      return;
+    }
 
     try {
       let programmeCallback: { rawBody: string; signature?: string } | undefined;
@@ -992,14 +999,16 @@ async function checkRateLimit(
   return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
 }
 
-function neoCoreHttpOperation(method: string | undefined, pathname: string): NeoCoreHttpOperation | undefined {
+function neoCoreHttpOperation(method: string | undefined, pathname: string): NeoCoreHttpOperation | "malformed_path" | undefined {
   if (pathname === "/webhooks/neo-core/paystack") return "payment_callback";
   const registration = isNeoPublicRegistrationPath(pathname);
-  let parts: string[];
+  const parts = pathname.split("/").filter(Boolean);
   try {
-    parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    for (const [index, part] of parts.entries()) parts[index] = decodeURIComponent(part);
   } catch {
-    return registration ? "registration" : undefined;
+    if (registration) return "registration";
+    if (parts[0] === "workspace" || parts[0] === "seller") return "malformed_path";
+    return undefined;
   }
   if (registration) {
     if (parts[3] !== "draft") return "registration";

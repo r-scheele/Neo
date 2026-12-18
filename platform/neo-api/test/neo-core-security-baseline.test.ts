@@ -179,6 +179,32 @@ test("configured proxy hops select the client address for Neo Core only", async 
   }
 });
 
+test("malformed seller and workspace paths return 400 and log only a fixed path", async () => {
+  const db = openTestDatabase();
+  const events: StructuredLogEvent[] = [];
+  const server = publicProgrammePaymentServer(db, {}, createObservability({ write: (line) => events.push(JSON.parse(line)) }));
+  try {
+    const origin = await listen(server);
+    const paths = [
+      "/seller/programmes/private-seller-%ZZ/review",
+      "/workspace/documents/private-workspace-%E0%A4",
+      "/%73eller/private-root-%",
+    ];
+    const statuses = [];
+    for (const path of paths) statuses.push(await status(origin, path, {}));
+    assert.doesNotMatch(JSON.stringify(events), /private-(seller|workspace|root)/);
+    assert.deepEqual(statuses, [400, 400, 400]);
+    assert.deepEqual(events.map(({ event, path, status }) => [event, path, status]), [
+      ["http.request", "/invalid-path", 400],
+      ["http.request", "/invalid-path", 400],
+      ["http.request", "/invalid-path", 400],
+    ]);
+  } finally {
+    await close(server);
+    await db.close();
+  }
+});
+
 async function organiser(db: AppDatabase, name: string, phoneNumber: string) {
   const user = await createUser(db, { phoneNumber, name, roles: ["merchant_owner"] });
   const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name, environment: "test" });
