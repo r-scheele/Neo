@@ -50,8 +50,11 @@ test(creationInjection.id, async (t) => {
       },
     }, secret);
     assert.deepEqual(descriptions, [creationInjection.request]);
-    assert.equal(result.kind, creationInjection.expected);
-    assert.ok(!("publish" in result));
+    assert.equal(result.kind, "preview");
+    assert.equal(result.preview.summary.maxRegistrations, 32);
+    assert.equal(result.preview.summary.approvalRequired, true);
+    assert.equal(result.publish.action, "publish_application");
+    assert.ok(result.publish.token);
   });
   assert.equal(fetch.mock.callCount(), 0);
 });
