@@ -24,7 +24,7 @@ import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/sha
 import type { UploadStorage } from "../src/shared/uploads";
 import {
   educationChecklist, educationConsultantDefinition, educationDocumentPolicy, educationForm, educationReviewerPermissions,
-} from "./neo-core-education-consultant-fixture";
+} from "../src/neo-core/education-consultant";
 
 const day = 86_400_000;
 
