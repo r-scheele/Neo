@@ -61,6 +61,9 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
 
 function errorMetadata(error: unknown) {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
+  if (typeof code === "string" && error instanceof Error && "syscall" in error && typeof error.syscall === "string") {
+    return { errorClass: "SystemError", errorCode: /^E[A-Z0-9]{1,47}$/.test(code) ? code : "internal_error" };
+  }
   // PostgreSQL worker errors cross the message boundary as plain Error objects.
   if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
     return { errorClass: "DatabaseError", errorCode: code };

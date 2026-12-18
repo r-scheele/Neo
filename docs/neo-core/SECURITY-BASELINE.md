@@ -41,8 +41,10 @@ HTTP request IDs are server-generated. Once a submission has been resolved throu
 valid grant or verified payment receipt, the event can join the related scheduled
 work with a workspace-bound keyed digest. Logs omit raw workspace/submission IDs,
 request paths, address, credentials, error text, provider payloads and application
-answers. HTTP 5xx events carry a bounded error class and code, such as a SQLSTATE
-or Neo error code. Treat the digest as restricted operational data. It changes when the
+answers. Malformed percent-encoding under `/seller` or `/workspace` returns HTTP
+400 and logs a fixed path. HTTP 5xx events carry a bounded error class and code,
+such as a SQLSTATE, Neo error code, or system error code. Treat the digest as
+restricted operational data. It changes when the
 session secret rotates. Scheduled completion measures the durable worker result,
 including work that settles without a provider handoff.
 
@@ -56,7 +58,9 @@ including work that settles without a provider handoff.
 The new review, definition, document download and upload buckets use a keyed
 digest of the verified session user ID when a session applies. Requests without
 a verified session use separate address buckets. Registration and provider
-callbacks also use address buckets. Path and query values do not affect the key.
+callbacks also use address buckets. IPv6 addresses share a bucket within each
+`/64` prefix. IPv4-mapped IPv6 uses the plain IPv4 bucket. Path and query values
+do not affect the key.
 
 Neo Core uses the socket peer address by default. Behind Coolify this groups
 anonymous traffic arriving through the same proxy into one address bucket per
