@@ -498,6 +498,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_booking_notices",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["customer_key", "subject_id", "starts_at"],
+    retention: { kind: "while_active", note: "In-app booking notices follow the workspace-owned schedule." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_booking_schedules",
     category: "workspace_metadata",
     privacySensitiveFields: [],

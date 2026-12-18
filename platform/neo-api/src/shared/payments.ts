@@ -1408,7 +1408,7 @@ function paystackWebhookPayload(payload: unknown): { rawBody: string; signature:
   throw new Error("Paystack webhook requires a raw body and signature.");
 }
 
-function verifyPaystackSignature(rawBody: string, signature: string | undefined, secretKey: string): boolean {
+export function verifyPaystackSignature(rawBody: string, signature: string | undefined, secretKey: string): boolean {
   if (!signature) {
     return false;
   }
