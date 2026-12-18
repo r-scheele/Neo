@@ -87,17 +87,22 @@ export async function readNeoProgrammeBookingReceipt(db: AppDatabase, input: Pay
      FOR SHARE OF intent`,
     [input.workspaceId, input.submissionId, input.intentId, input.amountMinorUnits, input.currency, input.now, input.instanceId, input.ruleKey],
   );
-  if (!receipt) return;
+  if (receipt && await hasNeoProgrammeBookingPaymentRule(db, input)) return receipt;
+}
+
+export async function hasNeoProgrammeBookingPaymentRule(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; ruleKey: string; amountMinorUnits: number; currency: string;
+}): Promise<boolean> {
   const instance = await db.queryOne<{ version_id: string }>(
     "SELECT version_id FROM neo_programme_instances WHERE workspace_id = $1 AND id = $2", [input.workspaceId, input.instanceId],
   );
-  if (!instance) return;
+  if (!instance) return false;
   const { compiled: { definition } } = await loadNeoApplicationDefinitionVersion(db, {
     workspaceId: input.workspaceId, versionId: instance.version_id,
   });
-  if (definition.payments.currency === input.currency && definition.payments.rules.some((rule) =>
+  return definition.payments.currency === input.currency && definition.payments.rules.some((rule) =>
     rule.key === input.ruleKey && rule.purpose === "booking" && rule.amountMinorUnits === input.amountMinorUnits,
-  )) return receipt;
+  );
 }
 
 export async function reserveNeoProgrammePayment(db: AppDatabase, input: PaymentReservation) {

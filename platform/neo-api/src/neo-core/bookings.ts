@@ -7,7 +7,7 @@ import {
 import {
   bookingInstant, bookingRules, generateBookingTimes, localBookingDate, NeoBookingError, type BookingTime, type NeoBookingRules,
 } from "./booking-availability";
-import { readNeoProgrammeBookingReceipt } from "./programme-payment-intents";
+import { hasNeoProgrammeBookingPaymentRule, readNeoProgrammeBookingReceipt } from "./programme-payment-intents";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -75,6 +75,13 @@ export async function createNeoBookingSchedule(db: AppDatabase, input: Omit<Oper
     const workspace = await lockWorkspace(tx, input.workspaceId);
     if (!workspace) throw new NeoBookingError("not_found", "Workspace is unavailable.");
     await resolveNeoCoreTenantContext(tx, { actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
+    const payment = rules.payment;
+    if (payment?.programmeRule && !await hasNeoProgrammeBookingPaymentRule(tx, {
+      workspaceId: input.workspaceId, ...payment.programmeRule,
+      amountMinorUnits: payment.amountMinorUnits, currency: payment.currency,
+    })) {
+      throw new NeoBookingError("invalid_input", "Choose a booking payment rule with the same amount and currency.");
+    }
     const scheduleId = randomUUID();
     await tx.execute("INSERT INTO neo_booking_schedules (workspace_id, id, name, rules_json) VALUES ($1, $2, $3, $4)",
       [input.workspaceId, scheduleId, name, JSON.stringify(rules)]);
