@@ -138,6 +138,11 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     invitations.set(key, invitation.id);
     members.set(key, member.id);
   }
+  const { invitation: revokedInvitation, token: revokedInvitationToken } = await createNeoWorkspaceInvitation(db, {
+    ...actor, actorUserId: users.get("administrator")!.id,
+    roleKey: "reviewer", scopes: [{ type: "application", ref: programme.definitionId }],
+    invitedPhoneNumber: "+2348014520099", expiresAt,
+  });
   const grant = await issueNeoPublicAccessToken(db, {
     ...actor, scopeType: "programme", scopeRef: portalProgramme.instanceId, capabilities: ["form.submit", "document.upload", "payment.initiate"], expiresAt,
     label: "private-grant-label",
@@ -447,14 +452,11 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     await suspendNeoWorkspaceMember(db, coordinatorMembership);
     await reactivateNeoWorkspaceMember(db, coordinatorMembership);
     await revokeNeoWorkspaceMember(db, coordinatorMembership);
-    const { invitation: revokedInvitation, token: revokedInvitationToken } = await createNeoWorkspaceInvitation(db, {
-      ...actor, roleKey: "reviewer", scopes: [{ type: "application", ref: programme.definitionId }],
-      invitedPhoneNumber: "+2348014520099", expiresAt,
-    });
     await revokeNeoWorkspaceInvitation(db, { ...actor, invitationId: revokedInvitation.id });
     await changeNeoWorkspaceMemberRole(db, {
       ...actor, memberId: members.get("reviewer")!, roleKey: "coordinator", scopes: [{ type: "application", ref: programme.definitionId }],
     });
+    await revokeNeoWorkspaceMember(db, { ...actor, memberId });
     // A historical scope is resolved against this workspace even if its reference exists elsewhere.
     await recordNeoWorkspaceAuditEvent(db, {
       workspaceId: workspace.id, actor: { type: "user", userId: owner.id }, action: NEO_MEMBERSHIP_ACTIONS.memberRoleChanged,
@@ -526,6 +528,8 @@ test("issue #152: one role matrix across generated surfaces and the durable work
     for (const [action, affected, changedBy, scope] of [
       ["Invitation created", `invitee: reviewer · ${reference(invitations.get("reviewer")!)}`, ownerChangedBy, applicationScope],
       ["Invitation created", `invitee: administrator · ${reference(invitations.get("administrator")!)}`, ownerChangedBy, "Whole workspace"],
+      ["Invitation created", `invitee: reviewer · ${reference(revokedInvitation.id)}`, `Changed by: User · ${reference(memberId)} (currently: revoked)`, applicationScope],
+      ["Invitation accepted", `invitee: administrator · ${reference(invitations.get("administrator")!)}`, `Changed by: administrator · ${reference(memberId)} (currently: revoked)`, "Whole workspace"],
       ["Invitation accepted", `invitee: reviewer · ${reference(invitations.get("reviewer")!)}`, reviewerChangedBy, applicationScope],
       ["Invitation revoked", `invitee: reviewer · ${reference(revokedInvitation.id)}`, ownerChangedBy, applicationScope],
       ["Member added", `member: reviewer · ${reference(members.get("reviewer")!)}`, reviewerChangedBy, applicationScope],

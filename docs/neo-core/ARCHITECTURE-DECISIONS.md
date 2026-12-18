@@ -256,9 +256,14 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   coverage ratchet test.
 - Workspace change history also requires ownership. It pages through 50 events at a
   time and shows only approved permission, application publication and retirement,
-  and public access grant details. Application scopes resolve to keys within the
-  workspace. Member and actor labels use roles and short references without contact
-  details. Public grant credentials and free-text labels stay out of the view.
+  and public access grant details. Application scopes and programme-scoped grants
+  resolve to application and programme keys within the same workspace.
+  Invitation creation, acceptance and revocation, and member addition, access changes,
+  suspension, reactivation and revocation show the scope, affected invitee or member,
+  and actor using short references. Actor labels use the event-time role when recorded.
+  The current label shows an inactive membership's status, or the active role when
+  the event did not record a role. Contact details, public grant credentials and
+  free-text labels stay out of the view.
 - **Consequences:** PII must stay out of audit metadata because historical events are
   immutable; privacy erasure/pseudonymization for new tables is declared in the registry
   and completed with #105. Legacy `audit_logs` remain during transition; future
