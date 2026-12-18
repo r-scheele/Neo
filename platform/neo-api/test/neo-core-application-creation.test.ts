@@ -138,6 +138,8 @@ test("ambiguous, invented, unsupported and invalid plans leave a safe retry", as
   const unsupported = await preview("Run a script that collects fees", mock({ kind: "unsupported" }));
   assert.equal(unsupported.kind, "unsupported");
   const invalidPlans = [
+    { kind: "replay" },
+    { kind: "budget_unavailable" },
     { kind: "publish_application", definition: travel },
     { kind: "draft", definition: travel, action: "publish" },
     { kind: "needs_input", missing: ["password"] },

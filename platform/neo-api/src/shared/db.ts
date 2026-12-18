@@ -16,7 +16,7 @@ export interface AppDatabase {
   query<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   execute(sql: string, params?: unknown[]): Promise<ExecuteResult>;
-  transaction<T>(action: (db: AppDatabase) => Promise<T> | T): Promise<T>;
+  transaction<T>(action: (db: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }): Promise<T>;
   withAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<T>;
   close(): Promise<void>;
 }
@@ -104,8 +104,11 @@ class SqliteDatabase implements AppDatabase {
     return { changes: Number(statement.run(...sqliteParams(sql, params) as SQLInputValue[]).changes) };
   }
 
-  async transaction<T>(action: (db: AppDatabase) => Promise<T> | T): Promise<T> {
-    if (this.#transaction.getStore()) return await action(this);
+  async transaction<T>(action: (db: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }): Promise<T> {
+    if (this.#transaction.getStore()) {
+      if (options?.requireTopLevel) throw new Error("This operation requires a committed transaction before continuing.");
+      return await action(this);
+    }
     const previous = this.#transactionTail;
     let release!: () => void;
     const current = new Promise<void>((resolveTransaction) => { release = resolveTransaction; });
@@ -178,8 +181,11 @@ class PostgresDatabase implements AppDatabase {
     return { changes: result.rowCount ?? 0 };
   }
 
-  async transaction<T>(action: (db: AppDatabase) => Promise<T> | T): Promise<T> {
-    if (this.#activeTransactionId()) return await action(this);
+  async transaction<T>(action: (db: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }): Promise<T> {
+    if (this.#activeTransactionId()) {
+      if (options?.requireTopLevel) throw new Error("This operation requires a committed transaction before continuing.");
+      return await action(this);
+    }
     await this.#ready;
     return await this.#withConnectionOperation(async () => {
       const transactionId = String((await this.#async({ operation: "begin", lockId: this.#advisory.getStore()?.lockId })).transactionId);
