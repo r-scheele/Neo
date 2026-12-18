@@ -6,8 +6,10 @@ import test from "node:test";
 
 import { auditLogsForEntity } from "../src/shared/audit";
 import { createUser } from "../src/commerce/commerce";
-import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { createNeoWorkspace, type NeoWorkspaceRecord } from "../src/neo-core/workspaces";
+import { createNeoWorkspaceBilling, NeoBillingEntitlementError } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import {
   acceptNeoWorkspaceInvitation,
   authorizeNeoWorkspacePermission,
@@ -66,6 +68,67 @@ async function addMember(
 function expectsCode(code: string, pattern?: RegExp) {
   return (error: unknown) => error instanceof NeoMembershipError && error.code === code && (!pattern || pattern.test(error.message));
 }
+
+test("sandbox seat limits count existing members and reserve, release and retry in the membership transaction", async () => {
+  const db = openTestDatabase();
+  let peer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    const { user, workspace } = await createWorkspaceOwner(db, "+2348016600100");
+    const actor = { workspaceId: workspace.id, actorUserId: user.id };
+    const existing = await addMember(db, { workspace, ownerUserId: user.id, phoneNumber: "+2348016600101", roleKey: "reviewer" });
+    const guest = await createUser(db, { phoneNumber: "+2348016600102", name: "Invitee", roles: ["buyer"] });
+    const { token } = await createNeoWorkspaceInvitation(db, {
+      ...actor, invitedPhoneNumber: guest.phoneNumber, roleKey: "reviewer", now: NOW, expiresAt: EXPIRES,
+    });
+    const accept = (actorUserId = guest.id) => acceptNeoWorkspaceInvitation(db, { actorUserId, token, now: NOW });
+    const billing = createNeoWorkspaceBilling(db, { clock: () => new Date(NOW) });
+    await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
+      VALUES ('seats-v1', 'seats', 1, 'Seat fixture', '{"team_seats":2}')`);
+    await confirmTestBillingChange(billing, { ...actor, operationId: "initial-plan", transition: {
+      kind: "activate", planVersionId: "seats-v1", period: { startsAt: NOW, endsAt: EXPIRES },
+    } });
+    assert.deepEqual(await billing.check(workspace.id, "team_seats"),
+      { allowed: false, reason: "limit_reached", used: 2, limit: 2 });
+    await assert.rejects(accept(user.id), expectsCode("invalid_token"));
+    await assert.rejects(accept(), NeoBillingEntitlementError);
+
+    const member = { ...actor, memberId: existing.member.id, now: NOW };
+    await assert.rejects(db.transaction(async (tx) => {
+      await suspendNeoWorkspaceMember(tx, member);
+      throw new Error("rollback");
+    }), /rollback/);
+    await assert.rejects(accept(), NeoBillingEntitlementError);
+    await suspendNeoWorkspaceMember(db, member);
+    await suspendNeoWorkspaceMember(db, member);
+    const rival = await createUser(db, { phoneNumber: "+2348016600103", name: "Second invitee", roles: ["buyer"] });
+    const rivalInvitation = await createNeoWorkspaceInvitation(db, {
+      ...actor, invitedPhoneNumber: rival.phoneNumber, roleKey: "reviewer", now: NOW, expiresAt: EXPIRES,
+    });
+    const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+    peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const acceptRival = () => acceptNeoWorkspaceInvitation(peer!, { actorUserId: rival.id, token: rivalInvitation.token, now: NOW });
+    const results = await Promise.allSettled([accept(), acceptRival()]);
+    const accepted = results.find((result) => result.status === "fulfilled");
+    assert.ok(accepted);
+    const rejected = results.find((result) => result.status === "rejected");
+    assert.ok(rejected?.reason instanceof NeoBillingEntitlementError);
+    assert.equal(rejected.reason.reason, "limit_reached");
+    const replay = results[0].status === "fulfilled" ? accept : acceptRival;
+    await assert.rejects(replay(), expectsCode("invalid_token"));
+    await assert.rejects(reactivateNeoWorkspaceMember(db, member), NeoBillingEntitlementError);
+    await revokeNeoWorkspaceMember(db, { ...actor, memberId: accepted.value.member.id, now: NOW });
+    await reactivateNeoWorkspaceMember(db, member);
+    await suspendNeoWorkspaceMember(db, member);
+    await reactivateNeoWorkspaceMember(db, member);
+    assert.deepEqual((await billing.readStatement(workspace.id, user.id))?.usage, [
+      { metric: "team_seats", units: "2", evidenceCount: 7 },
+    ]);
+  } finally {
+    await peer?.close();
+    await db.close();
+  }
+});
 
 test("workspace creation seeds default role templates and an explicit owner membership with workspace scope", async () => {
   const db = openTestDatabase();

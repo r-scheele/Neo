@@ -22,6 +22,13 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_browser_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "credential_ref", "confirmation_id"],
+    retention: { kind: "while_active", note: "Synthetic fixture execution metadata only. The run deadline bounds execution. No credentials, page content or browser state is retained." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The run is removed when its workspace is deleted. Audit and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_procedure_versions", category: "workspace_metadata",
     privacySensitiveFields: [],
     retention: { kind: "while_active", note: "Keep published contracts for historical runs, including after deprecation." },
@@ -431,7 +438,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope and a command digest without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
     legalHold: "supported",
   },
   {

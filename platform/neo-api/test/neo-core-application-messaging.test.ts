@@ -1,8 +1,14 @@
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../whatsapp/neo-registration/src/registration";
 import { createUser } from "../src/commerce/commerce";
+import { createAppServer } from "../src/entry/dev-server";
 import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import {
   approveNeoMessageTemplate, bindNeoMessageRecipient, configureNeoMessageChannel, dispatchNeoApplicationMessage,
@@ -21,6 +27,144 @@ import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { getOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
+
+test("the shared signed WhatsApp webhook reconciles application sends without sending again", { timeout: 45_000 }, async (t) => {
+  const db = openTestDatabase();
+  let server: ReturnType<typeof createAppServer> | undefined;
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348015800101", name: "Admissions Lead", roles: ["merchant_owner"] });
+    const applicant = await createUser(db, { phoneNumber: "+2348015800102", name: "Applicant" });
+    const workspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Spring Academy", environment: "test" });
+    const other = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Other Academy", environment: "test" });
+    const actor = { workspaceId: workspace.id, actorUserId: owner.id };
+    const draft = await createNeoApplicationDraft(db, { ...actor, key: "intake", name: "Intake", definition: NEO_TRAINING_ACADEMY_EXAMPLE });
+    const application = { ...actor, definitionId: draft.id };
+    const preview = await previewNeoApplicationDefinition(db, application);
+    const published = await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
+    const instance = await createProgrammeInstance(db, { ...application, key: "spring", name: "Spring Intake" });
+    const programme = { ...actor, instanceId: instance.id };
+    await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+    const submission = await createProgrammeSubmission(db, { ...programme, kind: "application" });
+    const scope = { ...programme, submissionId: submission.id };
+    await inviteNeoMessageRecipient(db, { ...scope, recipientUserId: applicant.id });
+    await bindNeoMessageRecipient(db, { ...scope, actorUserId: applicant.id });
+
+    const route = {
+      routeId: "academy-registration", businessAccountId: "test-account", phoneNumberId: "test-number",
+      tenantId: workspace.id, domain: NEO_REGISTRATION_DOMAIN, environment: "test", enabled: true,
+      eventContractVersion: NEO_REGISTRATION_EVENTS, turnContractVersion: NEO_REGISTRATION_TURN,
+      displayPhoneNumber: "+2348015800103", credentialProfileId: "test", credentialVersion: "test",
+      featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test",
+    };
+    const otherRoute = { ...route, routeId: "other-registration", businessAccountId: "other-account", phoneNumberId: "other-number",
+      tenantId: other.id, displayPhoneNumber: "+2348015800104" };
+    const recipient = applicant.phoneNumber.slice(1);
+    const sent = new Map<string, string>();
+    let sendAttempts = 0;
+    const adapter: NeoApplicationMessageAdapter = {
+      workspaceId: workspace.id, channel: "whatsapp", maximumCostMinorUnits: 0, receiptCorrelation: "idempotency_key",
+      async send(message) {
+        sendAttempts += 1;
+        assert.equal(message.recipientUserId, applicant.id);
+        assert.equal(message.body, "Registration for Spring Intake.");
+        const providerReference = `wamid.${message.idempotencyKey.slice(-32)}==`;
+        sent.set(message.idempotencyKey, providerReference);
+        return sent.size === 1 ? { status: "accepted", providerReference } : { status: "reconciling" };
+      },
+      async verifyDeliveryEvent(payload) {
+        // The ingress verifies the envelope. The mock also binds each provider ID to its send key.
+        const event = payload as Awaited<ReturnType<NeoApplicationMessageAdapter["verifyDeliveryEvent"]>>;
+        return { ...event, providerReference: sent.get(event.idempotencyKey) ?? "unmatched" };
+      },
+    };
+    const adapters = new Map([[route.routeId, adapter]]);
+    const messaging = { channel: adapter.channel, purpose: "registration" };
+    await configureNeoMessageChannel(db, { ...actor, channel: adapter.channel, routeKey: route.routeId,
+      enabled: true, currency: "NGN", estimate: 0, limit: 0 }, adapters);
+    await approveNeoMessageTemplate(db, { ...actor, ...messaging, versionId: published.version.id,
+      capabilityKey: "notifications", body: "Registration for {{programme_name}}." });
+    await setNeoMessagePreference(db, { ...actor, ...messaging, actorUserId: applicant.id, consented: true });
+    for (const occurrenceKey of ["accepted", "uncertain", "failed"]) {
+      await enqueueNeoApplicationMessage(db, { ...scope, ...messaging, capabilityKey: "notifications", occurrenceKey });
+    }
+    const secret = "mock-application-message-webhook";
+    const metaParser = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "unused-test-token", phoneNumberId: route.phoneNumberId });
+    let transportSends = 0;
+    const whatsappProvider = { ...metaParser, sendMessage() { transportSends += 1; throw new Error("No transport calls in this fixture."); } };
+    server = createAppServer({ db, whatsappProvider, neoApplicationMessageAdapters: adapters, env: {
+      APP_ENV: "test", APP_URL: "https://test.invalid", AUTH_SESSION_SECRET: "synthetic-application-message-session-secret",
+      RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+      MOCK_LOGISTICS_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
+      WHATSAPP_NUMBER_ROUTES: JSON.stringify([route, otherRoute]),
+    } });
+    server.listen(Number(process.env.NEO_APPLICATION_MESSAGE_TEST_PORT ?? 0), "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+
+    const jobs = () => db.query<{ message: string; command: string; idempotency_key: string; attempts: number }>(
+      `SELECT m.status AS message, c.status AS command, c.idempotency_key, c.attempts
+       FROM neo_application_messages m JOIN outbox_commands c ON c.id = m.outbox_id ORDER BY m.occurrence_key`,
+    );
+    let before = await jobs();
+    for (let check = 0; check < 100 && (sent.size < 3 || before.some(({ command }) => command === "processing")); check += 1) {
+      await delay(50);
+      before = await jobs();
+    }
+    assert.deepEqual(before.map(({ message, command, attempts }) => [message, command, attempts]), [
+      ["accepted", "completed", 1], ["reconciling", "reconciling", 1], ["reconciling", "reconciling", 1],
+    ]);
+    const [accepted, failed, uncertain] = before.map(({ idempotency_key }) => ({
+      id: sent.get(idempotency_key), biz_opaque_callback_data: idempotency_key, recipient_id: recipient, status: "delivered",
+    }));
+    assert.ok(accepted!.id && failed!.id && uncertain!.id);
+
+    const post = async (statuses: object[], from = route, signed = true) => {
+      const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: from.businessAccountId, changes: [{
+        field: "messages", value: { metadata: { phone_number_id: from.phoneNumberId }, statuses },
+      }] }] });
+      const response = await fetch(`http://127.0.0.1:${address.port}/webhooks/whatsapp`, {
+        method: "POST", body, headers: signed ? { "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` } : {},
+      });
+      await response.json();
+      return response.status;
+    };
+    const snapshot = async () => ({
+      jobs: await jobs(),
+      receipts: await db.query("SELECT * FROM neo_application_message_delivery_events ORDER BY provider_event_id"),
+      audit: await db.queryOne("SELECT COUNT(*) AS count FROM neo_workspace_audit_events"),
+      inbox: await db.queryOne("SELECT COUNT(*) AS count FROM inbox_events"),
+      sends: sendAttempts,
+      transportSends,
+    });
+    const unchanged = await snapshot();
+    assert.equal(unchanged.sends, 3);
+    assert.equal(await post([uncertain!], route, false), 401);
+    assert.equal(await post([{ ...uncertain, id: accepted!.id }]), 200);
+    assert.equal(await post([{ ...uncertain, recipient_id: owner.phoneNumber.slice(1) }]), 200);
+    assert.equal(await post([uncertain!], otherRoute), 200);
+    assert.equal(await post([{ ...uncertain, status: "sent" }]), 200);
+    assert.deepEqual(await snapshot(), unchanged);
+
+    assert.equal(await post([accepted!, { ...failed, status: "failed" }, uncertain!]), 200);
+    const settled = await snapshot();
+    assert.deepEqual(settled.jobs.map(({ message, command, attempts }) => [message, command, attempts]), [
+      ["delivered", "completed", 1], ["failed", "dead_letter", 1], ["delivered", "completed", 1],
+    ]);
+    assert.equal(settled.receipts.length, 3);
+    assert.equal(settled.sends, 3);
+    assert.equal(settled.transportSends, 0);
+    assert.equal(await post([accepted!, { ...failed, status: "failed" }, uncertain!]), 200);
+    assert.equal(await post([{ ...uncertain, status: "read" }]), 200);
+    assert.deepEqual(await snapshot(), settled);
+    t.diagnostic("Three mock sends settled over the signed WhatsApp endpoint. Unsigned, swapped and replayed statuses caused no writes or sends.");
+  } finally {
+    if (server) await new Promise<void>((resolve, reject) => server!.close((error) => error ? reject(error) : resolve()));
+    await db.close();
+  }
+});
 
 test("message enqueue uses the verified recipient, approved template, opt-in, budget and durable operation", async () => {
   const db = openTestDatabase();
@@ -549,7 +693,7 @@ test("scheduled actions and document reminders send through the same consented q
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('notice-v1', 'notice', 1, 'Notice', '{"automation_runs":2}')`);
     const billing = createNeoWorkspaceBilling(db);
-    await billing.change({ ...actor, operationId: "activate", transition: {
+    await confirmTestBillingChange(billing, { ...actor, operationId: "activate", transition: {
       kind: "activate", planVersionId: "notice-v1",
       period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
     } });
@@ -564,7 +708,9 @@ test("scheduled actions and document reminders send through the same consented q
     };
     await submit(instance.id, false);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "delivery_unavailable" });
-    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, []);
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, [
+      { metric: "team_seats", units: "1", evidenceCount: 1 },
+    ]);
     await submit(instance.id);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "handed_off" });
 
@@ -596,8 +742,10 @@ test("scheduled actions and document reminders send through the same consented q
     await submit(instance.id);
     assert.deepEqual((await runDurableWorkerOnce(db, handlers)).outbox?.response, { outcome: "billing_limit_reached" });
     assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
-    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage,
-      [{ metric: "automation_runs", units: "2", evidenceCount: 2 }]);
+    assert.deepEqual((await billing.readStatement(workspace.id, owner.id))?.usage, [
+      { metric: "automation_runs", units: "2", evidenceCount: 2 },
+      { metric: "team_seats", units: "1", evidenceCount: 1 },
+    ]);
   } finally {
     await db.close();
   }
