@@ -192,7 +192,8 @@ test("generated documents on PostgreSQL", async (t) => {
       const tokenInput = { ...actor, scopeType: "generated_document_version", scopeRef: issued.versionId,
         capabilities: ["document.download_own"], expiresAt: expiresAt(), maxUses: 1 } as const;
       const unboundGrant = await issueNeoPublicAccessToken(db, tokenInput);
-      const otherScopeGrant = await issueNeoPublicAccessToken(db, { ...tokenInput, scopeType: "programme" });
+      await assert.rejects(issueNeoPublicAccessToken(db, { ...tokenInput, scopeType: "programme" }), { code: "not_found" });
+      const otherScopeGrant = await issueNeoPublicAccessToken(db, { ...tokenInput, scopeType: "programme", scopeRef: instanceId });
       await assert.rejects(issueNeoPublicAccessToken(db, { ...tokenInput, scopeType: "document_request" }), { code: "not_found" });
       await assert.rejects(issueNeoPublicAccessToken(db, { ...tokenInput, ...outsider }), { code: "not_found" });
       await assert.rejects(issueNeoPublicAccessToken(db, { ...tokenInput, capabilities: ["document.upload"] }), { code: "invalid_payload" });

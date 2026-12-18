@@ -14,7 +14,7 @@ import {
 } from "./programme-runtime";
 import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess, startWithNeoPublicProgrammeAccess, submitWithNeoPublicFormAccess } from "./public-access";
-import { resolveNeoCoreTenantContext } from "./tenant-isolation";
+import { resolveNeoProgrammeTenantContext } from "./tenant-isolation";
 
 type Programme = { workspaceId: string; instanceId: string };
 type DraftRef = Programme & { submissionId: string };
@@ -39,8 +39,10 @@ export class NeoFormDraftError extends Error {
 }
 
 export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, input: Programme & { formKey: string; linkedRecordId?: string }) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     const instance = await lockOpenInstance(tx, input);
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: context.workspaceId, versionId: instance.version_id });
     const form = projectNeoForm(compiled.definition, input.formKey);
@@ -134,8 +136,10 @@ export async function recoverNeoFormDraft(
 }
 
 export async function saveNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftUpdate, lookupUploads?: NeoFormUploadLookup) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
     if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
@@ -236,8 +240,10 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
 type DraftSubmission = DraftRef & { expectedRevision: number };
 
 export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftSubmission, lookupUploads?: NeoFormUploadLookup) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
     if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
