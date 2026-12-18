@@ -7,6 +7,7 @@ import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoApplicationCreationResponse } from "./neo-application-creation";
+import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
@@ -539,6 +540,16 @@ export async function webResponseForRequest(
       return await neoApplicationCreationResponse(db, env, {
         workspaceId: parts[2]!, method, step: parts[4], body: textBody, cookie: request?.cookie, contentType: request?.contentType,
       }, request?.neoApplicationCreationPlanner);
+    }
+    if (parts[1] === "programmes" && parts[3] === "definitions" && (
+      method === "GET" ? parts.length === 6 && (parts[5] === "edit" || parts[5] === "payments")
+        : parts.length === 7 && parts[5] === "edit"
+    )) {
+      return await neoApplicationEditingResponse(db, env.AUTH_SESSION_SECRET, {
+        workspaceId: parts[2]!, definitionId: parts[4]!, method, step: parts[6], versionId: url.searchParams.get("version") ?? undefined,
+        report: parts[5] === "payments", offset: url.searchParams.get("offset") ?? undefined,
+        body: textBody, cookie: request?.cookie, contentType: request?.contentType,
+      });
     }
     if (parts[1] === "programmes") return await neoProgrammePageResponse(db, method, parts, url.searchParams, request?.cookie, env.AUTH_SESSION_SECRET);
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);

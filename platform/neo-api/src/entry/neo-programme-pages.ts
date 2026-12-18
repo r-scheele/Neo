@@ -9,6 +9,10 @@ import type { WebResponse } from "./web";
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
 
+export function neoApplicationDefinitionHref(workspaceId: string, definitionId: string) {
+  return `/seller/programmes/${encodeURIComponent(workspaceId)}/definitions/${encodeURIComponent(definitionId)}`;
+}
+
 export async function neoProgrammePageResponse(
   db: AppDatabase, method: string, parts: string[], search: URLSearchParams, cookie: string | undefined, secret: string | undefined,
 ): Promise<WebResponse> {
@@ -48,8 +52,11 @@ export async function neoProgrammePageResponse(
     const page = isPreview
       ? await previewNeoGeneratedPage(db, { ...params, definitionId: parts[4]! })
       : await loadNeoGeneratedPage(db, { ...params, instanceId: parts[3]! });
+    const reportHref = seller && page.paymentReportDefinitionId
+      ? `${neoApplicationDefinitionHref(actor.workspaceId, page.paymentReportDefinitionId)}/payments`
+      : undefined;
     const reporting = isPreview ? "" : `<nav><a href="/${parts[0]}/reports/${encodeURIComponent(actor.workspaceId)}">Programme reports</a></nav>`;
-    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey) + reporting, page.title);
+    return programmeHtmlResponse(200, renderNeoGeneratedPage(page, base, pageKey, reportHref) + reporting, page.title);
   } catch (error) {
     const expected = error instanceof NeoGeneratedPageError || error instanceof NeoApplicationLifecycleError || error instanceof NeoTenantIsolationError;
     if (!expected) throw error;
@@ -117,7 +124,7 @@ async function applicantDocumentsResponse(
   }
 }
 
-export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string): string {
+export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key: string, reportHref?: string): string {
   const pageHref = `${base}/${encodeURIComponent(key)}`;
   const components = page.components.map(({ title, type, content }) => {
     let body: string;
@@ -202,6 +209,7 @@ export function renderNeoGeneratedPage(page: NeoGeneratedPage, base: string, key
   const applicantDocuments = !page.preview && page.components.some(({ type }) => type === "upload")
     ? `<nav aria-label="Documents"><a href="${escapeHtml(`${base}/${APPLICANT_DOCUMENTS_PATH}`)}">Applicant documents</a></nav>` : "";
   return `<header><p>${escapeHtml(page.name)}${page.preview ? " · Preview" : ""}</p><h1>${escapeHtml(page.title)}</h1>
+    ${reportHref ? `<p><a href="${escapeHtml(reportHref)}">Incomplete payments</a></p>` : ""}
     ${page.description ? `<p>${escapeHtml(page.description)}</p>` : ""}${applicantDocuments}</header>${components}`;
 }
 
