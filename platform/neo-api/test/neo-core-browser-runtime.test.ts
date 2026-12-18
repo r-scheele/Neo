@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { createNeoBrowserFixtureRuntime, type NeoBrowserFixtureAdapter } from "../src/neo-core/browser-runtime";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
 import { listNeoWorkspaceAuditEvents, verifyNeoWorkspaceAuditChain } from "../src/neo-core/workspace-audit";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -60,6 +61,27 @@ test("browser fixture controls, durable checkpoints and verification", async (t)
     await assert.rejects(service.start({ workspaceId: foreign.id, actorUserId: other.id }, request("refused")), { code: "forbidden" });
     const production = createNeoBrowserFixtureRuntime(db, { ...cfg, fixture: { ...fixture, workspaceId: live.id } });
     await assert.rejects(production.start({ ...actor, workspaceId: live.id }, request("refused")), { code: "forbidden" });
+    assert.equal(calls.length, 0);
+  });
+
+  await t.test("an administrator member of the same workspace cannot start or control the owner's run", async () => {
+    const admin = await createUser(db, { phoneNumber: "+2348017100003", name: "Fixture Administrator" });
+    const invitation = await createNeoWorkspaceInvitation(db, {
+      ...actor, invitedPhoneNumber: "+2348017100003", roleKey: "administrator",
+      now: now().toISOString(), expiresAt: new Date(time + 3_600_000).toISOString(),
+    });
+    await acceptNeoWorkspaceInvitation(db, { actorUserId: admin.id, token: invitation.token, now: now().toISOString() });
+    const member = { actorUserId: admin.id, workspaceId: workspace.id };
+    const run = await begin("owner-only");
+    await assert.rejects(service.start(member, request("member-own")), { code: "forbidden" });
+    await assert.rejects(service.get(member, run.id), { code: "forbidden" });
+    await assert.rejects(service.preview(member, run.id, "session-M"), { code: "forbidden" });
+    await assert.rejects(service.takeover(member, run.id), { code: "forbidden" });
+    await assert.rejects(service.handback(member, run.id), { code: "forbidden" });
+    await assert.rejects(service.stop(member, run.id), { code: "forbidden" });
+    assert.equal((await service.get(actor, run.id)).status, "queued");
+    await service.stop(actor, run.id);
+    await tick();
     assert.equal(calls.length, 0);
   });
 
