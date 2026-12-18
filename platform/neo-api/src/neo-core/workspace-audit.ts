@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { insertAuditLogAsync } from "../shared/audit";
 import { createSortableId } from "../shared/domain";
+import { NEO_APPLICATION_LIFECYCLE_ACTIONS } from "./application-lifecycle";
+import { NEO_MEMBERSHIP_ACTIONS, NEO_WORKSPACE_PERMISSIONS, type NeoWorkspacePermission } from "./membership";
 import {
   NeoTenantIsolationError,
   resolveNeoCoreTenantContext,
@@ -114,6 +116,70 @@ export async function listNeoWorkspaceAuditEvents(db: AppDatabase, input: {
     [context.workspaceId, limit],
   );
   return rows.map(mapAuditRow);
+}
+
+export async function listNeoWorkspaceChangeHistory(db: AppDatabase, input: {
+  actorUserId: string; workspaceId: string; before?: number;
+}) {
+  assertKnownKeys(input, new Set(["actorUserId", "workspaceId", "before"]), "Workspace change history");
+  const context = await requireAuditReadContext(db, input.actorUserId, input.workspaceId);
+  if (!context.authorization.owner) throw new NeoWorkspaceAuditError("forbidden", "Access denied.");
+  if (input.before !== undefined && (!Number.isSafeInteger(input.before) || input.before < 1)) {
+    throw new NeoWorkspaceAuditError("invalid_input", "Invalid history cursor.");
+  }
+  const actions = NEO_MEMBERSHIP_ACTIONS;
+  const versionPublished = NEO_APPLICATION_LIFECYCLE_ACTIONS.versionPublished;
+  const labels: Record<string, string> = {
+    [actions.roleCreated]: "Role created",
+    [actions.roleUpdated]: "Role updated",
+    [actions.invitationCreated]: "Invitation created",
+    [actions.invitationAccepted]: "Invitation accepted",
+    [actions.invitationRevoked]: "Invitation revoked",
+    [actions.memberAdded]: "Member added",
+    [actions.memberRoleChanged]: "Member access changed",
+    [actions.memberSuspended]: "Member suspended",
+    [actions.memberReactivated]: "Member reactivated",
+    [actions.memberRevoked]: "Member access revoked",
+    [versionPublished]: "Application version published",
+  };
+  const rows = await db.query<Pick<AuditRow, "action" | "metadata_json" | "created_at" | "sequence_number">>(
+    `SELECT action, metadata_json, created_at, sequence_number FROM neo_workspace_audit_events
+     WHERE workspace_id = $1 AND action = ANY($2::text[])
+       AND ($3::bigint IS NULL OR sequence_number < $3)
+     ORDER BY sequence_number DESC LIMIT 51`,
+    [context.workspaceId, Object.keys(labels), input.before ?? null],
+  );
+  return {
+    entries: rows.slice(0, 50).map((row) => {
+      const metadata = parseMetadata(row.metadata_json);
+      const before = auditSnapshot(metadata.before);
+      const after = auditSnapshot(metadata.after);
+      const isVersion = row.action === versionPublished;
+      const isRoleEdit = row.action === actions.roleCreated || row.action === actions.roleUpdated;
+      const version = after?.versionNumber;
+      const key = after?.key ?? after?.roleKey;
+      const previousRole = before?.roleKey;
+      const permissions = (snapshot: Record<string, unknown> | undefined) =>
+        Array.isArray(snapshot?.permissions) ? snapshot.permissions.filter((value: unknown): value is NeoWorkspacePermission =>
+          typeof value === "string" && NEO_WORKSPACE_PERMISSIONS.includes(value as NeoWorkspacePermission)) : undefined;
+      return {
+        sequence: row.sequence_number,
+        date: row.created_at,
+        label: labels[row.action]!,
+        key: typeof key === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(key) ? key : undefined,
+        previousRole: row.action === actions.memberRoleChanged && typeof previousRole === "string"
+          && /^[a-z][a-z0-9_-]{0,63}$/.test(previousRole) ? previousRole : undefined,
+        version: isVersion && typeof version === "number" && Number.isSafeInteger(version) && version > 0 ? version : undefined,
+        previousPermissions: isRoleEdit ? permissions(before) : undefined,
+        permissions: isRoleEdit ? permissions(after) : undefined,
+      };
+    }),
+    olderThan: rows.length > 50 ? rows[49]!.sequence_number : undefined,
+  };
+}
+
+function auditSnapshot(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 export async function verifyNeoWorkspaceAuditChain(db: AppDatabase, input: { actorUserId: string; workspaceId: string }): Promise<{ valid: boolean; count: number; brokenAt?: string; lastDigest?: string }> {
