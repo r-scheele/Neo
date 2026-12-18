@@ -81,6 +81,37 @@ The abbreviated example is not recordable: the evidence file must contain every 
 
 The payment drill follows the providers' documented asynchronous model: verify signed webhook origin, accept duplicates safely, and use provider status queries for pending or missed events. Paystack documents signed webhooks and polling, plus asynchronous refund states; Flutterwave likewise requires signed webhooks and recommends polling as a backup. Sendbox documents authenticated shipment-list reads and a separate quote endpoint; a quote returns courier rates and does not create a shipment. The MinIO drill uses the SDK's bucket-existence, put/get/stat/remove operations. See the [Paystack webhook guide](https://paystack.com/docs/payments/webhooks/), [Paystack refund guide](https://paystack.com/docs/payments/refunds/), [Flutterwave webhook guide](https://developer.flutterwave.com/docs/webhooks), [Sendbox quote guide](https://docs.sendbox.co/shipping/request-shipping-quotes), and [MinIO JavaScript SDK reference](https://docs.min.io/aistor/developers/sdk/javascript/api/).
 
+## Future Neo Core live connection adapters
+
+The [Neo Core connection framework](../platform/neo-api/src/neo-core/external-connections.ts)
+supports fixtures bound to one workspace and provider target in local and test environments.
+It has no live adapter, HTTP connection endpoint, or worker registration. Each future live
+adapter needs its own certification issue before it can be enabled. Link that issue from the
+adapter PR and record the operations owner, approved canary and cleanup plan, exact
+deployment environment, capability, provider and account/target label, adapter version,
+credential rotation label, and deployed callback URL.
+
+Attach dated, redacted results for the applicable checks in the drill matrix. Include workspace
+and scope isolation, credential rotation and revocation, signature and replay rejection,
+idempotency, timeout/retry, reconciliation, recovery and rollback. Link the immutable
+certification record for that exact target. Use safe references and counts in the issue and
+keep credential material in the secret store. The adapter must fail closed if certification
+is absent, failed, expired, revoked, or bound to a different target. Keep the refusal test
+with the framework and exercise the real connection entry point with a fixture. Passing
+fixture tests alone does not enable a live adapter.
+
+The [connection framework tests](../platform/neo-api/test/neo-core-external-connections.test.ts)
+check these boundaries with synthetic credentials and guard against new source consumers
+that would need coverage:
+
+| Path | Credential boundary checked by the tests |
+| --- | --- |
+| Connection entry points | Connect, reauthorize, inspect and list return connection metadata. Enqueue, dispatch, webhook and revoke return command or receipt status, or no body. Refusals contain no credential material. |
+| Logs, provider health and workspace audit | Captured console and HTTP logs, the provider health response, and persisted connection audit events omit the synthetic credentials, sealed envelope and credential digests. The fixture produces no provider metrics. |
+| Public registration and operator UI | The public registration form projects the published form. The operator programme reports and insights read scoped programme facts. These surfaces have no connection credential input. |
+| Exports | The workspace snapshot reads workspace, membership and audit metadata. The programme CSV reads scoped report rows. Neither reads the connection credential store. |
+| Model and planner input | A test selector captures the inputs to Programme insights. It receives fact IDs, kinds, confidence and counts. The connection framework has no model calls or registered planner consumer. |
+
 ## Evidence-only provider canary runner
 
 The non-default canary runner supports `whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, and `object_storage`. It writes a mode-0600 evidence file, hashes provider references and object keys, redacts secret-bearing fields, never opens the Neo database, never records certification, and never enables a capability. Before any provider call it requires an explicit non-local `PROVIDER_CERTIFICATION_ENVIRONMENT` and the capability's explicit non-secret `*_CREDENTIAL_VERSION`; implicit `local`, test/development labels, missing versions, and `unversioned` targets are rejected. Meta, payment, and courier probes use safe account/list reads, an invalid-credential probe, a bounded timeout probe, and a recovery read. MinIO validates the existing bucket with current/invalid/current credentials but leaves timeout evidence for operator review because the SDK bucket-read contract is not cancellable.
