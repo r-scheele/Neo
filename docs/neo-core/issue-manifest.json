@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-16T07:54:11.137248Z",
+  "generatedAt": "2026-12-18T15:30:00Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -245,9 +245,9 @@
       "title": "Adopt and reconcile Neo engineering execution workflow, spec templates, and multi-agent worktree isolation rules",
       "parentEpic": 84,
       "milestone": "M0 — Unified Neo and Engineering Foundation",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "ready",
+      "status": "complete",
       "labels": [
         "documentation",
         "operations",
@@ -1837,7 +1837,7 @@
         "F4 low non-blocking: now test seam undocumented"
       ],
       "externalBlockers": [],
-      "nextAction": "Integrated via PR #179; issue closed with review evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-135",
@@ -1888,7 +1888,7 @@
         "F5 low: minor DRY/N+1 maintainability notes"
       ],
       "externalBlockers": [],
-      "nextAction": "Integrated via PR #180 (merge commit f0c5fd6); issue closed with review evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-136",
@@ -1938,7 +1938,7 @@
         "F5-S5/F6/F7 low: concurrent double-enqueue inherited queue gap, Map/Set/Date JSON-only overclaim, provenance linkage note"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #181 CI and merge to programme/neo-core; issue closed after integration."
+      "nextAction": null
     },
     {
       "programmeId": "NC-137",
@@ -1987,7 +1987,7 @@
         "F6 low: resolve does not re-check archived workspace"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #182 CI (stacked on #181) and merge to programme/neo-core; close issue with evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-138",
@@ -2040,7 +2040,7 @@
         "N3 low: AGENTS/ADR/plan doc understatements"
       ],
       "externalBlockers": [],
-      "nextAction": "PR #183 CI and merge to programme/neo-core; close issue with evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-139",
@@ -2236,9 +2236,9 @@
       "title": "[M3] Implement generic workflow and approval engine",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2268,7 +2268,7 @@
       ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Implement and verify the approval engine in the isolated worktree."
+      "nextAction": null
     },
     {
       "programmeId": "NC-144",
@@ -2277,9 +2277,9 @@
       "title": "[M3] Build dynamic forms engine and conversational form editing",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -2315,9 +2315,9 @@
       "title": "[M3] Implement controlled component registry and generated interfaces",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2354,9 +2354,9 @@
       "title": "[M3] Implement durable scheduled actions, reminders and automation runtime",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -2391,9 +2391,9 @@
       "title": "[M3] Implement public registration pages and customer status portals",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2431,7 +2431,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -2444,11 +2444,11 @@
         137,
         141
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0148-document-acceptance",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/236",
       "acceptanceCriteria": [
         "Document checklist and statuses appear for football/academy/education-consultant definitions from configuration.",
         "Upload access is restricted to bound owner/authorized reviewer/workspace; cross-submission/tenant access fails.",
@@ -2458,7 +2458,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #236 into programme/neo-core."
     },
     {
       "programmeId": "NC-149",
@@ -2467,9 +2467,9 @@
       "title": "[M3] Implement programme payment management with verified provider evidence and instalments",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2507,9 +2507,9 @@
       "title": "[M6] Implement natural-language application creation with deterministic preview and publish",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -2548,9 +2548,9 @@
       "title": "[M6] Implement conversational application editing with version preservation and safe migration",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -2588,7 +2588,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -2602,11 +2602,11 @@
         145,
         150
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0152-permission-acceptance",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/235",
       "acceptanceCriteria": [
         "A single cross-surface permission matrix passes for owner/admin/reviewer/coordinator/participant across WhatsApp/web/API/worker.",
         "No surface trusts client/model-supplied role/tenant/owner identifiers.",
@@ -2616,7 +2616,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #235 into programme/neo-core."
     },
     {
       "programmeId": "NC-153",
@@ -2627,7 +2627,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "evaluation",
@@ -2651,11 +2651,11 @@
         148,
         149
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0153-football-followups",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/233",
       "acceptanceCriteria": [
         "End-to-end test drives the complete organiser and team journey through supported channels/surfaces on PostgreSQL 17, with restart recovery and concurrent submission capacity protection.",
         "Accepted teams ≤32, registered players ≤576 (32×18), maximum registration fees ₦3,200,000 derivable from records before refunds/fees.",
@@ -2666,7 +2666,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #233 into programme/neo-core."
     },
     {
       "programmeId": "NC-154",
@@ -2677,7 +2677,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "evaluation",
@@ -2691,11 +2691,11 @@
         149,
         153
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0154-training-academy",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/228",
       "acceptanceCriteria": [
         "Academy programme generated on the same engine: form reuse, application-specific validation, document requirements, three-instalment payment plan, outstanding balances, verified provider evidence, reminders, student IDs and administrative reporting.",
         "Maximum expected registration fees ₦30,000,000 derivable from records.",
@@ -2706,7 +2706,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #228 into programme/neo-core."
     },
     {
       "programmeId": "NC-155",
@@ -2715,9 +2715,9 @@
       "title": "[M7] Deliver education-consultant document collection acceptance scenario",
       "parentEpic": 131,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -2757,7 +2757,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "evaluation",
@@ -2773,11 +2773,11 @@
         148,
         149
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/docs-0156-travel-followups",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/240",
       "acceptanceCriteria": [
         "A travel programme can be configured and run on the same application engine with traveller/booking/payment/document relationships and tenant isolation.",
         "Verified sandbox payment, document checklist, approval/status flow and reminders work end to end.",
@@ -2787,7 +2787,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #240 into programme/neo-core."
     },
     {
       "programmeId": "NC-157",
@@ -2836,7 +2836,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -2849,11 +2849,11 @@
         134,
         136
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0158-messaging-callbacks",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/239",
       "acceptanceCriteria": [
         "Messaging jobs are idempotent, tenant scoped, consent/opt-out checked and durable across restart.",
         "Delivery status maps provider evidence; failed/retried messages are auditable and bounded.",
@@ -2863,7 +2863,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #239 into programme/neo-core."
     },
     {
       "programmeId": "NC-159",
@@ -2874,7 +2874,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "migration",
@@ -2886,11 +2886,11 @@
         136,
         146
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0159-booking-acceptance",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/237",
       "acceptanceCriteria": [
         "Availability and slot generation respect timezone, duration, buffers, capacity and blackout dates.",
         "Concurrent booking of one slot yields exactly one booking; duplicate requests are idempotent.",
@@ -2900,7 +2900,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #237 into programme/neo-core."
     },
     {
       "programmeId": "NC-160",
@@ -2909,9 +2909,9 @@
       "title": "[M7] Build reporting, scheduled reports and export capability",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2947,9 +2947,9 @@
       "title": "[M7] Build document generation capability for receipts, invoices, certificates and letters",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2984,9 +2984,9 @@
       "title": "[M7] Build communication campaigns and consented broadcasts capability",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P2",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -3024,7 +3024,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -3037,11 +3037,11 @@
         134,
         135
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0163-verification-privacy",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/242",
       "acceptanceCriteria": [
         "Verification state is derived only from provider/authorized evidence, never customer claims/screenshots.",
         "Sensitive identifiers are redacted/encrypted per policy and purged where required; tests prove no leakage in logs/prompts.",
@@ -3051,7 +3051,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #242 into programme/neo-core."
     },
     {
       "programmeId": "NC-164",
@@ -3062,7 +3062,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -3076,11 +3076,11 @@
         136,
         158
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0164-connection-acceptance",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/241",
       "acceptanceCriteria": [
         "A workspace can connect/disconnect a mock provider with encrypted credentials, verified webhook and audit trail; revocation fails closed.",
         "Commands are idempotent/reconciled; duplicate/late/unknown callbacks cannot corrupt records.",
@@ -3090,7 +3090,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #241 into programme/neo-core."
     },
     {
       "programmeId": "NC-165",
@@ -3101,7 +3101,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "evaluation",
@@ -3113,11 +3113,11 @@
         142,
         160
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0165-insight-planner",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/238",
       "acceptanceCriteria": [
         "Detectors produce reproducible results from test fixtures and match exact source records.",
         "AI explanations cite computed outputs only and refuse when data is insufficient/unauthorized.",
@@ -3127,7 +3127,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #238 into programme/neo-core."
     },
     {
       "programmeId": "NC-166",
@@ -3176,7 +3176,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -3190,11 +3190,11 @@
         136,
         139
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0167-security-baseline",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/231",
       "acceptanceCriteria": [
         "Security/privacy/reliability test matrix passes on PostgreSQL 17 with negative cases.",
         "No high/critical dependency advisory on production paths; no secrets in config/output.",
@@ -3204,7 +3204,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #231 into programme/neo-core."
     },
     {
       "programmeId": "NC-168",
@@ -3292,7 +3292,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "evaluation",
@@ -3304,11 +3304,11 @@
         145,
         147
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0170-localisation-low-bandwidth",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/234",
       "acceptanceCriteria": [
         "Accessibility checks and responsive tests pass for generated registration/dashboard components; no horizontal overflow at 390px.",
         "Locale/timezone formatting and translated copy work through configuration without code changes.",
@@ -3318,7 +3318,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #234 into programme/neo-core."
     },
     {
       "programmeId": "NC-171",
@@ -3329,7 +3329,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -3343,11 +3343,11 @@
         136,
         167
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0171-browser-runtime",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/230",
       "acceptanceCriteria": [
         "Authorised test task completes end to end with verification evidence and cost/step limits enforced.",
         "Unauthorised navigation, credential escalation, external side effects without confirmation and runaway execution fail closed.",
@@ -3357,7 +3357,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #230 into programme/neo-core."
     },
     {
       "programmeId": "NC-172",
@@ -3401,7 +3401,7 @@
         "F3 low non-blocking: Hermes inspected commit no longer retrievable upstream; disclosed"
       ],
       "externalBlockers": [],
-      "nextAction": "Integrated via PR #178; issue closed with review evidence."
+      "nextAction": null
     },
     {
       "programmeId": "NC-173",
@@ -3438,7 +3438,7 @@
       ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Research record integrated via PR #178; issue closed."
+      "nextAction": null
     },
     {
       "programmeId": "NC-174",
@@ -3486,7 +3486,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -3498,11 +3498,11 @@
         98,
         102
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0175-cost-budgets",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/227",
       "acceptanceCriteria": [
         "A turn/goal cannot exceed configured token/cost limits; over-budget work fails closed or takes the approved fallback while preserving safe state.",
         "Budget decisions are deterministic and recorded with model/provider/attempt evidence.",
@@ -3512,7 +3512,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #227 into programme/neo-core."
     },
     {
       "programmeId": "NC-176",
@@ -3523,7 +3523,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P1",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "infrastructure",
@@ -3534,11 +3534,11 @@
       "dependencies": [
         94
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0176-procedure-registry",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/229",
       "acceptanceCriteria": [
         "A procedure compiles into a registered dependency graph only if every referenced tool/policy/confirmation contract exists and is allowed for the domain.",
         "Unknown tools, cycles, missing confirmations, cross-domain tools or unauthorized procedures fail closed.",
@@ -3548,7 +3548,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #229 into programme/neo-core."
     },
     {
       "programmeId": "NC-177",
@@ -3559,7 +3559,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "security",
@@ -3571,11 +3571,11 @@
         94,
         105
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0177-profile-memory",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
       "implementationCommit": null,
-      "pullRequest": null,
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/232",
       "acceptanceCriteria": [
         "Memory is stored/used only with recorded consent and purpose; opt-out/deletion removes or pseudonymizes it across reads, prompts and derived caches.",
         "User corrections supersede prior values and preserve audit provenance; cross-workspace/participant access fails closed.",
@@ -3585,7 +3585,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Independent review, repair and integration of PR #232 into programme/neo-core."
     }
   ]
 }

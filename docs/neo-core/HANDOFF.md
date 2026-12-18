@@ -7,68 +7,83 @@ programme IDs to real issue URLs, dependencies, status and evidence.
 ## Current checkpoint (round 05, 2026-12-18)
 
 - **Programme master:** [#128](https://github.com/r-scheele/Neo/issues/128)
-- **Programme integration branch:** `programme/neo-core` at `daca5e2`. Target every issue PR
-  at it. Do **not** push programme work to `main`: a `main` push triggers the protected
+- **Programme integration branch:** `programme/neo-core`. Target every issue PR at this
+  programme integration branch.
+  Do **not** push programme work to `main`: a `main` push triggers the protected
   production auto-deploy workflow. Final integration to `main` remains a reviewable PR only.
-- **Merged into the programme branch:** #129, #134–#146, #172, #173 (closed) and implementation
-  PRs for #147–#152, #155, #156, #158–#166, plus partial PRs for #167 (#190, #204) and #170 (#214).
-  Issues merged into a non-default branch do not auto-close. A read-only acceptance audit is
-  deciding which of them are complete (see "Round 05 agents" below).
-- **Open PR:** [#224](https://github.com/r-scheele/Neo/pull/224) for #153. It contains the
-  football scenario hardening, the merge with `programme/neo-core` and the organiser review
-  pages. Round-2 review: the security specialist passed it; the senior reviewer is waiting on
-  a full-suite result for this exact candidate.
-- **Coordinator records:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05/`
-  (`allocations.json`, `COMMON-BRIEF.md`, per-issue evidence).
+- **Merged in round 05:** [#226](https://github.com/r-scheele/Neo/pull/226) (#174 context
+  consolidation, part) and [#224](https://github.com/r-scheele/Neo/pull/224) (#153 football
+  scenario and organiser review pages). Issues merged into a non-default branch do not
+  auto-close; the round-05 acceptance audit closed #147, #149–#151, #155 and #160–#162 and
+  recorded the remaining gaps on the other merged issues.
+- **Coordinator records:** `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05`
+  holds `allocations.json`, `COMMON-BRIEF.md`, `REVIEW-BRIEF.md` and per-issue evidence,
+  reviews and repairs. Agents run in isolated, disposable worktrees, so this coordinator
+  directory is the recorded worktree for every in-progress issue in
+  [issue-manifest.json](issue-manifest.json).
 
-### Round 05 agents (one issue each, isolated worktree and database)
+### Active issue PRs
 
-| Issue | Branch | Base | Migration | Test DB |
-| --- | --- | --- | --- | --- |
-| #154 training academy reuse | `ab/feat-0154-training-academy` | #224 branch | 150 | `neo_test_0154_r5` |
-| #153 follow-ups (late payments, status filter, roster export, WhatsApp flow) | `ab/feat-0153-football-followups` | #224 branch | 152 | `neo_test_0153_r5` |
-| #167 security baseline gaps | `ab/feat-0167-security-baseline` | programme | 151 | `neo_test_0167_r5` |
-| #170 localisation and low bandwidth | `ab/feat-0170-localisation-low-bandwidth` | programme | 154 | `neo_test_0170_r5` |
-| #171 isolated browser runtime | `ab/feat-0171-browser-runtime` | programme | 159 | `neo_test_0171_r5` |
-| #174 context consolidation | `ab/feat-0174-context-consolidation` | programme | 155 | `neo_test_0174_r5` |
-| #175 model cost budgets | `ab/feat-0175-cost-budgets` | programme | 156 | `neo_test_0175_r5` |
-| #176 procedure registry | `ab/feat-0176-procedure-registry` | programme | 157 | `neo_test_0176_r5` |
-| #177 consented profile memory | `ab/feat-0177-profile-memory` | programme | 158 | `neo_test_0177_r5` |
-| Acceptance audit of merged-but-open issues | read-only | programme | — | — |
+Each PR has had, or is waiting on, a fresh-context independent review scored against the
+programme gate (weighted 9.0 or higher, no open must-fix). Merge only with green CI on the
+exact head.
 
-Migration numbers 150–159 are reserved for these agents. The next free number is 160.
+| Issue | Branch | PR |
+| --- | --- | --- |
+| #148 document acceptance | `ab/feat-0148-document-acceptance` | #236 |
+| #152 scoped permissions and owner history | `ab/feat-0152-permission-acceptance` | #235 |
+| #153 football follow-ups (payment closure) | `ab/feat-0153-football-followups` | #233 |
+| #154 training academy reuse | `ab/feat-0154-training-academy` | #228 |
+| #156 travel follow-ups (docs) | `ab/docs-0156-travel-followups` | #240 |
+| #158 messaging delivery receipts | `ab/feat-0158-messaging-callbacks` | #239 |
+| #159 booking acceptance | `ab/feat-0159-booking-acceptance` | #237 |
+| #163 verification privacy over HTTP | `ab/feat-0163-verification-privacy` | #242 |
+| #164 connection credential boundaries | `ab/feat-0164-connection-acceptance` | #241 |
+| #165 insight planner wiring | `ab/feat-0165-insight-planner` | #238 |
+| #167 security baseline | `ab/feat-0167-security-baseline` | #231 |
+| #170 localisation and low bandwidth | `ab/feat-0170-localisation-low-bandwidth` | #234 |
+| #171 isolated browser runtime | `ab/feat-0171-browser-runtime` | #230 |
+| #175 model cost budgets | `ab/feat-0175-cost-budgets` | #227 |
+| #176 procedure registry | `ab/feat-0176-procedure-registry` | #229 |
+| #177 consented profile memory | `ab/feat-0177-profile-memory` | #232 |
+
+Migrations 150–169 are reserved by these PRs and their repairs (see `allocations.json`).
+The next free number is 170.
 
 ## Resume steps
 
 1. Read [CURRENT-STATUS.md](CURRENT-STATUS.md) and the round-05 `allocations.json`.
 2. Reconcile GitHub with `gh issue list --state open --limit 200` and
    `gh pr list --base programme/neo-core`. Do not recreate existing issues or branches.
-3. For each round-05 branch, check whether its PR exists. Recover the branch and evidence
-   before reassigning the issue.
-4. Integration order: #224 (#153) → #154 and the #153 follow-ups → the others, in any order
-   once each has independent review and green CI. Update each PR against the current
-   programme branch and reverify before merging.
-5. After #154: #168 (evaluation harness over #153–#156), #169 (templates), then #157
-   (commercial validation; the customer-facing part is external).
+3. For each active PR, read its latest review in the coordinator directory. Repair any
+   must-fix finding, then request a fresh review. When a merge conflicts, merge
+   `programme/neo-core` into the branch (never force-push), keep both sides and re-run the
+   focused tests before pushing.
+4. Merge each PR once its review passes and CI is green on the exact head. #228 (#154)
+   unblocks #168 (evaluation harness) and #169 (templates); #157 needs #153, #154 and
+   external customers. #166 (quotas) follows #227. The rest of #174 (automatic WhatsApp
+   compaction) needs workspace-bound Commerce sessions and is a design-first item.
+5. Close an issue only after an evidence-backed acceptance check, because merges into
+   `programme/neo-core` do not auto-close issues.
 
 ## Local environment
 
-Use Node 24 and an isolated PostgreSQL 17 database. Many agents share one container with
-`max_locks_per_transaction=64`: run only focused tests locally and rely on PR CI for the
+Use Node 24 and an isolated PostgreSQL 17 database. Many agents share one container, now set to
+`max_locks_per_transaction=1024`: run only focused tests locally and rely on PR CI for the
 full suite. An `out of shared memory` (53200) failure under concurrency is environmental;
 rerun that file alone.
 
 ```sh
 export PATH=/Users/Abdul/.local/share/mise/installs/node/24.16.0/bin:$PATH
 export npm_config_cache=/tmp/neo-npm-cache
-cd /Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine/platform/neo-api
-export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_0143
+cd <your issue worktree>/platform/neo-api
+export NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_<issue>
 
 # One-time database container if absent:
 # docker run -d --name neo-postgres-core-test --restart unless-stopped \
 #   -e POSTGRES_USER=neo -e POSTGRES_PASSWORD=neo -e POSTGRES_DB=neo_test \
 #   -p 127.0.0.1:5549:5432 postgres:17-alpine
-# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_0143
+# PGPASSWORD=neo createdb -h 127.0.0.1 -p 5549 -U neo neo_test_<issue>
 
 npm run typecheck
 npm run docs:check
@@ -83,8 +98,8 @@ npm audit --omit=dev --audit-level=high
 
 Port `5432` belongs to an unrelated project container on this workstation. Keep the
 Neo test database on port `5549`; never point tests at another project's database,
-a development database or production. The full suite takes roughly 18 minutes; run
-it once at the final gate. Never run live provider commands (`ai:smoke:*`,
+a development database or production. The full suite takes roughly an hour in CI; PR CI is
+the full-suite authority. Never run live provider commands (`ai:smoke:*`,
 `whatsapp:smoke:meta`, `providers:canary`, etc.) without explicit authority.
 
 ## What exists and must be preserved
@@ -109,8 +124,7 @@ deterministic execution; workspace ID is the tenant key for new Neo Core data
 
 ## Next dependency-ready work
 
-See "Round 05 agents" above. Blocked on the round-05 results: #168 and #169 (need #154),
-#157 (needs #153 and #154). The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
+See "Resume steps" above. The full order is in [EXECUTION-ORDER.md](EXECUTION-ORDER.md).
 
 ## Evidence and reporting rules
 
