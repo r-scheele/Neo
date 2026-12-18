@@ -150,7 +150,12 @@ export async function profileMemoryForInsights(db: AppDatabase, actor: ProfileMe
   }
   if (input.summaryLength) context.summaryLength = input.summaryLength;
   // A maximum of three code-owned enum values. No event identifiers, history or raw text.
-  return context;
+  // A fixed key order lets the same memory serialise identically for the selection cache and re-check.
+  const { reportingFocus, summaryLength, reportingRoutine } = context;
+  return {
+    ...(reportingFocus ? { reportingFocus } : {}), ...(summaryLength ? { summaryLength } : {}),
+    ...(reportingRoutine ? { reportingRoutine } : {}),
+  };
 }
 
 async function lockProfileParticipant(db: AppDatabase, userId: string) {

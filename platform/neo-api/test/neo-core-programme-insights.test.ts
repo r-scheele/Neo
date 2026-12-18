@@ -167,6 +167,60 @@ test("cached insight selections are keyed by current memory and respect the brie
   assert.equal((await mock(facts, new AbortController().signal, { summaryLength: "standard" }) as string[]).length, 5);
 });
 
+test("provider insight selection orders by memory, sends only the limit and keeps withdrawal current", async (t) => {
+  const actor = await owner("+2348010177013");
+  const league = await programme(actor, "memory-provider-league", "Provider League");
+  for (let index = 0; index < 3; index++) await application(actor, league.id, "draft", STALE);
+  const approved = await application(actor, league.id, "approved", FEB);
+  await application(actor, league.id, "approved", JAN);
+  await capture([actor.workspaceId, league.id, approved], 700, FEB, false);
+  const remember = async (category: string, value: string) => {
+    const grant = { purpose: PROFILE_MEMORY_PURPOSE, category, action: "grant", event: randomUUID(), revision: null,
+      eventExpiresAt: Date.now() + PROFILE_MEMORY_FORM_MS };
+    await changeProfileMemory(db, actor, grant);
+    const save = { ...grant, action: "save", event: randomUUID(), revision: grant.event, value };
+    await changeProfileMemory(db, actor, save);
+    return () => changeProfileMemory(db, actor, { ...grant, action: "withdraw", event: randomUUID(), revision: save.event });
+  };
+  const withdrawFocus = await remember("profile", "finance");
+  await remember("preference", "brief");
+  await remember("stable_fact", "monthly");
+  const input = request([league.id], ["completion", "revenue"]);
+
+  let reply: unknown = { highlightIds: ["F2"] };
+  const bodies: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+    bodies.push(String(init?.body));
+    return Response.json({ output_text: JSON.stringify(reply) });
+  });
+  const providerEnv = {
+    ...env, PROCESS_ROLE: "web", MOCK_AI_PROVIDER: false, OPENAI_API_KEY: "mock-insights-key",
+    AI_DRAFT_BASE_URL: "https://planner.example.test", AI_DRAFT_MODEL: "test-insight-model",
+  } as RuntimeEnv;
+  const selected = await readNeoProgrammeInsights(db, actor, input, { now: NOW, selectHighlights: createNeoInsightSelectorFromEnv(providerEnv) });
+  assert.deepEqual(selected.facts.map(({ id, kind }) => [id, kind]), [
+    ["F1", "stale_drafts"], ["F2", "payment_evidence_gaps"], ["F3", "balance_coverage"], ["F4", "outstanding_balance"], ["F5", "monthly_comparison"],
+  ]);
+  assert.deepEqual(selected.explanation, { status: "grounded", method: "ai_selected", highlights: ["F2"] });
+  assert.equal(bodies.length, 1);
+  const [system, user] = JSON.parse(bodies[0]!).input as { content: string }[];
+  assert.match(system!.content, /^Select up to 3 highlights /);
+  // Finance focus first, then the monthly routine. Saved preferences themselves never leave the server.
+  assert.deepEqual((JSON.parse(user!.content) as { id: string }[]).map(({ id }) => id), ["F2", "F3", "F4", "F5", "F1"]);
+  assert.doesNotMatch(bodies[0]!, /finance|operations|brief|standard|weekly|monthly"|reportingFocus|summaryLength|reportingRoutine/);
+
+  reply = { highlightIds: ["F2", "F3", "F4", "F5"] };
+  const tooMany = await readNeoProgrammeInsights(db, actor, input, { now: NOW, selectHighlights: createNeoInsightSelectorFromEnv(providerEnv) });
+  assert.deepEqual(tooMany.explanation, { status: "grounded", method: "recorded_facts", highlights: ["F2", "F3", "F4"] });
+
+  const withdrawn = await readNeoProgrammeInsights(db, actor, input, {
+    now: NOW,
+    selectHighlights: async (facts) => { await withdrawFocus(); return [facts[0]!.id]; },
+  });
+  // The fallback uses the memory left after withdrawal: the monthly routine only.
+  assert.deepEqual(withdrawn.explanation, { status: "grounded", method: "recorded_facts", highlights: ["F5", "F1", "F2"] });
+});
+
 test("matches scoped registrations, records and ledger evidence, with exact counts and current-month exclusion", async () => {
   const actor = await owner("+2348016500001");
   const other = await owner("+2348016500002");
