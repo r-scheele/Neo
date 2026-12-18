@@ -42,7 +42,7 @@ export function isNeoPublicRegistrationPath(pathname: string): boolean {
 
 export async function neoPublicRegistrationResponse(
   db: AppDatabase, env: RuntimeEnv, method: "GET" | "POST", parts: string[], query: URLSearchParams,
-  request: { body?: string | Buffer; contentType?: string; cookie?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection; programmeSandboxPayments?: PaymentProvider },
+  request: { body?: string | Buffer; contentType?: string; cookie?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection; programmeSandboxPayments?: PaymentProvider; linkSubmission?: (scope: { workspaceId: string; submissionId: string }) => void },
 ): Promise<WebResponse> {
   const [, workspaceId, instanceId, route, submissionId, operation] = parts;
   const copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
@@ -128,6 +128,7 @@ export async function neoPublicRegistrationResponse(
       }
       if (!verifiedWrite(start, credential)) return forbidden();
       const draft = await createPublicNeoFormDraft(db, { ...scope, operationKey, secret });
+      request.linkSubmission?.({ workspaceId, submissionId: draft.submissionId });
       const path = `${root}/draft/${draft.submissionId}`;
       return redirect(path, `${draft.formToken}.${draft.statusToken}`, Math.max(1, Math.floor((Date.parse(draft.expiresAt) - Date.now()) / 1000)));
     }
@@ -150,6 +151,7 @@ export async function neoPublicRegistrationResponse(
       const access = await exchangeNeoWhatsAppRegistration(db, scope, handoff, secret);
       if (!access) return unavailable();
       const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      request.linkSubmission?.(scope);
       // Keep the signed handoff in the read-only session instead of exposing the underlying grant.
       if (access.statusOnly) return redirect(path, `status.${handoff}`);
       const draft = await editableDraft(access.formToken, status.status);
@@ -160,6 +162,7 @@ export async function neoPublicRegistrationResponse(
       const statusToken = query.get("status") ?? "";
       if (!TOKEN.test(statusToken)) return unavailable();
       const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+      request.linkSubmission?.(scope);
       const draft = await editableDraft(formToken, status.status);
       return redirect(path, `${draft ? formToken : "-"}.${statusToken}`);
     }
@@ -190,6 +193,7 @@ export async function neoPublicRegistrationResponse(
     // Form operations check their own grant, including receipts for an already submitted revision.
     if (statusOnly && method === "POST" && (isCheckout || formToken === "-")) return forbidden();
     const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+    request.linkSubmission?.(scope);
     const documentScope = { ...scope, token: statusToken };
     if (isUpload) {
       if (formToken === "-" || status.status !== "draft" && status.status !== "changes_requested") return forbidden();
@@ -235,7 +239,9 @@ export async function neoPublicRegistrationResponse(
           return renderPage(409, copy.ui("uploadUnavailable"),
             `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
         }
-        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
+        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
+          return { ...uploadUnavailable(path), operationError: error };
+        }
         if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
           return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),
             `<p role="alert">${t("uploadError", { detail: error.message })}</p>${returnLink(path)}`);
