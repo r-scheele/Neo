@@ -52,8 +52,9 @@ function addressBucket(client: string): string {
 
   // The URL parser serializes mapped IPv4 addresses as two hexadecimal groups.
   const address = new URL(`http://[${client.split("%")[0]}]`).hostname.slice(1, -1);
-  if (address.startsWith("::ffff:")) {
-    return address.slice("::ffff:".length).split(":").flatMap((group) => {
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
+  if (mapped) {
+    return mapped.slice(1).flatMap((group) => {
       const value = Number.parseInt(group, 16);
       return [value >> 8, value & 255];
     }).join(".");

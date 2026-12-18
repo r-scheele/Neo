@@ -47,4 +47,11 @@ test("IPv4-mapped IPv6 addresses use the same bucket as plain IPv4", () => {
   assert.equal(addressBucket("::ffff:1.2.3.4"), bucket);
   assert.equal(addressBucket("192.0.2.20", "0:0:0:0:0:ffff:102:304"), bucket);
   assert.notEqual(addressBucket("::ffff:1.2.3.5"), bucket);
+  // Only the two-group mapped form is IPv4; other ::ffff: prefixes stay IPv6 /64 buckets.
+  assert.equal(addressBucket("::ffff:0:1.2.3.4"), "0:0:0:0::/64");
+});
+
+test("link-local IPv6 peers with a zone id use their /64 bucket", () => {
+  assert.equal(addressBucket("fe80::1%eth0"), "fe80:0:0:0::/64");
+  assert.equal(addressBucket("fe80::2%1"), addressBucket("fe80::1%eth0"));
 });
