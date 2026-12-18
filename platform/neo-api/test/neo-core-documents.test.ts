@@ -413,7 +413,8 @@ test("generated documents on PostgreSQL", async (t) => {
         operationKey: "unlinked-statement" }), { code: "conflict" });
     });
     await t.test("billing documents use immutable invoice terms and matched receipt evidence", async () => {
-      const actor = await workspace(db, "+2348016100006", "Billed workspace");
+      const workspaceName = "Ọ̀yọ́ Café 🎉";
+      const actor = await workspace(db, "+2348016100006", workspaceName);
       const reviewer = await inviteReviewer(db, actor, "+2348016100005");
       const billing = createNeoWorkspaceBilling(db, {
         sandbox: { provider: "fixture", async verifyReceipt(payload) {
@@ -455,7 +456,8 @@ test("generated documents on PostgreSQL", async (t) => {
       assert.match((await read(paid.versionId)).body, /<dd>Paid<\/dd>/);
       assert.match((await read(paid.versionId)).body, /200000 NGN/);
       const versions = await Promise.all([prior, afterMismatch, paid].map(({ versionId }) => read(versionId)));
-      const bytes = versions.reduce((total, version) => total + Buffer.byteLength(version.body), 0);
+      assert.ok(versions.every(({ body }) => body.includes(workspaceName)));
+      const bytes = versions.reduce((total, { body: html }) => total + Buffer.byteLength(html, "utf8"), 0);
       assert.deepEqual((await billing.readStatement(actor.workspaceId, actor.actorUserId))?.usage.find(({ metric }) => metric === "storage_bytes"),
         { metric: "storage_bytes", units: String(bytes), evidenceCount: 3 });
       const owner = await homesSession(db, "+2348016100006");
