@@ -24,6 +24,7 @@ type Instance = { version_id: string; status: NeoProgrammeInstanceStatus; closes
 type Binding = {
   form_key: string;
   revision: number;
+  definition_id: string;
   version_id: string;
   answers_json: string;
   status: NeoProgrammeSubmissionStatus;
@@ -128,6 +129,10 @@ export async function recoverNeoFormDraft(
     if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
     const form = projectNeoForm(compiled.definition, draft.form_key);
+    const generated = new Set(numberedNeoFormFields(form).map(({ key }) => key));
+    form.sections = form.sections.map((section) => section.repeatable ? section : {
+      ...section, fields: section.fields.filter(({ key }) => !generated.has(key)),
+    });
     return {
       ...(replacement && { replacement }),
       versionId: draft.version_id, revision: draft.revision, status: draft.status, form,
@@ -213,12 +218,10 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
   const retainedIdentifiers = new Map<string, string | null>();
-  if (draft.submitted_at) {
-    const previous = JSON.parse(draft.answers_json) as Record<string, unknown>;
-    for (const { key } of numberedNeoFormFields(form)) {
-      const value = previous[key];
-      retainedIdentifiers.set(key, typeof value === "string" && value ? value : null);
-    }
+  const previous = draft.submitted_at ? JSON.parse(draft.answers_json) as Record<string, unknown> : {};
+  for (const { key } of numberedNeoFormFields(form)) {
+    const value = previous[key];
+    retainedIdentifiers.set(key, typeof value === "string" && value ? value : null);
   }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, answers: input.answers, mode: "draft",
@@ -295,38 +298,39 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
   const stored = JSON.parse(draft.answers_json) as Record<string, unknown>;
-  let issued = false;
-  // Both submit paths hold the instance lock through validation and commit.
-  // Repeating roster identifiers remain participant-supplied.
   const scope = [input.workspaceId, input.instanceId, input.submissionId];
-  for (const { key, identifierPrefix, identifierPadding } of numberedNeoFormFields(form)) {
-    const supplied = typeof stored[key] === "string" && stored[key] ? stored[key] : undefined;
-    if (draft.submitted_at && supplied) continue;
+  const pending = numberedNeoFormFields(form).filter(({ key }) => {
+    const value = stored[key];
+    return !draft.submitted_at || typeof value !== "string" || !value;
+  });
+  if (pending.length) {
+    // Lock the intake first, then all sequences in its definition with one transaction lock.
+    await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`neo-form-numbering:${input.workspaceId}:${draft.definition_id}`]);
+  }
+  for (const { key, identifierPrefix, identifierPadding } of pending) {
     const rows = await tx.query<{ value: string }>(
-      `SELECT lower((answers_json::jsonb ->> $5::text) COLLATE "C") AS value FROM neo_programme_submissions
-       WHERE workspace_id = $1 AND instance_id = $2 AND id <> $3 AND record_key = $4 AND kind = 'application'
-         AND submitted_at IS NOT NULL AND answers_json::jsonb ? $5::text`,
-      [...scope, form.recordKey, key],
+      `SELECT lower((s.answers_json::jsonb ->> $4::text) COLLATE "C") AS value
+       FROM neo_programme_instances i
+       JOIN neo_programme_submissions s ON s.workspace_id = i.workspace_id AND s.instance_id = i.id
+       WHERE i.workspace_id = $1 AND i.definition_id = $2 AND s.record_key = $3 AND s.kind = 'application'
+         AND s.submitted_at IS NOT NULL AND s.answers_json::jsonb ? $4::text`,
+      [input.workspaceId, draft.definition_id, form.recordKey, key],
     );
     const used = new Set(rows.map(({ value }) => value));
-    if (supplied) {
-      if (used.has(supplied.toLowerCase())) throw new NeoFormDraftError("conflict", "This identifier is already in use.");
-      continue;
-    }
     let number = 1;
     let value: string;
     do {
       value = identifierPrefix + String(number++).padStart(identifierPadding, "0");
     } while (used.has(value.toLowerCase()));
     stored[key] = value;
-    issued = true;
   }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, mode: "submit",
     answers: unpackSections(form, stored),
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
   });
-  if (issued) {
+  if (pending.length) {
     await tx.execute(
       "UPDATE neo_programme_submissions SET answers_json = $4 WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
       [...scope, JSON.stringify(stored)],
@@ -415,7 +419,7 @@ async function lockOpenInstance(db: AppDatabase, input: Programme, submissionId?
 
 async function readBoundDraft(db: AppDatabase, input: DraftRef): Promise<Binding> {
   const draft = await db.queryOne<Binding>(
-    `SELECT f.form_key, f.revision, i.version_id, s.answers_json, s.status, s.submitted_at, s.created_by_user_id
+    `SELECT f.form_key, f.revision, i.definition_id, i.version_id, s.answers_json, s.status, s.submitted_at, s.created_by_user_id
      FROM neo_form_drafts f
      JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
      JOIN neo_programme_instances i ON i.workspace_id = f.workspace_id AND i.id = f.instance_id

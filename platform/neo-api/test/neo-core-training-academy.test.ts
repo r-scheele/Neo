@@ -232,7 +232,7 @@ test("academy enrolment, verified tuition, reminders and student ID survive proc
   }
 });
 
-test("published numbering reserves legacy and corrected IDs under concurrent submissions in each workspace", async () => {
+test("published numbering shares a sequence across concurrent intakes and reserves rejected and corrected IDs", async () => {
   const schema = "test_numbering_" + randomUUID().replaceAll("-", "");
   const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
   let peer: AppDatabase | undefined;
@@ -254,26 +254,33 @@ test("published numbering reserves legacy and corrected IDs under concurrent sub
       const preview = await previewNeoApplicationDefinition(db, application);
       await publishNeoApplicationDefinition(db, { ...application, expectedDigest: preview.digestSha256 });
       const instance = await createProgrammeInstance(db, { ...application, key: "intake", name: "Intake" });
+      const next = await createProgrammeInstance(db, { ...application, key: "next-intake", name: "Next intake" });
       await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: instance.id, to: "open" });
-      const scope = { workspaceId: workspace.id, instanceId: instance.id };
+      await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: next.id, to: "open" });
       const details = { guardian_phone: phoneNumber, programme: "senior" };
-      const enrol = async (connection: AppDatabase, name: string, supplied?: string) => {
+      const prepare = async (connection: AppDatabase, instanceId: string, name: string) => {
+        const scope = { workspaceId: workspace.id, instanceId };
         const form = await createNeoFormDraft(connection, owner.id, { ...scope, formKey: "student_registration" });
         const ref = { ...scope, submissionId: form.submissionId };
         const saved = await saveNeoFormDraft(connection, owner.id, { ...ref, expectedRevision: form.revision,
-          answers: { student_details: { student_name: name, ...details,
-            ...(supplied && { student_identifier: supplied }) } } });
-        const row = await submitNeoFormDraft(connection, owner.id, { ...ref, expectedRevision: saved.revision });
-        return { ref, revision: saved.revision, identifier: row.answers.student_identifier };
+          answers: { student_details: { student_name: name, ...details } } });
+        return async () => {
+          const row = await submitNeoFormDraft(connection, owner.id, { ...ref, expectedRevision: saved.revision });
+          return { ref, revision: saved.revision, identifier: row.answers.student_identifier };
+        };
       };
-      const legacy = await enrol(db, "Tomi Ade", "REG-001");
+      const legacy = await (await prepare(db, instance.id, "Tomi Ade"))();
       assert.equal(legacy.identifier, "REG-001");
+      const rejected = { ...actor, submissionId: legacy.ref.submissionId };
+      await transitionProgrammeSubmissionStatus(db, { ...rejected, to: "under_review" });
+      await transitionProgrammeSubmissionStatus(db, { ...rejected, to: "rejected" });
       // Migration 128 can leave this anchor unknown while submitted_at remains set.
       await db.execute("UPDATE neo_programme_submissions SET first_submitted_at = NULL WHERE workspace_id = $1 AND id = $2",
-        [scope.workspaceId, legacy.ref.submissionId]);
-      const registrations = await Promise.all([enrol(db, "Nora David"), enrol(concurrent, "Osas Alex")]);
+        [workspace.id, legacy.ref.submissionId]);
+      const submitFirst = await prepare(db, instance.id, "Nora David");
+      const submitNext = await prepare(concurrent, next.id, "Osas Alex");
+      const registrations = await Promise.all([submitFirst(), submitNext()]);
       assert.deepEqual(registrations.map(({ identifier }) => identifier).sort(), ["REG-002", "REG-003"]);
-      await assert.rejects(enrol(concurrent, "Lola Ade", "REG-002"), { code: "conflict" });
 
       const corrected = registrations.find(({ identifier }) => identifier === "REG-002")!;
       const decision = { ...actor, submissionId: corrected.ref.submissionId };
@@ -287,12 +294,12 @@ test("published numbering reserves legacy and corrected IDs under concurrent sub
       }
       const saved = await saveCorrection();
       assert.deepEqual({ ...saved.answers.student_details }, { ...details, student_name: "Updated name", student_identifier: "REG-002" });
-      assert.equal((await enrol(concurrent, "Mara Ade")).identifier, "REG-004");
+      assert.equal((await (await prepare(concurrent, next.id, "Mara Ade"))()).identifier, "REG-004");
       const resubmitted = await submitNeoFormDraft(db, owner.id, { ...corrected.ref, expectedRevision: saved.revision });
       assert.equal(resubmitted.answers.student_identifier, "REG-002");
       await transitionProgrammeSubmissionStatus(db, { ...decision, to: "approved" });
       const card = await generateNeoDocument(db, actor, {
-        source: { instanceId: instance.id, submissionId: corrected.ref.submissionId, kind: "student_id" },
+        source: { instanceId: corrected.ref.instanceId, submissionId: corrected.ref.submissionId, kind: "student_id" },
         operationKey: "identity-card",
       });
       assert.match((await downloadNeoDocument(db, { ...actor, versionId: card.versionId })).body, /Updated name.*REG-002/s);

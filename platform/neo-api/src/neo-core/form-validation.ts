@@ -83,6 +83,7 @@ export function validateNeoFormAnswers(input: {
   answers: unknown;
   mode: "draft" | "submit";
   verifiedUploads?: ReadonlyMap<string, NeoVerifiedFormUpload>;
+  // Null marks a generated identifier that has not been issued yet.
   retainedIdentifiers?: ReadonlyMap<string, string | null>;
 }): Record<string, AnswerRow | AnswerRow[]> {
   if (input.mode !== "draft" && input.mode !== "submit") throw formError("mode", "mode", "Choose draft or submit validation.");
@@ -113,6 +114,7 @@ export function validateNeoFormAnswers(input: {
         const field = section.fields.find((field) => field.key === key);
         if (!field) throw formError(path, "unknownQuestion", "The section contains an unknown question.");
         if (field.calculateSumOf) throw formError(`${path}.${key}`, "calculated", "This value is calculated from the form answers.", field);
+        if (!section.repeatable && input.retainedIdentifiers?.get(key) === null) continue;
         if (field.type === "file_upload" && value !== undefined && value !== null) {
           const upload = typeof value === "string" ? input.verifiedUploads?.get(value) : undefined;
           if (!upload || (upload.fieldKey !== undefined && upload.fieldKey !== key)) {
