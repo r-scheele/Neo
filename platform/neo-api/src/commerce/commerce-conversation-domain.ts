@@ -1,6 +1,8 @@
 import type { CatalogueSearchResult } from "./catalog";
 import type { MerchantRecord } from "./commerce";
 import type { AppDatabase } from "../shared/db";
+import { CONTEXT_COMPACTION_VERSION } from "../shared/context/compaction";
+import { consolidateConversationContext, replayConversationContext } from "../shared/context/journal";
 import type { GroupDealPage } from "./group-deals";
 import type { OrderRecord } from "./orders";
 import type { ConversationToolName } from "../shared/conversation-state";
@@ -118,7 +120,16 @@ export type CommerceDomainActionRequest = {
 type CommerceDomainCapabilityContracts = {
   planner: { decision: "commerce_conversation_plan"; authority: "proposal_only"; conversation: typeof COMMERCE_CONVERSATION_STATE_CONTRACT };
   goals: { state: "versioned_commerce_goal"; lifecycle: "durable_pause_resume_terminal"; workflow: typeof COMMERCE_CONVERSATION_WORKFLOW };
-  context: { state: "commerce_session_state"; references: "bounded_and_owned"; conversation: typeof COMMERCE_CONVERSATION_STATE_CONTRACT };
+  context: {
+    state: "commerce_session_state";
+    references: "bounded_and_owned";
+    conversation: typeof COMMERCE_CONVERSATION_STATE_CONTRACT;
+    compaction: {
+      version: typeof CONTEXT_COMPACTION_VERSION;
+      consolidate: typeof consolidateConversationContext;
+      replay: typeof replayConversationContext;
+    };
+  };
   workflow: { state: "commerce_workflow_checkpoint"; transitions: "deterministic"; registration: typeof COMMERCE_CONVERSATION_WORKFLOW };
   policy: { decision: "commerce_policy_result"; authority: "runtime_authoritative"; registration: typeof COMMERCE_DIALOGUE_POLICY_REGISTRATION };
   responses: { input: "grounded_tool_facts"; output: "commerce_response_purpose"; registration: typeof COMMERCE_GROUNDED_RESPONSE_REGISTRATION };
@@ -167,6 +178,11 @@ export const COMMERCE_CONVERSATION_DOMAIN_REGISTRATION = defineDomainRuntimeRegi
         state: "commerce_session_state",
         references: "bounded_and_owned",
         conversation: COMMERCE_CONVERSATION_STATE_CONTRACT,
+        compaction: {
+          version: CONTEXT_COMPACTION_VERSION,
+          consolidate: consolidateConversationContext,
+          replay: replayConversationContext,
+        },
       },
     },
     workflow: {

@@ -10,6 +10,7 @@ import { neoApplicationCreationResponse } from "./neo-application-creation";
 import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
+import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
 
@@ -536,6 +537,12 @@ export async function webResponseForRequest(
     return await neoProgrammeReportResponse(db, method, parts, url.searchParams, {
       resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
       selectInsightHighlights: request?.selectInsightHighlights,
+    });
+  }
+
+  if ((parts[0] === "workspace" || parts[0] === "seller") && parts[1] === "reviews") {
+    return await neoProgrammeReviewResponse(db, method, parts, url.searchParams, {
+      resolveSession: resolveNeoSession, secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType,
     });
   }
 
