@@ -17,7 +17,7 @@ const ROUTE_ID = "homes-primary";
 const PHONE_A = "+2348000000071";
 const PHONE_B = "+2348000000072";
 
-function authRoute(domain: "homes" | "commerce", environment: "test" | "production" = "test") {
+function authRoute(domain: "homes" | "commerce", environment: "test" | "staging" | "production" = "test") {
   return {
     routeId: `${domain}-primary`, businessAccountId: `${domain}-local`, phoneNumberId: `${domain}-local`,
     displayPhoneNumber: domain === "homes" ? "+2348000001998" : "+2348000001999", tenantId: domain === "homes" ? TENANT_ID : "neo", domain,
@@ -545,4 +545,40 @@ test("queued sign-in fails closed before insertion and rolls back a failed enque
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands"))?.count), 0);
     assert.equal(sent, 0);
   } finally { await db.close(); }
+});
+
+test("staging OTP queues without verificationCodePreview", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const env: RuntimeEnv = {
+    ...testEnv, DATABASE_URL: testPostgresDatabaseUrl(), APP_ENV: "staging",
+    APP_URL: "https://staging.example.test", AUTH_SESSION_SECRET: "synthetic-staging-auth-secret-for-test",
+    PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-otp", MOCK_NIN_PROVIDER: true,
+    PRODUCTION_FORBIDDEN_HOSTS: ["production.example.test"],
+    PRODUCTION_FORBIDDEN_DB_HOSTS: ["db.production.example.test"],
+    PRODUCTION_FORBIDDEN_WABA_IDS: ["10001"], PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: ["20001"],
+    STAGING_ALLOWED_RECIPIENT_PHONES: [PHONE_A],
+    HOMES_ENABLED: true, HOMES_CLOSED_BETA_ENABLED: true, HOMES_CLOSED_BETA_PHONE_NUMBERS: [PHONE_A],
+    WHATSAPP_DELIVERY_MODE: "outbox",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([
+      { ...authRoute("homes", "staging"), businessAccountId: "10002", phoneNumberId: "20002" },
+      { ...authRoute("commerce", "staging"), businessAccountId: "10002", phoneNumberId: "20003" },
+    ]),
+  };
+  const provider = { ...mockWhatsAppProvider, name: "meta" as const, sendMessage() { throw new Error("No direct provider call expected"); } };
+  let server: Server | undefined;
+  try {
+    server = createAppServer({ db, env, whatsappProvider: provider });
+    const base = await listen(server);
+    const challenge = await postJson(`${base}/api/homes/auth/challenge`, { phone: PHONE_A });
+    assert.equal(challenge.status, 200, JSON.stringify(challenge.body));
+    assert.equal((challenge.body as { deliveryStatus: string }).deliveryStatus, "queued");
+    assert.equal("verificationCodePreview" in (challenge.body as object), false);
+    const denied = await postJson(`${base}/api/homes/auth/challenge`, { phone: PHONE_B });
+    assert.equal(denied.status, 403);
+    assert.equal("verificationCodePreview" in (denied.body as object), false);
+  } finally {
+    if (server?.listening) await close(server);
+    await db.close();
+  }
 });

@@ -11,6 +11,7 @@ import { createAddress, createMerchant, createStore, createUser, findUserByPhone
 import { createCreatorProfile } from "../src/commerce/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { ProviderResponseError, type DeliveryMode } from "../src/shared/durable-queue";
+import type { RuntimeEnv } from "../src/shared/env";
 import { createGroupDeal } from "../src/commerce/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/shared/whatsapp-flow-contracts";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/shared/whatsapp-flow-token";
@@ -5670,6 +5671,74 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     const confirmedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [confirmed.message.id]);
     assert.match(confirmedDecision?.tool_results_json ?? "", /\"tool\":\"join_group_deal\"/);
     assert.equal((JSON.parse(confirmedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "group_deal_participation_result");
+  });
+});
+
+test("staging WhatsApp group-deal confirmation joins only for an approved tester with both write gates on", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "staging-group-product-1", "Add product: 6 litre air fryer ₦78,000, 10 available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    const published = await confirmDraftPublication(db, "staging-group-product-2");
+    assert.ok(published.merchant && published.variant);
+    await db.execute("UPDATE merchants SET status = 'active', verification_status = 'verified' WHERE id = $1", [published.merchant.id]);
+    await db.execute("UPDATE stores SET status = 'active' WHERE merchant_id = $1", [published.merchant.id]);
+    await createGroupDeal(db, {
+      actor: { actorType: "user", actorId: published.merchant.ownerUserId },
+      merchantId: published.merchant.id,
+      productVariantId: published.variant.id,
+      threshold: 10,
+      discountedPrice: 64_500_00,
+      deadlineAt: "2099-07-12T20:00:00.000Z",
+      code: "STAGEFRY",
+      title: "6L Digital Air Fryer — Black",
+    });
+    const buyerPhone = "+2348022222233";
+    const ingestGroupAction = (event: { eventId: string; body: string; flowResponse?: Record<string, string> }, stagingCommerceEnv?: RuntimeEnv) => ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId: event.eventId, providerMessageId: event.eventId, fromPhoneNumber: buyerPhone, messageType: "interactive", body: event.body, rawPayload: event, flowResponse: event.flowResponse },
+      conversationPlanner: testConversationPlanner({ intent: "buyer_discovery", roleContext: "buyer" }),
+      addressFlowId: "group-address-flow",
+      appUrl: "https://shop.withneo.app",
+      assistantDialoguePolicyEnabled: true,
+      identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+      automatedCommerceWritesEnabled: true,
+      stagingCommerceEnv,
+    });
+    const addressPrompt = await ingestGroupAction({ eventId: "staging-group-join", body: "join_group_deal:STAGEFRY" });
+    const flowToken = (addressPrompt.outboundMessage?.rawPayload as { interactive?: { flowToken?: string } } | undefined)?.interactive?.flowToken;
+    assert.ok(flowToken);
+    const staged = await ingestGroupAction({
+      eventId: "staging-group-address",
+      body: "flow completed",
+      flowResponse: { flow_type: "address", flow_token: flowToken, recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos" },
+    });
+    assert.equal(staged.session.state, "buyer_group_deal_confirmation_pending");
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE chat_session_id = $1 AND action_type = 'join_group_deal'", [staged.session.id]);
+    assert.ok(action);
+    const writes = async () => await db.queryOne(`SELECT
+      (SELECT COUNT(*)::int FROM group_deal_participants) AS participants,
+      (SELECT COUNT(*)::int FROM orders) AS orders,
+      (SELECT COUNT(*)::int FROM payments) AS payments,
+      (SELECT COUNT(*)::int FROM inventory_ledger WHERE type = 'order_reserved') AS reservations,
+      (SELECT status FROM pending_actions WHERE id = $1) AS action_status`, [action.id]);
+    const before = await writes();
+    const staging = { APP_ENV: "staging", AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true } as RuntimeEnv;
+    const refusals: RuntimeEnv[] = [
+      { ...staging, CLOSED_BETA_PROVIDER_WRITES_ENABLED: false, CLOSED_BETA_PHONE_NUMBERS: [buyerPhone], STAGING_ALLOWED_RECIPIENT_PHONES: [buyerPhone] },
+      { ...staging, CLOSED_BETA_PHONE_NUMBERS: [buyerPhone] },
+      { ...staging, STAGING_ALLOWED_RECIPIENT_PHONES: [buyerPhone] },
+    ];
+    for (const [index, env] of refusals.entries()) {
+      const refused = await ingestGroupAction({ eventId: `staging-group-confirm-refused-${index}`, body: `confirm_group_deal:${action.id}:${action.payload_digest}` }, env);
+      assert.notEqual(refused.session.state, "buyer_group_deal_joined");
+      assert.match(refused.outboundMessage?.body ?? "", /did not join it or create an order/);
+      assert.deepEqual(await writes(), before, `refusal ${index} wrote commerce state`);
+    }
+    const approved = await ingestGroupAction(
+      { eventId: "staging-group-confirm-approved", body: `confirm_group_deal:${action.id}:${action.payload_digest}` },
+      { ...staging, CLOSED_BETA_PHONE_NUMBERS: [buyerPhone], STAGING_ALLOWED_RECIPIENT_PHONES: [buyerPhone] } as RuntimeEnv,
+    );
+    assert.equal(approved.session.state, "buyer_group_deal_joined");
+    assert.equal((await writes() as { participants: number }).participants, 1);
   });
 });
 

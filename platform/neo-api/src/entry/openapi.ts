@@ -307,13 +307,23 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
         HealthResponse: {
           type: "object",
           additionalProperties: false,
-          required: ["ok", "appEnv", "applicationRelease", "providerEnvironment", "mockProvidersEnabled", "closedBeta"],
+          required: ["ok", "appEnv", "environment", "certificationEnvironment", "sharedWabaAcknowledged",
+            "applicationRelease", "applicationImageDigest", "providerEnvironment", "mockProvidersEnabled", "closedBeta", "publicTesting", "capabilityTruth"],
           properties: {
             ok: { type: "boolean", const: true },
             appEnv: { type: "string", enum: ["local", "test", "staging", "production"] },
+            environment: { type: "string", enum: ["local", "test", "staging", "production"] },
+            certificationEnvironment: { type: "string" },
+            sharedWabaAcknowledged: { type: "boolean" },
             applicationRelease: { type: "string", description: "Immutable non-secret build or commit label reported by the running process." },
+            applicationImageDigest: { type: "string" },
             providerEnvironment: { type: "string", description: "Non-secret exact-target environment label used for provider evidence." },
             mockProvidersEnabled: { type: "boolean" },
+            publicTesting: {
+              type: "object", additionalProperties: false, required: ["commerce", "homes"],
+              properties: { commerce: { type: "boolean" }, homes: { type: "boolean" } },
+            },
+            capabilityTruth: { type: "object" },
             closedBeta: {
               type: "object",
               additionalProperties: false,
@@ -340,6 +350,8 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
               required: ["ai", "identity", "logistics", "payment", "whatsapp"],
               properties: Object.fromEntries(["ai", "identity", "logistics", "payment", "whatsapp"].map((name) => [name, { type: "string" }])),
             },
+            databaseTargetSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            certificationEnvironment: { type: "string" },
             certification: { type: "array", description: "Public-safe exact-target certification summaries.", items: reference("ProviderCertificationHealth") },
             observed: { type: "array", items: reference("ProviderObservation") },
           },
@@ -349,11 +361,12 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           additionalProperties: false,
           required: ["capability", "provider", "required", "certified"],
           properties: {
-            capability: { type: "string", enum: ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "payout"] },
+            capability: { type: "string", enum: ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity", "payout"] },
             provider: { type: "string" },
             required: { type: "boolean" },
             certified: { type: "boolean" },
             expiresAt: { type: "string", format: "date-time" },
+            targetSha256: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Exact deployed certification target fingerprint in staging." },
           },
         },
         ProviderObservation: {

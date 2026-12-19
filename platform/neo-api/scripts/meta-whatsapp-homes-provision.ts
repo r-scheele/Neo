@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { envSourceFromDotEnv } from "../src/shared/env";
+import { envSourceFromDotEnv, hasStagingEnvironmentMarkers } from "../src/shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
 
 const env = envSourceFromDotEnv();
@@ -10,6 +10,9 @@ const requestedPhone = argument("--phone");
 const addPhone = process.argv.includes("--add-phone");
 const requestSms = process.argv.includes("--request-sms");
 const verifySms = process.argv.includes("--verify-sms");
+if ((addPhone || requestSms || verifySms) && (env.APP_ENV?.trim() === "staging" || hasStagingEnvironmentMarkers(env))) {
+  throw new Error("Meta Homes provisioning mutations are unavailable in staging.");
+}
 const disabledRouteConfigPath = argument("--write-disabled-route-config");
 const disabledRouteEnvironment = disabledRouteConfigPath ? routeEnvironment(argument("--route-environment")) : undefined;
 const homesCredentialVersion = disabledRouteConfigPath

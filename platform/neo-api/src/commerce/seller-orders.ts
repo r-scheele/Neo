@@ -1,9 +1,11 @@
 import type { MerchantRecord, UserRecord } from "./commerce";
+import { assertStagingCommerceWrite } from "./staging-writes";
+import type { RuntimeEnv } from "../shared/env";
 import type { AppDatabase } from "../shared/db";
 import type { DeliveryMode } from "../shared/durable-queue";
 import type { OrderRecord } from "./orders";
 import { getOrder, transitionOrderStatus } from "./orders";
-import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
+import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, queueRetryableShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
 
 export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch" | "complete_order";
 
@@ -58,6 +60,7 @@ export async function applySellerOrderAction(
     user: UserRecord;
     order: OrderRecord;
     intent: SellerOrderActionIntent;
+    stagingCommerceEnv?: RuntimeEnv;
     logisticsProvider?: LogisticsProvider;
     logisticsDeliveryMode?: DeliveryMode;
     traceId?: string;
@@ -67,6 +70,7 @@ export async function applySellerOrderAction(
     throw new Error("Order is not linked to this seller.");
   }
 
+  await assertStagingCommerceWrite(db, input.stagingCommerceEnv, input.user.phoneNumber);
   const actor = { actorType: "user" as const, actorId: input.user.id };
 
   if (input.intent === "confirm_stock") {
@@ -103,7 +107,7 @@ export async function applySellerOrderAction(
   const pendingQuote = await latestPendingShipmentQuote(db, input.order.id);
   if (input.intent === "confirm_dispatch") {
     if (!pendingQuote) throw new Error("Request a fresh dispatch quote first.");
-    if (input.logisticsDeliveryMode === "outbox") {
+    if (input.stagingCommerceEnv?.APP_ENV === "staging" || input.logisticsDeliveryMode === "outbox") {
       if (!input.logisticsProvider) throw new Error("A configured logistics provider is required for queued dispatch.");
       await queueShipmentBooking(db, {
         quoteId: pendingQuote.id,
@@ -118,6 +122,16 @@ export async function applySellerOrderAction(
       ? await confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, provider: input.logisticsProvider, actor })
       : await confirmShipmentQuote(db, { quoteId: pendingQuote.id, orderId: input.order.id, actor }));
     return { order: await getOrder(db, input.order.id), shipment: await shipmentForOrder(db, input.order.id) ?? shipment };
+  }
+
+  if (input.stagingCommerceEnv?.APP_ENV === "staging") {
+    if (!input.logisticsProvider) throw new Error("A configured logistics provider is required for queued dispatch.");
+    await queueRetryableShipmentQuote(db, {
+      orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId,
+      deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider,
+      actor, traceId: input.traceId ?? `seller-order:${input.order.id}`,
+    });
+    return { order: await getOrder(db, input.order.id) };
   }
 
   const quote = await (input.logisticsProvider

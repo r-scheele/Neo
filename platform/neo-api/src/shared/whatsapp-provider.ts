@@ -93,12 +93,36 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
 };
 
 export function createMetaWhatsAppProviderFromEnv(env: RuntimeEnv): WhatsAppProvider {
+  const phoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
   return createMetaWhatsAppProvider({
     appSecret: required(env.META_APP_SECRET, "META_APP_SECRET"),
     accessToken: required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN"),
-    phoneNumberId: required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID"),
+    phoneNumberId,
     graphApiVersion: env.META_GRAPH_API_VERSION,
+    beforeDispatch: stagingWhatsAppDispatchGuard(env, phoneNumberId),
   });
+}
+
+export class StagingWhatsAppDispatchError extends Error {
+  constructor() {
+    super("Staging WhatsApp dispatch refused by the sender or recipient policy.");
+    this.name = "StagingWhatsAppDispatchError";
+  }
+}
+
+export function stagingWhatsAppDispatchGuard(env: RuntimeEnv, phoneNumberId: string | undefined) {
+  if (env.APP_ENV !== "staging") return undefined;
+  const recipients = new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES);
+  const forbiddenSenders = new Set(env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS);
+  return (message: Pick<WhatsAppOutboundMessage, "toPhoneNumber" | "channelAddress">) => {
+    const value = message.toPhoneNumber.trim();
+    const canonicalRecipient = `+${value.replace(/[^\d]/g, "")}`;
+    const sender = message.channelAddress?.phoneNumberId ?? phoneNumberId;
+    if (!sender || sender !== phoneNumberId || forbiddenSenders.has(sender)
+      || !/^\+?[\d ()-]+$/.test(value) || !recipients.has(canonicalRecipient)) {
+      throw new StagingWhatsAppDispatchError();
+    }
+  };
 }
 
 export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): WhatsAppProvider {
@@ -118,11 +142,13 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       return parseMetaInboundWebhook(rawBody);
     },
     async sendMessage(message) {
+      config.beforeDispatch?.(message);
       const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
       const response = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
         {
           method: "POST",
+          ...(config.beforeDispatch && { redirect: "error" as const }),
           headers: {
             authorization: `Bearer ${accessToken}`,
             "content-type": "application/json",
@@ -421,6 +447,16 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
 export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebhookEvent["channelAddress"] {
   const payload = JSON.parse(rawBody) as unknown;
   return firstMetaChannelAddress(payload);
+}
+
+export function metaWhatsAppEnvelopeAddresses(rawBody: string) {
+  const payload = recordValue(JSON.parse(rawBody) as unknown);
+  if (payload?.object !== "whatsapp_business_account") return [];
+  return arrayValue(payload.entry).flatMap((entry) => {
+    const account = recordValue(entry);
+    const changes = arrayValue(account?.changes);
+    return changes.length ? changes.map((change) => metaChannelAddress(account, recordValue(recordValue(change)?.value))) : [undefined];
+  });
 }
 
 export type MetaWhatsAppStatusReceipt = {

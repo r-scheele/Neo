@@ -1,3 +1,4 @@
+import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
@@ -421,6 +422,7 @@ export async function ingestWhatsAppWebhook(
     uploadStorage?: UploadStorage;
     payoutTransfersEnabled?: boolean;
     automatedCommerceWritesEnabled?: boolean;
+    stagingCommerceEnv?: RuntimeEnv;
     assistantDialoguePolicyEnabled?: boolean;
     assistantGroundedResponseEnabled?: boolean;
     retentionSellerAttentionEnabled?: boolean;
@@ -2408,6 +2410,7 @@ export async function ingestWhatsAppWebhook(
         logisticsProvider: input.logisticsProvider,
         logisticsDeliveryMode: input.logisticsDeliveryMode,
         traceId: `whatsapp:${event.eventId}`,
+        stagingCommerceEnv: input.stagingCommerceEnv,
         plannedRead: sellerOrderReadMode ? readPlan : undefined,
         sellerOrderResume: sellerWorkflowReference?.request.workflow === "seller_orders" && sellerWorkflowReference.request.operation === "resume",
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
@@ -2489,6 +2492,7 @@ export async function ingestWhatsAppWebhook(
         paymentDeliveryMode: input.paymentDeliveryMode,
         logisticsProvider: input.logisticsProvider,
         automatedCommerceWritesEnabled: input.automatedCommerceWritesEnabled ?? true,
+        stagingCommerceEnv: input.stagingCommerceEnv,
         appUrl: input.appUrl,
         event,
         metaCatalogId: input.metaCatalogId,
@@ -3468,6 +3472,7 @@ async function advanceSellerOrders(
     traceId?: string;
     plannedRead?: ConversationReadPlanResult;
     sellerOrderResume?: boolean;
+    stagingCommerceEnv?: RuntimeEnv;
     groundedResponseEnabled?: boolean;
     now: string;
   },
@@ -3699,6 +3704,7 @@ async function advanceSellerOrders(
       expectedOrderStatus: order.status,
       ...(action === "confirm_dispatch" && pendingQuote ? { expectedQuoteId: pendingQuote.id } : {}),
       idempotencyKey: `seller-order:${order.id}:${action}:${order.status}:${pendingQuote?.id ?? "none"}`,
+      stagingCommerceEnv: input.stagingCommerceEnv,
       logisticsProvider: input.logisticsProvider,
       logisticsDeliveryMode: input.logisticsDeliveryMode,
       traceId: input.traceId,
@@ -4100,6 +4106,7 @@ async function advanceBuyerDiscovery(
     paymentDeliveryMode?: DeliveryMode;
     logisticsProvider?: LogisticsProvider;
     automatedCommerceWritesEnabled: boolean;
+    stagingCommerceEnv?: RuntimeEnv;
     appUrl?: string;
     event: WhatsAppInboundWebhookEvent;
     metaCatalogId?: string;
@@ -4211,6 +4218,7 @@ async function advanceBuyerDiscovery(
   const groupDealConfirmation = parsePendingGroupDealParticipationConfirmation(answer);
   if (groupDealConfirmation) {
     try {
+      await assertStagingCommerceWrite(db, input.stagingCommerceEnv, input.user.phoneNumber);
       const confirmed = await confirmGroupDealParticipation(db, {
         actionId: groupDealConfirmation.actionId,
         chatSessionId: input.session.id,
@@ -6230,6 +6238,7 @@ async function advancePendingOrderConfirmation(
     flowTokenSecret?: string;
     logisticsProvider?: LogisticsProvider;
     automatedCommerceWritesEnabled: boolean;
+    stagingCommerceEnv?: RuntimeEnv;
     groundedResponseEnabled: boolean;
     appUrl?: string;
     event: WhatsAppInboundWebhookEvent;
@@ -6248,8 +6257,9 @@ async function advancePendingOrderConfirmation(
       payloadDigest: confirmation.payloadDigest,
       now: input.now,
     });
-    if (!input.automatedCommerceWritesEnabled) {
-      const prefix = "Automated order and payment creation is paused by Neo's production safety switch. Nothing was created.";
+    const stagingRefusal = await stagingCommerceWriteRefusal(db, input.stagingCommerceEnv, input.user.phoneNumber);
+    if (stagingRefusal || !input.automatedCommerceWritesEnabled) {
+      const prefix = stagingRefusal ?? "Automated order and payment creation is paused by Neo's production safety switch. Nothing was created.";
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_recovery",
         groundedFacts: [pendingCheckoutResponseFact(action, "commerce_writes_paused")],

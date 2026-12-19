@@ -20,7 +20,7 @@ The existing allowlisted Commerce closed beta has a separate, explicitly authori
 The gate uses the same boundaries a user depends on:
 
 1. a public HTTPS deployment running the exact candidate;
-2. a separate Meta development app, test WABA, test phone, and buyer-checkout Flow;
+2. a test Meta phone and buyer-checkout Flow, preferably on a separate app and WABA;
 3. Meta Graph API inspection of the real test assets and web preview;
 4. encrypted, signed requests to the public Flow data endpoint;
 5. a signed Meta-shaped Flow completion through the public WhatsApp webhook;
@@ -40,11 +40,11 @@ Staging is a separate system, not a flag on production:
 |---|---|
 | App | Separate Coolify application and public HTTPS host, such as `staging-api.withneo.app` |
 | Database | Separate PostgreSQL database containing only staging/test records |
-| Meta | Separate development app, test WABA, test phone-number ID, access token, app secret, webhook token, Flow ID, and Flow RSA key |
+| Meta | Staging phone-number ID, scoped access token, webhook token, Flow ID and Flow RSA key. Use a separate app and WABA or acknowledge the exact shared WABA. |
 | Recipient | Owner-controlled Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS` |
 | Flow | Candidate asset uploaded to the staging Flow with its endpoint set to the staging `/webhooks/whatsapp/flows` URL |
 | Payments | Test-mode credentials only; real money disabled |
-| Logistics | Real sandbox/test provider endpoint; no manual/mock adapter |
+| Logistics | A certified sandbox endpoint for promotion. Manual logistics can produce diagnostics only. |
 | Payout/refund | Disabled |
 | Worker | Production code path with durable inbox/outbox enabled |
 | Attestation | Ed25519 private key available only to the protected qualification job |
@@ -56,10 +56,10 @@ Meta already lists an unpublished `Neo Local Test` development app (`90220894564
 
 ## Staging runtime
 
-Use `APP_ENV=production` so staging exercises production security, cookies, provider selection, certification wrappers, and queue delivery. Separate it with a staging provider-evidence label and distinct origins:
+Use `APP_ENV=staging` to apply deployed security and enforce staging isolation. Use a `staging-` certification label and distinct origins:
 
 ```dotenv
-APP_ENV=production
+APP_ENV=staging
 APPLICATION_RELEASE=neo-app@0.1.0-<candidate-commit>
 PUBLIC_SITE_URL=https://staging-shop.withneo.app
 APP_URL=https://staging-app.withneo.app
@@ -68,7 +68,6 @@ DOCS_URL=https://staging-docs.withneo.app
 NEO_PARENT_SITE_URL=https://staging.withneo.app
 NEO_COMMERCE_SITE_URL=https://staging-shop.withneo.app
 NEO_HOMES_SITE_URL=https://staging-homes.withneo.app
-NEO_LEGACY_COMMERCE_SITE_URL=https://shopwithneo.com
 PROVIDER_CERTIFICATION_ENVIRONMENT=staging-lagos-1
 RUN_LIVE_INTEGRATION_TESTS=true
 
@@ -94,7 +93,7 @@ PAYMENT_REFUNDS_ENABLED=false
 
 Production credentials remain only in the production secret store. Staging uses separate provider sandbox/test credentials and non-secret credential-version labels. All eight qualification capabilities (`whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, `object_storage`, `identity`, and `payout`) must have an exact provider, adapter version, credential version, and callback URL or explicit `null`. Disabled capabilities remain explicit targets; they are not omitted.
 
-Record exact-target staging certification for the real sandbox/test logistics quote adapter before the journey run. The Flow deliberately does not bypass the certification wrapper; an uncertified staging courier target fails the gate instead of silently falling back to a mock quote.
+Record exact-target staging certification for the sandbox logistics quote adapter before the journey. The runner checks the deployed certification and requires the Flow review’s observed quote provider to match it before signing promotion evidence. The protected provider targets use the staging WhatsApp route target printed by the provider certification plan, including the active credential version.
 
 ## Runner inputs
 
@@ -106,6 +105,7 @@ WHATSAPP_E2E_QUALIFICATION_RUN_ID=<UUID precommitted by the protected CI coordin
 WHATSAPP_E2E_EXPECTED_RELEASE=neo-app@0.1.0-<candidate-commit>
 WHATSAPP_E2E_EXPECTED_COMMIT_SHA=<full Git commit SHA>
 WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST=sha256:<immutable deployed image digest>
+WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256=<approved staging database identity hash>
 WHATSAPP_E2E_QUERY=<specific in-stock staging product>
 WHATSAPP_E2E_EVIDENCE_PATH=artifacts/whatsapp-staging-e2e/evidence.json
 WHATSAPP_E2E_RESET_TEST_CONVERSATION=true
@@ -119,6 +119,8 @@ WHATSAPP_E2E_PRODUCTION_FLOW_ID=
 ```
 
 `WHATSAPP_E2E_QUERY` must resolve to a published, in-stock product whose seller has a pickup address that the configured real sandbox logistics provider can quote.
+
+In the protected `staging-qualification` environment, set `QUALIFICATION_STAGING_DATABASE_TARGET_SHA256` to the approved database identity hash for the runner. The hash binds the configured hostname and port to PostgreSQL’s current database and schema. The runner checks it before resetting the staging tester conversation. The Android runner checks the same identity against the signed staging artifact before starting a device session.
 
 The job must run in GitHub Actions. The runner reads and signs `GITHUB_REPOSITORY`, `GITHUB_WORKFLOW`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `GITHUB_JOB`, `GITHUB_REF`, and `GITHUB_SHA`; the expected commit must equal `GITHUB_SHA`.
 
@@ -145,7 +147,7 @@ The runner:
 
 - rejects Neo's production hosts and any production Meta ID;
 - requires a protected GitHub Actions identity, precommitted run UUID, exact full commit, and immutable image digest;
-- requires the production runtime path and all provider mocks off;
+- requires the staging runtime, exact provider targets and provider mocks off for checkout qualification;
 - verifies `/health`, `/ready`, the exact release, and the staging environment label;
 - completes the webhook verification challenge through public HTTPS;
 - verifies the phone and Flow belong to the staging WABA;
@@ -278,3 +280,10 @@ Do not store an OTP in the repository, CI, screenshots, logs, or evidence. Whats
 The local `Neo_WhatsApp_API_35` AVD remains useful for Appium selector development, network diagnostics, and reproducing Android layout behavior. WhatsApp rejected it as a reliable account host, so it is not a release client and cannot produce promotion evidence. Apple's iOS Simulator cannot install the App Store WhatsApp client and is also not a substitute.
 
 The first real-device run requires the approved phone to be connected to the protected self-hosted runner, its exact ADB/app values recorded in the protected environment, and a successful signed backend staging artifact for the same candidate. Until those conditions are present, Neo can run diagnostics but cannot authorize a public WhatsApp release.
+
+
+### Manual logistics and shared Meta accounts
+
+Manual logistics qualification signs diagnostic evidence for the staging signed-message receipt and one Meta-accepted reply to the approved tester. Quote, checkout review and checkout completion remain unproved. Promotion requires the certified sandbox endpoint evidence and rejects this diagnostic artifact.
+
+A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The staging phone and Flow IDs must still differ from production, and the protected promotion job needs the production IDs for comparison. For device qualification, configure the pinned backend attestation key ID and public key, and use the dialable number Meta reports for the attested staging phone ID.

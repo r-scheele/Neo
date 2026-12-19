@@ -151,17 +151,25 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
     if (!sequenceRow) throw new Error("Outbox aggregate sequence is unavailable.");
     const notBefore = input.notBefore ?? now;
     if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
-    await transaction.execute(
+    // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the
+    // transaction usable (callers may be inside an outer transaction), and the loser returns the stored command.
+    const inserted = await transaction.execute(
       `INSERT INTO outbox_commands (
         id, tenant_id, domain, command_contract_version, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
         ordering_sequence, priority, provider, status, attempts, max_attempts, next_attempt_at, reconciliation_status,
         trace_id, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, 'none', $16, $17, $18)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, 'none', $16, $17, $18)
+      ON CONFLICT (idempotency_key) DO NOTHING`,
       [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
         input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
         required(input.idempotencyKey, "Outbox idempotency key"), sequenceRow.next, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
         notBefore, input.traceId ?? randomUUID(), now, now],
     );
+    if (Number(inserted.changes) !== 1) {
+      const stored = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
+      if (!stored) throw new Error("Outbox command could not be stored.");
+      return { command: mapOutbox(stored) as OutboxCommand<T, TCommandType>, duplicate: true };
+    }
     const command = await getOutboxCommand<T, TCommandType>(transaction, id);
     await recordOutboxQueueLifecycle(transaction, command, {
       code: "queue.queued",
