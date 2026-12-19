@@ -11,6 +11,7 @@
     "dev:mobile": "npm --workspace @neo/homes-mobile run start",
     "typecheck": "npm --workspace @neo/api run typecheck",
     "test:api": "npm --workspace @neo/api run test",
+    "test:landing": "node --test landing/tests/*.test.mjs",
     "lint:mobile": "npm --workspace @neo/homes-mobile run lint"
   },
   "engines": {

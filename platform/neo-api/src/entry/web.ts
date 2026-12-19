@@ -1,6 +1,6 @@
 import { homesPhotoResponse } from "../homes/homes-photos";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
@@ -286,9 +286,23 @@ const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-paren
 const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing.html", import.meta.url), "utf8");
 const NEO_HOMES_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-homes.html", import.meta.url), "utf8");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../../assets/seed/catalogue/", import.meta.url)));
+const LANDING_CITY_ROOT = resolve(fileURLToPath(new URL("../../../../landing/city/", import.meta.url)));
+const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
+  ".js": "text/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".riv": "application/octet-stream",
+  ".jpg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+};
+/** Every servable file of the Neo city landing page, read once at start-up. Sources and notes are not served. */
+const LANDING_CITY_ASSETS = loadLandingCityAssets();
+const LANDING_CITY_RIVE_READY = LANDING_CITY_ASSETS.has("/assets/landing/city/rive/neo-status.riv");
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", { body: readFileSync(new URL("../../assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader-Italic.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader-Italic.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],
@@ -495,6 +509,16 @@ export async function webResponseForRequest(
       contentType: publicAsset.contentType,
       body: publicAsset.body,
       headers: { "Cache-Control": "public, max-age=86400" },
+    };
+  }
+
+  const cityAsset = method === "GET" ? LANDING_CITY_ASSETS.get(url.pathname) : undefined;
+  if (cityAsset) {
+    return {
+      status: 200,
+      contentType: cityAsset.contentType,
+      body: cityAsset.body,
+      headers: { "Cache-Control": cityAsset.cacheControl, "X-Content-Type-Options": "nosniff" },
     };
   }
 
@@ -710,6 +734,29 @@ export async function webResponseForRequest(
   }
 
   return notFoundResponse("That Neo page does not exist yet.");
+}
+
+function loadLandingCityAssets(): Map<string, { body: Buffer; contentType: string; cacheControl: string }> {
+  const assets = new Map<string, { body: Buffer; contentType: string; cacheControl: string }>();
+  if (!existsSync(LANDING_CITY_ROOT)) return assets;
+  const walk = (directory: string, prefix: string) => {
+    for (const name of readdirSync(directory)) {
+      if (name.startsWith(".") || name === "src") continue;
+      const path = resolve(directory, name);
+      if (statSync(path).isDirectory()) {
+        walk(path, `${prefix}${name}/`);
+        continue;
+      }
+      const extension = name.slice(name.lastIndexOf(".")).toLowerCase();
+      const contentType = LANDING_CITY_CONTENT_TYPES[extension];
+      if (!contentType) continue;
+      // Modules are not content-hashed, so keep their cache short; media and the runtime change rarely.
+      const cacheControl = extension === ".js" ? "public, max-age=300, stale-while-revalidate=86400" : "public, max-age=86400";
+      assets.set(`/assets/landing/city/${prefix}${name}`, { body: readFileSync(path), contentType, cacheControl });
+    }
+  };
+  walk(LANDING_CITY_ROOT, "");
+  return assets;
 }
 
 function seedCatalogueAsset(pathname: string): WebResponse | undefined {
@@ -5752,25 +5799,34 @@ function commerceLandingPage(env: RuntimeEnv): string {
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
 }
 
-function parentLandingPage(env: RuntimeEnv): string {
-  const phone = env.PUBLIC_WHATSAPP_PHONE_NUMBER;
-  const commerce = phone && /\d/.test(phone) ? whatsappLink(phone, "Hi Neo") : undefined;
-  const homes = homesWhatsAppUrl(env);
-  const chat = (brand: "commerce" | "homes", url: string | undefined) => {
-    const name = neoBrand(brand).name;
-    return url
-      ? `<a href="${url}">Open ${name} in WhatsApp</a>`
-      : `<p>${name} chat is unavailable right now.</p>`;
-  };
+/**
+ * The single public Neo WhatsApp number used by every call to action on the parent
+ * page. It is deliberately separate from PUBLIC_WHATSAPP_PHONE_NUMBER, which is the
+ * Commerce sender: the parent page offers Homes and other capabilities too, so it may
+ * only link to a number that routes all of them (issue #87). Unset or malformed renders
+ * an honest "not open" state instead of a link to the wrong conversation.
+ */
+export function neoWhatsAppDigits(env: Pick<RuntimeEnv, "NEO_WHATSAPP_PHONE_NUMBER">): string | undefined {
+  const digits = env.NEO_WHATSAPP_PHONE_NUMBER?.replace(/\D/g, "");
+  return digits && digits.length >= 8 && digits.length <= 15 ? digits : undefined;
+}
 
+function parentLandingPage(env: RuntimeEnv): string {
+  const digits = neoWhatsAppDigits(env);
+  const chatHref = digits ? whatsappLink(digits, "Hi Neo") : "#start";
+  const config = {
+    whatsappNumber: digits ?? null,
+    environment: env.APP_ENV,
+    rive: LANDING_CITY_RIVE_READY,
+  };
+  // JSON inside <script type="application/json">: escape "<" so no value can close the element.
+  const configJson = JSON.stringify(config).replace(/</g, "\\u003c");
   return NEO_LANDING_PAGE
-    .replace("__NEO_PARENT_ORIGIN__", new URL(neoParentSiteUrl(env)).origin)
+    .replaceAll("__NEO_PARENT_ORIGIN__", new URL(neoParentSiteUrl(env)).origin)
     .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
-    .replaceAll("__NEO_COMMERCE_SITE_URL__", marketingLandingUrl(env, "commerce"))
-    .replaceAll("__NEO_HOMES_SITE_URL__", marketingLandingUrl(env, "homes"))
-    .replace("__COMMERCE_CHAT__", chat("commerce", commerce))
-    .replace("__HOMES_CHAT__", chat("homes", homes))
-    .replace("__TESTING_NOTE__", commerce || homes ? '<p class="status">Open for testing. Report bugs in chat.</p>' : "")
+    .replaceAll("__NEO_CHAT_HREF__", escapeHtml(chatHref))
+    .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="fine chat-note">WhatsApp chat with Neo isn\'t open in this environment yet. The previews on this page still work.</p>')
+    .replace("__NEO_CONFIG_JSON__", configJson)
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
 }
 

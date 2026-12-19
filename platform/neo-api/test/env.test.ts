@@ -717,3 +717,12 @@ function productionEnv(): Record<string, string> {
     IDENTITY_CREDENTIAL_VERSION: "dojah-2026-07-a",
   };
 }
+
+test("NEO_WHATSAPP_PHONE_NUMBER is optional and must be an international number when set", () => {
+  assert.equal(readEnv({}).NEO_WHATSAPP_PHONE_NUMBER, undefined);
+  assert.equal(readEnv({ NEO_WHATSAPP_PHONE_NUMBER: "+234 800 000 0000" }).NEO_WHATSAPP_PHONE_NUMBER, "+234 800 000 0000");
+  assert.throws(
+    () => readEnv({ NEO_WHATSAPP_PHONE_NUMBER: "call us" }),
+    (error) => error instanceof EnvError && error.message.includes("NEO_WHATSAPP_PHONE_NUMBER must be an international phone number"),
+  );
+});

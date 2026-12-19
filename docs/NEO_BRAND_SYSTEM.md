@@ -8,7 +8,7 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 
 | Brand | Product boundary | Canonical web address | WhatsApp identity | Availability |
 | --- | --- | --- | --- | --- |
-| Neo | Parent, shared legal, documentation, and navigation | `https://withneo.app` | None | Public information only |
+| Neo | Parent, shared legal, documentation, navigation, and the one-number entry page | `https://withneo.app` | The single number in `NEO_WHATSAPP_PHONE_NUMBER`, unset until it routes every capability | Public information and interactive previews; see [the parent landing page](NEO_LANDING_CITY.md) |
 | Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Open conversation testing when explicitly enabled; provider effects remain gated |
 | Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Open testing on the dedicated Homes route; not a certified public launch |
 
@@ -50,7 +50,7 @@ Reference sites may inform spacing, restraint, and interaction patterns, but the
 
 `homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Existing `/homes` routing remains a compatibility path.
 
-The parent and Homes landing pages expose a direct `Test Neo Homes` WhatsApp action only when an enabled Homes route supplies its exact public display number. `COMMERCE_OPEN_BETA_ENABLED=true` similarly removes the conversation allowlist from the dedicated Commerce route without extending private-beta provider-write authority. Website links and open conversations are feedback surfaces, not evidence of a certified transactional launch.
+The Homes landing page exposes a direct `Test Neo Homes` WhatsApp action only when an enabled Homes route supplies its exact public display number. The parent page never shows a product-specific number: every action there uses the one configured Neo number, and deploying it with a number requires that number to route every capability it offers (see [the parent landing page](NEO_LANDING_CITY.md#one-number)). `COMMERCE_OPEN_BETA_ENABLED=true` similarly removes the conversation allowlist from the dedicated Commerce route without extending private-beta provider-write authority. Website links and open conversations are feedback surfaces, not evidence of a certified transactional launch.
 
 ## WhatsApp and Meta boundary
 
@@ -102,8 +102,8 @@ It first reads the configured WABA, refuses an accidental duplicate, then attach
 ## Review checklist
 
 1. Use the right asset and name in the user-facing surface.
-2. Preserve the actual product boundary: parent content never suggests a shared WhatsApp identity.
-3. Keep unavailable surfaces factual. Homes has no public WhatsApp CTA.
+2. Preserve the actual product boundary: product pages keep their own WhatsApp identity; only the parent page presents the single Neo number, and only once that number routes every capability it offers.
+3. Keep unavailable surfaces factual. Every capability on the parent page carries an availability label (Beta, Interactive preview or Planned).
 4. Confirm a configured route resolves to the intended vertical before sending a message or Flow.
 5. Capture protected Meta and device evidence before claiming a display name, image, template, or activation is live.
 

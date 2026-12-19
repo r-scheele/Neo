@@ -116,12 +116,9 @@ test("routes parent, shop, Homes, legacy, app, API, and docs hosts by configured
       assert.equal(parentResponse.status, 200);
       const parentHtml = await parentResponse.text();
       assert.match(parentHtml, /rel="canonical" href="https:\/\/withneo\.app"/);
-      assert.match(parentHtml, /href="https:\/\/shop\.withneo\.app"/);
-      assert.match(parentHtml, /href="https:\/\/homes\.withneo\.app"/);
-      assert.match(parentHtml, /property="og:image" content="https:\/\/withneo\.app\/assets\/landing\/neo-main-street\.jpg"/);
-      assert.match(parentHtml, /Neo Homes chat is unavailable/);
-      assert.match(parentHtml, /Neo Commerce chat is unavailable/);
-      assert.doesNotMatch(parentHtml, /wa\.me\/|#availability|Open for testing/);
+      assert.match(parentHtml, /property="og:image" content="https:\/\/withneo\.app\/assets\/landing\/city\/og-neo-city\.jpg"/);
+      assert.match(parentHtml, /WhatsApp chat with Neo isn't open in this environment yet/);
+      assert.doesNotMatch(parentHtml, /wa\.me\/|__[A-Z_]+__/);
       assert.equal(commerceResponse.status, 200);
       assert.match(await commerceResponse.text(), /Neo Commerce \| Buy and sell on WhatsApp/);
       assert.equal(homesResponse.status, 200);
@@ -280,7 +277,7 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
   assert.match(localDocs, /href="\/homes">Neo Homes<\/a>/);
 });
 
-test("parent, Commerce, and Homes landing pages keep their distinct brands and product scopes", async () => {
+test("parent page uses one Neo number while Commerce and Homes keep their product scopes", async () => {
   await withWebDbAsync(async (db) => {
     const homesRouteEnv: RuntimeEnv = {
       ...testEnv,
@@ -312,38 +309,55 @@ test("parent, Commerce, and Homes landing pages keep their distinct brands and p
     const homes = await webResponseForRequest(db, homesRouteEnv, "GET", "/homes");
     assert.equal(landing?.status, 200);
     const landingHtml = String(landing?.body);
-    assert.match(landingHtml, /Neo \| Shopping and homes on WhatsApp/);
-    assert.match(landingHtml, /<span>What are you<\/span> <span>looking for\?<\/span>/);
+    assert.match(landingHtml, /<title>Neo \| Get things done on WhatsApp<\/title>/);
+    assert.match(landingHtml, /<h1 id="hero-title">Get things done on WhatsApp\.<\/h1>/);
     assert.match(landingHtml, /rel="canonical" href="\/"/);
-    assert.match(landingHtml, /href="\/commerce">\s*<strong>Neo Commerce/);
-    assert.match(landingHtml, /href="\/homes">\s*<strong>Neo Homes/);
+    assert.match(landingHtml, /placeholder="What do you need today\?"/);
     assert.match(landingHtml, /href="\/docs"/);
-    assert.match(landingHtml, /Tell Neo what you need on WhatsApp\./);
-    assert.match(landingHtml, /id="how-neo-works" aria-labelledby="guide-title"/);
-    assert.match(landingHtml, /Buy and sell products on WhatsApp\./);
-    assert.match(landingHtml, /Find or list a home privately\./);
     assert.match(landingHtml, /only when both people agree/);
-    assert.match(landingHtml, /neo-main-street-768\.avif/);
-    assert.doesNotMatch(landingHtml, /neo-scroll-motion|__[A-Z_]+__|#availability/);
-    assert.match(landingHtml, /Neo Commerce chat is unavailable/);
-    assert.match(landingHtml, /href="https:\/\/wa\.me\/2349165853918\?text=Hi%20Neo%2C%20I%20want%20to%20test%20Neo%20Homes">Open Neo Homes in WhatsApp/);
-
+    assert.match(landingHtml, /\/assets\/landing\/city\/main\.js/);
+    const font = await webResponseForRequest(db, testEnv, "GET", "/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2");
+    assert.equal(font?.status, 200);
+    assert.equal(font?.contentType, "font/woff2");
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/poster.jpg"))?.status, 200);
+    // The parent page never links to product subdomains or a product-specific number.
+    assert.doesNotMatch(landingHtml, /__[A-Z_]+__|href="\/(?:commerce|homes)"|2349165853918/);
+    assert.doesNotMatch(landingHtml, /wa\.me\//);
+    assert.match(landingHtml, /WhatsApp chat with Neo isn't open in this environment yet/);
+    assert.match(landingHtml, /<script type="application\/json" id="neo-config">\{"whatsappNumber":null,"environment":"test","rive":(?:true|false)\}<\/script>/);
     assert.doesNotMatch(landingHtml, /neo-(?:commerce|homes)-logo\.png/);
-    assert.doesNotMatch(landingHtml, /Neo for Nigeria/);
     assert.match(landingHtml, /Neo Commerce Labs Ltd/);
     assert.doesNotMatch(landingHtml, /not public|invite-only|controlled qualification/i);
-    assert.match(String(landing?.body), /href="\/privacy"/);
-    assert.match(String(landing?.body), /href="\/terms"/);
-    assert.match(String(landing?.body), /href="\/data-deletion"/);
+    assert.match(landingHtml, /href="\/privacy"/);
+    assert.match(landingHtml, /href="\/terms"/);
+    assert.match(landingHtml, /href="\/data-deletion"/);
 
-    const bothChats = await webResponseForRequest(db, {
+    // The Commerce sender alone never becomes the parent page's number.
+    const commerceOnly = await webResponseForRequest(db, { ...homesRouteEnv, PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812" }, "GET", "/");
+    assert.doesNotMatch(String(commerceOnly?.body), /wa\.me\/|2347041074812/);
+
+    const oneNumber = await webResponseForRequest(db, {
       ...homesRouteEnv,
-      PUBLIC_WHATSAPP_PHONE_NUMBER: "+1 202 555 0174",
+      PUBLIC_WHATSAPP_PHONE_NUMBER: "+2347041074812",
+      NEO_WHATSAPP_PHONE_NUMBER: "+1 202 555 0174",
     }, "GET", "/");
-    const bothHtml = String(bothChats?.body);
-    assert.match(bothHtml, /href="https:\/\/wa\.me\/12025550174\?text=Hi%20Neo">Open Neo Commerce in WhatsApp/);
-    assert.equal(bothHtml.match(/https:\/\/wa\.me\//g)?.length, 2);
-    assert.match(bothHtml, /Open for testing\. Report bugs in chat\./);
+    const oneNumberHtml = String(oneNumber?.body);
+    const links = oneNumberHtml.match(/https:\/\/wa\.me\/\d+/g) ?? [];
+    assert.ok(links.length >= 2);
+    assert.deepEqual([...new Set(links)], ["https://wa.me/12025550174"]);
+    assert.match(oneNumberHtml, /href="https:\/\/wa\.me\/12025550174\?text=Hi%20Neo"/);
+    assert.match(oneNumberHtml, /"whatsappNumber":"12025550174"/);
+    assert.doesNotMatch(oneNumberHtml, /isn't open in this environment/);
+
+    const malformed = await webResponseForRequest(db, { ...testEnv, NEO_WHATSAPP_PHONE_NUMBER: "call us" }, "GET", "/");
+    assert.doesNotMatch(String(malformed?.body), /wa\.me\//);
+
+    const runtime = await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/main.js");
+    assert.equal(runtime?.status, 200);
+    assert.equal(runtime?.contentType, "text/javascript; charset=utf-8");
+    assert.equal(runtime?.headers?.["X-Content-Type-Options"], "nosniff");
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/rive/src/neo-status.rml"))?.status, 404);
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/../landing-parent.html"))?.status, 404);
 
     assert.equal(commerce?.status, 200);
     const commerceHtml = String(commerce?.body);
@@ -583,8 +597,8 @@ test("seller waitlist captures normalized WhatsApp phone idempotently", async ()
       assert.match(pageBody, /Bring customers back/);
       assert.match(pageBody, /Get early access/);
       assert.doesNotMatch(pageBody.replace(/<style>[\s\S]*?<\/style>/, ""), /\b(?:AI|LLM|automation|intelligent)\b/i);
-      assert.match(homeBody, /Neo \| Shopping and homes on WhatsApp/);
-      assert.match(homeBody, /Tell Neo what you need on WhatsApp\./);
+      assert.match(homeBody, /Neo \| Get things done on WhatsApp/);
+      assert.match(homeBody, /What do you need today\?/);
       assert.doesNotMatch(homeBody, /invite-only, controlled experience/i);
       assert.doesNotMatch(homeBody, /action="\/waitlist" method="post"/);
 
