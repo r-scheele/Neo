@@ -95,13 +95,14 @@ export function parseWhatsAppRouteAccessTokens(value: string | undefined): Reado
   return tokens;
 }
 
-export function configuredWhatsAppRouteAccessToken(
-  route: Pick<WhatsAppNumberRouteConfig, "domain" | "businessAccountId" | "phoneNumberId" | "credentialProfileId">,
-  env: Pick<RuntimeEnv, "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_ACCESS_TOKEN" | "WHATSAPP_ROUTE_ACCESS_TOKENS">,
-): string | undefined {
+export function configuredWhatsAppRouteCredential(
+  route: Pick<WhatsAppNumberRouteConfig, "domain" | "businessAccountId" | "phoneNumberId" | "credentialProfileId" | "credentialVersion">,
+  env: Pick<RuntimeEnv, "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_ACCESS_TOKEN" | "META_CREDENTIAL_VERSION" | "WHATSAPP_ROUTE_ACCESS_TOKENS">,
+): { accessToken: string; credentialVersion: string | undefined } | undefined {
   if (route.domain === "commerce" && route.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
     && route.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID && env.META_WHATSAPP_ACCESS_TOKEN?.trim()) {
-    return env.META_WHATSAPP_ACCESS_TOKEN.trim();
+    return { accessToken: env.META_WHATSAPP_ACCESS_TOKEN.trim(), credentialVersion: env.META_CREDENTIAL_VERSION };
   }
-  return parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS).get(route.credentialProfileId);
+  const accessToken = parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS).get(route.credentialProfileId);
+  return accessToken ? { accessToken, credentialVersion: route.credentialVersion } : undefined;
 }

@@ -131,7 +131,8 @@ export async function runStagingWhatsAppQualification(source = envSourceFromDotE
     const databaseFingerprint = await databaseTargetSha256(db, databaseUrl);
     assert(databaseFingerprint === options.expectedDatabaseTargetSha256, "The staging database does not match the protected qualification target.");
     const health = await checkRuntimeHealth(options, env);
-    if (!manual) await assertDeployedLogisticsTarget(options.baseUrl, certificationTargets.logistics);
+    const requiredTargets = manual ? [certificationTargets.whatsapp] : [certificationTargets.whatsapp, certificationTargets.logistics];
+    await assertDeployedProviderTargets(options.baseUrl, databaseFingerprint, requiredTargets);
     const meta = await checkMetaTargets(env, options, localFlowAsset);
     const challenge = await checkWebhookVerification(options.baseUrl, required(env.META_WHATSAPP_WEBHOOK_VERIFY_TOKEN, "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN"));
     const ping = await exchangeFlowRequest(options.baseUrl, env, localFlowAsset, { version: "3.0", action: "ping", data: {} });
@@ -170,6 +171,7 @@ export async function runStagingWhatsAppQualification(source = envSourceFromDotE
       await delay(QUIET_PERIOD_MS);
       assert(await countRepliesForInbox(db, webhook.inboxEventId) === 1, "Expected one Meta-accepted diagnostic reply.");
       assert(equalJson(await commerceCounts(db), before), "Manual staging diagnostics must not write commerce state.");
+      await assertDeployedProviderTargets(options.baseUrl, databaseFingerprint, requiredTargets);
       const diagnostic = signManualStagingDiagnostic({
         target, qualificationRunId: options.qualificationRunId, completedAt: new Date().toISOString(),
         inboxEventIdSha256: sha256ReleaseQualificationValue(webhook.inboxEventId),
@@ -209,7 +211,7 @@ export async function runStagingWhatsAppQualification(source = envSourceFromDotE
       const quietReplyCount = await countRepliesForInbox(db, webhook.inboxEventId);
       assert(quietReplyCount === 1, `Expected one reply after the quiet period; observed ${quietReplyCount}.`);
 
-      await assertDeployedLogisticsTarget(options.baseUrl, certificationTargets.logistics);
+      await assertDeployedProviderTargets(options.baseUrl, databaseFingerprint, requiredTargets);
       const completedAt = new Date().toISOString();
       const evidence = signReleaseQualificationEvidence({
         outcome: "passed",
@@ -361,13 +363,18 @@ async function checkRuntimeHealth(options: Options, env: RuntimeEnv): Promise<{ 
   return { providerEnvironment: String(health.providerEnvironment), sharedWabaAcknowledged };
 }
 
-async function assertDeployedLogisticsTarget(baseUrl: URL, target: ProviderCertificationTarget): Promise<void> {
+async function assertDeployedProviderTargets(baseUrl: URL, databaseFingerprint: string, targets: ProviderCertificationTarget[]): Promise<void> {
   const response = await fetch(new URL("/health/providers", baseUrl), { redirect: "error", signal: AbortSignal.timeout(15_000) });
   const health = await jsonObject(response, "staging provider health");
-  const logistics = arrayRecords(health.certification).find((entry) => entry.capability === "logistics");
-  assert(logistics?.provider === target.provider && logistics.required === true && logistics.certified === true
-    && logistics.targetSha256 === providerCertificationTargetSha256(target),
-  "The deployed logistics certification does not match the expected staging target.");
+  assert(health.databaseTargetSha256 === databaseFingerprint && health.certificationEnvironment === targets[0]?.environment,
+    "The serving deployment does not match the protected staging database and certification environment.");
+  const certification = arrayRecords(health.certification);
+  for (const target of targets) {
+    const deployed = certification.find((entry) => entry.capability === target.capability);
+    assert(deployed?.provider === target.provider && deployed.required === true && deployed.certified === true
+      && deployed.targetSha256 === providerCertificationTargetSha256(target),
+    `The deployed ${target.capability} certification does not match the expected staging target.`);
+  }
 }
 
 async function checkMetaTargets(
@@ -385,7 +392,7 @@ async function checkMetaTargets(
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(20_000),
     });
-    return await jsonObject(response, `Meta Graph ${path}`);
+    return await jsonObject(response, "Meta Graph");
   };
 
   const phoneNumbers = await graph(`/${encodeURIComponent(wabaId)}/phone_numbers?fields=id&limit=100`);
@@ -397,7 +404,7 @@ async function checkMetaTargets(
   const validationErrors = Array.isArray(details.validation_errors) ? details.validation_errors : [];
   assert(validationErrors.length === 0, `Meta reports ${validationErrors.length} Flow validation errors.`);
   const status = textValue(details.status);
-  assert(status === "DRAFT" || status === "PUBLISHED", `Unexpected Meta Flow status: ${status || "missing"}.`);
+  assert(status === "DRAFT" || status === "PUBLISHED", "Meta Flow status is neither DRAFT nor PUBLISHED.");
 
   const previewResult = await graph(`/${encodeURIComponent(flowId)}?fields=preview.invalidate(false)`) as MetaFlowDetails;
   const previewUrl = textValue(previewResult.preview?.preview_url);
@@ -605,11 +612,11 @@ async function exchangeFlowRequest(
 function validateResponseAgainstAsset(asset: FlowAsset, response: FlowEndpointResponse): void {
   if (!response.screen) return;
   const screen = asset.screens?.find((candidate) => candidate.id === response.screen);
-  assert(Boolean(screen), `Endpoint returned screen ${response.screen}, which is absent from the candidate Flow asset.`);
+  assert(Boolean(screen), "Endpoint returned a screen absent from the candidate Flow asset.");
   const schema = screen?.data ?? {};
   for (const [key, value] of Object.entries(response.data)) {
     const declaration = schema[key];
-    assert(Boolean(declaration), `Endpoint returned undeclared ${response.screen}.${key}.`);
+    assert(Boolean(declaration), `Endpoint returned an undeclared field on ${response.screen}.`);
     const expected = textValue(declaration?.type);
     if (expected === "string") assert(typeof value === "string", `${response.screen}.${key} must be a string.`);
     if (expected === "boolean") assert(typeof value === "boolean", `${response.screen}.${key} must be a boolean.`);
@@ -677,14 +684,14 @@ async function postStagingMessageWebhook(
 async function waitForSingleDeliveredReply(db: AppDatabase, inboxEventId: string, sessionId: string, tester: string, checkout: boolean) {
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
-    const inbox = await db.queryOne<{ status: string; error_message: string | null }>(
-      "SELECT status, error_message FROM inbox_events WHERE id = $1",
+    const inbox = await db.queryOne<{ status: string }>(
+      "SELECT status FROM inbox_events WHERE id = $1",
       [inboxEventId],
     );
     const commands = await replyCommandsForInbox(db, inboxEventId);
-    if (inbox?.status === "dead_letter") throw new Error(`WhatsApp inbox event dead-lettered: ${inbox.error_message ?? "unknown error"}.`);
+    if (inbox?.status === "dead_letter") throw new Error("WhatsApp inbox event dead-lettered.");
     if (commands.some((command) => command.status === "dead_letter")) {
-      throw new Error(`WhatsApp reply dead-lettered: ${commands.find((command) => command.status === "dead_letter")?.error_message ?? "unknown error"}.`);
+      throw new Error("WhatsApp reply dead-lettered.");
     }
     if (inbox?.status === "completed" && commands.length === 1 && commands[0]?.status === "completed") {
       const command = commands[0]!;
@@ -721,10 +728,9 @@ async function replyCommandsForInbox(db: AppDatabase, inboxEventId: string) {
     provider: string;
     canonical_payload_json: string;
     provider_reference: string | null;
-    error_message: string | null;
     created_at: string;
   }>(
-    `SELECT status, provider, canonical_payload_json, provider_reference, error_message, created_at
+    `SELECT status, provider, canonical_payload_json, provider_reference, created_at
      FROM outbox_commands
      WHERE command_type = 'whatsapp_send' AND idempotency_key LIKE $1
      ORDER BY ordering_sequence ASC, id ASC`,
@@ -789,9 +795,7 @@ async function jsonObject(response: Response, label: string): Promise<Record<str
   }
   assertRecord(payload, label);
   if (!response.ok) {
-    const error = payload.error;
-    const message = typeof error === "object" && error ? textValue((error as Record<string, unknown>).message) : "";
-    throw new Error(`${label} failed with HTTP ${response.status}${message ? `: ${message.slice(0, 300)}` : ""}.`);
+    throw new Error(`${label} failed with HTTP ${response.status}.`);
   }
   return payload;
 }

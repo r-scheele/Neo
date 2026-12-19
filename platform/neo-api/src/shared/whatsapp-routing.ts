@@ -13,7 +13,7 @@ import {
 } from "./platform/channel-routing";
 import type { VersionedContractId } from "./platform/domain-tools";
 import type { WhatsAppInboundWebhookEvent } from "./whatsapp-contracts";
-import { configuredWhatsAppRouteAccessToken, parseWhatsAppNumberRoutes, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
+import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
 
 export { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
 
@@ -88,22 +88,28 @@ export function resolveWhatsAppRouteAccessToken(
     legacyBusinessAccountId?: string;
     legacyPhoneNumberId?: string;
     legacyAccessToken?: string;
+    legacyCredentialVersion?: string;
     routeAccessTokens?: string;
   },
 ): string {
-  const token = configuredWhatsAppRouteAccessToken({
+  const credential = configuredWhatsAppRouteCredential({
     domain: route.domain, businessAccountId: route.accountId, phoneNumberId: route.addressId,
     credentialProfileId: route.operationalProfile.credentialProfileId,
+    credentialVersion: route.operationalProfile.credentialVersion,
   }, {
     META_WHATSAPP_BUSINESS_ACCOUNT_ID: credentials.legacyBusinessAccountId,
     META_WHATSAPP_PHONE_NUMBER_ID: credentials.legacyPhoneNumberId,
     META_WHATSAPP_ACCESS_TOKEN: credentials.legacyAccessToken,
     WHATSAPP_ROUTE_ACCESS_TOKENS: credentials.routeAccessTokens,
+    META_CREDENTIAL_VERSION: credentials.legacyCredentialVersion,
   });
-  if (!token) {
+  if (!credential) {
     throw new Error(`WhatsApp route ${route.routeId} requires secret credential profile ${route.operationalProfile.credentialProfileId} in WHATSAPP_ROUTE_ACCESS_TOKENS.`);
   }
-  return token;
+  if (route.environment === "staging" && credential.credentialVersion !== route.operationalProfile.credentialVersion) {
+    throw new Error("WHATSAPP_NUMBER_ROUTES and META_CREDENTIAL_VERSION must agree for the staging sender.");
+  }
+  return credential.accessToken;
 }
 
 export function whatsappRouteDirectoryFromEnv(env: Pick<RuntimeEnv,
@@ -194,7 +200,7 @@ export function whatsappNumberRouteCertificationTarget(
 export function configuredStagingWhatsAppRoute(env: RuntimeEnv): ChannelRoute {
   const directory = whatsappRouteDirectoryFromEnv(env);
   const route = directory && [...directory.values()].find((candidate) => candidate.enabled
-    && candidate.environment === "staging" && candidate.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+    && candidate.domain === "commerce" && candidate.environment === "staging" && candidate.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
     && candidate.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID);
   if (!route) throw new Error("Staging Meta requires an enabled route for the configured sender.");
   return route;

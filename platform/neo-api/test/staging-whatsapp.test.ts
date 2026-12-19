@@ -6,14 +6,12 @@ import test from "node:test";
 
 import { createAppServer } from "../src/entry/dev-server";
 import { createOpenApiDocument } from "../src/entry/openapi";
-import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createFlutterwavePaymentProvider, createPaystackPaymentProvider } from "../src/shared/payments";
 import { createPaystackPayoutProvider } from "../src/shared/payout-provider";
 import { createKwikLogisticsProviderFromEnv, createSendboxLogisticsProviderFromEnv } from "../src/shared/shipments";
-import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
-import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
 
 const env = {
   APP_ENV: "staging",
@@ -61,8 +59,6 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
   try {
     await runMigrations(db);
     const provider = createMetaWhatsAppProviderFromEnv(env);
-    const channelRoutes = whatsappRouteDirectoryFromEnv(env);
-    let statusCalls = 0;
     function signedEnvelope(phoneIds: Array<string | undefined>, status = false) {
       const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{
         id: "10001",
@@ -76,27 +72,6 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
       const signature = `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(rawBody).digest("hex")}`;
       return { rawBody, signature };
     }
-    async function receive(phoneIds: Array<string | undefined>, status = false) {
-      return await receiveWhatsAppCallback(db, {
-        provider, ...signedEnvelope(phoneIds, status), channelRoutes, environment: "staging",
-        async receiveApplicationStatuses() { statusCalls += 1; return false; },
-      });
-    }
-    for (const phoneIds of [["20001"], ["20002", "20001"]]) {
-      await assert.rejects(receive(phoneIds), { message: /receiving number/ });
-    }
-    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count), 0);
-    assert.equal(statusCalls, 0);
-    assert.equal((await receive(["20002"]))?.duplicate, false);
-    assert.equal((await receive(["20002"]))?.duplicate, true);
-    const beforeStatus = statusCalls;
-    await assert.rejects(receive([undefined], true), /receiving number/);
-    await assert.rejects(receive(["20002", undefined], true), /receiving number/);
-    assert.equal(statusCalls, beforeStatus);
-    assert.equal((await receive(["20002"], true))?.event.eventType, "whatsapp_status");
-    assert.equal(statusCalls, beforeStatus + 1);
-    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count), 2);
-
     const testKey = "sk_test_synthetic_fixture";
     assert.throws(() => createAppServer({ db, env: { ...runtime, PAYSTACK_SECRET_KEY: "sk_live_synthetic_refused" } }), /PAYSTACK_SECRET_KEY/);
     const server = createAppServer({
@@ -120,12 +95,26 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
         "SELECT (SELECT COUNT(*) FROM rate_limit_buckets) AS buckets, (SELECT COUNT(*) FROM inbox_events) AS inbox",
       );
       const before = await counts();
+      const originalBusinessRows = await businessRows(db);
       const rejectedMeta = signedEnvelope(["20001"]);
       const metaResponse = await fetch(`${url}/webhooks/whatsapp`, {
         method: "POST", body: rejectedMeta.rawBody, headers: { "x-hub-signature-256": rejectedMeta.signature },
       });
       assert.equal(metaResponse.status, 400, await metaResponse.text());
       assert.deepEqual(await counts(), before);
+        for (const [addresses, expected] of [
+        [[undefined], 400], [["20002", undefined], 400], [["20002", "20001"], 400], [["20002"], 200],
+      ] as const) {
+        const status = signedEnvelope([...addresses], true);
+        const response = await fetch(`${url}/webhooks/whatsapp`, {
+          method: "POST", body: status.rawBody, headers: { "x-hub-signature-256": status.signature },
+        });
+        assert.equal(response.status, expected, await response.text());
+        if (expected === 400) assert.deepEqual(await counts(), before);
+      }
+      assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM inbox_events WHERE event_type = 'whatsapp_status' AND domain = 'commerce'"))?.count, 1);
+      const afterStatus = await counts();
+      assert.deepEqual(await businessRows(db), originalBusinessRows);
       for (const [path, expected] of [
         ["/webhooks/whatsapp/flows", 432], ["/webhooks/paystack", 401],
         ["/webhooks/payout", 401], ["/webhooks/flutterwave", 400],
@@ -134,7 +123,8 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
         const response = await fetch(`${url}${path}`, { method: "POST", body: JSON.stringify({ event: "charge.success" }) });
         assert.equal(response.status, expected, path);
         await response.text();
-        assert.deepEqual(await counts(), before, path);
+        assert.deepEqual(await counts(), afterStatus, path);
+        assert.deepEqual(await businessRows(db), originalBusinessRows, path);
       }
       const body = JSON.stringify({ event: "charge.success", data: {
         id: "synthetic-transaction", reference: "synthetic-order", status: "success", amount: 100, currency: "NGN",
@@ -146,8 +136,8 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
       });
       assert.equal(verified.status, 200, await verified.text());
       const after = await counts();
-      assert.equal(Number(after?.buckets), Number(before?.buckets) + 1);
-      assert.equal(Number(after?.inbox), Number(before?.inbox) + 1);
+      assert.equal(Number(after?.buckets), Number(afterStatus?.buckets) + 1);
+      assert.equal(Number(after?.inbox), Number(afterStatus?.inbox) + 1);
     } finally {
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -199,10 +189,12 @@ test("staging callbacks verify the selected provider before consuming a durable 
         const send = (signature: string) => fetch(url, { method: "POST", body, headers: { [fixture.header]: signature } });
         const before = await counts();
         assert.ok(before);
+        const originalBusinessRows = await businessRows(db);
         const refused = await send("incorrect");
         assert.equal(refused.status, 401, fixture.path);
         await refused.text();
         assert.deepEqual(await counts(), before);
+        assert.deepEqual(await businessRows(db), originalBusinessRows, fixture.path);
         const signature = createHmac(fixture.algorithm, fixture.key).update(body).digest(fixture.encoding);
         const accepted = await send(signature);
         assert.equal(accepted.status, 200, `${fixture.path}: ${await accepted.text()}`);
@@ -215,3 +207,14 @@ test("staging callbacks verify the selected provider before consuming a durable 
     await db.close();
   }
 });
+
+async function businessRows(db: AppDatabase) {
+  return await db.queryOne(`SELECT
+    (SELECT jsonb_agg(o ORDER BY id) FROM orders o) orders,
+    (SELECT jsonb_agg(p ORDER BY id) FROM payments p) payments,
+    (SELECT jsonb_agg(q ORDER BY id) FROM shipment_quotes q) quotes,
+    (SELECT jsonb_agg(s ORDER BY id) FROM shipments s) shipments,
+    (SELECT jsonb_agg(i ORDER BY id) FROM inventory_ledger i) inventory,
+    (SELECT jsonb_agg(p ORDER BY id) FROM payout_transfer_attempts p) payout_attempts,
+    (SELECT jsonb_agg(c ORDER BY id) FROM outbox_commands c) outbox`);
+}

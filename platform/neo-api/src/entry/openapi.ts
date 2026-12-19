@@ -350,6 +350,8 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
               required: ["ai", "identity", "logistics", "payment", "whatsapp"],
               properties: Object.fromEntries(["ai", "identity", "logistics", "payment", "whatsapp"].map((name) => [name, { type: "string" }])),
             },
+            databaseTargetSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+            certificationEnvironment: { type: "string" },
             certification: { type: "array", description: "Public-safe exact-target certification summaries.", items: reference("ProviderCertificationHealth") },
             observed: { type: "array", items: reference("ProviderObservation") },
           },

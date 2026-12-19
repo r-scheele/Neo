@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { configuredWhatsAppRouteAccessToken, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
+import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
 
@@ -95,6 +95,7 @@ export type RuntimeEnv = {
   LOGISTICS_PROVIDER?: string;
   AUTH_SESSION_SECRET?: string;
   HOMES_ACCESS_SANDBOX_SECRET?: string;
+  HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
@@ -180,6 +181,7 @@ const ISOLATION_LIST_FIELDS = [
 
 const OPTIONAL_STRING_FIELDS = [
   "HOMES_ACCESS_SANDBOX_SECRET",
+  "HOMES_INSPECTION_SANDBOX_SECRET",
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
@@ -754,11 +756,16 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   try {
     parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS);
     if (!env.MOCK_WHATSAPP_PROVIDER && routes?.length) {
-      if (!routes.some((route) => route.enabled && route.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+      if (!routes.some((route) => route.enabled && route.domain === "commerce" && route.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
         && route.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID)) issues.add("WHATSAPP_NUMBER_ROUTES");
       for (const route of routes.filter((candidate) => candidate.enabled)) {
         if (!isStagingCredentialVersion(route.credentialVersion)) issues.add("WHATSAPP_NUMBER_ROUTES");
-        if (!configuredWhatsAppRouteAccessToken(route, env)) issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+        const credential = configuredWhatsAppRouteCredential(route, env);
+        if (!credential) issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+        else if (credential.credentialVersion !== route.credentialVersion) {
+          issues.add("WHATSAPP_NUMBER_ROUTES");
+          issues.add("META_CREDENTIAL_VERSION");
+        }
       }
     }
   } catch {
@@ -923,6 +930,10 @@ function validateRouteAccessTokenMap(value: string, issues: string[]): void {
   } catch {
     issues.push("WHATSAPP_ROUTE_ACCESS_TOKENS must be a non-empty JSON object of stable credential profile IDs to secret values.");
   }
+}
+
+export function effectiveLogisticsDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
+  return env.APP_ENV === "staging" ? "outbox" : env.LOGISTICS_DELIVERY_MODE ?? "direct";
 }
 
 export function effectivePaymentDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {

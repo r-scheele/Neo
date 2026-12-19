@@ -513,12 +513,17 @@ esac
     };
     const requests: string[] = [];
     const openedChatUrls: string[] = [];
+    let serverDatabase = target.databaseTargetSha256;
+    let serverCertification = target.providerEnvironment;
     let graphPhone: Record<string, unknown> = { id: "20002", display_phone_number: "+2348000000003" };
     t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
       if (url.origin === target.endpointOrigin && url.pathname === "/health") return Response.json({
         ok: true, appEnv: "staging", applicationRelease: target.release, applicationImageDigest: target.imageDigest, mockProvidersEnabled: false,
+      });
+      if (url.origin === target.endpointOrigin && url.pathname === "/health/providers") return Response.json({
+        databaseTargetSha256: serverDatabase, certificationEnvironment: serverCertification,
       });
       if (url.origin === target.endpointOrigin && url.pathname === "/ready") return Response.json({ ok: true });
       if (url.host === "graph.facebook.com" && url.pathname === "/v25.0/20002") return Response.json(graphPhone);
@@ -541,6 +546,13 @@ esac
     await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /database does not match the signed staging target/);
     assert.equal(requests.length, 0);
     await signFixture(target.databaseTargetSha256);
+    serverDatabase = "0".repeat(64);
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /serving deployment does not match/);
+    serverDatabase = target.databaseTargetSha256;
+    serverCertification = "staging-unexpected";
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /serving deployment does not match/);
+    serverCertification = target.providerEnvironment;
+    assert.equal(requests.some((request) => request.includes("/v25.0/")), false);
     await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /chat number does not match/);
     graphPhone = { id: "20002" };
     await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /did not return the verified staging phone/);

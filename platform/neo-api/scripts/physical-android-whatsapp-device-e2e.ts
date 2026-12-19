@@ -16,7 +16,7 @@ import {
 import { openDatabase, type AppDatabase } from "../src/shared/db";
 import { envSourceFromDotEnv, readEnv } from "../src/shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
-import { databaseTargetSha256, parseReleaseQualificationEvidence, sha256ReleaseQualificationJson, sha256ReleaseQualificationValue, verifyReleaseQualificationEvidence } from "../src/shared/release-qualification";
+import { databaseTargetSha256, parseReleaseQualificationEvidence, sha256ReleaseQualificationJson, sha256ReleaseQualificationValue, verifyReleaseQualificationEvidence, type ReleaseQualificationTarget } from "../src/shared/release-qualification";
 
 const SCENARIOS_PATH = resolve(process.cwd(), "assets/whatsapp-device-e2e/scenarios.json");
 const FLOW_ASSET_PATH = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
@@ -142,7 +142,7 @@ try {
   assert(options.simPhone === normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE"))
     && env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(options.simPhone),
   "The phone's confirmed SIM must be the allowlisted Meta staging recipient.");
-  await assertRuntimeHealth(options);
+  await assertRuntimeHealth(options, verifiedTarget);
   const verifiedChat = await verifyStagingDeviceChat(stagePhoneId, options.neoPhone, async (id) => {
     const version = env.META_GRAPH_API_VERSION ?? "v25.0";
     assert(/^v[0-9]+\.[0-9]+$/.test(version), "Invalid Meta Graph API version.");
@@ -446,7 +446,7 @@ async function webdriverJson(options: Options, path: string, init: RequestInit):
   return payload;
 }
 
-async function assertRuntimeHealth(options: Options): Promise<void> {
+async function assertRuntimeHealth(options: Options, target: ReleaseQualificationTarget): Promise<void> {
   const healthResponse = await fetch(new URL("/health", options.baseUrl), { signal: AbortSignal.timeout(15_000) });
   const health = await healthResponse.json() as Record<string, unknown>;
   assert(healthResponse.ok && health.ok === true, `Staging /health failed with HTTP ${healthResponse.status}.`);
@@ -454,6 +454,11 @@ async function assertRuntimeHealth(options: Options): Promise<void> {
   assert(health.applicationRelease === options.expectedRelease, "Staging is not running the exact release.");
   assert(health.applicationImageDigest === options.expectedImageDigest, "Staging is not running the exact image.");
   assert(health.mockProvidersEnabled === false, "Staging reports mocked providers.");
+  const providerResponse = await fetch(new URL("/health/providers", options.baseUrl), { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  assert(providerResponse.ok, "Staging provider health is unavailable.");
+  const providerHealth = record(await providerResponse.json());
+  assert(providerHealth.databaseTargetSha256 === target.databaseTargetSha256
+    && providerHealth.certificationEnvironment === target.providerEnvironment, "The serving deployment does not match the signed staging database and certification environment.");
   const ready = await fetch(new URL("/ready", options.baseUrl), { signal: AbortSignal.timeout(15_000) });
   assert(ready.ok, `Staging /ready failed with HTTP ${ready.status}.`);
 }

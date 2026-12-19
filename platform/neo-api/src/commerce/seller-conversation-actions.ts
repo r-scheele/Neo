@@ -1,3 +1,5 @@
+import { assertStagingCommerceWrite } from "./staging-writes";
+import type { RuntimeEnv } from "../shared/env";
 import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync } from "../shared/audit";
@@ -512,6 +514,7 @@ export async function executeSellerOrderFulfilmentAction(
     expectedOrderStatus: string;
     expectedQuoteId?: string;
     idempotencyKey: string;
+    stagingCommerceEnv?: RuntimeEnv;
     logisticsProvider?: LogisticsProvider;
     logisticsDeliveryMode?: DeliveryMode;
     traceId?: string;
@@ -526,6 +529,7 @@ export async function executeSellerOrderFulfilmentAction(
     const merchant = await getMerchant(db, merchantId);
     const user = await getUser(db, actorUserId);
     if (merchant.ownerUserId !== actorUserId) throw new Error("Seller fulfilment requires the current merchant owner.");
+    await assertStagingCommerceWrite(db, input.stagingCommerceEnv, user.phoneNumber);
     const authorization: SellerOrderFulfilmentActionFact["authorization"] = { kind: "verified_seller", actorUserId, merchantOwnerUserId: merchant.ownerUserId, merchantId };
     const payloadHash = sha256(canonicalJson({ merchantId, orderId, action: input.action, expectedOrderStatus: input.expectedOrderStatus, expectedQuoteId: input.expectedQuoteId }));
     const existing = await db.queryOne<ActionReceiptRow>("SELECT * FROM conversation_action_receipts WHERE action_type = $1 AND idempotency_key = $2", [`seller_order_${input.action}`, idempotencyKey]);
@@ -579,14 +583,14 @@ export async function executeSellerOrderFulfilmentAction(
             providerCommandId = command.id;
             return { order: before };
           })()
-        : await applySellerOrderAction(db, { merchant, user, order: before, intent: input.action, logisticsProvider: input.logisticsProvider, logisticsDeliveryMode: input.logisticsDeliveryMode, traceId: input.traceId });
+        : await applySellerOrderAction(db, { merchant, user, order: before, intent: input.action, stagingCommerceEnv: input.stagingCommerceEnv, logisticsProvider: input.logisticsProvider, logisticsDeliveryMode: input.logisticsDeliveryMode, traceId: input.traceId });
       const after = await getOrder(db, orderId);
       const currentQuote = result.quote ?? (quote ? await getShipmentQuote(db, quote.id) : await latestPendingShipmentQuote(db, orderId));
       const shipment = "shipment" in result ? result.shipment ?? await shipmentForOrder(db, orderId) : await shipmentForOrder(db, orderId);
       const providerOutcome: SellerOrderFulfilmentActionFact["providerOutcome"] = input.action === "request_dispatch"
         ? providerCommandId ? "queued" : "quote_recorded"
         : input.action === "confirm_dispatch"
-          ? input.logisticsDeliveryMode === "outbox" ? "queued" : "confirmed"
+          ? (input.stagingCommerceEnv?.APP_ENV === "staging" || input.logisticsDeliveryMode === "outbox") ? "queued" : "confirmed"
           : "not_contacted";
       const fact: SellerOrderFulfilmentActionFact = {
         authorization, action: input.action, merchantId, orderId, orderNumber: after.orderNumber,

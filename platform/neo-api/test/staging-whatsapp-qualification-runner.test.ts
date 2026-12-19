@@ -120,6 +120,7 @@ test("the manual qualification runner signs one queued Meta reply after the depl
 
       const remoteCalls: string[] = [];
       let sent = 0;
+      let failGraph = false;
       t.mock.method(globalThis, "fetch", async (target: string | URL, init?: RequestInit) => {
         const url = new URL(String(target));
         remoteCalls.push(url.pathname);
@@ -128,6 +129,7 @@ test("the manual qualification runner signs one queued Meta reply after the depl
           return localFetch(new URL(url.pathname + url.search, local), init);
         }
         assert.equal(url.host, "graph.facebook.com");
+        if (failGraph) return Response.json({ error: { message: "SYNTHETIC_PRIVATE_UPSTREAM_ERROR" } }, { status: 502 });
         switch (url.pathname) {
           case "/v25.0/10002/phone_numbers": return Response.json({ data: [{ id: "20002" }] });
           case "/v25.0/10002/flows": return Response.json({ data: [{ id: "30002" }] });
@@ -154,6 +156,10 @@ test("the manual qualification runner signs one queued Meta reply after the depl
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM chat_sessions"))?.count, 0);
 
       await assert.rejects(runStagingWhatsAppQualification({
+        ...stage, META_CREDENTIAL_VERSION: "fixture-meta-v1",
+      }, commit), /deployed whatsapp certification does not match/);
+      assert.equal(remoteCalls.includes("/v25.0/10002/phone_numbers"), false);
+      await assert.rejects(runStagingWhatsAppQualification({
         ...stage, LOGISTICS_PROVIDER: "sendbox", SENDBOX_API_BASE_URL: "https://sandbox.staging.sendbox.co",
         SENDBOX_API_KEY: "synthetic-sendbox-key", SENDBOX_WEBHOOK_SECRET: "synthetic-sendbox-callback",
         LOGISTICS_CREDENTIAL_VERSION: "fixture-sendbox-v1",
@@ -161,6 +167,11 @@ test("the manual qualification runner signs one queued Meta reply after the depl
       assert.equal(remoteCalls.includes("/v25.0/10002/phone_numbers"), false);
       assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM chat_sessions"))?.count, 0);
 
+      failGraph = true;
+      await assert.rejects(runStagingWhatsAppQualification(stage, commit), (error: unknown) =>
+        error instanceof Error && /Meta Graph failed with HTTP 502/.test(error.message)
+          && !error.message.includes("SYNTHETIC_PRIVATE_UPSTREAM_ERROR"));
+      failGraph = false;
       await runStagingWhatsAppQualification(stage, commit);
       const evidence = JSON.parse(await readFile(evidencePath, "utf8"));
       assert.equal(evidence.payload.promotionEligible, false);

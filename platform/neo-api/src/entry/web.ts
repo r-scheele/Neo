@@ -95,8 +95,9 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
-import { assertClosedBetaPhoneAllowed, closedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { assertStagingCommerceWrite } from "../commerce/staging-writes";
+import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
   activePayoutAccountForMerchant,
@@ -637,8 +638,8 @@ export async function webResponseForRequest(
 
     try {
       const groupDealInput = parseGroupDealJoinForm(textBody);
-      await assertWebCheckoutAllowed(db, env, groupDealInput.phoneNumber);
-      const result = await submitGroupDealJoin(db, page, groupDealInput);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
+      const result = await submitGroupDealJoin(db, page, groupDealInput, env);
       return {
         status: 201,
         contentType: "text/html; charset=utf-8",
@@ -1686,9 +1687,10 @@ async function sellerWebResponse(
           detailPage,
           textBody,
           providerForWebSideEffect(env, injectedLogisticsProvider, () => createLogisticsProviderFromEnv(env), "logistics"),
-          env.LOGISTICS_DELIVERY_MODE,
+          effectiveLogisticsDeliveryMode(env),
           `web:${session.session.id}:${detailPage.order.id}`,
           { sessionId: session.session.id, secret: authSecret },
+          env,
         );
         return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
       } catch (error) {
@@ -2331,6 +2333,7 @@ export async function submitSellerOrderAction(
   logisticsDeliveryMode?: "direct" | "outbox",
   traceId?: string,
   acceptanceConfirmation?: { sessionId: string; secret: string },
+  stagingCommerceEnv?: RuntimeEnv,
 ): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const intent = required(form.get("intent") ?? undefined, "Order action");
@@ -2356,6 +2359,7 @@ export async function submitSellerOrderAction(
     user: page.user,
     order: page.order,
     intent: action.intent,
+    stagingCommerceEnv,
     logisticsProvider,
     logisticsDeliveryMode,
     traceId,
@@ -4012,8 +4016,9 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
   });
 }
 
-export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): Promise<GroupDealJoinResult> {
+export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput, env?: RuntimeEnv): Promise<GroupDealJoinResult> {
   return await db.transaction(async () => {
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = await createAddress(db, {
       userId: buyer.id,
@@ -4033,24 +4038,9 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
   });
 }
 
-async function assertWebCheckoutAllowed(db: AppDatabase, env: RuntimeEnv, phoneNumber: string): Promise<void> {
-  if (env.APP_ENV !== "staging") {
-    await assertClosedBetaPhoneAllowed(db, env, phoneNumber);
-    return;
-  }
-  if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED || !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
-    throw new Error("Staging checkout writes are disabled.");
-  }
-  const phone = normalizeNigerianWhatsAppPhone(phoneNumber);
-  if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone)
-    || !await isClosedBetaPhoneAuthorized(db, closedBetaPolicy(env), phone)) {
-    throw new Error("Staging checkout is limited to approved WhatsApp testers.");
-  }
-}
-
 export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput, injectedPaymentProvider?: PaymentProvider): Promise<CheckoutResult> {
   if (env.APP_ENV === "staging") {
-    await assertWebCheckoutAllowed(db, env, input.phoneNumber);
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
   } else if (env.MOCK_PAYMENT_PROVIDER) {
     return await submitCheckout(db, page, input);
   }

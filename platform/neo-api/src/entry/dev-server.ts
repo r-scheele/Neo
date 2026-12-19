@@ -43,7 +43,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, type Observability } from "../shared/observability";
@@ -89,6 +89,7 @@ import { type ConversationPlanner } from "../shared/commerce-conversation-contra
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp-contracts";
 import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform/domain-observability";
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
+import { databaseTargetSha256 } from "../shared/release-qualification";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
@@ -125,7 +126,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     sharedWabaAcknowledged: staging && Boolean(env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID),
   };
   const suppliedDeliveryDefault = staging ? "outbox" : "direct";
-  const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
+  const whatsappChannelRoutes = validatedWhatsAppRouteDirectory(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
@@ -321,7 +322,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     applicationRelease: env.APPLICATION_RELEASE,
     whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? suppliedDeliveryDefault,
     paymentDeliveryMode: effectivePaymentDeliveryMode(env),
-    logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? suppliedDeliveryDefault,
+    logisticsDeliveryMode: effectiveLogisticsDeliveryMode(env),
     appUrl: applicationUrl(env),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
@@ -337,6 +338,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     payoutTransfersEnabled: env.PAYOUT_TRANSFERS_ENABLED,
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
     payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
+    stagingCommerceEnv: staging ? env : undefined,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
@@ -490,7 +492,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         }
         programmeCallback = { rawBody, signature };
       }
-      const callbackPath = request.method === "POST" ? url.pathname : "";
+      const callbackPath = staging && request.method === "POST" ? url.pathname : "";
+      let callbackProvider = callbackPath.slice("/webhooks/".length);
       try {
         if (callbackPath === "/webhooks/whatsapp/flows") {
           if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY || !env.META_APP_SECRET || !env.AUTH_SESSION_SECRET) {
@@ -506,6 +509,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const signature = headerValue(request.headers["x-paystack-signature"])
             ?? (callbackPath === "/webhooks/payout" ? headerValue(request.headers["x-neo-payout-signature"]) : undefined);
           if (callbackPath === "/webhooks/payout" || paystackEventType(rawBody).startsWith("transfer.")) {
+            callbackProvider = callbackPath === "/webhooks/paystack" ? "paystack-payout" : "payout";
             if (!payoutProvider.verifyTransferCallback(rawBody, signature)) throw new WebhookReceiptError(401, "Invalid payout webhook signature.");
           } else {
             if (paymentProvider.name !== "paystack") throw new WebhookReceiptError(400, "Paystack webhook requires the Paystack payment provider.");
@@ -531,7 +535,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       } catch (error) {
         if (error instanceof RequestBodyTooLargeError) throw error;
         const status = error instanceof WebhookReceiptError ? error.status : 400;
-        observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "callback", status, error });
+        observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: callbackProvider, status, error });
         send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed callback." }));
         return;
       }
@@ -677,6 +681,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           "application/json",
           JSON.stringify({
             ok: true,
+            ...(staging ? {
+              databaseTargetSha256: await databaseTargetSha256(db, env.DATABASE_URL ?? env.POSTGRES_DATABASE_URL!),
+              certificationEnvironment: deployment.certificationEnvironment,
+            } : {}),
             configured: providerConfiguration(env),
             whatsappRoutes: whatsappNumberRouteHealth(whatsappChannelRoutes, whatsappProvidersByRouteId, whatsappRouteCertification),
             certification: await providerCertificationHealth(db, env, certificationTargets),
@@ -1022,8 +1030,18 @@ function matchesDistinctOrigin(requestHost: string, targetUrl: string, publicUrl
   return targetHost !== publicHost && requestHost === targetHost;
 }
 
+function validatedWhatsAppRouteDirectory(env: RuntimeEnv): ChannelRouteDirectory | undefined {
+  if (env.APP_ENV !== "staging") return whatsappRouteDirectoryFromEnv(env);
+  try {
+    return whatsappRouteDirectoryFromEnv(env);
+  } catch {
+    throw new EnvError(["WHATSAPP_NUMBER_ROUTES"]);
+  }
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const env = readEnv();
+  if (env.APP_ENV === "staging") validatedWhatsAppRouteDirectory(env);
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
   const host = process.env.HOST?.trim() || "0.0.0.0";
   const db = openDatabase(env.DATABASE_URL);
@@ -1244,7 +1262,7 @@ export function createWhatsAppRouteProviders(
     const usesLegacyCommerceCredential = route.domain === "commerce"
       && route.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
       && route.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID;
-    if (usesLegacyCommerceCredential) {
+    if (usesLegacyCommerceCredential && env.APP_ENV !== "staging") {
       providers.set(route.routeId, defaultProvider);
       continue;
     }
@@ -1252,6 +1270,7 @@ export function createWhatsAppRouteProviders(
       legacyBusinessAccountId: env.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
       legacyPhoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID,
       legacyAccessToken: env.META_WHATSAPP_ACCESS_TOKEN,
+      legacyCredentialVersion: env.META_CREDENTIAL_VERSION,
       routeAccessTokens: env.WHATSAPP_ROUTE_ACCESS_TOKENS,
     });
     providers.set(route.routeId, createMetaWhatsAppProvider({

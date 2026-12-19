@@ -83,6 +83,7 @@ export type RuntimeWorkerDependencies = {
   paymentRefundsEnabled?: boolean;
   payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
+  stagingCommerceEnv?: RuntimeEnv;
   assistantDialoguePolicyEnabled?: boolean;
   assistantGroundedResponseEnabled?: boolean;
   retentionSellerAttentionEnabled?: boolean;
@@ -700,6 +701,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         uploadStorage: dependencies.uploadStorage,
         payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
         automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
+        stagingCommerceEnv: dependencies.stagingCommerceEnv,
         assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
         assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
         retentionSellerAttentionEnabled: dependencies.retentionSellerAttentionEnabled,

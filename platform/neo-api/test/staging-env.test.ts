@@ -184,6 +184,7 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
   assert.throws(() => readEnv({ ...withToken, WHATSAPP_NUMBER_ROUTES: JSON.stringify(
     routes.map((route) => ({ ...route, credentialVersion: "sk_test_synthetic_version" })),
   ) }), /WHATSAPP_NUMBER_ROUTES/);
+  assert.throws(() => readEnv({ ...withToken, META_CREDENTIAL_VERSION: "fixture-rotation-2" }), /WHATSAPP_NUMBER_ROUTES/);
   const supplied = readEnv(withToken);
   assert.deepEqual(validateEnvironmentIsolation({ ...supplied, WHATSAPP_ROUTE_ACCESS_TOKENS: undefined }), ["WHATSAPP_ROUTE_ACCESS_TOKENS"]);
   const cwd = mkdtempSync(join(tmpdir(), "neo-staging-startup-"));
@@ -197,6 +198,12 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     assert.equal(invalid.status, 1, invalid.stderr);
     assert.match(invalid.stderr, /WHATSAPP_ROUTE_ACCESS_TOKENS/);
     assert.doesNotMatch(invalid.stderr, /UNEXPECTED_POSTGRES/);
+    const badDirectory = start({ ...withToken, WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes.map((route) => ({
+      ...route, routeId: "sensitive-fixture-repeated-route",
+    }))) });
+    assert.equal(badDirectory.status, 1, badDirectory.stderr);
+    assert.match(badDirectory.stderr, /WHATSAPP_NUMBER_ROUTES/);
+    assert.doesNotMatch(badDirectory.stderr, /UNEXPECTED_POSTGRES|sensitive-fixture-repeated-route/);
     const valid = start(withToken);
     assert.equal(valid.status, 93, valid.stderr);
     assert.match(valid.stderr, /UNEXPECTED_POSTGRES/);

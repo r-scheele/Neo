@@ -1481,6 +1481,42 @@ test("seller order actions quote then confirm dispatch", async () => {
     const dispatchSessionId = "seller-dispatch-session";
     const dispatchSecret = "seller-dispatch-secret";
     const dispatchToken = sellerOrderDispatchToken(page, dispatchSessionId, dispatchSecret);
+    const logisticsProvider: LogisticsProvider = {
+      name: "mock",
+      quoteShipment() { assert.fail("Rejected dispatch reached the courier"); },
+      createShipment() { assert.fail("Rejected dispatch booked a courier"); },
+      parseTrackingWebhook() { assert.fail("Unexpected callback"); },
+    };
+    const dispatchRows = async () => await db.queryOne(`SELECT
+      (SELECT jsonb_agg(o ORDER BY id) FROM orders o) orders,
+      (SELECT jsonb_agg(q ORDER BY id) FROM shipment_quotes q) quotes,
+      (SELECT jsonb_agg(s ORDER BY id) FROM shipments s) shipments,
+      (SELECT jsonb_agg(c ORDER BY id) FROM outbox_commands c) outbox`);
+    const unchanged = await dispatchRows();
+    const stagingDispatch = { ...testEnv, APP_ENV: "staging" as const, AUTOMATED_COMMERCE_WRITES_ENABLED: true };
+    for (const [writes, reason] of [[false, /writes are disabled/], [true, /approved WhatsApp testers/]] as const) {
+      await assert.rejects(submitSellerOrderAction(
+        db, page, new URLSearchParams({ intent: "confirm_dispatch", dispatchToken }).toString(), logisticsProvider, undefined,
+        undefined, { sessionId: dispatchSessionId, secret: dispatchSecret },
+        { ...stagingDispatch, CLOSED_BETA_PROVIDER_WRITES_ENABLED: writes },
+      ), reason);
+      assert.deepEqual(await dispatchRows(), unchanged);
+    }
+    const approvedPage = page;
+    const rollback = new Error("Restore the fixture for the legacy dispatch assertions");
+    await assert.rejects(db.transaction(async (tx) => {
+      await submitSellerOrderAction(
+        tx, approvedPage, new URLSearchParams({ intent: "confirm_dispatch", dispatchToken }).toString(), logisticsProvider, undefined,
+        undefined, { sessionId: dispatchSessionId, secret: dispatchSecret },
+        { ...stagingDispatch, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+          CLOSED_BETA_PHONE_NUMBERS: [owner.phoneNumber], STAGING_ALLOWED_RECIPIENT_PHONES: [owner.phoneNumber] },
+      );
+      assert.equal(await shipmentForOrder(tx, checkout.order.id), undefined);
+      assert.equal((await tx.queryOne<{ count: number }>(
+        "SELECT COUNT(*)::int AS count FROM outbox_commands WHERE command_type = 'logistics_book'",
+      ))?.count, 1);
+      throw rollback;
+    }), (error: unknown) => error === rollback);
     const dispatchHtml = renderSellerOrderDetailPage(page, undefined, "csrf", undefined, dispatchToken);
     assert.match(dispatchHtml, new RegExp(`Review the delivery details before dispatching ${checkout.order.items[0]!.titleSnapshot}`));
     assert.match(dispatchHtml, /Pickup: 12 Beauty Market Road/);
