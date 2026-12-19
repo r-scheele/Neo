@@ -316,6 +316,24 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
       assert.deepEqual(await receiveNeoMessageDeliveryEvent(db, routeKey, delivered, adapters), { messageId: queued.messageId, duplicate: true });
       await receiveNeoMessageDeliveryEvent(db, routeKey, { ...delivered, eventId: "later-failure", status: "failed" }, adapters);
       assert.deepEqual(await db.queryOne("SELECT status FROM neo_application_messages WHERE id = $1", [queued.messageId]), { status: "delivered" });
+      if (channel === "whatsapp") {
+        await configureNeoMessageChannel(db, { ...configure, channel, routeKey, limit: 20 }, adapters);
+        const allowed = new Set([recipient.phoneNumber]);
+        const queuedBeforeRemoval = await enqueueNeoApplicationMessage(db, { ...message, channel, occurrenceKey: "recipient-removed-from-staging" });
+        allowed.delete(recipient.phoneNumber);
+        const blocked = await runDurableWorkerOnce(db, { ...handlers, outbox: (command) =>
+          dispatchNeoApplicationMessage(db, command, adapters, undefined, undefined, undefined, { recipients: allowed }) });
+        assert.equal(blocked.outbox?.status, "dead_letter");
+        assert.equal(blocked.outbox?.providerReference, undefined);
+        assert.deepEqual(await db.queryOne("SELECT status, provider_reference FROM neo_application_messages WHERE id = $1",
+          [queuedBeforeRemoval.messageId]), { status: "failed", provider_reference: null });
+        const audit = await db.queryOne<{ metadata_json: string }>(
+          "SELECT metadata_json FROM neo_workspace_audit_events WHERE subject_id = $1 AND metadata_json::jsonb ->> 'outcome' = $2",
+          [queuedBeforeRemoval.messageId, "staging_recipient_refused"],
+        );
+        assert.deepEqual(JSON.parse(audit!.metadata_json), { channel: "whatsapp", outcome: "staging_recipient_refused" });
+        assert.equal(attempts.whatsapp, 1);
+      }
     }
     assert.deepEqual(attempts, { whatsapp: 1, email: 2, sms: 1 });
     const history = await listNeoApplicationMessageHistory(db, submission);

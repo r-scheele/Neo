@@ -1,3 +1,4 @@
+import type { AppEnv } from "../shared/env";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
@@ -137,7 +138,7 @@ async function eligibleHomesMoverListing(db:AppDatabase,input:HomesWorkplaceScop
 }
 
 export async function prepareHomesRewardDisclosure(db: AppDatabase, input: HomesWorkplaceScope & {
-  matchId: string; policyVersion: string; sourceEventId: string; environment: "local" | "test" | "production";
+  matchId: string; policyVersion: string; sourceEventId: string; environment: AppEnv;
 }): Promise<{ rewardId: string; digest: string; disclosure: HomesMoverThankYouDisclosureV1 }> {
   if (!["local", "test"].includes(input.environment)) throw new Error("Mover thank-you production payments are not activated.");
   return await db.withAdvisoryLock(`homes-reward-match:${input.tenantId}:${input.matchId}`, async () => await db.transaction(async (tx) => {

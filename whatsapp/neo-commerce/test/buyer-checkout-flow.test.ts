@@ -1,3 +1,4 @@
+import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -822,7 +823,18 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
       plan: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test" }),
     };
     const phone = "+2348022222569";
-    const ingest = async (event: Record<string, unknown>) => {
+    let providerCalls = 0;
+    const logisticsProvider = { ...mockLogisticsProvider, quoteShipment(...args: Parameters<typeof mockLogisticsProvider.quoteShipment>) {
+      providerCalls += 1;
+      return mockLogisticsProvider.quoteShipment(...args);
+    } };
+    const paymentProvider = { ...mockPaymentProvider, name: "paystack" as const,
+      initiatePayment(...args: Parameters<typeof mockPaymentProvider.initiatePayment>) {
+        providerCalls += 1;
+        return mockPaymentProvider.initiatePayment(...args);
+      },
+    };
+    const ingest = async (event: Record<string, unknown>, stagingCommerceEnv?: RuntimeEnv) => {
       const rawBody = JSON.stringify(event);
       return await ingestWhatsAppWebhook(db, {
         rawBody,
@@ -831,8 +843,7 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
         buyerCheckoutFlowEnabled: true,
         buyerCheckoutFlowId: "buyer-checkout-flow-id",
         identityHashSecret: TOKEN_SECRET,
-        logisticsProvider: mockLogisticsProvider,
-        paymentProvider: { ...mockPaymentProvider, name: "paystack" },
+        logisticsProvider, paymentProvider, stagingCommerceEnv,
         automatedCommerceWritesEnabled: true,
       });
     };
@@ -904,6 +915,16 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     assert.deepEqual(await commerceWriteCounts(db), { carts: 1, orders: 0, payments: 0, pendingActions: 1, shipmentQuotes: 0, shipments: 0, inventoryReservations: 0 });
     const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE status = 'awaiting_confirmation'");
     assert.ok(action);
+    const callsBefore = providerCalls;
+    const countsBefore = await commerceWriteCounts(db);
+    const awaiting = { body: `confirm_order:${action.id}:${action.payload_digest}`, fromPhoneNumber: phone, messageType: "interactive" };
+    const refused = await ingest({ ...awaiting, eventId: "staging-refused-order", providerMessageId: "staging-refused-order" }, {
+      APP_ENV: "staging", AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: false,
+      CLOSED_BETA_PHONE_NUMBERS: [phone], STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
+    } as RuntimeEnv);
+    assert.equal(refused.session.state, "buyer_commerce_writes_paused");
+    assert.deepEqual(await commerceWriteCounts(db), countsBefore);
+    assert.equal(providerCalls, callsBefore);
     const confirmed = await ingest({
       eventId: "buyer-flow-complete-confirm", providerMessageId: "buyer-flow-complete-confirm", fromPhoneNumber: phone, messageType: "interactive", body: `confirm_order:${action.id}:${action.payload_digest}`,
     });

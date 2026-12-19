@@ -28,6 +28,14 @@ try {
     "WHATSAPP_E2E_EXPECTED_NOT_BEFORE",
   );
 
+  const expectedWaba = required(process.env.WHATSAPP_E2E_EXPECTED_WABA_ID, "WHATSAPP_E2E_EXPECTED_WABA_ID");
+  const expectedPhone = required(process.env.WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID, "WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID");
+  const expectedFlow = required(process.env.WHATSAPP_E2E_EXPECTED_FLOW_ID, "WHATSAPP_E2E_EXPECTED_FLOW_ID");
+  const sharedWabaAcknowledged = expectedWaba === required(process.env.WHATSAPP_E2E_PRODUCTION_WABA_ID, "WHATSAPP_E2E_PRODUCTION_WABA_ID");
+  if (expectedPhone === required(process.env.WHATSAPP_E2E_PRODUCTION_PHONE_NUMBER_ID, "WHATSAPP_E2E_PRODUCTION_PHONE_NUMBER_ID")
+    || expectedFlow === required(process.env.WHATSAPP_E2E_PRODUCTION_FLOW_ID, "WHATSAPP_E2E_PRODUCTION_FLOW_ID")) {
+    throw new Error("Promotion verification requires staging phone and Flow IDs distinct from production.");
+  }
   const target = normalizeReleaseQualificationTarget({
     release: required(process.env.APPLICATION_RELEASE, "APPLICATION_RELEASE"),
     commitSha: required(process.env.WHATSAPP_E2E_EXPECTED_COMMIT_SHA, "WHATSAPP_E2E_EXPECTED_COMMIT_SHA"),
@@ -41,16 +49,12 @@ try {
       process.env.WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT,
       "WHATSAPP_E2E_EXPECTED_PROVIDER_ENVIRONMENT",
     ),
+    runtimeEnvironment: "staging",
+    sharedWabaAcknowledged,
     meta: {
-      wabaIdSha256: sha256ReleaseQualificationValue(
-        required(process.env.WHATSAPP_E2E_EXPECTED_WABA_ID, "WHATSAPP_E2E_EXPECTED_WABA_ID"),
-      ),
-      phoneNumberIdSha256: sha256ReleaseQualificationValue(
-        required(process.env.WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID, "WHATSAPP_E2E_EXPECTED_PHONE_NUMBER_ID"),
-      ),
-      flowIdSha256: sha256ReleaseQualificationValue(
-        required(process.env.WHATSAPP_E2E_EXPECTED_FLOW_ID, "WHATSAPP_E2E_EXPECTED_FLOW_ID"),
-      ),
+      wabaIdSha256: sha256ReleaseQualificationValue(expectedWaba),
+      phoneNumberIdSha256: sha256ReleaseQualificationValue(expectedPhone),
+      flowIdSha256: sha256ReleaseQualificationValue(expectedFlow),
       flowAssetSha256: required(
         process.env.WHATSAPP_E2E_EXPECTED_FLOW_ASSET_SHA256,
         "WHATSAPP_E2E_EXPECTED_FLOW_ASSET_SHA256",

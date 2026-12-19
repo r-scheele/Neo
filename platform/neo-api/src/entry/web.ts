@@ -95,7 +95,8 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { assertStagingCommerceWrite } from "../commerce/staging-writes";
 import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
@@ -637,8 +638,8 @@ export async function webResponseForRequest(
 
     try {
       const groupDealInput = parseGroupDealJoinForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
-      const result = await submitGroupDealJoin(db, page, groupDealInput);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
+      const result = await submitGroupDealJoin(db, page, groupDealInput, env);
       return {
         status: 201,
         contentType: "text/html; charset=utf-8",
@@ -697,7 +698,7 @@ export async function webResponseForRequest(
 
     try {
       const input = parseCheckoutForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
@@ -753,7 +754,7 @@ async function buyerOrderWebResponse(
       const order = await getOrder(db, verifiedSession.orderId);
       const continuation = buyerOrderContinuation(url);
       return redirectResponse(continuation?.page === "dispute" ? orderDisputePath(order, continuation.issue) : orderTrackingPath(order), {
-        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Order link failed.";
@@ -1239,7 +1240,7 @@ async function adminWebResponse(
     try {
       const verifiedSession = await verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
       return redirectResponse("/admin", {
-        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
@@ -1600,7 +1601,7 @@ async function sellerWebResponse(
       const requestedReturn = url.searchParams.get("returnTo");
       const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff" ? requestedReturn : "/seller";
       return redirectResponse(returnTo, {
-        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Magic link failed.";
@@ -1686,9 +1687,10 @@ async function sellerWebResponse(
           detailPage,
           textBody,
           providerForWebSideEffect(env, injectedLogisticsProvider, () => createLogisticsProviderFromEnv(env), "logistics"),
-          env.LOGISTICS_DELIVERY_MODE,
+          effectiveLogisticsDeliveryMode(env),
           `web:${session.session.id}:${detailPage.order.id}`,
           { sessionId: session.session.id, secret: authSecret },
+          env,
         );
         return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
       } catch (error) {
@@ -2076,7 +2078,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
     if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Creator sessions are not configured.");
     try {
       const verified = await verifyCreatorAuthChallenge(db, url.searchParams.get("token") ?? "");
-      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }) });
+      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }) });
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Magic link failed.") };
     }
@@ -2331,6 +2333,7 @@ export async function submitSellerOrderAction(
   logisticsDeliveryMode?: "direct" | "outbox",
   traceId?: string,
   acceptanceConfirmation?: { sessionId: string; secret: string },
+  stagingCommerceEnv?: RuntimeEnv,
 ): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const intent = required(form.get("intent") ?? undefined, "Order action");
@@ -2356,6 +2359,7 @@ export async function submitSellerOrderAction(
     user: page.user,
     order: page.order,
     intent: action.intent,
+    stagingCommerceEnv,
     logisticsProvider,
     logisticsDeliveryMode,
     traceId,
@@ -4012,8 +4016,9 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
   });
 }
 
-export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): Promise<GroupDealJoinResult> {
+export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput, env?: RuntimeEnv): Promise<GroupDealJoinResult> {
   return await db.transaction(async () => {
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = await createAddress(db, {
       userId: buyer.id,
@@ -4034,7 +4039,9 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
 }
 
 export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput, injectedPaymentProvider?: PaymentProvider): Promise<CheckoutResult> {
-  if (env.MOCK_PAYMENT_PROVIDER) {
+  if (env.APP_ENV === "staging") {
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
+  } else if (env.MOCK_PAYMENT_PROVIDER) {
     return await submitCheckout(db, page, input);
   }
   const provider = providerForWebSideEffect(env, injectedPaymentProvider, () => createPaymentProviderFromEnv(env), "payment");
@@ -4064,7 +4071,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   });
 
   try {
-    const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
+    const payment = effectivePaymentDeliveryMode(env) === "outbox"
       ? await queuePaymentInitialization(db, {
           orderId: created.order.id,
           method: "payment_link",
@@ -4291,7 +4298,7 @@ async function submitAdminPrivacyReview(
     notes: required(form.get("notes") ?? undefined, "Review notes"),
     executionEnabled: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true,
     uploadStorage: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
-      ? (uploadStorage ?? (env.APP_ENV === "production" ? undefined : createUploadStorageFromEnv(env)))
+      ? (uploadStorage ?? (isRemoteDeployedEnv(env) ? undefined : createUploadStorageFromEnv(env)))
       : undefined,
   });
 }
@@ -5733,7 +5740,7 @@ function marketingLandingUrl(env: RuntimeEnv, brandId: "neo" | "commerce" | "hom
       ? env.NEO_HOMES_SITE_URL
       : env.NEO_PARENT_SITE_URL;
   if (explicitlyConfigured) return explicitlyConfigured.replace(/\/$/, "");
-  if (env.APP_ENV !== "production") return neoBrand(brandId).landingPath;
+  if (!isProductionEnv(env)) return neoBrand(brandId).landingPath;
   if (brandId === "commerce") return neoCommerceSiteUrl(env);
   if (brandId === "homes") return neoHomesSiteUrl(env);
   return neoParentSiteUrl(env);
@@ -6278,7 +6285,7 @@ function requestUploadStorage(env: RuntimeEnv, request: WebRequestContext | unde
 
 function providerForWebSideEffect<T>(env: RuntimeEnv, injected: T | undefined, createLocal: () => T, label: string): T {
   if (injected) return injected;
-  if (env.APP_ENV === "production") throw new Error(`Certified ${label} provider injection is required in production.`);
+  if (isRemoteDeployedEnv(env)) throw new Error(`Certified ${label} provider injection is required in ${env.APP_ENV}.`);
   return createLocal();
 }
 

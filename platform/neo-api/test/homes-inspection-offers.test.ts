@@ -17,6 +17,7 @@ import { createHomesSandboxPushProvider, deliverHomesDeviceNotifications, update
 import { seedAgent, seedListing, TENANT } from "./homes-mobile-inspection-trust-fixture";
 
 process.env.APP_ENV = "test";
+process.env.DATABASE_URL = process.env.NEO_TEST_POSTGRES_URL ?? process.env.POSTGRES_DATABASE_URL;
 process.env.MOCK_PAYMENT_PROVIDER = "true";
 process.env.HOMES_INSPECTION_SANDBOX_SECRET = "controlled-inspection-test-secret-at-least-32";
 const key = (value: string) => ({ sourceEventId: value, traceId: value });

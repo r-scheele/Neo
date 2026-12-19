@@ -131,4 +131,5 @@ export type MetaWhatsAppProviderConfig = {
   graphApiVersion?: string;
   graphApiBaseUrl?: string;
   requestTimeoutMs?: number;
+  beforeDispatch?: (message: WhatsAppOutboundMessage) => void;
 };

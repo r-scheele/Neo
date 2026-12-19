@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppDatabase } from "../shared/db";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { HomesProfilePhotoError, prepareProfilePhoto, profilePhotoPath, readProfilePhoto, saveProfilePhoto } from "./homes-profile-photo";
-import { applicationUrl, apiUrl, type RuntimeEnv } from "../shared/env";
+import { applicationUrl, apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "../shared/env";
 import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
 import { enqueueOutboxCommand } from "../shared/durable-queue";
@@ -90,7 +90,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         return true;
       }
     }
-    if (env.APP_ENV === "production" && !env.HOMES_ENABLED) {
+    if (isRemoteDeployedEnv(env) && !env.HOMES_ENABLED) {
       sendJson(404, { ok: false, error: "homes_unavailable" });
       return true;
     }
@@ -229,7 +229,7 @@ export function homesMobileAuthStatus(code: HomesMobileAuthErrorCode): number {
 }
 
 async function requireHomesAdmission(db: AppDatabase, env: RuntimeEnv, phone: string): Promise<void> {
-  if (env.APP_ENV === "production" && !env.HOMES_OPEN_BETA_ENABLED && !await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy(env), phone)) {
+  if (isRemoteDeployedEnv(env) && !env.HOMES_OPEN_BETA_ENABLED && !await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy(env), phone)) {
     throw new HomesMobileRequestError(403, "tester_required", "This account is not approved for access.");
   }
 }
@@ -239,11 +239,11 @@ async function handleChallenge(ctx: HomesMobileRouteContext, input: HomesMobileR
   const phone = typeof body.phone === "string" ? body.phone : "";
   if (!phone.trim()) throw new HomesMobileRequestError(400, "phone_required", "Enter the WhatsApp number you use with Neo Homes.");
 
-  if (input.env.APP_ENV !== "local" && input.env.APP_ENV !== "test" && (!input.whatsappProvider || input.whatsappProvider.name === "mock")) {
+  if (isRemoteDeployedEnv(input.env) && (!input.whatsappProvider || input.whatsappProvider.name === "mock")) {
     throw new HomesMobileRequestError(503, "verification_unavailable", "WhatsApp verification is unavailable.");
   }
   const queued = input.env.WHATSAPP_DELIVERY_MODE === "outbox";
-  if ((input.env.APP_ENV === "production" && !queued) || (queued && !homesMobileAuthRouteAvailable(input.whatsappRoute, input.env, input.whatsappProvider))) {
+  if ((isRemoteDeployedEnv(input.env) && !queued) || (queued && !homesMobileAuthRouteAvailable(input.whatsappRoute, input.env, input.whatsappProvider))) {
     throw new HomesMobileRequestError(503, "verification_unavailable", "WhatsApp verification is unavailable.");
   }
   await requireHomesAdmission(ctx.db, ctx.env, phone);
@@ -305,7 +305,7 @@ async function handleVerify(ctx: HomesMobileRouteContext, input: HomesMobileRout
   const overview = await buildHomesParticipantOverview(ctx.db, { participantId: created.session.participantId });
 
   if (platform === "web") {
-    res.setHeader("set-cookie", homesMobileSessionCookie(created.token, { secure: input.env.APP_ENV !== "local" && input.env.APP_ENV !== "test" }));
+    res.setHeader("set-cookie", homesMobileSessionCookie(created.token, { secure: isRemoteDeployedEnv(input.env) }));
   }
   ctx.sendJson(200, {
     ok: true,

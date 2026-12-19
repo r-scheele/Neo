@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
+import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, replayOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
 import {
   type Currency,
   type LogisticsProviderName,
@@ -311,6 +311,44 @@ export async function queueShipmentQuote(
     traceId: input.traceId,
   });
   return command;
+}
+
+const IN_FLIGHT_OUTBOX_STATUSES: ReadonlySet<OutboxStatus> = new Set(["pending", "processing", "retry", "reconciling"]);
+
+/**
+ * Queues a seller quote retry. `idempotencyKey` must name the quote being replaced (or "initial"). An in-flight
+ * attempt is returned unchanged. An unresolved dead letter still blocks the order's outbox sequence, so it is
+ * replayed (audited) instead of being shadowed by a command that could never run. An attempt that no longer
+ * blocks the order (completed, cancelled, or reconciled as failed) opens the next numbered attempt.
+ */
+export async function queueRetryableShipmentQuote(
+  db: AppDatabase,
+  input: LogisticsQuoteCommandPayload & { provider: LogisticsProvider; idempotencyKey: string; traceId: string },
+): Promise<OutboxCommand<LogisticsQuoteCommandPayload>> {
+  const base = `logistics_quote:${input.idempotencyKey}`;
+  const attemptPrefix = `${base}:attempt:`;
+  const rows = await db.query<{ id: string; idempotency_key: string; status: OutboxStatus; reconciliation_status: string }>(
+    `SELECT id, idempotency_key, status, reconciliation_status FROM outbox_commands
+     WHERE command_type = 'logistics_quote' AND aggregate_id = $1 AND (idempotency_key = $2 OR idempotency_key LIKE $3)`,
+    [input.orderId, base, `${attemptPrefix}%`],
+  );
+  let latest: { attempt: number; row: (typeof rows)[number] } | undefined;
+  for (const row of rows) {
+    const attempt = row.idempotency_key === base ? 1
+      : row.idempotency_key.startsWith(attemptPrefix) ? Number(row.idempotency_key.slice(attemptPrefix.length)) : Number.NaN;
+    if (Number.isSafeInteger(attempt) && attempt > (latest?.attempt ?? 0)) latest = { attempt, row };
+  }
+  if (latest?.row.status === "dead_letter" && latest.row.reconciliation_status !== "failed") {
+    try {
+      return await replayOutboxCommand(db, latest.row.id, input.actor) as OutboxCommand<LogisticsQuoteCommandPayload>;
+    } catch (error) {
+      const current = await getOutboxCommand<LogisticsQuoteCommandPayload>(db, latest.row.id);
+      if (IN_FLIGHT_OUTBOX_STATUSES.has(current.status)) return current;
+      throw error;
+    }
+  }
+  const attempt = !latest ? 1 : IN_FLIGHT_OUTBOX_STATUSES.has(latest.row.status) ? latest.attempt : latest.attempt + 1;
+  return await queueShipmentQuote(db, { ...input, idempotencyKey: attempt === 1 ? input.idempotencyKey : `${input.idempotencyKey}:attempt:${attempt}` });
 }
 
 export async function deliverShipmentQuoteCommand(
@@ -724,6 +762,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
   const api = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
     const response = await fetch(new URL(path, `${baseUrl}/`), {
       method: "POST",
+      ...(env.APP_ENV === "staging" && { redirect: "error" as const }),
       headers: { Accept: "application/json", Authorization: env.SENDBOX_API_KEY!, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),

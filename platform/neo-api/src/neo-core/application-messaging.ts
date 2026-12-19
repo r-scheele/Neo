@@ -5,7 +5,7 @@ import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, loc
 import type { AppEnv } from "../shared/env";
 import type { ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
-import type { MetaWhatsAppStatusReceipt } from "../shared/whatsapp-provider";
+import { StagingWhatsAppDispatchError, type MetaWhatsAppStatusReceipt } from "../shared/whatsapp-provider";
 import { resolveWhatsAppNumberRoute } from "../shared/whatsapp-routing";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
@@ -22,6 +22,10 @@ type Actor = { workspaceId: string; actorUserId: string };
 type Submission = { workspaceId: string; instanceId: string; submissionId: string };
 type ProgrammeFacts = { definition_id: string; version_id: string; status: string; submission_status: string; closes_at: string | null };
 type ChannelPolicy = { enabled: boolean; route_key: string; currency: string; estimated_minor_units: number; limit_minor_units: number };
+type StagingWhatsAppPolicy = {
+  recipients: ReadonlySet<string>;
+  certifyRoute?: (db: AppDatabase, routeId: string) => Promise<void>;
+};
 
 function canMessageSubmission(status: string, sourceKind: MessageSource["kind"] | null | undefined) {
   return status !== "withdrawn" && (status !== "rejected" || sourceKind === "schedule");
@@ -551,17 +555,20 @@ function beginMessageSend(
   let attempt: Promise<AdapterResult>;
   try {
     attempt = adapter.send({ ...input, signal: controller.signal });
-  } catch {
+  } catch (error) {
     clearTimeout(timer);
-    return Promise.resolve<AdapterResult>({ status: "reconciling" });
+    return Promise.resolve<AdapterResult>({ status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling" });
   }
-  return Promise.race([attempt, timeout]).catch((): AdapterResult => ({ status: "reconciling" })).finally(() => clearTimeout(timer));
+  return Promise.race([attempt, timeout]).catch((error: unknown): AdapterResult => ({
+    status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling",
+  })).finally(() => clearTimeout(timer));
 }
 
 export async function dispatchNeoApplicationMessage(
   db: AppDatabase, command: OutboxCommand<unknown, string>,
   adapters: ReadonlyMap<string, NeoApplicationMessageAdapter> = new Map(), clock = () => new Date(),
   sourceEligible?: NeoMessageSourceEligibility, campaignAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>,
+  stagingWhatsApp?: StagingWhatsAppPolicy,
 ) {
   const envelope = command.payload;
   if (command.domain !== "neo_core" || command.commandType !== NEO_APPLICATION_MESSAGE
@@ -709,6 +716,18 @@ export async function dispatchNeoApplicationMessage(
       return { outcome: "delivered" } as const;
     }
     if (!adapter) throw new NeoApplicationMessagingError("blocked", "The channel adapter is unavailable.");
+    if (stagingWhatsApp && current.channel === "whatsapp") {
+      const recipient = await tx.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id = $1 FOR SHARE", [current.recipient_user_id]);
+      if (!recipient || !stagingWhatsApp.recipients.has(recipient.phone_number)) {
+        await tx.execute(
+          "UPDATE neo_application_messages SET status = 'failed', dispatch_token = NULL, actual_minor_units = 0 WHERE workspace_id = $1 AND id = $2",
+          identity,
+        );
+        await auditMessageOutcome(tx, message, "staging_recipient_refused");
+        return { outcome: "failed" } as const;
+      }
+      if (!dispatchToken) await stagingWhatsApp.certifyRoute?.(tx, channel.route_key);
+    }
     if (dispatchToken) {
       // Claim, consent, lifecycle and channel-policy rows remain locked until send has started.
       startedToken = dispatchToken;
@@ -803,11 +822,12 @@ function messageDispatchResult(outcome: string | undefined) {
 export function neoApplicationMessagingQueue(
   adapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>, sourceEligible?: NeoMessageSourceEligibility,
   campaignAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>,
+  stagingWhatsApp?: StagingWhatsAppPolicy,
 ) {
   return defineDomainQueueRegistration({
     schemaVersion: "neo-domain-queue-registration-v1", domain: "neo_core", eventContractVersion: "neo-application-messaging-events-v1",
     commandContractVersion: NEO_APPLICATION_MESSAGING_CONTRACT, inbox: {},
-    outbox: { [NEO_APPLICATION_MESSAGE]: async (db, command) => await dispatchNeoApplicationMessage(db, command, adapters, undefined, sourceEligible, campaignAdapters) },
+    outbox: { [NEO_APPLICATION_MESSAGE]: async (db, command) => await dispatchNeoApplicationMessage(db, command, adapters, undefined, sourceEligible, campaignAdapters, stagingWhatsApp) },
   });
 }
 

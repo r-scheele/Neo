@@ -1,3 +1,4 @@
+import type { RuntimeEnv } from "../../shared/env";
 import { createHmac, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../shared/db";
 import { receiveInboxEvent } from "../../shared/durable-queue";
@@ -18,12 +19,12 @@ const refundReviewStatuses = ["cancelled", "disputed"];
 type Attempt = { id: string; tenant_id: string; booking_id: string; recipient_participant_id: string; amount_minor_units: number | string;
   status: string; provider_reference: string; quote_digest: string; created_at: string; capture_journal_id: string | null };
 
-export async function inspectionPaymentSummary(db: AppDatabase, actor: ResolvedInspectionActor, requestId: string) {
+export async function inspectionPaymentSummary(db: AppDatabase, actor: ResolvedInspectionActor, requestId: string, env?: RuntimeEnv) {
   const request = await getInspectionRequest(db, actor, requestId);
   const booking = await getInspectionBookingForRequest(db, actor, requestId);
   const attempts = booking ? await db.query<Attempt>("SELECT * FROM homes_inspection_payment_attempts WHERE tenant_id=$1 AND booking_id=$2", [actor.tenantId, booking.id]) : [];
   let sandboxEnabled = false;
-  try { inspectionSandboxSecret(); sandboxEnabled = true; } catch { /* Live money stays closed without recipient approval. */ }
+  try { inspectionSandboxSecret(env); sandboxEnabled = true; } catch { /* Live money stays closed without recipient approval. */ }
   let listing = null;
   try { listing = await inspectionListingContext(db, actor, request.listingId); } catch { /* Historical payments remain readable after a listing closes. */ }
   const isRequester = actor.participantId === request.requesterParticipantId;
@@ -57,8 +58,8 @@ async function requirePayableInspection(db: AppDatabase, actor: ResolvedInspecti
   return { booking,agent };
 }
 
-export async function startInspectionSandboxPayment(db: AppDatabase, actor: ResolvedInspectionActor, input: { requestId: string; confirmed: boolean; expectedAmountMinorUnits: number; sourceEventId: string }) {
-  inspectionSandboxSecret();
+export async function startInspectionSandboxPayment(db: AppDatabase, actor: ResolvedInspectionActor, input: { requestId: string; confirmed: boolean; expectedAmountMinorUnits: number; sourceEventId: string }, env?: RuntimeEnv) {
+  inspectionSandboxSecret(env);
   return inspectionMutation(db, actor, "startInspectionSandboxPayment", input, async tx => {
     const request = await getInspectionRequest(tx, actor, input.requestId);
     if (actor.participantId !== request.requesterParticipantId || input.confirmed !== true) throw inspectionForbidden("The renter must review and confirm the sandbox payment.");
@@ -72,14 +73,14 @@ export async function startInspectionSandboxPayment(db: AppDatabase, actor: Reso
       await tx.execute(`INSERT INTO homes_inspection_payment_attempts(id,tenant_id,booking_id,charge_kind,recipient_participant_id,amount_minor_units,status,provider_reference,quote_digest,created_at,updated_at)
         VALUES($1,$2,$3,'inspector_service',$4,$5,'pending',$6,$7,$8,$8)`, [id, actor.tenantId, booking.id, agent.participantId, booking.feeMinorUnits, `inspection_sandbox_${id}`, sha256(JSON.stringify({ bookingId: booking.id, offerId: request.selectedOfferId, amount: booking.feeMinorUnits })), now]);
     }
-    return inspectionPaymentSummary(tx, actor, request.id);
+    return inspectionPaymentSummary(tx, actor, request.id, env);
   });
 }
 
 /** This local driver exercises the existing signed provider parser and ledger. It never contacts Paystack. */
-export async function simulateInspectionCallback(db: AppDatabase, actor: ResolvedInspectionActor, input: { requestId: string; refund?: boolean; confirmed: boolean; sourceEventId: string }) {
+export async function simulateInspectionCallback(db: AppDatabase, actor: ResolvedInspectionActor, input: { requestId: string; refund?: boolean; confirmed: boolean; sourceEventId: string }, env?: RuntimeEnv) {
   return inspectionMutation(db, actor, "simulateInspectionCallback", input, async db => {
-  const secret = inspectionSandboxSecret();
+  const secret = inspectionSandboxSecret(env);
   if (input.confirmed !== true) throw inspectionBadRequest("Confirm the sandbox simulation.");
   const request = await getInspectionRequest(db, actor, input.requestId);
   if (input.refund) requireStaff(actor);
@@ -94,13 +95,13 @@ export async function simulateInspectionCallback(db: AppDatabase, actor: Resolve
     reference: attempt.provider_reference, transaction_reference: attempt.provider_reference, refund_reference: `${attempt.id}:refund`, status: "success",
     amount: Number(attempt.amount_minor_units), fees: 0, currency: "NGN", paid_at: attempt.created_at,
     metadata: { orderId: attempt.id, orderNumber: attempt.quote_digest } } });
-  await applyInspectionSandboxCallback(db, { tenantId: actor.tenantId, rawBody, signature: createHmac("sha512", `sk_test_${secret}`).update(rawBody).digest("hex") });
-  return inspectionPaymentSummary(db, actor, request.id);
+  await applyInspectionSandboxCallback(db, { tenantId: actor.tenantId, rawBody, signature: createHmac("sha512", `sk_test_${secret}`).update(rawBody).digest("hex") }, env);
+  return inspectionPaymentSummary(db, actor, request.id, env);
   });
 }
 
-export async function applyInspectionSandboxCallback(db: AppDatabase, input: { tenantId: string; rawBody: string; signature: string }) {
-  const secret = inspectionSandboxSecret();
+export async function applyInspectionSandboxCallback(db: AppDatabase, input: { tenantId: string; rawBody: string; signature: string }, env?: RuntimeEnv) {
+  const secret = inspectionSandboxSecret(env);
   const provider = createPaystackPaymentProvider({ secretKey: `sk_test_${secret}` });
   let event;
   try { event = provider.parseWebhook({ rawBody: input.rawBody, signature: input.signature }); }
