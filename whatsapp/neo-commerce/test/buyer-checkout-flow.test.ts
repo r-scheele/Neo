@@ -693,6 +693,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
       plan: () => ({
         intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
         needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
+        requiredTools: ["search_products"],
         extractedEntities: {
           productQuery: "gadgets", colour: "black", size: "42", location: "Ikeja, Lagos",
           minimumPriceNaira: 10_000, maximumPriceNaira: 20_000,
@@ -708,7 +709,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
         return mockWhatsAppProvider.sendMessage(message);
       },
     };
-    const ingest = async (event: Record<string, unknown>) => {
+    const ingest = async (event: Record<string, unknown>, groundedResponseEnabled = false) => {
       const rawBody = JSON.stringify(event);
       return await ingestWhatsAppWebhook(db, {
         rawBody,
@@ -716,6 +717,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
         provider,
         conversationPlanner: planner,
         metaCatalogId: "buyer-flow-catalog",
+        assistantGroundedResponseEnabled: groundedResponseEnabled,
         buyerCheckoutFlowEnabled: true,
         buyerCheckoutFlowId: "buyer-checkout-flow-id",
         identityHashSecret: TOKEN_SECRET,
@@ -728,6 +730,10 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
     assert.match(search.outboundMessage?.body ?? "", /best current matches/i);
     assert.match(search.outboundMessage?.body ?? "", /You’re looking for Gadgets/i);
     assert.equal(deliveredMessages.length, 1);
+    const productList = deliveredMessages[0]?.interactive;
+    assert.equal(productList?.type, "product_list");
+    assert.equal(productList.headerText, "Neo top picks");
+    assert.match(productList.body, /Open View items/);
     assert.equal(deliveredMessages[0]?.deliveryFailureFallback, undefined);
 
     const compare = await ingest({ eventId: "buyer-flow-compare", providerMessageId: "buyer-flow-compare", fromPhoneNumber: phone, messageType: "text", body: "Compare" });
@@ -763,6 +769,21 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
       sort: "relevance",
       deliveryPreference: "earliest_available",
     });
+
+    const groundedSearch = await ingest({
+      eventId: "buyer-flow-grounded-search",
+      providerMessageId: "buyer-flow-grounded-search",
+      fromPhoneNumber: "+2348022222569",
+      messageType: "text",
+      body: "gadgets",
+    }, true);
+    const groundedProductList = deliveredMessages.at(-1)?.interactive;
+    assert.equal(groundedSearch.session.state, "buyer_discovery_results", groundedSearch.outboundMessage?.body ?? "");
+    assert.equal(groundedProductList?.type, "product_list");
+    assert.equal(groundedProductList.headerText, "Neo top picks");
+    assert.match(groundedProductList.body, /Open the list/);
+    assert.equal(groundedProductList.catalogId, productList.catalogId);
+    assert.deepEqual(groundedProductList.sections, productList.sections);
     const initial = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "INIT", flow_token: comparePayload.interactive!.flowToken, data: {} },
       tokenSecret: TOKEN_SECRET,

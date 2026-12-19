@@ -446,7 +446,7 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
     ...baseProvider,
     sendMessage(message) {
       sends.push({ route: "homes", message });
-      return { providerMessageId: "wamid.homes-cross-number", rawPayload: { accepted: true } };
+      return { providerMessageId: `wamid.homes-cross-number-${sends.length}`, rawPayload: { accepted: true } };
     },
   };
   const channelRoutes = whatsappRouteDirectoryFromEnv({
@@ -487,7 +487,7 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
       enabled: true,
     }]),
   });
-  const body = (waba: string, phone: string, id: string, text: string) => JSON.stringify({
+  const body = (waba: string, phone: string, id: string, text: string, timestamp = id.endsWith("commerce") ? "1785758400" : "1785758401") => JSON.stringify({
     object: "whatsapp_business_account",
     entry: [{
       id: waba,
@@ -495,7 +495,7 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
         field: "messages",
         value: {
           metadata: { phone_number_id: phone },
-          messages: [{ id, from: "2348000000001", timestamp: id.endsWith("commerce") ? "1785758400" : "1785758401", type: "text", text: { body: text } }],
+          messages: [{ id, from: "2348000000001", timestamp, type: "text", text: { body: text } }],
         },
       }],
     }],
@@ -505,9 +505,11 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
   try {
     const commerceBody = body("waba-commerce", "phone-commerce", "wamid.same-user-commerce", "Hello Neo");
     const commerceHomesIntentBody = body("waba-commerce", "phone-commerce", "wamid.homes-intent-commerce", "I am moving out of my apartment");
-    const homesBody = body("waba-homes", "phone-homes", "wamid.same-user-homes", "I need a two bedroom home");
+    const homesGreetingBody = body("waba-homes", "phone-homes", "wamid.greeting-homes", "Hello");
+    const homesBody = body("waba-homes", "phone-homes", "wamid.same-user-homes", "I need a two bedroom home", "1785758402");
     await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: commerceBody, signature: signature(commerceBody), channelRoutes, environment: "test" });
     await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: commerceHomesIntentBody, signature: signature(commerceHomesIntentBody), channelRoutes, environment: "test" });
+    await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: homesGreetingBody, signature: signature(homesGreetingBody), channelRoutes, environment: "test" });
     await receiveWhatsAppCallback(db, { provider: commerceProvider, rawBody: homesBody, signature: signature(homesBody), channelRoutes, environment: "test" });
 
     const handlers = createRuntimeWorkerHandlers(db, {
@@ -540,14 +542,28 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1);
     assert.deepEqual(await db.query<{ domain: string; count: number }>(
       "SELECT domain, COUNT(*) AS count FROM inbox_events WHERE event_type = 'whatsapp_message' GROUP BY domain ORDER BY domain",
-    ), [{ domain: "commerce", count: 2 }, { domain: "homes", count: 1 }]);
+    ), [{ domain: "commerce", count: 2 }, { domain: "homes", count: 2 }]);
     assert.deepEqual(sends.map((send) => [send.route, send.message.channelAddress?.routeId, send.message.channelAddress?.phoneNumberId]), [
       ["commerce", "commerce-primary", "phone-commerce"],
       ["commerce", "commerce-primary", "phone-commerce"],
       ["homes", "homes-primary", "phone-homes"],
+      ["homes", "homes-primary", "phone-homes"],
+    ]);
+    const greeting = "Hi, I’m Neo. Tell me what you need, or choose an option below.";
+    const commerceGreeting = sends[0]?.message;
+    assert.equal(commerceGreeting?.body, greeting);
+    assert.equal(commerceGreeting?.interactive?.type, "button");
+    assert.deepEqual(commerceGreeting.interactive.buttons.map(({ id }) => id), ["Find a product", "Sell on Neo"]);
+    const homesGreeting = sends[2]?.message;
+    assert.equal(homesGreeting?.body, greeting);
+    assert.equal(homesGreeting?.interactive?.type, "button");
+    assert.deepEqual(homesGreeting.interactive.buttons, [
+      { id: "Find an apartment", title: "Find an apartment" },
+      { id: "List an apartment", title: "List an apartment" },
+      { id: "help", title: "Help" },
     ]);
     assert.equal(sends.filter((send) => send.route === "commerce").every((send) => !/share the property's whatsapp location|apartment type/i.test(send.message.body ?? "")), true);
-    assert.match(sends.find((send) => send.route === "homes")?.message.body ?? "", /area|reference location/i);
+    assert.match(sends[3]?.message.body ?? "", /area|reference location/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally {
     await db.close();
@@ -1008,7 +1024,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     assert.equal(superseded.status, "completed");
     assert.equal(superseded.providerReference, `superseded:${firstCommand.id}`);
     assert.equal(attemptedBodies.length, 1);
-    assert.equal(attemptedBodies[0], "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(attemptedBodies[0], "Hi, I’m Neo. Tell me what you need, or choose an option below.");
 
     const secondCommand = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE id <> $1", [firstCommand.id]);
     assert.ok(secondCommand);
@@ -1017,7 +1033,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     const latestDelivery = await runDurableWorkerOnce(db, handlers);
     assert.equal(latestDelivery.outbox?.id, secondCommand.id);
     assert.equal(attemptedBodies.length, 2);
-    assert.equal(attemptedBodies[1], "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(attemptedBodies[1], "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     await runDurableWorkerOnce(db, handlers);
     assert.equal(attemptedBodies.length, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);

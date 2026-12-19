@@ -183,7 +183,7 @@ test("MV-04 declining match alerts keeps the captured search private and inactiv
     return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000064", routeId: "homes-primary", sourceEventId: event.eventId, traceId: `trace-no-alert-${sequence}`, event, provider: mockWhatsAppProvider, now: "2026-08-11T12:00:00.000Z" });
   };
   try {
-    assert.match((await turn("Hey")).message.body ?? "", /what would you like to do/i);
+    assert.equal((await turn("Hey")).message.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     assert.match((await turn("Find an apartment", "interactive")).message.body ?? "", /what type of apartment/i);
     assert.match((await turn("Studio")).message.body ?? "", /which area/i);
     assert.match((await turn("Wuse")).message.body ?? "", /what is your budget/i);
