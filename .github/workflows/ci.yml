@@ -107,6 +107,19 @@ jobs:
         run: npm run test:flows:local
       - name: Run migrations and the full test suite
         run: npm run db:migrate:postgres && npm test
+      - name: Run Neo Core acceptance evaluation
+        id: neo-core-eval
+        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
+        env:
+          NEO_TEST_POSTGRES_URL: ${{ env.POSTGRES_DATABASE_URL }}
+        run: npm run ai:eval:neo-core
+      - name: Upload Neo Core evaluation report
+        if: ${{ !cancelled() && (steps.neo-core-eval.outcome == 'success' || steps.neo-core-eval.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: neo-core-eval-v1
+          path: platform/neo-api/artifacts/neo-core-eval-v1.json
+          if-no-files-found: error
 
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression

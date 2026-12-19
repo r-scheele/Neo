@@ -164,6 +164,7 @@ test("compatibility analyzer supports additive, rename and incompatible changes 
     const studentRecord = renamed.records[0]!;
     const field = studentRecord.fields.find((candidate) => candidate.key === "student_name")!;
     field.key = "learner_name";
+    studentRecord.nameFieldKey = field.key;
     renamed.forms[0]!.sections[0]!.fields = renamed.forms[0]!.sections[0]!.fields.map((key) => key === "student_name" ? "learner_name" : key);
     const renamedCompiled = compileNeoApplicationDefinition(renamed).definition;
     const report = analyzeNeoApplicationDefinitionCompatibility(version1.version.definition, renamedCompiled, {
@@ -201,9 +202,11 @@ test("compatibility analyzer supports additive, rename and incompatible changes 
     assert.ok(footballReport.incompatiblePaths.includes("records.team.fields.player_age.max"));
 
     const optionalName = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+    delete optionalName.records[0]!.nameFieldKey;
     optionalName.records[0]!.fields.find((candidate) => candidate.key === "student_name")!.required = false;
     const renamedRequired = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
     renamedRequired.records[0]!.fields.find((candidate) => candidate.key === "student_name")!.key = "learner_name";
+    renamedRequired.records[0]!.nameFieldKey = "learner_name";
     renamedRequired.forms[0]!.sections[0]!.fields = renamedRequired.forms[0]!.sections[0]!.fields.map((key) => key === "student_name" ? "learner_name" : key);
     const renamedRequiredReport = analyzeNeoApplicationDefinitionCompatibility(
       compileNeoApplicationDefinition(optionalName).definition,
@@ -242,6 +245,33 @@ test("compatibility analyzer supports additive, rename and incompatible changes 
     assert.equal(acknowledged.created, true);
     assert.equal(acknowledged.version.versionNumber, 3);
     assert.equal((await replayNeoApplicationDefinitionVersion(db, { actorUserId: owner.id, workspaceId: workspace.id, versionId: version1.version.id })).compiled.digestSha256, preview1.digestSha256);
+  } finally {
+    await db.close();
+  }
+});
+
+test("redirecting the printed student name requires explicit publication acknowledgement", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { user, workspace } = await ownerAndWorkspace(db, "+2348014000081", "Academy owner");
+    const actor = { actorUserId: user.id, workspaceId: workspace.id };
+    const definition = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+    const record = definition.records[0]!;
+    record.fields.push({ key: "previous_name", label: "Previous name", type: "text", required: true });
+    definition.forms[0]!.sections[0]!.fields.push("previous_name");
+    const draft = await createNeoApplicationDraft(db, { ...actor, key: "academy", name: "Academy", definition });
+    const scope = { ...actor, definitionId: draft.id };
+    const initial = await previewNeoApplicationDefinition(db, scope);
+    await publishNeoApplicationDefinition(db, { ...scope, expectedDigest: initial.digestSha256 });
+    record.nameFieldKey = "previous_name";
+    await updateNeoApplicationDraft(db, { ...scope, definition });
+    const preview = await previewNeoApplicationDefinition(db, scope);
+    assert.deepEqual(preview.compatibility.incompatiblePaths, ["records.student.nameFieldKey"]);
+    const publish = { ...scope, expectedDigest: preview.digestSha256 };
+    await assert.rejects(publishNeoApplicationDefinition(db, publish), expectsCode("incompatible_change"));
+    const result = await publishNeoApplicationDefinition(db, { ...publish, acknowledgeIncompatiblePaths: preview.compatibility.incompatiblePaths });
+    assert.equal(result.version.versionNumber, 2);
   } finally {
     await db.close();
   }

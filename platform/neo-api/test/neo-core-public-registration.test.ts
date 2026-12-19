@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
+import { publicRegistrationCopy } from "../src/entry/neo-public-registration-copy";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
 import { createAppServer } from "../src/entry/dev-server";
 import { NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
@@ -16,6 +17,16 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import { seedPublicDocumentRegistration } from "./neo-core-public-document-fixture";
+
+import { assertNeoPageBudget } from "./neo-core-web-budget-fixture";
+
+test("web copy discloses unsupported browser languages and keeps kobo precise", () => {
+  const fallback = publicRegistrationCopy(undefined, { locale: "en-NG", timezone: "Africa/Lagos" }, "fr-CA");
+  assert.equal(fallback.locale, "en-NG");
+  assert.match(fallback.notices.map(({ value }) => value).join(" "), /The requested language is unavailable/);
+  assert.equal(fallback.money("900719925474099301", "NGN"), "NGN 9,007,199,254,740,993.01");
+  assert.equal(fallback.money(-1, "NGN"), "NGN -0.01");
+});
 
 test("a capped programme link starts one guest draft and its status remains available after submission", async () => {
   const schema = `test_neo_portal_${randomUUID().replaceAll("-", "")}`;
@@ -71,11 +82,18 @@ test("a capped programme link starts one guest draft and its status remains avai
         student_name: "Tomi Ade", guardian_phone: "+2348014700101", student_identifier: "NEO-ACAD-000099", programme: "senior",
       } },
     });
+    assert.equal(Object.hasOwn(saved.answers.student_details!, "student_identifier"), false);
     const resumed = await recoverNeoFormDraft(peer, editable);
     assert.equal(resumed.revision, saved.revision);
+    assert.equal(Object.hasOwn(resumed.answers.student_details!, "student_identifier"), false);
     const submit = { ...editable, expectedRevision: resumed.revision };
     const receipt = await submitPublicNeoFormDraft(db, submit);
     assert.equal(receipt.status, "submitted");
+    const issuedIdentifier = (id: string) => db.queryOne<{ identifier: string }>(
+      "SELECT answers_json::jsonb ->> 'student_identifier' AS identifier FROM neo_programme_submissions WHERE id = $1",
+      [id],
+    );
+    assert.deepEqual(await issuedIdentifier(first.submissionId), { identifier: "NEO-ACAD-000001" });
     await transitionProgrammeInstanceStatus(db, { ...programme, to: "closed" });
     assert.deepEqual(await submitPublicNeoFormDraft(peer, submit), receipt);
     await revokeNeoPublicAccessToken(db, { ...actor, tokenId: link.record.id });
@@ -93,8 +111,10 @@ test("a capped programme link starts one guest draft and its status remains avai
       ...actor, scopeType: "programme", scopeRef: another.id, capabilities: ["form.submit"], maxUses: 1,
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
     });
+    const optedInWorkspace = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Hausa pilot", environment: "test" });
     const server = createAppServer({
       db, env: { APP_ENV: "test", APP_URL: "http://127.0.0.1", AUTH_SESSION_SECRET: operation.secret, PROCESS_ROLE: "web",
+        NEO_PUBLIC_REGISTRATION_COPY: JSON.stringify({ draftHausaWorkspaces: [optedInWorkspace.id] }),
         RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
         MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true },
     });
@@ -117,17 +137,54 @@ test("a capped programme link starts one guest draft and its status remains avai
       const startPage = await request(`${base}/start`, startCookie);
       const startHtml = await startPage.text();
       assert.equal(startPage.status, 200);
+      assertNeoPageBudget(startHtml, 2_250, 1_150);
+      const startHeaders = { cookie: startCookie, "Accept-Language": "en;q=0.3, ha-NG;q=0.9" };
+      const compressedRequest = await fetch(`${origin}${base}/start`, { headers: { ...startHeaders, "Accept-Encoding": "gzip", "Sec-Fetch-Site": "same-origin" } });
+      assert.equal(compressedRequest.headers.get("content-encoding"), "gzip");
+      assert.equal(compressedRequest.headers.get("content-language"), "en");
+      assert.equal(compressedRequest.headers.get("cache-control"), "private, no-store");
+      assert.match(compressedRequest.headers.get("vary") ?? "", /Accept-Language, Accept-Encoding/);
+      const english = await compressedRequest.text();
+      assert.match(english, /Start registration/);
+      assert.doesNotMatch(english, /Fara rajista|Hausa translations are draft placeholders/);
+      for (const headers of [
+        { "Accept-Encoding": "gzip;q=0,*;q=1" },
+        { "Accept-Encoding": "gzip", "Sec-Fetch-Site": "cross-site" },
+      ]) {
+        const identity = await fetch(`${origin}${base}/start`, { headers: { cookie: startCookie, ...headers } });
+        assert.equal(identity.headers.get("content-encoding"), null);
+        await identity.text();
+      }
       assert(!startHtml.includes(browserGrant.token));
       assert.doesNotMatch(startHtml, /Programme fees|Tuition|₦150,000/i);
-      async function localized(path: string, cookie: string, configuration: string) {
+      async function localized(path: string, cookie: string, configuration: string, acceptLanguage?: string) {
         const response = await neoPublicRegistrationResponse(db, readEnv({
           APP_ENV: "test", DATABASE_URL: testPostgresDatabaseUrl(), AUTH_SESSION_SECRET: operation.secret,
           NEO_PUBLIC_REGISTRATION_COPY: configuration,
-        }), "GET", path.split("/").filter(Boolean), new URLSearchParams(), { cookie });
+        }), "GET", path.split("/").filter(Boolean), new URLSearchParams(), { cookie, acceptLanguage });
         assert.equal(response.status, 200);
         assert.ok(typeof response.body === "string");
         return { ...response, body: response.body };
       }
+      const hausa = await localized(`${base}/start`, startCookie, JSON.stringify({
+        draftHausaWorkspaces: [workspace.id],
+      }), "ha-NG");
+      assert.equal(hausa.headers?.["Content-Language"], "ha-NG");
+      assert.match(hausa.body, /Fara rajista/);
+      assert.match(hausa.body, /<span lang="ha" dir="ltr">Fassarorin Hausa na gwaji ne/);
+      assert.match(hausa.body, /<span lang="en" dir="ltr">Hausa translations are draft placeholders/);
+      const invalidZone = await localized(`${base}/start`, startCookie, JSON.stringify({
+        locale: "ha-NG", draftHausaWorkspaces: [workspace.id], timeZone: "Mars/Base",
+      }));
+      assert.equal(invalidZone.headers?.["Content-Language"], "ha-NG");
+      assert.match(invalidZone.body, /The configured timezone is unavailable/);
+      assert.doesNotMatch(invalidZone.body, /The configured language is unavailable/);
+      const blockedHausa = await localized(`${base}/start`, startCookie, JSON.stringify({
+        locale: "ha-NG", draftHausaWorkspaces: [optedInWorkspace.id], messages: { "ui.start": "Fara rajista" },
+      }));
+      assert.equal(blockedHausa.headers?.["Content-Language"], "en-NG");
+      assert.match(blockedHausa.body, /Start registration/);
+      assert.doesNotMatch(blockedHausa.body, /Fara rajista/);
       const dataKey = `data.${workspace.id}.${another.id}.form.student_registration`;
       const configuration = JSON.stringify({
         locale: "fr-FR", timeZone: "Pacific/Honolulu", messages: {
@@ -149,7 +206,7 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(translatedStart.body, /Inscription &lt;élève&gt;/);
       assert.match(translatedStart.body, /Commencer/);
       assert.doesNotMatch(translatedStart.body, /Frais de scolarité|Tuition|NGN/i);
-      for (const invalid of ['{"locale":"zz-ZZ"}', '{"locale":"fr-FR"}', '{"timeZone":"invalid"}', '{']) {
+      for (const invalid of ['{"locale":"zz-ZZ"}', '{"locale":"fr-FR"}', '{']) {
         const fallback = await localized(`${base}/start`, startCookie, invalid);
         assert.equal(fallback.headers?.["Content-Language"], "en-NG");
         assert.match(fallback.body, /The configured language is unavailable/);
@@ -160,7 +217,8 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(rtl.body, /lang="ar-NG" dir="rtl"/);
       assert.match(rtl.body, /ابدأ التسجيل/);
       const field = (html: string, name: string) => html.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1] ?? assert.fail(name);
-      const created = await request(`${base}/start`, startCookie, new URLSearchParams({ csrf: field(startHtml, "csrf") }));
+      assert.notEqual(field(startHtml, "csrf"), field(await (await request(`${base}/start`, startCookie)).text(), "csrf"));
+      const created = await request(`${base}/start`, startCookie, new URLSearchParams({ csrf: field(hausa.body, "csrf") }));
       assert.equal(created.status, 303);
       const draftPath = created.headers.get("location")!;
       const draftCookie = created.headers.get("set-cookie")!.split(";")[0]!;
@@ -178,6 +236,7 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(html, /Save draft/);
       assert.match(html, /continue from your last saved draft/);
       assert.match(html, /<label for="answer\.student_details\.0\.student_name">/);
+      assert.doesNotMatch(html, /Student ID|student_identifier/);
       assert.doesNotMatch(html, /<(script|img|link|iframe)\b/);
       assert.ok(Buffer.byteLength(html) < 8_000);
       const translatedDraft = await localized(draftPath, draftCookie, configuration);
@@ -243,7 +302,9 @@ test("a capped programme link starts one guest draft and its status remains avai
       const submitForm = new URLSearchParams({ csrf: field(resumedHtml, "csrf"), revision: field(resumedHtml, "revision"), action: "submit" });
       assert.equal((await request(draftPath, draftCookie, submitForm)).status, 303);
       assert.equal((await request(draftPath, draftCookie, submitForm)).status, 303);
+      assert.deepEqual(await issuedIdentifier(submissionId), { identifier: "NEO-ACAD-000002" });
       const statusHtml = await (await request(draftPath, draftCookie)).text();
+      assertNeoPageBudget(statusHtml, 4_000, 1_550);
       assert.match(statusHtml, /Registration status/);
       assert.match(statusHtml, /submitted/);
       const translatedStatus = await localized(draftPath, draftCookie, configuration);
@@ -304,8 +365,9 @@ test("a capped programme link starts one guest draft and its status remains avai
       assert.match(String(missingDocument.body), /role="alert">Lettre &lt;scolaire&gt; est obligatoire\.<\/p>/);
 
       await db.execute(
-        "UPDATE rate_limit_buckets SET request_count = 60, reset_at = $1 WHERE bucket_key = $2",
-        [new Date(Date.now() + 60_000).toISOString(), "registration:127.0.0.1:GET:/register"],
+        `UPDATE rate_limit_buckets SET request_count = 60, reset_at = $1
+         WHERE split_part(bucket_key, ':', 1) = 'registration' AND split_part(bucket_key, ':', 3) = 'GET'`,
+        [new Date(Date.now() + 60_000).toISOString()],
       );
       const throttled = await request(draftPath, draftCookie);
       assert.equal(throttled.status, 429);

@@ -2,7 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, lockMessageClaim, NEO_APPLICATION_MESSAGE, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
+import type { AppEnv } from "../shared/env";
+import type { ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
+import type { MetaWhatsAppStatusReceipt } from "../shared/whatsapp-provider";
+import { resolveWhatsAppNumberRoute } from "../shared/whatsapp-routing";
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
@@ -10,6 +14,7 @@ import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 export const NEO_APPLICATION_MESSAGING_CONTRACT = "neo-application-messaging-v1";
 const CHANNELS = ["whatsapp", "email", "sms", "in_app"] as const;
 const KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const SEND_KEY_PATTERN = /^neo-message:[a-f0-9]{64}$/;
 const PLACEHOLDERS = new Set(["programme_name", "registration_deadline"]);
 
 type Channel = typeof CHANNELS[number];
@@ -748,8 +753,7 @@ export async function dispatchNeoApplicationMessage(
         "SELECT channel FROM neo_application_message_channels WHERE workspace_id = $1 AND channel = $2 FOR UPDATE",
         [message.workspace_id, message.channel],
       );
-      const accepted = result.status === "accepted" && typeof result.providerReference === "string"
-        && /^[A-Za-z0-9._:-]{1,200}$/.test(result.providerReference)
+      const accepted = result.status === "accepted" && validProviderReference(message.channel, result.providerReference)
         && (message.source_kind !== "campaign" || result.costMinorUnits === undefined || validMessageCost(result.costMinorUnits) !== undefined);
       const cost = accepted && result.status === "accepted" ? result.costMinorUnits : undefined;
       const next = result.status === "accepted" ? accepted ? "accepted" : "reconciling"
@@ -812,9 +816,47 @@ export async function receiveNeoMessageDeliveryEvent(
 ) {
   const adapter = adapters.get(routeKey);
   if (!adapter?.verifyDeliveryEvent) throw new NeoApplicationMessagingError("blocked", "The route cannot verify delivery events.");
-  const event = await adapter.verifyDeliveryEvent(payload);
-  if (typeof event.idempotencyKey !== "string" || !/^neo-message:[a-f0-9]{64}$/.test(event.idempotencyKey)
-    || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.eventId) || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.providerReference)
+  return recordNeoMessageDeliveryEvent(db, routeKey, adapter, await adapter.verifyDeliveryEvent(payload));
+}
+
+// Called by the shared ingress only after it verifies the original request signature.
+export async function receiveVerifiedNeoWhatsAppMessageStatuses(
+  db: AppDatabase, statuses: readonly MetaWhatsAppStatusReceipt[], routes: ChannelRouteDirectory | undefined, environment: AppEnv,
+  adapters: ReadonlyMap<string, NeoApplicationMessageAdapter>,
+) {
+  const receipts = statuses.filter(({ callbackData }) => callbackData.startsWith("neo-message:"));
+  if (!routes) return receipts.length > 0;
+  for (const receipt of receipts) {
+    if (!SEND_KEY_PATTERN.test(receipt.callbackData) || receipt.status === "sent") continue;
+    let route;
+    try {
+      route = resolveWhatsAppNumberRoute(routes, "meta", environment, { channelAddress: receipt.address });
+    } catch {
+      continue;
+    }
+    const adapter = adapters.get(route.routeId);
+    if (adapter?.channel !== "whatsapp" || adapter.workspaceId !== route.tenantId
+      || route.accountId !== receipt.address.businessAccountId || route.addressId !== receipt.address.phoneNumberId) continue;
+
+    const { providerReference, callbackData: idempotencyKey, recipient } = receipt;
+    const status = receipt.status === "failed" ? "failed" : "delivered";
+    const eventId = createHash("sha256").update(JSON.stringify([providerReference, status])).digest("hex");
+    try {
+      const event = await adapter.verifyDeliveryEvent({ eventId, providerReference, idempotencyKey, status, recipient });
+      if (event.providerReference !== providerReference || event.idempotencyKey !== idempotencyKey || event.status !== status) continue;
+      await recordNeoMessageDeliveryEvent(db, route.routeId, adapter, { ...event, eventId }, recipient);
+    } catch (error) {
+      if (!(error instanceof NeoApplicationMessagingError) || !["not_found", "invalid_input", "blocked", "conflict"].includes(error.code)) throw error;
+    }
+  }
+  return receipts.length > 0;
+}
+
+async function recordNeoMessageDeliveryEvent(
+  db: AppDatabase, routeKey: string, adapter: NeoApplicationMessageAdapter, event: DeliveryEvent, whatsappRecipient?: string,
+) {
+  if (typeof event.idempotencyKey !== "string" || !SEND_KEY_PATTERN.test(event.idempotencyKey)
+    || !/^[A-Za-z0-9._:-]{1,200}$/.test(event.eventId) || !validProviderReference(adapter.channel, event.providerReference)
     || !["delivered", "failed", "bounced", "opted_out"].includes(event.status)) {
     throw new NeoApplicationMessagingError("invalid_input", "The provider event is incomplete.");
   }
@@ -827,11 +869,18 @@ export async function receiveNeoMessageDeliveryEvent(
        JOIN neo_application_message_channels channel ON channel.workspace_id = message.workspace_id AND channel.channel = message.channel
        JOIN outbox_commands command ON command.id = message.outbox_id AND command.tenant_id = message.workspace_id
        WHERE message.workspace_id = $1 AND message.channel = $2 AND channel.route_key = $3
-         AND command.idempotency_key = $5
+         AND command.provider = $3 AND command.idempotency_key = $5
+         AND ($6::text IS NULL OR EXISTS (
+           SELECT 1 FROM users WHERE id = message.recipient_user_id AND ltrim(phone_number, '+') = $6
+         ))
          AND (message.provider_reference = $4 OR
            (message.provider_reference IS NULL AND message.status IN ('dispatching', 'reconciling')))
+         AND NOT EXISTS (
+           SELECT 1 FROM neo_application_messages other
+           WHERE other.workspace_id = $1 AND other.channel = $2 AND other.provider_reference = $4 AND other.id <> message.id
+         )
        FOR UPDATE OF command`,
-      [adapter.workspaceId, adapter.channel, routeKey, event.providerReference, event.idempotencyKey],
+      [adapter.workspaceId, adapter.channel, routeKey, event.providerReference, event.idempotencyKey, whatsappRecipient ?? null],
     );
     const message = target && await tx.queryOne<MessageRow>(
       `SELECT * FROM neo_application_messages WHERE workspace_id = $1 AND id = $2
@@ -892,6 +941,11 @@ export async function receiveNeoMessageDeliveryEvent(
     }
     return { messageId: message.id, duplicate: false };
   });
+}
+
+function validProviderReference(channel: Channel, reference: unknown) {
+  const pattern = channel === "whatsapp" ? /^[A-Za-z0-9._:=+-]{1,512}$/ : /^[A-Za-z0-9._:-]{1,200}$/;
+  return typeof reference === "string" && pattern.test(reference);
 }
 
 function validMessageCost(cost: number | undefined) {

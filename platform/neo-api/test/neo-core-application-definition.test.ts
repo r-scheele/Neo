@@ -9,6 +9,7 @@ import {
   NEO_FOOTBALL_COMPETITION_EXAMPLE,
   NEO_TRAINING_ACADEMY_EXAMPLE,
 } from "../src/neo-core/application-examples";
+import { analyzeNeoApplicationDefinitionCompatibility } from "../src/neo-core/application-lifecycle";
 
 function expectError(code: string, pathIncludes?: string) {
   return (error: unknown) => {
@@ -17,6 +18,37 @@ function expectError(code: string, pathIncludes?: string) {
     if (pathIncludes) assert.ok(error.path.includes(pathIncludes), `expected error path to include ${pathIncludes}, got ${error.path}`);
     return true;
   };
+}
+
+test("a record name must bind to a required text field on the same record", () => {
+  const academy = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+  const record = academy.records[0]!;
+  for (const key of ["missing", "guardian_phone", "student_identifier"]) {
+    record.nameFieldKey = key;
+    assert.throws(() => compileNeoApplicationDefinition(academy), expectError("dead_reference", "nameFieldKey"));
+  }
+  record.nameFieldKey = "student_name";
+  record.fields[0]!.required = false;
+  assert.throws(() => compileNeoApplicationDefinition(academy), expectError("dead_reference", "nameFieldKey"));
+});
+
+for (const mode of ["conditional", "omitted", "repeating"]) {
+  test(`academy registration rejects a bound name that is ${mode}`, () => {
+    const academy = cloneFixture(NEO_TRAINING_ACADEMY_EXAMPLE);
+    const record = academy.records[0]!;
+    const section = academy.forms[0]!.sections[0]!;
+    if (mode === "conditional") {
+      record.fields[0]!.visibleWhen = { field: "programme", op: "equals", value: "junior" };
+    } else {
+      section.fields.shift();
+      if (mode === "repeating") {
+        academy.forms[0]!.sections.push({ key: "people", repeatable: { min: 1, max: 2 }, fields: [record.nameFieldKey!] });
+      }
+    }
+    assert.throws(() => compileNeoApplicationDefinition(academy), expectError("invalid_value", "nameFieldKey"));
+    delete record.nameFieldKey;
+    assert.doesNotThrow(() => compileNeoApplicationDefinition(academy));
+  });
 }
 
 function reorderKeys(value: unknown): unknown {
@@ -65,6 +97,49 @@ test("built-in football and academy definitions compile deterministically with g
   underscoreKeys.records.reverse();
   const reversed = compileNeoApplicationDefinition(underscoreKeys);
   assert.equal(reversed.digestSha256, forward.digestSha256);
+});
+
+test("payment closure compiles only when explicitly configured as a boolean", () => {
+  const definition = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const previous = compileNeoApplicationDefinition(definition);
+  assert.ok(!Object.hasOwn(previous.definition.payments, "closeWithRegistration"));
+  for (const closeWithRegistration of [true, false]) {
+    definition.payments.closeWithRegistration = closeWithRegistration;
+    const configured = compileNeoApplicationDefinition(definition);
+    assert.equal(configured.definition.payments.closeWithRegistration, closeWithRegistration);
+    assert.notEqual(configured.digestSha256, previous.digestSha256);
+  }
+  assert.throws(() => compileNeoApplicationDefinition({
+    ...definition, payments: { ...definition.payments, closeWithRegistration: "true" },
+  }), expectError("invalid_type", "payments.closeWithRegistration"));
+  delete definition.payments.closeWithRegistration;
+  const omitted = compileNeoApplicationDefinition(definition);
+  assert.equal(omitted.canonicalJson, previous.canonicalJson);
+  assert.equal(omitted.digestSha256, previous.digestSha256);
+});
+
+test("participant duplicate policy requires a visible identifier in a programme roster", () => {
+  const previous = compileNeoApplicationDefinition(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const input = cloneFixture(NEO_FOOTBALL_COMPETITION_EXAMPLE);
+  const form = input.forms[0]!;
+  const invalid = expectError("invalid_value", "$.forms[0].duplicateParticipantField");
+  for (const key of ["missing", "team_name", "player_name"]) {
+    form.duplicateParticipantField = key;
+    assert.throws(() => compileNeoApplicationDefinition(input), invalid);
+  }
+  form.duplicateParticipantField = "player_identifier";
+  const compiled = compileNeoApplicationDefinition(input);
+  assert.equal(previous.definition.forms[0]?.duplicateParticipantField, undefined);
+  assert.equal(compiled.definition.forms[0]?.duplicateParticipantField, "player_identifier");
+  assert.deepEqual(analyzeNeoApplicationDefinitionCompatibility(previous.definition, compiled.definition).incompatiblePaths,
+    ["forms.team_registration.duplicateParticipantField"]);
+
+  const playerId = input.records[0]!.fields.find(({ key }) => key === "player_identifier")!;
+  playerId.required = false;
+  assert.throws(() => compileNeoApplicationDefinition(input), invalid);
+  playerId.required = true;
+  input.capacity.participantLimits = [];
+  assert.throws(() => compileNeoApplicationDefinition(input), invalid);
 });
 
 test("compiler rejects unknown keys, unsafe expressions, invalid types and dead references", () => {

@@ -1,6 +1,6 @@
 # Neo Core issue index
 
-GitHub is the authoritative lifecycle record. This index mirrors the machine-readable [issue manifest](issue-manifest.json) at the programme base commit.
+GitHub is the authoritative lifecycle record. This index mirrors the machine-readable [issue manifest](issue-manifest.json) at the round 05 checkpoint for issues #128–#177.
 
 | Issue | Programme ID | Milestone | Parent epic | Priority | Status | Title |
 |---|---|---|---|---|---|---|
@@ -61,38 +61,38 @@ GitHub is the authoritative lifecycle record. This index mirrors the machine-rea
 | [#140](https://github.com/r-scheele/Neo/issues/140) | NC-140 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement application definition lifecycle, immutable published versions and compatibility |
 | [#141](https://github.com/r-scheele/Neo/issues/141) | NC-141 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement programme instances, participants, submissions and concurrency-safe capacity |
 | [#142](https://github.com/r-scheele/Neo/issues/142) | NC-142 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | complete | [M3] Build generic records, custom fields, relationships, search and import/export |
-| [#143](https://github.com/r-scheele/Neo/issues/143) | NC-143 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | in_progress | [M3] Implement generic workflow and approval engine |
-| [#144](https://github.com/r-scheele/Neo/issues/144) | NC-144 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M3] Build dynamic forms engine and conversational form editing |
-| [#145](https://github.com/r-scheele/Neo/issues/145) | NC-145 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M3] Implement controlled component registry and generated interfaces |
-| [#146](https://github.com/r-scheele/Neo/issues/146) | NC-146 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | blocked | [M3] Implement durable scheduled actions, reminders and automation runtime |
-| [#147](https://github.com/r-scheele/Neo/issues/147) | NC-147 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M3] Implement public registration pages and customer status portals |
-| [#148](https://github.com/r-scheele/Neo/issues/148) | NC-148 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M3] Implement document collection, secure uploads, checklists and review |
-| [#149](https://github.com/r-scheele/Neo/issues/149) | NC-149 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M3] Implement programme payment management with verified provider evidence and instalments |
-| [#150](https://github.com/r-scheele/Neo/issues/150) | NC-150 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | blocked | [M6] Implement natural-language application creation with deterministic preview and publish |
-| [#151](https://github.com/r-scheele/Neo/issues/151) | NC-151 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | blocked | [M6] Implement conversational application editing with version preservation and safe migration |
-| [#152](https://github.com/r-scheele/Neo/issues/152) | NC-152 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | blocked | [M6] Enforce application-scoped permissions, audit and change history across generated surfaces |
-| [#153](https://github.com/r-scheele/Neo/issues/153) | NC-153 | M8 — Neo Core Platform and Neo Registrations | #131 | P0 | blocked | [M4] Deliver football competition end-to-end acceptance scenario |
-| [#154](https://github.com/r-scheele/Neo/issues/154) | NC-154 | M8 — Neo Core Platform and Neo Registrations | #131 | P0 | blocked | [M5] Deliver training academy reuse acceptance scenario |
-| [#155](https://github.com/r-scheele/Neo/issues/155) | NC-155 | M8 — Neo Core Platform and Neo Registrations | #131 | P1 | blocked | [M7] Deliver education-consultant document collection acceptance scenario |
-| [#156](https://github.com/r-scheele/Neo/issues/156) | NC-156 | M8 — Neo Core Platform and Neo Registrations | #131 | P1 | blocked | [M7] Deliver group travel management acceptance scenario |
+| [#143](https://github.com/r-scheele/Neo/issues/143) | NC-143 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement generic workflow and approval engine |
+| [#144](https://github.com/r-scheele/Neo/issues/144) | NC-144 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Build dynamic forms engine and conversational form editing |
+| [#145](https://github.com/r-scheele/Neo/issues/145) | NC-145 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement controlled component registry and generated interfaces |
+| [#146](https://github.com/r-scheele/Neo/issues/146) | NC-146 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | complete | [M3] Implement durable scheduled actions, reminders and automation runtime |
+| [#147](https://github.com/r-scheele/Neo/issues/147) | NC-147 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement public registration pages and customer status portals |
+| [#148](https://github.com/r-scheele/Neo/issues/148) | NC-148 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement document collection, secure uploads, checklists and review |
+| [#149](https://github.com/r-scheele/Neo/issues/149) | NC-149 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M3] Implement programme payment management with verified provider evidence and instalments |
+| [#150](https://github.com/r-scheele/Neo/issues/150) | NC-150 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | complete | [M6] Implement natural-language application creation with deterministic preview and publish |
+| [#151](https://github.com/r-scheele/Neo/issues/151) | NC-151 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | complete | [M6] Implement conversational application editing with version preservation and safe migration |
+| [#152](https://github.com/r-scheele/Neo/issues/152) | NC-152 | M8 — Neo Core Platform and Neo Registrations | #130 | P0 | complete | [M6] Enforce application-scoped permissions, audit and change history across generated surfaces |
+| [#153](https://github.com/r-scheele/Neo/issues/153) | NC-153 | M8 — Neo Core Platform and Neo Registrations | #131 | P0 | ready | [M4] Deliver football competition end-to-end acceptance scenario |
+| [#154](https://github.com/r-scheele/Neo/issues/154) | NC-154 | M8 — Neo Core Platform and Neo Registrations | #131 | P0 | complete | [M5] Deliver training academy reuse acceptance scenario |
+| [#155](https://github.com/r-scheele/Neo/issues/155) | NC-155 | M8 — Neo Core Platform and Neo Registrations | #131 | P1 | complete | [M7] Deliver education-consultant document collection acceptance scenario |
+| [#156](https://github.com/r-scheele/Neo/issues/156) | NC-156 | M8 — Neo Core Platform and Neo Registrations | #131 | P1 | complete | [M7] Deliver group travel management acceptance scenario |
 | [#157](https://github.com/r-scheele/Neo/issues/157) | NC-157 | M8 — Neo Core Platform and Neo Registrations | #131 | P2 | blocked | [M9] Package Neo Registrations onboarding and run commercial validation |
-| [#158](https://github.com/r-scheele/Neo/issues/158) | NC-158 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Build unified messaging capability for applications |
-| [#159](https://github.com/r-scheele/Neo/issues/159) | NC-159 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Build scheduling and booking capability |
-| [#160](https://github.com/r-scheele/Neo/issues/160) | NC-160 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Build reporting, scheduled reports and export capability |
-| [#161](https://github.com/r-scheele/Neo/issues/161) | NC-161 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Build document generation capability for receipts, invoices, certificates and letters |
-| [#162](https://github.com/r-scheele/Neo/issues/162) | NC-162 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | blocked | [M7] Build communication campaigns and consented broadcasts capability |
-| [#163](https://github.com/r-scheele/Neo/issues/163) | NC-163 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Build reusable identity verification capability for applicants and businesses |
-| [#164](https://github.com/r-scheele/Neo/issues/164) | NC-164 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | blocked | [M7] Build external integration connection framework for business systems |
-| [#165](https://github.com/r-scheele/Neo/issues/165) | NC-165 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | blocked | [M7] Build data intelligence for patterns, anomalies and opportunities over authoritative records |
-| [#166](https://github.com/r-scheele/Neo/issues/166) | NC-166 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Implement platform billing, plans and usage metering |
+| [#158](https://github.com/r-scheele/Neo/issues/158) | NC-158 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Build unified messaging capability for applications |
+| [#159](https://github.com/r-scheele/Neo/issues/159) | NC-159 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Build scheduling and booking capability |
+| [#160](https://github.com/r-scheele/Neo/issues/160) | NC-160 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Build reporting, scheduled reports and export capability |
+| [#161](https://github.com/r-scheele/Neo/issues/161) | NC-161 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Build document generation capability for receipts, invoices, certificates and letters |
+| [#162](https://github.com/r-scheele/Neo/issues/162) | NC-162 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | complete | [M7] Build communication campaigns and consented broadcasts capability |
+| [#163](https://github.com/r-scheele/Neo/issues/163) | NC-163 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Build reusable identity verification capability for applicants and businesses |
+| [#164](https://github.com/r-scheele/Neo/issues/164) | NC-164 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | complete | [M7] Build external integration connection framework for business systems |
+| [#165](https://github.com/r-scheele/Neo/issues/165) | NC-165 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | complete | [M7] Build data intelligence for patterns, anomalies and opportunities over authoritative records |
+| [#166](https://github.com/r-scheele/Neo/issues/166) | NC-166 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Implement platform billing, plans and usage metering |
 | [#167](https://github.com/r-scheele/Neo/issues/167) | NC-167 | M8 — Neo Core Platform and Neo Registrations | #132 | P0 | blocked | [M7] Establish security, privacy, observability and reliability baseline for Neo Core applications |
-| [#168](https://github.com/r-scheele/Neo/issues/168) | NC-168 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | blocked | [M7] Extend evaluation and regression harness to Neo Core acceptance scenarios |
-| [#169](https://github.com/r-scheele/Neo/issues/169) | NC-169 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | blocked | [M9] Build industry templates and isolated domain extensions |
-| [#170](https://github.com/r-scheele/Neo/issues/170) | NC-170 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | blocked | [M9] Implement internationalisation, accessibility and low-bandwidth application experience |
-| [#171](https://github.com/r-scheele/Neo/issues/171) | NC-171 | M8 — Neo Core Platform and Neo Registrations | #133 | P2 | blocked | [M8] Implement isolated browser and computer execution runtime with recovery and human takeover |
+| [#168](https://github.com/r-scheele/Neo/issues/168) | NC-168 | M8 — Neo Core Platform and Neo Registrations | #132 | P1 | complete | [M7] Extend evaluation and regression harness to Neo Core acceptance scenarios |
+| [#169](https://github.com/r-scheele/Neo/issues/169) | NC-169 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | in_progress | [M9] Build industry templates and isolated domain extensions |
+| [#170](https://github.com/r-scheele/Neo/issues/170) | NC-170 | M8 — Neo Core Platform and Neo Registrations | #132 | P2 | complete | [M9] Implement internationalisation, accessibility and low-bandwidth application experience |
+| [#171](https://github.com/r-scheele/Neo/issues/171) | NC-171 | M8 — Neo Core Platform and Neo Registrations | #133 | P2 | in_progress | [M8] Implement isolated browser and computer execution runtime with recovery and human takeover |
 | [#172](https://github.com/r-scheele/Neo/issues/172) | NC-172 | M8 — Neo Core Platform and Neo Registrations | #129 | P0 | complete | [M0] Persist verified Neo Core audit, baseline, target architecture and durable programme records |
 | [#173](https://github.com/r-scheele/Neo/issues/173) | NC-173 | M8 — Neo Core Platform and Neo Registrations | #130 | P1 | complete | [Research] Comparative persistent-agent architecture research and selective reuse decisions |
 | [#174](https://github.com/r-scheele/Neo/issues/174) | NC-174 | M8 — Neo Core Platform and Neo Registrations | #92 | P1 | blocked | [M2] Add bounded context consolidation with replay-safe memory journaling |
-| [#175](https://github.com/r-scheele/Neo/issues/175) | NC-175 | M8 — Neo Core Platform and Neo Registrations | #92 | P1 | blocked | [M2] Enforce per-goal and per-turn model cost budgets with fallback and telemetry |
-| [#176](https://github.com/r-scheele/Neo/issues/176) | NC-176 | M8 — Neo Core Platform and Neo Registrations | #92 | P1 | blocked | [M2] Add versioned reusable procedure registry compiled through Platform Core tools |
+| [#175](https://github.com/r-scheele/Neo/issues/175) | NC-175 | M8 — Neo Core Platform and Neo Registrations | #92 | P1 | complete | [M2] Enforce per-goal and per-turn model cost budgets with fallback and telemetry |
+| [#176](https://github.com/r-scheele/Neo/issues/176) | NC-176 | M8 — Neo Core Platform and Neo Registrations | #92 | P1 | complete | [M2] Add versioned reusable procedure registry compiled through Platform Core tools |
 | [#177](https://github.com/r-scheele/Neo/issues/177) | NC-177 | M8 — Neo Core Platform and Neo Registrations | #92 | P2 | blocked | [M2] Add consented, purpose-bound long-term profile memory with correction and deletion |

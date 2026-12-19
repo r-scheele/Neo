@@ -7,14 +7,14 @@ import {
   type NeoDocumentInspection, type PublicNeoDocumentUpload,
 } from "./document-collection";
 import type { UploadStorage } from "../shared/uploads";
-import { projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
+import { numberedNeoFormFields, projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
-  commitPreparedProgrammeForm, createProgrammeSubmission, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
+  commitPreparedProgrammeForm, createStaffProgrammeFormApplication, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
 } from "./programme-runtime";
 import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess, startWithNeoPublicProgrammeAccess, submitWithNeoPublicFormAccess } from "./public-access";
-import { resolveNeoCoreTenantContext } from "./tenant-isolation";
+import { resolveNeoProgrammeTenantContext } from "./tenant-isolation";
 
 type Programme = { workspaceId: string; instanceId: string };
 type DraftRef = Programme & { submissionId: string };
@@ -24,9 +24,11 @@ type Instance = { version_id: string; status: NeoProgrammeInstanceStatus; closes
 type Binding = {
   form_key: string;
   revision: number;
+  definition_id: string;
   version_id: string;
   answers_json: string;
   status: NeoProgrammeSubmissionStatus;
+  submitted_at: string | null;
   created_by_user_id: string | null;
 };
 const PUBLIC_FORM_COMPONENTS = new Set(["text", "form", "registration", "upload", "payment"]);
@@ -38,20 +40,18 @@ export class NeoFormDraftError extends Error {
   }
 }
 
-export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, input: Programme & { formKey: string }) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
+export async function createNeoFormDraft(db: AppDatabase, actorUserId: string, input: Programme & { formKey: string; linkedRecordId?: string }) {
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     const instance = await lockOpenInstance(tx, input);
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: context.workspaceId, versionId: instance.version_id });
     const form = projectNeoForm(compiled.definition, input.formKey);
-    const submission = await createProgrammeSubmission(tx, {
+    const submission = await createStaffProgrammeFormApplication(tx, {
       actorUserId: context.actorUserId, workspaceId: context.workspaceId, instanceId: input.instanceId,
-      kind: "application", recordKey: form.recordKey,
+      formKey: form.formKey, recordKey: form.recordKey, linkedRecordId: input.linkedRecordId,
     });
-    await tx.execute(
-      "INSERT INTO neo_form_drafts (workspace_id, instance_id, submission_id, form_key) VALUES ($1, $2, $3, $4)",
-      [context.workspaceId, input.instanceId, submission.id, form.formKey],
-    );
     return { submissionId: submission.id, versionId: instance.version_id, form, revision: 1, status: submission.status };
   });
 }
@@ -98,7 +98,7 @@ export async function readNeoPublicRegistrationForm(db: AppDatabase, input: Prog
 async function loadPublicRegistrationForm(db: AppDatabase, input: Programme & { pageKey: string; formKey: string }, versionId: string) {
   const { compiled } = await loadNeoApplicationDefinitionVersion(db, { workspaceId: input.workspaceId, versionId });
   const page = compiled.definition.pages.find(({ key }) => key === input.pageKey);
-  if (!page || !page.components.every(({ type }) => PUBLIC_FORM_COMPONENTS.has(type))
+  if (compiled.definition.capacity.linkedRecordKey || !page || !page.components.every(({ type }) => PUBLIC_FORM_COMPONENTS.has(type))
     || !page.components.some(({ type, binding }) => ["form", "registration"].includes(type) && binding?.formKey === input.formKey)) throw unavailable();
   return projectNeoForm(compiled.definition, input.formKey);
 }
@@ -107,7 +107,7 @@ export async function readNeoPublicRegistrationStatus(db: AppDatabase, input: Dr
   return await db.transaction(async (tx) => {
     await resolveNeoPublicAccessToken(tx, {
       token: input.token, workspaceId: input.workspaceId, scopeType: "submission", scopeRef: input.submissionId,
-      requiredCapability: "status.read_own", lockForRead: true,
+      requiredCapability: "status.read_own", lockForRead: true, allowExhausted: true,
     });
     const row = await tx.queryOne<{ status: NeoProgrammeSubmissionStatus; payment_status: string; submitted_at: string | null }>(
       `SELECT submission.status, submission.payment_status, submission.submitted_at FROM neo_programme_submissions submission
@@ -129,6 +129,10 @@ export async function recoverNeoFormDraft(
     if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
     const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
     const form = projectNeoForm(compiled.definition, draft.form_key);
+    const generated = new Set(numberedNeoFormFields(form).map(({ key }) => key));
+    form.sections = form.sections.map((section) => section.repeatable ? section : {
+      ...section, fields: section.fields.filter(({ key }) => !generated.has(key)),
+    });
     return {
       ...(replacement && { replacement }),
       versionId: draft.version_id, revision: draft.revision, status: draft.status, form,
@@ -138,8 +142,10 @@ export async function recoverNeoFormDraft(
 }
 
 export async function saveNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftUpdate, lookupUploads?: NeoFormUploadLookup) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
     if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
@@ -211,9 +217,16 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
+  const retainedIdentifiers = new Map<string, string | null>();
+  const previous = draft.submitted_at ? JSON.parse(draft.answers_json) as Record<string, unknown> : {};
+  for (const { key } of numberedNeoFormFields(form)) {
+    const value = previous[key];
+    retainedIdentifiers.set(key, typeof value === "string" && value ? value : null);
+  }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, answers: input.answers, mode: "draft",
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
+    retainedIdentifiers,
   });
   const stored: Record<string, unknown> = Object.create(null);
   const repeated: Record<string, unknown> = Object.create(null);
@@ -240,8 +253,10 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
 type DraftSubmission = DraftRef & { expectedRevision: number };
 
 export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftSubmission, lookupUploads?: NeoFormUploadLookup) {
-  const context = await resolveNeoCoreTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" });
   return await db.transaction(async (tx) => {
+    const context = await resolveNeoProgrammeTenantContext(tx, {
+      actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
+    }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
     if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
@@ -253,7 +268,9 @@ export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, i
   });
 }
 
-export async function submitPublicNeoFormDraft(db: AppDatabase, input: DraftSubmission & { token: string }, lookupUploads?: NeoFormUploadLookup) {
+export async function submitPublicNeoFormDraft(
+  db: AppDatabase, input: DraftSubmission & { token: string; allowReplacement?: boolean }, lookupUploads?: NeoFormUploadLookup,
+) {
   if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 || input.expectedRevision > 2_147_483_647) {
     throw new NeoFormDraftError("invalid_input", "A valid draft revision is required.");
   }
@@ -280,11 +297,45 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
 
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
+  const stored = JSON.parse(draft.answers_json) as Record<string, unknown>;
+  const scope = [input.workspaceId, input.instanceId, input.submissionId];
+  const pending = numberedNeoFormFields(form).filter(({ key }) => {
+    const value = stored[key];
+    return !draft.submitted_at || typeof value !== "string" || !value;
+  });
+  if (pending.length) {
+    // Lock the intake first, then all sequences in its definition with one transaction lock.
+    await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`neo-form-numbering:${input.workspaceId}:${draft.definition_id}`]);
+  }
+  for (const { key, identifierPrefix, identifierPadding } of pending) {
+    const rows = await tx.query<{ value: string }>(
+      `SELECT lower((s.answers_json::jsonb ->> $4::text) COLLATE "C") AS value
+       FROM neo_programme_instances i
+       JOIN neo_programme_submissions s ON s.workspace_id = i.workspace_id AND s.instance_id = i.id
+       WHERE i.workspace_id = $1 AND i.definition_id = $2 AND s.record_key = $3 AND s.kind = 'application'
+         AND s.submitted_at IS NOT NULL AND s.answers_json::jsonb ? $4::text`,
+      [input.workspaceId, draft.definition_id, form.recordKey, key],
+    );
+    const used = new Set(rows.map(({ value }) => value));
+    let number = 1;
+    let value: string;
+    do {
+      value = identifierPrefix + String(number++).padStart(identifierPadding, "0");
+    } while (used.has(value.toLowerCase()));
+    stored[key] = value;
+  }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, mode: "submit",
-    answers: unpackSections(form, JSON.parse(draft.answers_json) as Record<string, unknown>),
+    answers: unpackSections(form, stored),
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
   });
+  if (pending.length) {
+    await tx.execute(
+      "UPDATE neo_programme_submissions SET answers_json = $4 WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
+      [...scope, JSON.stringify(stored)],
+    );
+  }
   const limit = compiled.definition.capacity.participantLimits.find((item) => item.recordKey === form.recordKey);
   const repeating = form.sections.filter((section) => section.repeatable);
   if (limit && repeating.length !== 1) {
@@ -294,22 +345,34 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
   if (limit && (players.length < limit.minPerRecord || players.length > limit.maxPerRecord)) {
     throw new NeoFormDraftError("invalid_input", "The roster does not meet the programme participant limit.");
   }
+  const { duplicateFields, duplicateParticipantField } = compiled.definition.forms.find((candidate) => candidate.key === draft.form_key)!;
+  let participantIds: string[] = [];
   for (const field of repeating[0]?.fields ?? []) {
     if (field.type !== "identifier") continue;
     const ids = players.flatMap((row) => typeof row[field.key] === "string" ? [String(row[field.key]).toLowerCase()] : []);
     if (ids.length !== new Set(ids).size) throw new NeoFormDraftError("invalid_input", "The roster contains duplicate participant identifiers.");
+    if (field.key === duplicateParticipantField) participantIds = ids;
   }
-  const duplicateFields = compiled.definition.forms.find((candidate) => candidate.key === draft.form_key)?.duplicateFields;
   const duplicateKey = duplicateFields && formDuplicateKey(form, answers, duplicateFields);
-  if (duplicateKey) {
-    const duplicate = await tx.queryOne<{ submission_id: string }>(
-      `SELECT f.submission_id FROM neo_form_drafts f
-       JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
-       WHERE f.workspace_id = $1 AND f.instance_id = $2 AND f.form_key = $3 AND f.duplicate_key = $4
-         AND f.submission_id <> $5 AND s.status IN ('submitted', 'under_review', 'changes_requested', 'approved') LIMIT 1`,
-      [input.workspaceId, input.instanceId, draft.form_key, duplicateKey, input.submissionId],
-    );
-    if (duplicate) throw new NeoFormDraftError("conflict", "A matching registration already exists.");
+  const activeApplications = `s.workspace_id = $1 AND s.instance_id = $2 AND s.id <> $3
+    AND s.status IN ('submitted', 'under_review', 'changes_requested', 'approved')`;
+  const duplicateRegistration = duplicateKey && await tx.queryOne(
+    `SELECT 1 FROM neo_form_drafts f
+     JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
+     WHERE ${activeApplications} AND f.form_key = $4 AND f.duplicate_key = $5 LIMIT 1`,
+    [...scope, draft.form_key, duplicateKey],
+  );
+  // Use the committed roster while an active team's correction is still a draft.
+  const duplicateParticipant = !duplicateRegistration && participantIds.length > 0 && await tx.queryOne(
+    `SELECT 1 FROM neo_programme_submissions p
+     JOIN neo_programme_submissions s ON s.workspace_id = p.workspace_id AND s.instance_id = p.instance_id AND s.id = p.parent_submission_id
+     WHERE ${activeApplications} AND s.record_key = $4
+       AND p.kind = 'participant' AND p.status NOT IN ('withdrawn', 'rejected')
+       AND lower((p.answers_json::jsonb ->> $5::text) COLLATE "C") = ANY($6::text[]) LIMIT 1`,
+    [...scope, form.recordKey, duplicateParticipantField, participantIds],
+  );
+  if (duplicateRegistration || duplicateParticipant) {
+    throw new NeoFormDraftError("conflict", "A matching registration already exists.");
   }
   await tx.execute(
     "UPDATE neo_form_drafts SET ready_to_submit = TRUE, duplicate_key = $4 WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
@@ -356,7 +419,7 @@ async function lockOpenInstance(db: AppDatabase, input: Programme, submissionId?
 
 async function readBoundDraft(db: AppDatabase, input: DraftRef): Promise<Binding> {
   const draft = await db.queryOne<Binding>(
-    `SELECT f.form_key, f.revision, i.version_id, s.answers_json, s.status, s.created_by_user_id
+    `SELECT f.form_key, f.revision, i.definition_id, i.version_id, s.answers_json, s.status, s.submitted_at, s.created_by_user_id
      FROM neo_form_drafts f
      JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
      JOIN neo_programme_instances i ON i.workspace_id = f.workspace_id AND i.id = f.instance_id

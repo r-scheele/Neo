@@ -187,7 +187,21 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
   };
 }
 
-export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+export class OpenAiJsonPlannerError extends Error {
+  constructor(readonly reason: "http_error" | "invalid_output", message: string) {
+    super(message);
+  }
+}
+
+export function createNeoJsonPlannerTransportFromEnv(env: RuntimeEnv, requestTimeoutMs?: number) {
+  const apiKey = env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY;
+  if (!apiKey) return undefined;
+  return createOpenAiJsonPlannerTransport({
+    apiKey, model: env.AI_DRAFT_MODEL, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1, requestTimeoutMs,
+  });
+}
+
+export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlannerConfig) {
   const apiKey = required(config.apiKey, "OpenAI API key");
   const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
   const baseUrl = (optional(config.baseUrl) ?? DEFAULT_OPENAI_API_BASE_URL).replace(/\/$/, "");
@@ -197,7 +211,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     throw new Error("OpenAI conversation planner maximum attempts must be an integer from 1 to 3.");
   }
 
-  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+  const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
       const response = await fetchWithTimeout(
         `${baseUrl}/responses`,
@@ -207,38 +221,49 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(bindings.payload(model, input)),
+          body: JSON.stringify(buildPayload(model)),
+          signal,
         },
         requestTimeoutMs,
       );
       const payload = await responseJsonOrText(response);
 
       if (response.ok) {
-        const proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+        let proposedOutput: Record<string, unknown>;
+        try {
+          proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+        } catch (error) {
+          throw new OpenAiJsonPlannerError("invalid_output", (error as Error).message);
+        }
         const providerResponseId = stringValue(recordValue(payload)?.id);
         const providerUsage = openAiPlannerUsage(payload);
-        return {
-          proposedOutput,
-          effectiveOutput: {
-            ...bindings.interpret(proposedOutput, input),
-            providerResponseId,
-            providerUsage,
-          },
-          providerResponseId,
-          providerUsage,
-        };
+        return { proposedOutput, providerResponseId, providerUsage };
       }
 
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
         await waitFor(openAiRetryDelayMs(response, payload, attempt));
         continue;
       }
-      throw new Error(`OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
+      throw new OpenAiJsonPlannerError("http_error", `OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
     }
 
     throw new Error("OpenAI conversation planner exhausted its retry policy.");
   };
 
+  return { model, maximumAttempts, generate };
+}
+
+export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+  const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
+  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
+    return {
+      proposedOutput,
+      effectiveOutput: { ...bindings.interpret(proposedOutput, input), providerResponseId, providerUsage },
+      providerResponseId,
+      providerUsage,
+    };
+  };
   return {
     name: "openai",
     model,
@@ -334,10 +359,11 @@ function openAiOutputText(payload: unknown): string {
 function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"] {
   const usage = recordValue(recordValue(payload)?.usage);
   if (!usage) return undefined;
-  const inputTokens = positiveInteger(numberValue(usage.input_tokens));
-  const cachedInputTokens = positiveInteger(numberValue(recordValue(usage.input_tokens_details)?.cached_tokens));
-  const outputTokens = positiveInteger(numberValue(usage.output_tokens));
-  const totalTokens = positiveInteger(numberValue(usage.total_tokens));
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const inputTokens = count(usage.input_tokens);
+  const cachedInputTokens = count(recordValue(usage.input_tokens_details)?.cached_tokens);
+  const outputTokens = count(usage.output_tokens);
+  const totalTokens = count(usage.total_tokens);
   if (inputTokens === undefined && cachedInputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined;
   return { inputTokens, cachedInputTokens, outputTokens, totalTokens };
 }
@@ -397,13 +423,16 @@ export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebh
   return firstMetaChannelAddress(payload);
 }
 
-export function metaWhatsAppAcceptanceReceipts(rawBody: string) {
-  const receipts: {
-    address: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>;
-    providerReference: string;
-    recipient: string;
-    callbackData: string;
-  }[] = [];
+export type MetaWhatsAppStatusReceipt = {
+  address: NonNullable<WhatsAppInboundWebhookEvent["channelAddress"]>;
+  providerReference: string;
+  recipient: string;
+  callbackData: string;
+  status: "sent" | "delivered" | "read" | "failed";
+};
+
+export function metaWhatsAppStatusReceipts(rawBody: string) {
+  const receipts: MetaWhatsAppStatusReceipt[] = [];
   let payload: Record<string, unknown> | undefined;
   try {
     payload = recordValue(JSON.parse(rawBody) as unknown);
@@ -424,8 +453,8 @@ export function metaWhatsAppAcceptanceReceipts(rawBody: string) {
         const callbackData = stringValue(status?.biz_opaque_callback_data);
         if (providerReference && /^[A-Za-z0-9._:=+-]{1,512}$/.test(providerReference)
           && recipient && /^[1-9]\d{7,14}$/.test(recipient) && callbackData
-          && (status?.status === "sent" || status?.status === "delivered" || status?.status === "read")) {
-          receipts.push({ address, providerReference, recipient, callbackData });
+          && (status?.status === "sent" || status?.status === "delivered" || status?.status === "read" || status?.status === "failed")) {
+          receipts.push({ address, providerReference, recipient, callbackData, status: status.status });
         }
       }
     }
@@ -823,7 +852,8 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+    return await fetch(url, { ...init, signal });
   } finally {
     clearTimeout(timeout);
   }

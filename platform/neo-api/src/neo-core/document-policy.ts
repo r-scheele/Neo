@@ -73,8 +73,8 @@ export function compileNeoDocumentPolicy(definition: NeoApplicationDefinition, i
   return rules.sort((left, right) => left.recordKey.localeCompare(right.recordKey) || left.fieldKey.localeCompare(right.fieldKey));
 }
 
-export function projectNeoDocumentRequirements(
-  definition: NeoApplicationDefinition, rules: readonly NeoDocumentRule[], recordKey: string, answers: Record<string, unknown>,
+export function projectNeoDocumentRequirements<Rule extends Pick<NeoDocumentRule, "recordKey" | "fieldKey">>(
+  definition: NeoApplicationDefinition, rules: readonly Rule[], recordKey: string, answers: Record<string, unknown>,
 ) {
   const record = definition.records.find(({ key }) => key === recordKey);
   if (!record) throw new NeoDocumentPolicyError("The submission record type is unavailable.");

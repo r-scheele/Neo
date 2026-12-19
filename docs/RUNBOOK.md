@@ -91,3 +91,43 @@ Then refresh the checkout screen in the app and tap Activate.
   `neo_homes_mobile_dev`.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).
+
+## Neo Core model budgets
+
+Set `NEO_MODEL_BUDGET` to a JSON object to enable model calls for workspace
+application previews and Programme insights. The workspace also needs an active
+plan with an `ai_units` allowance. Each AI unit is one input or output token.
+An absent or invalid policy or an inactive plan leaves the deterministic paths
+available. Mock mode uses the deterministic application preview path and meters
+mock insight selections against the same limits as provider selections.
+
+- `version` is a versioned name such as `neo-model-budget-v1`.
+- `turn` and `goal` each have integer `tokens` and `costNanos` ceilings.
+  One US dollar equals 1,000,000,000 nanos.
+- `softPercent` is the percent of the two ceilings available to the primary
+  model. The cheaper configured route may use the remaining hard allowance.
+- `primary` and optional `fallback` each specify a qualified Responses model
+  using `model`, `maximumInputTokens`, `maximumOutputTokens`,
+  `inputNanosPerToken`, `outputNanosPerToken`, and optional
+  `cachedInputNanosPerToken`. Set rates from the provider's current terms.
+  Fallback requires a lower estimated cost for the same input.
+
+Application creation uses the signed-in workspace session as the goal and the
+normalized description as the turn. A replay reports that the turn was already
+attempted. Neo does not store the description or model output for replay.
+
+Programme insights groups model turns by signed-in workspace actor, UTC day, selected
+programmes, metrics and reporting months, so the `goal` ceiling is a daily allowance
+per report. Each fresh selection attempt is a turn. Only a cache miss can reserve AI
+units, and each turn reserves at most 128 output tokens whatever the policy's
+`maximumOutputTokens`. The insight selector uses the policy's `primary` or
+`fallback` model; `AI_DRAFT_MODEL` does not choose it. If the budget or plan
+allowance cannot cover the call, the report shows the ordered recorded highlights and
+logs `insight_planner.fallback` with reason `budget_unavailable` or `plan_limit`.
+A reader without workspace-wide programme management permission logs `not_permitted`.
+
+The immutable workspace usage ledger keeps the reservation and settles against
+reported usage in the original plan period. A timeout, unknown usage, or a
+crash before settlement keeps the estimate charged against the budget. If a
+provider reports usage above the reserved bounds, Neo records that usage,
+discards the model result, and uses the resulting balance for future checks.

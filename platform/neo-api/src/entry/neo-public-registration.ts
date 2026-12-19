@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
@@ -9,13 +9,18 @@ import {
 import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
-import { NeoPublicAccessError } from "../neo-core/public-access";
+import { NeoProgrammePaymentError, readPublicNeoProgrammePayments, startPublicNeoProgrammeSandboxCheckout } from "../neo-core/programme-payment-intents";
+import { publicCheckoutProof, renderPublicProgrammePayments } from "./neo-public-payment";
+import type { PaymentProvider } from "../shared/payments";
+import { isNeoWhatsAppStatusOnly, NeoPublicAccessError } from "../neo-core/public-access";
 import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
-import { interpolateRegistrationCopy, publicRegistrationCopy } from "./neo-public-registration-copy";
+import { renderNeoCopyNotice } from "./neo-programme-pages";
+import { maskNeoWebCsrf, verifyNeoWebCsrf } from "./neo-web-csrf";
+import { interpolateRegistrationCopy, publicRegistrationCopy, readNeoWorkspaceLocale } from "./neo-public-registration-copy";
 
 import { enqueueNeoRegistrationConfirmation, exchangeNeoWhatsAppRegistration } from "../../../../whatsapp/neo-registration/src/registration";
 
@@ -39,11 +44,21 @@ export function isNeoPublicRegistrationPath(pathname: string): boolean {
 
 export async function neoPublicRegistrationResponse(
   db: AppDatabase, env: RuntimeEnv, method: "GET" | "POST", parts: string[], query: URLSearchParams,
-  request: { body?: string | Buffer; contentType?: string; cookie?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection },
+  request: { body?: string | Buffer; contentType?: string; cookie?: string; acceptLanguage?: string; storage?: UploadStorage; inspect?: NeoDocumentInspection; programmeSandboxPayments?: PaymentProvider; linkSubmission?: (scope: { workspaceId: string; submissionId: string }) => void },
 ): Promise<WebResponse> {
   const [, workspaceId, instanceId, route, submissionId, operation] = parts;
-  const copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
-  const t = escapedUi(copy);
+  let copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY);
+  const t: ReturnType<typeof escapedUi> = (...args) => escapedUi(copy)(...args);
+  async function setProgrammeLocale(authorizedWorkspaceId: string) {
+    const preference = await readNeoWorkspaceLocale(db, authorizedWorkspaceId);
+    copy = publicRegistrationCopy(env.NEO_PUBLIC_REGISTRATION_COPY, preference ?? undefined, request.acceptLanguage, authorizedWorkspaceId);
+  }
+  const paymentText = (message: ReturnType<Copy["localized"]>, values: Record<string, string> = {}) => {
+    const text = interpolateRegistrationCopy(escapeHtml(message.value), values);
+    return message.englishFallback ? `<span lang="en" dir="ltr">${text}</span>` : text;
+  };
+  const paymentUi = (key: Parameters<Copy["ui"]>[0], values?: Record<string, string>) =>
+    paymentText(copy.localizedUi(key), values);
   const data = (key: string, fallback: string) => copy.text(`data.${workspaceId}.${instanceId}.${key}`, fallback);
   function validationDetail(error: NeoFormValidationError, formKey?: string) {
     const { reason, template, field, values } = error.detail;
@@ -60,7 +75,7 @@ export async function neoPublicRegistrationResponse(
     const text = interpolateRegistrationCopy(escapeHtml(message.value), { ...substitutions, label });
     return message.englishFallback ? `<span lang="en" dir="ltr">${text}</span>` : text;
   }
-  const renderPage = (status: number, title: string, content: string) => page(copy, status, title, content);
+  const renderPage = (status: number, title: string | ReturnType<Copy["localized"]>, content: string) => page(copy, status, title, content, method === "GET");
   const returnLink = (path: string, label = t("returnToRegistration")) => `<p><a href="${path}">${label}</a></p>`;
   const unavailable = () => renderPage(404, copy.ui("unavailable"), `<p>${t("checkLink")}</p>`);
   const forbidden = () => renderPage(403, copy.ui("forbidden"), `<p>${t("refresh")}</p>`);
@@ -86,13 +101,11 @@ export async function neoPublicRegistrationResponse(
   });
   const mediaType = request.contentType?.split(";")[0]?.trim().toLowerCase();
   const form = new URLSearchParams(typeof request.body === "string" ? request.body : undefined);
-  function verifiedCsrf(path: string, credential: string, supplied: unknown) {
-    return typeof supplied === "string" && TOKEN.test(supplied)
-      && timingSafeEqual(Buffer.from(supplied, "base64url"), stamp(path, credential));
-  }
+  const verifiedCsrf = (path: string, credential: string, supplied: unknown) =>
+    verifyNeoWebCsrf(stamp(path, credential), supplied);
   const verifiedWrite = (path: string, credential: string) =>
     mediaType === "application/x-www-form-urlencoded" && verifiedCsrf(path, credential, form.get("csrf"));
-  const csrf = (path: string, credential: string) => hidden("csrf", stamp(path, credential).toString("base64url"));
+  const csrf = (path: string, credential: string) => hidden("csrf", maskNeoWebCsrf(stamp(path, credential)));
 
   try {
     if (route === "join" && parts.length === 4 && method === "GET") {
@@ -112,6 +125,7 @@ export async function neoPublicRegistrationResponse(
       const scope = { ...programme, token, pageKey, formKey };
       if (method === "GET") {
         const preview = await readNeoPublicRegistrationForm(db, scope);
+        await setProgrammeLocale(workspaceId);
         const formText = (key: string, fallback: string) => data(`form.${formKey}.${key}`, fallback);
         const description = formText("description", preview.description ?? "");
         return renderPage(200, formText("title", preview.title), `${description ? `<p>${escapeHtml(description)}</p>` : ""}
@@ -119,6 +133,7 @@ export async function neoPublicRegistrationResponse(
       }
       if (!verifiedWrite(start, credential)) return forbidden();
       const draft = await createPublicNeoFormDraft(db, { ...scope, operationKey, secret });
+      request.linkSubmission?.({ workspaceId, submissionId: draft.submissionId });
       const path = `${root}/draft/${draft.submissionId}`;
       return redirect(path, `${draft.formToken}.${draft.statusToken}`, Math.max(1, Math.floor((Date.parse(draft.expiresAt) - Date.now()) / 1000)));
     }
@@ -137,27 +152,54 @@ export async function neoPublicRegistrationResponse(
       }
     }
     if (operation === "whatsapp" && parts.length === 6 && method === "GET") {
-      const access = await exchangeNeoWhatsAppRegistration(db, scope, query.get("handoff") ?? "", secret);
+      const handoff = query.get("handoff") ?? "";
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, handoff, secret);
       if (!access) return unavailable();
       const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: access.statusToken });
+      request.linkSubmission?.(scope);
+      // Keep the signed handoff in the read-only session instead of exposing the underlying grant.
+      if (access.statusOnly) return redirect(path, `status.${handoff}`);
       const draft = await editableDraft(access.formToken, status.status);
-      return redirect(path, `${draft ? access.formToken : "-"}.${access.statusToken}`);
+      return redirect(path, draft ? `${access.formToken}.${access.statusToken}` : `register.${handoff}`);
     }
     if (operation === "resume" && parts.length === 6 && method === "GET") {
       const formToken = query.get("form");
       const statusToken = query.get("status") ?? "";
       if (!TOKEN.test(statusToken)) return unavailable();
       const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+      request.linkSubmission?.(scope);
       const draft = await editableDraft(formToken, status.status);
       return redirect(path, `${draft ? formToken : "-"}.${statusToken}`);
     }
     const uploadPath = `${path}/upload`;
     const isUpload = operation === "upload" && parts.length === 6 && method === "POST";
-    if (parts.length !== 5 && !isUpload) return unavailable();
+    const checkoutPath = `${path}/checkout`;
+    const isCheckout = operation === "checkout" && parts.length === 6 && method === "POST";
+    if (parts.length !== 5 && !isUpload && !isCheckout) return unavailable();
     const credential = credentialFor(path) ?? "";
-    const [formToken, statusToken, extra] = credential.split(".");
-    if (!formToken || !statusToken || extra !== undefined || !TOKEN.test(statusToken) || (formToken !== "-" && !TOKEN.test(formToken))) return unavailable();
+    let statusOnly = credential.startsWith("status.");
+    const [credentialForm, credentialStatus, extra] = credential.split(".");
+    let formToken: string;
+    let statusToken: string;
+    if (statusOnly || credential.startsWith("register.")) {
+      const access = await exchangeNeoWhatsAppRegistration(db, scope, credential.slice(credential.indexOf(".") + 1), secret);
+      if (!access || access.statusOnly !== statusOnly) return unavailable();
+      formToken = "-";
+      statusToken = access.statusToken;
+    } else {
+      if (!credentialForm || !credentialStatus || extra !== undefined || !TOKEN.test(credentialStatus)
+        || (credentialForm !== "-" && !TOKEN.test(credentialForm))) return unavailable();
+      formToken = credentialForm;
+      statusToken = credentialStatus;
+      if (request.programmeSandboxPayments) {
+        statusOnly = await isNeoWhatsAppStatusOnly(db, { ...scope, token: statusToken }, formToken);
+      }
+    }
+    // Form operations check their own grant, including receipts for an already submitted revision.
+    if (statusOnly && method === "POST" && (isCheckout || formToken === "-")) return forbidden();
     const status = await readNeoPublicRegistrationStatus(db, { ...scope, token: statusToken });
+    request.linkSubmission?.(scope);
+    await setProgrammeLocale(workspaceId);
     const documentScope = { ...scope, token: statusToken };
     if (isUpload) {
       if (formToken === "-" || status.status !== "draft" && status.status !== "changes_requested") return forbidden();
@@ -199,16 +241,22 @@ export async function neoPublicRegistrationResponse(
           },
         });
       } catch (error) {
-        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") return uploadUnavailable(path);
+        if (error instanceof NeoBillingEntitlementError) {
+          return renderPage(409, copy.ui("uploadUnavailable"),
+            `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
+        }
+        if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
+          return { ...uploadUnavailable(path), operationError: error };
+        }
         if (error instanceof NeoDocumentCollectionError && (error.code === "invalid_file" || error.code === "conflict")) {
           return renderPage(error.code === "conflict" ? 409 : 400, copy.ui("uploadFailed"),
-            `<p role="alert">${t("uploadError", { detail: error.message })}</p>${returnLink(path)}`);
+            `<p role="alert">${t("uploadError", { detail: copy.web(error.message) })}</p>${returnLink(path)}`);
         }
         throw error;
       }
       return redirect(path);
     }
-    function draftPage(draft: Draft, documents?: Documents, validationError?: NeoFormValidationError) {
+    function draftPage(draft: Draft, documents?: Documents, validationError?: NeoFormValidationError, paymentSection = "") {
       const guard = csrf(path, credential) + hidden("revision", String(draft.revision));
       const upload = documents?.canUpload && request.inspect && request.storage
         ? { path: uploadPath, guard: csrf(uploadPath, credential), replacementOnly: status.status === "changes_requested" } : undefined;
@@ -216,12 +264,28 @@ export async function neoPublicRegistrationResponse(
       if (draft.replacement) {
         const submit = draft.replacement.canResubmit && documents?.canUpload
           ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}<button>${t("submitReplacement")}</button></form>` : "";
-        return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit);
+        return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit + paymentSection);
       }
       const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
       const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
       return renderPage(validationError ? 400 : 200, formText("title", draft.form.title),
-        error + renderDraft(copy, formText, draft, path, guard, documentSection));
+        error + renderDraft(copy, formText, draft, path, guard, documentSection) + paymentSection);
+    }
+    if (isCheckout) {
+      const provider = request.programmeSandboxPayments;
+      const ruleKey = form.get("rule") ?? "";
+      const instalmentKey = form.get("instalment") ?? "";
+      const operationKey = form.get("checkout") ?? "";
+      if (!provider || !KEY.test(ruleKey) || (instalmentKey && !KEY.test(instalmentKey))
+        || !/^public-checkout-[A-Za-z0-9_-]{43}$/.test(operationKey)
+        || !verifiedWrite(checkoutPath, publicCheckoutProof(credential, ruleKey, instalmentKey, operationKey))) return forbidden();
+      const result = await startPublicNeoProgrammeSandboxCheckout(db, {
+        ...documentScope, ruleKey, instalmentKey: instalmentKey || undefined, operationKey,
+      }, { environment: env.APP_ENV, provider });
+      if (!result.checkoutUrl) return redirect(path);
+      return renderPage(200, copy.localizedUi("sandboxCheckout"), `<p>${paymentUi("testCheckout")}</p>
+        <p><a href="${escapeHtml(result.checkoutUrl)}">${paymentUi("openSandbox")}</a></p>
+        <p><a href="${path}">${paymentUi("backToStatus")}</a></p>`);
     }
     if (method === "POST") {
       if (formToken === "-" || !verifiedWrite(path, credential)) return forbidden();
@@ -230,7 +294,8 @@ export async function neoPublicRegistrationResponse(
       if (form.get("action") === "submit") {
         try {
           await db.transaction(async (tx) => {
-            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision });
+            const documents = await getNeoRegistrationDocuments(tx, { ...documentScope, allowExhausted: true });
+            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision, allowReplacement: documents?.canUpload });
             await enqueueNeoRegistrationConfirmation(tx, scope);
           });
         } catch (error) {
@@ -257,20 +322,30 @@ export async function neoPublicRegistrationResponse(
       return redirect(path);
     }
     const draft = await editableDraft(formToken, status.status);
-    const documents = await getNeoRegistrationDocuments(db, documentScope);
+    const documents = await getNeoRegistrationDocuments(db, { ...documentScope, allowExhausted: true });
+    const payments = await readPublicNeoProgrammePayments(db, documentScope, !statusOnly && Boolean(request.programmeSandboxPayments));
+    const paymentSection = renderPublicProgrammePayments(payments, checkoutPath, (slot, operationKey) => {
+      const instalmentKey = slot.instalmentKey ?? "";
+      return csrf(checkoutPath, publicCheckoutProof(credential, slot.ruleKey, instalmentKey, operationKey))
+        + hidden("rule", slot.ruleKey) + hidden("instalment", instalmentKey) + hidden("checkout", operationKey);
+    }, copy, paymentUi, (key, label) => paymentText(copy.localized(`data.${workspaceId}.${instanceId}.payment.${key}`, label)), escapeHtml);
     if (!draft) {
       const label = (key: string, value: string) => escapeHtml(copy.text(`status.${key}.${value}`, value.replaceAll("_", " ")));
       const submitted = status.submittedAt ? `<dt>${t("submittedAt")}</dt><dd><time datetime="${escapeHtml(status.submittedAt)}"><bdi>${escapeHtml(copy.date(status.submittedAt))}</bdi></time></dd>` : "";
-      return renderPage(200, copy.ui("status"), `<dl><dt>${t("application")}</dt><dd>${label("application", status.status)}</dd>
-        <dt>${t("payment")}</dt><dd>${label("payment", status.paymentStatus)}</dd>${submitted}</dl>${renderDocuments(copy, data, documents)}`);
+      return renderPage(200, copy.ui("status"), `<dl><dt>${t("application")}</dt><dd>${label("application", payments?.submissionStatus ?? status.status)}</dd>
+        <dt>${t("payment")}</dt><dd>${label("payment", payments?.paymentStatus ?? status.paymentStatus)}</dd>${submitted}</dl>${renderDocuments(copy, data, documents)}${paymentSection}`);
     }
-    return draftPage(draft, documents);
+    return draftPage(draft, documents, undefined, paymentSection);
   } catch (error) {
     const path = submissionId && ID.test(submissionId) ? `${root}/draft/${submissionId}` : start;
     if (error instanceof NeoFormValidationError) return renderPage(400, copy.ui("checkAnswers"),
       `<p role="alert">${validationDetail(error)}</p>${returnLink(path)}`);
     if (error instanceof NeoBillingEntitlementError) {
       return renderPage(409, copy.ui("submissionUnavailable"), `<p role="alert">${t("contactOrganiser")}</p>`);
+    }
+    if (error instanceof NeoProgrammePaymentError) {
+      if (error.code === "not_found") return unavailable();
+      return renderPage(409, copy.localizedUi("checkoutUnavailable"), `<p role="alert">${paymentUi("checkPayment")}</p>`);
     }
     if (error instanceof NeoFormDraftError && error.code === "conflict") {
       return renderPage(409, copy.ui("draftChanged"), `<div role="alert">${returnLink(path, t("latestDraft"))}</div>`);
@@ -333,6 +408,7 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
   const t = escapedUi(copy);
   return `<section aria-labelledby="documents-heading"><h2 id="documents-heading">${t("documents")}</h2>
     ${temporarilyUnavailable ? `<p>${t("uploadTemporarilyUnavailable")}</p>` : ""}
+    ${upload ? `<p>${t("retryUpload")}</p>` : ""}
     ${upload && !upload.replacementOnly ? `<p>${t("saveBeforeUpload")}</p>` : ""}
     ${documents.items.map((item, index) => {
       const rawLabel = data(documentLabelKey(item.fieldKey), item.label);
@@ -406,12 +482,16 @@ function hidden(name: string, value: string) {
   return `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
 }
 
-function page(copy: Copy, status: number, title: string, content: string): WebResponse {
+function page(copy: Copy, status: number, title: string | ReturnType<Copy["localized"]>, content: string, read: boolean): WebResponse {
   const t = escapedUi(copy);
+  const titleText = escapeHtml(typeof title === "string" ? title : title.value);
+  const titleLanguage = typeof title !== "string" && title.englishFallback ? ' lang="en" dir="ltr"' : "";
   return {
-    status, contentType: "text/html; charset=utf-8", headers: { ...HEADERS, "Content-Language": copy.locale },
+    status, contentType: "text/html; charset=utf-8", headers: { ...HEADERS, ...(!read && { "Cache-Control": "private, no-store, no-transform" }),
+      "Content-Language": copy.locale, Vary: "Accept-Language" },
+    compress: read && status === 200,
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>${escapeHtml(title)} · Neo</title><style>
+      <title${titleLanguage}>${titleText} · Neo</title><style>
       *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
       main{max-inline-size:40rem;margin-inline:auto;padding:clamp(1rem,4vw,2.5rem)}
       fieldset{min-inline-size:0;margin:0 0 1rem;padding:1rem;border:1px solid #687c89;border-radius:.5rem;background:white}
@@ -423,7 +503,7 @@ function page(copy: Copy, status: number, title: string, content: string): WebRe
       a{display:inline-flex;align-items:center;min-block-size:44px;color:#005f55}
       :focus-visible{outline:3px solid #087a69;outline-offset:3px}
       dd{margin-inline-start:1rem}[role=alert]{border-inline-start:.25rem solid #a12622;padding-inline-start:.75rem}
-      </style></head><body><main><h1>${escapeHtml(title)}</h1>${copy.disclosure ? `<p>${escapeHtml(copy.disclosure)}</p>` : ""}
+      </style></head><body><main><h1${titleLanguage}>${titleText}</h1>${renderNeoCopyNotice(copy)}
       ${status === 200 ? `<p><small>${t("lowData")}</small></p>` : ""}${content}</main></body></html>`,
   };
 }

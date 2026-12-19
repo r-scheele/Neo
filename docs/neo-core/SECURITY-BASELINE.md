@@ -1,25 +1,99 @@
 # Neo Core security and reliability baseline
 
-The baseline covers the application and records services on programme commit
-`a9b83fd6a764a04deee6245f562df123a4ce003a`. The checks used synthetic data,
-PostgreSQL 17 and mock providers. It is the starting point for
-[#167](https://github.com/r-scheele/Neo/issues/167).
+This matrix covers [#167](https://github.com/r-scheele/Neo/issues/167) against
+programme base `daca5e2de9fc59a47011f196ac1281cf90056aea` and its baseline changes.
+Verification uses PostgreSQL 17.10, synthetic data and mock providers.
 
-| Boundary | Verified in this baseline | Evidence required as the programme expands |
+| #167 acceptance criterion | Programme base | Baseline changes and evidence |
 | --- | --- | --- |
-| Definitions and AI-proposed changes | The compiler rejects unknown keys, unsupported expressions, missing references, cycles and limits outside the schema. | Verify the conversational entry point submits proposed edits through the existing draft and confirmation flow. |
-| Public links and applicant data | Public tokens are hashed, expire and can be revoked. The resolver checks the scope and capability supplied by the caller, enforces remaining uses and spends a use only when the caller requests consumption. Cross-workspace lookups and actions fail closed. | Verify that each route supplies scope, capability and rate checks and consumes bounded submission links when the action succeeds. Verify browser form submission and client rendering at the route boundary. |
-| Uploads and exports | Existing tenant-isolation tests cover storage and export ownership boundaries. | Verify private upload and download ownership, allowed content and sizes, and deletion on the document capability. Verify rendered CSV and download permissions with synthetic records. |
-| Audit and privacy | Workspace audit redacts sensitive values, protects the digest chain and rolls back with the write. All 17 Neo Core tables in the pinned schema have a category, retention rule and deletion policy. The environment checker kept synthetic credentials and the database URL out of output. | Verify policy execution across data deletion, private uploads and exported files, including the audit and record history paths. |
-| Queue recovery | PostgreSQL tests cover inbox replay, expired leases, restart with stable provider keys, and ambiguous outcomes. The restore drill recovered the schema, application, record history and both audit chains into a fresh database. | Verify the scheduled-action worker through restart, cancellation and delivery handoff. |
-| Observability | Shared lifecycle tests preserve trace correlation. The HTTP tests cover provider health and the correlation of duplicate WhatsApp receipts. The workspace audit records application and record changes. | Measure queue age and retries, trace a submission through verified payment and scheduled delivery, and record costs through the owning billing capability. Set operational thresholds using deployment evidence. |
+| PostgreSQL 17 security, privacy and reliability matrix passes with negative cases | Partial. Existing tests covered tenant boundaries, token use, compiler refusals and recovery. Public registration used a shared limit. Neo Core request logs used raw paths and the generic error logger. | The focused matrix below covers the HTTP boundaries, redacted lifecycle signals, worker replay and local restore. The full PostgreSQL suite and independent review are programme gates. |
+| No high or critical dependency advisory on production paths. No secrets in config or output. | Partial. [CI](../../.github/workflows/ci.yml#L60) audits production dependencies, and the earlier baseline checked environment output. The request logger accepted raw Neo Core paths and caller request IDs. | The API package audit on 2026-12-18 reported zero advisories. The tracked config pattern check and synthetic environment/log checks passed. Neo Core HTTP and scheduled-action telemetry construct fields from a fixed set. |
+| Every new application table has an explicit privacy classification and deletion policy | Met for present tables. The [registry](../../platform/neo-api/src/neo-core/data-classification.ts#L23) had policies. Workspace audit scanned SQL declarations, and [programme reporting](../../platform/neo-api/test/neo-core-programme-reporting.test.ts#L106) already compared the registry with the migrated catalogue. | The [test](../../platform/neo-api/test/neo-core-workspace-audit.test.ts#L195) checks all 64 current `neo_` tables in the migrated PostgreSQL catalogue and includes ordinary and partitioned tables. It checks privacy, retention and deletion fields and proves that adding a quoted, unregistered table fails. |
+| Runbook documents local/test/sandbox boundaries, rollback and operator recovery | Met. The [operator runbook](OPERATOR-RUNBOOK.md) covers the required boundaries and an isolated restore. | The current restore drill uses the same local safeguards and checks the restored application, three pending scheduled actions and replay. |
 
-The PostgreSQL baseline ran 22 cases across public access, tenant isolation, workspace audit,
-the durable queue and HTTP observability. Six compiler and platform telemetry tests also
-passed. The recorded command `npm audit --omit=dev --audit-level=high --json`
-reported zero advisories for production dependencies in the API workspace
-(`platform/neo-api`) at the check time.
+## Threat and regression matrix
 
-For local operation and recovery steps, see the [operator runbook](OPERATOR-RUNBOOK.md).
+| Boundary | Control and direct evidence |
+| --- | --- |
+| Untrusted definitions and AI proposals | The [compiler tests](../../platform/neo-api/test/neo-core-application-definition.test.ts#L101) reject unsupported fields, expressions and references. The [creation route test](../../platform/neo-api/test/neo-core-application-creation-route.test.ts#L12) requires the exact reviewed publication action from a manager. |
+| Tenant isolation and capability escalation | [Tenant tests](../../platform/neo-api/test/neo-core-tenant-isolation.test.ts#L40) deny access without membership and permission, and reject conflicting scope on storage, jobs and payments. [Workflow tests](../../platform/neo-api/test/neo-core-workflow-engine.test.ts#L224) bind reviews to the current reviewer, session and revision. [Generated pages](../../platform/neo-api/test/neo-core-generated-pages.test.ts#L46) check session, workspace, role and projected data. |
+| Public links, status, CSRF and rendered content | [Token tests](../../platform/neo-api/test/neo-core-public-access.test.ts#L139) cover expiry, revocation, wrong scope and bounded use. The [registration test](../../platform/neo-api/test/neo-core-public-registration.test.ts#L116) covers CSRF refusals, replay and escaping of displayed definition text. |
+| Uploads, document download and retention | The [upload test](../../platform/neo-api/test/neo-core-public-document-upload.test.ts#L50) covers scoped grants, content and scanner refusals, replacement, replay and removal of expired private files. [Document cleanup](../../platform/neo-api/src/neo-core/document-collection.ts#L823) works from recorded retention dates. |
+| Request abuse on public surfaces | The [HTTP limit tests](../../platform/neo-api/test/neo-core-security-baseline.test.ts) cover registration status, uploads, downloads, organiser isolation, trusted proxy handling and the 429 response. [Dispatch](../../platform/neo-api/src/entry/dev-server.ts#L370) applies limits before body parsing or route work. |
+| Payment and closed-loop scheduling | The [sandbox HTTP test](../../platform/neo-api/test/neo-core-public-payment.test.ts#L30) rejects invalid payment evidence, replays one verified capture, and joins the authorised portal, payment receipt and settled scheduled action under one trace. The [scheduled-action tests](../../platform/neo-api/test/neo-core-scheduled-actions.test.ts#L91) check stale claims and concurrent workers. |
+| Export, audit and restart | [Workspace export checks](../../platform/neo-api/test/neo-core-tenant-isolation.test.ts#L193) restrict exports to their workspace. [CSV checks](../../platform/neo-api/test/neo-core-generic-records.test.ts#L538) cover formula neutralisation. [Operator reliability tests](../../platform/neo-api/test/neo-core-operator-reliability.test.ts#L38) check failure rollback, restart, duplicate delivery, and redaction of synthetic answers and provider content. |
 
-Dependency advisory check recorded at 2026-12-16T15:06:45Z.
+## Signals and limits
+
+The [structured operation event](../../platform/neo-api/src/neo-core/operation-telemetry.ts#L13)
+records an operation, outcome and duration. Count events by operation and outcome
+to measure throughput and failures. For an availability target in a reporting
+window, divide failed requests by completed plus failed requests and compare that
+rate with the allowed error rate. Track blocked requests separately. Scheduled work
+adds the attempt, queue status
+and overdue time for a scheduled action with a saved deadline. The existing
+[queue snapshot](../../platform/neo-api/src/shared/durable-queue.ts#L752) gives
+queue counts and oldest pending work. Sandbox billing exposes
+[workspace usage totals](../../platform/neo-api/src/neo-core/workspace-billing.ts#L119)
+and [allowance checks](../../platform/neo-api/src/neo-core/workspace-billing.ts#L211).
+
+HTTP request IDs are server-generated. Once a submission has been resolved through a
+valid grant or verified payment receipt, the event can join the related scheduled
+work with a workspace-bound keyed digest. Logs omit raw workspace/submission IDs,
+request paths, address, credentials, error text, provider payloads and application
+answers. Malformed percent-encoding under `/seller` or `/workspace` returns HTTP
+400 and logs a fixed path. HTTP 5xx events carry a bounded error class and code,
+such as a SQLSTATE, Neo error code, or system error code. Treat the digest as
+restricted operational data. It changes when the
+session secret rotates. Scheduled completion measures the durable worker result,
+including work that settles without a provider handoff.
+
+| Surface | Limit per minute, per caller and method |
+| --- | ---: |
+| Registration, resume and status or checkout | 60 |
+| Applicant upload | 45 |
+| Document download | 30 |
+| Session-protected programme creation, editing, reports, review, organiser task review, profile memory and booking routes | 120 |
+
+The new review, definition, document download and upload buckets use a keyed
+digest of the verified session user ID when a session applies. Requests without
+a verified session use separate address buckets. Registration and provider
+callbacks also use address buckets. IPv6 addresses share a bucket within each
+`/64` prefix. IPv4-mapped IPv6 uses the plain IPv4 bucket. Path and query values
+do not affect the key.
+
+Neo Core uses the socket peer address by default. Behind Coolify this groups
+anonymous traffic arriving through the same proxy into one address bucket per
+surface and method. Signed-in organisers keep their own buckets. Set
+`TRUSTED_PROXY_HOPS` to the exact number of trusted proxies only when every
+request reaches Neo through that fixed chain and those proxies supply the
+forwarding addresses. For example, with one trusted proxy, Neo uses the last
+address in `X-Forwarded-For`. Missing, short or malformed trusted entries fall
+back to the socket address. Keep the setting off if clients can reach Neo directly
+or via a shorter path. Homes and Commerce keep their existing rate-limit keys.
+
+Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
+
+## Recovery and remaining operational evidence
+
+Follow the [operator runbook](OPERATOR-RUNBOOK.md#4-restore-a-synthetic-backup-to-empty-postgresql-17)
+for backup, restore, replay and rollback. The earlier exercise restored programme
+commit `a9b83fd6`, and the current exercise repeated the checks with the current
+migrations. It matched 117 migration filenames, PostgreSQL relation and constraint
+catalogues, triggers, the published definition digest, the submission and both audit
+chains. It preserved three pending scheduled actions. Requests across workspaces
+were denied, and repeating the archive action left the checkpoint unchanged.
+PostgreSQL restored the archive in 2.201 seconds and completed validation in
+5.918 seconds from the start of restore.
+
+Production alert delivery, error-budget thresholds, logging retention, managed backup
+and object-storage recovery, and live provider cost remain unverified. A classification
+entry describes a policy. End-to-end participant erasure through retained record history
+and exported copies remains open under [#105](https://github.com/r-scheele/Neo/issues/105).
+
+The current API dependency check ran `npm audit --workspaces=false --omit=dev
+--audit-level=high --json` from `platform/neo-api`. The registry reported zero
+advisories at 2026-12-18 13:32 UTC. The config pattern scan checked nine tracked
+environment examples and operational files. A synthetic credential matched the
+scanner's positive control. Synthetic secret and database URL markers were absent
+from the environment check output.

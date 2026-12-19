@@ -1,60 +1,86 @@
 # Neo Core Current Status
 
+Updated 2026-12-18 (round 05). Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
+Integration branch `programme/neo-core` at `513b9fc`.
+
+> **Product direction (2026-12-18).** Neo is one product on one public WhatsApp number. Commerce,
+> Homes and Registrations are capabilities inside that experience, not separate customer products.
+> Customers describe what they need in text, pictures, documents or voice notes. Neo staff install,
+> certify and manage every integration. The consolidated Neo roadmap and all new GitHub issues are
+> owned by the Neo everyday tasks backlog (issues from #258). Do not create a competing backlog from
+> this programme; #128 tracks the Neo Core programme scope within it.
+
 ## CURRENT MILESTONE
 
-Milestone 3, Application and Process Engine.
-Programme master: [#128](https://github.com/r-scheele/Neo/issues/128).
+Round 05 integrated the football and academy acceptance work, shared capabilities and
+runtime follow-ups. The commercial validation and operational gates below remain open.
 
-## ACTIVE ISSUE
+## ACTIVE WORK
 
-[#143](https://github.com/r-scheele/Neo/issues/143) implements the generic workflow and approval engine.
+- No issue PR is open against `programme/neo-core`. #252, #255 and #256 merged after review,
+  green CI on the exact head and a trial merge with focused tests.
+- [#128](https://github.com/r-scheele/Neo/issues/128#issuecomment-7761675422) tracks the Neo Core programme. The open epics cover application-engine
+  acceptance ([#130](https://github.com/r-scheele/Neo/issues/130)), the four Neo Registrations scenarios and commercial validation
+  ([#131](https://github.com/r-scheele/Neo/issues/131)), the shared-capability catalogue and remaining operational and localisation
+  work ([#132](https://github.com/r-scheele/Neo/issues/132)), and the browser/computer execution scope tracked by #171 ([#133](https://github.com/r-scheele/Neo/issues/133#issuecomment-7846748959)).
+- [#153](https://github.com/r-scheele/Neo/issues/153#issuecomment-7850639073) lists the football follow-ups merged in #233, including “late and
+  closed-registration payments go to refund review”, the status filter, roster export and
+  WhatsApp flow. GitHub still shows the issue open. Check the full acceptance criteria before closing.
+- [#157](https://github.com/r-scheele/Neo/issues/157) calls for “real customer validation and affordability evidence”. The academy
+  prerequisite is closed. The football completeness check and customer participation remain.
+- [#167](https://github.com/r-scheele/Neo/issues/167#issuecomment-7853587549) still needs “production alerts, log retention, managed backups and live provider costs”.
+- [#169](https://github.com/r-scheele/Neo/issues/169#issuecomment-7844996112) lists five planned templates: membership association, appointment booking, event
+  management, property management and solar aftercare. Commercial validation gates them.
+  #252 merged the route follow-ups from #246.
+- [#170](https://github.com/r-scheele/Neo/issues/170) is closed. #255 merged workspace copy, staff Hausa opt-in, text direction and
+  override scoping, review route coverage, status filter options and the roster heading. The ledger
+  records Hausa translation review, outbound messages and report export localisation as later work.
+- [#171](https://github.com/r-scheele/Neo/issues/171#issuecomment-7853503954) requires “a killable, network-restricted process” before any real adapter.
+  #256 merged the crash-recovery test after a fixture submit. Desktop/live adapters and the production
+  credential and legal gates remain external.
+- [#174](https://github.com/r-scheele/Neo/issues/174#issuecomment-7842881827) still needs “automatic compaction in WhatsApp conversations”. The
+  coordinator ledger marks this design-first and leaves it unscheduled. It needs workspace-bound
+  Commerce sessions and touches the unified number and identity.
+- [#177](https://github.com/r-scheele/Neo/issues/177#issuecomment-7843412641) has “WhatsApp (#94) use of profile memory” and privacy hardening left.
+  #232 integrated consented memory for programme insights. #247 shipped the route hardening noted in the merge comment.
 
-Active branch `ab/feat-0143-workflow-engine` in
-`/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`,
-based on `a9b83fd6a764a04deee6245f562df123a4ce003a` on `programme/neo-core`.
+## COMPLETED (merged into programme/neo-core)
 
-## COMPLETED
-
-- Milestone 0 (#172/#173 PR #178), workspace foundation #134 (PR #179), membership/RBAC #135
-  (PR #180), tenant isolation #136, public tokens #137, workspace audit #138, definition
-  compiler #139 (PR #184), definition lifecycle #140 (PR #185) and programme runtime #141
-  (PR #186) are implemented and reviewed.
-- #141 implementation commit `1dfcb0170e27af920bf10daa768fc397350ceb82`; merged into
-  `programme/neo-core` as `756746ff23370a2b33e1e073fe68119187463e08`.
-- #142 merged in [#187](https://github.com/r-scheele/Neo/pull/187) at
-  `a9b83fd6a764a04deee6245f562df123a4ce003a`.
+- Foundations and engine: #129, #134–#146, #172 and #173.
+- Round 05: 33 merged PRs. [HANDOFF.md](HANDOFF.md) lists every PR, its issue and merge commit.
+- Closed this round: #147–#152, #154–#156, #158–#166, #168, #170, #175 and #176. GitHub remains
+  authoritative for closure.
 
 ## VERIFIED
 
-- GitHub checks passed for the merged definition compiler, definition versions and
-  programme runtime in [#184](https://github.com/r-scheele/Neo/pull/184),
-  [#185](https://github.com/r-scheele/Neo/pull/185) and [#186](https://github.com/r-scheele/Neo/pull/186).
-- All 45 #142 records tests passed locally. GitHub Verify, the full PostgreSQL suite, and
-  WhatsApp Lab browser regression passed on `7f8a442debecb8de901acf4fcdd32b1e47159093`.
-  [GitHub CI](https://github.com/r-scheele/Neo/actions/runs/49792993334).
-
-## REVIEW FINDINGS
-
-- The records service now checks duplicate keys at import, edit and restore, protects
-  archived records and checks permissions before exporting. Required links are saved
-  in the same transaction as the record.
-- Follow-up checks cover empty single-column rows, malformed quotes, impossible dates
-  and blank numbers. CSV import excludes types with required relationship fields.
-- Export rejects a type containing only relationships. Previously it returned blank lines and counted the rows as exported.
-- Only an explicit boolean can opt into archived rows. Custom fields named
-  `constructor` and `created_at` now export and sort using the record values.
-- Database constraints bind relationships and history to one programme instance. CSV export
-  counts complete rows within its byte limit. Date validation rejects oversized values, and
-  single and bulk archive share the same mutation and audit logic.
-- Relationship changes only lock records in the programme being changed.
+- The coordinator ledger's merges match GitHub and the integration branch's first-parent
+  history. GitHub Verify, WhatsApp Lab and the full PostgreSQL check passed on the merged PRs.
+- Use PostgreSQL on port 5549 for Neo tests. Port 5432 is out of scope. PR CI's full
+  PostgreSQL suite is the authority.
 
 ## BLOCKERS
 
-No internal engineering blocker. External gates remain production deployment, real
-money/messages, live provider certification, physical Android qualification, paid
-infrastructure and customer commercial validation. Port `5432` is occupied by an unrelated
-project; Neo tests use isolated port `5549` and per-issue databases (`neo_test_0143` for this issue).
+- Real-customer commercial validation (#157), the production infrastructure scope (#167),
+  and live adapter qualification (#171) require external work. #174 needs a design decision.
+- No production deployment, production database change, real money, real messages or live
+  provider commands. Never push to `main`: it triggers production auto-deploy. Final integration
+  to `main` is by reviewable PR only. Dependabot and other PRs against `main` are out of scope.
 
 ## NEXT ACTION
 
-Implement and verify [#143](https://github.com/r-scheele/Neo/issues/143).
+1. Pick up executable follow-ups from the list below. The remaining issue scope needs external
+   access, real customers or a design decision (#174).
+2. Check #153 against the full acceptance criteria. Close each issue only with evidence.
+3. Carry the recorded low follow-ups below into the next handoff.
+
+### Recorded low follow-ups
+
+- [#158](https://github.com/r-scheele/Neo/issues/158): Trace-only inbox rows for mixed receipt batches, direct backend receipt guard tests, receipt failure error classification, and manual reconciliation after a recipient number changes (F1–F4).
+- [#163](https://github.com/r-scheele/Neo/issues/163): Broaden privacy leak checks, use collision-resistant synthetic markers, and commit seller self-decision and cross-reviewer confirmation tests (R2-F1–F3). A certified production evidence reader remains external (R2-F4).
+- [#167](https://github.com/r-scheele/Neo/issues/167): Track #247 N3, worker-side system-error classification, and tests for the system-error code format and ignored request ID on malformed paths.
+- [#169](https://github.com/r-scheele/Neo/issues/169): Earlier #243 review notes cover the boundary test word list and file exclusion, confirmation replay behaviour, and the record-name fallback (N1–N4). #252 merged #246 N1–N3.
+- [#170](https://github.com/r-scheele/Neo/issues/170): #255 review low notes N1, N3, N4, N5 and N6 are in the coordinator ledger.
+- [#171](https://github.com/r-scheele/Neo/issues/171): #254 notes cover a lock for late results and how a pending failure is displayed.
+- [#175](https://github.com/r-scheele/Neo/issues/175): #251 notes cover an abort during budget reservation (N-2), N-3 and logging billing errors as network failures (NIT-4).
+- [#176](https://github.com/r-scheele/Neo/issues/176): R1–R4 cover settling dead-lettered runs, attributing worker outcomes to a system actor, planning a concurrent rebuild of migration 157's index before production, and documenting retries for terminal runs.
+- [#177](https://github.com/r-scheele/Neo/issues/177): F1–F4 cover memory purge at member revocation, concurrent erasure planning, respecting legal holds and adding committed cross-session/workspace token and seller-page tests. N-A–N-E cover leak assertions, key order, a test comment, a duplicate read and doc wording.

@@ -1274,7 +1274,7 @@ test("inbound WhatsApp webhook is persisted", async () => {
     assert.equal(result.message.providerMessageId, "wa-message-1");
     assert.equal(result.message.body, "Hello");
     assert.equal(result.message.parsedIntent, "unknown");
-    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     assert.equal(events.length, 2);
     assert.equal(await webhookEventCount(db), 1);
   });
@@ -1308,7 +1308,7 @@ test("natural greeting variants receive the friendly commerce introduction", asy
 
       assert.equal(result.session.currentIntent, "unknown");
       assert.equal(result.session.state, "new");
-      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
       assert.equal(result.outboundMessage?.messageType, "interactive");
       assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.id), ["Find a product", "Sell on Neo"]);
       assert.deepEqual(interactive?.interactive?.buttons?.map((button) => button.title), ["Find a product", "Sell on Neo"]);
@@ -1355,6 +1355,7 @@ test("seller entry offers existing-shop or fresh setup and protects the Meta cat
       sellerCatalogImportEnabled: true,
     });
     assert.equal(entry.session.state, "seller_onboarding_choice");
+    assert.match(entry.outboundMessage?.body ?? "", /start with a new Neo catalogue\./);
     assert.deepEqual(
       ((entry.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? []),
       [
@@ -1443,7 +1444,7 @@ test("idle greetings repeat the short buyer entry without a menu dump", async ()
     const third = await ingestMockWhatsApp(db, "idle-greeting-3", "How you dey, Neo?", phone);
     const buttons = (result: typeof first) => (result.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
 
-    assert.equal(first.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(first.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     assert.equal(second.outboundMessage?.body, first.outboundMessage?.body);
     assert.equal(third.outboundMessage?.body, first.outboundMessage?.body);
     assert.deepEqual(buttons(first).map((button) => button.id), ["Find a product", "Sell on Neo"]);
@@ -1609,7 +1610,7 @@ test("greetings preserve seller work and keep routine support open in parallel",
     );
     assert.equal(supportGreeting.session.automationStatus, "active");
     assert.equal(supportGreeting.session.state, support.session.state);
-    assert.match(supportGreeting.outboundMessage?.body ?? "", /Tell me what you want to buy/i);
+    assert.match(supportGreeting.outboundMessage?.body ?? "", /Tell me what you need/i);
     assert.ok((supportGreeting.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive);
     assert.equal((await openSupportCaseForSession(db, support.session.id))?.id, support.supportCase.id);
     assert.equal((await supportCaseEvents(db, support.supportCase.id)).length, supportEventsBefore);
@@ -5349,7 +5350,7 @@ test("capability questions return a concise overview and reset clarification sta
 
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "identified");
-    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
   });
 });
 
@@ -5416,7 +5417,7 @@ test("varied capability questions never join the overview to a repetitive planne
         clarificationQuestion: "Sure—what do you want to buy or are you trying to start selling?",
       });
 
-      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
       assert.equal((result.outboundMessage?.body?.match(/\?/g) ?? []).length, 0);
     });
   }
@@ -5452,7 +5453,7 @@ test("specific commerce requests are not mistaken for general capability questio
 
       assert.equal(result.session.currentIntent, "buyer_discovery");
       assert.equal(result.session.state, "buyer_discovery_no_results");
-      assert.notEqual(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+      assert.notEqual(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     });
   }
 });
@@ -5485,7 +5486,7 @@ test("the reported shoe conversation does not repeat clarification after a concr
       roleContext: "buyer",
     });
 
-    assert.equal(greeting.outboundMessage?.body, "Hi, I’m Neo. Tell me what you want to buy, or choose an option below.");
+    assert.equal(greeting.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     for (const result of [shoes, brand, concrete]) {
       assert.equal(result.session.state, "buyer_discovery_no_results");
       assert.match(result.outboundMessage?.body ?? "", /^I couldn’t find ‘.+’ in stock right now\.$/i);

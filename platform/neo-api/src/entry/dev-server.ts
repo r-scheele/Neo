@@ -1,4 +1,7 @@
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { execFile } from "node:child_process";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 
@@ -7,18 +10,22 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
-import { buildNeoBookingOutboxHandler, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
+import { NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
+import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
+import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
+import { createNeoCoreTelemetry, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
-import { neoApplicationMessagingQueue, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
+import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
-import { randomUUID } from "node:crypto";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
 import { homesMobileMapsDetailsHandler } from "../homes/mobile-maps-details/handler";
@@ -43,7 +50,7 @@ import { createObservability, type Observability } from "../shared/observability
 import { type OperationalClosureInput } from "../shared/operational-closure";
 import { runtimeOperationalClosure } from "../shared/operational-closure-runtime";
 import { operationsConvergenceScannerSnapshot } from "../shared/operations/convergence-scanner";
-import { createPaymentProviderFromEnv, type PaymentProvider } from "../shared/payments";
+import { createPaymentProviderFromEnv, verifyPaystackSignature, type PaymentProvider } from "../shared/payments";
 import { createPayoutProviderFromEnv, type PayoutProvider } from "../shared/payout-provider";
 import {
   createCertifiedLogisticsProvider,
@@ -60,9 +67,10 @@ import {
 import { createLogisticsProviderFromEnv, type LogisticsProvider } from "../shared/shipments";
 import type { SellerCatalogImportProvider } from "../commerce/seller-catalog-import";
 import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "../shared/provider-runtime";
-import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
+import { consumeRateLimit, rateLimitClientAddress, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
 import { processBuyerCheckoutFlowRequest, BuyerCheckoutFlowError } from "../../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
@@ -83,18 +91,37 @@ import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platfor
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
+const gzipBody = promisify(gzip);
+
+function acceptsGzip(header?: string): boolean {
+  const codings = new Map(header?.split(",").map((coding) => {
+    const [name, weight] = coding.trim().toLowerCase().split(";");
+    const quality = weight === undefined ? 1 : Number(/^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(weight.trim())?.[1]);
+    return [name?.trim(), quality] as const;
+  }));
+  return (codings.get("gzip") ?? codings.get("*") ?? 0) > 0;
+}
+
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
+const NEO_UPLOAD_RATE_LIMIT = { max: 45, name: "neo-document-upload", windowMs: 60_000 };
+const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", windowMs: 60_000 };
+const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; bookingHandoff?: Parameters<typeof buildNeoBookingOutboxHandler>[0]; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   const whatsappChannelRoutes = whatsappRouteDirectoryFromEnv(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const neoCoreTelemetry = createNeoCoreTelemetry(observability, env.AUTH_SESSION_SECRET);
+  const neoRateLimitSecret = env.AUTH_SESSION_SECRET && env.AUTH_SESSION_SECRET.length >= 32
+    ? env.AUTH_SESSION_SECRET : randomBytes(32);
+  const selectInsightHighlights = createNeoInsightSelectorFromEnv(env, observability.log);
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
+  const applicationVerification = input.neoApplicationVerification && createNeoApplicationVerificationRoute(db, input.neoApplicationVerification, observability);
   const rawUploadStorage = input.uploadStorage ?? createUploadStorageFromEnv(env);
   const identityProvider = input.identityProvider ?? createIdentityProviderFromEnv(env);
   const rawNinVerificationProvider = input.ninVerificationProvider ?? createNinVerificationProviderFromEnv(env);
@@ -102,8 +129,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const rawLogisticsProvider = input.logisticsProvider ?? createLogisticsProviderFromEnv(env);
   const rawWhatsAppProvider = input.whatsappProvider ?? whatsappProviderForEnv(env) ?? mockWhatsAppProvider;
   const rawPaymentProvider = input.paymentProvider ?? createPaymentProviderFromEnv(env);
-  const programmeSandboxPayments = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
-    ? createNeoProgrammeSandboxPaystackProvider(env.PAYSTACK_SECRET_KEY) : undefined;
+  const programmeSandboxSecret = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
+    ? env.PAYSTACK_SECRET_KEY : undefined;
+  const programmeSandboxPayments = programmeSandboxSecret ? createNeoProgrammeSandboxPaystackProvider(programmeSandboxSecret) : undefined;
   const certificationTargets = providerCertificationTargetsFromEnv(env, {
     whatsapp: rawWhatsAppProvider.name,
     payment: rawPaymentProvider.name,
@@ -210,9 +238,21 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const ninVerificationProvider = createCertifiedNinProvider(db, rawNinVerificationProvider, providerCertificationGate(env, certificationTargets.identity), betaPolicy);
   const campaignAdapters = env.APP_ENV === "local" || env.APP_ENV === "test"
     ? new Map(input.neoCampaignMockAdapters) : undefined;
+  const applicationMessageAdapters = new Map([...input.neoApplicationMessageAdapters ?? []].filter(([routeId, adapter]) => {
+    const route = whatsappRoutesById.get(routeId);
+    return route?.enabled && route.environment === env.APP_ENV && route.provider === "meta"
+      && adapter.channel === "whatsapp" && adapter.workspaceId === route.tenantId;
+  }));
+  const applicationMocks = input.neoApplicationMockAdapters;
+  const applicationAdapters = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER && applicationMocks
+    ? new Map([...applicationMocks].filter(([route, adapter]) =>
+      adapter.channel === "whatsapp" && getNeoCampaignMockAdapter(applicationMocks, route, adapter.workspaceId, adapter.channel)))
+    : undefined;
+  // Local/test mocks overlay the route-gated provider adapters for outbound sends only; verified Meta status receipts use the provider adapters.
+  const applicationQueueAdapters = applicationAdapters ? new Map([...applicationMessageAdapters, ...applicationAdapters]) : applicationMessageAdapters;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
-      neoApplicationMessagingQueue(undefined, isNeoProgrammeMessageSourceEligible, campaignAdapters),
+      neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters),
       ...(registrationQueue ? [registrationQueue] : []),
     ],
     whatsappProvider,
@@ -263,10 +303,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     whatsappProvidersByRouteId,
     homesMobileAuth: { env, route: homesRoute },
   });
-  const programmeOutbox = buildNeoScheduledOutboxHandler({
+  const programmeOutbox = withNeoMonthlyReportOutbox(buildNeoScheduledOutboxHandler({
     closeProgramme: closeNeoProgrammeFromScheduledAction, handoff: handoffNeoScheduledMessage,
-  });
-  const bookingOutbox = buildNeoBookingOutboxHandler(input.bookingHandoff);
+  }));
+  const bookingOutbox = buildNeoBookingOutboxHandler(handoffNeoBookingNotice);
   const scheduledHandler = (command: Parameters<ScheduledOutboxHandler["execute"]>[1]) =>
     command.commandContractVersion === NEO_BOOKING_COMMAND_CONTRACT ? bookingOutbox : programmeOutbox;
   const scheduledOutbox: ScheduledOutboxHandler = {
@@ -291,9 +331,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
         lastNeoDocumentCleanup = Date.now();
-        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5 }).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+        await purgeExpiredProfileMemory(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
         });
+        const logCleanupFailure = (error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+        };
+        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
         await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
         });
@@ -312,7 +356,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
       for (let index = 0; index < 50 && !shuttingDown; index += 1) {
         if (input.workerEnabled?.() === false) break;
+        const startedAt = Date.now();
         const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox });
+        if (result.outbox?.commandType === NEO_SCHEDULED_COMMAND) {
+          await neoCoreTelemetry.scheduledResult(db, result.outbox, startedAt);
+        }
         if (!result.inbox && !result.outbox) break;
       }
     } finally {
@@ -327,12 +375,30 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const startedAt = Date.now();
     const url = new URL(request.url ?? "/", applicationUrl(env));
     const hostname = requestHostname(request);
-    const requestId = requestCorrelationId(headerValue(request.headers[REQUEST_ID_HEADER]));
+    const verification = NEO_APPLICATION_VERIFICATION_PATH.exec(url.pathname);
+    const cookie = headerValue(request.headers.cookie);
+    const authorization = headerValue(request.headers.authorization);
+    const operation = neoCoreHttpOperation(request.method, url.pathname);
+    const malformedPath = operation === "malformed_path";
+    const neoOperation = malformedPath ? undefined : operation;
+    const neoRequest = neoOperation && neoCoreTelemetry.request(neoOperation, startedAt);
+    const requestId = neoRequest?.requestId
+      ?? requestCorrelationId(verification || malformedPath ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
+    const logPath = malformedPath ? "/invalid-path" : verification
+      ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
+      : url.pathname;
+    const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
+    const resolveNeoSession: NeoProgrammeSessionResolver = (seller) => {
+      const session = neoSessions.get(seller) ?? resolveNeoProgrammeSession(db, seller, cookie, env.AUTH_SESSION_SECRET);
+      neoSessions.set(seller, session);
+      return session;
+    };
     const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
-      observability.recordHttpRequest({
+      if (neoRequest) neoRequest.finish(status);
+      else observability.recordHttpRequest({
         durationMs: Date.now() - startedAt,
         method: request.method ?? "UNKNOWN",
-        path: url.pathname,
+        path: logPath,
         requestId,
         status,
       });
@@ -342,10 +408,32 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       response.end(body);
     };
 
+    if (malformedPath) {
+      send(400, "application/json", JSON.stringify({ ok: false, error: "Invalid request path." }), { "Cache-Control": "private, no-store" });
+      return;
+    }
+
     try {
-      const rateLimit = await checkRateLimit(db, request, url);
+      let programmeCallback: { rawBody: string; signature?: string } | undefined;
+      if (request.method === "POST" && url.pathname === "/webhooks/neo-core/paystack") {
+        if (!programmeSandboxSecret) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback is unavailable." }));
+          return;
+        }
+        const rawBody = await readBody(request);
+        const signature = headerValue(request.headers["x-paystack-signature"]);
+        // Even the durable rate limiter must wait for a valid signature.
+        if (!verifyPaystackSignature(rawBody, signature, programmeSandboxSecret)) {
+          send(401, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback could not be recorded." }));
+          return;
+        }
+        programmeCallback = { rawBody, signature };
+      }
+      const rateLimit = await checkRateLimit(db, request, url, neoOperation, {
+        secret: neoRateLimitSecret, trustedProxyHops: env.TRUSTED_PROXY_HOPS, resolveSession: resolveNeoSession,
+      });
       if (rateLimit) {
-        observability.log({
+        if (!neoRequest) observability.log({
           event: "rate_limit.blocked",
           level: "warn",
           method: request.method ?? "UNKNOWN",
@@ -355,7 +443,32 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           rule: rateLimit.rule,
           status: 429,
         });
-        send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), { "Retry-After": String(rateLimit.retryAfterSeconds) });
+        send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), {
+          "Retry-After": String(rateLimit.retryAfterSeconds),
+          ...(neoRequest && { "Cache-Control": "private, no-store" }),
+        });
+        return;
+      }
+
+      if (verification) {
+        if (!applicationVerification) {
+          send(404, "application/json", JSON.stringify({ error: "Verification unavailable." }), { "Cache-Control": "private, no-store" });
+          return;
+        }
+        const result = await applicationVerification({
+          seller: verification[1] === "seller", instanceId: verification[2]!, submissionId: verification[3]!,
+          requestId: verification[4], method: request.method, cookie: headerValue(request.headers.cookie),
+          secret: env.AUTH_SESSION_SECRET, contentType: headerValue(request.headers["content-type"]), traceId: requestId,
+          readBody: async () => {
+            try {
+              return (await readBodyBuffer(request, 8192)).toString("utf8");
+            } catch (error) {
+              if (error instanceof RequestBodyTooLargeError) return undefined;
+              throw error;
+            }
+          },
+        });
+        send(result.status, result.contentType, result.body, result.headers);
         return;
       }
 
@@ -501,6 +614,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             channelRoutes: whatsappChannelRoutes,
             registrationProgrammes,
             environment: env.APP_ENV,
+            receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
             prepareSensitiveEvent: async (event) => {
               const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
@@ -510,10 +624,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             },
           });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
-          send(200, "application/json", JSON.stringify(result.event.eventType === "whatsapp_status"
+          send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
             : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
-          queueMicrotask(() => void runWorker());
+          if (result) queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
@@ -594,18 +708,21 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         return;
       }
 
-      if (request.method === "POST" && url.pathname === "/webhooks/neo-core/paystack") {
-        if (!programmeSandboxPayments) {
-          send(404, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback is unavailable." }));
-          return;
-        }
-        const rawBody = await readBody(request);
-        const signature = headerValue(request.headers["x-paystack-signature"]);
+      if (programmeCallback && programmeSandboxPayments) {
         try {
-          const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, { rawBody, signature });
+          const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, programmeCallback);
+          const scope = await db.queryOne<{ workspaceId: string; submissionId: string }>(
+            'SELECT workspace_id AS "workspaceId", submission_id AS "submissionId" FROM neo_programme_payment_intents WHERE id = $1',
+            [result.intentId],
+          ).catch(() => undefined);
+          if (scope) neoRequest?.linkSubmission(scope);
+          if ("paymentTimeReview" in result && result.paymentTimeReview) {
+            observability.log({ event: "programme.payment_time_review", level: "warn", reason: result.paymentTimeReview.reason });
+          }
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate }));
         } catch (error) {
           const status = error instanceof NeoProgrammePaymentError ? error.code === "invalid_signature" ? 401 : 400 : 503;
+          neoRequest?.recordFailure(error);
           send(status, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback could not be recorded." }));
         }
         return;
@@ -702,8 +819,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
-        cookie: headerValue(request.headers.cookie),
+        authorization,
+        cookie,
+        resolveNeoSession,
+        acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
+        programmeSandboxPayments,
+        linkNeoSubmission: neoRequest?.linkSubmission,
+        selectInsightHighlights,
         uploadStorage,
         inspectNeoDocument,
         identityProvider,
@@ -715,14 +838,31 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       });
 
       if (webResponse) {
-        send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        if (webResponse.operationError) neoRequest?.recordFailure(webResponse.operationError);
+        const { status, contentType, body, headers } = webResponse;
+        if (webResponse.compress && request.method === "GET") {
+          const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
+          const fetchSite = headerValue(request.headers["sec-fetch-site"]);
+          if ((fetchSite === "same-origin" || fetchSite === "none")
+            && Buffer.byteLength(body) >= 512 && acceptsGzip(headerValue(request.headers["accept-encoding"]))) {
+            const compressed = await gzipBody(body);
+            if (compressed.length < Buffer.byteLength(body)) {
+              send(status, contentType, compressed, { ...headers, Vary: vary, "Content-Encoding": "gzip" });
+              return;
+            }
+          }
+          send(status, contentType, body, { ...headers, Vary: vary });
+        } else {
+          send(status, contentType, body, headers);
+        }
         return;
       }
 
       send(200, "text/plain; charset=utf-8", "Neo is running. Check /health or /stores/{store-slug}.\n");
     } catch (error) {
       const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
-      observability.log({ event: "http.error", error: error instanceof Error ? error.message : String(error), level: "error", path: url.pathname, requestId, status });
+      if (neoRequest) neoRequest.recordFailure(error);
+      else observability.log({ event: "http.error", error: error instanceof Error ? error.message : String(error), level: "error", path: url.pathname, requestId, status });
       send(status, "application/json", JSON.stringify({ ok: false, error: status === 413 ? "Request body too large." : "Request failed." }));
     }
   });
@@ -820,7 +960,7 @@ function readWebBody(request: IncomingMessage, contentType: string | undefined):
   return contentType?.toLowerCase().startsWith("multipart/form-data") ? readBodyBuffer(request) : readBody(request);
 }
 
-function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
+function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -830,7 +970,7 @@ function readBodyBuffer(request: IncomingMessage): Promise<Buffer> {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       // ponytail: server-mediated uploads stay small; switch to direct-to-object uploads when larger media matters.
       bytes += buffer.byteLength;
-      if (bytes > MAX_REQUEST_BODY_BYTES) {
+      if (bytes > maxBytes) {
         tooLarge = true;
         return;
       }
@@ -858,21 +998,74 @@ async function checkRateLimit(
   db: AppDatabase,
   request: IncomingMessage,
   url: URL,
+  neoOperation: NeoCoreHttpOperation | undefined,
+  neo: { secret: string | Buffer; trustedProxyHops?: number; resolveSession: NeoProgrammeSessionResolver },
 ): Promise<{ retryAfterSeconds: number; rule: string } | undefined> {
-  const rule = rateLimitRule(request.method, url.pathname);
+  const rule = rateLimitRule(request.method, url.pathname, neoOperation);
 
   if (!rule) {
     return undefined;
   }
 
-  const remoteAddress = request.socket.remoteAddress ?? "unknown";
-  const path = rule === REGISTRATION_RATE_LIMIT ? "/register" : url.pathname;
-  const key = `${rule.name}:${remoteAddress}:${request.method ?? "UNKNOWN"}:${path}`;
+  let client = request.socket.remoteAddress ?? "unknown";
+  let path = url.pathname;
+  if (neoOperation) {
+    let session;
+    if (rule === NEO_REVIEW_RATE_LIMIT || (rule === NEO_DOWNLOAD_RATE_LIMIT && request.headers.authorization === undefined)) {
+      const root = url.pathname.split("/").find(Boolean)!;
+      session = await neo.resolveSession(decodeURIComponent(root) === "seller");
+    } else if (rule === NEO_UPLOAD_RATE_LIMIT) {
+      session = await neo.resolveSession(false) ?? await neo.resolveSession(true);
+    }
+    const identity = session
+      ? ["actor", session.actorUserId]
+      : ["address", rateLimitClientAddress(request, neo.trustedProxyHops)];
+    client = createHmac("sha256", neo.secret).update(JSON.stringify(["neo-core-rate-limit-v2", ...identity])).digest("hex");
+    path = "/neo-core";
+  }
+  const key = `${rule.name}:${client}:${request.method ?? "UNKNOWN"}:${path}`;
   const decision = await consumeRateLimit(db, key, rule);
   return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
 }
 
-function rateLimitRule(method: string | undefined, pathname: string): RateLimitRule | undefined {
+function neoCoreHttpOperation(method: string | undefined, pathname: string): NeoCoreHttpOperation | "malformed_path" | undefined {
+  if (pathname === "/webhooks/neo-core/paystack") return "payment_callback";
+  const registration = isNeoPublicRegistrationPath(pathname);
+  const parts = pathname.split("/").filter(Boolean);
+  try {
+    for (const [index, part] of parts.entries()) parts[index] = decodeURIComponent(part);
+  } catch {
+    if (registration) return "registration";
+    if (parts[0] === "workspace" || parts[0] === "seller") return "malformed_path";
+    return undefined;
+  }
+  if (registration) {
+    if (parts[3] !== "draft") return "registration";
+    if (method === "GET") return "submission_status";
+    if (parts[5] === "upload") return "document_upload";
+    if (parts[5] === "checkout") return "payment_checkout";
+    return "submission_write";
+  }
+  if (parts[0] !== "workspace" && parts[0] !== "seller") return undefined;
+  if (parts[1] === "documents") return "document_download";
+  if (parts[1] === "profile-memory") return "profile_memory";
+  if (parts[0] === "seller" && parts[1] === "bookings") return "booking";
+  if (parts[1] === "programmes" && (
+    parts[3] === "create" || parts[3] === "definitions" || (parts[0] === "seller" && parts[3] === "templates")
+  )) {
+    return "application_definition";
+  }
+  if (parts[1] === "reports" || parts[1] === "programmes" || parts[1] === "reviews" || (parts[0] === "workspace" && parts.length === 1)) {
+    return "application_review";
+  }
+  return undefined;
+}
+
+function rateLimitRule(method: string | undefined, pathname: string, neoOperation?: NeoCoreHttpOperation): RateLimitRule | undefined {
+  if (neoOperation === "document_upload") return NEO_UPLOAD_RATE_LIMIT;
+  if (neoOperation === "document_download") return NEO_DOWNLOAD_RATE_LIMIT;
+  if (neoOperation === "application_review" || neoOperation === "application_definition"
+    || neoOperation === "profile_memory" || neoOperation === "booking") return NEO_REVIEW_RATE_LIMIT;
   if (isNeoPublicRegistrationPath(pathname)) return REGISTRATION_RATE_LIMIT;
   if (method === "POST" && (pathname === "/api/homes/auth/challenge" || pathname === "/api/homes/auth/verify")) return AUTH_RATE_LIMIT;
   if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {

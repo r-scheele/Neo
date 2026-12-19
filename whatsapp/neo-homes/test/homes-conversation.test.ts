@@ -11,29 +11,35 @@ import { type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../../.
 test("Homes entry gives seekers, movers, and agents one plain-language starting point", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
-  const invoke = async (phone: string, sourceEventId: string, body: string) => await processHomesConversation(db, {
+  const invoke = async (phone: string, sourceEventId: string, body: string, messageType: WhatsAppInboundWebhookEvent["messageType"] = "text") => await processHomesConversation(db, {
     tenantId: "neo-homes",
     conversationIdentity: `homes-primary:${phone}`,
     routeId: "homes-primary",
     sourceEventId,
     traceId: `trace:${sourceEventId}`,
-    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {} },
+    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType, body, rawPayload: {} },
     provider: mockWhatsAppProvider,
     now: "2026-08-11T10:00:00.000Z",
   });
   try {
-    const menu = await invoke("+2348000000048", "entry-help", "Help");
+    const phone = "+2348000000048";
+    const menu = await invoke(phone, "entry-help", "help", "interactive");
     assert.equal(menu.outcome, "homes_entry_menu");
+    assert.equal(menu.message.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
     assert.equal(menu.message.messageType, "interactive");
     assert.deepEqual(menu.message.interactive?.type === "button" ? menu.message.interactive.buttons.map((button) => button.title) : [], ["Find an apartment", "List an apartment", "Help"]);
 
-    const seeker = await invoke("+2348000000049", "entry-find", "Find an apartment");
-    assert.equal(seeker.outcome, "homes_search_started");
-    assert.match(seeker.message.body ?? "", /type of apartment/i);
+    const clarification = await invoke(phone, "entry-clarification", "What can you do?");
+    assert.equal(clarification.message.body, "I’m Neo. I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need.");
 
-    const agent = await invoke("+2348000000050", "entry-list", "List an apartment");
+    const agent = await invoke(phone, "entry-list", "List an apartment", "interactive");
     assert.equal(agent.outcome, "homes_listing_started");
     assert.match(agent.message.body ?? "", /location/i);
+
+    const seeker = await invoke(phone, "entry-find", "Find an apartment", "interactive");
+    assert.equal(seeker.outcome, "homes_search_started");
+    assert.match(seeker.message.body ?? "", /type of apartment/i);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_participants"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
   } finally { await db.close(); }
 });
@@ -84,7 +90,9 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
   try {
     assert.match((await turn({ body: "I'm moving out of my apartment" })).message.body ?? "", /location/i);
     assert.equal((await turn({ body: "Gwarinpa, Abuja" })).outcome, "homes_listing_progress");
-    assert.match((await turn({ body: "hello" })).message.body ?? "", /location/i);
+    const resumed = await turn({ body: "hello" });
+    assert.equal(resumed.outcome, "homes_listing_progress");
+    assert.match(resumed.message.body ?? "", /location/i);
     assert.equal((await turn({ messageType: "location", location: { latitude: 9.0765, longitude: 7.3986 } })).outcome, "homes_listing_progress");
     await turn({ body: "Two-bedroom flat" });
     await turn({ body: "₦3.5m annual" });
@@ -116,6 +124,7 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     assert.equal((await turn({ messageType: "interactive", body: stale })).outcome, "homes_listing_confirmation_rejected");
     const published = await turn({ messageType: "interactive", body: publishToken });
     assert.equal(published.outcome, "homes_listing_published");
+    assert.match(published.message.body ?? "", /published on Neo for free/);
     assert.equal((await turn({ messageType: "interactive", body: publishToken })).outcome, "homes_entry_clarification");
 
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);

@@ -21,6 +21,8 @@ import { createCertifiedWhatsAppProvider, recordProviderCertification, requiredC
 import { reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { mockProgrammePaystack, programmeSandboxSecret } from "./neo-core-public-payment-fixture";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 
 test("signed WhatsApp registration starts, resumes, and confirms one participant's portal draft without storing links", { timeout: 120_000 }, async (t) => {
   const db = openDatabase(testPostgresDatabaseUrl(), { schema: `test_neo_wa_${randomUUID().replaceAll("-", "")}` });
@@ -42,7 +44,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
     await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: intake.id, to: "open" });
     await transitionProgrammeInstanceStatus(db, { ...actor, instanceId: another.id, to: "open" });
     const grantFor = (instanceId: string) => issueNeoPublicAccessToken(db, {
-      ...actor, scopeType: "programme", scopeRef: instanceId, capabilities: ["form.submit"], maxUses: 10,
+      ...actor, scopeType: "programme", scopeRef: instanceId, capabilities: ["form.submit", "payment.initiate"], maxUses: 10,
       expiresAt: new Date(Date.now() + 600_000).toISOString(),
     });
     const grant = await grantFor(intake.id);
@@ -116,6 +118,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
           APP_ENV: "test", APP_URL: origin, AUTH_SESSION_SECRET: secret, RUN_LIVE_INTEGRATION_TESTS: false,
           MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true,
           MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
+          PAYSTACK_SECRET_KEY: programmeSandboxSecret,
           WHATSAPP_NUMBER_ROUTES: JSON.stringify([{ ...route, phoneNumberId }, otherRoute]),
           NEO_WHATSAPP_REGISTRATION: JSON.stringify(programmes),
         },
@@ -309,6 +312,50 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
       businessAccountId: route.businessAccountId, phoneNumberId: route.phoneNumberId, routeId: route.routeId,
     });
     t.diagnostic("Competing submits queued one confirmation. HTTP 429 and a structured 503 rejection retried that command.");
+
+    let checkoutCalls = 0;
+    t.mock.method(globalThis, "fetch", mockProgrammePaystack(() => { checkoutCalls += 1; }, httpOrigin));
+    try {
+      const payablePage = await asWeb(path, cookie);
+      assert.match(payablePage.body, /Start sandbox checkout/);
+      const legacy = cookieOf((await asWeb(`${path}/resume?${new URLSearchParams({ status: statusToken! })}`)).headers);
+      assert.equal(legacy, cookie.replace(formToken!, "-"));
+      const legacyPage = await asWeb(path, legacy);
+      assert.equal(legacyPage.status, 200);
+      assert.match(legacyPage.body, /Outstanding balance/);
+      assert.doesNotMatch(legacyPage.body, /sandbox checkout/i);
+      const forged = legacy.replace("=-.", "=" + "a".repeat(43) + ".");
+      assert.doesNotMatch((await asWeb(path, forged)).body, /sandbox checkout/i);
+      const reopened = await asWeb(initialLink);
+      assert.match((await asWeb(path, cookieOf(reopened.headers))).body, /Start sandbox checkout/);
+      await receive("STATUS intake");
+      await run();
+      const placedStatusLink = linkSent();
+      const placedStatus = await asWeb(placedStatusLink);
+      assert.equal(placedStatus.status, 303);
+      const placedStatusCookie = cookieOf(placedStatus.headers);
+      assert.ok(!placedStatusCookie.includes(statusToken!), "the read-only cookie must not carry the payment grant");
+      const readOnly = await asWeb(path, placedStatusCookie);
+      assert.equal(readOnly.status, 200);
+      assert.match(readOnly.body, /Outstanding balance<\/dt><dd>NGN 150,000\.00/);
+      assert.doesNotMatch(readOnly.body, /sandbox checkout/i);
+      const renderedCheckout = payablePage.body.match(/<form method="post" action="[^"]+\/checkout">([\s\S]*?)<\/form>/)?.[1];
+      assert.ok(renderedCheckout);
+      const checkout = new URLSearchParams(["csrf", "rule", "instalment", "checkout"].map((name) => [name, field(renderedCheckout, name)]));
+      assert.equal((await asWeb(`${path}/checkout`, placedStatusCookie, checkout)).status, 403);
+      for (const restricted of [legacy, forged]) {
+        const proof = JSON.stringify([restricted.slice(restricted.indexOf("=") + 1), checkout.get("rule"), checkout.get("instalment"), checkout.get("checkout")]);
+        const csrf = createHmac("sha256", secret).update(JSON.stringify(["neo-portal-csrf", `${path}/checkout`, proof])).digest("base64url");
+        checkout.set("csrf", csrf);
+        assert.equal((await asWeb(`${path}/checkout`, restricted, checkout)).status, 403);
+      }
+      assert.equal(checkoutCalls, 0);
+      assert.deepEqual(await db.query("SELECT id FROM neo_programme_payment_intents WHERE submission_id = $1", [starts[0]!.submission_id]), []);
+      t.diagnostic("147-L209-01: Payment-enabled WhatsApp STATUS shows the balance, denies checkout POST, and creates no reservation.");
+    } finally {
+      t.mock.restoreAll();
+    }
+
 
     let gatewayConfirmation: { id: string; recipient: string; callbackData: string } | undefined;
     for (const [index, scenario] of ["stale", "changed address", "unknown", "gateway timeout", "permanent rejection", "stale claim", "missing certification", "completion write", "skipped completion"].entries()) {
@@ -639,7 +686,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
     assert.equal((await asWeb(freshLink)).status, 303);
     await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits)
       VALUES ('starter-v1','starter',1,'Starter','{"messages":1,"automation_runs":1}')`);
-    await createNeoWorkspaceBilling(db).change({ ...actor, operationId: "activate", transition: {
+    await confirmTestBillingChange(createNeoWorkspaceBilling(db), { ...actor, operationId: "activate", transition: {
       kind: "activate", planVersionId: "starter-v1",
       period: { startsAt: new Date(Date.now() - 60_000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() },
     } });

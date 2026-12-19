@@ -93,7 +93,7 @@ export async function homesNativeMediaConversation(db: AppDatabase, input: Media
   if (resendLast && !resendAction) {
     if (!selectedMatchId) return text('homes_media_choose_home', 'Choose a current home before asking to resend its media.');
     const recent = await db.queryOne<{ category: string }>('SELECT category FROM homes_media_dispatches WHERE tenant_id=$1 AND participant_id=$2 AND match_id=$3 ORDER BY created_at DESC,source_event_id DESC LIMIT 1', [scope.tenantId, scope.participantId, selectedMatchId]);
-    if (!recent) return text('homes_media_nothing_to_resend', 'No earlier Homes media item is recorded for this chat. Choose a current home.');
+    if (!recent) return text('homes_media_nothing_to_resend', 'No earlier apartment media item is recorded for this chat. Choose a current home.');
     tour = recent.category === 'tour';
     gallery = tour ? undefined : { category: recent.category };
   }

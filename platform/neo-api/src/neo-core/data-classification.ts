@@ -7,7 +7,7 @@ export type NeoCoreDataRetention = {
 };
 
 export type NeoCoreDataDeletion = {
-  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize";
+  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase";
   note: string;
 };
 
@@ -21,6 +21,65 @@ export type NeoCoreTableClassification = {
 };
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "neo_profile_memory", category: "workspace_metadata",
+    privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
+    retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },
+    deletion: { method: "participant_erase", note: "Withdrawal clears the category immediately. Privacy fulfilment erases all participant rows under its scoped hold rules. Workspace deletion cascades." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_profile_memory_events", category: "audit",
+    privacySensitiveFields: ["participant_id", "source_event", "supersedes_source_event"],
+    retention: { kind: "fixed_days", days: 90, note: "Confirmation and replay evidence has no saved choices. It expires after 90 days." },
+    deletion: { method: "participant_erase", note: "Privacy fulfilment deletes confirmation evidence under its scoped hold rules. Workspace deletion cascades." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_browser_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "credential_ref", "confirmation_id"],
+    retention: { kind: "while_active", note: "Synthetic fixture execution metadata only. The run deadline bounds execution. No credentials, page content or browser state is retained." },
+    deletion: { method: "cascade_on_workspace_delete", note: "The run is removed when its workspace is deleted. Audit and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_procedure_versions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep published contracts for historical runs, including after deprecation." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Versions cascade with the workspace." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_procedure_runs", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "session_id", "request_key", "inputs_json", "evidence_json", "confirmation_id"],
+    retention: { kind: "while_active", note: "Runs and allowlisted evidence follow the workspace and initiating participant." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Runs cascade with the workspace version or participant. Queue and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_context_compactions",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["owner_user_id", "chat_session_id", "through_message_id", "snapshot_json", "result_json"],
+    retention: { kind: "while_active", note: "Keeps minimized replay evidence while the workspace, owner, conversation and anchor message exist." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace, owner, conversation or anchor deletion, including conversation privacy fulfilment." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_report_schedules",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["recipient_user_id", "selection_json"],
+    retention: { kind: "while_active", note: "Retains schedule settings and recipient until workspace or recipient deletion." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace or recipient deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_report_deliveries",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["report_json"],
+    retention: { kind: "while_active", note: "Stores aggregate reports with their delivery status. Current report authorization is required to read." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades with workspace or recipient deletion through the schedule." },
+    legalHold: "not_applicable",
+  },
   {
     table: "neo_external_connections", category: "workspace_metadata",
     privacySensitiveFields: ["target_ref", "credential_ciphertext"],
@@ -393,7 +452,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope and a command digest without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
     legalHold: "supported",
   },
   {
@@ -401,7 +460,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: [],
     retention: { kind: "legal_hold", note: "Retains accepted usage totals and allowance decisions for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Usage events carry no message, document or prompt content." },
+    deletion: { method: "immutable_audit_minimize", note: "Uses service-generated operation identifiers. Model goal and turn keys are keyed HMAC digests of the session and request text, never the text itself. Usage events carry no message, document or prompt content." },
     legalHold: "supported",
   },
   {
@@ -426,6 +485,38 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     privacySensitiveFields: ["operation_digest", "form_grant_id", "status_grant_id", "whatsapp_origin_event_id"],
     retention: { kind: "while_active", note: "A start receipt follows its submission and scoped grants." },
     deletion: { method: "cascade_on_workspace_delete", note: "Deleting the draft or a referenced grant removes the receipt. Credentials are stored only as hashes in the grant store." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_generated_documents",
+    category: "audit",
+    privacySensitiveFields: ["submission_id", "serial"],
+    retention: { kind: "legal_hold", note: "Stable source and serial for generated document history." },
+    deletion: { method: "immutable_audit_minimize", note: "The identity retains scoped references and carries no rendered content." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_generated_document_versions",
+    category: "audit",
+    privacySensitiveFields: ["html", "generated_by_user_id"],
+    retention: { kind: "legal_hold", note: "Immutable copies preserve the exact issued document and its evidence." },
+    deletion: { method: "immutable_audit_minimize", note: "Fixed templates omit contact details, raw answers and provider credentials." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_generated_document_grants",
+    category: "public_access",
+    privacySensitiveFields: ["grant_id", "version_id"],
+    retention: { kind: "while_active", note: "Scope link for a one-use public download grant." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Deletion of the public grant removes its download scope link." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_booking_notices",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["customer_key", "subject_id", "starts_at"],
+    retention: { kind: "while_active", note: "In-app booking notices follow the workspace-owned schedule." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Cascades through the workspace-owned schedule." },
     legalHold: "not_applicable",
   },
   {

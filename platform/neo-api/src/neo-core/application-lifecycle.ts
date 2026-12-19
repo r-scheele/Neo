@@ -431,6 +431,12 @@ export function analyzeNeoApplicationDefinitionCompatibility(
     const oldFields = new Map(oldRecord.fields.map((field) => [field.key, field]));
     const newFields = new Map(newRecord.fields.map((field) => [field.key, field]));
     const recordMappings = mappings.filter((mapping) => mapping.recordKey === recordKey);
+    if (oldRecord.nameFieldKey !== newRecord.nameFieldKey) {
+      const renamed = newRecord.nameFieldKey && !oldFields.has(newRecord.nameFieldKey)
+        && recordMappings.some((mapping) => mapping.fromFieldKey === oldRecord.nameFieldKey && mapping.toFieldKey === newRecord.nameFieldKey);
+      add(`records.${recordKey}.nameFieldKey`, renamed ? "rename" : "incompatible",
+        `Printed name field changed from ${oldRecord.nameFieldKey ?? "default"} to ${newRecord.nameFieldKey ?? "default"}.`);
+    }
     const renamedFrom = new Set(recordMappings.map((mapping) => mapping.fromFieldKey));
     const renamedTo = new Set(recordMappings.map((mapping) => mapping.toFieldKey));
     for (const fieldKey of [...oldFields.keys()].sort(compareKeys)) {
@@ -511,6 +517,9 @@ function compareForms(previous: NeoApplicationDefinition, candidate: NeoApplicat
     if (oldForm.title !== newForm.title) add(`forms.${key}.title`, "compatible", "Form title changed.");
     if (stableJson(oldForm.duplicateFields ?? []) !== stableJson(newForm.duplicateFields ?? [])) {
       add(`forms.${key}.duplicateFields`, "incompatible", "Form duplicate policy changed.");
+    }
+    if (oldForm.duplicateParticipantField !== newForm.duplicateParticipantField) {
+      add(`forms.${key}.duplicateParticipantField`, "incompatible", "Form participant duplicate policy changed.");
     }
     if (oldForm.accentColor !== newForm.accentColor) add(`forms.${key}.accentColor`, "compatible", "Form accent color changed.");
     if (oldForm.description !== newForm.description) add(`forms.${key}.description`, "compatible", "Form description changed.");
