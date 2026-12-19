@@ -92,12 +92,22 @@ Homes session, link, tenant, route and role.
 Homes erasure runs in one transaction under the same per-number lock. It deletes sessions on every
 device, challenges for the number, push registrations, notifications, staff proof and identity
 checks; it cancels and clears owned inbox and outbox rows (`privacy_erased_at`, never claimed or
-replayed again) and revokes introduction disclosure. The participant keeps an opaque
-`deleted:participant:<id>` marker with no user link, so the same number can enrol again as a new
-participant. Immutable Homes history is redacted only by `homes_privacy_redact_participant_history`,
-which the event triggers admit for an erased participant with a stored deletion request; ordinary
-UPDATE and DELETE still fail. Canonical account erasure erases the linked Homes participant, deletes
-checkout identity proofs and sets `identity_state = 'erased'`. Expired proofs are purged hourly.
+replayed again), including Homes notifications that name the participant or carry the number and
+every undelivered introduction for either side, and revokes introduction disclosure. Introductions
+resolve both contacts from the participant records at send time and send nothing once disclosure is
+revoked or either side is erased. A send that settles after erasure leaves no provider response or
+reference on the erased row. Reviewed WhatsApp and app confirmations keep their outcome but lose the
+actor, session, payload and summary. Bank destinations are cleared, inspection applications, request
+notes and offer text are redacted. The participant keeps an opaque `deleted:participant:<id>` marker
+with no user link, so the same number can enrol again as a new participant. Immutable Homes history
+is redacted only by `homes_privacy_redact_participant_history` inside the erasure transaction: the
+event triggers admit a change only for an erased, unlinked participant that still holds the number
+being redacted, with a deletion request of that participant or number. Ordinary UPDATE and DELETE
+still fail, and once the marker replaces the number no scope can name it again. The application
+owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other roles out; the state
+check is what makes a call outside erasure harmless. Canonical account erasure erases the linked
+Homes participant, deletes checkout identity proofs and sets `identity_state = 'erased'`. Expired
+proofs are purged hourly.
 
 ### Ownership
 

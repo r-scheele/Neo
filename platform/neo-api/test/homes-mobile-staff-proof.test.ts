@@ -14,7 +14,6 @@ import {
   approveHomesStaffHandoff,
   HomesStaffAuthorizationError,
   redeemHomesStaffHandoff,
-  revokeHomesStaffAuthorizations,
   stageHomesStaffHandoff,
   verifyHomesStaffAuthorization,
 } from "../src/homes/homes-staff-authorization";
@@ -175,8 +174,19 @@ test("the shared staff verifier fails closed on every drift, for staff routes an
     assert.equal(await verifyHomesStaffAuthorization(db, { credential: granted.credential, session }), undefined, "admin session expired");
 
     granted = await grant(db, session);
-    assert.equal(await revokeHomesStaffAuthorizations(db, { tenantId: session.tenantId, participantId: session.participantId, now: new Date().toISOString() }), 3);
+    assert.equal(Number((await db.execute("UPDATE homes_staff_authorizations SET revoked_at = $1, credential_hash = NULL WHERE participant_id = $2 AND revoked_at IS NULL", [new Date().toISOString(), session.participantId])).changes), 3);
     assert.equal(await verifyHomesStaffAuthorization(db, { credential: granted.credential, session }), undefined, "revoked");
+
+    // The Homes participant must still be linked to the approving canonical user.
+    granted = await grant(db, session);
+    await db.execute("UPDATE homes_participants SET user_id = NULL WHERE id = $1", [session.participantId]);
+    assert.equal(await verifyHomesStaffAuthorization(db, { credential: granted.credential, session }), undefined, "participant unlinked");
+    await assert.rejects(() => requireRewardStaff(db, rewardScope(session, granted.authorizationId), false), /Current authorised staff access/);
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2", [staffUser.id, session.participantId]);
+    assert.ok(await verifyHomesStaffAuthorization(db, { credential: granted.credential, session }), "relinked");
+    await db.execute("UPDATE users SET identity_state = 'suspended' WHERE id = $1", [staffUser.id]);
+    assert.equal(await verifyHomesStaffAuthorization(db, { credential: granted.credential, session }), undefined, "canonical user no longer active");
+    await db.execute("UPDATE users SET identity_state = 'active' WHERE id = $1", [staffUser.id]);
 
     granted = await grant(db, session);
     await db.execute("UPDATE homes_mobile_sessions SET revoked_at = $1 WHERE id = $2", [new Date().toISOString(), session.sessionId]);

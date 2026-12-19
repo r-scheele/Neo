@@ -677,6 +677,25 @@ async function loadHomesMobileSession(db: AppDatabase, input: { tenantId: string
 
 // Shared profile data comes only through the participant's canonical link, never by
 // matching a phone. An unlinked (legacy or excluded) participant stays domain-only.
+/**
+ * Writes shared profile fields through the participant's current canonical link only. The
+ * guard is re-read inside the write, so a session resolved before an erasure, unlink or
+ * relink committed changes nothing. Returns whether the canonical user was updated.
+ */
+export async function updateHomesLinkedProfile(
+  db: AppDatabase,
+  session: Pick<HomesMobileSession, "userId" | "participantId" | "tenantId">,
+  input: { name: string | null; location: string | null; now: string },
+): Promise<boolean> {
+  if (!session.userId) return false;
+  const updated = await db.execute(
+    `UPDATE users SET name = $1, default_location = $2, updated_at = $3
+     WHERE id = $4 AND identity_state = 'active' AND id = (SELECT user_id FROM homes_participants WHERE id = $5 AND tenant_id = $6 AND erased_at IS NULL)`,
+    [input.name, input.location, input.now, session.userId, session.participantId, session.tenantId],
+  );
+  return Number(updated.changes) === 1;
+}
+
 async function linkedPlatformUser(db: AppDatabase, tenantId: string, participantId: string): Promise<PlatformUserRow | undefined> {
   return await db.queryOne<PlatformUserRow>(
     `SELECT u.id, u.name, u.email, u.roles_json, u.default_location FROM homes_participants p

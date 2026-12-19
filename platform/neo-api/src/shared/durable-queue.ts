@@ -358,7 +358,11 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
   const now = input.now ?? new Date().toISOString();
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
-      `UPDATE outbox_commands SET status = 'completed', provider_reference = COALESCE($1, provider_reference), response_json = $2,
+      // A send still settling when its participant was erased keeps the erased row empty: the raw
+      // provider response and reference can carry the recipient's number.
+      `UPDATE outbox_commands SET status = 'completed',
+       provider_reference = CASE WHEN privacy_erased_at IS NULL THEN COALESCE($1, provider_reference) ELSE NULL END,
+       response_json = CASE WHEN privacy_erased_at IS NULL THEN $2 ELSE NULL END,
        reconciliation_status = CASE WHEN reconciliation_status = 'pending' THEN 'succeeded' ELSE reconciliation_status END,
        completed_at = $3, lease_owner = NULL, lease_expires_at = NULL, updated_at = $4
        WHERE id = $5 AND status IN ('processing', 'reconciling')`,
@@ -744,7 +748,8 @@ export async function resolveOutboxReconciliation(
   return await db.transaction(async (transaction) => {
     const changed = input.outcome === "succeeded"
       ? await transaction.execute(
-        `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded', provider_reference = $1,
+        `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded',
+         provider_reference = CASE WHEN privacy_erased_at IS NULL THEN $1 ELSE NULL END,
          error_type = NULL, error_message = $2, completed_at = $3, updated_at = $4 WHERE id = $5
            AND (status = 'reconciling' OR ($6 AND status = 'dead_letter'))`,
         [providerReference, note, now, now, id, lateMessageDelivery],

@@ -117,9 +117,11 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     await transaction.execute("UPDATE homes_listings SET conversation_identity = $1 WHERE tenant_id = $2 AND owner_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
     await transaction.execute("UPDATE homes_search_subscriptions SET conversation_identity = $1 WHERE tenant_id = $2 AND participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
     await transaction.execute("UPDATE homes_match_alerts SET conversation_identity = $1 WHERE tenant_id = $2 AND recipient_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
+    // Erase and unlink first, redact history while the row still proves which number is being
+    // redacted, then replace the number. All three commit together or not at all.
     await transaction.execute(
-      "UPDATE homes_participants SET canonical_phone = $1, user_id = NULL, erased_at = $2, updated_at = $2 WHERE id = $3",
-      [homesErasureMarker(participant.id), now, participant.id],
+      "UPDATE homes_participants SET user_id = NULL, erased_at = $1, updated_at = $1 WHERE id = $2",
+      [now, participant.id],
     );
     const redacted = canonicalParticipantPhoneKeyOf(participant.canonical_phone)
       ? (await transaction.queryOne<{ counts: Record<string, number> | string }>(
@@ -127,6 +129,10 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
         [input.tenantId, participant.id, participant.canonical_phone, authorityReference(input.authority)],
       ))?.counts
       : undefined;
+    await transaction.execute(
+      "UPDATE homes_participants SET canonical_phone = $1, updated_at = $2 WHERE id = $3",
+      [homesErasureMarker(participant.id), now, participant.id],
+    );
     await insertAuditLogAsync(transaction, {
       actor: { actorType: "system", actorId: input.actorId.startsWith("participant:") || input.actorId === "privacy-fulfilment" ? input.actorId : "homes-privacy" },
       action: "homes.privacy_deleted",
@@ -198,8 +204,19 @@ async function revokeHomesAccess(
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND (
        aggregate_id = ANY($3::text[])
        OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
-         SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5)))`,
-    [now, tenantId, keys, digits, key],
+         SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5))
+       -- Homes notifications are filed under their match or search, not the conversation key: any
+       -- that names the participant or carries the number, and every undelivered introduction
+       -- that would disclose either side of one of the participant's introductions.
+       OR (command_type = 'domain_notification' AND (
+         canonical_payload_json::jsonb ->> 'recipientParticipantId' = $6
+         OR canonical_payload_json::jsonb ->> 'seekerParticipantId' = $6
+         OR canonical_payload_json::jsonb ->> 'listerParticipantId' = $6
+         OR (strpos(canonical_payload_json, $4) > 0 AND homes_privacy_redact_text(canonical_payload_json, $4) <> canonical_payload_json)
+         OR (status IN ('pending', 'retry', 'processing', 'reconciling') AND canonical_payload_json::jsonb ->> 'kind' = 'introduction'
+           AND canonical_payload_json::jsonb ->> 'introductionId' IN (
+             SELECT id FROM homes_introductions WHERE tenant_id = $2 AND $6 IN (seeker_participant_id, lister_participant_id))))))`,
+    [now, tenantId, keys, digits, key, participantId],
   );
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
   counts.inboxEvents = await count(
@@ -209,6 +226,22 @@ async function revokeHomesAccess(
        error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,
     [now, tenantId, keys, digits],
+  );
+  // Reviewed WhatsApp and app actions keep their outcome, not the number: the actor, the
+  // conversation session, the payload and the shown summary all name the participant.
+  counts.confirmations = await count(
+    `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', displayed_summary = 'Homes personal data deleted',
+       actor_id = 'deleted:' || id, session_id = 'deleted:' || id, result_json = NULL, confirmation_event_id = NULL,
+       idempotency_key = CASE WHEN homes_privacy_redact_text(idempotency_key, $3) <> idempotency_key THEN 'deleted:' || id ELSE idempotency_key END,
+       status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END, updated_at = $1
+     WHERE tenant_id = $2 AND domain = 'homes' AND actor_id NOT LIKE 'deleted:%' AND (
+       actor_id IN ($4, $5, 'participant:' || $5)
+       OR (strpos(actor_id, $3) > 0 AND homes_privacy_redact_text(actor_id, $3) <> actor_id)
+       OR (strpos(session_id, $3) > 0 AND homes_privacy_redact_text(session_id, $3) <> session_id)
+       OR (strpos(canonical_payload_json, $3) > 0 AND homes_privacy_redact_text(canonical_payload_json, $3) <> canonical_payload_json)
+       OR (strpos(displayed_summary, $3) > 0 AND homes_privacy_redact_text(displayed_summary, $3) <> displayed_summary)
+       OR (strpos(COALESCE(result_json, ''), $3) > 0 AND homes_privacy_redact_text(result_json, $3) <> result_json))`,
+    [now, tenantId, digits, phone, participantId],
   );
   counts.sessions = await count("DELETE FROM homes_mobile_sessions WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   counts.challenges = await count(
@@ -224,6 +257,12 @@ async function revokeHomesAccess(
     `UPDATE homes_inspection_applications SET display_name = '[erased]', experience = '[erased]', review_reference = NULL, updated_at = $1
      WHERE tenant_id = $2 AND participant_id = $3 AND display_name <> '[erased]'`,
     [now, tenantId, participantId],
+  );
+  // As a requester the participant's own free text can carry the number; the request stays for the agent.
+  counts.inspectionRequests = await count(
+    `UPDATE homes_inspection_requests SET note = homes_privacy_redact_text(note, $3), scope = homes_privacy_redact_text(scope, $3), updated_at = $1
+     WHERE tenant_id = $2 AND requester_participant_id = $4 AND (strpos(COALESCE(note, ''), $3) > 0 OR strpos(scope, $3) > 0)`,
+    [now, tenantId, digits, participantId],
   );
   await db.execute("DELETE FROM homes_inspection_provider_preferences WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   // Bank events reference their destinations, so a destination stays as a cleared, unusable row.

@@ -6,7 +6,6 @@ import { createHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import {
   canonicalEntryFromVerifiedRoute,
-  canonicalOwnerFromChatSession,
   canonicalOwnerFromHomesSession,
   canonicalParticipantPhoneKeyOf,
   resolveCanonicalParticipant,
@@ -61,18 +60,10 @@ test("verified concurrent first contact converges and stored owner resolution do
     await primary.execute("UPDATE homes_mobile_sessions SET route_id = 'different-homes-route' WHERE id = $1", [sessionId]);
     assert.equal(await resolveCanonicalParticipant(primary, bound), undefined);
     await primary.execute("UPDATE homes_mobile_sessions SET route_id = 'homes-route' WHERE id = $1", [sessionId]);
-    assert.equal(await canonicalOwnerFromChatSession(primary, { chatSessionId: sessionId, route: homes }), undefined);
     assert.equal((await primary.query("SELECT id FROM users")).length, 1);
     assert.equal((await primary.query("SELECT id FROM homes_participants")).length, 1);
-    // A Commerce chat resumes only through its stored user.
-    await primary.execute(`INSERT INTO chat_sessions (id, channel, user_id, phone_number, role_context, state, started_at, last_message_at, conversation_identity, platform_conversation_id, state_version, state_schema_version, automation_status)
-      VALUES ('chat-1', 'whatsapp', $1, $2, 'buyer', 'new', $3, $3, 'chat-1', 'chat-1', 0, 1, 'active')`, [mobile.userId, phone, new Date().toISOString()]);
-    const chatOwner = await canonicalOwnerFromChatSession(primary, { chatSessionId: "chat-1", route: commerce });
-    assert.equal((await resolveCanonicalParticipant(primary, chatOwner!))?.userId, mobile.userId);
-
     await primary.execute("UPDATE users SET identity_state = 'suspended' WHERE id = $1", [mobile.userId]);
     assert.equal(await resolveCanonicalParticipant(peer, bound), undefined);
-    assert.equal(await resolveCanonicalParticipant(peer, chatOwner!), undefined);
     assert.equal(await resolveCanonicalParticipant(peer, entry(commerce, phone)), undefined);
 
     await insertFixtureUser(primary, "legacy-alias", "08000000203");

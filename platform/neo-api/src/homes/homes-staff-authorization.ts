@@ -14,7 +14,8 @@ import type { HomesStaffRole } from "./homes-mobile-auth";
  * with a verifier only that client holds. The resulting short-lived credential travels in
  * `X-Neo-Homes-Staff-Proof` (native) or the path-scoped `homes_staff_proof` cookie (web).
  * Every staff check re-verifies the live admin session, the current Homes link, tenant,
- * route, session and role. Erasure and revocation set `revoked_at`.
+ * route, session and role. Erasure deletes the participant's authorization rows; a
+ * `revoked_at` or a lapsed admin session, Homes session or link also ends one.
  */
 export const HOMES_STAFF_PROOF_HEADER = "x-neo-homes-staff-proof";
 export const HOMES_STAFF_PROOF_COOKIE = "homes_staff_proof";
@@ -144,15 +145,6 @@ export async function verifyHomesStaffAuthorization(
   const user = await db.queryOne<{ roles_json: string }>("SELECT roles_json FROM users WHERE id = $1 AND identity_state = 'active'", [row.user_id]);
   const staffRole = user ? staffRoleFromRoles(user.roles_json) : undefined;
   return staffRole ? { authorizationId: row.id, userId: row.user_id, staffRole, expiresAt: row.expires_at } : undefined;
-}
-
-/** Revokes every staff authorization for a participant (erasure, sign-out of staff). */
-export async function revokeHomesStaffAuthorizations(db: AppDatabase, input: { tenantId: string; participantId: string; now: string }): Promise<number> {
-  const result = await db.execute(
-    "UPDATE homes_staff_authorizations SET revoked_at = $1, credential_hash = NULL WHERE tenant_id = $2 AND participant_id = $3 AND revoked_at IS NULL",
-    [input.now, input.tenantId, input.participantId],
-  );
-  return Number(result.changes);
 }
 
 function sameSession(row: AuthorizationRow, session: HomesSessionScope): boolean {

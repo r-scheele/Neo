@@ -96,9 +96,18 @@ WHERE request.id = proof.request_id AND proof.proofs = 1 AND COALESCE(proof.rout
 RESET enable_nestloop;
 
 -- Restricted Homes erasure redaction. The triggers stay enabled. An UPDATE passes only inside
--- homes_privacy_redact_participant_history, for an erased participant with a stored deletion
--- request, on a row attributable to that participant, and only as the deterministic
--- replacement of the approved fields. Ordinary UPDATE and DELETE keep failing.
+-- homes_privacy_redact_participant_history, inside the erasure transaction: the participant is
+-- already erased and unlinked but still holds the number being redacted (the marker replaces it
+-- right after), the deletion request belongs to that participant or that number, the row is
+-- attributable to that participant, and the change is the deterministic replacement of the
+-- approved fields. Ordinary UPDATE and DELETE keep failing, and once the marker is in place no
+-- scope can name the number again.
+--
+-- Role model: the application connects as the single role that owns this schema, so a REVOKE
+-- cannot keep it from calling the routine (the owner always may) and the routine is
+-- deliberately not SECURITY DEFINER. The REVOKE below only keeps other roles out. What makes a
+-- call outside erasure harmless is the state check above, not a grant: before erasure the
+-- participant is not erased, and after it the number is gone, so every UPDATE is refused.
 CREATE FUNCTION homes_privacy_redact_text(value TEXT, phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT regexp_replace(value, '(?<![0-9])(\+?234|0)' || phone_digits || '(?![0-9])', '[erased]', 'g');
@@ -132,13 +141,16 @@ BEGIN
   request_ref := split_part(scope, '|', 4);
   marker := 'deleted:participant:' || scope_participant;
   IF digits !~ '^[789][0-9]{9}$' OR old_row ->> 'tenant_id' IS DISTINCT FROM scope_tenant THEN RETURN FALSE; END IF;
+  -- The digits must be the erased participant's own number, read from its row.
   IF NOT EXISTS (SELECT 1 FROM homes_participants WHERE id = scope_participant AND tenant_id = scope_tenant
-      AND erased_at IS NOT NULL AND canonical_phone = marker AND user_id IS NULL) THEN RETURN FALSE; END IF;
+      AND erased_at IS NOT NULL AND user_id IS NULL
+      AND right(canonical_participant_phone_key(canonical_phone), 10) = digits) THEN RETURN FALSE; END IF;
   IF NOT (
     (request_ref LIKE 'homes:%' AND EXISTS (SELECT 1 FROM homes_privacy_requests WHERE id = substr(request_ref, 7)
       AND tenant_id = scope_tenant AND participant_id = scope_participant AND request_type = 'homes_information_deletion'))
     OR (request_ref LIKE 'canonical:%' AND EXISTS (SELECT 1 FROM privacy_requests WHERE id = substr(request_ref, 11)
-      AND request_type = 'deletion' AND status <> 'rejected'))
+      AND request_type = 'deletion' AND status <> 'rejected'
+      AND right(canonical_participant_phone_key(phone_number), 10) = digits))
   ) THEN RETURN FALSE; END IF;
 
   IF target = 'homes_listing_events' THEN
@@ -228,8 +240,9 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- The single routine that redacts immutable Homes history. The caller holds the canonical
--- participant lock and has already pseudonymised and unlinked the participant in the same
--- transaction. The scope is transaction-local and cleared before the routine returns.
+-- participant lock and has already marked the participant erased and unlinked in the same
+-- transaction; it replaces the number with the marker right after this returns. The scope is
+-- transaction-local and cleared before the routine returns.
 CREATE FUNCTION homes_privacy_redact_participant_history(p_tenant TEXT, p_participant TEXT, p_phone TEXT, p_request_ref TEXT)
 RETURNS JSONB LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 DECLARE

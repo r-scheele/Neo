@@ -16,7 +16,7 @@ declare const verifiedCanonicalContext: unique symbol;
 const issuedCanonicalContexts = new WeakSet<object>();
 
 type CanonicalDomain = "commerce" | "homes";
-type StoredOwnerBinding = { kind: "homes_mobile_session" | "chat_session"; id: string };
+type StoredOwnerBinding = { kind: "homes_mobile_session"; id: string };
 
 export type CanonicalParticipantContext = {
   readonly [verifiedCanonicalContext]: true;
@@ -83,23 +83,6 @@ export async function canonicalOwnerFromHomesSession(
   return canonicalContext({
     tenantId: row.tenant_id, routeId: row.route_id, domain: "homes", phoneNumber: row.canonical_phone,
     claim: { kind: "stored_owner", binding: { kind: "homes_mobile_session", id: input.sessionId } },
-  });
-}
-
-/** Resume a Commerce chat from its stored session row and the verified route. Resolve-only. */
-export async function canonicalOwnerFromChatSession(
-  db: AppDatabase,
-  input: { chatSessionId: string; route: { routeId: string; tenantId: string; domain: string } },
-): Promise<CanonicalParticipantContext | undefined> {
-  if (input.route.domain !== "commerce") return undefined;
-  const row = await db.queryOne<{ phone_number: string; user_id: string | null }>(
-    "SELECT phone_number, user_id FROM chat_sessions WHERE id = $1",
-    [input.chatSessionId],
-  );
-  if (!row?.user_id) return undefined;
-  return canonicalContext({
-    tenantId: input.route.tenantId, routeId: input.route.routeId, domain: "commerce", phoneNumber: row.phone_number,
-    claim: { kind: "stored_owner", binding: { kind: "chat_session", id: input.chatSessionId } },
   });
 }
 
@@ -220,26 +203,17 @@ async function loadStoredOwner(
   binding: StoredOwnerBinding,
   input: CanonicalParticipantContext,
 ): Promise<{ userId: string; participantId?: string } | undefined> {
-  if (binding.kind === "homes_mobile_session") {
-    if (input.domain !== "homes") return undefined;
-    const row = await db.queryOne<{ tenant_id: string; route_id: string; participant_id: string; user_id: string | null; phone: string | null }>(
-      `SELECT s.tenant_id, s.route_id, s.participant_id, p.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone
-       FROM homes_mobile_sessions s JOIN homes_participants p ON p.id = s.participant_id AND p.tenant_id = s.tenant_id
-         AND p.canonical_phone = s.canonical_phone
-       WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2`,
-      [binding.id, new Date().toISOString()],
-    );
-    if (!row?.user_id || row.tenant_id !== input.tenantId || row.route_id !== input.routeId) return undefined;
-    if (row.phone !== await canonicalParticipantPhoneKey(db, input.phoneNumber)) return undefined;
-    return { userId: row.user_id, participantId: row.participant_id };
-  }
-  if (input.domain !== "commerce") return undefined;
-  const chat = await db.queryOne<{ user_id: string | null; phone: string | null }>(
-    "SELECT user_id, canonical_participant_phone_key(phone_number) AS phone FROM chat_sessions WHERE id = $1",
-    [binding.id],
+  if (binding.kind !== "homes_mobile_session" || input.domain !== "homes") return undefined;
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; participant_id: string; user_id: string | null; phone: string | null }>(
+    `SELECT s.tenant_id, s.route_id, s.participant_id, p.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone
+     FROM homes_mobile_sessions s JOIN homes_participants p ON p.id = s.participant_id AND p.tenant_id = s.tenant_id
+       AND p.canonical_phone = s.canonical_phone
+     WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2`,
+    [binding.id, new Date().toISOString()],
   );
-  if (!chat?.user_id || chat.phone !== await canonicalParticipantPhoneKey(db, input.phoneNumber)) return undefined;
-  return { userId: chat.user_id };
+  if (!row?.user_id || row.tenant_id !== input.tenantId || row.route_id !== input.routeId) return undefined;
+  if (row.phone !== await canonicalParticipantPhoneKey(db, input.phoneNumber)) return undefined;
+  return { userId: row.user_id, participantId: row.participant_id };
 }
 
 /**

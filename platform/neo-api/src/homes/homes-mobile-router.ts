@@ -19,6 +19,7 @@ import {
   HOMES_MOBILE_DEFAULT_TENANT_ID,
   resolveHomesMobileSession,
   revokeHomesMobileSession,
+  updateHomesLinkedProfile,
   verifyHomesMobileChallengeAndCreateSession,
   type HomesMobileAuthErrorCode,
   type HomesMobileSession,
@@ -405,13 +406,9 @@ async function handleProfileUpdate(ctx: HomesMobileRouteContext): Promise<void> 
 
   // Shared profile data is written only through the participant's canonical link. A legacy
   // unlinked participant stays domain-only and creates no Commerce user here.
-  if (!session.userId) throw new HomesMobileRequestError(409, "profile_link_required", "Your profile cannot be updated until this Homes account is linked to your Neo account.");
-  const updated = await ctx.db.execute(
-    `UPDATE users SET name = $1, default_location = $2, updated_at = $3
-     WHERE id = $4 AND identity_state = 'active' AND id = (SELECT user_id FROM homes_participants WHERE id = $5 AND tenant_id = $6 AND erased_at IS NULL)`,
-    [fullName || null, location || null, now, session.userId, session.participantId, session.tenantId],
-  );
-  if (Number(updated.changes) !== 1) throw new HomesMobileRequestError(409, "profile_link_required", "Your profile cannot be updated until this Homes account is linked to your Neo account.");
+  if (!await updateHomesLinkedProfile(ctx.db, session, { name: fullName || null, location: location || null, now })) {
+    throw new HomesMobileRequestError(409, "profile_link_required", "Your profile cannot be updated until this Homes account is linked to your Neo account.");
+  }
 
   const updatedSession = { ...session, displayName: fullName || null, location };
   const overview = await buildHomesParticipantOverview(ctx.db, { participantId: session.participantId });

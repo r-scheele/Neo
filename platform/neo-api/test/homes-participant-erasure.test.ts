@@ -6,14 +6,14 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
-import { hashChallengeCode, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
+import { hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { enqueueOutboxCommand, receiveInboxEvent, replayInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
+import { claimNextInboxEvent, claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, receiveInboxEvent, replayInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
@@ -63,8 +63,14 @@ async function startRuntime() {
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
     return confirmed.body.request as { id: string; status: string };
   };
+  const patch = async (path: string, token: string, body: unknown) => {
+    const response = await fetch(`${base}/api/homes/${path}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "x-roam-platform": "native" }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json().catch(() => ({})) as Record<string, any> };
+  };
   const close = async () => { server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); await db.close(); };
-  return { db, request, signIn, eraseOverHttp, close };
+  return { db, request, patch, signIn, eraseOverHttp, close };
 }
 
 /** Homes WhatsApp history for a number: participant, listing and search drafts with their immutable events. */
@@ -132,6 +138,123 @@ function memoryStorage(): UploadStorage {
   };
 }
 
+/**
+ * Everything else erasure must reach for one participant: reviewed WhatsApp confirmations, queued
+ * and delivered Homes notifications, an identity check, a bank destination, both inspection sides
+ * (the participant as requester with a free-text note, and as an agent with an application and a
+ * free-text offer), and a row in each protected event table that has no other seed here.
+ */
+async function seedErasureSubjects(db: AppDatabase, input: { participantId: string; phone: string; listingId: string; reviewerUserId: string }) {
+  const { participantId, phone, listingId } = input;
+  const now = new Date().toISOString();
+  const later = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+  const search = await db.queryOne<{ id: string; version: number }>("SELECT id, version FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2", [TENANT, participantId]);
+  const confirmation = (id: string, actionType: string, status: string, idempotencyKey: string) => db.execute(
+    `INSERT INTO platform_pending_confirmations (id, tenant_id, domain, action_type, action_contract_version, payload_schema_version, actor_id, subject_type, subject_id,
+       session_id, canonical_payload_json, payload_digest, displayed_summary, status, expires_at, idempotency_key, result_json, created_at, updated_at)
+     VALUES ($1, $2, 'homes', $3, 'v1', 'v1', $4, 'listing', $5, $6, $7, 'digest', $8, $9, $10, $11, $12, $13, $13)`,
+    [id, TENANT, actionType, phone, listingId, `${ROUTE}:${phone}`, JSON.stringify({ phoneNumber: phone }), `Share ${phone} with the lister`, status, later, idempotencyKey,
+      status === "completed" ? JSON.stringify({ contact: phone }) : null, now],
+  );
+  await confirmation("confirm-publish", "publish_listing", "completed", `publish:${listingId}`);
+  await confirmation("confirm-consent", "consent_introduction", "awaiting_confirmation", `consent:${ROUTE}:${phone}`);
+  const alert = await enqueueOutboxCommand(db, {
+    tenantId: TENANT, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+    aggregateType: "homes_subscription", aggregateId: search!.id, payload: { kind: "match_alert", alertId: "alert-x", matchId: "match-x", routeId: ROUTE,
+      channelAddress: { businessAccountId: "waba", phoneNumberId: "phone", routeId: ROUTE }, toPhoneNumber: phone },
+    idempotencyKey: "erasure-alert", orderingSequence: 0, provider: "meta",
+  });
+  const delivered = await enqueueOutboxCommand(db, {
+    tenantId: TENANT, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+    aggregateType: "homes_listing", aggregateId: listingId, payload: { kind: "rental_cost_change", listingId, listingVersion: 1, recipientParticipantId: participantId, routeId: ROUTE,
+      channelAddress: { businessAccountId: "waba", phoneNumberId: "phone", routeId: ROUTE }, toPhoneNumber: phone },
+    idempotencyKey: "erasure-cost-change", orderingSequence: 0, provider: "meta",
+  });
+  await db.execute("UPDATE outbox_commands SET status = 'completed', provider_reference = 'wamid.cost', response_json = $1 WHERE id = $2",
+    [JSON.stringify({ contacts: [{ wa_id: phone.slice(1) }] }), delivered.command.id]);
+  await db.execute(
+    `INSERT INTO homes_identity_checks (id, tenant_id, participant_id, level, status, method, evidence_reference, review_note, created_at, updated_at)
+     VALUES ('identity-x', $1, $2, 'document_reviewed', 'verified', 'staff_review', $3, $4, $5, $5)`,
+    [TENANT, participantId, `nin-scan:${phone}`, `Called ${phone} to confirm`, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_payment_destinations (id, tenant_id, participant_id, bank_code, bank_name, account_number_encrypted, account_last4, account_name, status, created_at, updated_at)
+     VALUES ('bank-x', $1, $2, '058', 'GTBank', 'enc:v1:0123456789', '6789', 'Erasure Agent', 'sandbox_confirmed', $3, $3)`,
+    [TENANT, participantId, now],
+  );
+  await db.execute(
+    "INSERT INTO homes_inspection_applications (id, tenant_id, participant_id, display_name, experience, status, created_at, updated_at) VALUES ('application-x', $1, $2, 'Erasure Agent', $3, 'approved', $4, $4)",
+    [TENANT, participantId, `Five years; reach me on ${phone}`, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_agents (id, tenant_id, participant_id, display_name, status, city, service_area, services, inspection_fee_minor_units, currency, fee_cadence,
+       cancellation_window_hours, scope_summary, approval_reference, approved_at, approval_expires_at, created_at, updated_at)
+     VALUES ('agent-x', $1, $2, 'Erasure Agent', 'active', 'Abuja', 'Gwarinpa', '["walkthrough"]', 500000, 'NGN', 'per_inspection', 24, 'Walkthrough', 'approval-x', $3, $4, $3, $3)`,
+    [TENANT, participantId, now, later],
+  );
+  await db.execute(
+    "INSERT INTO homes_inspection_agent_slots (id, tenant_id, agent_id, starts_at, ends_at, status, created_at, updated_at) VALUES ('slot-x', $1, 'agent-x', $2, $3, 'open', $4, $4)",
+    [TENANT, later, new Date(Date.parse(later) + 3600000).toISOString(), now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_requests (id, tenant_id, listing_id, listing_version, requester_participant_id, status, scope, note, source_event_id, created_at, updated_at)
+     VALUES ('inspection-x', $1, $2, 1, $3, 'pending_assignment', 'Full walkthrough', $4, 'inspection-x', $5, $5)`,
+    [TENANT, listingId, participantId, `Gate code with security; call ${phone}`, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_offers (id, tenant_id, request_id, agent_id, version, status, fee_minor_units, includes, slot_id, report_due_at, expense_minor_units,
+       expense_description, cancellation_window_hours, cancellation_fee_minor_units, refund_terms, expires_at, created_at)
+     VALUES ('offer-x', $1, 'inspection-x', 'agent-x', 1, 'submitted', 500000, $2, 'slot-x', $3, 0, $4, 24, 0, $5, $3, $6)`,
+    [TENANT, `Walkthrough and photos; WhatsApp ${phone}`, later, `Transport, receipts to ${phone}`, `Refund on request via ${phone}`, now],
+  );
+  await db.execute(
+    "INSERT INTO homes_access_products (id, tenant_id, code, version, duration_hours, benefits_json, status, created_at, updated_at) VALUES ('product-x', $1, 'urgency', 1, 24, '{}', 'active', $2, $2)",
+    [TENANT, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_access_grants (id, tenant_id, participant_id, product_id, product_version, benefits_json, source, status, review_digest, created_at, updated_at)
+     VALUES ('grant-x', $1, $2, 'product-x', 1, '{}', 'operations', 'active', 'digest', $3, $3)`,
+    [TENANT, participantId, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_access_events (id, tenant_id, grant_id, participant_id, actor_id, event_type, grant_version, source_event_id, trace_id, metadata_json, created_at)
+     VALUES ('access-event-x', $1, 'grant-x', $2, $3, 'grant_activated', 1, 'access-x', $4, $5, $6)`,
+    [TENANT, participantId, phone, `trace:${phone}`, JSON.stringify({ contact: phone }), now],
+  );
+  await db.execute(
+    "INSERT INTO homes_journey_events (id, tenant_id, participant_id, subject_id, actor_id, event_type, source_event_id, metadata_json, created_at) VALUES ('journey-event-x', $1, $2, $3, $4, 'journey_started', 'journey-x', $5, $6)",
+    [TENANT, participantId, listingId, phone, JSON.stringify({ contact: phone }), now],
+  );
+  await db.execute(
+    `INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status,
+       eligibility_digest, reason_json, annual_total_minor_units, created_at, updated_at)
+     VALUES ('match-x', $1, $2, 1, $3, $4, $5, $5, 'eligible', 'digest', '[]', 0, $6, $6)`,
+    [TENANT, listingId, search!.id, search!.version, participantId, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_connection_events (id, tenant_id, subject_type, subject_id, actor_id, event_type, source_event_id, trace_id, metadata_json, created_at)
+     VALUES ('connection-event-x', $1, 'match', 'match-x', $2, 'interest_expressed', 'connection-x', $3, $4, $5)`,
+    [TENANT, phone, `trace:${phone}`, JSON.stringify({ contact: phone }), now],
+  );
+  return { alert: alert.command.id, delivered: delivered.command.id };
+}
+
+/** Ordinary writes to one seeded row of every protected Homes history table still fail. */
+async function assertProtectedTablesRefuseWrites(db: AppDatabase, participantId: string, listingId: string) {
+  const rows: [string, string, string][] = [
+    ["homes_listing_events", "actor_id", (await db.queryOne<{ id: string }>("SELECT id FROM homes_listing_events WHERE listing_id = $1 LIMIT 1", [listingId]))!.id],
+    ["homes_search_events", "actor_id", (await db.queryOne<{ id: string }>("SELECT id FROM homes_search_events WHERE participant_id = $1 LIMIT 1", [participantId]))!.id],
+    ["homes_connection_events", "actor_id", "connection-event-x"],
+    ["homes_access_events", "actor_id", "access-event-x"],
+    ["homes_journey_events", "actor_id", "journey-event-x"],
+    ["homes_inspection_offers", "includes", "offer-x"],
+  ];
+  for (const [table, column, id] of rows) {
+    await assert.rejects(() => db.execute(`UPDATE ${table} SET ${column} = 'tampered' WHERE id = $1`, [id]), /immutable|cannot be deleted/, `${table} UPDATE`);
+    await assert.rejects(() => db.execute(`DELETE FROM ${table} WHERE id = $1`, [id]), /immutable|cannot be deleted/, `${table} DELETE`);
+  }
+}
+
 test("mobile erasure removes every credential and queued effect, redacts immutable history and the old token gets 401", async () => {
   const runtime = await startRuntime();
   const { db } = runtime;
@@ -166,9 +289,13 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
     const outstanding = await insertPendingChallenge(db, phone);
     const sessionEvents = await db.query("SELECT id FROM homes_mobile_session_events WHERE participant_id = $1", [session.participantId]);
     assert.ok(sessionEvents.length > 0);
+    const subjects = await seedErasureSubjects(db, { participantId: session.participantId, phone, listingId: before.listing.id, reviewerUserId: controlUser.id });
+    await assertProtectedTablesRefuseWrites(db, session.participantId, before.listing.id);
 
     const exposed = await rowsContaining(db, digits, OTHER_TENANT);
-    for (const table of ["homes_participants", "homes_listings", "homes_search_subscriptions", "homes_listing_events", "homes_search_events", "homes_mobile_sessions", "homes_mobile_auth_challenges", "inbox_events", "outbox_commands", "homes_approved_testers", "users"]) {
+    for (const table of ["homes_participants", "homes_listings", "homes_search_subscriptions", "homes_listing_events", "homes_search_events", "homes_mobile_sessions", "homes_mobile_auth_challenges", "inbox_events", "outbox_commands", "homes_approved_testers", "users",
+      "platform_pending_confirmations", "homes_identity_checks", "homes_inspection_applications", "homes_inspection_requests", "homes_inspection_offers",
+      "homes_access_events", "homes_journey_events", "homes_connection_events"]) {
       assert.ok(exposed[table], `${table} should hold the number before erasure`);
     }
     const completed = await runtime.eraseOverHttp(token, "a");
@@ -201,6 +328,32 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
     await assert.rejects(() => replayInboxEvent(db, queue.dead, { actorType: "admin", actorId: "ops" }), /no longer available/);
     await assert.rejects(() => replayOutboxCommand(db, queue.deadReply, { actorType: "admin", actorId: "ops" }), /no longer available/);
 
+    // Notifications filed under the search or listing, not the conversation, are cancelled or scrubbed too.
+    assert.deepEqual(await db.query("SELECT id, status, canonical_payload_json, response_json, provider_reference, privacy_erased_at IS NOT NULL AS erased FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY status", [[subjects.alert, subjects.delivered]]), [
+      { id: subjects.alert, status: "cancelled", canonical_payload_json: "{}", response_json: null, provider_reference: null, erased: true },
+      { id: subjects.delivered, status: "completed", canonical_payload_json: "{}", response_json: null, provider_reference: null, erased: true },
+    ]);
+    // Reviewed actions keep their outcome but no longer name the participant; an open one cannot run.
+    assert.deepEqual(await db.query("SELECT id, actor_id, session_id, idempotency_key, status, canonical_payload_json, result_json FROM platform_pending_confirmations WHERE id IN ('confirm-publish', 'confirm-consent') ORDER BY id"), [
+      { id: "confirm-consent", actor_id: "deleted:confirm-consent", session_id: "deleted:confirm-consent", idempotency_key: "deleted:confirm-consent", status: "invalidated", canonical_payload_json: "{}", result_json: null },
+      { id: "confirm-publish", actor_id: "deleted:confirm-publish", session_id: "deleted:confirm-publish", idempotency_key: `publish:${before.listing.id}`, status: "completed", canonical_payload_json: "{}", result_json: null },
+    ]);
+    // Identity evidence is gone and no unredacted bank destination remains.
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_identity_checks WHERE participant_id = $1", [session.participantId]))?.count), 0);
+    assert.deepEqual(await db.queryOne("SELECT bank_code, bank_name, account_number_encrypted, account_last4, account_name, status FROM homes_inspection_payment_destinations WHERE id = 'bank-x'"),
+      { bank_code: "", bank_name: "", account_number_encrypted: "", account_last4: "0000", account_name: "", status: "removed" });
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_inspection_payment_destinations WHERE participant_id = $1 AND (account_number_encrypted <> '' OR account_name <> '' OR bank_code <> '')", [session.participantId]))?.count), 0);
+    assert.deepEqual(await db.queryOne("SELECT display_name, experience FROM homes_inspection_applications WHERE id = 'application-x'"), { display_name: "[erased]", experience: "[erased]" });
+    assert.equal((await db.queryOne<{ note: string }>("SELECT note FROM homes_inspection_requests WHERE id = 'inspection-x'"))?.note, "Gate code with security; call [erased]");
+    assert.deepEqual(await db.queryOne("SELECT includes, expense_description, refund_terms FROM homes_inspection_offers WHERE id = 'offer-x'"),
+      { includes: "Walkthrough and photos; WhatsApp [erased]", expense_description: "Transport, receipts to [erased]", refund_terms: "Refund on request via [erased]" });
+    const marker = `deleted:participant:${session.participantId}`;
+    for (const table of ["homes_access_events", "homes_journey_events", "homes_connection_events"]) {
+      const row = await db.queryOne<{ actor_id: string; metadata_json: string }>(`SELECT actor_id, metadata_json FROM ${table} WHERE id LIKE '%-event-x'`);
+      assert.deepEqual([row?.actor_id, row?.metadata_json], [marker, JSON.stringify({ contact: "[erased]" })], table);
+    }
+    await assertProtectedTablesRefuseWrites(db, session.participantId, before.listing.id);
+
     // Nothing that belongs to the erased participant still carries the number. The canonical
     // Neo account is preserved by Homes-only erasure; the other tenant is the control.
     assert.deepEqual(await rowsContaining(db, digits, OTHER_TENANT), { users: 1 });
@@ -226,6 +379,42 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
   } finally { await runtime.close(); }
 });
 
+test("a send settling after erasure leaves no provider data on the erased rows and the inbox never hands them out", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073071";
+    const seeded = await seedWhatsAppHistory(db, phone);
+    const conversationKey = `${ROUTE}:${phone}`;
+    const inbound = await receiveInboxEvent(db, { tenantId: TENANT, domain: "homes", provider: "mock", eventType: "whatsapp_message", providerEventId: "wamid.inflight", conversationKey,
+      payload: { providerMessageId: "wamid.inflight", fromPhoneNumber: phone, channelRoute: { tenantId: TENANT, domain: "homes", routeId: ROUTE } } });
+    const inFlight = await enqueueOutboxCommand(db, { tenantId: TENANT, domain: "homes", commandType: "whatsapp_reply", aggregateType: "conversation", aggregateId: conversationKey,
+      payload: { to: phone, body: "hi" }, idempotencyKey: "inflight-1", orderingSequence: 1, provider: "mock" });
+    const ambiguous = await enqueueOutboxCommand(db, { tenantId: TENANT, domain: "homes", commandType: "whatsapp_reply", aggregateType: "conversation", aggregateId: conversationKey,
+      payload: { to: phone, body: "hi again" }, idempotencyKey: "inflight-2", orderingSequence: 2, provider: "mock" });
+    assert.equal((await claimNextOutboxCommand(db, "worker"))?.id, inFlight.command.id);
+    await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending' WHERE id = $1", [ambiguous.command.id]);
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: seeded.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-inflight", traceId: "erase-inflight",
+      authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
+
+    const response = { contacts: [{ wa_id: phone.slice(1) }] };
+    await assert.rejects(() => completeOutboxCommand(db, inFlight.command.id, { providerReference: "wamid.out", response }), /not claimable/);
+    const settled = await completeOutboxCommand(db, ambiguous.command.id, { providerReference: "wamid.out2", response });
+    assert.equal(settled.status, "completed");
+    assert.deepEqual(await db.query("SELECT status, response_json, provider_reference, privacy_erased_at IS NOT NULL AS erased FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY ordering_sequence", [[inFlight.command.id, ambiguous.command.id]]), [
+      { status: "cancelled", response_json: null, provider_reference: null, erased: true },
+      { status: "completed", response_json: null, provider_reference: null, erased: true },
+    ]);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands x WHERE x::text LIKE '%8000073071%'"))?.count), 0);
+
+    // An erased inbox row that is somehow claimable again (here: back to pending) is never handed out.
+    await db.execute("UPDATE inbox_events SET status = 'pending', next_attempt_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", [inbound.event.id]);
+    assert.equal((await db.queryOne<{ erased: boolean }>("SELECT privacy_erased_at IS NOT NULL AS erased FROM inbox_events WHERE id = $1", [inbound.event.id]))?.erased, true);
+    assert.equal(await claimNextInboxEvent(db, "worker"), undefined);
+  } finally { await runtime.close(); }
+});
+
 test("a forged erasure scope cannot rewrite a live participant's immutable history", async () => {
   const runtime = await startRuntime();
   const { db } = runtime;
@@ -242,6 +431,102 @@ test("a forged erasure scope cannot rewrite a live participant's immutable histo
       await transaction.execute("SELECT homes_privacy_redact_participant_history($1, $2, $3, $4)", [TENANT, seeded.participant.id, phone, `homes:${authority.requestId}`]);
     }));
     assert.deepEqual(await db.query("SELECT * FROM homes_listing_events WHERE listing_id = $1 ORDER BY id", [seeded.listing.id]), events);
+  } finally { await runtime.close(); }
+});
+
+test("the erasure scope binds to the erased participant's own number and deletion request", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073081";
+    const otherPhone = "+2348000073082";
+    const seeded = await seedWhatsAppHistory(db, phone);
+    const other = await seedWhatsAppHistory(db, otherPhone, TENANT, "b");
+    const participantId = seeded.participant.id;
+    const now = new Date().toISOString();
+    const otherSearch = await db.queryOne<{ id: string; version: number }>("SELECT id, version FROM homes_search_subscriptions WHERE participant_id = $1", [other.participant.id]);
+    // A match both sides share, with connection history written by the live counterpart.
+    await db.execute(
+      `INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status,
+         eligibility_digest, reason_json, annual_total_minor_units, created_at, updated_at)
+       VALUES ('match-shared', $1, $2, 1, $3, $4, $5, $6, 'interested', 'digest', '[]', 0, $7, $7)`,
+      [TENANT, seeded.listing.id, otherSearch!.id, otherSearch!.version, other.participant.id, participantId, now],
+    );
+    const connection = (id: string, actor: string) => db.execute(
+      `INSERT INTO homes_connection_events (id, tenant_id, subject_type, subject_id, actor_id, event_type, source_event_id, trace_id, metadata_json, created_at)
+       VALUES ($1, $2, 'match', 'match-shared', $3, 'interest_expressed', $1, $1, $4, $5)`,
+      [id, TENANT, actor, JSON.stringify({ contact: actor }), now],
+    );
+    await connection("connection-counterpart", otherPhone);
+    const owner = await createUser(db, { phoneNumber: phone, name: "Erased owner", roles: ["buyer"] });
+    const stranger = await createUser(db, { phoneNumber: "+2348000073089", name: "Stranger", roles: ["buyer"] });
+    const request = (id: string, userId: string, phoneNumber: string) => db.execute(
+      "INSERT INTO privacy_requests (id, user_id, phone_number, request_type, status, confirmation_code, requested_at) VALUES ($1, $2, $3, 'deletion', 'pending', $1, $4)",
+      [id, userId, phoneNumber, now],
+    );
+    await request("own-request", owner.id, phone);
+    await request("stranger-request", stranger.id, "+2348000073089");
+    const authority = await homesErasureAuthority(db, TENANT, participantId);
+    const marker = `deleted:participant:${participantId}`;
+    // Reproduces the state inside an erasure transaction (erased and unlinked, number not yet
+    // replaced), tries one write under a scope, then rolls everything back.
+    const attempt = (scope: string, sql: string, params: unknown[]) => db.transaction(async (transaction) => {
+      await transaction.execute("UPDATE homes_participants SET user_id = NULL, erased_at = $1 WHERE id = $2", [now, participantId]);
+      await transaction.execute("SELECT set_config('neo.homes_erasure_scope', $1, true)", [scope]);
+      await transaction.execute(sql, params);
+      throw new Error("rolled back");
+    });
+    const redactOwn = ["UPDATE homes_listing_events SET actor_id = $1 WHERE listing_id = $2 AND actor_id = $3", [marker, seeded.listing.id, phone]] as const;
+    await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073081|canonical:own-request`, redactOwn[0], [...redactOwn[1]]), /rolled back/, "own number and own request pass");
+    await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073081|canonical:stranger-request`, redactOwn[0], [...redactOwn[1]]), /immutable/, "another person's request");
+    await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073082|homes:${authority.requestId}`,
+      "UPDATE homes_connection_events SET actor_id = $1, metadata_json = $2 WHERE id = 'connection-counterpart'", [marker, JSON.stringify({ contact: "[erased]" })]), /immutable/, "the live counterpart's number");
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId, actorId: "privacy-fulfilment", sourceEventId: "scope", traceId: "scope", authority });
+    assert.equal((await db.queryOne<{ actor_id: string }>("SELECT actor_id FROM homes_connection_events WHERE id = 'connection-counterpart'"))?.actor_id, otherPhone);
+    // Once the marker replaces the number, no scope can name it again, not even through the routine.
+    await connection("connection-late", phone);
+    await assert.rejects(() => db.transaction(async (transaction) => {
+      await transaction.execute("SELECT set_config('neo.homes_erasure_scope', $1, true)", [`${TENANT}|${participantId}|8000073081|homes:${authority.requestId}`]);
+      await transaction.execute("UPDATE homes_connection_events SET actor_id = $1 WHERE id = 'connection-late'", [marker]);
+    }), /immutable/);
+    await assert.rejects(() => db.execute("SELECT homes_privacy_redact_participant_history($1, $2, $3, $4)", [TENANT, participantId, phone, `homes:${authority.requestId}`]), /immutable/);
+    assert.equal((await db.queryOne<{ actor_id: string }>("SELECT actor_id FROM homes_connection_events WHERE id = 'connection-late'"))?.actor_id, phone);
+  } finally { await runtime.close(); }
+});
+
+test("profile writes go only through the current canonical link, and an unlinked session gets 409 without creating a user", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073091";
+    const { token, session } = await runtime.signIn(phone);
+    const userId = session.userId!;
+    const now = () => new Date().toISOString();
+    const profile = async (id: string) => db.queryOne<{ name: string | null; default_location: string | null }>("SELECT name, default_location FROM users WHERE id = $1", [id]);
+    assert.equal(await updateHomesLinkedProfile(db, session, { name: "Linked Name", location: "Wuse", now: now() }), true);
+    assert.deepEqual(await profile(userId), { name: "Linked Name", default_location: "Wuse" });
+    // A session resolved before the participant was relinked writes nothing to either user.
+    const other = await createUser(db, { phoneNumber: "+2348000073098", name: "Other", roles: ["buyer"] });
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2", [other.id, session.participantId]);
+    assert.equal(await updateHomesLinkedProfile(db, session, { name: "Stale", location: null, now: now() }), false);
+    assert.deepEqual([await profile(userId), (await profile(other.id))?.name], [{ name: "Linked Name", default_location: "Wuse" }, "Other"]);
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2", [userId, session.participantId]);
+    // A session resolved before erasure committed cannot write to the preserved canonical account.
+    await runtime.eraseOverHttp(token, "profile");
+    assert.equal(await updateHomesLinkedProfile(db, session, { name: "After erasure", location: null, now: now() }), false);
+    assert.deepEqual(await profile(userId), { name: "Linked Name", default_location: "Wuse" });
+
+    // A legacy unlinked participant stays domain-only: 409, and no Commerce user is created.
+    const legacyPhone = "+2348000073092";
+    await seedWhatsAppHistory(db, legacyPhone, TENANT, "legacy");
+    const challengeId = await insertPendingChallenge(db, legacyPhone, "777777");
+    const unlinked = await verifyHomesMobileChallengeAndCreateSession(db, { tenantId: TENANT, challengeId, code: "777777", platform: "native" });
+    await db.execute("UPDATE homes_participants SET user_id = NULL WHERE id = $1", [unlinked.session.participantId]);
+    const users = Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count);
+    const response = await runtime.patch("me/profile", unlinked.token, { firstName: "Nobody" });
+    assert.deepEqual([response.status, response.body.error], [409, "profile_link_required"]);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count), users);
   } finally { await runtime.close(); }
 });
 
