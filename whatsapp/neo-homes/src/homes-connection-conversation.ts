@@ -1,3 +1,4 @@
+import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
@@ -18,7 +19,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
   if (interestClick) {
     try {
       const staged = await stageHomesInterest(db, { tenantId: input.tenantId, matchId: interestClick[1], seekerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, sourceEventId: input.sourceEventId, traceId: input.traceId, expiresAt: new Date(Date.parse(now) + 15 * 60_000).toISOString(), now });
-      if (`${staged.summary}\n\nConfirm your interest?`.length > 1024) return text("homes_interest_review_in_app", "Open this apartment in Neo Homes to review every included charge and charge paid separately before confirming interest.", 1, staged.interestId);
+      if (`${staged.summary}\n\nConfirm your interest?`.length > 1024) return text("homes_interest_review_in_app", `Open this apartment in the ${neoBrand("neo").name} app to review every included charge and charge paid separately before confirming interest.`, 1, staged.interestId);
       return interactive("homes_interest_review_ready", `${staged.summary}\n\nConfirm your interest?`, staged.token, "Confirm interest", staged.interestId);
     } catch { return text("homes_interest_rejected", "That match is no longer current or does not belong to your search. Nothing changed.", 0); }
   }
