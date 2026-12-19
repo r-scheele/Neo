@@ -29,7 +29,7 @@ Both Homes channels use the shared [Homes deletion service](../../platform/neo-a
 ### Gates
 
 1. Merge this design on `programme/neo-core`, then review and merge a separate engineering plan before starting implementation.
-2. Verify migration 172 on a populated staging clone before deploying the application. The production database reset does not substitute for that check.
+2. Verify migration 172 and its backfill on PostgreSQL 17 at port 5549 using a checked-in fixture script that generates scrubbed, synthetic data for every class in section 4, scenario 1. Then apply the migration to the staging database before any production promotion.
 
 ### Preserved behaviors
 
@@ -117,7 +117,7 @@ First contact and erasure serialize by identity. Ambiguous records stay separate
 
 ## 9. Rollout and rollback
 
-- **Rollout.** Report backfill counts for each fixture class and verify existing credentials on a populated staging clone. Apply the additive migration before app changes. Check that old credentials fail after erasure and that retained history stays immutable.
+- **Rollout.** Use the checked-in synthetic fixture on PostgreSQL 17 at port 5549 to verify migration 172, report backfill counts for every class in section 4, scenario 1, and verify existing credentials. Apply the additive migration to staging before app changes and before any production promotion. Check that old credentials fail after erasure and that retained history stays immutable.
 - **Rollback.** Leave additive schema and cleared data in place. Rolling back the image must not restore credentials, removed PII or cleared grants. Pause affected entry points if the previous image would reintroduce unsafe authorization, then use a forward fix.
 
 ## 10. Success metrics
