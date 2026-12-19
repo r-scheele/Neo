@@ -1,19 +1,19 @@
 export const NEO_CORE_DATA_CLASSIFICATION_VERSION = "neo-core-data-classification-v1" as const;
 
 export type NeoCoreDataRetention = {
-  kind: "while_active" | "fixed_days" | "legal_hold";
+  kind: "while_active" | "fixed_days" | "days_after_expiry" | "legal_hold";
   days?: number;
   note: string;
 };
 
 export type NeoCoreDataDeletion = {
-  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase";
+  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase" | "operator_managed";
   note: string;
 };
 
 export type NeoCoreTableClassification = {
   table: string;
-  category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit";
+  category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit" | "identity";
   privacySensitiveFields: string[];
   retention: NeoCoreDataRetention;
   deletion: NeoCoreDataDeletion;
@@ -553,11 +553,51 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
 ];
 
-export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
-  const registered = new Set(NEO_CORE_DATA_CLASSIFICATION.map((entry) => entry.table));
+// Platform identity tables created by migration 172. They are not `neo_` tables, so
+// the Neo Core ratchet does not see them; their own ratchet compares this list with
+// every table that migration 172 adds to the catalogue.
+export const PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION = "172_canonical_participant.sql" as const;
+
+export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "canonical_participant_tenants",
+    category: "identity",
+    privacySensitiveFields: [],
+    retention: { kind: "while_active", note: "Deployment-owned first-party tenant eligibility. Holds tenant IDs only and no personal data." },
+    deletion: { method: "operator_managed", note: "Changed only by a reviewed migration or operator action. Removing a tenant makes it ineligible for canonical resolution and deletes no participant data." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "web_checkout_identity_proofs",
+    category: "identity",
+    privacySensitiveFields: ["canonical_phone", "subject_id", "intent_digest", "browser_verifier_hash", "token_hash"],
+    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. Delete it 7 days after expires_at, consumed or not. The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
+    deletion: { method: "participant_erase", note: "Erasure deletes every proof whose canonical_phone has the subject's canonical key, under the canonical participant lock and in the erasure transaction. Proofs are never copied to audit." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "homes_staff_authorizations",
+    category: "identity",
+    privacySensitiveFields: ["participant_id", "user_id", "homes_session_id", "admin_session_id", "verifier_hash", "credential_hash"],
+    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. Delete it 30 days after expires_at, which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
+    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Participant erasure or staff revocation sets revoked_at in the same transaction, so the derived credential stops verifying, and the expiry purge removes the row." },
+    legalHold: "supported",
+  },
+];
+
+function assertDataClassificationCovers(label: string, registry: readonly NeoCoreTableClassification[], tables: readonly string[]): void {
+  const registered = new Set(registry.map((entry) => entry.table));
   const missing = tables.filter((table) => !registered.has(table));
   const extra = [...registered].filter((table) => !tables.includes(table));
   if (missing.length > 0 || extra.length > 0) {
-    throw new Error(`Neo Core data classification mismatch. Missing: ${missing.join(", ") || "none"}. Extra: ${extra.join(", ") || "none"}.`);
+    throw new Error(`${label} data classification mismatch. Missing: ${missing.join(", ") || "none"}. Extra: ${extra.join(", ") || "none"}.`);
   }
+}
+
+export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Neo Core", NEO_CORE_DATA_CLASSIFICATION, tables);
+}
+
+export function assertPlatformIdentityDataClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Platform identity", PLATFORM_IDENTITY_DATA_CLASSIFICATION, tables);
 }

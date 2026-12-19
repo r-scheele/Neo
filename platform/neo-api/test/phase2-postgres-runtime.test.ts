@@ -1849,6 +1849,47 @@ test("SQLite to Postgres copy verifies rows, checksums, foreign keys, money, and
   }
 });
 
+test("SQLite to Postgres copy verifies copied source columns and ignores only target-only additive columns", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "neo-copy-columns-"));
+  const sqliteUrl = `file:${join(directory, "source.sqlite")}`;
+  const source = openMigrationSourceDatabase(sqliteUrl);
+  try {
+    const legacyMigrations = join(directory, "legacy-migrations");
+    mkdirSync(legacyMigrations);
+    const migrationSource = new URL("../db/migrations/", import.meta.url);
+    for (const name of readdirSync(migrationSource).filter(name => name.endsWith(".sql") && Number.parseInt(name, 10) < 96)) {
+      copyFileSync(new URL(name, migrationSource), join(legacyMigrations, name));
+    }
+    await runMigrations(source, legacyMigrations);
+    await createUser(source, { phoneNumber: "+2348000000098", roles: ["buyer"] });
+  } finally {
+    await source.close();
+  }
+  const copyWithTrigger = async (triggerBody: string) => {
+    const schema = `neo_copy_${crypto.randomUUID().replaceAll("-", "")}`;
+    const prepared = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+    try {
+      await runMigrations(prepared);
+      await prepared.execute(`CREATE FUNCTION copy_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${triggerBody} RETURN NEW; END $$`);
+      await prepared.execute("CREATE TRIGGER copy_probe BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION copy_probe()");
+    } finally {
+      await prepared.close();
+    }
+    try {
+      return await copySqliteToPostgres({ sqliteUrl, postgresUrl, postgresSchema: schema, apply: true });
+    } finally {
+      await openDatabase(postgresUrl, { schema, dropSchemaOnClose: true }).close();
+    }
+  };
+  try {
+    const targetOnly = await copyWithTrigger("NEW.identity_state := 'suspended';");
+    assert.ok(targetOnly.tables.every((table) => table.sourceChecksum === table.targetChecksum));
+    await assert.rejects(copyWithTrigger("NEW.phone_number := '+2348000000097';"), /Copy verification failed for users\./);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 function requireAsyncOnlyDatabase(db: AppDatabase): AppDatabase {
   for (const method of ["prepare", "exec", "legacyTransaction", "runInTransaction"]) {
     assert.equal(method in db, false);
