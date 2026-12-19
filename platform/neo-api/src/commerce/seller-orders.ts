@@ -129,8 +129,7 @@ export async function applySellerOrderAction(
     await queueRetryableShipmentQuote(db, {
       orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId,
       deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider,
-      actor, idempotencyKey: `seller-order:${input.order.id}:quote:${pendingQuote?.id ?? "initial"}`,
-      traceId: input.traceId ?? `seller-order:${input.order.id}`,
+      actor, traceId: input.traceId ?? `seller-order:${input.order.id}`,
     });
     return { order: await getOrder(db, input.order.id) };
   }

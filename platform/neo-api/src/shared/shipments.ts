@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, replayOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
+import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
 import {
   type Currency,
   type LogisticsProviderName,
@@ -316,39 +316,44 @@ export async function queueShipmentQuote(
 const IN_FLIGHT_OUTBOX_STATUSES: ReadonlySet<OutboxStatus> = new Set(["pending", "processing", "retry", "reconciling"]);
 
 /**
- * Queues a seller quote retry. `idempotencyKey` must name the quote being replaced (or "initial"). An in-flight
- * attempt is returned unchanged. An unresolved dead letter still blocks the order's outbox sequence, so it is
- * replayed (audited) instead of being shadowed by a command that could never run. An attempt that no longer
- * blocks the order (completed, cancelled, or reconciled as failed) opens the next numbered attempt.
+ * Queues a staging seller quote request for an order. The outbox runs an order's commands in sequence, and an
+ * unresolved quote dead letter (from any key or channel) blocks every later one while carrying a payload that may be
+ * stale. So each unresolved quote dead letter is retired with an audited cancel, never replayed. An in-flight quote is
+ * then returned unchanged; otherwise the next numbered attempt is queued with the current addresses. Concurrent
+ * requests agree on the attempt number, so they converge on one command.
  */
 export async function queueRetryableShipmentQuote(
   db: AppDatabase,
-  input: LogisticsQuoteCommandPayload & { provider: LogisticsProvider; idempotencyKey: string; traceId: string },
+  input: LogisticsQuoteCommandPayload & { provider: LogisticsProvider; traceId: string },
 ): Promise<OutboxCommand<LogisticsQuoteCommandPayload>> {
-  const base = `logistics_quote:${input.idempotencyKey}`;
-  const attemptPrefix = `${base}:attempt:`;
   const rows = await db.query<{ id: string; idempotency_key: string; status: OutboxStatus; reconciliation_status: string }>(
-    `SELECT id, idempotency_key, status, reconciliation_status FROM outbox_commands
-     WHERE command_type = 'logistics_quote' AND aggregate_id = $1 AND (idempotency_key = $2 OR idempotency_key LIKE $3)`,
-    [input.orderId, base, `${attemptPrefix}%`],
+    "SELECT id, idempotency_key, status, reconciliation_status FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1",
+    [input.orderId],
   );
-  let latest: { attempt: number; row: (typeof rows)[number] } | undefined;
   for (const row of rows) {
-    const attempt = row.idempotency_key === base ? 1
-      : row.idempotency_key.startsWith(attemptPrefix) ? Number(row.idempotency_key.slice(attemptPrefix.length)) : Number.NaN;
-    if (Number.isSafeInteger(attempt) && attempt > (latest?.attempt ?? 0)) latest = { attempt, row };
+    if (row.status === "dead_letter" && row.reconciliation_status !== "failed") await cancelBlockingQuoteDeadLetter(db, row.id, input.actor);
   }
-  if (latest?.row.status === "dead_letter" && latest.row.reconciliation_status !== "failed") {
-    try {
-      return await replayOutboxCommand(db, latest.row.id, input.actor) as OutboxCommand<LogisticsQuoteCommandPayload>;
-    } catch (error) {
-      const current = await getOutboxCommand<LogisticsQuoteCommandPayload>(db, latest.row.id);
-      if (IN_FLIGHT_OUTBOX_STATUSES.has(current.status)) return current;
-      throw error;
-    }
-  }
-  const attempt = !latest ? 1 : IN_FLIGHT_OUTBOX_STATUSES.has(latest.row.status) ? latest.attempt : latest.attempt + 1;
-  return await queueShipmentQuote(db, { ...input, idempotencyKey: attempt === 1 ? input.idempotencyKey : `${input.idempotencyKey}:attempt:${attempt}` });
+  const inFlight = rows.find((row) => IN_FLIGHT_OUTBOX_STATUSES.has(row.status));
+  if (inFlight) return await getOutboxCommand<LogisticsQuoteCommandPayload>(db, inFlight.id);
+  const attemptKey = `seller-order:${input.orderId}:quote:attempt:`;
+  const attempt = rows.filter((row) => row.idempotency_key.startsWith(`logistics_quote:${attemptKey}`)).length + 1;
+  return await queueShipmentQuote(db, { ...input, idempotencyKey: `${attemptKey}${attempt}` });
+}
+
+async function cancelBlockingQuoteDeadLetter(db: AppDatabase, id: string, actor: AuditActor): Promise<void> {
+  await db.transaction(async (transaction) => {
+    const before = await getOutboxCommand(transaction, id);
+    const now = new Date().toISOString();
+    const changed = await transaction.execute(
+      `UPDATE outbox_commands SET status = 'cancelled', error_type = 'SupersededBySellerRetry', error_message = $1, updated_at = $2
+       WHERE id = $3 AND command_type = 'logistics_quote' AND status = 'dead_letter' AND reconciliation_status <> 'failed'`,
+      ["Superseded by a fresh seller quote request.", now, id],
+    );
+    if (Number(changed.changes) !== 1) return; // A concurrent request already retired it.
+    await insertAuditLogAsync(transaction, {
+      actor, action: "outbox.cancelled", entityType: "outbox_command", entityId: id, before, after: await getOutboxCommand(transaction, id),
+    });
+  });
 }
 
 export async function deliverShipmentQuoteCommand(

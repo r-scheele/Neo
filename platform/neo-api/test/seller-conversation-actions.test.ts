@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAddress, createMerchant, createStore, createUser, merchantForOwner, storeForMerchant } from "../src/commerce/commerce";
+import { createAddress, createMerchant, createStore, createUser, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { applyBuyerDiscoveryDialoguePolicy, SEMANTIC_TURN_DELTA_VERSION } from "../src/shared/conversation-policy";
 import { compileConversationToolPlan } from "../src/shared/conversation-plan";
 import { composeGroundedSellerActionResponse } from "../src/shared/conversation-response";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant } from "../src/commerce/catalog";
 import { emptyCommerceSessionState, type ConversationDecisionTrace } from "../src/shared/conversation-state";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand, resolveOutboxReconciliation } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, claimNextOutboxCommand, completeOutboxCommand, failOutboxCommand, getOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 import {
   changeSellerShopNameOnceAction,
@@ -32,7 +32,7 @@ import { applySellerOrderAction } from "../src/commerce/seller-orders";
 import type { RuntimeEnv } from "../src/shared/env";
 import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import { initiatePayment, processPaymentWebhook } from "../src/shared/payments";
-import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, latestPendingShipmentQuote, mockLogisticsProvider, processTrackingWebhook } from "../src/shared/shipments";
+import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, latestPendingShipmentQuote, mockLogisticsProvider, processTrackingWebhook, queueShipmentQuote } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 function registrationTrace(): ConversationDecisionTrace {
@@ -853,7 +853,7 @@ test("WhatsApp seller fulfilment refuses staging writes before any receipt, orde
   }
 });
 
-test("staging seller re-quote replays a dead letter, reuses an in-flight attempt, and opens a new attempt only after the previous one finished", async () => {
+test("staging seller re-quote retires an unresolved quote dead letter for the whole order, reuses an in-flight attempt, and converges concurrent retries", async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -865,10 +865,18 @@ test("staging seller re-quote replays a dead letter, reuses an in-flight attempt
     const requestQuote = async () => await applySellerOrderAction(db, {
       merchant, user: owner, order: await getOrder(db, order.id), intent: "request_dispatch", stagingCommerceEnv, logisticsProvider: mockLogisticsProvider,
     });
-    const commands = async () => (await db.query<{ id: string; idempotency_key: string; status: string }>(
-      "SELECT id, idempotency_key, status FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1 ORDER BY created_at, id",
+    const requestConcurrently = async () => {
+      const results = await Promise.allSettled([requestQuote(), requestQuote(), requestQuote()]);
+      assert.deepEqual(results.map((result) => result.status === "fulfilled" ? "ok" : String(result.reason)), ["ok", "ok", "ok"]);
+    };
+    const commands = async () => (await db.query<{ idempotency_key: string; status: string }>(
+      "SELECT idempotency_key, status FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1 ORDER BY ordering_sequence",
       [order.id],
     )).map((row) => ({ key: row.idempotency_key.replace(`logistics_quote:seller-order:${order.id}:quote:`, ""), status: row.status }));
+    const audits = async (action: string, id: string) => (await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM audit_logs WHERE action = $1 AND entity_id = $2 AND actor_id = $3",
+      [action, id, owner.id],
+    ))?.count;
     const claimQuote = async () => {
       for (;;) {
         const claimed = await claimNextOutboxCommand(db, "staging-requote-worker", { now: new Date().toISOString() });
@@ -877,51 +885,135 @@ test("staging seller re-quote replays a dead letter, reuses an in-flight attempt
         await completeOutboxCommand(db, claimed.id, {});
       }
     };
+    const deliverQuote = async () => {
+      const claimed = await claimQuote();
+      const quote = await deliverShipmentQuoteCommand(db, claimed, mockLogisticsProvider);
+      await completeOutboxCommand(db, claimed.id, quote);
+      assert.equal((await latestPendingShipmentQuote(db, order.id))?.id, quote.response.id);
+      return quote.response;
+    };
 
+    await requestConcurrently();
     await requestQuote();
-    await requestQuote();
-    assert.deepEqual(await commands(), [{ key: "initial", status: "pending" }], "a pending quote request is idempotent");
+    assert.deepEqual(await commands(), [{ key: "attempt:1", status: "pending" }], "a pending quote request is idempotent, including concurrent requests");
 
     const failed = await failOutboxCommand(db, await claimQuote(), new Error("Courier sandbox rejected the quote request."));
     assert.equal(failed.status, "dead_letter");
-    await requestQuote();
-    await requestQuote();
-    assert.deepEqual(await commands(), [{ key: "initial", status: "pending" }],
-      "a retry after a terminal failure re-queues the dead letter once, because an unresolved dead letter blocks every later command for the order");
-    assert.equal((await db.queryOne<{ count: number }>(
-      "SELECT COUNT(*)::int AS count FROM audit_logs WHERE action = 'outbox.replayed' AND entity_id = $1 AND actor_id = $2",
-      [failed.id, owner.id],
-    ))?.count, 1);
-    const replayed = await claimQuote();
-    assert.equal(replayed.id, failed.id);
-    const firstQuote = await deliverShipmentQuoteCommand(db, replayed, mockLogisticsProvider);
-    await completeOutboxCommand(db, replayed.id, firstQuote);
-    assert.equal((await latestPendingShipmentQuote(db, order.id))?.id, firstQuote.response.id);
+    await requestConcurrently();
+    assert.deepEqual(await commands(), [{ key: "attempt:1", status: "cancelled" }, { key: "attempt:2", status: "pending" }],
+      "concurrent retries after a terminal failure retire the dead letter once and open exactly one new attempt");
+    assert.equal(await audits("outbox.cancelled", failed.id), 1);
+    assert.equal(await audits("outbox.replayed", failed.id), 0, "the dead letter's stale payload is never replayed");
+    const firstQuote = await deliverQuote();
 
-    await db.execute("UPDATE shipment_quotes SET status = 'expired' WHERE id = $1", [firstQuote.response.id]);
-    await requestQuote();
-    await requestQuote();
-    assert.deepEqual(await commands(), [
-      { key: "initial", status: "completed" },
-      { key: "initial:attempt:2", status: "pending" },
-    ], "a completed attempt whose quote expired is not reused, and its replacement is idempotent while pending");
+    await db.execute("UPDATE shipment_quotes SET expires_at = $1 WHERE id = $2", [new Date(Date.now() - 60_000).toISOString(), firstQuote.id]);
+    await requestConcurrently();
+    assert.deepEqual((await commands()).slice(2), [{ key: "attempt:3", status: "pending" }],
+      "a completed attempt does not block a fresh one, and concurrent requests converge on it");
 
     const ambiguous = await failOutboxCommand(db, await claimQuote(), new AmbiguousProviderError("Courier quote timed out after an unknown provider outcome."));
     assert.equal(ambiguous.status, "reconciling");
     await requestQuote();
-    assert.equal((await commands()).length, 2, "an attempt awaiting reconciliation is still in flight");
+    assert.equal((await commands()).length, 3, "an attempt awaiting reconciliation is still in flight");
     await resolveOutboxReconciliation(db, ambiguous.id, { outcome: "failed", actor: { actorType: "system", actorId: "staging-requote-reconciler" }, note: "Courier confirmed no quote exists." });
     await requestQuote();
     await requestQuote();
-    assert.deepEqual(await commands(), [
-      { key: "initial", status: "completed" },
-      { key: "initial:attempt:2", status: "dead_letter" },
-      { key: "initial:attempt:3", status: "pending" },
-    ], "a reconciled failure opens exactly one new attempt");
-    const third = await claimQuote();
-    const finalQuote = await deliverShipmentQuoteCommand(db, third, mockLogisticsProvider);
-    await completeOutboxCommand(db, third.id, finalQuote);
-    assert.equal((await latestPendingShipmentQuote(db, order.id))?.id, finalQuote.response.id);
+    assert.deepEqual((await commands()).slice(2), [{ key: "attempt:3", status: "dead_letter" }, { key: "attempt:4", status: "pending" }],
+      "a reconciled failure no longer blocks the order, so it is left alone and exactly one new attempt opens");
+    assert.equal(await audits("outbox.cancelled", ambiguous.id), 0);
+    await deliverQuote();
+
+    const whatsappQuote = await queueShipmentQuote(db, {
+      orderId: order.id, pickupAddressId: merchant.pickupAddressId!, deliveryAddressId: order.deliveryAddressId!, actor: { actorType: "user", actorId: owner.id },
+      provider: mockLogisticsProvider, idempotencyKey: `whatsapp-turn:${order.id}:quote`, traceId: "staging-requote-whatsapp-turn",
+    });
+    const whatsappDeadLetter = await failOutboxCommand(db, await claimQuote(), new Error("Courier sandbox rejected the quote request."));
+    assert.equal(whatsappDeadLetter.id, whatsappQuote.id);
+    await requestQuote();
+    assert.equal((await getOutboxCommand(db, whatsappQuote.id)).status, "cancelled", "a quote dead letter from another path blocks the same order, so it is retired too");
+    assert.equal(await audits("outbox.cancelled", whatsappQuote.id), 1);
+    assert.equal((await claimQuote()).idempotencyKey, `logistics_quote:seller-order:${order.id}:quote:attempt:5`);
+  } finally {
+    await db.close();
+  }
+});
+
+test("staging seller re-quote after a failed fresh quote unblocks the order and quotes the corrected pickup address", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { owner, merchant, order } = await paidStagingOrder(db, "staging-requote-expired", "+2348050000068", "+2348050000078");
+    for (const status of ["accepted", "preparing", "ready_for_dispatch"] as const) {
+      await db.execute("UPDATE orders SET status = $1 WHERE id = $2", [status, order.id]);
+    }
+    const stagingCommerceEnv = approvedStagingSeller(owner.phoneNumber);
+    let courierDown = false;
+    const quotedPickups: string[] = [];
+    const courier = {
+      ...mockLogisticsProvider,
+      quoteShipment(...args: Parameters<typeof mockLogisticsProvider.quoteShipment>) {
+        quotedPickups.push(args[0].pickup.id);
+        if (courierDown) throw new Error("Courier sandbox rejected the quote request.");
+        return mockLogisticsProvider.quoteShipment(...args);
+      },
+    };
+    const requestQuote = async () => await applySellerOrderAction(db, {
+      merchant: (await merchantForOwner(db, owner.id))!, user: owner, order: await getOrder(db, order.id),
+      intent: "request_dispatch", stagingCommerceEnv, logisticsProvider: courier,
+    });
+    const runWorker = async () => {
+      const quoteStatuses: string[] = [];
+      for (;;) {
+        const { outbox } = await runDurableWorkerOnce(db, {
+          inbox: () => undefined,
+          outbox: async (command) => command.commandType === "logistics_quote"
+            ? await deliverShipmentQuoteCommand(db, command as Parameters<typeof deliverShipmentQuoteCommand>[1], courier)
+            : undefined,
+        }, { workerId: "staging-requote-worker" });
+        if (!outbox) return quoteStatuses;
+        if (outbox.commandType === "logistics_quote") quoteStatuses.push(outbox.status);
+      }
+    };
+
+    await requestQuote();
+    assert.deepEqual(await runWorker(), ["completed"]);
+    const firstQuote = await latestPendingShipmentQuote(db, order.id);
+    assert.equal(firstQuote?.pickupAddressId, merchant.pickupAddressId);
+
+    // The quote passes its TTL. Nothing sweeps it, so it is still recorded as pending until the next quote request.
+    await db.execute("UPDATE shipment_quotes SET expires_at = $1 WHERE id = $2", [new Date(Date.now() - 60_000).toISOString(), firstQuote!.id]);
+    courierDown = true;
+    await requestQuote();
+    assert.deepEqual(await runWorker(), ["dead_letter"], "the courier rejected the fresh quote");
+    assert.equal((await latestPendingShipmentQuote(db, order.id))?.id, undefined, "the failed fresh quote expired the out-of-date quote before calling the courier");
+    const deadLetter = await db.queryOne<{ id: string }>(
+      "SELECT id FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1 AND status = 'dead_letter'", [order.id]);
+    assert.ok(deadLetter);
+    assert.equal((await getOutboxCommand<{ pickupAddressId: string }>(db, deadLetter.id)).payload.pickupAddressId, merchant.pickupAddressId);
+
+    const corrected = await setMerchantPickupAddress(db, {
+      actorUserId: owner.id, merchantId: merchant.id, recipientName: "Seller", phoneNumber: owner.phoneNumber, line1: "9 Corrected Road", city: "Lagos", state: "Lagos",
+    });
+    assert.notEqual(corrected.address.id, merchant.pickupAddressId);
+    courierDown = false;
+    await requestQuote();
+    await requestQuote();
+    const pending = await db.query<{ id: string }>(
+      "SELECT id FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1 AND status = 'pending'", [order.id]);
+    assert.equal(pending.length, 1, "repeated retries while the fresh attempt is pending stay idempotent");
+    assert.equal((await getOutboxCommand<{ pickupAddressId: string }>(db, pending[0]!.id)).payload.pickupAddressId, corrected.address.id,
+      "the retry carries the corrected pickup address, not the dead letter's stale payload");
+
+    assert.deepEqual(await runWorker(), ["completed"], "the retry is claimable: no unresolved quote dead letter blocks the order");
+    const finalQuote = await latestPendingShipmentQuote(db, order.id);
+    assert.ok(finalQuote, "the seller ends up with a quote");
+    assert.equal(finalQuote.pickupAddressId, corrected.address.id);
+    assert.equal(quotedPickups.at(-1), corrected.address.id);
+    assert.equal((await getOutboxCommand(db, deadLetter.id)).status, "cancelled");
+    assert.equal((await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*)::int AS count FROM audit_logs WHERE action = 'outbox.cancelled' AND entity_id = $1 AND actor_type = 'user' AND actor_id = $2",
+      [deadLetter.id, owner.id],
+    ))?.count, 1, "the retired dead letter is audited with the seller as actor");
   } finally {
     await db.close();
   }
