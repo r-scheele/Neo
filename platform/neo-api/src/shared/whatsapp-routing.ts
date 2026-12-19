@@ -204,7 +204,7 @@ export function configuredWhatsAppCertificationTarget(
   env: RuntimeEnv,
   baseTarget: ProviderCertificationTarget,
 ): ProviderCertificationTarget {
-  if (env.APP_ENV !== "staging" || baseTarget.provider !== "meta") return baseTarget;
+  if (env.APP_ENV !== "staging" || env.MOCK_WHATSAPP_PROVIDER || baseTarget.provider !== "meta") return baseTarget;
   return whatsappNumberRouteCertificationTarget(configuredStagingWhatsAppRoute(env), baseTarget);
 }
 
