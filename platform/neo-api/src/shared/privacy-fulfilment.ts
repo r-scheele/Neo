@@ -134,10 +134,8 @@ const identityHandler = defineHandler({
       : [];
   },
   async execute(db, { subject, now }) {
-    // Capture the verified Homes link before the user row is rewritten, and erase it in this
-    // transaction under the canonical participant lock. A matching phone alone never reaches
-    // another holder's Homes records.
-    await eraseLinkedHomesParticipant(db, { userId: subject.userId, requestId: subject.requestId, now });
+    // The verified Homes link was already erased before any category ran (see
+    // runPrivacyFulfilment). A matching phone alone never reaches another holder's Homes records.
     await db.execute(
       "DELETE FROM web_checkout_identity_proofs WHERE canonical_participant_phone_key(canonical_phone) = canonical_participant_phone_key($1)",
       [subject.phoneNumber],
@@ -726,6 +724,13 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
     },
   });
   for (const handler of privacyFulfilmentRegistry) await handler.plan(db, input.subject, input.now);
+
+  // Loss of access comes before any category: the linked Homes participant is erased (its
+  // sessions, proofs and queued work keyed by the number) while the number and the queue keys
+  // are still intact, and a legal hold on a category never keeps that access alive.
+  if (input.executionEnabled) {
+    await eraseLinkedHomesParticipant(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+  }
 
   for (const category of [
     "retention_preferences",

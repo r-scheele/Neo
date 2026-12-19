@@ -291,6 +291,26 @@ export async function applyHomesAccessCheckoutWebhook(db: AppDatabase, input: {
 
       if (event.type === "payment_confirmed") {
         if (["active", "paid", "refunded"].includes(checkout.status)) return { checkout: mapCheckout(checkout), duplicate: false };
+        // Erasure closes the owner's open checkouts. Money that still arrives is not a pass: the
+        // checkout stays failed and the payment is recorded for staff refund review. No refund is sent.
+        const owner = await db.queryOne<{ erased_at: string | null }>("SELECT erased_at FROM homes_participants WHERE id = $1 AND tenant_id = $2", [checkout.participant_id, input.tenantId]);
+        if (owner?.erased_at || checkout.failure_code === "privacy_erased" || checkout.failure_code === "refund_review") {
+          if (checkout.failure_code !== "refund_review") {
+            await db.execute(
+              "UPDATE homes_access_checkouts SET status = 'failed', failure_code = 'refund_review', updated_at = $1, version = version + 1 WHERE id = $2 AND status NOT IN ('active','paid','refunded')",
+              [now, checkout.id],
+            );
+          }
+          await insertAuditLogAsync(db, {
+            actor: { actorType: "provider", actorId: event.provider },
+            action: "homes_access.checkout_refund_review",
+            entityType: "homes_access_checkout",
+            entityId: checkout.id,
+            before: { status: checkout.status, failureCode: checkout.failure_code },
+            after: { status: "failed", failureCode: "refund_review", reason: "paid_after_privacy_erasure", amountMinorUnits: event.amountMinorUnits ?? null, currency: event.currency ?? null },
+          });
+          return { checkout: mapCheckout((await getHomesAccessCheckoutRow(db, { tenantId: input.tenantId, checkoutId: checkout.id }))!), duplicate: false };
+        }
         // A confirmation must state the money it paid. A callback that omits the
         // amount or the currency is not evidence of anything, so it never pays.
         if (event.amountMinorUnits === undefined || !Number.isSafeInteger(Number(event.amountMinorUnits)) || Number(event.amountMinorUnits) !== Number(checkout.amount_minor_units)) {

@@ -359,13 +359,15 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
       // A send still settling when its participant was erased keeps the erased row empty: the raw
-      // provider response and reference can carry the recipient's number.
+      // provider response and reference can carry the recipient's number. A row erasure cancelled
+      // while its send was in flight records that the send happened, and nothing else.
       `UPDATE outbox_commands SET status = 'completed',
        provider_reference = CASE WHEN privacy_erased_at IS NULL THEN COALESCE($1, provider_reference) ELSE NULL END,
        response_json = CASE WHEN privacy_erased_at IS NULL THEN $2 ELSE NULL END,
        reconciliation_status = CASE WHEN reconciliation_status = 'pending' THEN 'succeeded' ELSE reconciliation_status END,
        completed_at = $3, lease_owner = NULL, lease_expires_at = NULL, updated_at = $4
-       WHERE id = $5 AND status IN ('processing', 'reconciling')`,
+       WHERE id = $5 AND (status IN ('processing', 'reconciling')
+         OR (status = 'cancelled' AND privacy_erased_at IS NOT NULL AND error_type = 'privacy_erased_in_flight'))`,
       [input.providerReference ?? null, input.response === undefined ? null : canonicalJson(input.response), now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimable for completion.");
@@ -410,7 +412,11 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
          WHERE id = $6 AND status = 'processing'`,
         [error.providerReference ?? null, error.response === undefined ? null : canonicalJson(error.response), error.name, error.message, now, command.id],
       );
-      if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for reconciliation.");
+      if (Number(changed.changes) !== 1) {
+        const erased = await erasedOutboxSettlement(transaction, command.id);
+        if (erased) return erased;
+        throw new Error("Outbox command is not claimed for reconciliation.");
+      }
       const failed = await getOutboxCommand(transaction, command.id);
       await recordOutboxQueueLifecycle(transaction, failed, {
         code: "queue.reconciling",
@@ -452,7 +458,11 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
        WHERE id = $7 AND status = 'processing'`,
       [status, terminal ? now : retryAt(command.attempts, now, command.id), errorName(error), errorMessage(error), providerResponse, now, command.id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for failure.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedOutboxSettlement(transaction, command.id);
+      if (erased) return erased;
+      throw new Error("Outbox command is not claimed for failure.");
+    }
     const failed = await getOutboxCommand(transaction, command.id);
     await recordOutboxQueueLifecycle(transaction, failed, {
       code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
@@ -475,7 +485,11 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
        WHERE id = $3 AND status = 'processing'`,
       [until, now, command.id, response === undefined ? null : canonicalJson(response)],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for deferral.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedOutboxSettlement(transaction, command.id);
+      if (erased) return erased;
+      throw new Error("Outbox command is not claimed for deferral.");
+    }
     const deferred = await getOutboxCommand(transaction, command.id);
     await recordOutboxQueueLifecycle(transaction, deferred, {
       code: "queue.deferred",
@@ -484,6 +498,15 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
     });
     return deferred;
   });
+}
+
+/**
+ * Privacy erasure cancels and empties a row even while its send is in flight. That row is
+ * already settled: a late failure, deferral or ambiguity writes nothing onto it.
+ */
+async function erasedOutboxSettlement(db: AppDatabase, id: string): Promise<OutboxCommand | undefined> {
+  const erased = await db.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND status IN ('cancelled', 'completed') AND privacy_erased_at IS NOT NULL", [id]);
+  return erased ? await getOutboxCommand(db, id) : undefined;
 }
 
 export type ScheduledOutboxHandler = {

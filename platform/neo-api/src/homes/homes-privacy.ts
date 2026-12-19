@@ -38,6 +38,12 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
   );
   if (!current) throw new Error("Homes participant was not found in this tenant.");
   const erase = async (transaction: AppDatabase): Promise<HomesErasureResult> => {
+    // Introduction dispatch locks the introduction and then both participants. Take the same
+    // order here, so an erasure waits for an in-flight send instead of deadlocking with it.
+    await transaction.query(
+      "SELECT id FROM homes_introductions WHERE tenant_id = $1 AND $2 IN (seeker_participant_id, lister_participant_id) ORDER BY id FOR UPDATE",
+      [input.tenantId, input.participantId],
+    );
     const participant = await transaction.queryOne<{ id: string; canonical_phone: string; user_id: string | null; erased_at: string | null }>(
       "SELECT id, canonical_phone, user_id, erased_at FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
       [input.tenantId, input.participantId],
@@ -185,22 +191,27 @@ async function revokeHomesAccess(
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
-  // Queue work first, while the challenge rows that bind auth sends still exist.
-  const keys = (await db.query<{ conversation_key: string }>(
-    `SELECT DISTINCT conversation_key FROM inbox_events
-     WHERE domain = 'homes' AND tenant_id = $1 AND event_type = 'whatsapp_message' AND privacy_erased_at IS NULL
-       AND payload_json::jsonb #>> '{channelRoute,domain}' = 'homes' AND payload_json::jsonb #>> '{channelRoute,tenantId}' = $1
-       AND conversation_key = (payload_json::jsonb #>> '{channelRoute,routeId}') || ':' || (payload_json::jsonb ->> 'fromPhoneNumber')
-       AND canonical_participant_phone_key(payload_json::jsonb ->> 'fromPhoneNumber') = $2`,
-    [tenantId, key],
-  )).map((row) => row.conversation_key);
   const digits = key.slice(-10);
+  // Queue work first, while the challenge rows that bind auth sends still exist. Homes
+  // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
+  // from payloads, which another fulfilment step may already have blanked.
+  const keys = (await db.query<{ conversation_key: string }>(
+    `SELECT conversation_key FROM inbox_events
+     WHERE domain = 'homes' AND tenant_id = $1 AND privacy_erased_at IS NULL AND strpos(conversation_key, $3) > 0
+       AND canonical_participant_phone_key(regexp_replace(conversation_key, '^.*:', '')) = $2
+     UNION
+     SELECT aggregate_id FROM outbox_commands
+     WHERE domain = 'homes' AND tenant_id = $1 AND aggregate_type = 'conversation' AND privacy_erased_at IS NULL AND strpos(aggregate_id, $3) > 0
+       AND canonical_participant_phone_key(regexp_replace(aggregate_id, '^.*:', '')) = $2`,
+    [tenantId, key, digits],
+  )).map((row) => row.conversation_key);
   counts.outboxCommands = await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
        aggregate_id = 'erased:' || id, trace_id = homes_privacy_redact_text(trace_id, $4),
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
-       error_type = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
+       error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
+         WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND (
        aggregate_id = ANY($3::text[])
        OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
@@ -212,7 +223,7 @@ async function revokeHomesAccess(
          canonical_payload_json::jsonb ->> 'recipientParticipantId' = $6
          OR canonical_payload_json::jsonb ->> 'seekerParticipantId' = $6
          OR canonical_payload_json::jsonb ->> 'listerParticipantId' = $6
-         OR (strpos(canonical_payload_json, $4) > 0 AND homes_privacy_redact_text(canonical_payload_json, $4) <> canonical_payload_json)
+         OR homes_privacy_redact_text(canonical_payload_json, $4) <> canonical_payload_json
          OR (status IN ('pending', 'retry', 'processing', 'reconciling') AND canonical_payload_json::jsonb ->> 'kind' = 'introduction'
            AND canonical_payload_json::jsonb ->> 'introductionId' IN (
              SELECT id FROM homes_introductions WHERE tenant_id = $2 AND $6 IN (seeker_participant_id, lister_participant_id))))))`,
@@ -236,11 +247,11 @@ async function revokeHomesAccess(
        status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END, updated_at = $1
      WHERE tenant_id = $2 AND domain = 'homes' AND actor_id NOT LIKE 'deleted:%' AND (
        actor_id IN ($4, $5, 'participant:' || $5)
-       OR (strpos(actor_id, $3) > 0 AND homes_privacy_redact_text(actor_id, $3) <> actor_id)
-       OR (strpos(session_id, $3) > 0 AND homes_privacy_redact_text(session_id, $3) <> session_id)
-       OR (strpos(canonical_payload_json, $3) > 0 AND homes_privacy_redact_text(canonical_payload_json, $3) <> canonical_payload_json)
-       OR (strpos(displayed_summary, $3) > 0 AND homes_privacy_redact_text(displayed_summary, $3) <> displayed_summary)
-       OR (strpos(COALESCE(result_json, ''), $3) > 0 AND homes_privacy_redact_text(result_json, $3) <> result_json))`,
+       OR homes_privacy_redact_text(actor_id, $3) <> actor_id
+       OR homes_privacy_redact_text(session_id, $3) <> session_id
+       OR homes_privacy_redact_text(canonical_payload_json, $3) <> canonical_payload_json
+       OR homes_privacy_redact_text(displayed_summary, $3) <> displayed_summary
+       OR homes_privacy_redact_text(COALESCE(result_json, ''), $3) <> COALESCE(result_json, ''))`,
     [now, tenantId, digits, phone, participantId],
   );
   counts.sessions = await count("DELETE FROM homes_mobile_sessions WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
@@ -261,8 +272,37 @@ async function revokeHomesAccess(
   // As a requester the participant's own free text can carry the number; the request stays for the agent.
   counts.inspectionRequests = await count(
     `UPDATE homes_inspection_requests SET note = homes_privacy_redact_text(note, $3), scope = homes_privacy_redact_text(scope, $3), updated_at = $1
-     WHERE tenant_id = $2 AND requester_participant_id = $4 AND (strpos(COALESCE(note, ''), $3) > 0 OR strpos(scope, $3) > 0)`,
+     WHERE tenant_id = $2 AND requester_participant_id = $4
+       AND (homes_privacy_redact_text(COALESCE(note, ''), $3) <> COALESCE(note, '') OR homes_privacy_redact_text(scope, $3) <> scope)`,
     [now, tenantId, digits, participantId],
+  );
+  // Free text the participant wrote as an agent or as a party to a booking keeps no number.
+  counts.inspectionAgentText = await count(
+    `UPDATE homes_inspection_agents SET scope_summary = homes_privacy_redact_text(scope_summary, $3), updated_at = $1
+     WHERE tenant_id = $2 AND participant_id = $4 AND homes_privacy_redact_text(scope_summary, $3) <> scope_summary`,
+    [now, tenantId, digits, participantId],
+  );
+  counts.inspectionEvidenceNotes = await count(
+    `UPDATE homes_inspection_evidence SET notes = homes_privacy_redact_text(notes, $2)
+     WHERE tenant_id = $1 AND created_by_participant_id = $3 AND notes IS NOT NULL AND homes_privacy_redact_text(notes, $2) <> notes`,
+    [tenantId, digits, participantId],
+  );
+  counts.inspectionReportSummaries = await count(
+    `UPDATE homes_inspection_reports SET summary = homes_privacy_redact_text(summary, $3), updated_at = $1
+     WHERE tenant_id = $2 AND agent_participant_id = $4 AND homes_privacy_redact_text(summary, $3) <> summary`,
+    [now, tenantId, digits, participantId],
+  );
+  counts.inspectionBookingReasons = await count(
+    `UPDATE homes_inspection_bookings SET cancellation_reason = homes_privacy_redact_text(cancellation_reason, $3), updated_at = $1
+     WHERE tenant_id = $2 AND cancellation_reason IS NOT NULL AND homes_privacy_redact_text(cancellation_reason, $3) <> cancellation_reason
+       AND (requester_participant_id = $4 OR agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $2 AND participant_id = $4))`,
+    [now, tenantId, digits, participantId],
+  );
+  // An open checkout cannot be paid once its owner is erased; a late payment goes to refund review.
+  counts.checkoutsClosed = await count(
+    `UPDATE homes_access_checkouts SET status = 'failed', failure_code = 'privacy_erased', provider_checkout_url = NULL, updated_at = $1, version = version + 1
+     WHERE tenant_id = $2 AND participant_id = $3 AND status IN ('pending', 'awaiting_payment')`,
+    [now, tenantId, participantId],
   );
   await db.execute("DELETE FROM homes_inspection_provider_preferences WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   // Bank events reference their destinations, so a destination stays as a cleared, unusable row.

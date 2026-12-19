@@ -108,9 +108,18 @@ RESET enable_nestloop;
 -- deliberately not SECURITY DEFINER. The REVOKE below only keeps other roles out. What makes a
 -- call outside erasure harmless is the state check above, not a grant: before erasure the
 -- participant is not erased, and after it the number is gone, so every UPDATE is refused.
+-- Every way a person usually writes the 10-digit national number: +234, 234, 0, (0) or no
+-- prefix, with up to two spaces, dashes, dots or parentheses between any digits. The digit
+-- guards on both sides leave longer numbers that merely contain these digits untouched.
+CREATE FUNCTION homes_privacy_phone_pattern(phone_digits TEXT) RETURNS TEXT
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+  SELECT '(?<![0-9])(?:\+?234[ .()-]{0,2}(?:\(?0\)?[ .()-]{0,2})?|\(?0\)?[ .()-]{0,2})?'
+    || array_to_string(regexp_split_to_array(phone_digits, ''), '[ .()-]{0,2}') || '(?![0-9])';
+$$;
+
 CREATE FUNCTION homes_privacy_redact_text(value TEXT, phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
-  SELECT regexp_replace(value, '(?<![0-9])(\+?234|0)' || phone_digits || '(?![0-9])', '[erased]', 'g');
+  SELECT regexp_replace(value, homes_privacy_phone_pattern(phone_digits), '[erased]', 'g');
 $$;
 
 CREATE FUNCTION homes_privacy_connection_subject_owned(p_tenant TEXT, p_participant TEXT, p_type TEXT, p_id TEXT) RETURNS BOOLEAN
@@ -255,7 +264,7 @@ BEGIN
   IF digits IS NULL OR digits !~ '^[789][0-9]{9}$' THEN
     RAISE EXCEPTION 'Homes history redaction needs the erased canonical phone.';
   END IF;
-  pattern := '(?<![0-9])(\+?234|0)' || digits || '(?![0-9])';
+  pattern := homes_privacy_phone_pattern(digits);
   PERFORM set_config('neo.homes_erasure_scope', concat_ws('|', p_tenant, p_participant, digits, p_request_ref), true);
 
   UPDATE homes_listing_events SET
@@ -305,6 +314,17 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION homes_privacy_redact_participant_history(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+
+-- PostgreSQL searches pg_temp first for relations unless it is named. Pin the functions that
+-- read or write tables to this schema with pg_temp explicitly last, so a session's temporary
+-- table cannot stand in for homes_participants or a request table and fake the erased state.
+DO $pin$
+BEGIN
+  EXECUTE format('ALTER FUNCTION homes_privacy_connection_subject_owned(TEXT, TEXT, TEXT, TEXT) SET search_path = %I, pg_temp', current_schema());
+  EXECUTE format('ALTER FUNCTION homes_privacy_erasure_update_allowed(TEXT, JSONB, JSONB) SET search_path = %I, pg_temp', current_schema());
+  EXECUTE format('ALTER FUNCTION homes_privacy_redact_participant_history(TEXT, TEXT, TEXT, TEXT) SET search_path = %I, pg_temp', current_schema());
+END
+$pin$;
 
 -- Cutover: run 172's backfill once through the migration runner. It converges on repeat.
 SELECT backfill_canonical_participants();

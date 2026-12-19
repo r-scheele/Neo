@@ -6,6 +6,8 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { applyHomesAccessCheckoutWebhook, createSandboxHomesAccessCheckoutProvider, startHomesAccessCheckout } from "../src/homes/mobile-access-passes/access-pass-checkout";
+import { upsertHomesAccessOffer } from "../src/homes/mobile-access-passes/access-pass-offers";
 import { hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
@@ -13,7 +15,7 @@ import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { claimNextInboxEvent, claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, receiveInboxEvent, replayInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
+import { claimNextInboxEvent, claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, replayInboxEvent, replayOutboxCommand, resolveOutboxReconciliation } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
@@ -103,6 +105,13 @@ async function seedQueue(db: AppDatabase, phone: string, suffix: string) {
   return { pending: pending.event.id, dead: dead.event.id, reply: reply.command.id, deadReply: deadReply.command.id };
 }
 
+/** The ways people write a Nigerian number: separators, (0), no prefix. Each must be erased. */
+function phoneSpellings(phone: string): string[] {
+  const d = phone.slice(-10);
+  const [a, b, c] = [d.slice(0, 3), d.slice(3, 6), d.slice(6)];
+  return [`0${a} ${b} ${c}`, `+234 ${a} ${b} ${c}`, `${a}-${b}-${c}`, `0${a}.${b}.${c}`, `(0${a}) ${b}-${c}`, `+234 (0) ${a} ${b} ${c}`, d];
+}
+
 /** Every table row whose text still contains the national digits, outside the named control tenant. */
 async function rowsContaining(db: AppDatabase, digits: string, exclude: string): Promise<Record<string, number>> {
   const tables = await db.query<{ name: string }>(
@@ -147,6 +156,7 @@ function memoryStorage(): UploadStorage {
 async function seedErasureSubjects(db: AppDatabase, input: { participantId: string; phone: string; listingId: string; reviewerUserId: string }) {
   const { participantId, phone, listingId } = input;
   const now = new Date().toISOString();
+  const written = `call ${phoneSpellings(phone).join(", or ")}, or ${phone}`;
   const later = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
   const search = await db.queryOne<{ id: string; version: number }>("SELECT id, version FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2", [TENANT, participantId]);
   const confirmation = (id: string, actionType: string, status: string, idempotencyKey: string) => db.execute(
@@ -189,8 +199,8 @@ async function seedErasureSubjects(db: AppDatabase, input: { participantId: stri
   await db.execute(
     `INSERT INTO homes_inspection_agents (id, tenant_id, participant_id, display_name, status, city, service_area, services, inspection_fee_minor_units, currency, fee_cadence,
        cancellation_window_hours, scope_summary, approval_reference, approved_at, approval_expires_at, created_at, updated_at)
-     VALUES ('agent-x', $1, $2, 'Erasure Agent', 'active', 'Abuja', 'Gwarinpa', '["walkthrough"]', 500000, 'NGN', 'per_inspection', 24, 'Walkthrough', 'approval-x', $3, $4, $3, $3)`,
-    [TENANT, participantId, now, later],
+     VALUES ('agent-x', $1, $2, 'Erasure Agent', 'active', 'Abuja', 'Gwarinpa', '["walkthrough"]', 500000, 'NGN', 'per_inspection', 24, $5, 'approval-x', $3, $4, $3, $3)`,
+    [TENANT, participantId, now, later, `Walkthroughs; ${written}`],
   );
   await db.execute(
     "INSERT INTO homes_inspection_agent_slots (id, tenant_id, agent_id, starts_at, ends_at, status, created_at, updated_at) VALUES ('slot-x', $1, 'agent-x', $2, $3, 'open', $4, $4)",
@@ -199,8 +209,45 @@ async function seedErasureSubjects(db: AppDatabase, input: { participantId: stri
   await db.execute(
     `INSERT INTO homes_inspection_requests (id, tenant_id, listing_id, listing_version, requester_participant_id, status, scope, note, source_event_id, created_at, updated_at)
      VALUES ('inspection-x', $1, $2, 1, $3, 'pending_assignment', 'Full walkthrough', $4, 'inspection-x', $5, $5)`,
-    [TENANT, listingId, participantId, `Gate code with security; call ${phone}`, now],
+    [TENANT, listingId, participantId, `Gate code with security; ${written}`, now],
   );
+  await db.execute(
+    `INSERT INTO homes_inspection_bookings (id, tenant_id, request_id, agent_id, slot_id, listing_id, requester_participant_id, status, starts_at, ends_at, fee_minor_units, currency,
+       cancellation_window_hours, scope, confirmed_at, listing_version, cancellation_reason, created_at, updated_at)
+     VALUES ('booking-x', $1, 'inspection-x', 'agent-x', 'slot-x', $2, $3, 'cancelled', $4, $5, 500000, 'NGN', 24, 'Full walkthrough', $6, 1, $7, $6, $6)`,
+    [TENANT, listingId, participantId, later, new Date(Date.parse(later) + 3600000).toISOString(), now, `Agent rescheduled; ${written}`],
+  );
+  // A booking someone else requested, with the participant as its agent, carries the same text.
+  const requester = await seedWhatsAppHistory(db, "+2348000073097", TENANT, "requester");
+  await db.execute(
+    `INSERT INTO homes_inspection_requests (id, tenant_id, listing_id, listing_version, requester_participant_id, status, scope, note, source_event_id, created_at, updated_at)
+     VALUES ('inspection-y', $1, $2, 1, $3, 'pending_assignment', 'Full walkthrough', NULL, 'inspection-y', $4, $4)`,
+    [TENANT, listingId, requester.participant.id, now],
+  );
+  await db.execute(
+    "INSERT INTO homes_inspection_agent_slots (id, tenant_id, agent_id, starts_at, ends_at, status, created_at, updated_at) VALUES ('slot-y', $1, 'agent-x', $2, $3, 'open', $4, $4)",
+    [TENANT, new Date(Date.parse(later) + 7200000).toISOString(), new Date(Date.parse(later) + 10800000).toISOString(), now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_bookings (id, tenant_id, request_id, agent_id, slot_id, listing_id, requester_participant_id, status, starts_at, ends_at, fee_minor_units, currency,
+       cancellation_window_hours, scope, confirmed_at, listing_version, cancellation_reason, created_at, updated_at)
+     VALUES ('booking-y', $1, 'inspection-y', 'agent-x', 'slot-y', $2, $3, 'cancelled', $4, $5, 500000, 'NGN', 24, 'Full walkthrough', $6, 1, $7, $6, $6)`,
+    [TENANT, listingId, requester.participant.id, new Date(Date.parse(later) + 7200000).toISOString(), new Date(Date.parse(later) + 10800000).toISOString(), now, `Agent unavailable; ${written}`],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_evidence (id, tenant_id, request_id, booking_id, listing_id, kind, notes, visibility, created_by_participant_id, source_event_id, created_at)
+     VALUES ('evidence-x', $1, 'inspection-x', 'booking-x', $2, 'note', $3, 'requester', $4, 'evidence-x', $5)`,
+    [TENANT, listingId, `Gate locked; ${written}`, participantId, now],
+  );
+  await db.execute(
+    `INSERT INTO homes_inspection_reports (id, tenant_id, request_id, booking_id, listing_id, agent_participant_id, status, summary, findings, checklist_json, submitted_at, created_at, updated_at)
+     VALUES ('report-x', $1, 'inspection-x', 'booking-x', $2, $3, 'submitted', $4, 'Roof fine', '{}', $5, $5, $5)`,
+    [TENANT, listingId, participantId, `Questions; ${written}`, now],
+  );
+  const offer = await upsertHomesAccessOffer(db, { tenantId: TENANT, code: "urgency-24h", version: 1, durationHours: 24, benefits: ["instant_alerts", "priority_processing"] as never,
+    amountMinorUnits: 500_000, currency: "NGN", title: "24-hour urgency pass", summary: "Alerts arrive without the standard wait.", sortOrder: 1, status: "active", now });
+  const checkoutProvider = createSandboxHomesAccessCheckoutProvider({ secret: "erasure-checkout-secret" });
+  const checkout = await startHomesAccessCheckout(db, { enabled: true, tenantId: TENANT, participantId, offerId: offer.id, provider: checkoutProvider.provider, traceId: "erasure-checkout", now });
   await db.execute(
     `INSERT INTO homes_inspection_offers (id, tenant_id, request_id, agent_id, version, status, fee_minor_units, includes, slot_id, report_due_at, expense_minor_units,
        expense_description, cancellation_window_hours, cancellation_fee_minor_units, refund_terms, expires_at, created_at)
@@ -236,7 +283,7 @@ async function seedErasureSubjects(db: AppDatabase, input: { participantId: stri
      VALUES ('connection-event-x', $1, 'match', 'match-x', $2, 'interest_expressed', 'connection-x', $3, $4, $5)`,
     [TENANT, phone, `trace:${phone}`, JSON.stringify({ contact: phone }), now],
   );
-  return { alert: alert.command.id, delivered: delivered.command.id };
+  return { alert: alert.command.id, delivered: delivered.command.id, checkout, checkoutProvider };
 }
 
 /** Ordinary writes to one seeded row of every protected Homes history table still fail. */
@@ -295,7 +342,7 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
     const exposed = await rowsContaining(db, digits, OTHER_TENANT);
     for (const table of ["homes_participants", "homes_listings", "homes_search_subscriptions", "homes_listing_events", "homes_search_events", "homes_mobile_sessions", "homes_mobile_auth_challenges", "inbox_events", "outbox_commands", "homes_approved_testers", "users",
       "platform_pending_confirmations", "homes_identity_checks", "homes_inspection_applications", "homes_inspection_requests", "homes_inspection_offers",
-      "homes_access_events", "homes_journey_events", "homes_connection_events"]) {
+      "homes_access_events", "homes_journey_events", "homes_connection_events", "homes_inspection_bookings", "homes_inspection_evidence", "homes_inspection_reports"]) {
       assert.ok(exposed[table], `${table} should hold the number before erasure`);
     }
     const completed = await runtime.eraseOverHttp(token, "a");
@@ -344,7 +391,26 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
       { bank_code: "", bank_name: "", account_number_encrypted: "", account_last4: "0000", account_name: "", status: "removed" });
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_inspection_payment_destinations WHERE participant_id = $1 AND (account_number_encrypted <> '' OR account_name <> '' OR bank_code <> '')", [session.participantId]))?.count), 0);
     assert.deepEqual(await db.queryOne("SELECT display_name, experience FROM homes_inspection_applications WHERE id = 'application-x'"), { display_name: "[erased]", experience: "[erased]" });
-    assert.equal((await db.queryOne<{ note: string }>("SELECT note FROM homes_inspection_requests WHERE id = 'inspection-x'"))?.note, "Gate code with security; call [erased]");
+    // Every spelling of the number in the participant's inspection text is erased, as agent and as requester.
+    const erasedText = `call ${phoneSpellings(phone).map(() => "[erased]").join(", or ")}, or [erased]`;
+    assert.deepEqual(await db.queryOne(`SELECT r.note, a.scope_summary, b.cancellation_reason, e.notes, rep.summary FROM homes_inspection_requests r
+      JOIN homes_inspection_agents a ON a.id = 'agent-x' JOIN homes_inspection_bookings b ON b.id = 'booking-x'
+      JOIN homes_inspection_evidence e ON e.id = 'evidence-x' JOIN homes_inspection_reports rep ON rep.id = 'report-x' WHERE r.id = 'inspection-x'`), {
+      note: `Gate code with security; ${erasedText}`, scope_summary: `Walkthroughs; ${erasedText}`, cancellation_reason: `Agent rescheduled; ${erasedText}`,
+      notes: `Gate locked; ${erasedText}`, summary: `Questions; ${erasedText}`,
+    });
+    assert.equal((await db.queryOne<{ reason: string }>("SELECT cancellation_reason AS reason FROM homes_inspection_bookings WHERE id = 'booking-y'"))?.reason, `Agent unavailable; ${erasedText}`);
+    for (const spelling of phoneSpellings(phone).slice(0, -1)) assert.deepEqual(await rowsContaining(db, spelling, OTHER_TENANT), {}, spelling);
+    // The open checkout can no longer be paid; a late signed payment goes to refund review, not to a pass.
+    assert.deepEqual(await db.queryOne("SELECT status, failure_code, provider_checkout_url FROM homes_access_checkouts WHERE id = $1", [subjects.checkout.id]),
+      { status: "failed", failure_code: "privacy_erased", provider_checkout_url: null });
+    const late = subjects.checkoutProvider.signEvent({ eventId: "late-pay", type: "payment_confirmed", checkoutReference: subjects.checkout.id,
+      providerReference: subjects.checkoutProvider.providerReferenceFor(subjects.checkout.id), amountMinorUnits: subjects.checkout.amountMinorUnits, currency: subjects.checkout.currency, occurredAt: new Date().toISOString() });
+    const lateResult = await applyHomesAccessCheckoutWebhook(db, { enabled: true, tenantId: TENANT, verifier: subjects.checkoutProvider.verifier, ...late });
+    assert.deepEqual([lateResult.checkout.status, lateResult.checkout.failureCode], ["failed", "refund_review"]);
+    assert.deepEqual(await db.queryOne("SELECT status, payment_evidence_id, grant_id, paid_at FROM homes_access_checkouts WHERE id = $1", [subjects.checkout.id]),
+      { status: "failed", payment_evidence_id: null, grant_id: null, paid_at: null });
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'homes_access.checkout_refund_review' AND entity_id = $1", [subjects.checkout.id]))?.count), 1);
     assert.deepEqual(await db.queryOne("SELECT includes, expense_description, refund_terms FROM homes_inspection_offers WHERE id = 'offer-x'"),
       { includes: "Walkthrough and photos; WhatsApp [erased]", expense_description: "Transport, receipts to [erased]", refund_terms: "Refund on request via [erased]" });
     const marker = `deleted:participant:${session.participantId}`;
@@ -399,12 +465,13 @@ test("a send settling after erasure leaves no provider data on the erased rows a
       authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
 
     const response = { contacts: [{ wa_id: phone.slice(1) }] };
-    await assert.rejects(() => completeOutboxCommand(db, inFlight.command.id, { providerReference: "wamid.out", response }), /not claimable/);
+    // The send in flight at erasure records that it happened and nothing else.
+    assert.equal((await completeOutboxCommand(db, inFlight.command.id, { providerReference: "wamid.out", response })).status, "completed");
     const settled = await completeOutboxCommand(db, ambiguous.command.id, { providerReference: "wamid.out2", response });
     assert.equal(settled.status, "completed");
-    assert.deepEqual(await db.query("SELECT status, response_json, provider_reference, privacy_erased_at IS NOT NULL AS erased FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY ordering_sequence", [[inFlight.command.id, ambiguous.command.id]]), [
-      { status: "cancelled", response_json: null, provider_reference: null, erased: true },
-      { status: "completed", response_json: null, provider_reference: null, erased: true },
+    assert.deepEqual(await db.query("SELECT status, error_type, response_json, provider_reference, privacy_erased_at IS NOT NULL AS erased FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY ordering_sequence", [[inFlight.command.id, ambiguous.command.id]]), [
+      { status: "completed", error_type: "privacy_erased_in_flight", response_json: null, provider_reference: null, erased: true },
+      { status: "completed", error_type: null, response_json: null, provider_reference: null, erased: true },
     ]);
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands x WHERE x::text LIKE '%8000073071%'"))?.count), 0);
 
@@ -430,6 +497,14 @@ test("a forged erasure scope cannot rewrite a live participant's immutable histo
     await assert.rejects(() => db.transaction(async (transaction) => {
       await transaction.execute("SELECT homes_privacy_redact_participant_history($1, $2, $3, $4)", [TENANT, seeded.participant.id, phone, `homes:${authority.requestId}`]);
     }));
+    // A session temp table named like the participant table, showing the live participant as erased,
+    // must not satisfy the trigger: its routines resolve tables in the migration schema, pg_temp last.
+    await assert.rejects(() => db.transaction(async (transaction) => {
+      await transaction.execute(`CREATE TEMP TABLE homes_participants ON COMMIT DROP AS SELECT * FROM homes_participants WHERE id = '${seeded.participant.id}'`);
+      await transaction.execute("UPDATE pg_temp.homes_participants SET user_id = NULL, erased_at = $1", [new Date().toISOString()]);
+      await transaction.execute("SELECT set_config('neo.homes_erasure_scope', $1, true)", [`${TENANT}|${seeded.participant.id}|8000073011|homes:${authority.requestId}`]);
+      await transaction.execute("UPDATE homes_listing_events SET actor_id = $1 WHERE listing_id = $2", [`deleted:participant:${seeded.participant.id}`, seeded.listing.id]);
+    }), /immutable/);
     assert.deepEqual(await db.query("SELECT * FROM homes_listing_events WHERE listing_id = $1 ORDER BY id", [seeded.listing.id]), events);
   } finally { await runtime.close(); }
 });
@@ -657,6 +732,89 @@ test("canonical account erasure reaches the linked Homes participant, its proofs
     assert.notEqual(reenrolled.userId, session.userId);
     assert.notEqual(reenrolled.participantId, session.participantId);
     assert.equal((await db.queryOne<{ user_id: string | null }>("SELECT user_id FROM homes_participants WHERE id = $1", [session.participantId]))?.user_id, null);
+  } finally { await runtime.close(); }
+});
+
+test("canonical account erasure leaves no Homes queue row that can be claimed, replayed or keyed by the number", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073061";
+    const digits = phone.slice(-10);
+    await createUser(db, { phoneNumber: phone, name: "Canonical queue owner", roles: ["buyer"] });
+    const { session } = await runtime.signIn(phone);
+    const queue = await seedQueue(db, phone, "canonical");
+    const admin = await createUser(db, { phoneNumber: "+2348099900061", name: "Privacy admin", roles: ["ops_admin"] });
+    const opened = await createPrivacyDeletionRequest(db, { userId: session.userId!, phoneNumber: phone });
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id }, requestId: opened.request.id, status: "completed", notes: "Execute canonical erasure.",
+      executionEnabled: true, uploadStorage: memoryStorage(),
+    });
+    assert.equal(completed.status, "completed");
+
+    const inbox = await db.query<{ status: string; erased: boolean; conversation_key: string }>(
+      "SELECT status, privacy_erased_at IS NOT NULL AS erased, conversation_key FROM inbox_events WHERE id = ANY($1::text[]) ORDER BY id", [[queue.pending, queue.dead]]);
+    const outbox = await db.query<{ status: string; erased: boolean; aggregate_id: string }>(
+      "SELECT status, privacy_erased_at IS NOT NULL AS erased, aggregate_id FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY id", [[queue.reply, queue.deadReply]]);
+    assert.equal(inbox.length + outbox.length, 4);
+    for (const row of [...inbox, ...outbox]) {
+      assert.equal(row.erased, true, "every Homes queue row of the number is privacy-erased");
+      assert.ok(["cancelled", "dead_letter"].includes(row.status), `${row.status} is not a claimable state`);
+    }
+    for (const row of inbox) assert.doesNotMatch(row.conversation_key, new RegExp(digits));
+    for (const row of outbox) assert.match(row.aggregate_id, /^erased:/);
+    for (const [table, column] of [["inbox_events", "conversation_key"], ["outbox_commands", "aggregate_id"], ["outbox_aggregate_sequences", "aggregate_id"]]) {
+      assert.equal(Number((await db.queryOne<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table} WHERE strpos(${column}, $1) > 0`, [digits]))?.count), 0, `${table}.${column}`);
+    }
+    await assert.rejects(() => replayInboxEvent(db, queue.dead, { actorType: "admin", actorId: "ops" }), /no longer available/);
+    await assert.rejects(() => replayOutboxCommand(db, queue.deadReply, { actorType: "admin", actorId: "ops" }), /no longer available/);
+    await assert.rejects(() => replayOutboxCommand(db, queue.reply, { actorType: "admin", actorId: "ops" }), /no longer available|can be replayed/);
+    // Far in the future every lease and backoff has expired; no worker is ever handed these rows.
+    const ours = new Set([queue.pending, queue.dead, queue.reply, queue.deadReply]);
+    for (let claimed = await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }); claimed; claimed = await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" })) {
+      assert.ok(!ours.has(claimed.id), "an erased inbox row was claimed");
+    }
+    for (let claimed = await claimNextOutboxCommand(db, "worker", { now: "2099-01-01T00:00:00.000Z" }); claimed; claimed = await claimNextOutboxCommand(db, "worker", { now: "2099-01-01T00:00:00.000Z" })) {
+      assert.ok(!ours.has(claimed.id), "an erased outbox row was claimed");
+    }
+  } finally { await runtime.close(); }
+});
+
+test("redaction erases every written spelling of the number and leaves longer numbers alone", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const redact = async (value: string) => (await db.queryOne<{ value: string }>("SELECT homes_privacy_redact_text($1, '8031400001') AS value", [value]))!.value;
+    for (const spelling of ["+2348031400001", "2348031400001", "08031400001", "8031400001", "0803 140 0001", "+234 803 140 0001", "803-140-0001", "0803.140.0001",
+      "(0803) 140 0001", "+234 (0) 803 140 0001", "+234-803-140-0001", "+23408031400001", ...phoneSpellings("+2348031400001")]) {
+      assert.equal(await redact(spelling), "[erased]", spelling);
+    }
+    assert.equal(await redact("call 0803 140 0001 now, or id:2348031400001:x"), "call [erased] now, or id:[erased]:x");
+    for (const longer of ["+23480314000012", "98031400001", "002348031400001", "80314000012", "18031400001", "0803 140 00012", "08031400002"]) {
+      assert.equal(await redact(longer), longer, `${longer} is a different number`);
+    }
+  } finally { await db.close(); }
+});
+
+test("a reconciliation resolved after erasure stores no provider reference", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073062";
+    const seeded = await seedWhatsAppHistory(db, phone);
+    const reconciling = await enqueueOutboxCommand(db, { tenantId: TENANT, domain: "homes", commandType: "whatsapp_reply", aggregateType: "conversation", aggregateId: `${ROUTE}:${phone}`,
+      payload: { to: phone, body: "hi" }, idempotencyKey: "reconcile-1", orderingSequence: 1, provider: "mock" });
+    await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending' WHERE id = $1", [reconciling.command.id]);
+    const before = await getOutboxCommand(db, reconciling.command.id);
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: seeded.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-reconcile", traceId: "erase-reconcile",
+      authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
+    const resolved = await resolveOutboxReconciliation(db, reconciling.command.id, {
+      outcome: "succeeded", providerReference: "wamid.reconciled", evidence: { verified: true, contractVersion: before.commandContractVersion, providerReference: "wamid.reconciled" },
+      actor: { actorType: "admin", actorId: "ops" }, note: "Provider confirmed delivery.",
+    });
+    assert.equal(resolved.status, "completed");
+    assert.deepEqual(await db.queryOne("SELECT provider_reference, response_json, privacy_erased_at IS NOT NULL AS erased FROM outbox_commands WHERE id = $1", [reconciling.command.id]),
+      { provider_reference: null, response_json: null, erased: true });
   } finally { await runtime.close(); }
 });
 

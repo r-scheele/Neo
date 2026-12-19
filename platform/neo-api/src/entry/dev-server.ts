@@ -432,6 +432,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         }
         if (!result.inbox && !result.outbox) break;
       }
+    } catch (error) {
+      // A failed worker pass is retried on the next tick; it must never take the process down.
+      // Only the error name is logged: messages can carry queue or personal data.
+      if (env.APP_ENV !== "test") console.error("Durable worker pass failed", error instanceof Error ? error.name : "UnknownError");
     } finally {
       workerRunning = false;
       input.onWorkerStateChange?.(false);

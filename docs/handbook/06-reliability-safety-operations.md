@@ -95,18 +95,29 @@ checks; it cancels and clears owned inbox and outbox rows (`privacy_erased_at`, 
 replayed again), including Homes notifications that name the participant or carry the number and
 every undelivered introduction for either side, and revokes introduction disclosure. Introductions
 resolve both contacts from the participant records at send time and send nothing once disclosure is
-revoked or either side is erased. A send that settles after erasure leaves no provider response or
-reference on the erased row. Reviewed WhatsApp and app confirmations keep their outcome but lose the
+revoked or either side is erased. Dispatch and erasure lock the introduction before the
+participants, so an erasure waits for an in-flight send instead of deadlocking with it. A send that
+settles after erasure leaves no provider response or reference on the erased row; a row cancelled
+while its send was in flight records only that it completed (`privacy_erased_in_flight`), and a
+late failure or deferral on an erased row is a no-op. A failed worker pass is logged by error name
+and retried on the next tick. Reviewed WhatsApp and app confirmations keep their outcome but lose the
 actor, session, payload and summary. Bank destinations are cleared, inspection applications, request
-notes and offer text are redacted. The participant keeps an opaque `deleted:participant:<id>` marker
+notes, offer text, agent scope summaries, evidence notes, report summaries and booking cancellation
+reasons are redacted. Redaction matches every usual spelling of the national number (`+234`, `234`,
+`0`, `(0)` or no prefix, with spaces, dashes, dots or parentheses) and leaves longer digit runs
+alone. Open access-pass checkouts are closed (`privacy_erased`); a signed payment that still arrives
+is never a pass and is recorded as `refund_review` for staff, with no refund sent. The participant keeps an opaque `deleted:participant:<id>` marker
 with no user link, so the same number can enrol again as a new participant. Immutable Homes history
 is redacted only by `homes_privacy_redact_participant_history` inside the erasure transaction: the
 event triggers admit a change only for an erased, unlinked participant that still holds the number
 being redacted, with a deletion request of that participant or number. Ordinary UPDATE and DELETE
 still fail, and once the marker replaces the number no scope can name it again. The application
 owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other roles out; the state
-check is what makes a call outside erasure harmless. Canonical account erasure erases the linked
-Homes participant, deletes checkout identity proofs and sets `identity_state = 'erased'`. Expired
+check is what makes a call outside erasure harmless, and the routines pin `search_path` to their
+schema with `pg_temp` last so a temporary table cannot fake that state. Canonical account erasure erases the linked
+Homes participant first, before any fulfilment category and while queue keys still hold the number
+(keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
+checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly.
 
 ### Ownership
