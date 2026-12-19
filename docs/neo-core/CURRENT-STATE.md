@@ -98,6 +98,9 @@ real payment, production deployment or production database was used.
 
 ## Milestone 0 integration and Milestone 1 progress
 
+The entries below record earlier integration checkpoints. See [CURRENT-STATUS.md](CURRENT-STATUS.md)
+and [HANDOFF.md](HANDOFF.md) for the current programme head, open work and operating rules.
+
 - Milestone 0 records, open-source research, target architecture/ADRs, traceability
   matrix and issue manifest were integrated into `programme/neo-core` through
   PR [#178](https://github.com/r-scheele/Neo/pull/178)
@@ -199,8 +202,8 @@ real payment, production deployment or production database was used.
   published definitions. The backend stores each run, decision and deadline, enforces
   reviewer scope, and uses the programme transition and payment reconciliation for the
   result. Generated review interfaces are planned in #145.
-- Current issue worktree: `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`
-  on branch `ab/feat-0143-workflow-engine`; isolated test database
+- At the #143 checkpoint, the worktree was `/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-wt-0143-workflow-engine`
+  on branch `ab/feat-0143-workflow-engine`, with isolated test database
   `neo_test_0143` on port `5549`.
 
 ## Known boundaries and external gates

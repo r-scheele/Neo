@@ -3,6 +3,13 @@
 GitHub is the authoritative lifecycle record. This file is the durable repository
 mirror of the [master roadmap issue #128](https://github.com/r-scheele/Neo/issues/128).
 
+> **Product direction (2026-12-18).** Neo is one product on one public WhatsApp number. Commerce,
+> Homes and Registrations are capabilities inside that experience, not separate customer products.
+> Customers describe what they need in text, pictures, documents or voice notes. Neo staff install,
+> certify and manage every integration. The consolidated Neo roadmap and all new GitHub issues are
+> owned by the Neo everyday tasks backlog (issues from #258). Do not create a competing backlog from
+> this programme; #128 tracks the Neo Core programme scope within it.
+
 ## Accepted direction
 
 Neo extends the existing modular monolith and Neo Platform Core with reusable

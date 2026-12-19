@@ -3,7 +3,7 @@
   "programme": "Neo Core Programme",
   "masterIssue": 128,
   "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-  "generatedAt": "2026-12-18T15:30:00Z",
+  "generatedAt": "2026-12-18T22:14:09Z",
   "notes": "GitHub is the authoritative lifecycle record. Update this manifest after issue creation, completion, branch/PR changes and genuine blockers.",
   "issues": [
     {
@@ -1616,7 +1616,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Master programme roadmap; track integration and update statuses."
+      "nextAction": "Reconcile the open epics and outstanding gates against the programme roadmap and record completion evidence."
     },
     {
       "programmeId": "NC-129",
@@ -1692,7 +1692,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Reconcile the engine's published versions, programme runtime and shared surfaces against the epic's acceptance criteria before closing it."
     },
     {
       "programmeId": "NC-131",
@@ -1724,7 +1724,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Finish the football completeness check (#153) and track real-customer commercial validation (#157). Academy, education-consultant and group-travel issues are closed."
     },
     {
       "programmeId": "NC-132",
@@ -1757,7 +1757,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Track the remaining external reliability work (#167) and localisation (#170) against the shared-capability epic."
     },
     {
       "programmeId": "NC-133",
@@ -1790,7 +1790,7 @@
       "verificationEvidence": [],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Track #171 through crash-recovery coverage, killable isolation and the external desktop/live adapter gates."
     },
     {
       "programmeId": "NC-134",
@@ -1808,7 +1808,6 @@
         "security",
         "migration",
         "priority:P0",
-        "status:ready",
         "neo-core"
       ],
       "dependencies": [],
@@ -1854,7 +1853,6 @@
         "security",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -1906,7 +1904,6 @@
         "security",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -1955,7 +1952,6 @@
         "security",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2005,7 +2001,6 @@
         "migration",
         "operations",
         "priority:P1",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2285,7 +2280,6 @@
         "infrastructure",
         "migration",
         "priority:P0",
-        "status:blocked",
         "neo-core"
       ],
       "dependencies": [
@@ -2429,9 +2423,9 @@
       "title": "[M3] Implement document collection, secure uploads, checklists and review",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2447,7 +2441,7 @@
       "branch": "ab/feat-0148-document-acceptance",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "52bc948d5df3c8260d9f6b74852bf0817e6bb6fd",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/236",
       "acceptanceCriteria": [
         "Document checklist and statuses appear for football/academy/education-consultant definitions from configuration.",
@@ -2455,10 +2449,12 @@
         "Missing documents trigger reminders and can be requested across channels; replacement preserves history.",
         "Files expire/delete according to policy and remain unreadable to unauthorized actors after token revocation."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #236 merged into programme/neo-core at 0ac8cc2. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 52bc948."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #236 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-149",
@@ -2586,9 +2582,9 @@
       "title": "[M6] Enforce application-scoped permissions, audit and change history across generated surfaces",
       "parentEpic": 130,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2602,21 +2598,24 @@
         145,
         150
       ],
-      "branch": "ab/feat-0152-permission-acceptance",
+      "branch": "ab/fix-0152-owner-history",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": "https://github.com/r-scheele/Neo/pull/235",
+      "implementationCommit": "0ce6d09bd81035fc03208f615abf3ddd73d90873",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/249",
       "acceptanceCriteria": [
         "A single cross-surface permission matrix passes for owner/admin/reviewer/coordinator/participant across WhatsApp/web/API/worker.",
         "No surface trusts client/model-supplied role/tenant/owner identifiers.",
         "Every permission and application-version change is audited and visible to authorized owners.",
         "Cross-tenant and cross-application IDOR tests fail closed."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #235 merged into programme/neo-core at d6c17f4. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on bd63492.",
+        "PR #249 merged into programme/neo-core at a4dbcb3. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 0ce6d09. Review: coordinator PASS. Trial merge: onto c41b78d green."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #235 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-153",
@@ -2627,7 +2626,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "ready",
       "labels": [
         "feature",
         "evaluation",
@@ -2654,7 +2653,7 @@
       "branch": "ab/feat-0153-football-followups",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "388715ce20c6b4ac2c870db3f8f55acfd59ecb02",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/233",
       "acceptanceCriteria": [
         "End-to-end test drives the complete organiser and team journey through supported channels/surfaces on PostgreSQL 17, with restart recovery and concurrent submission capacity protection.",
@@ -2663,10 +2662,13 @@
         "No football-specific rules hardcoded in generic engine code; configuration/domain extension owns them.",
         "All permissions, tenant isolation, audit, and existing Commerce/Homes regression gates pass."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #224 merged into programme/neo-core at 75ba053. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 64a6c05.",
+        "PR #233 merged into programme/neo-core at 46d7136. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 388715c."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #233 into programme/neo-core."
+      "nextAction": "Check the full football acceptance criteria before closing. The base scenario and organiser reviews (#224) and late-payment refund review, status filtering, roster export and WhatsApp flow (#233) are merged."
     },
     {
       "programmeId": "NC-154",
@@ -2675,9 +2677,9 @@
       "title": "[M5] Deliver training academy reuse acceptance scenario",
       "parentEpic": 131,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -2694,7 +2696,7 @@
       "branch": "ab/feat-0154-training-academy",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "b8fc14fd36f0dbed6d0bb0dc03949a5dfd26b0c4",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/228",
       "acceptanceCriteria": [
         "Academy programme generated on the same engine: form reuse, application-specific validation, document requirements, three-instalment payment plan, outstanding balances, verified provider evidence, reminders, student IDs and administrative reporting.",
@@ -2703,10 +2705,12 @@
         "Assessment of programme-specific engineering is recorded; any abstraction failure identified is corrected with regression coverage before expanding further.",
         "Existing football scenario and Commerce/Homes suites remain green."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #228 merged into programme/neo-core at 3abe89b. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on b8fc14f."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #228 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-155",
@@ -2755,9 +2759,9 @@
       "title": "[M7] Deliver group travel management acceptance scenario",
       "parentEpic": 131,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -2776,7 +2780,7 @@
       "branch": "ab/docs-0156-travel-followups",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "ab6ae3536f954f6c81706180982b09288359a45b",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/240",
       "acceptanceCriteria": [
         "A travel programme can be configured and run on the same application engine with traveller/booking/payment/document relationships and tenant isolation.",
@@ -2784,10 +2788,12 @@
         "Existing football/academy/document scenarios do not regress.",
         "Reusable vs travel-specific engineering is documented with follow-up issues for domain extensions."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #240 merged into programme/neo-core at 255ac51. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on ab6ae35."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #240 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-157",
@@ -2824,8 +2830,11 @@
       ],
       "verificationEvidence": [],
       "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": null
+      "externalBlockers": [
+        "Commercial validation requires real customers.",
+        "Football acceptance completeness check (#153)."
+      ],
+      "nextAction": "Complete the onboarding and commercial validation plan with real customers. Verify #153 first. #154 is closed."
     },
     {
       "programmeId": "NC-158",
@@ -2834,9 +2843,9 @@
       "title": "[M7] Build unified messaging capability for applications",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -2852,7 +2861,7 @@
       "branch": "ab/feat-0158-messaging-callbacks",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "92b7c0e2d6cfe994c4c2a5c8bcf31eb7b1b64723",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/239",
       "acceptanceCriteria": [
         "Messaging jobs are idempotent, tenant scoped, consent/opt-out checked and durable across restart.",
@@ -2860,10 +2869,14 @@
         "Templates cannot leak secrets/private fields; personalization comes from records.",
         "Mock/sandbox adapters prove contracts without live sends."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "PR #239 merged into programme/neo-core at c6a104e. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 92b7c0e."
+      ],
+      "reviewFindings": [
+        "Trace-only inbox rows for mixed receipt batches, direct backend receipt guard tests, receipt failure error classification, and manual reconciliation after a recipient number changes (F1–F4)."
+      ],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #239 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-159",
@@ -2872,9 +2885,9 @@
       "title": "[M7] Build scheduling and booking capability",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "migration",
@@ -2889,7 +2902,7 @@
       "branch": "ab/feat-0159-booking-acceptance",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "42ccf02fe6976a122d9f5e7954c67054a200a1b6",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/237",
       "acceptanceCriteria": [
         "Availability and slot generation respect timezone, duration, buffers, capacity and blackout dates.",
@@ -2897,10 +2910,12 @@
         "Paid-before-confirm rules use verified payments; unpaid/expired reservations release safely.",
         "Reschedule/cancel/waitlist and reminders survive restart and are audited."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #237 merged into programme/neo-core at d86a7ef. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 42ccf02."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #237 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-160",
@@ -3022,9 +3037,9 @@
       "title": "[M7] Build reusable identity verification capability for applicants and businesses",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -3040,7 +3055,7 @@
       "branch": "ab/feat-0163-verification-privacy",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "1b27678f2ec1d30dabd3bdfd548896f88699aefa",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/242",
       "acceptanceCriteria": [
         "Verification state is derived only from provider/authorized evidence, never customer claims/screenshots.",
@@ -3048,10 +3063,16 @@
         "Manual review/rejection/expiry and retries are durable and audited.",
         "Workspace isolation and role permissions prevent cross-tenant verification access."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #242 into programme/neo-core."
+      "verificationEvidence": [
+        "PR #242 merged into programme/neo-core at 6bd7000. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 1b27678."
+      ],
+      "reviewFindings": [
+        "Broaden privacy leak checks, use collision-resistant synthetic markers, and commit seller self-decision and cross-reviewer confirmation tests (R2-F1–F3). A certified production evidence reader remains external (R2-F4)."
+      ],
+      "externalBlockers": [
+        "A certified production evidence reader is required before enabling live verification."
+      ],
+      "nextAction": null
     },
     {
       "programmeId": "NC-164",
@@ -3060,9 +3081,9 @@
       "title": "[M7] Build external integration connection framework for business systems",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P2",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -3079,7 +3100,7 @@
       "branch": "ab/feat-0164-connection-acceptance",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "193e32292525a2d4de5018a3680306728aee3ce0",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/241",
       "acceptanceCriteria": [
         "A workspace can connect/disconnect a mock provider with encrypted credentials, verified webhook and audit trail; revocation fails closed.",
@@ -3087,10 +3108,12 @@
         "Provider credentials are never exposed in UI/logs/prompts/exports; cross-workspace use denied.",
         "New live provider adoption requires certification issue and evidence, not code presence."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #241 merged into programme/neo-core at b357490. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 193e322."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #241 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-165",
@@ -3099,9 +3122,9 @@
       "title": "[M7] Build data intelligence for patterns, anomalies and opportunities over authoritative records",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P2",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -3116,7 +3139,7 @@
       "branch": "ab/feat-0165-insight-planner",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "25fa0ff2de9ec6b84401fe6a7344f100eb8568dc",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/238",
       "acceptanceCriteria": [
         "Detectors produce reproducible results from test fixtures and match exact source records.",
@@ -3124,10 +3147,12 @@
         "False-positive/false-negative behavior is documented and covered by tests.",
         "No cross-tenant data leaks."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #238 merged into programme/neo-core at fae2236. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 25fa0ff."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #238 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-166",
@@ -3136,9 +3161,9 @@
       "title": "[M7] Implement platform billing, plans and usage metering",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "security",
@@ -3151,20 +3176,26 @@
         134,
         135
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/fix-0175-insight-budget",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "f8c076f628087d86d33c50da533997a282d50246",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/251",
       "acceptanceCriteria": [
         "Entitlements gate capabilities server-side consistently across web/WhatsApp/worker; exceeding limits fails closed or prompts upgrade.",
         "Usage metering is idempotent, tenant scoped and auditable; duplicate events do not double-charge/count.",
         "Plan changes/trials/cancellation produce deterministic state and evidence.",
         "No live money movement or production billing activation is claimed from sandbox tests."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #245 merged into programme/neo-core at 26ee1da. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on d86da99.",
+        "PR #248 merged into programme/neo-core at cbe6eea. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 41ac74d. Review: coordinator PASS. Trial merge: onto a4dbcb3 green.",
+        "PR #251 merged into programme/neo-core at 684c5af. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on f8c076f. Review: r2 PASS 9.23. Trial merge: onto cbe6eea green."
+      ],
       "reviewFindings": [],
-      "externalBlockers": [],
+      "externalBlockers": [
+        "Production billing activation and live payment remain external."
+      ],
       "nextAction": null
     },
     {
@@ -3176,7 +3207,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P0",
-      "status": "in_progress",
+      "status": "blocked",
       "labels": [
         "feature",
         "infrastructure",
@@ -3190,21 +3221,29 @@
         136,
         139
       ],
-      "branch": "ab/feat-0167-security-baseline",
+      "branch": "ab/fix-0167-baseline-f6-f9",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": "https://github.com/r-scheele/Neo/pull/231",
+      "implementationCommit": "8c5ba74405f39bc76e8fc2596dae1c4e9eb17a06",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/250",
       "acceptanceCriteria": [
         "Security/privacy/reliability test matrix passes on PostgreSQL 17 with negative cases.",
         "No high/critical dependency advisory on production paths; no secrets in config/output.",
         "Every new application table has explicit privacy classification/deletion policy.",
         "Runbook documents local/test/sandbox boundaries, rollback and operator recovery."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #231 into programme/neo-core."
+      "verificationEvidence": [
+        "PR #231 merged into programme/neo-core at 4e62b0c. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 861bc97.",
+        "PR #247 merged into programme/neo-core at c41b78d. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 21e0ac5. Review: PASS 9.35. Trial merge: onto 568fcb5 green.",
+        "PR #250 merged into programme/neo-core at 2f7b21d. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 8c5ba74. Review: PASS 9.15. Trial merge: onto 348d76b green."
+      ],
+      "reviewFindings": [
+        "Track #247 N3, worker-side system-error classification, and tests for the system-error code format and ignored request ID on malformed paths."
+      ],
+      "externalBlockers": [
+        "Production alerts, log retention, managed backups and live provider costs require real infrastructure."
+      ],
+      "nextAction": "Track production alerts, log retention, managed backups and live provider costs. The application baseline and follow-ups #231, #247 and #250 are merged."
     },
     {
       "programmeId": "NC-168",
@@ -3213,9 +3252,9 @@
       "title": "[M7] Extend evaluation and regression harness to Neo Core acceptance scenarios",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "blocked",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -3230,18 +3269,21 @@
         155,
         156
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/fix-0168-eval-followups",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "8ccaae261ff5deac22b5915e41be4a05909fcdf4",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/253",
       "acceptanceCriteria": [
         "All acceptance scenarios have deterministic owning tests/fixtures and pass on PostgreSQL 17.",
         "Negative/adversarial cases fail closed as specified.",
         "The harness can run locally without live provider calls and produces reviewable evidence.",
         "Existing Commerce/Homes evaluation suites remain green."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #244 merged into programme/neo-core at 7f82dbc. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on b306d07.",
+        "PR #253 merged into programme/neo-core at 1aeb3c5. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 8ccaae2. Review: coordinator PASS. Trial merge: onto 684c5af green; full eval 19/19."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
       "nextAction": null
@@ -3255,7 +3297,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "blocked",
+      "status": "in_progress",
       "labels": [
         "feature",
         "priority:P2",
@@ -3267,21 +3309,29 @@
         154,
         156
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/fix-0169-template-nits",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "e7fa016b3468f03a349c5fef641d99c4a359803a",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/252",
       "acceptanceCriteria": [
         "Templates instantiate on the same engine with their own wording/branding and isolated domain extensions.",
         "Generic engine contains no template-specific conditionals; extension contracts are versioned and tested.",
         "Each template has an onboarding flow and acceptance test on PostgreSQL 17.",
         "Unvalidated templates are clearly marked planned, not marketable."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": null
+      "verificationEvidence": [
+        "PR #243 merged into programme/neo-core at 1d327db. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on c78430b.",
+        "PR #246 merged into programme/neo-core at ea64eeb. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on d0a75c7.",
+        "PR #252 merged into programme/neo-core at a2bb7ec. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on e7fa016. Review: coordinator PASS. Trial merge: onto 2f7b21d green."
+      ],
+      "reviewFindings": [
+        "Earlier #243 review notes cover the boundary test word list and file exclusion, confirmation replay behaviour, and the record-name fallback (N1–N4). #252 merged #246 N1–N3."
+      ],
+      "externalBlockers": [
+        "Planned templates are blocked on commercial validation (#157)."
+      ],
+      "nextAction": "Membership association, appointment booking, event management, property management and solar aftercare templates remain subject to commercial validation (#157)."
     },
     {
       "programmeId": "NC-170",
@@ -3290,9 +3340,9 @@
       "title": "[M9] Implement internationalisation, accessibility and low-bandwidth application experience",
       "parentEpic": 132,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P2",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "evaluation",
@@ -3304,21 +3354,26 @@
         145,
         147
       ],
-      "branch": "ab/feat-0170-localisation-low-bandwidth",
+      "branch": "ab/fix-0170-localisation-followups",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": "https://github.com/r-scheele/Neo/pull/234",
+      "implementationCommit": "16be007e918d45127b2d3551fe066323c0b0b27b",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/255",
       "acceptanceCriteria": [
         "Accessibility checks and responsive tests pass for generated registration/dashboard components; no horizontal overflow at 390px.",
         "Locale/timezone formatting and translated copy work through configuration without code changes.",
         "Low-bandwidth/draft recovery tests pass and do not lose submissions.",
         "Unsupported locales fall back safely and are disclosed."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "PR #234 merged into programme/neo-core at 568fcb5. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on e00cf3c. Review: merge-4 PASS 9.3. Trial merge: onto 6bd7000 green.",
+        "PR #255 merged into programme/neo-core at 3c18029. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 16be007. Review: r2 PASS 9.23. Trial merge: onto a2bb7ec green."
+      ],
+      "reviewFindings": [
+        "#255 merged R170-8–R170-13 and review-4 N1–N3. Its second review records low notes N1, N3, N4, N5 and N6 in the coordinator ledger."
+      ],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #234 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-171",
@@ -3343,21 +3398,29 @@
         136,
         167
       ],
-      "branch": "ab/feat-0171-browser-runtime",
+      "branch": "ab/fix-0171-crash-recovery-test",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": "https://github.com/r-scheele/Neo/pull/230",
+      "implementationCommit": "fa0b61532100c13ebff9ee14b662c7dabe239f34",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/256",
       "acceptanceCriteria": [
         "Authorised test task completes end to end with verification evidence and cost/step limits enforced.",
         "Unauthorised navigation, credential escalation, external side effects without confirmation and runaway execution fail closed.",
         "Checkpoint/human takeover/recovery after interruption works and is audited.",
         "Local/mock environment needs no paid infrastructure; production credential/legal gates are explicit external blockers."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #230 into programme/neo-core."
+      "verificationEvidence": [
+        "PR #230 merged into programme/neo-core at 165ba93. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on f3af8a4.",
+        "PR #254 merged into programme/neo-core at 348d76b. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 3789dd4. Review: r2 PASS 9.18. Trial merge: onto 1aeb3c5 green.",
+        "PR #256 merged into programme/neo-core at 513b9fc. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on fa0b615. Review: coordinator PASS. Trial merge: onto 3c18029 green."
+      ],
+      "reviewFindings": [
+        "#254 notes cover a lock for late results and how a pending failure is displayed."
+      ],
+      "externalBlockers": [
+        "Desktop/live adapters, production credentials and legal gates remain external."
+      ],
+      "nextAction": "Require a killable, network-restricted process before any real adapter. Desktop/live adapters, production credentials and legal gates remain external."
     },
     {
       "programmeId": "NC-172",
@@ -3461,21 +3524,23 @@
         95,
         96
       ],
-      "branch": null,
-      "worktree": null,
+      "branch": "ab/feat-0174-context-consolidation",
+      "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": null,
+      "implementationCommit": "85f93d7d8e247a83c1e1eb598561ca93b6513a0d",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/226",
       "acceptanceCriteria": [
         "Long conversations/contexts compact to configured bounds while retaining active goals, constraints, confirmations and required evidence.",
         "Replay reproduces the same context/summary and never reads/writes providers or mutates authoritative domain state.",
         "Redaction/retention rules apply; sensitive data does not leak into summaries.",
         "Tests cover boundary, empty/oversized context and compaction failure preserving the safe original state."
       ],
-      "verificationEvidence": [],
+      "verificationEvidence": [
+        "PR #226 merged into programme/neo-core at f04dfb3. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 85f93d7."
+      ],
       "reviewFindings": [],
       "externalBlockers": [],
-      "nextAction": null
+      "nextAction": "Design workspace-bound Commerce sessions before automatic WhatsApp compaction. This touches the unified number and identity and is not auto-scheduled."
     },
     {
       "programmeId": "NC-175",
@@ -3484,9 +3549,9 @@
       "title": "[M2] Enforce per-goal and per-turn model cost budgets with fallback and telemetry",
       "parentEpic": 92,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -3498,21 +3563,26 @@
         98,
         102
       ],
-      "branch": "ab/feat-0175-cost-budgets",
+      "branch": "ab/fix-0175-insight-budget",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
-      "pullRequest": "https://github.com/r-scheele/Neo/pull/227",
+      "implementationCommit": "f8c076f628087d86d33c50da533997a282d50246",
+      "pullRequest": "https://github.com/r-scheele/Neo/pull/251",
       "acceptanceCriteria": [
         "A turn/goal cannot exceed configured token/cost limits; over-budget work fails closed or takes the approved fallback while preserving safe state.",
         "Budget decisions are deterministic and recorded with model/provider/attempt evidence.",
         "Deterministic fast paths prove zero model calls; mock providers prove fallback/ceiling boundaries.",
         "Tenant isolation prevents one workspace's usage from affecting another's budget policy."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "PR #227 merged into programme/neo-core at d0273b7. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on 45a0cd0.",
+        "PR #251 merged into programme/neo-core at 684c5af. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on f8c076f. Review: r2 PASS 9.23. Trial merge: onto cbe6eea green."
+      ],
+      "reviewFindings": [
+        "#251 notes cover an abort during budget reservation (N-2), N-3 and logging billing errors as network failures (NIT-4)."
+      ],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #227 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-176",
@@ -3521,9 +3591,9 @@
       "title": "[M2] Add versioned reusable procedure registry compiled through Platform Core tools",
       "parentEpic": 92,
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
-      "state": "OPEN",
+      "state": "CLOSED",
       "priority": "P1",
-      "status": "in_progress",
+      "status": "complete",
       "labels": [
         "feature",
         "infrastructure",
@@ -3537,7 +3607,7 @@
       "branch": "ab/feat-0176-procedure-registry",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "b4d8641753dc8d359215a9420de017315980967b",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/229",
       "acceptanceCriteria": [
         "A procedure compiles into a registered dependency graph only if every referenced tool/policy/confirmation contract exists and is allowed for the domain.",
@@ -3545,10 +3615,14 @@
         "Procedures are replayable under their historical version and cannot bypass existing confirmation/idempotency/permission order.",
         "Tests prove reuse across two domains without adding domain logic to Platform Core."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
+      "verificationEvidence": [
+        "PR #229 merged into programme/neo-core at 5fa4604. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on b4d8641."
+      ],
+      "reviewFindings": [
+        "R1–R4 cover settling dead-lettered runs, attributing worker outcomes to a system actor, planning a concurrent rebuild of migration 157's index before production, and documenting retries for terminal runs."
+      ],
       "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #229 into programme/neo-core."
+      "nextAction": null
     },
     {
       "programmeId": "NC-177",
@@ -3559,7 +3633,7 @@
       "milestone": "M8 — Neo Core Platform and Neo Registrations",
       "state": "OPEN",
       "priority": "P2",
-      "status": "in_progress",
+      "status": "blocked",
       "labels": [
         "feature",
         "security",
@@ -3574,7 +3648,7 @@
       "branch": "ab/feat-0177-profile-memory",
       "worktree": "/Users/Abdul/Desktop/code/neo-app/.worktrees/neo-core-evidence/parallel/round-05",
       "baseCommit": "32286c271e70001e6b0005c838c2aaf90cce5db6",
-      "implementationCommit": null,
+      "implementationCommit": "e69d24df4b571eff750adb92af833aeb31749823",
       "pullRequest": "https://github.com/r-scheele/Neo/pull/232",
       "acceptanceCriteria": [
         "Memory is stored/used only with recorded consent and purpose; opt-out/deletion removes or pseudonymizes it across reads, prompts and derived caches.",
@@ -3582,10 +3656,16 @@
         "Prompt/context builder includes only permitted, relevant memory within budget and redacts sensitive fields.",
         "Privacy deletion tests cover new tables and prove no stale memory remains in retrieval."
       ],
-      "verificationEvidence": [],
-      "reviewFindings": [],
-      "externalBlockers": [],
-      "nextAction": "Independent review, repair and integration of PR #232 into programme/neo-core."
+      "verificationEvidence": [
+        "PR #232 merged into programme/neo-core at c5cbefe. GitHub Verify, PostgreSQL tests and WhatsApp Lab passed on e69d24d."
+      ],
+      "reviewFindings": [
+        "F1–F4 cover memory purge at member revocation, concurrent erasure planning, respecting legal holds and adding committed cross-session/workspace token and seller-page tests. N-A–N-E cover leak assertions, key order, a test comment, a duplicate read and doc wording."
+      ],
+      "externalBlockers": [
+        "WhatsApp use of profile memory depends on #94."
+      ],
+      "nextAction": "Track WhatsApp use of profile memory (#94) and remaining privacy hardening and tests. The profile memory and programme-insight use (#232) and route hardening (#247) are merged."
     }
   ]
 }
