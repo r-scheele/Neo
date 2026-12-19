@@ -1,3 +1,4 @@
+import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
@@ -136,7 +137,7 @@ export async function processHomesSupplyConversation(
       isHomesDemandIntent(body) ? "homes_demand_entry" : "homes_entry_clarification",
       text(isHomesDemandIntent(body)
         ? "Tell me the apartment you need, in your own words. For example: “2 bedroom around Gwarinpa, nothing pass ₦4m.”"
-        : "I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need."),
+        : `I’m ${neoBrand("neo").name}. I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need.`),
       undefined,
       0,
     );
@@ -167,7 +168,7 @@ export async function processHomesSupplyConversation(
   }
   if (isWithdrawIntent(body)) {
     const withdrawn = await withdrawHomesListing(db, { ...scope, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
-    return result("homes_listing_withdrawn", text("Your Neo Homes listing has been withdrawn. It is no longer available for matching."), withdrawn.id, 1);
+    return result("homes_listing_withdrawn", text(`Your ${neoBrand("neo").name} listing has been withdrawn. It is no longer available for matching.`), withdrawn.id, 1);
   }
 
   const cancelToken = cancelConfirmationToken(body);
@@ -205,7 +206,7 @@ export async function processHomesSupplyConversation(
           urgencyAccessEnabled: (input as typeof input & { features?: HomesConversationFeatures }).features?.urgencyAccess === true,
         });
       }
-      return result("homes_listing_published", text("Your listing is published on Neo Homes for free. Your exact location and private media remain protected; Neo will only use approved listing details for relevant matching."), published.id, 1);
+      return result("homes_listing_published", text(`Your listing is published on ${neoBrand("neo").name} for free. Your exact location and private media remain protected; ${neoBrand("neo").name} will only use approved listing details for relevant matching.`), published.id, 1);
     } catch {
       return result("homes_listing_confirmation_rejected", homesReply("That publication action is stale, expired, or not yours. Nothing was published.", [{ id: "resume", title: "Review listing" }]), listing.id, 0);
     }
@@ -254,7 +255,7 @@ export async function processHomesSupplyConversation(
       now,
     });
     if (`${staged.summary}\n\nPublish this listing?`.length > 1024) {
-      return result("homes_listing_review_in_app", text("Your itemised cost review is too long for a WhatsApp confirmation. Open this listing in Neo Homes to review every charge and confirm publication."), listing.id, 1);
+      return result("homes_listing_review_in_app", text(`Your itemised cost review is too long for a WhatsApp confirmation. Open this listing in the ${neoBrand("neo").name} app to review every charge and confirm publication.`), listing.id, 1);
     }
     return result("homes_listing_review_ready", {
       messageType: "interactive",
@@ -420,7 +421,7 @@ function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundM
     "rent and period": "What is the rent and period? For example: ₦3,500,000 annual or ₦450,000 monthly.",
     "rent periods due upfront": `How many ${listing.rentPeriod === "monthly" ? "months" : "years"} of rent are included in Total package? For example: 1 ${listing.rentPeriod === "monthly" ? "month" : "year"}. Choose Unknown if not confirmed.`,
     "associated fees": "Add each charge with its amount, schedule, inclusion, payment timing and refundability. Example: Service charge ₦250,000 annual 1 year included non-refundable. Charges paid separately remain visible. Unknown details stay unconfirmed.",
-    "cost breakdown review": "Open this listing in Neo Homes and review its itemised Total package and charges paid separately before publication.",
+    "cost breakdown review": `Open this listing in the ${neoBrand("neo").name} app and review its itemised Total package and charges paid separately before publication.`,
     "availability date": "When is it available? Send the date as YYYY-MM-DD.",
     "safe area label": "What area can Neo show to seekers? Give an area only, such as Gwarinpa, Abuja. Do not send the exact address.",
     "interior photo or walkthrough": "Send a private interior photo or short walkthrough video. It will not be echoed back into chat.",
@@ -536,7 +537,7 @@ function safeInputError(error: unknown): string {
 }
 function text(body: string): WhatsAppOutboundMessagePayload { return { messageType: "text", body }; }
 function homesEntryMenu(): WhatsAppOutboundMessagePayload {
-  const body = "Hi 👋🏾 What would you like to do? You can also type what you need in your own words.";
+  const body = `Hi, I’m ${neoBrand("neo").name}. Tell me what you need, or choose an option below.`;
   return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
     { id: "Find an apartment", title: "Find an apartment" },
     { id: "List an apartment", title: "List an apartment" },

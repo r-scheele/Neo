@@ -1,3 +1,4 @@
+import { neoBrand } from "../shared/brand";
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { extractHomesInitialDemandCriteria } from "./homes-language";
@@ -18,7 +19,7 @@ export async function captureHomesListingDescription(db: AppDatabase, scope: Hom
     const currentDraft = await tx.queryOne<{ input_json: string }>("SELECT input_json FROM homes_rental_cost_drafts WHERE tenant_id=$1 AND listing_id=$2 AND owner_participant_id=$3", [scope.tenantId, listing.id, scope.ownerParticipantId]);
     const previous: RentalCostsInput = { ...(await legacyRentalCostEntry(tx, scope)).input, rentPeriods: listing.rentPeriodsDueUpfront ?? 0, ...(currentDraft ? JSON.parse(currentDraft.input_json) : {}) };
     const originalDescription = [previous.originalDescription, scope.description].filter(Boolean).join("\n\n");
-    if (originalDescription.length > 12000) throw new Error("This private listing description is full. Review its saved details in Neo Homes before adding more.");
+    if (originalDescription.length > 12000) throw new Error(`This private listing description is full. Review its saved details in the ${neoBrand("neo").name} app before adding more.`);
     const charges = [...(previous.charges ?? [])];
     for (const charge of extraction.input.charges ?? []) {
       const index = charges.findIndex(saved => saved.feeTypeId === charge.feeTypeId);
