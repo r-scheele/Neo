@@ -40,7 +40,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
+import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
@@ -83,6 +83,7 @@ export type RuntimeWorkerDependencies = {
   paymentRefundsEnabled?: boolean;
   payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
+  stagingCommerceEnv?: RuntimeEnv;
   assistantDialoguePolicyEnabled?: boolean;
   assistantGroundedResponseEnabled?: boolean;
   retentionSellerAttentionEnabled?: boolean;
@@ -438,6 +439,20 @@ export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallback
 export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput): Promise<WhatsAppInboxReceipt>;
 export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses?: WhatsAppStatusReceiver }): Promise<WhatsAppInboxReceipt | undefined> {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
+  if (input.environment === "staging" || (!input.environment && [...input.channelRoutes?.values() ?? []].some((route) => route.environment === "staging"))) {
+    try {
+      if (input.environment !== "staging" || !input.channelRoutes) throw new Error();
+      if (input.provider.name === "meta") {
+        const addresses = metaWhatsAppEnvelopeAddresses(input.rawBody);
+        if (!addresses.length) throw new Error();
+        for (const channelAddress of addresses) resolveInboundRoute(input.channelRoutes, input.provider.name, "staging", { channelAddress });
+      } else {
+        resolveInboundRoute(input.channelRoutes, input.provider.name, "staging", input.provider.parseInboundWebhook(input.rawBody));
+      }
+    } catch {
+      throw new WebhookReceiptError(400, "WhatsApp receiving number is not registered for this environment.");
+    }
+  }
   if (input.provider.name === "meta") {
     const receipts = metaWhatsAppStatusReceipts(input.rawBody);
     const statusEvent = await receiveRegistrationReceipts(db, input, receipts);
@@ -561,14 +576,17 @@ function resolveInboundRoute(
   }
 }
 
-export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; traceId?: string; now?: string }) {
-  let event: PaymentProviderEvent;
+export function parseVerifiedPaymentCallback(provider: PaymentProvider, payload: unknown): PaymentProviderEvent {
   try {
-    event = input.provider.parseWebhook(input.payload);
+    return provider.parseWebhook(payload);
   } catch (error) {
     const signature = /signature/i.test(error instanceof Error ? error.message : String(error));
     throw new WebhookReceiptError(signature ? 401 : 400, signature ? "Invalid payment webhook signature." : "Malformed signed payment event.");
   }
+}
+
+export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; traceId?: string; now?: string }) {
+  const event = parseVerifiedPaymentCallback(input.provider, input.payload);
   const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
   return await receiveInboxEvent(db, {
     provider: input.provider.name,
@@ -683,6 +701,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         uploadStorage: dependencies.uploadStorage,
         payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
         automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
+        stagingCommerceEnv: dependencies.stagingCommerceEnv,
         assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
         assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
         retentionSellerAttentionEnabled: dependencies.retentionSellerAttentionEnabled,

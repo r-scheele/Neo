@@ -313,6 +313,49 @@ export async function queueShipmentQuote(
   return command;
 }
 
+const IN_FLIGHT_OUTBOX_STATUSES: ReadonlySet<OutboxStatus> = new Set(["pending", "processing", "retry", "reconciling"]);
+
+/**
+ * Queues a staging seller quote request for an order. The outbox runs an order's commands in sequence, and an
+ * unresolved quote dead letter (from any key or channel) blocks every later one while carrying a payload that may be
+ * stale. So each unresolved quote dead letter is retired with an audited cancel, never replayed. An in-flight quote is
+ * then returned unchanged; otherwise the next numbered attempt is queued with the current addresses. Concurrent
+ * requests agree on the attempt number, so they converge on one command.
+ */
+export async function queueRetryableShipmentQuote(
+  db: AppDatabase,
+  input: LogisticsQuoteCommandPayload & { provider: LogisticsProvider; traceId: string },
+): Promise<OutboxCommand<LogisticsQuoteCommandPayload>> {
+  const rows = await db.query<{ id: string; idempotency_key: string; status: OutboxStatus; reconciliation_status: string }>(
+    "SELECT id, idempotency_key, status, reconciliation_status FROM outbox_commands WHERE command_type = 'logistics_quote' AND aggregate_id = $1",
+    [input.orderId],
+  );
+  for (const row of rows) {
+    if (row.status === "dead_letter" && row.reconciliation_status !== "failed") await cancelBlockingQuoteDeadLetter(db, row.id, input.actor);
+  }
+  const inFlight = rows.find((row) => IN_FLIGHT_OUTBOX_STATUSES.has(row.status));
+  if (inFlight) return await getOutboxCommand<LogisticsQuoteCommandPayload>(db, inFlight.id);
+  const attemptKey = `seller-order:${input.orderId}:quote:attempt:`;
+  const attempt = rows.filter((row) => row.idempotency_key.startsWith(`logistics_quote:${attemptKey}`)).length + 1;
+  return await queueShipmentQuote(db, { ...input, idempotencyKey: `${attemptKey}${attempt}` });
+}
+
+async function cancelBlockingQuoteDeadLetter(db: AppDatabase, id: string, actor: AuditActor): Promise<void> {
+  await db.transaction(async (transaction) => {
+    const before = await getOutboxCommand(transaction, id);
+    const now = new Date().toISOString();
+    const changed = await transaction.execute(
+      `UPDATE outbox_commands SET status = 'cancelled', error_type = 'SupersededBySellerRetry', error_message = $1, updated_at = $2
+       WHERE id = $3 AND command_type = 'logistics_quote' AND status = 'dead_letter' AND reconciliation_status <> 'failed'`,
+      ["Superseded by a fresh seller quote request.", now, id],
+    );
+    if (Number(changed.changes) !== 1) return; // A concurrent request already retired it.
+    await insertAuditLogAsync(transaction, {
+      actor, action: "outbox.cancelled", entityType: "outbox_command", entityId: id, before, after: await getOutboxCommand(transaction, id),
+    });
+  });
+}
+
 export async function deliverShipmentQuoteCommand(
   db: AppDatabase,
   command: OutboxCommand<LogisticsQuoteCommandPayload>,
@@ -724,6 +767,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
   const api = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
     const response = await fetch(new URL(path, `${baseUrl}/`), {
       method: "POST",
+      ...(env.APP_ENV === "staging" && { redirect: "error" as const }),
       headers: { Accept: "application/json", Authorization: env.SENDBOX_API_KEY!, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),

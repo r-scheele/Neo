@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
-import type { RuntimeEnv } from "./env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 
 export type ClosedBetaPolicy = {
@@ -26,7 +26,7 @@ export type ClosedBetaInbound = {
 
 export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   return {
-    enabled: env.APP_ENV === "production" && Boolean(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED),
+    enabled: isRemoteDeployedEnv(env) && Boolean(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED),
     phoneNumbers: new Set(env.CLOSED_BETA_PHONE_NUMBERS ?? []),
     inviteToken: env.CLOSED_BETA_INVITE_TOKEN,
     whatsappPhoneNumber: env.PUBLIC_WHATSAPP_PHONE_NUMBER,

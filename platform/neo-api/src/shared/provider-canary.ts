@@ -1,6 +1,7 @@
+import { configuredWhatsAppCertificationTarget } from "./whatsapp-routing";
 import { createHash, randomUUID } from "node:crypto";
 
-import type { RuntimeEnv } from "./env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
 import {
   providerCertificationTargetsFromEnv,
@@ -397,13 +398,15 @@ export async function runProviderCanary(
 }
 
 function canaryTargets(env: RuntimeEnv) {
-  return providerCertificationTargetsFromEnv(env, {
+  const targets = providerCertificationTargetsFromEnv(env, {
     whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
     payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : env.PAYMENT_PROVIDER ?? "paystack",
     logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : env.LOGISTICS_PROVIDER ?? "kwik",
     identity: env.MOCK_NIN_PROVIDER ? "mock" : env.NIN_PROVIDER ?? "dojah",
-    payout: env.APP_ENV === "production" ? "disabled" : "mock-hosted",
+    payout: isRemoteDeployedEnv(env) ? "disabled" : "mock-hosted",
   });
+  targets.whatsapp = configuredWhatsAppCertificationTarget(env, targets.whatsapp);
+  return targets;
 }
 
 function assertExplicitCanaryTarget(env: RuntimeEnv, capability: AutomatedCanaryCapability, target: ProviderCertificationTarget): void {

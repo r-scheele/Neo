@@ -1,7 +1,10 @@
+import { createBuyerOrderAuthChallenge } from "../src/commerce/buyer-auth";
+import { createCreatorAuthChallenge } from "../src/shared/creator-auth";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createGroupDeal } from "../src/commerce/group-deals";
 import type { Server } from "node:http";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -27,7 +30,7 @@ import { createCreatorProfile } from "../src/commerce/creators";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createAppServer } from "../src/entry/dev-server";
 import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/commerce/disputes";
-import type { RuntimeEnv } from "../src/shared/env";
+import { readEnv, type RuntimeEnv } from "../src/shared/env";
 import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
 import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, submitPaymentReceipt, type PaymentProvider } from "../src/shared/payments";
 import { createMockPayoutProvider } from "../src/shared/payout-provider";
@@ -811,6 +814,93 @@ test("external checkout route records a click and only redirects to the approved
   });
 });
 
+test("local Homes sandbox callbacks require explicit mock payment opt-in", async () => {
+  await withWebDbAsync(async (db) => {
+    for (const [flag, status] of [[undefined, 503], ["true", 400]] as const) {
+      const env = readEnv({ APP_ENV: "local", DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL,
+        HOMES_ACCESS_SANDBOX_SECRET: "synthetic-homes-sandbox-test", MOCK_PAYMENT_PROVIDER: flag, PROCESS_ROLE: "web" });
+      const server = createAppServer({ db, env });
+      try {
+        const baseUrl = await listen(server);
+        const response = await fetch(`${baseUrl}/api/homes/access-passes/webhook`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+        assert.equal(response.status, status, await response.text());
+      } finally {
+        await close(server);
+      }
+    }
+  });
+});
+
+test("staging web checkout requires both write flags and tester admission, then queues payment", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const tester = "+2348090001111";
+    const env: RuntimeEnv = {
+      ...testEnv, APP_ENV: "staging", APP_URL: "https://staging.example.test",
+      DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL,
+      AUTH_SESSION_SECRET: "synthetic-web-checkout-session-fixture", MOCK_NIN_PROVIDER: true,
+      PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-web-checkout",
+      PRODUCTION_FORBIDDEN_HOSTS: ["production.example.test"],
+      PRODUCTION_FORBIDDEN_DB_HOSTS: ["db.production.example.test"],
+      STAGING_ALLOWED_RECIPIENT_PHONES: [tester, "+2348090001112"],
+      CLOSED_BETA_PHONE_NUMBERS: [tester], MOCK_PAYMENT_PROVIDER: false,
+      PAYSTACK_SECRET_KEY: "sk_test_staging_web_fixture",
+      PAYMENT_DELIVERY_MODE: undefined,
+      PROCESS_ROLE: "web",
+    };
+    let paymentCalls = 0;
+    const paymentProvider: PaymentProvider = {
+      ...mockPaymentProvider,
+      name: "paystack",
+      async initiatePayment() { paymentCalls += 1; throw new Error("Unexpected direct payment"); },
+    };
+    const counts = async () => await db.queryOne(
+      `SELECT (SELECT COUNT(*)::int FROM orders) orders,
+              (SELECT COUNT(*)::int FROM inventory_ledger WHERE type = 'order_reserved') reservations,
+              (SELECT COUNT(*)::int FROM outbox_commands WHERE command_type = 'payment_initialize') queued`,
+    );
+    const page = await getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+    assert.ok(page);
+    const deal = await createGroupDeal(db, {
+      actor: { actorType: "user", actorId: fixture.ownerId }, merchantId: fixture.merchantId,
+      productVariantId: page.selected.variant.id, threshold: 2,
+      discountedPrice: 16_000_00, deadlineAt: new Date(Date.now() + 60_000),
+    });
+    const checkoutPath = `/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`;
+    async function checkout(writeFlags: boolean, phoneNumber: string, path = checkoutPath) {
+      const server = createAppServer({ db, paymentProvider, env: {
+        ...env, AUTOMATED_COMMERCE_WRITES_ENABLED: writeFlags, CLOSED_BETA_PROVIDER_WRITES_ENABLED: writeFlags,
+      } });
+      try {
+        const baseUrl = await listen(server);
+        const response = await fetch(`${baseUrl}${path}`, {
+          method: "POST",
+          body: new URLSearchParams({ buyerName: "Staging Buyer", phoneNumber, line1: "4 Buyer Street",
+            city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer" }),
+        });
+        return { status: response.status, body: await response.text() };
+      } finally {
+        await close(server);
+      }
+    }
+    const empty = { orders: 0, reservations: 0, queued: 0 };
+    const disabled = await checkout(false, tester);
+    assert.equal(disabled.status, 400);
+    assert.match(disabled.body, /Staging checkout writes are disabled/);
+    assert.deepEqual(await counts(), empty);
+    assert.equal(paymentCalls, 0);
+    assert.equal((await checkout(true, "+2348090001112")).status, 400);
+    assert.equal((await checkout(false, tester, `/deals/${deal.code}`)).status, 400);
+    assert.equal((await checkout(true, "+2348090001112", `/deals/${deal.code}`)).status, 400);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM group_deal_participants"))?.count, 0);
+    assert.deepEqual(await counts(), empty);
+    const approved = await checkout(true, tester);
+    assert.equal(approved.status, 201, approved.body.match(/role="alert"[^>]*>([^<]+)/)?.[1] ?? "Approved checkout failed");
+    assert.deepEqual(await counts(), { orders: 1, reservations: 1, queued: 1 });
+    assert.equal(paymentCalls, 0);
+  });
+});
+
 test("checkout uses Paystack hosted checkout when payment mock mode is disabled", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
@@ -1391,6 +1481,42 @@ test("seller order actions quote then confirm dispatch", async () => {
     const dispatchSessionId = "seller-dispatch-session";
     const dispatchSecret = "seller-dispatch-secret";
     const dispatchToken = sellerOrderDispatchToken(page, dispatchSessionId, dispatchSecret);
+    const logisticsProvider: LogisticsProvider = {
+      name: "mock",
+      quoteShipment() { assert.fail("Rejected dispatch reached the courier"); },
+      createShipment() { assert.fail("Rejected dispatch booked a courier"); },
+      parseTrackingWebhook() { assert.fail("Unexpected callback"); },
+    };
+    const dispatchRows = async () => await db.queryOne(`SELECT
+      (SELECT jsonb_agg(o ORDER BY id) FROM orders o) orders,
+      (SELECT jsonb_agg(q ORDER BY id) FROM shipment_quotes q) quotes,
+      (SELECT jsonb_agg(s ORDER BY id) FROM shipments s) shipments,
+      (SELECT jsonb_agg(c ORDER BY id) FROM outbox_commands c) outbox`);
+    const unchanged = await dispatchRows();
+    const stagingDispatch = { ...testEnv, APP_ENV: "staging" as const, AUTOMATED_COMMERCE_WRITES_ENABLED: true };
+    for (const [writes, reason] of [[false, /writes are disabled/], [true, /approved WhatsApp testers/]] as const) {
+      await assert.rejects(submitSellerOrderAction(
+        db, page, new URLSearchParams({ intent: "confirm_dispatch", dispatchToken }).toString(), logisticsProvider, undefined,
+        undefined, { sessionId: dispatchSessionId, secret: dispatchSecret },
+        { ...stagingDispatch, CLOSED_BETA_PROVIDER_WRITES_ENABLED: writes },
+      ), reason);
+      assert.deepEqual(await dispatchRows(), unchanged);
+    }
+    const approvedPage = page;
+    const rollback = new Error("Restore the fixture for the legacy dispatch assertions");
+    await assert.rejects(db.transaction(async (tx) => {
+      await submitSellerOrderAction(
+        tx, approvedPage, new URLSearchParams({ intent: "confirm_dispatch", dispatchToken }).toString(), logisticsProvider, undefined,
+        undefined, { sessionId: dispatchSessionId, secret: dispatchSecret },
+        { ...stagingDispatch, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+          CLOSED_BETA_PHONE_NUMBERS: [owner.phoneNumber], STAGING_ALLOWED_RECIPIENT_PHONES: [owner.phoneNumber] },
+      );
+      assert.equal(await shipmentForOrder(tx, checkout.order.id), undefined);
+      assert.equal((await tx.queryOne<{ count: number }>(
+        "SELECT COUNT(*)::int AS count FROM outbox_commands WHERE command_type = 'logistics_book'",
+      ))?.count, 1);
+      throw rollback;
+    }), (error: unknown) => error === rollback);
     const dispatchHtml = renderSellerOrderDetailPage(page, undefined, "csrf", undefined, dispatchToken);
     assert.match(dispatchHtml, new RegExp(`Review the delivery details before dispatching ${checkout.order.items[0]!.titleSnapshot}`));
     assert.match(dispatchHtml, /Pickup: 12 Beauty Market Road/);
@@ -4714,3 +4840,30 @@ function close(server: Server): Promise<void> {
     server.close((error) => (error ? reject(error) : resolve()));
   });
 }
+
+test("buyer order, admin, seller and creator verify paths set Secure for staging and production", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const admin = await createUser(db, { phoneNumber: "+2348000000141", roles: ["ops_admin"], name: "Cookie Admin" });
+    const creator = await createUser(db, { phoneNumber: "+2348000000142", name: "Cookie Creator" });
+    await createCreatorProfile(db, { actor: { actorType: "user", actorId: creator.id }, displayName: "Cookie Creator", handle: "cookie-creator", userId: creator.id });
+    for (const APP_ENV of ["staging", "production", "test"] as const) {
+      const env = { ...testEnv, APP_ENV };
+      const cases = [
+        [`/orders/${checkout.order.orderNumber}/verify`, await createBuyerOrderAuthChallenge(db, checkout.order.orderNumber, "+2348090001111")],
+        ["/admin/verify", await createAdminAuthChallenge(db, admin.phoneNumber)],
+        ["/seller/verify", await createSellerAuthChallenge(db, fixture.sellerPhone)],
+        ["/creator/verify", await createCreatorAuthChallenge(db, creator.phoneNumber)],
+      ] as const;
+      for (const [path, challenge] of cases) {
+        const result = await webResponseForRequest(db, env, "GET", `${path}?token=${challenge.token}`, undefined, {
+          uploadStorage: { get: assert.fail, put: assert.fail, remove: assert.fail },
+        });
+        assert.equal(result?.status, 303, path);
+        const cookie = result?.headers?.["Set-Cookie"] ?? "";
+        assert.match(cookie, /; HttpOnly/i, path);
+        assert.equal(/; Secure(?:;|$)/i.test(cookie), APP_ENV !== "test", `${APP_ENV} ${path}`);
+      }
+    }
+  });
+});

@@ -167,6 +167,32 @@ test("worker restart reuses the stable outbox key so the provider can deduplicat
   }
 });
 
+test("concurrent enqueues of one idempotency key all return the same command without a unique-constraint error", async () => {
+  const db = await queueDb();
+  try {
+    const enqueue = (body: string) => enqueueOutboxCommand(db, {
+      commandType: "logistics_quote",
+      aggregateType: "order",
+      aggregateId: "order-race-1",
+      payload: { body },
+      idempotencyKey: "logistics_quote:seller-order:order-race-1:quote:attempt:2",
+      orderingSequence: 0,
+      provider: "mock",
+      now: "2026-07-14T10:00:00.000Z",
+    });
+    const results = await Promise.allSettled(Array.from({ length: 6 }, (_, index) => enqueue(`attempt ${index}`)));
+    assert.deepEqual(results.map((result) => result.status === "fulfilled" ? "ok" : String(result.reason)), Array(6).fill("ok"));
+    const settled = results.map((result) => (result as PromiseFulfilledResult<Awaited<ReturnType<typeof enqueue>>>).value);
+    assert.equal(new Set(settled.map((result) => result.command.id)).size, 1, "every caller gets the one stored command");
+    assert.deepEqual(settled.map((result) => result.duplicate).sort(), [false, true, true, true, true, true]);
+    const stored = settled.find((result) => !result.duplicate)!.command;
+    assert.ok(settled.every((result) => JSON.stringify(result.command.payload) === JSON.stringify(stored.payload)), "losing callers receive the stored payload, not their own");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM outbox_commands WHERE idempotency_key = $1", [stored.idempotencyKey]))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
 test("transient failures back off while ambiguous provider outcomes require reconciliation", async () => {
   const db = await queueDb();
   try {

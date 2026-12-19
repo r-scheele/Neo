@@ -1,7 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-export type AppEnv = "local" | "test" | "production";
+import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
+
+export type AppEnv = "local" | "test" | "staging" | "production";
+
+export function isRemoteDeployedEnv(env: AppEnv | Pick<RuntimeEnv, "APP_ENV">): boolean {
+  const value = typeof env === "string" ? env : env.APP_ENV;
+  return value === "staging" || value === "production";
+}
+
+export function isProductionEnv(env: AppEnv | Pick<RuntimeEnv, "APP_ENV">): boolean {
+  return (typeof env === "string" ? env : env.APP_ENV) === "production";
+}
 export type ProcessRole = "all" | "web" | "worker";
 export type ProviderDeliveryMode = "direct" | "outbox";
 
@@ -68,6 +79,7 @@ export type RuntimeEnv = {
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
   MOCK_WHATSAPP_PROVIDER: boolean;
   MOCK_PAYMENT_PROVIDER: boolean;
+  MOCK_PAYMENT_PROVIDER_EXPLICIT?: boolean;
   MOCK_LOGISTICS_PROVIDER: boolean;
   MOCK_AI_PROVIDER: boolean;
   MOCK_IDENTITY_PROVIDER: boolean;
@@ -82,6 +94,15 @@ export type RuntimeEnv = {
   PAYOUT_PROVIDER?: string;
   LOGISTICS_PROVIDER?: string;
   AUTH_SESSION_SECRET?: string;
+  HOMES_ACCESS_SANDBOX_SECRET?: string;
+  HOMES_INSPECTION_SANDBOX_SECRET?: string;
+  STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
+  STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
+  PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
+  PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
+  PRODUCTION_FORBIDDEN_HOSTS?: string[];
+  PRODUCTION_FORBIDDEN_DB_HOSTS?: string[];
+  PRODUCTION_FORBIDDEN_STORAGE_BUCKETS?: string[];
   TRUSTED_PROXY_HOPS?: number;
   AUTH_OTP_PEPPER?: string;
   META_APP_ID?: string;
@@ -136,7 +157,7 @@ export type RuntimeEnv = {
 
 type EnvSource = Record<string, string | undefined>;
 
-const APP_ENVS = new Set<AppEnv>(["local", "test", "production"]);
+const APP_ENVS = new Set<AppEnv>(["local", "test", "staging", "production"]);
 const BOOLEAN_FIELDS = [
   "MOCK_WHATSAPP_PROVIDER",
   "MOCK_PAYMENT_PROVIDER",
@@ -149,7 +170,19 @@ const BOOLEAN_FIELDS = [
 
 type BooleanField = (typeof BOOLEAN_FIELDS)[number];
 
+const ISOLATION_LIST_FIELDS = [
+  "STAGING_ALLOWED_RECIPIENT_PHONES",
+  "PRODUCTION_FORBIDDEN_WABA_IDS",
+  "PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS",
+  "PRODUCTION_FORBIDDEN_HOSTS",
+  "PRODUCTION_FORBIDDEN_DB_HOSTS",
+  "PRODUCTION_FORBIDDEN_STORAGE_BUCKETS",
+] as const;
+
 const OPTIONAL_STRING_FIELDS = [
+  "HOMES_ACCESS_SANDBOX_SECRET",
+  "HOMES_INSPECTION_SANDBOX_SECRET",
+  "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
   "UPLOAD_PROVIDER",
@@ -257,12 +290,15 @@ export class EnvError extends Error {
 export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const issues: string[] = [];
   const appEnv = readAppEnv(source.APP_ENV, issues);
+  if (appEnv !== "staging" && hasStagingEnvironmentMarkers(source)) {
+    issues.push("APP_ENV must be explicitly set to staging when staging settings are present.");
+  }
   const appUrl = readUrl(source.APP_URL, appEnv, issues);
   const mockFlags = readMockFlags(source, appEnv, issues);
   const runLiveIntegrationTests = readBoolean(source.RUN_LIVE_INTEGRATION_TESTS, false, "RUN_LIVE_INTEGRATION_TESTS", issues);
   const automatedCommerceWritesEnabled = readBoolean(
     source.AUTOMATED_COMMERCE_WRITES_ENABLED,
-    appEnv !== "production",
+    !isRemoteDeployedEnv(appEnv),
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
@@ -311,7 +347,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("PRIVACY_FULFILMENT_V2_ENFORCED cannot be disabled; terminal privacy completion always requires proved postconditions.");
   }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
-  const defaultDeliveryMode: ProviderDeliveryMode = appEnv === "production" ? "outbox" : "direct";
+  const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
   const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
@@ -377,7 +413,10 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
+    ...Object.fromEntries(ISOLATION_LIST_FIELDS.flatMap((field) => source[field] === undefined
+      ? [] : [[field, source[field].split(",").map((part) => part.trim()).filter(Boolean)]])),
     ...mockFlags,
+    MOCK_PAYMENT_PROVIDER_EXPLICIT: Boolean(blankToUndefined(source.MOCK_PAYMENT_PROVIDER)) && mockFlags.MOCK_PAYMENT_PROVIDER,
     ...optionalStrings,
     ...optionalUrls,
   };
@@ -390,8 +429,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("DATABASE_URL must use postgres:// or postgresql://; SQLite is accepted only by the historical migration-source importer.");
   }
 
-  if (appEnv === "production" && (env.AUTH_SESSION_SECRET?.length ?? 0) < 32) {
-    issues.push("AUTH_SESSION_SECRET must be at least 32 characters when APP_ENV=production.");
+  if (isRemoteDeployedEnv(appEnv) && (env.AUTH_SESSION_SECRET?.length ?? 0) < 32) {
+    issues.push(`AUTH_SESSION_SECRET must be at least 32 characters when APP_ENV=${appEnv}.`);
   }
 
   if (env.META_WHATSAPP_ADDRESS_FLOW_ID && !env.AUTH_SESSION_SECRET) {
@@ -425,16 +464,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   validateHomesEnvironment(env, issues);
 
-  if (appEnv === "production" && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
+  if (isRemoteDeployedEnv(appEnv) && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
     issues.push("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER so public testers reach the exact Commerce route.");
   }
 
-  if (appEnv === "production" && env.AUTOMATED_COMMERCE_WRITES_ENABLED
+  if (isRemoteDeployedEnv(appEnv) && env.AUTOMATED_COMMERCE_WRITES_ENABLED
     && [env.WHATSAPP_DELIVERY_MODE, env.PAYMENT_DELIVERY_MODE, env.LOGISTICS_DELIVERY_MODE].some((mode) => mode !== "outbox")) {
     issues.push("AUTOMATED_COMMERCE_WRITES_ENABLED requires outbox delivery for WhatsApp, payments, and logistics in production.");
   }
 
-  if (appEnv === "production" && env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
+  if (isRemoteDeployedEnv(appEnv) && env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
     if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED) {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires AUTOMATED_COMMERCE_WRITES_ENABLED=true.");
     }
@@ -469,19 +508,19 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     }
   }
 
-  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED
+  if (isRemoteDeployedEnv(appEnv) && env.PAYOUT_TRANSFERS_ENABLED
     && !(env.CLOSED_BETA_PROVIDER_WRITES_ENABLED && (env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED || env.CLOSED_BETA_REAL_MONEY_ENABLED))) {
     issues.push("PAYOUT_TRANSFERS_ENABLED requires the closed-beta provider boundary and an explicit sandbox or real-money mode.");
   }
-  if (appEnv === "production" && env.PAYOUT_TRANSFERS_ENABLED && env.CLOSED_BETA_REAL_MONEY_ENABLED
+  if (isProductionEnv(appEnv) && env.PAYOUT_TRANSFERS_ENABLED && env.CLOSED_BETA_REAL_MONEY_ENABLED
     && ((env.PAYOUT_PROVIDER ?? "paystack") !== "paystack" || !env.PAYSTACK_SECRET_KEY?.startsWith("sk_live_"))) {
     issues.push("Real payout transfers require PAYOUT_PROVIDER=paystack and a Paystack live secret key.");
   }
-  if (appEnv === "production" && (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED || env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)
+  if (isRemoteDeployedEnv(appEnv) && (env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED || env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)
     && !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
     issues.push("Closed-beta sandbox providers require CLOSED_BETA_PROVIDER_WRITES_ENABLED=true.");
   }
-  if (appEnv === "production" && !env.PROVIDER_CERTIFICATION_ENVIRONMENT) {
+  if (isRemoteDeployedEnv(appEnv) && !env.PROVIDER_CERTIFICATION_ENVIRONMENT) {
     issues.push("PROVIDER_CERTIFICATION_ENVIRONMENT is required in production so live evidence is scoped to the deployed environment.");
   }
   if (env.PROVIDER_CERTIFICATION_ENVIRONMENT && !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT)) {
@@ -514,13 +553,13 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       if (!env.FLUTTERWAVE_SECRET_KEY) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_SECRET_KEY.");
       if (!env.FLUTTERWAVE_WEBHOOK_SECRET) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_WEBHOOK_SECRET.");
     } else {
-      issues.push(`PAYMENT_PROVIDER must be paystack or flutterwave, received ${paymentProvider}.`);
+      issues.push(`PAYMENT_PROVIDER must be paystack or flutterwave.`);
     }
   }
 
   if (!env.MOCK_IDENTITY_PROVIDER) {
     if ((env.IDENTITY_PROVIDER ?? "paystack") !== "paystack") {
-      issues.push(`IDENTITY_PROVIDER must be paystack, received ${env.IDENTITY_PROVIDER}.`);
+      issues.push(`IDENTITY_PROVIDER must be paystack.`);
     } else if (!env.PAYSTACK_SECRET_KEY) {
       issues.push("MOCK_IDENTITY_PROVIDER=false requires PAYSTACK_SECRET_KEY.");
     }
@@ -536,7 +575,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       if (!env.DOJAH_APP_ID) issues.push("NIN_PROVIDER=dojah requires DOJAH_APP_ID.");
       if (!env.DOJAH_PRIVATE_KEY) issues.push("NIN_PROVIDER=dojah requires DOJAH_PRIVATE_KEY.");
     } else {
-      issues.push(`NIN_PROVIDER must be dojah or disabled, received ${env.NIN_PROVIDER}.`);
+      issues.push(`NIN_PROVIDER must be dojah or disabled.`);
     }
   }
 
@@ -553,7 +592,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     } else if (logisticsProvider === "manual") {
       // Production-safe disabled boundary: no automated quote or booking calls.
     } else {
-      issues.push(`LOGISTICS_PROVIDER must be kwik, sendbox, or manual, received ${logisticsProvider}.`);
+      issues.push(`LOGISTICS_PROVIDER must be kwik, sendbox, or manual.`);
     }
   }
 
@@ -563,12 +602,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (aiProvider === "openai" && !(env.OPENAI_API_KEY || env.AI_DRAFT_API_KEY || env.DEEPSEEK_API_KEY)) {
       issues.push("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY, AI_DRAFT_API_KEY or DEEPSEEK_API_KEY.");
     } else if (aiProvider !== "openai") {
-      issues.push(`AI_DRAFT_PROVIDER must be openai, received ${aiProvider}.`);
+      issues.push(`AI_DRAFT_PROVIDER must be openai.`);
     }
   }
 
   if (env.UPLOAD_PROVIDER !== undefined && env.UPLOAD_PROVIDER !== "minio" && env.UPLOAD_PROVIDER !== "local") {
-    issues.push(`UPLOAD_PROVIDER must be minio or local, received ${env.UPLOAD_PROVIDER}.`);
+    issues.push(`UPLOAD_PROVIDER must be minio or local.`);
   }
   if (!env.MOCK_UPLOAD_PROVIDER && (env.UPLOAD_PROVIDER ?? "minio") !== "local") {
     for (const field of MINIO_SECRET_FIELDS) {
@@ -578,7 +617,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     }
   }
 
-  if (appEnv === "production") {
+  if (isProductionEnv(appEnv)) {
     requireCredentialVersion(env.META_CREDENTIAL_VERSION, "META_CREDENTIAL_VERSION", issues);
     requireCredentialVersion(env.PAYMENT_CREDENTIAL_VERSION, "PAYMENT_CREDENTIAL_VERSION", issues);
     if ((env.LOGISTICS_PROVIDER ?? "kwik") !== "manual") {
@@ -597,18 +636,188 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       }
     }
   }
+  if (appEnv === "staging") {
+    if (!env.MOCK_WHATSAPP_PROVIDER) requireCredentialVersion(env.META_CREDENTIAL_VERSION, "META_CREDENTIAL_VERSION", issues);
+    if (!env.MOCK_PAYMENT_PROVIDER) requireCredentialVersion(env.PAYMENT_CREDENTIAL_VERSION, "PAYMENT_CREDENTIAL_VERSION", issues);
+    if (!env.MOCK_LOGISTICS_PROVIDER && env.LOGISTICS_PROVIDER !== "manual" && !env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED) {
+      requireCredentialVersion(env.LOGISTICS_CREDENTIAL_VERSION, "LOGISTICS_CREDENTIAL_VERSION", issues);
+    }
+    if (!env.MOCK_UPLOAD_PROVIDER && env.UPLOAD_PROVIDER !== "local") requireCredentialVersion(env.UPLOAD_CREDENTIAL_VERSION, "UPLOAD_CREDENTIAL_VERSION", issues);
+    if (!env.MOCK_NIN_PROVIDER && env.NIN_PROVIDER !== "disabled") requireCredentialVersion(env.IDENTITY_CREDENTIAL_VERSION, "IDENTITY_CREDENTIAL_VERSION", issues);
+  }
 
-  if (runLiveIntegrationTests) {
+  if (runLiveIntegrationTests && appEnv !== "staging") {
     for (const field of missingLiveIntegrationSecretNames(env)) {
       issues.push(`RUN_LIVE_INTEGRATION_TESTS=true requires ${field}.`);
     }
   }
 
+  if (appEnv !== "local" && appEnv !== "test") {
+    issues.push(...validateEnvironmentIsolation(env));
+  }
   if (issues.length > 0) {
-    throw new EnvError(issues);
+    throw new EnvError([...new Set(issues)]);
   }
 
   return env;
+}
+
+export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
+  if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
+    || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
+    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()) return true;
+  try {
+    const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
+    return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
+  } catch {
+    return false;
+  }
+}
+
+export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
+  const issues = new Set<string>();
+  if (env.APP_ENV !== "staging") {
+    if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
+    if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (isProductionEnv(env)) {
+      for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
+      if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");
+      if (env.PROVIDER_CERTIFICATION_ENVIRONMENT?.toLowerCase().startsWith("staging")) {
+        issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
+      }
+    }
+    return [...issues];
+  }
+
+  if (!/^staging-[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? "")) {
+    issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
+  }
+  if (env.META_GRAPH_API_VERSION && !/^v[0-9]+\.[0-9]+$/.test(env.META_GRAPH_API_VERSION)) issues.add("META_GRAPH_API_VERSION");
+  if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.length
+    || env.STAGING_ALLOWED_RECIPIENT_PHONES.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
+    issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
+  }
+  if ((env.AUTH_SESSION_SECRET?.length ?? 0) < 32) issues.add("AUTH_SESSION_SECRET");
+  if (!env.PRODUCTION_FORBIDDEN_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_HOSTS");
+  if (!env.PRODUCTION_FORBIDDEN_DB_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_DB_HOSTS");
+  const forbiddenHosts = new Set(env.PRODUCTION_FORBIDDEN_HOSTS?.map(normalizedIsolationHost));
+  const forbiddenDbHosts = new Set([...forbiddenHosts, ...(env.PRODUCTION_FORBIDDEN_DB_HOSTS ?? []).map(normalizedIsolationHost)]);
+  const dbField = env.DATABASE_URL ? "DATABASE_URL" : "POSTGRES_DATABASE_URL";
+  if (!env[dbField]) issues.add("DATABASE_URL");
+  for (const field of ["DATABASE_URL", "POSTGRES_DATABASE_URL"] as const) {
+    if (!env[field]) continue;
+    const url = isolationUrl(env[field]);
+    if (!url || !["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname
+      || url.hostname.includes(",") || forbiddenDbHosts.has(normalizedIsolationHost(url.hostname))
+      || [...url.searchParams.keys()].some((key) => /^(?:host|hostaddr|socket|connectionstring)$/i.test(key))) issues.add(field);
+  }
+  for (const field of ["APP_URL", "PUBLIC_SITE_URL", "API_URL", "DOCS_URL", "NEO_PARENT_SITE_URL",
+    "NEO_COMMERCE_SITE_URL", "NEO_HOMES_SITE_URL", "NEO_LEGACY_COMMERCE_SITE_URL", "MINIO_ENDPOINT"] as const) {
+    if (!env[field] && field !== "APP_URL") continue;
+    const url = isolationUrl(env[field]);
+    if (!url || url.protocol !== "https:" || forbiddenHosts.has(normalizedIsolationHost(url.hostname))) issues.add(field);
+  }
+  if ((!env.MOCK_UPLOAD_PROVIDER && env.UPLOAD_PROVIDER !== "local") || env.MINIO_BUCKET || env.MINIO_ENDPOINT) {
+    if (!env.PRODUCTION_FORBIDDEN_STORAGE_BUCKETS?.length) issues.add("PRODUCTION_FORBIDDEN_STORAGE_BUCKETS");
+    if (env.MINIO_BUCKET && env.PRODUCTION_FORBIDDEN_STORAGE_BUCKETS?.some((bucket) =>
+      bucket.toLowerCase() === env.MINIO_BUCKET?.trim().toLowerCase())) issues.add("MINIO_BUCKET");
+  }
+
+  const deniedPhones = env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS ?? [];
+  const deniedAccounts = env.PRODUCTION_FORBIDDEN_WABA_IDS ?? [];
+  const metaId = /^[1-9]\d*$/;
+  if (deniedPhones.some((id) => !metaId.test(id))) issues.add("PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS");
+  if (deniedAccounts.some((id) => !metaId.test(id))) issues.add("PRODUCTION_FORBIDDEN_WABA_IDS");
+  const acknowledged = env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID;
+  let seenAcknowledgedAccount = false;
+  function checkAddress(account: string | undefined, phone: string | undefined, accountField: string, phoneField: string) {
+    if (!account && !phone && env.MOCK_WHATSAPP_PROVIDER) return;
+    if (!deniedAccounts.length) issues.add("PRODUCTION_FORBIDDEN_WABA_IDS");
+    if (!deniedPhones.length) issues.add("PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS");
+    if (!account || !metaId.test(account) || (deniedAccounts.includes(account) && account !== acknowledged)) issues.add(accountField);
+    if (!phone || !metaId.test(phone) || deniedPhones.includes(phone)) issues.add(phoneField);
+    if (account && account === acknowledged && deniedAccounts.includes(account)) seenAcknowledgedAccount = true;
+    if (account && deniedAccounts.includes(account) && account !== acknowledged && acknowledged) {
+      issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    }
+  }
+  checkAddress(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, env.META_WHATSAPP_PHONE_NUMBER_ID,
+    "META_WHATSAPP_BUSINESS_ACCOUNT_ID", "META_WHATSAPP_PHONE_NUMBER_ID");
+  let routes: ReturnType<typeof parseWhatsAppNumberRoutes>;
+  try {
+    routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+    for (const route of routes ?? []) {
+      if (route.environment !== "staging") issues.add("WHATSAPP_NUMBER_ROUTES");
+      checkAddress(route.businessAccountId, route.phoneNumberId, "WHATSAPP_NUMBER_ROUTES", "WHATSAPP_NUMBER_ROUTES");
+    }
+  } catch {
+    issues.add("WHATSAPP_NUMBER_ROUTES");
+  }
+  try {
+    parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS);
+    if (!env.MOCK_WHATSAPP_PROVIDER && routes?.length) {
+      if (!routes.some((route) => route.enabled && route.domain === "commerce" && route.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+        && route.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID)) issues.add("WHATSAPP_NUMBER_ROUTES");
+      for (const route of routes.filter((candidate) => candidate.enabled)) {
+        if (!isStagingCredentialVersion(route.credentialVersion)) issues.add("WHATSAPP_NUMBER_ROUTES");
+        const credential = configuredWhatsAppRouteCredential(route, env);
+        if (!credential) issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+        else if (credential.credentialVersion !== route.credentialVersion) {
+          issues.add("WHATSAPP_NUMBER_ROUTES");
+          issues.add("META_CREDENTIAL_VERSION");
+        }
+      }
+    }
+  } catch {
+    issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+  }
+  if (!env.MOCK_WHATSAPP_PROVIDER) {
+    if (!isStagingCredentialVersion(env.META_CREDENTIAL_VERSION)) issues.add("META_CREDENTIAL_VERSION");
+    if (!env.META_WHATSAPP_ACCESS_TOKEN?.trim()) issues.add("META_WHATSAPP_ACCESS_TOKEN");
+  }
+  if (acknowledged && !seenAcknowledgedAccount) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+
+  const paystackTest = /^sk_test_\S+$/.test(env.PAYSTACK_SECRET_KEY ?? "");
+  const flutterwaveTest = /^FLWSECK_TEST-\S+$/.test(env.FLUTTERWAVE_SECRET_KEY ?? "");
+  if (env.PAYSTACK_SECRET_KEY && !paystackTest) issues.add("PAYSTACK_SECRET_KEY");
+  if (env.FLUTTERWAVE_SECRET_KEY && !flutterwaveTest) issues.add("FLUTTERWAVE_SECRET_KEY");
+  if (!env.MOCK_LOGISTICS_PROVIDER && env.LOGISTICS_PROVIDER !== "manual") {
+    if ((env.LOGISTICS_PROVIDER ?? "kwik") === "kwik" || env.KWIK_API_BASE_URL) issues.add("KWIK_API_BASE_URL");
+    if ((env.LOGISTICS_PROVIDER === "sendbox" || env.SENDBOX_API_BASE_URL)
+      && !isSandboxOrigin(env.SENDBOX_API_BASE_URL, "https://sandbox.staging.sendbox.co")) issues.add("SENDBOX_API_BASE_URL");
+  }
+  if (!env.MOCK_NIN_PROVIDER && env.NIN_PROVIDER !== "disabled"
+    && !isSandboxOrigin(env.DOJAH_API_BASE_URL, "https://sandbox.dojah.io")) issues.add("DOJAH_API_BASE_URL");
+  if (env.CLOSED_BETA_REAL_MONEY_ENABLED) issues.add("CLOSED_BETA_REAL_MONEY_ENABLED");
+  if (env.PAYOUT_TRANSFERS_ENABLED && (!env.CLOSED_BETA_PROVIDER_WRITES_ENABLED || !env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED)) {
+    issues.add("PAYOUT_TRANSFERS_ENABLED");
+  }
+  if (env.PAYMENT_REFUNDS_ENABLED && (!env.CLOSED_BETA_PROVIDER_WRITES_ENABLED
+    || (!(env.PAYMENT_PROVIDER === "flutterwave" ? flutterwaveTest : paystackTest) && !env.MOCK_PAYMENT_PROVIDER))) {
+    issues.add("PAYMENT_REFUNDS_ENABLED");
+  }
+  if (env.AUTOMATED_COMMERCE_WRITES_ENABLED) {
+    for (const field of ["WHATSAPP_DELIVERY_MODE", "PAYMENT_DELIVERY_MODE", "LOGISTICS_DELIVERY_MODE"] as const) {
+      if (env[field] === "direct") issues.add(field);
+    }
+  }
+  if (env.SELLER_CATALOG_IMPORT_ENABLED) issues.add("SELLER_CATALOG_IMPORT_ENABLED");
+  return [...issues];
+}
+
+function isolationUrl(value: string | undefined): URL | undefined {
+  return value ? URL.canParse(value) ? new URL(value) : undefined : undefined;
+}
+
+function normalizedIsolationHost(host: string): string {
+  const bare = host.trim().toLowerCase().replace(/\.$/, "");
+  return isolationUrl(`http://${bare}`)?.hostname ?? bare;
+}
+
+function isSandboxOrigin(value: string | undefined, origin: string): boolean {
+  const url = isolationUrl(value);
+  return url?.origin === origin && !url.username && !url.password
+    && !url.search && !url.hash && url.pathname === "/";
 }
 
 function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[], label = "CLOSED_BETA_PHONE_NUMBERS"): string[] {
@@ -694,7 +903,7 @@ function validateHomesEnvironment(env: RuntimeEnv, issues: string[]): void {
       break;
     }
   }
-  if (env.APP_ENV === "production") {
+  if (isRemoteDeployedEnv(env)) {
     if (env.WHATSAPP_DELIVERY_MODE !== "outbox") issues.push("Production Homes requires WHATSAPP_DELIVERY_MODE=outbox.");
     if (!env.APPLICATION_RELEASE) issues.push("Production Homes requires APPLICATION_RELEASE.");
     if (!env.APPLICATION_COMMIT) issues.push("Production Homes requires APPLICATION_COMMIT.");
@@ -717,14 +926,18 @@ function readAllowedHostnames(value: string | undefined, label: string, issues: 
 
 function validateRouteAccessTokenMap(value: string, issues: string[]): void {
   try {
-    const parsed = JSON.parse(value) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0) throw new Error();
-    for (const [profileId, token] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!/^[a-z][a-z0-9-]{0,63}$/.test(profileId) || typeof token !== "string" || !token.trim()) throw new Error();
-    }
+    parseWhatsAppRouteAccessTokens(value);
   } catch {
     issues.push("WHATSAPP_ROUTE_ACCESS_TOKENS must be a non-empty JSON object of stable credential profile IDs to secret values.");
   }
+}
+
+export function effectiveLogisticsDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
+  return env.APP_ENV === "staging" ? "outbox" : env.LOGISTICS_DELIVERY_MODE ?? "direct";
+}
+
+export function effectivePaymentDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
+  return env.APP_ENV === "staging" ? "outbox" : env.PAYMENT_DELIVERY_MODE ?? "direct";
 }
 
 export function isFullyMocked(env: RuntimeEnv): boolean {
@@ -765,7 +978,7 @@ export function docsUrl(env: RuntimeEnv): string {
 
 function specializedProductionUrl(env: RuntimeEnv, configuredUrl: string, subdomain: "app" | "api" | "docs"): string {
   const publicUrl = publicSiteUrl(env);
-  if (env.APP_ENV !== "production" || configuredUrl !== publicUrl) return configuredUrl;
+  if (!isProductionEnv(env) || configuredUrl !== publicUrl) return configuredUrl;
 
   const derived = new URL(publicUrl);
   const rootHostname = derived.hostname.replace(/^www\./i, "");
@@ -836,10 +1049,10 @@ function readAppEnv(value: string | undefined, issues: string[]): AppEnv {
 }
 
 function readUrl(value: string | undefined, appEnv: AppEnv, issues: string[]): string {
-  const appUrl = blankToUndefined(value) ?? (appEnv === "production" ? undefined : "http://localhost:3000");
+  const appUrl = blankToUndefined(value) ?? (isRemoteDeployedEnv(appEnv) ? undefined : "http://localhost:3000");
 
   if (!appUrl) {
-    issues.push("APP_URL is required when APP_ENV=production.");
+    issues.push(`APP_URL is required when APP_ENV=${appEnv}.`);
     return "";
   }
 
@@ -856,13 +1069,13 @@ function readUrl(value: string | undefined, appEnv: AppEnv, issues: string[]): s
 }
 
 function readMockFlags(source: EnvSource, appEnv: AppEnv, issues: string[]): Pick<RuntimeEnv, BooleanField> {
-  const defaultsToMock = appEnv !== "production";
+  const defaultsToMock = !isRemoteDeployedEnv(appEnv);
   const flags = {} as Pick<RuntimeEnv, BooleanField>;
 
   for (const field of BOOLEAN_FIELDS) {
     const value = readBoolean(source[field], defaultsToMock, field, issues);
 
-    if (appEnv === "production" && value) {
+    if (isProductionEnv(appEnv) && value) {
       issues.push(`${field} must be false when APP_ENV=production.`);
     }
 
@@ -977,10 +1190,19 @@ function requireCredentialVersion(value: string | undefined, field: string, issu
   const version = blankToUndefined(value);
   if (!version) {
     issues.push(`${field} is required in production and must identify the deployed credential rotation without containing the credential.`);
-  } else if (/^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(version)
-    || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(version) || version.length > 80) {
+  } else if (!isCredentialVersionLabel(version)) {
     issues.push(`${field} must be a non-secret version label using letters, numbers, dots, colons, slashes, underscores, or hyphens.`);
   }
+}
+
+function isStagingCredentialVersion(value: string | undefined): boolean {
+  const version = blankToUndefined(value);
+  return Boolean(version && isCredentialVersionLabel(version) && !/(?:^|-)unversioned$/i.test(version));
+}
+
+function isCredentialVersionLabel(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(value) && value.length <= 80
+    && !(/^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(value));
 }
 
 function isSupportedRuntimeDatabaseUrl(databaseUrl: string): boolean {

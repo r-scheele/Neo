@@ -16,7 +16,7 @@ test("staging qualification is manual, protected, and read-only", () => {
   assert.doesNotMatch(workflow, /^\s+(?:actions|deployments|id-token|packages|statuses): write$/m);
 });
 
-test("staging qualification binds a protected ref, commit, release, image, and run UUID", () => {
+test("staging qualification binds a protected ref, commit, release, image, database, and run UUID", () => {
   for (const binding of [
     "QUALIFICATION_ALLOWED_REF",
     "QUALIFICATION_COMMIT_SHA",
@@ -24,6 +24,7 @@ test("staging qualification binds a protected ref, commit, release, image, and r
     "QUALIFICATION_RUN_UUID",
     "QUALIFICATION_APPLICATION_RELEASE",
     "QUALIFICATION_IMAGE_DIGEST",
+    "QUALIFICATION_STAGING_DATABASE_TARGET_SHA256",
     "QUALIFICATION_PRODUCT_QUERY",
     "QUALIFICATION_ATTESTATION_KEY_ID",
   ]) {

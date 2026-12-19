@@ -1,3 +1,4 @@
+import type { AppDatabase } from "./db";
 import {
   createHash,
   createPrivateKey,
@@ -48,6 +49,8 @@ export type ReleaseQualificationTarget = {
   endpointOrigin: string;
   databaseTargetSha256: string;
   providerEnvironment: string;
+  runtimeEnvironment: "staging";
+  sharedWabaAcknowledged: boolean;
   meta: {
     wabaIdSha256: string;
     phoneNumberIdSha256: string;
@@ -112,6 +115,7 @@ export type ReleaseQualificationPayload = {
       sellerCount: number;
       steps: ReleaseQualificationStepEvidence[];
       reviewReached: true;
+      quoteProvider: string;
       completionWebhookAccepted: true;
       inboxEventIdSha256: string;
       exactlyOneReply: true;
@@ -179,6 +183,22 @@ export function sha256ReleaseQualificationJson(value: unknown): string {
   return sha256ReleaseQualificationValue(canonicalReleaseQualificationJson(value));
 }
 
+export async function databaseTargetSha256(db: AppDatabase, databaseUrl: string): Promise<string> {
+  const identity = await db.queryOne<{ database_name: string; schema_name: string }>(
+    "SELECT current_database() AS database_name, current_schema() AS schema_name",
+  );
+  if (!identity?.database_name || !identity.schema_name) {
+    throw new ReleaseQualificationError("target_mismatch", "The staging database identity could not be resolved.");
+  }
+  const url = new URL(databaseUrl);
+  return sha256ReleaseQualificationJson({
+    hostname: url.hostname.toLowerCase(),
+    port: url.port || "5432",
+    database: identity.database_name,
+    schema: identity.schema_name,
+  });
+}
+
 export function canonicalReleaseQualificationJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalReleaseQualificationJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -234,9 +254,42 @@ export function signReleaseQualificationEvidence(
     keyId,
     payload,
   } as const;
-  const privateKey = ed25519PrivateKey(input.privateKey);
-  const signature = sign(null, Buffer.from(canonicalReleaseQualificationJson(unsigned)), privateKey).toString("base64url");
-  return { ...unsigned, signature };
+  return signQualificationDocument(unsigned, input.privateKey);
+}
+
+function signQualificationDocument<T extends object>(document: T, privateKey: string): T & { signature: string } {
+  const signature = sign(null, Buffer.from(canonicalReleaseQualificationJson(document)), ed25519PrivateKey(privateKey)).toString("base64url");
+  return { ...document, signature };
+}
+
+export function signManualStagingDiagnostic(payload: {
+  target: ReleaseQualificationTarget;
+  qualificationRunId: string;
+  completedAt: string;
+  inboxEventIdSha256: string;
+  providerMessageIdSha256: string;
+}, input: { privateKey: string; keyId: string }) {
+  return signQualificationDocument({
+    version: "neo-whatsapp-staging-manual-diagnostic-v1",
+    algorithm: RELEASE_QUALIFICATION_SIGNATURE_ALGORITHM,
+    keyId: safeIdentifier(input.keyId, "keyId", 120),
+    payload: { ...payload, logisticsMode: "manual", observed: ["signed_receipt", "one_meta_accepted_reply", "encrypted_ping", "zero_commerce_writes"],
+      unproved: ["quote", "review", "checkout_completion", "checkout_reply", "cart", "pending_action"], promotionEligible: false },
+  }, input.privateKey);
+}
+
+export function assertQualificationAcceptedReply(command: {
+  provider: string; provider_reference: string | null; canonical_payload_json: string;
+}, approvedPhone: string): string {
+  const reference = command.provider_reference;
+  if (command.provider !== "meta" || !reference || !/^wamid\.\S+$/.test(reference)) {
+    throw new Error("The qualification reply has no Meta-accepted message reference.");
+  }
+  const payload = JSON.parse(command.canonical_payload_json) as { message?: { toPhoneNumber?: string } };
+  if (!payload.message?.toPhoneNumber || payload.message.toPhoneNumber.replace(/\D/g, "") !== approvedPhone.replace(/\D/g, "")) {
+    throw new Error("The qualification reply did not target the approved tester.");
+  }
+  return reference;
 }
 
 export function parseReleaseQualificationEvidence(value: unknown): ReleaseQualificationEvidence {
@@ -283,6 +336,10 @@ export function verifyReleaseQualificationEvidence(
   if (canonicalReleaseQualificationJson(evidence.payload.target) !== canonicalReleaseQualificationJson(expectedTarget)) {
     throw new ReleaseQualificationError("target_mismatch", "Release qualification evidence does not match the independently trusted promotion target.");
   }
+  if (evidence.payload.target.providerTargets.some((target) => target.capability === "logistics"
+    && !["kwik", "sendbox"].includes(target.provider))) {
+    throw new ReleaseQualificationError("target_mismatch", "Promotion requires evidence for the certified logistics endpoint.");
+  }
 
   const now = (expectationInput.now ?? new Date()).getTime();
   const notBefore = expectationInput.notBefore instanceof Date ? expectationInput.notBefore.getTime() : Number.NaN;
@@ -323,7 +380,11 @@ function parsePayload(value: unknown, label: string): ReleaseQualificationPayloa
   if (Date.parse(completedAt) < Date.parse(startedAt)) throw schemaError(`${label}.completedAt cannot precede startedAt.`);
   const observedDuration = Date.parse(completedAt) - Date.parse(startedAt);
   if (observedDuration !== durationMs) throw schemaError(`${label}.durationMs does not match its timestamps.`);
+  const target = parseTarget(payload.target, `${label}.target`);
   const assertions = parseAssertions(payload.assertions, `${label}.assertions`);
+  if (assertions.journey.quoteProvider !== target.providerTargets.find(({ capability }) => capability === "logistics")?.provider) {
+    throw schemaError(`${label}.assertions.journey.quoteProvider must match the logistics target.`);
+  }
   if (Date.parse(assertions.meta.previewExpiresAt) <= Date.parse(completedAt)) {
     throw schemaError(`${label}.assertions.meta.previewExpiresAt must be after completedAt.`);
   }
@@ -333,7 +394,7 @@ function parsePayload(value: unknown, label: string): ReleaseQualificationPayloa
     startedAt,
     completedAt,
     durationMs,
-    target: parseTarget(payload.target, `${label}.target`),
+    target,
     assertions,
   };
 }
@@ -346,12 +407,17 @@ function parseTarget(value: unknown, label: string): ReleaseQualificationTarget 
     "endpointOrigin",
     "databaseTargetSha256",
     "providerEnvironment",
+    "runtimeEnvironment",
+    "sharedWabaAcknowledged",
     "meta",
     "providerTargets",
     "runner",
     "ci",
   ]);
   const meta = exactRecord(target.meta, `${label}.meta`, ["wabaIdSha256", "phoneNumberIdSha256", "flowIdSha256", "flowAssetSha256"]);
+  if (target.runtimeEnvironment !== "staging" || typeof target.sharedWabaAcknowledged !== "boolean") {
+    throw schemaError(`${label} requires the staging runtime and shared-account acknowledgement state.`);
+  }
   const runner = exactRecord(target.runner, `${label}.runner`, ["version", "sourceSha256"]);
   const ci = exactRecord(target.ci, `${label}.ci`, ["provider", "repository", "workflow", "runId", "runAttempt", "job", "ref"]);
   if (runner.version !== RELEASE_QUALIFICATION_RUNNER_VERSION) throw schemaError(`${label}.runner.version is unsupported.`);
@@ -364,6 +430,8 @@ function parseTarget(value: unknown, label: string): ReleaseQualificationTarget 
     endpointOrigin: originValue(target.endpointOrigin, `${label}.endpointOrigin`),
     databaseTargetSha256: sha256Value(target.databaseTargetSha256, `${label}.databaseTargetSha256`),
     providerEnvironment: safeIdentifier(stringValue(target.providerEnvironment, `${label}.providerEnvironment`), `${label}.providerEnvironment`, 80),
+    runtimeEnvironment: target.runtimeEnvironment,
+    sharedWabaAcknowledged: target.sharedWabaAcknowledged,
     meta: {
       wabaIdSha256: sha256Value(meta.wabaIdSha256, `${label}.meta.wabaIdSha256`),
       phoneNumberIdSha256: sha256Value(meta.phoneNumberIdSha256, `${label}.meta.phoneNumberIdSha256`),
@@ -441,6 +509,7 @@ function parseAssertions(value: unknown, label: string): ReleaseQualificationPay
     "sellerCount",
     "steps",
     "reviewReached",
+    "quoteProvider",
     "completionWebhookAccepted",
     "inboxEventIdSha256",
     "exactlyOneReply",
@@ -515,6 +584,7 @@ function parseAssertions(value: unknown, label: string): ReleaseQualificationPay
       sellerCount: positiveInteger(journey.sellerCount, `${label}.journey.sellerCount`),
       steps,
       reviewReached: true,
+      quoteProvider: safeIdentifier(stringValue(journey.quoteProvider, `${label}.journey.quoteProvider`), `${label}.journey.quoteProvider`, 80),
       completionWebhookAccepted: true,
       inboxEventIdSha256: sha256Value(journey.inboxEventIdSha256, `${label}.journey.inboxEventIdSha256`),
       exactlyOneReply: true,
