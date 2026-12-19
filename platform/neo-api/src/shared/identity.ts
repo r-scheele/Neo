@@ -1,10 +1,142 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getMerchant } from "../commerce/commerce";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
 import type { RuntimeEnv } from "./env";
+
+type CanonicalParticipantContext = {
+  // Only an authenticated channel adapter can construct this context.
+  tenantId: string;
+  routeId: string;
+  domain: "commerce" | "homes";
+  phoneNumber: string;
+  claim:
+    | { kind: "verified_entry" }
+    | {
+        kind: "stored_owner";
+        tenantId: string;
+        routeId: string;
+        domain: "commerce" | "homes";
+        userId: string;
+        participantId?: string;
+      };
+};
+
+export type CanonicalParticipant = {
+  userId: string;
+  canonicalPhone: string;
+  participantId?: string;
+};
+
+type CanonicalUserRow = { id: string; phone_number: string; identity_state: string };
+type CanonicalHomesRow = {
+  id: string;
+  tenant_id: string;
+  canonical_phone: string;
+  user_id: string | null;
+  erased_at: string | null;
+};
+
+async function canonicalParticipantPhoneKey(db: AppDatabase, phoneNumber: string): Promise<string | undefined> {
+  return (await db.queryOne<{ phone: string | null }>("SELECT canonical_participant_phone_key($1) AS phone", [phoneNumber]))?.phone ?? undefined;
+}
+
+// Every spelling of one number takes the same lock: the key is the canonical
+// participant phone key, never the caller's string.
+export async function withCanonicalParticipantLock<T>(
+  db: AppDatabase,
+  phoneNumber: string,
+  action: (transaction: AppDatabase, canonicalPhone: string) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (transaction) => {
+    const canonicalPhone = await canonicalParticipantPhoneKey(transaction, phoneNumber);
+    if (!canonicalPhone) throw new Error("A canonical participant lock needs a phone number with a canonical key.");
+    return transaction.withAdvisoryLock(`canonical-participant:${canonicalPhone}`, () => action(transaction, canonicalPhone));
+  });
+}
+
+export async function resolveCanonicalParticipant(
+  db: AppDatabase,
+  input: CanonicalParticipantContext,
+): Promise<CanonicalParticipant | undefined> {
+  if (!input.routeId.trim()) return undefined;
+  if (input.claim.kind === "stored_owner" && (
+    input.claim.tenantId !== input.tenantId || input.claim.routeId !== input.routeId || input.claim.domain !== input.domain
+  )) return undefined;
+  const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
+  if (!phone || (input.domain === "homes" && !/^\+234[789][0-9]{9}$/.test(phone))) return undefined;
+
+  return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
+    if (!await transaction.queryOne("SELECT tenant_id FROM canonical_participant_tenants WHERE tenant_id = $1", [input.tenantId])) return undefined;
+    const users = await transaction.query<CanonicalUserRow>(
+      `SELECT id, phone_number, identity_state FROM users
+       WHERE canonical_participant_phone_key(phone_number) = $1 ORDER BY id LIMIT 2 FOR UPDATE`,
+      [canonicalPhone],
+    );
+    const homes = await transaction.query<CanonicalHomesRow>(
+      `SELECT p.id, p.tenant_id, p.canonical_phone, p.user_id, p.erased_at
+       FROM homes_participants p JOIN canonical_participant_tenants t ON t.tenant_id = p.tenant_id
+       WHERE canonical_participant_phone_key(p.canonical_phone) = $1 ORDER BY p.id LIMIT 2 FOR UPDATE OF p`,
+      [canonicalPhone],
+    );
+    const user = users[0];
+    const home = homes[0];
+    if (users.length > 1 || homes.length > 1) return undefined;
+    if (user && (user.phone_number !== canonicalPhone || user.identity_state !== "active")) return undefined;
+    if (home && (home.erased_at || home.canonical_phone !== canonicalPhone || (home.user_id && home.user_id !== user?.id))) return undefined;
+    if (input.domain === "homes" && home && home.tenant_id !== input.tenantId) return undefined;
+
+    if (input.claim.kind === "stored_owner") {
+      if (user?.id !== input.claim.userId) return undefined;
+      if (input.domain === "homes") {
+        if (!home || home.id !== input.claim.participantId || home.user_id !== user.id) return undefined;
+        return { userId: user.id, canonicalPhone, participantId: home.id };
+      }
+      return { userId: user.id, canonicalPhone };
+    }
+
+    const canonicalUser = user ?? await insertCanonicalUser(transaction, canonicalPhone);
+    if (!canonicalUser) return undefined;
+    if (input.domain === "commerce") return { userId: canonicalUser.id, canonicalPhone };
+
+    const existingLink = await transaction.queryOne<{ id: string }>(
+      "SELECT id FROM homes_participants WHERE user_id = $1",
+      [canonicalUser.id],
+    );
+    if (existingLink && existingLink.id !== home?.id) return undefined;
+    if (home) {
+      if (!home.user_id) await transaction.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL", [canonicalUser.id, home.id]);
+      return { userId: canonicalUser.id, canonicalPhone, participantId: home.id };
+    }
+
+    const now = new Date().toISOString();
+    const participant = await transaction.queryOne<{ id: string }>(
+      `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, user_id, created_at, updated_at)
+       VALUES ($1, $2, $3, 'whatsapp', $4, $5, $5) ON CONFLICT (tenant_id, canonical_phone) DO NOTHING
+       RETURNING id`,
+      [randomUUID(), input.tenantId, canonicalPhone, canonicalUser.id, now],
+    );
+    if (!participant) throw new Error("Homes participant changed while resolving the verified owner.");
+    return { userId: canonicalUser.id, canonicalPhone, participantId: participant.id };
+  });
+}
+
+async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string): Promise<CanonicalUserRow | undefined> {
+  const now = new Date().toISOString();
+  const inserted = await db.queryOne<CanonicalUserRow>(
+    `INSERT INTO users (id, phone_number, roles_json, created_at, updated_at)
+     VALUES ($1, $2, '[]', $3, $3) ON CONFLICT (phone_number) DO NOTHING
+     RETURNING id, phone_number, identity_state`,
+    [randomUUID(), canonicalPhone, now],
+  );
+  if (inserted) return inserted;
+  return db.queryOne<CanonicalUserRow>(
+    "SELECT id, phone_number, identity_state FROM users WHERE phone_number = $1 AND identity_state = 'active' FOR UPDATE",
+    [canonicalPhone],
+  );
+}
 
 export type BankOption = { code: string; name: string };
 export type ResolvedBankAccount = { accountName: string; accountNumber: string; bankCode: string; providerReference?: string };
