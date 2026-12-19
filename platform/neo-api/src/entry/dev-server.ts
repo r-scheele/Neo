@@ -1,3 +1,4 @@
+import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
@@ -320,6 +321,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let lastNeoDocumentCleanup = 0;
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
+  let lastIdentityProofPurge = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
@@ -340,6 +342,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
         await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
+        lastIdentityProofPurge = Date.now();
+        await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Identity proof purge failed", error instanceof Error ? error.name : "UnknownError");
         });
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {

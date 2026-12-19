@@ -1,3 +1,4 @@
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
@@ -94,7 +95,7 @@ test("canonical profile photo validates bytes, strips metadata, isolates owners 
     assert.equal((await get(current, again.token)).status, 200);
     const audit = await db.query("SELECT id FROM audit_logs WHERE action='homes.profile_photo.saved' AND entity_id=$1", [a.payload.user.id]);
     assert.equal(audit.length, 2);
-    await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: a.payload.user.id, actorId: a.payload.user.id, sourceEventId: "profile-privacy-test", traceId: "profile-privacy-test" });
+    await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: a.payload.user.id, actorId: a.payload.user.id, sourceEventId: "profile-privacy-test", traceId: "profile-privacy-test", authority: await homesErasureAuthority(db, "neo-homes", a.payload.user.id) });
     assert.equal((await get(current, again.token)).status, 401);
     assert.equal((await db.query("SELECT version FROM homes_profile_photos WHERE participant_id=$1", [a.payload.user.id])).length, 0);
     await drainHomesMediaCleanup(db, storage, 20, 0);

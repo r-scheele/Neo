@@ -1,4 +1,5 @@
 import { requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import type { CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
@@ -35,6 +36,7 @@ export async function processHomesDemandConversation(
   input: {
     tenantId: string; conversationIdentity: string; routeId: string; sourceEventId: string; traceId: string;
     event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean };
+    canonical?: CanonicalParticipantContext;
   },
 ): Promise<HomesSupplyConversationResult | undefined> {
   let body = input.event.body?.trim() ?? "";
@@ -120,7 +122,7 @@ export async function processHomesDemandConversation(
     const created = await createOrResumeHomesSearchDraft(db, {
       tenantId: input.tenantId, actorId: input.event.fromPhoneNumber, phoneNumber: input.event.fromPhoneNumber,
       conversationIdentity: input.conversationIdentity, sourceRouteId: input.routeId, sourceEventId: input.sourceEventId,
-      traceId: input.traceId, now,
+      traceId: input.traceId, now, canonical: input.canonical,
     });
     participant = created.participant;
     draft = created.subscription;

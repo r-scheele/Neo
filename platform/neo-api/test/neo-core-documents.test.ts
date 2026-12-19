@@ -8,8 +8,7 @@ import test from "node:test";
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { webResponseForRequest } from "../src/entry/web";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
+import { createHomesMobileSession, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { renderNeoDocument } from "../src/neo-core/document-templates";
@@ -24,6 +23,7 @@ import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const now = new Date(Date.now() - 60_000).toISOString();
 const expiresAt = () => new Date(Date.now() + 86_400_000).toISOString();
@@ -52,7 +52,7 @@ async function moveToApproved(db: AppDatabase, actor: Awaited<ReturnType<typeof 
 }
 
 async function homesSession(db: AppDatabase, phoneNumber: string) {
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+  const participant = await verifiedHomesParticipant(db, phoneNumber);
   const { session, token } = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
   return { cookie: homesMobileSessionCookie(token).split(";")[0]!, sessionId: session.sessionId, participantId: participant.id };
 }

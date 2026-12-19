@@ -381,7 +381,9 @@ test("a routed Homes message executes the Homes module and never creates Commerc
     assert.equal(delivered?.channelAddress?.phoneNumberId, "phone-homes");
     assert.equal(delivered?.channelAddress?.routeId, "homes-primary");
     assert.match(delivered?.body ?? "", /Share the property's WhatsApp location/);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+    // Signed Homes entry resolves the one canonical Neo identity (no product role), never Commerce state.
+    assert.deepEqual(await db.query("SELECT u.roles_json FROM users u JOIN homes_participants p ON p.user_id = u.id"), [{ roles_json: "[]" }]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);

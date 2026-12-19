@@ -475,7 +475,7 @@ function mapUser(row: UserRow): UserRecord {
     phoneNumber: row.phone_number,
     email: row.email,
     name: row.name,
-    roles: normalizeRoles(JSON.parse(row.roles_json) as string[]),
+    roles: storedRoles(row.roles_json),
     defaultLocation: row.default_location ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -536,6 +536,14 @@ function mapStore(row: StoreRow): StoreRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+// A canonical Neo identity created by Homes entry or the participant backfill has no product
+// role until a Commerce flow grants one. Reading it yields no roles (and no privileges);
+// writes still require at least one valid role.
+function storedRoles(rolesJson: string): UserRole[] {
+  const roles = JSON.parse(rolesJson) as string[];
+  return Array.isArray(roles) && roles.length === 0 ? [] : normalizeRoles(roles);
 }
 
 function normalizeRoles(roles: readonly string[]): UserRole[] {

@@ -1,4 +1,5 @@
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
+import type { CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
@@ -11,9 +12,9 @@ import { homesPhotoConversation } from './homes-photos';
 import { homesMediaPreview, homesPropertyDescription } from './homes-native-media';
 import { homesReply, type HomesChoice } from './homes-replies';
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
-export async function processHomesRenterConversation(db:AppDatabase,input:{tenantId:string;event:WhatsAppInboundWebhookEvent;sourceEventId:string;conversationIdentity:string;routeId?:string;uploadStorage?:UploadStorage;mediaConfig?:{baseUrl:string;secret:string}}):Promise<HomesSupplyConversationResult|undefined>{
+export async function processHomesRenterConversation(db:AppDatabase,input:{tenantId:string;event:WhatsAppInboundWebhookEvent;sourceEventId:string;conversationIdentity:string;routeId?:string;canonical?:CanonicalParticipantContext;uploadStorage?:UploadStorage;mediaConfig?:{baseUrl:string;secret:string}}):Promise<HomesSupplyConversationResult|undefined>{
  const body=input.event.body?.trim()??'';let participant=await db.queryOne<{id:string}>('SELECT id FROM homes_participants WHERE tenant_id=$1 AND canonical_phone=$2',[input.tenantId,normalizeNigerianWhatsAppPhone(input.event.fromPhoneNumber)]);
- if(!participant&&/^(?:support|human|check (?:this|an?)|inspect (?:this|an?))\b/i.test(body))participant=await getOrCreateHomesParticipant(db,{tenantId:input.tenantId,phoneNumber:input.event.fromPhoneNumber});if(!participant)return undefined;
+ if(!participant&&/^(?:support|human|check (?:this|an?)|inspect (?:this|an?))\b/i.test(body))participant=await getOrCreateHomesParticipant(db,{tenantId:input.tenantId,phoneNumber:input.event.fromPhoneNumber,canonical:input.canonical});if(!participant)return undefined;
  const scope={tenantId:input.tenantId,participantId:participant.id};
  const text=(outcome:string,message:string,writes:0|1=0):HomesSupplyConversationResult=>({outcome,writes,message:{messageType:'text',body:message}});
  const buttons=(outcome:string,message:string,choices:HomesChoice[],writes:0|1=0):HomesSupplyConversationResult=>({outcome,writes,message:homesReply(message,choices)});

@@ -3,6 +3,7 @@ import { basename, extname } from "node:path";
 
 import type { AppDatabase } from "../shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
+import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../shared/identity";
 import {
   cancelDomainConfirmation,
   claimDomainConfirmation,
@@ -143,12 +144,28 @@ const HOMES_LISTING_CONFIRMATIONS = defineDomainConfirmationRegistration<"homes"
   },
 });
 
+/**
+ * Finds or creates the Homes participant for a verified number. With a verified
+ * canonical context for the same tenant and number, first-party provisioning goes
+ * through the canonical resolver, which creates or links the canonical user under the
+ * identity lock. Excluded claims (alias conflicts, suspended or erased owners) and
+ * tenants outside the first-party set stay domain-only and never create a user.
+ */
 export async function getOrCreateHomesParticipant(
   db: AppDatabase,
-  input: { tenantId: string; phoneNumber: string; now?: string },
+  input: { tenantId: string; phoneNumber: string; now?: string; canonical?: CanonicalParticipantContext },
 ): Promise<HomesParticipant> {
   const tenantId = required(input.tenantId, "Homes tenant");
   const canonicalPhone = normalizeNigerianWhatsAppPhone(input.phoneNumber);
+  const canonical = input.canonical;
+  if (canonical && canonical.domain === "homes" && canonical.tenantId === tenantId && canonical.claim.kind === "verified_entry"
+    && normalizeNigerianWhatsAppPhone(canonical.phoneNumber) === canonicalPhone) {
+    const resolved = await resolveCanonicalParticipant(db, canonical);
+    if (resolved?.participantId) {
+      const linked = await db.queryOne<ParticipantRow>("SELECT * FROM homes_participants WHERE id = $1 AND tenant_id = $2", [resolved.participantId, tenantId]);
+      if (linked) return mapParticipant(linked);
+    }
+  }
   const existing = await db.queryOne<ParticipantRow>(
     "SELECT * FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
     [tenantId, canonicalPhone],
@@ -183,6 +200,7 @@ export async function createOrResumeHomesListingDraft(
     sourceEventId: string;
     traceId: string;
     now?: string;
+    canonical?: CanonicalParticipantContext;
   },
 ): Promise<{ participant: HomesParticipant; listing: HomesListing; created: boolean }> {
   const participant = await getOrCreateHomesParticipant(db, input);

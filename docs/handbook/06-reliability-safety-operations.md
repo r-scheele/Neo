@@ -74,6 +74,31 @@ WhatsApp phone identity anchors buyer and seller conversation state. Protected w
 
 Buyer, seller, creator, and admin sessions are scoped separately.
 
+A verified number has one canonical Neo participant across Commerce and first-party Homes tenants.
+WhatsApp routes, Homes sign-in challenges and stored sessions resolve it through
+`resolveCanonicalParticipant` under the per-number advisory lock (`withCanonicalParticipantLock`).
+The resolver accepts only a context built server-side from a signed channel route, a consumed
+challenge or a stored session loaded by ID; a client-supplied participant or user ID never reaches
+it. Aliases, suspended or erased owners and conflicting claims are refused rather than linked.
+
+An ordinary Homes session never carries staff authority, whatever roles the linked account holds.
+Staff stage a one-use handoff from their Homes session and approve it on a CSRF-protected admin page
+within 15 minutes of step-up, from the admin account that owns the Homes link. The original client
+then redeems it with a verifier only it holds. The short-lived proof travels in
+`X-Neo-Homes-Staff-Proof` (native) or the `homes_staff_proof` cookie (web, `Path=/api/homes`), and
+every staff route, including the reward inner guard, re-verifies it against the live admin session,
+Homes session, link, tenant, route and role.
+
+Homes erasure runs in one transaction under the same per-number lock. It deletes sessions on every
+device, challenges for the number, push registrations, notifications, staff proof and identity
+checks; it cancels and clears owned inbox and outbox rows (`privacy_erased_at`, never claimed or
+replayed again) and revokes introduction disclosure. The participant keeps an opaque
+`deleted:participant:<id>` marker with no user link, so the same number can enrol again as a new
+participant. Immutable Homes history is redacted only by `homes_privacy_redact_participant_history`,
+which the event triggers admit for an erased participant with a stored deletion request; ordinary
+UPDATE and DELETE still fail. Canonical account erasure erases the linked Homes participant, deletes
+checkout identity proofs and sets `identity_state = 'erased'`. Expired proofs are purged hourly.
+
 ### Ownership
 
 Authorization is derived from backend relationships:

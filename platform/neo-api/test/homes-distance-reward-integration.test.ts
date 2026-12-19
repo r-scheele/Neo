@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createAppServer } from "../src/entry/dev-server";
 import { createUser } from "../src/commerce/commerce";
+import { approveHomesStaffHandoff } from "../src/homes/homes-staff-authorization";
+import { insertAdminSession } from "./homes-erasure-fixture";
 import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
 import type { RuntimeEnv } from "../src/shared/env";
 import { distanceMoverFixture, sandboxAmountMinorUnits, seedHomesRewardInspection } from "./homes-distance-mover-fixture";
@@ -22,8 +24,10 @@ for (const mockPayments of [true, false]) test(mockPayments
   server.listen(0,"127.0.0.1");await once(server,"listening");
   const address=server.address();assert.ok(address&&typeof address!=="string");
   const base=`http://127.0.0.1:${address.port}`;
+  // Staff authority needs an explicit proof; a web session carries it in the Homes-scoped cookie.
+  const staffCookies=new Map<string,string>();
   const request=async(path:string,body?:unknown,token?:string)=>{
-    const response=await fetch(base+path,{method:body===undefined?"GET":"POST",headers:{"content-type":"application/json",...(token?{authorization:`Bearer ${token}`}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
+    const response=await fetch(base+path,{method:body===undefined?"GET":"POST",headers:{"content-type":"application/json",...(token?{authorization:`Bearer ${token}`}:{}),...(token&&staffCookies.has(token)?{cookie:staffCookies.get(token)!}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
     return {response,data:await response.json() as any};
   };
   const signIn=async(phone:string)=>{
@@ -45,6 +49,12 @@ for (const mockPayments of [true, false]) test(mockPayments
       await f.db.execute("UPDATE homes_participants SET canonical_phone=$1 WHERE id=$2",[phone,id]);
     const operator=await createUser(f.db,{phoneNumber:"+2348000001934",roles:["ops_admin"]});
     const seeker=await signIn("08000001931"),mover=await signIn("08000001932"),ops=await signIn("08000001934");
+    assert.equal((await request("/api/homes/mover-rewards/staff/declaration",{listingId:f.listingId,matchId:f.matchId,decision:"verify",currentOccupancyConfirmed:true,sourceEventId:"ops-without-proof"},ops)).response.status,403);
+    const verifier=randomBytes(32).toString("base64url");
+    const staged=await request("/api/homes/staff/handoff",{verifierHash:createHash("sha256").update(verifier).digest("hex")},ops);assert.equal(staged.response.status,200);
+    await approveHomesStaffHandoff(f.db,{handoffId:staged.data.handoffId,adminSessionId:await insertAdminSession(f.db,operator.id)});
+    const redeemed=await request(`/api/homes/staff/handoff/${staged.data.handoffId}/redeem`,{verifier},ops);assert.equal(redeemed.response.status,200);
+    staffCookies.set(ops,redeemed.response.headers.get("set-cookie")!.split(";")[0]!);
     assert.equal((await request("/api/homes/workplace")).response.status,401);
     const workplace=await fetch(base+"/api/homes/workplace",{method:"PUT",headers:{"content-type":"application/json",authorization:`Bearer ${seeker}`},body:JSON.stringify({label:"Private office",source:"manual",point:{latitude:9.0676,longitude:7.421},expectedVersion:0,sourceEventId:"save-workplace"})});
     assert.equal(workplace.status,200);

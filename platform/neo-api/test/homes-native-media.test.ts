@@ -1,3 +1,4 @@
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -347,7 +348,7 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     const deletion = await stageHomesSearchAction(db, { ...ss, action: 'delete_search', expectedVersion: search.version, sourceEventId: 'native-delete-search-review', traceId: 'native-delete-search-review', expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(), now });
     await confirmHomesSearchAction(db, { ...ss, action: 'delete_search', token: deletion.token, confirmationEventId: 'native-delete-search', traceId: 'native-delete-search', now });
     assert.equal((await db.query('SELECT * FROM homes_media_dispatches WHERE participant_id=$1', [ss.participantId])).length, 0);
-    await deleteHomesParticipantData(db, { tenantId: 'neo-homes', participantId: ss.participantId, actorId: phone, sourceEventId: 'native-delete', traceId: 'native-delete' });
+    await deleteHomesParticipantData(db, { tenantId: 'neo-homes', participantId: ss.participantId, actorId: phone, sourceEventId: 'native-delete', traceId: 'native-delete', authority: await homesErasureAuthority(db, 'neo-homes', ss.participantId) });
     assert.equal((await db.query('SELECT * FROM homes_media_dispatches WHERE participant_id=$1', [ss.participantId])).length, 0);
     assert.equal((await db.query('SELECT * FROM homes_media_preference WHERE participant_id=$1', [ss.participantId])).length, 0);
     assert.equal((await homesPhotoResponse(db, env, previewUrl, storage)).status, 404);
@@ -368,7 +369,7 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     const pendingPreparation = preparedPhoto(db, slowStorage, webpSource);
     await enteredPut.promise;
     assert.ok(await db.queryOne('SELECT storage_key FROM homes_media_cleanup WHERE storage_key=$1', [pendingKey]));
-    await deleteHomesParticipantData(db, { tenantId: 'neo-homes', participantId: ls.ownerParticipantId, actorId: supplierPhone, sourceEventId: 'native-delete-supplier', traceId: 'native-delete-supplier' });
+    await deleteHomesParticipantData(db, { tenantId: 'neo-homes', participantId: ls.ownerParticipantId, actorId: supplierPhone, sourceEventId: 'native-delete-supplier', traceId: 'native-delete-supplier', authority: await homesErasureAuthority(db, 'neo-homes', ls.ownerParticipantId) });
     const erasedPermissions = await db.query<{ status: string; canonical_payload_json: string; displayed_summary: string; actor_id: string; session_id: string; result_json: string | null }>("SELECT status,canonical_payload_json,displayed_summary,actor_id,session_id,result_json FROM platform_pending_confirmations WHERE subject_id=$1 AND action_type IN ('permit_matched_media','permit_matched_videos')", [listing.id]);
     assert.ok(erasedPermissions.length >= 3);
     for (const permission of erasedPermissions) {

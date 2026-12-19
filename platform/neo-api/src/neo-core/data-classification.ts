@@ -15,6 +15,8 @@ export type NeoCoreTableClassification = {
   table: string;
   category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit" | "identity";
   privacySensitiveFields: string[];
+  /** Columns explicitly reviewed as not personal. Required for tables created from migration 172 on. */
+  nonSensitiveFields?: string[];
   retention: NeoCoreDataRetention;
   deletion: NeoCoreDataDeletion;
   legalHold: "supported" | "not_applicable";
@@ -553,9 +555,9 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
 ];
 
-// Platform identity tables created by migration 172. They are not `neo_` tables, so
-// the Neo Core ratchet does not see them; their own ratchet compares this list with
-// every table that migration 172 adds to the catalogue.
+// Platform identity tables created from migration 172 on. They are not `neo_` tables, so
+// the Neo Core ratchet does not see them; their own ratchet compares the registries with
+// every table created from this migration on and requires each column to be classified.
 export const PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION = "172_canonical_participant.sql" as const;
 
 export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
@@ -563,6 +565,7 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     table: "canonical_participant_tenants",
     category: "identity",
     privacySensitiveFields: [],
+    nonSensitiveFields: ["tenant_id"],
     retention: { kind: "while_active", note: "Deployment-owned first-party tenant eligibility. Holds tenant IDs only and no personal data." },
     deletion: { method: "operator_managed", note: "Changed only by a reviewed migration or operator action. Removing a tenant makes it ineligible for canonical resolution and deletes no participant data." },
     legalHold: "not_applicable",
@@ -571,16 +574,18 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     table: "web_checkout_identity_proofs",
     category: "identity",
     privacySensitiveFields: ["canonical_phone", "subject_id", "intent_digest", "browser_verifier_hash", "token_hash"],
-    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. Delete it 7 days after expires_at, consumed or not. The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
-    deletion: { method: "participant_erase", note: "Erasure deletes every proof whose canonical_phone has the subject's canonical key, under the canonical participant lock and in the erasure transaction. Proofs are never copied to audit." },
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "intent_type", "expires_at", "verified_at", "consumed_at"],
+    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. purgeExpiredCanonicalIdentityProofs deletes it 7 days after expires_at, consumed or not (hourly worker sweep). The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
+    deletion: { method: "participant_erase", note: "Canonical account erasure (privacy-fulfilment identity handler) deletes every proof whose canonical_phone has the subject's canonical key, in the erasure transaction. Proofs are never copied to audit." },
     legalHold: "not_applicable",
   },
   {
     table: "homes_staff_authorizations",
     category: "identity",
     privacySensitiveFields: ["participant_id", "user_id", "homes_session_id", "admin_session_id", "verifier_hash", "credential_hash"],
-    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. Delete it 30 days after expires_at, which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
-    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Participant erasure or staff revocation sets revoked_at in the same transaction, so the derived credential stops verifying, and the expiry purge removes the row." },
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "expires_at", "approved_at", "redeemed_at", "revoked_at"],
+    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. purgeExpiredCanonicalIdentityProofs deletes it 30 days after expires_at (hourly worker sweep), which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
+    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Homes participant erasure deletes the participant's rows in the erasure transaction; revocation sets revoked_at and clears credential_hash, so the derived credential stops verifying." },
     legalHold: "supported",
   },
 ];

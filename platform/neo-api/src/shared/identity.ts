@@ -6,22 +6,25 @@ import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
 import type { RuntimeEnv } from "./env";
 
-type CanonicalParticipantContext = {
-  // Only an authenticated channel adapter can construct this context.
-  tenantId: string;
-  routeId: string;
-  domain: "commerce" | "homes";
-  phoneNumber: string;
-  claim:
-    | { kind: "verified_entry" }
-    | {
-        kind: "stored_owner";
-        tenantId: string;
-        routeId: string;
-        domain: "commerce" | "homes";
-        userId: string;
-        participantId?: string;
-      };
+// The only way to build a context is one of the constructors below. Each starts from
+// a server-verified source: a signed inbound route binding, a consumed Homes challenge
+// loaded by ID, or a stored session row loaded by ID. Callers cannot assemble one from
+// supplied fields, and a supplied participant or user ID is never part of it.
+declare const verifiedCanonicalContext: unique symbol;
+// Contexts are frozen and registered when a constructor issues them. A copy, a spread or a
+// hand-built object is not registered, so the resolver refuses it at runtime as well.
+const issuedCanonicalContexts = new WeakSet<object>();
+
+type CanonicalDomain = "commerce" | "homes";
+type StoredOwnerBinding = { kind: "homes_mobile_session" | "chat_session"; id: string };
+
+export type CanonicalParticipantContext = {
+  readonly [verifiedCanonicalContext]: true;
+  readonly tenantId: string;
+  readonly routeId: string;
+  readonly domain: CanonicalDomain;
+  readonly phoneNumber: string;
+  readonly claim: { readonly kind: "verified_entry" } | { readonly kind: "stored_owner"; readonly binding: StoredOwnerBinding };
 };
 
 export type CanonicalParticipant = {
@@ -29,6 +32,76 @@ export type CanonicalParticipant = {
   canonicalPhone: string;
   participantId?: string;
 };
+
+function canonicalContext(input: Omit<CanonicalParticipantContext, typeof verifiedCanonicalContext>): CanonicalParticipantContext {
+  const context = Object.freeze({ ...input, claim: Object.freeze({ ...input.claim }) }) as CanonicalParticipantContext;
+  issuedCanonicalContexts.add(context);
+  return context;
+}
+
+export function isCanonicalParticipantContext(value: unknown): value is CanonicalParticipantContext {
+  return typeof value === "object" && value !== null && issuedCanonicalContexts.has(value);
+}
+
+/**
+ * First contact from a provider-verified inbound message. `route` is the binding the
+ * signed webhook ingress attached to the event (`event.channelRoute`), never a value
+ * read from the message body.
+ */
+export function canonicalEntryFromVerifiedRoute(
+  route: { routeId: string; tenantId: string; domain: string; enabled?: boolean } | undefined,
+  phoneNumber: string,
+): CanonicalParticipantContext | undefined {
+  if (!route || route.enabled === false || !route.routeId.trim() || !route.tenantId.trim()) return undefined;
+  if (route.domain !== "commerce" && route.domain !== "homes") return undefined;
+  return canonicalContext({ tenantId: route.tenantId, routeId: route.routeId, domain: route.domain, phoneNumber, claim: { kind: "verified_entry" } });
+}
+
+/** A Homes Mobile challenge consumed in this transaction, loaded by its ID. */
+export async function canonicalEntryFromConsumedHomesChallenge(
+  db: AppDatabase,
+  input: { tenantId: string; challengeId: string },
+): Promise<CanonicalParticipantContext | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; canonical_phone: string; consumed_at: string | null }>(
+    "SELECT tenant_id, route_id, canonical_phone, consumed_at FROM homes_mobile_auth_challenges WHERE id = $1 AND tenant_id = $2",
+    [input.challengeId, input.tenantId],
+  );
+  if (!row?.consumed_at) return undefined;
+  return canonicalContext({ tenantId: row.tenant_id, routeId: row.route_id, domain: "homes", phoneNumber: row.canonical_phone, claim: { kind: "verified_entry" } });
+}
+
+/** Resume from a live Homes Mobile session. Resolve-only: it never provisions or relinks. */
+export async function canonicalOwnerFromHomesSession(
+  db: AppDatabase,
+  input: { tenantId: string; sessionId: string; now?: string },
+): Promise<CanonicalParticipantContext | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; canonical_phone: string }>(
+    "SELECT tenant_id, route_id, canonical_phone FROM homes_mobile_sessions WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+    [input.sessionId, input.tenantId, input.now ?? new Date().toISOString()],
+  );
+  if (!row) return undefined;
+  return canonicalContext({
+    tenantId: row.tenant_id, routeId: row.route_id, domain: "homes", phoneNumber: row.canonical_phone,
+    claim: { kind: "stored_owner", binding: { kind: "homes_mobile_session", id: input.sessionId } },
+  });
+}
+
+/** Resume a Commerce chat from its stored session row and the verified route. Resolve-only. */
+export async function canonicalOwnerFromChatSession(
+  db: AppDatabase,
+  input: { chatSessionId: string; route: { routeId: string; tenantId: string; domain: string } },
+): Promise<CanonicalParticipantContext | undefined> {
+  if (input.route.domain !== "commerce") return undefined;
+  const row = await db.queryOne<{ phone_number: string; user_id: string | null }>(
+    "SELECT phone_number, user_id FROM chat_sessions WHERE id = $1",
+    [input.chatSessionId],
+  );
+  if (!row?.user_id) return undefined;
+  return canonicalContext({
+    tenantId: input.route.tenantId, routeId: input.route.routeId, domain: "commerce", phoneNumber: row.phone_number,
+    claim: { kind: "stored_owner", binding: { kind: "chat_session", id: input.chatSessionId } },
+  });
+}
 
 type CanonicalUserRow = { id: string; phone_number: string; identity_state: string };
 type CanonicalHomesRow = {
@@ -39,12 +112,27 @@ type CanonicalHomesRow = {
   erased_at: string | null;
 };
 
+/**
+ * TypeScript twin of the SQL `canonical_participant_phone_key`. Both run the shared
+ * fixture table in test/canonical-participant-phone-cases.ts.
+ */
+export function canonicalParticipantPhoneKeyOf(value: string): string | undefined {
+  if (/^\+[1-9][0-9]{1,14}$/.test(value)) return value;
+  if (!/^[+0-9 ()-]+$/.test(value)) return undefined;
+  const compact = value.replace(/[ ()-]/g, "");
+  return /^(\+?234|0)?[789][0-9]{9}$/.test(compact) ? `+234${compact.slice(-10)}` : undefined;
+}
+
+export function isCanonicalHomesPhone(phone: string): boolean {
+  return /^\+234[789][0-9]{9}$/.test(phone);
+}
+
 async function canonicalParticipantPhoneKey(db: AppDatabase, phoneNumber: string): Promise<string | undefined> {
   return (await db.queryOne<{ phone: string | null }>("SELECT canonical_participant_phone_key($1) AS phone", [phoneNumber]))?.phone ?? undefined;
 }
 
 // Every spelling of one number takes the same lock: the key is the canonical
-// participant phone key, never the caller's string.
+// participant phone key, never the caller's string. Take it before any row lock.
 export async function withCanonicalParticipantLock<T>(
   db: AppDatabase,
   phoneNumber: string,
@@ -57,19 +145,20 @@ export async function withCanonicalParticipantLock<T>(
   });
 }
 
+export async function isCanonicalParticipantTenant(db: AppDatabase, tenantId: string): Promise<boolean> {
+  return Boolean(await db.queryOne("SELECT tenant_id FROM canonical_participant_tenants WHERE tenant_id = $1", [tenantId]));
+}
+
 export async function resolveCanonicalParticipant(
   db: AppDatabase,
   input: CanonicalParticipantContext,
 ): Promise<CanonicalParticipant | undefined> {
-  if (!input.routeId.trim()) return undefined;
-  if (input.claim.kind === "stored_owner" && (
-    input.claim.tenantId !== input.tenantId || input.claim.routeId !== input.routeId || input.claim.domain !== input.domain
-  )) return undefined;
+  if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
-  if (!phone || (input.domain === "homes" && !/^\+234[789][0-9]{9}$/.test(phone))) return undefined;
+  if (!phone || (input.domain === "homes" && !isCanonicalHomesPhone(phone))) return undefined;
 
   return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
-    if (!await transaction.queryOne("SELECT tenant_id FROM canonical_participant_tenants WHERE tenant_id = $1", [input.tenantId])) return undefined;
+    if (!await isCanonicalParticipantTenant(transaction, input.tenantId)) return undefined;
     const users = await transaction.query<CanonicalUserRow>(
       `SELECT id, phone_number, identity_state FROM users
        WHERE canonical_participant_phone_key(phone_number) = $1 ORDER BY id LIMIT 2 FOR UPDATE`,
@@ -89,9 +178,10 @@ export async function resolveCanonicalParticipant(
     if (input.domain === "homes" && home && home.tenant_id !== input.tenantId) return undefined;
 
     if (input.claim.kind === "stored_owner") {
-      if (user?.id !== input.claim.userId) return undefined;
+      const owner = await loadStoredOwner(transaction, input.claim.binding, input);
+      if (!owner || !user || owner.userId !== user.id) return undefined;
       if (input.domain === "homes") {
-        if (!home || home.id !== input.claim.participantId || home.user_id !== user.id) return undefined;
+        if (!home || home.id !== owner.participantId || home.user_id !== user.id) return undefined;
         return { userId: user.id, canonicalPhone, participantId: home.id };
       }
       return { userId: user.id, canonicalPhone };
@@ -121,6 +211,46 @@ export async function resolveCanonicalParticipant(
     if (!participant) throw new Error("Homes participant changed while resolving the verified owner.");
     return { userId: canonicalUser.id, canonicalPhone, participantId: participant.id };
   });
+}
+
+// The stored binding is read by ID under the identity lock. Its tenant, route and domain
+// must equal the context's, and the stored phone must have the same canonical key.
+async function loadStoredOwner(
+  db: AppDatabase,
+  binding: StoredOwnerBinding,
+  input: CanonicalParticipantContext,
+): Promise<{ userId: string; participantId?: string } | undefined> {
+  if (binding.kind === "homes_mobile_session") {
+    if (input.domain !== "homes") return undefined;
+    const row = await db.queryOne<{ tenant_id: string; route_id: string; participant_id: string; user_id: string | null; phone: string | null }>(
+      `SELECT s.tenant_id, s.route_id, s.participant_id, p.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone
+       FROM homes_mobile_sessions s JOIN homes_participants p ON p.id = s.participant_id AND p.tenant_id = s.tenant_id
+         AND p.canonical_phone = s.canonical_phone
+       WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2`,
+      [binding.id, new Date().toISOString()],
+    );
+    if (!row?.user_id || row.tenant_id !== input.tenantId || row.route_id !== input.routeId) return undefined;
+    if (row.phone !== await canonicalParticipantPhoneKey(db, input.phoneNumber)) return undefined;
+    return { userId: row.user_id, participantId: row.participant_id };
+  }
+  if (input.domain !== "commerce") return undefined;
+  const chat = await db.queryOne<{ user_id: string | null; phone: string | null }>(
+    "SELECT user_id, canonical_participant_phone_key(phone_number) AS phone FROM chat_sessions WHERE id = $1",
+    [binding.id],
+  );
+  if (!chat?.user_id || chat.phone !== await canonicalParticipantPhoneKey(db, input.phoneNumber)) return undefined;
+  return { userId: chat.user_id };
+}
+
+/**
+ * Expiry purge declared by PLATFORM_IDENTITY_DATA_CLASSIFICATION: checkout proofs 7 days and
+ * Homes staff authorizations 30 days after `expires_at`, consumed or not.
+ */
+export async function purgeExpiredCanonicalIdentityProofs(db: AppDatabase, now: string = new Date().toISOString()): Promise<{ checkoutProofs: number; staffAuthorizations: number }> {
+  const before = (days: number) => new Date(Date.parse(now) - days * 24 * 60 * 60 * 1000).toISOString();
+  const checkoutProofs = Number((await db.execute("DELETE FROM web_checkout_identity_proofs WHERE expires_at < $1", [before(7)])).changes);
+  const staffAuthorizations = Number((await db.execute("DELETE FROM homes_staff_authorizations WHERE expires_at < $1", [before(30)])).changes);
+  return { checkoutProofs, staffAuthorizations };
 }
 
 async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string): Promise<CanonicalUserRow | undefined> {

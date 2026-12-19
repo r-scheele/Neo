@@ -1,23 +1,54 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
+import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
 
+/** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
+export type HomesErasureAuthority =
+  | { kind: "homes_privacy_request"; requestId: string }
+  | { kind: "canonical_privacy_request"; requestId: string };
+
+export type HomesErasureResult = { searchesDeleted: number; listingsWithdrawn: number; alertsSuppressed: number; alreadyErased?: boolean };
+
+export function homesErasureMarker(participantId: string): string {
+  return `deleted:participant:${participantId}`;
+}
+
+/**
+ * Erases one Homes participant in a single transaction under the canonical participant lock
+ * that credential issuance also takes. It revokes every credential and pending effect, clears
+ * personal data, unlinks the canonical user and pseudonymises the phone to a per-participant
+ * marker, so the same verified number can enrol again as a new participant. Immutable history
+ * is redacted only through the restricted database routine. Repeating it is a no-op.
+ */
 export async function deleteHomesParticipantData(db: AppDatabase, input: {
   tenantId: string;
   participantId: string;
   actorId: string;
   sourceEventId: string;
   traceId: string;
+  authority: HomesErasureAuthority;
   now?: string;
-}): Promise<{ searchesDeleted: number; listingsWithdrawn: number; alertsSuppressed: number }> {
+}): Promise<HomesErasureResult> {
   const now = input.now ?? new Date().toISOString();
-  return await db.transaction(async (transaction) => {
-    const participant = await transaction.queryOne<{ id: string; canonical_phone: string }>(
-      "SELECT id, canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+  const current = await db.queryOne<{ canonical_phone: string }>(
+    "SELECT canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = $2",
+    [input.tenantId, input.participantId],
+  );
+  if (!current) throw new Error("Homes participant was not found in this tenant.");
+  const erase = async (transaction: AppDatabase): Promise<HomesErasureResult> => {
+    const participant = await transaction.queryOne<{ id: string; canonical_phone: string; user_id: string | null; erased_at: string | null }>(
+      "SELECT id, canonical_phone, user_id, erased_at FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
       [input.tenantId, input.participantId],
     );
     if (!participant) throw new Error("Homes participant was not found in this tenant.");
+    if (participant.erased_at || participant.canonical_phone.startsWith("deleted:")) {
+      return { searchesDeleted: 0, listingsWithdrawn: 0, alertsSuppressed: 0, alreadyErased: true };
+    }
+    // Capture the canonical link before it is cleared; audit records only this opaque ID.
+    const canonicalParticipantId = participant.user_id;
+    const revoked = await revokeHomesAccess(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, now });
     await transaction.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) SELECT storage_key,tenant_id,version,$1 FROM homes_profile_photos WHERE tenant_id=$2 AND participant_id=$3 ON CONFLICT DO NOTHING", [now, input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_workplaces WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
@@ -81,21 +112,150 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     await transaction.execute("UPDATE homes_self_visits SET status='cancelled',slot_at=NULL,preferred_slots='',meeting_details='',meeting_authorized=FALSE,charges_text='Unknown',access_evidence='',outcome='',version=version+1 WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
     await clearHomesJourneyConfirmations(transaction,input.tenantId,input.participantId);
     await transaction.execute("UPDATE homes_visit_reminders SET status='cancelled' WHERE tenant_id=$1 AND participant_id=$2",[input.tenantId,input.participantId]);
-    await transaction.execute("UPDATE homes_participants SET canonical_phone = $1, updated_at = $2 WHERE id = $3", [
-      `deleted:${createHash("sha256").update(`${input.tenantId}:${participant.canonical_phone}`).digest("hex")}`,
-      now,
-      participant.id,
-    ]);
+    // Conversation identities embed the route and number; owned rows keep only an opaque marker.
+    const erasedConversation = `erased:${participant.id}`;
+    await transaction.execute("UPDATE homes_listings SET conversation_identity = $1 WHERE tenant_id = $2 AND owner_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
+    await transaction.execute("UPDATE homes_search_subscriptions SET conversation_identity = $1 WHERE tenant_id = $2 AND participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
+    await transaction.execute("UPDATE homes_match_alerts SET conversation_identity = $1 WHERE tenant_id = $2 AND recipient_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
+    await transaction.execute(
+      "UPDATE homes_participants SET canonical_phone = $1, user_id = NULL, erased_at = $2, updated_at = $2 WHERE id = $3",
+      [homesErasureMarker(participant.id), now, participant.id],
+    );
+    const redacted = canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+      ? (await transaction.queryOne<{ counts: Record<string, number> | string }>(
+        "SELECT homes_privacy_redact_participant_history($1, $2, $3, $4) AS counts",
+        [input.tenantId, participant.id, participant.canonical_phone, authorityReference(input.authority)],
+      ))?.counts
+      : undefined;
     await insertAuditLogAsync(transaction, {
-      actor: { actorType: "system", actorId: input.actorId },
+      actor: { actorType: "system", actorId: input.actorId.startsWith("participant:") || input.actorId === "privacy-fulfilment" ? input.actorId : "homes-privacy" },
       action: "homes.privacy_deleted",
       entityType: "homes_participant",
       entityId: input.participantId,
       before: { status: "identifiable" },
-      after: { status: "pseudonymized", searchesDeleted: searches.length, listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes },
+      after: {
+        status: "pseudonymized", canonicalParticipantId, authority: input.authority.kind, searchesDeleted: searches.length,
+        listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes, revoked,
+        historyRedacted: typeof redacted === "string" ? JSON.parse(redacted) : redacted ?? {},
+      },
     });
     return { searchesDeleted: searches.length, listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes };
+  };
+  return canonicalParticipantPhoneKeyOf(current.canonical_phone)
+    ? await withCanonicalParticipantLock(db, current.canonical_phone, async (transaction) => await erase(transaction))
+    : await db.transaction(erase);
+}
+
+/** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
+export async function eraseLinkedHomesParticipant(
+  db: AppDatabase,
+  input: { userId: string; requestId: string; now: string },
+): Promise<HomesErasureResult | undefined> {
+  const linked = await db.queryOne<{ id: string; tenant_id: string }>(
+    "SELECT id, tenant_id FROM homes_participants WHERE user_id = $1 AND erased_at IS NULL",
+    [input.userId],
+  );
+  if (!linked) return undefined;
+  return await deleteHomesParticipantData(db, {
+    tenantId: linked.tenant_id, participantId: linked.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
+    traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
   });
+}
+
+function authorityReference(authority: HomesErasureAuthority): string {
+  return authority.kind === "homes_privacy_request" ? `homes:${authority.requestId}` : `canonical:${authority.requestId}`;
+}
+
+/**
+ * Non-skippable loss of access: sessions on every device, challenges for the number, push
+ * registrations in every state, staff proof, identity checks, inspection bank and
+ * application data, introduction disclosure, and queued Homes work bound to the number.
+ */
+async function revokeHomesAccess(
+  db: AppDatabase,
+  input: { tenantId: string; participantId: string; phone: string; now: string },
+): Promise<Record<string, number>> {
+  const { tenantId, participantId, phone, now } = input;
+  const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
+  const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
+  const counts: Record<string, number> = {};
+  // Queue work first, while the challenge rows that bind auth sends still exist.
+  const keys = (await db.query<{ conversation_key: string }>(
+    `SELECT DISTINCT conversation_key FROM inbox_events
+     WHERE domain = 'homes' AND tenant_id = $1 AND event_type = 'whatsapp_message' AND privacy_erased_at IS NULL
+       AND payload_json::jsonb #>> '{channelRoute,domain}' = 'homes' AND payload_json::jsonb #>> '{channelRoute,tenantId}' = $1
+       AND conversation_key = (payload_json::jsonb #>> '{channelRoute,routeId}') || ':' || (payload_json::jsonb ->> 'fromPhoneNumber')
+       AND canonical_participant_phone_key(payload_json::jsonb ->> 'fromPhoneNumber') = $2`,
+    [tenantId, key],
+  )).map((row) => row.conversation_key);
+  const digits = key.slice(-10);
+  counts.outboxCommands = await count(
+    `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
+       provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
+       aggregate_id = 'erased:' || id, trace_id = homes_privacy_redact_text(trace_id, $4),
+       status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
+       error_type = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
+     WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND (
+       aggregate_id = ANY($3::text[])
+       OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
+         SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5)))`,
+    [now, tenantId, keys, digits, key],
+  );
+  if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
+  counts.inboxEvents = await count(
+    `UPDATE inbox_events SET privacy_erased_at = $1, conversation_key = 'erased:' || id, payload_json = '{}', result_json = NULL,
+       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = homes_privacy_redact_text(trace_id, $4),
+       status = CASE WHEN status IN ('completed', 'dead_letter') THEN status ELSE 'dead_letter' END,
+       error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
+     WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,
+    [now, tenantId, keys, digits],
+  );
+  counts.sessions = await count("DELETE FROM homes_mobile_sessions WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  counts.challenges = await count(
+    "DELETE FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_participant_phone_key(canonical_phone) = $2",
+    [tenantId, key],
+  );
+  counts.deviceTokens = await count("DELETE FROM homes_mobile_device_tokens WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  counts.notifications = await count("DELETE FROM homes_mobile_notifications WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  await db.execute("DELETE FROM homes_mobile_notification_preferences WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  counts.staffAuthorizations = await count("DELETE FROM homes_staff_authorizations WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  counts.identityChecks = await count("DELETE FROM homes_identity_checks WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  counts.inspectionApplications = await count(
+    `UPDATE homes_inspection_applications SET display_name = '[erased]', experience = '[erased]', review_reference = NULL, updated_at = $1
+     WHERE tenant_id = $2 AND participant_id = $3 AND display_name <> '[erased]'`,
+    [now, tenantId, participantId],
+  );
+  await db.execute("DELETE FROM homes_inspection_provider_preferences WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  // Bank events reference their destinations, so a destination stays as a cleared, unusable row.
+  counts.paymentDestinations = await count(
+    `UPDATE homes_inspection_payment_destinations SET bank_code = '', bank_name = '', account_number_encrypted = '', account_last4 = '0000',
+       account_name = '', status = 'removed', version = version + 1, updated_at = $1
+     WHERE tenant_id = $2 AND participant_id = $3 AND account_number_encrypted <> ''`,
+    [now, tenantId, participantId],
+  );
+  await db.execute(
+    "UPDATE homes_inspection_arrangements SET access_note = '', updated_at = $1 WHERE tenant_id = $2 AND access_note <> '' AND listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $2 AND owner_participant_id = $3)",
+    [now, tenantId, participantId],
+  );
+  await db.execute(
+    "UPDATE homes_inspection_agents SET status = 'retired', display_name = '[erased]', updated_at = $1 WHERE tenant_id = $2 AND participant_id = $3",
+    [now, tenantId, participantId],
+  );
+  counts.introductionsRevoked = await count(
+    `UPDATE homes_introductions SET disclosure_revoked_at = $1
+     WHERE tenant_id = $2 AND disclosure_revoked_at IS NULL AND $3 IN (seeker_participant_id, lister_participant_id)`,
+    [now, tenantId, participantId],
+  );
+  await db.execute("DELETE FROM homes_mobile_privacy_settings WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
+  // A closed-beta tester entry for the number keeps its ID, staff actors and outcome, not the phone.
+  counts.testers = await count(
+    `UPDATE homes_approved_testers SET phone_number = 'deleted:tester:' || id, note = homes_privacy_redact_text(note, $3),
+       revoke_reason = homes_privacy_redact_text(revoke_reason, $3), status = 'revoked', revoked_at = COALESCE(revoked_at, $1),
+       version = version + 1, updated_at = $1
+     WHERE tenant_id = $2 AND canonical_participant_phone_key(phone_number) = $4`,
+    [now, tenantId, digits, key],
+  );
+  return counts;
 }
 
 export async function clearHomesJourneyConfirmations(db:AppDatabase,tenantId:string,participantId:string,subscriptionId?:string):Promise<void>{

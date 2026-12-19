@@ -1,3 +1,4 @@
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
@@ -607,6 +608,10 @@ test("MV-05 interest and introduction require current seeker and lister consent 
     assert.equal(metrics.introductions, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    // Erasing either party revokes the introduction's contact disclosure; the record itself is kept.
+    assert.equal((await db.queryOne<{ disclosure_revoked_at: string | null }>("SELECT disclosure_revoked_at FROM homes_introductions"))?.disclosure_revoked_at, null);
+    await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: expressed.listerParticipantId, actorId: "privacy-fulfilment", sourceEventId: "erase-lister", traceId: "erase-lister", authority: await homesErasureAuthority(db, "neo-homes", expressed.listerParticipantId) });
+    assert.ok((await db.queryOne<{ disclosure_revoked_at: string | null }>("SELECT disclosure_revoked_at FROM homes_introductions"))?.disclosure_revoked_at);
   } finally { await db.close(); }
 });
 
@@ -618,13 +623,13 @@ test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived m
     const listing = await seedListing(db, "+2348000000091", "Gwarinpa, Abuja", 9.0765, 7.3986);
     const search = await seedSearch(db, "+2348000000092", "Gwarinpa, Abuja", 4_000_000_00, true);
     await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "privacy-match", traceId: "trace-privacy-match", now: "2026-08-03T15:00:00.000Z" });
-    const result = await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: search.participantId, actorId: "privacy-fulfilment", sourceEventId: "privacy-delete", traceId: "trace-privacy-delete", now: "2026-08-03T15:01:00.000Z" });
+    const result = await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: search.participantId, actorId: "privacy-fulfilment", sourceEventId: "privacy-delete", traceId: "trace-privacy-delete", now: "2026-08-03T15:01:00.000Z", authority: await homesErasureAuthority(db, "neo-homes", search.participantId) });
     assert.equal(result.searchesDeleted, 1);
     assert.equal(result.alertsSuppressed, 1);
     assert.deepEqual(await db.queryOne("SELECT status, area_label, reference_latitude, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [search.id]), { status: "deleted", area_label: null, reference_latitude: null, max_upfront_minor_units: null, unresolved_budget_minor_units: null, notification_consent: false });
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts"))?.status, "suppressed");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_matches"))?.status, "stale");
-    assert.match((await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [search.participantId]))!.canonical_phone, /^deleted:[a-f0-9]{64}$/);
+    assert.match((await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [search.participantId]))!.canonical_phone, new RegExp(`^deleted:participant:${search.participantId}$`));
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally { await db.close(); }
 });

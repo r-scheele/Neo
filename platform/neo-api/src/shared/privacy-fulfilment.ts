@@ -1,3 +1,4 @@
+import { eraseLinkedHomesParticipant } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
 
@@ -123,7 +124,9 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM waitlist_leads
           WHERE phone_number = $4 OR raw_phone_number = $4)
         + (SELECT COUNT(*) FROM closed_beta_enrollments
-          WHERE phone_number = $4) AS count`,
+          WHERE phone_number = $4)
+        + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return Number(row?.count ?? 0) > 0
@@ -131,6 +134,14 @@ const identityHandler = defineHandler({
       : [];
   },
   async execute(db, { subject, now }) {
+    // Capture the verified Homes link before the user row is rewritten, and erase it in this
+    // transaction under the canonical participant lock. A matching phone alone never reaches
+    // another holder's Homes records.
+    await eraseLinkedHomesParticipant(db, { userId: subject.userId, requestId: subject.requestId, now });
+    await db.execute(
+      "DELETE FROM web_checkout_identity_proofs WHERE canonical_participant_phone_key(canonical_phone) = canonical_participant_phone_key($1)",
+      [subject.phoneNumber],
+    );
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -156,7 +167,7 @@ const identityHandler = defineHandler({
     );
     await db.execute(
       `UPDATE users
-       SET phone_number = $1, email = NULL, name = NULL, default_location = NULL, updated_at = $2
+       SET phone_number = $1, email = NULL, name = NULL, default_location = NULL, identity_state = 'erased', updated_at = $2
        WHERE id = $3`,
       [deletedSubjectReference(subject), now, subject.userId],
     );
@@ -183,7 +194,9 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM audit_logs
           WHERE actor_id = $1
             OR position($4 in COALESCE(before_snapshot, '')) > 0
-            OR position($4 in COALESCE(after_snapshot, '')) > 0) AS count`,
+            OR position($4 in COALESCE(after_snapshot, '')) > 0)
+        + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return outcomeForCount(row?.count);

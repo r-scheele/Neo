@@ -182,6 +182,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
            SELECT event.id FROM inbox_events event
            WHERE ((event.status IN ('pending', 'retry') AND event.next_attempt_at <= $1)
              OR (event.status = 'processing' AND event.lease_expires_at <= $2))
+           AND event.privacy_erased_at IS NULL
            AND NOT EXISTS (
              SELECT 1 FROM inbox_events active
              WHERE active.conversation_key = event.conversation_key AND active.id <> event.id
@@ -253,6 +254,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            FROM outbox_commands command
            WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+           AND command.privacy_erased_at IS NULL
            AND ($6 OR command.command_type <> 'neo_scheduled_action')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
            AND NOT EXISTS (
@@ -647,7 +649,7 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
     const before = await getInboxEvent(transaction, id);
     if (!["dead_letter"].includes(before.status)) throw new Error("Only dead-letter inbox events can be replayed.");
     const changed = await transaction.execute(
-      "UPDATE inbox_events SET status = 'pending', attempts = 0, next_attempt_at = $1, error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status = 'dead_letter'",
+      "UPDATE inbox_events SET status = 'pending', attempts = 0, next_attempt_at = $1, error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status = 'dead_letter' AND privacy_erased_at IS NULL",
       [now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Inbox event is no longer available for replay.");
@@ -676,7 +678,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
-       error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling')`,
+       error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling') AND privacy_erased_at IS NULL`,
       [now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for replay.");

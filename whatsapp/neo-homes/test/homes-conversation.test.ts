@@ -7,6 +7,8 @@ import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads
 import { processHomesConversation, processHomesSupplyConversation } from "../src/homes-conversation";
 import { mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
+import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
 
 test("Homes entry gives seekers, movers, and agents one plain-language starting point", async () => {
   const db = openTestDatabase();
@@ -184,6 +186,45 @@ test("MV-03 private media retries are idempotent and never bind across owners", 
     await invoke(other, "other-date", { body: "2026-10-01" });
     assert.equal((await invoke(other, "other-media", mediaEvent)).outcome, "homes_listing_input_rejected");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_media"))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("signed Homes WhatsApp entry links the canonical Neo identity Commerce resolves and creates no Commerce records", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const route: ChannelRoute = { schemaVersion: "neo-channel-route-v1", routeId: "homes-primary", tenantId: "neo-homes", domain: "homes", channel: "whatsapp",
+    provider: "meta", accountId: "homes-account", addressId: "homes-number", environment: "test", enabled: true,
+    eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1",
+    operationalProfile: { displayAddress: "+2348000074999", credentialProfileId: "homes-local", credentialVersion: "local", featureProfileId: "homes", templateProfileId: "homes", flowProfileId: "homes", evidenceProfileId: "homes" } };
+  const invoke = async (phone: string, sourceEventId: string, body: string, signedRoute?: ChannelRoute) => await processHomesConversation(db, {
+    tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId, traceId: `trace:${sourceEventId}`,
+    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType: "interactive", body, rawPayload: {}, ...(signedRoute ? { channelRoute: signedRoute } : {}) },
+    provider: mockWhatsAppProvider, now: "2026-08-11T10:00:00.000Z",
+  });
+  try {
+    const phone = "+2348000074001";
+    assert.equal((await invoke(phone, "canonical-list", "List an apartment", route)).outcome, "homes_listing_started");
+    assert.equal((await invoke(phone, "canonical-find", "Find an apartment", route)).outcome, "homes_search_started");
+    const linked = await db.query<{ id: string; user_id: string | null; phone_number: string; roles_json: string }>(
+      "SELECT p.id, p.user_id, u.phone_number, u.roles_json FROM homes_participants p JOIN users u ON u.id = p.user_id WHERE p.canonical_phone = $1", [phone],
+    );
+    assert.equal(linked.length, 1, "one linked participant for both Homes flows");
+    assert.deepEqual([linked[0]!.phone_number, linked[0]!.roles_json], [phone, "[]"]);
+    const commerce = await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute({ routeId: "commerce-primary", tenantId: "neo", domain: "commerce" }, "0800 007 4001")!);
+    assert.equal(commerce?.userId, linked[0]!.user_id, "Commerce resolves the same canonical user");
+    for (const table of ["carts", "orders", "merchants", "chat_sessions"]) {
+      assert.equal(Number((await db.queryOne<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`))?.count), 0, table);
+    }
+
+    // An unsigned event (no route binding) or a route for another tenant stays domain-only.
+    await invoke("+2348000074002", "unsigned-list", "List an apartment");
+    await invoke("+2348000074003", "foreign-list", "List an apartment", { ...route, tenantId: "other-tenant" });
+    assert.deepEqual(await db.query("SELECT canonical_phone, user_id FROM homes_participants WHERE canonical_phone <> $1 ORDER BY canonical_phone", [phone]), [
+      { canonical_phone: "+2348000074002", user_id: null }, { canonical_phone: "+2348000074003", user_id: null },
+    ]);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count), 1);
   } finally {
     await db.close();
   }

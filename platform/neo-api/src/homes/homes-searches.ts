@@ -11,6 +11,7 @@ import {
 import { homesAccessSearchCapacity } from "./mobile-access-passes/access-pass-entitlements";
 import { clearHomesJourneyConfirmations } from "./homes-privacy";
 import { getOrCreateHomesParticipant, type HomesParticipant } from "./homes-listings";
+import type { CanonicalParticipantContext } from "../shared/identity";
 import { formatNaira, rentalBudgetLimits } from "./homes-costs";
 
 export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted" | "completed";
@@ -107,7 +108,7 @@ const SEARCH_ACTIONS = defineDomainConfirmationRegistration<"homes", HomesSearch
 
 export async function createOrResumeHomesSearchDraft(
   db: AppDatabase,
-  input: { tenantId: string; actorId: string; phoneNumber: string; conversationIdentity: string; sourceRouteId: string; sourceEventId: string; traceId: string; now?: string },
+  input: { tenantId: string; actorId: string; phoneNumber: string; conversationIdentity: string; sourceRouteId: string; sourceEventId: string; traceId: string; now?: string; canonical?: CanonicalParticipantContext },
 ): Promise<{ participant: HomesParticipant; subscription: HomesSearchSubscription; created: boolean }> {
   const participant = await getOrCreateHomesParticipant(db, input);
   const existing = await findHomesSearchDraft(db, { tenantId: input.tenantId, participantId: participant.id, conversationIdentity: input.conversationIdentity });

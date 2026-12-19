@@ -380,8 +380,9 @@ test("Homes privacy requests delete a search and record what the information del
     const participantRow = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [participant]);
     assert.match(participantRow?.canonical_phone ?? "", /^deleted:/);
     const devices = await listHomesDeviceTokens(db, { tenantId: TENANT, participantId: participant });
-    assert.equal(devices[0]?.status, "revoked");
-    assert.equal(devices[0]?.revokedReason, "homes_information_deleted");
+    // Erasure deletes push registrations, including revoked or replaced rows (DESIGN-SPEC-0088).
+    assert.equal(devices.length, 0);
+    assert.equal(participantRow?.canonical_phone, `deleted:participant:${participant}`);
 
     const requests = await listHomesPrivacyRequests(db, { tenantId: TENANT, participantId: participant });
     assert.equal(requests.length, 2);
