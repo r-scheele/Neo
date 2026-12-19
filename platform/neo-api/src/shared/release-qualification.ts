@@ -1,3 +1,4 @@
+import type { AppDatabase } from "./db";
 import {
   createHash,
   createPrivateKey,
@@ -114,6 +115,7 @@ export type ReleaseQualificationPayload = {
       sellerCount: number;
       steps: ReleaseQualificationStepEvidence[];
       reviewReached: true;
+      quoteProvider: string;
       completionWebhookAccepted: true;
       inboxEventIdSha256: string;
       exactlyOneReply: true;
@@ -179,6 +181,22 @@ export function sha256ReleaseQualificationValue(value: string | Buffer): string 
 
 export function sha256ReleaseQualificationJson(value: unknown): string {
   return sha256ReleaseQualificationValue(canonicalReleaseQualificationJson(value));
+}
+
+export async function databaseTargetSha256(db: AppDatabase, databaseUrl: string): Promise<string> {
+  const identity = await db.queryOne<{ database_name: string; schema_name: string }>(
+    "SELECT current_database() AS database_name, current_schema() AS schema_name",
+  );
+  if (!identity?.database_name || !identity.schema_name) {
+    throw new ReleaseQualificationError("target_mismatch", "The staging database identity could not be resolved.");
+  }
+  const url = new URL(databaseUrl);
+  return sha256ReleaseQualificationJson({
+    hostname: url.hostname.toLowerCase(),
+    port: url.port || "5432",
+    database: identity.database_name,
+    schema: identity.schema_name,
+  });
 }
 
 export function canonicalReleaseQualificationJson(value: unknown): string {
@@ -362,7 +380,11 @@ function parsePayload(value: unknown, label: string): ReleaseQualificationPayloa
   if (Date.parse(completedAt) < Date.parse(startedAt)) throw schemaError(`${label}.completedAt cannot precede startedAt.`);
   const observedDuration = Date.parse(completedAt) - Date.parse(startedAt);
   if (observedDuration !== durationMs) throw schemaError(`${label}.durationMs does not match its timestamps.`);
+  const target = parseTarget(payload.target, `${label}.target`);
   const assertions = parseAssertions(payload.assertions, `${label}.assertions`);
+  if (assertions.journey.quoteProvider !== target.providerTargets.find(({ capability }) => capability === "logistics")?.provider) {
+    throw schemaError(`${label}.assertions.journey.quoteProvider must match the logistics target.`);
+  }
   if (Date.parse(assertions.meta.previewExpiresAt) <= Date.parse(completedAt)) {
     throw schemaError(`${label}.assertions.meta.previewExpiresAt must be after completedAt.`);
   }
@@ -372,7 +394,7 @@ function parsePayload(value: unknown, label: string): ReleaseQualificationPayloa
     startedAt,
     completedAt,
     durationMs,
-    target: parseTarget(payload.target, `${label}.target`),
+    target,
     assertions,
   };
 }
@@ -487,6 +509,7 @@ function parseAssertions(value: unknown, label: string): ReleaseQualificationPay
     "sellerCount",
     "steps",
     "reviewReached",
+    "quoteProvider",
     "completionWebhookAccepted",
     "inboxEventIdSha256",
     "exactlyOneReply",
@@ -561,6 +584,7 @@ function parseAssertions(value: unknown, label: string): ReleaseQualificationPay
       sellerCount: positiveInteger(journey.sellerCount, `${label}.journey.sellerCount`),
       steps,
       reviewReached: true,
+      quoteProvider: safeIdentifier(stringValue(journey.quoteProvider, `${label}.journey.quoteProvider`), `${label}.journey.quoteProvider`, 80),
       completionWebhookAccepted: true,
       inboxEventIdSha256: sha256Value(journey.inboxEventIdSha256, `${label}.journey.inboxEventIdSha256`),
       exactlyOneReply: true,

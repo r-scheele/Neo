@@ -43,7 +43,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, type Observability } from "../shared/observability";
@@ -88,7 +88,7 @@ import { createMetaWhatsAppProvider, createMetaWhatsAppProviderFromEnv, mockWhat
 import { type ConversationPlanner } from "../shared/commerce-conversation-contracts";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp-contracts";
 import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform/domain-observability";
-import { resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
+import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
@@ -178,13 +178,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const programmeSandboxSecret = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
     ? env.PAYSTACK_SECRET_KEY : undefined;
   const programmeSandboxPayments = programmeSandboxSecret ? createNeoProgrammeSandboxPaystackProvider(programmeSandboxSecret) : undefined;
-  const certificationTargets = providerCertificationTargetsFromEnv(env, {
+  const baseCertificationTargets = providerCertificationTargetsFromEnv(env, {
     whatsapp: rawWhatsAppProvider.name,
     payment: rawPaymentProvider.name,
     logistics: rawLogisticsProvider.name,
     identity: rawNinVerificationProvider.name,
     payout: rawPayoutProvider.name,
   });
+  const certificationTargets = {
+    ...baseCertificationTargets,
+    whatsapp: configuredWhatsAppCertificationTarget(env, baseCertificationTargets.whatsapp),
+  };
   const betaPolicy = closedBetaPolicy(env);
   const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
   const homesBetaPolicy = homesClosedBetaPolicy(env);
@@ -213,8 +217,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappCertificationTargetsByRouteId = new Map([...whatsappRoutesById.values()].map((route) => {
     const provider = rawWhatsAppProvidersByRouteId.get(route.routeId);
     return [route.routeId, whatsappNumberRouteCertificationTarget(route, {
-      ...certificationTargets.whatsapp,
-      provider: provider?.name ?? certificationTargets.whatsapp.provider,
+      ...baseCertificationTargets.whatsapp,
+      provider: provider?.name ?? baseCertificationTargets.whatsapp.provider,
     })];
   }));
   const whatsappProvidersByRouteId = new Map([...rawWhatsAppProvidersByRouteId.entries()].map(([routeId, provider]) => {
@@ -316,7 +320,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     conversationPlanner: input.conversationPlanner ?? createConversationPlannerFromEnv(env) ?? mockConversationPlanner,
     applicationRelease: env.APPLICATION_RELEASE,
     whatsappDeliveryMode: env.WHATSAPP_DELIVERY_MODE ?? suppliedDeliveryDefault,
-    paymentDeliveryMode: env.PAYMENT_DELIVERY_MODE ?? suppliedDeliveryDefault,
+    paymentDeliveryMode: effectivePaymentDeliveryMode(env),
     logisticsDeliveryMode: env.LOGISTICS_DELIVERY_MODE ?? suppliedDeliveryDefault,
     appUrl: applicationUrl(env),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,

@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
+import { runPhysicalAndroidQualification } from "../scripts/physical-android-whatsapp-device-e2e";
+import { openTestDatabase } from "../src/shared/db";
 import {
+  databaseTargetSha256,
   RELEASE_QUALIFICATION_EVIDENCE_VERSION,
   RELEASE_QUALIFICATION_RUNNER_VERSION,
   ReleaseQualificationError,
@@ -319,6 +325,7 @@ function payloadFixture(target = targetFixture()): ReleaseQualificationPayload {
           },
         ],
         reviewReached: true,
+        quoteProvider: target.providerTargets.find((target) => target.capability === "logistics")!.provider,
         completionWebhookAccepted: true,
         inboxEventIdSha256: digest("inbox-event"),
         exactlyOneReply: true,
@@ -427,8 +434,130 @@ test("manual staging qualification evidence cannot authorize promotion", () => {
   assert.equal(diagnostic.payload.promotionEligible, false);
   assert.ok(diagnostic.payload.unproved.includes("checkout_completion"));
   assert.throws(() => parseReleaseQualificationEvidence(diagnostic), /Unsupported release qualification evidence version/);
-  const mislabeled = signReleaseQualificationEvidence({ ...payloadFixture(), target }, { privateKey, keyId });
+  const mislabeled = signReleaseQualificationEvidence(payloadFixture(target), { privateKey, keyId });
   assert.throws(() => verifyReleaseQualificationEvidence(mislabeled, {
     target, publicKey, keyId, qualificationRunId, notBefore, now: verificationTime,
   }), /certified logistics endpoint/);
+});
+
+test("the Android runner checks the signed database and Meta phone before opening only the verified chat", async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), "neo-staging-android-fixture-"));
+  const db = openTestDatabase();
+  try {
+    const databaseUrl = new URL(process.env.NEO_TEST_POSTGRES_URL!);
+    const { schema } = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!;
+    databaseUrl.searchParams.set("options", `-c search_path=${schema}`);
+    await db.execute(`CREATE TABLE orders (id text); CREATE TABLE payments (id text);
+      CREATE TABLE shipments (id text); CREATE TABLE inventory_ledger (type text)`);
+    const target = targetFixture();
+    target.databaseTargetSha256 = await databaseTargetSha256(db, databaseUrl.href);
+    target.meta = { ...target.meta, wabaIdSha256: digest("10002"), phoneNumberIdSha256: digest("20002"), flowIdSha256: digest("30002") };
+    const stagingEvidencePath = join(scratch, "staging-evidence.json");
+    const now = Date.now();
+    const basePayload = payloadFixture(target);
+    basePayload.startedAt = new Date(now - 5_000).toISOString();
+    basePayload.completedAt = new Date(now - 4_000).toISOString();
+    basePayload.durationMs = 1_000;
+    basePayload.assertions.meta.previewExpiresAt = new Date(now + 60_000).toISOString();
+    async function signFixture(databaseTarget: string) {
+      await writeFile(stagingEvidencePath, JSON.stringify(signReleaseQualificationEvidence({
+        ...basePayload, target: { ...target, databaseTargetSha256: databaseTarget },
+      }, { privateKey, keyId })));
+    }
+
+    const adbPath = join(scratch, "fixture-adb");
+    const adbCallsPath = join(scratch, "adb-calls.txt");
+    await writeFile(adbCallsPath, "");
+    await writeFile(adbPath, `#!/bin/sh
+echo called >> "${adbCallsPath}"
+shift 2
+case "$*" in
+  get-state) echo device ;;
+  get-serialno) echo fixture-serial ;;
+  get-devpath) echo usb:fixture ;;
+  "shell getprop ro.hardware") echo fixture-hardware ;;
+  "shell getprop ro.product.manufacturer") echo Fixture ;;
+  "shell getprop ro.product.model") echo FixtureModel ;;
+  "shell getprop ro.build.version.release") echo 17 ;;
+  "shell pm path com.whatsapp") echo package:fixture.apk ;;
+  "shell dumpsys package com.whatsapp") echo 'versionName=1.2.3' ;;
+  "shell settings get global zen_mode") echo 1 ;;
+esac
+`, { mode: 0o700 });
+
+    const phone = "+2348000000002";
+    const tester = "+2348000000001";
+    const runtime = {
+      APP_ENV: "staging", APP_URL: target.endpointOrigin, DATABASE_URL: databaseUrl.href,
+      AUTH_SESSION_SECRET: "synthetic-android-session-fixture",
+      MOCK_WHATSAPP_PROVIDER: "true", MOCK_AI_PROVIDER: "true", MOCK_PAYMENT_PROVIDER: "true", MOCK_LOGISTICS_PROVIDER: "true",
+      MOCK_IDENTITY_PROVIDER: "true", MOCK_NIN_PROVIDER: "true", MOCK_UPLOAD_PROVIDER: "true",
+      PROVIDER_CERTIFICATION_ENVIRONMENT: target.providerEnvironment,
+      PRODUCTION_FORBIDDEN_HOSTS: "api.withneo.app", PRODUCTION_FORBIDDEN_DB_HOSTS: "db.production.example.test",
+      PRODUCTION_FORBIDDEN_WABA_IDS: "10001", PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001",
+      STAGING_ALLOWED_RECIPIENT_PHONES: tester,
+      META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10002", META_WHATSAPP_PHONE_NUMBER_ID: "20002", META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID: "30002",
+      META_WHATSAPP_TEST_RECIPIENT_PHONE: tester, META_WHATSAPP_ACCESS_TOKEN: "synthetic-android-graph-token",
+      WHATSAPP_E2E_ATTESTATION_KEY_ID: keyId, WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY: publicKey, STAGING_QUALIFICATION_RUN_ID: target.ci.runId,
+      WHATSAPP_DEVICE_E2E_BASE_URL: target.endpointOrigin, WHATSAPP_DEVICE_E2E_NEO_PHONE: phone,
+      WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID: qualificationRunId,
+      WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE: target.release, WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA: target.commitSha,
+      WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST: target.imageDigest, WHATSAPP_DEVICE_E2E_STAGING_EVIDENCE_PATH: stagingEvidencePath,
+      WHATSAPP_DEVICE_E2E_ATTESTATION_PRIVATE_KEY: privateKey, WHATSAPP_DEVICE_E2E_ATTESTATION_KEY_ID: keyId,
+      WHATSAPP_DEVICE_E2E_EVIDENCE_PATH: join(scratch, "device-evidence.json"),
+      ANDROID_DEVICE_ADB_PATH: adbPath, ANDROID_DEVICE_SERIAL: "fixture-serial", ANDROID_DEVICE_MANUFACTURER: "Fixture",
+      ANDROID_DEVICE_NAME: "FixtureModel", ANDROID_DEVICE_OS_VERSION: "17", ANDROID_DEVICE_SIM_PHONE: tester,
+      ANDROID_DEVICE_SIM_OWNERSHIP_CONFIRMED: "true", ANDROID_DEVICE_OWNER_APPROVED: "true", ANDROID_DEVICE_PERSONAL_DATA_PROTECTED: "true",
+      ANDROID_DEVICE_WHATSAPP_APP_PACKAGE: "com.whatsapp", ANDROID_DEVICE_WHATSAPP_APP_ACTIVITY: "fixture.Activity",
+      ANDROID_DEVICE_WHATSAPP_APP_VERSION: "1.2.3",
+    };
+    const requests: string[] = [];
+    const openedChatUrls: string[] = [];
+    let graphPhone: Record<string, unknown> = { id: "20002", display_phone_number: "+2348000000003" };
+    t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.origin === target.endpointOrigin && url.pathname === "/health") return Response.json({
+        ok: true, appEnv: "staging", applicationRelease: target.release, applicationImageDigest: target.imageDigest, mockProvidersEnabled: false,
+      });
+      if (url.origin === target.endpointOrigin && url.pathname === "/ready") return Response.json({ ok: true });
+      if (url.host === "graph.facebook.com" && url.pathname === "/v25.0/20002") return Response.json(graphPhone);
+      assert.equal(url.origin, "http://127.0.0.1:4723");
+      switch (url.pathname) {
+        case "/wd/hub/session": return Response.json({ value: { sessionId: "fixture-session" } });
+        case "/wd/hub/session/fixture-session/execute/sync":
+          openedChatUrls.push(JSON.parse(String(init?.body)).args[0].url);
+          return Response.json({ value: null });
+        case "/wd/hub/session/fixture-session/element": return Response.json({ value: { ELEMENT: "fixture-entry" } });
+        case "/wd/hub/session/fixture-session/source": return Response.json({ value: "<fixture-control-stops-before-scenario />" });
+        case "/wd/hub/session/fixture-session":
+          assert.equal(init?.method, "DELETE");
+          return Response.json({ value: null });
+        default: throw new Error("Unexpected Android fixture request.");
+      }
+    });
+
+    await signFixture("0".repeat(64));
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /database does not match the signed staging target/);
+    assert.equal(requests.length, 0);
+    await signFixture(target.databaseTargetSha256);
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /chat number does not match/);
+    graphPhone = { id: "20002" };
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /did not return the verified staging phone/);
+    graphPhone = { id: "20001", display_phone_number: phone };
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /did not return the verified staging phone/);
+    assert.equal(await readFile(adbCallsPath, "utf8"), "");
+    assert.equal(requests.some((request) => request.includes("session")), false);
+    assert.deepEqual(openedChatUrls, []);
+
+    graphPhone = { id: "20002", display_phone_number: "+234 800 000 0002" };
+    await assert.rejects(runPhysicalAndroidQualification(runtime, target.commitSha), /not controlling the configured official WhatsApp package/);
+    assert.deepEqual(openedChatUrls, ["whatsapp://send?phone=2348000000002"]);
+    assert.equal(requests.filter((request) => request === "POST /wd/hub/session").length, 1);
+    assert.equal(requests.filter((request) => request === "DELETE /wd/hub/session/fixture-session").length, 1);
+    assert.equal(requests.some((request) => /\/(?:value|click)$/.test(request)), false);
+  } finally {
+    await db.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
 });

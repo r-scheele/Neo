@@ -45,7 +45,7 @@ export type HomesAccessPassResponse = { status: number; body: unknown };
  * this branch, so an unconfigured provider still answers 503.
  */
 function localSandboxCheckout(env: RuntimeEnv): ReturnType<typeof createSandboxHomesAccessCheckoutProvider> | undefined {
-  if (env.APP_ENV !== "local" || !env.MOCK_PAYMENT_PROVIDER) return undefined;
+  if (env.APP_ENV !== "local" || !env.MOCK_PAYMENT_PROVIDER || (env.MOCK_PAYMENT_PROVIDER_EXPLICIT ?? env.MOCK_PAYMENT_PROVIDER) !== true) return undefined;
   const secret = env.HOMES_ACCESS_SANDBOX_SECRET?.trim();
   if (!secret) return undefined;
   return createSandboxHomesAccessCheckoutProvider({ secret });

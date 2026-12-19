@@ -95,8 +95,8 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
-import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
+import { apiUrl, applicationUrl, docsUrl, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { assertClosedBetaPhoneAllowed, closedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
   activePayoutAccountForMerchant,
@@ -637,7 +637,7 @@ export async function webResponseForRequest(
 
     try {
       const groupDealInput = parseGroupDealJoinForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
+      await assertWebCheckoutAllowed(db, env, groupDealInput.phoneNumber);
       const result = await submitGroupDealJoin(db, page, groupDealInput);
       return {
         status: 201,
@@ -697,7 +697,7 @@ export async function webResponseForRequest(
 
     try {
       const input = parseCheckoutForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
@@ -4033,8 +4033,25 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
   });
 }
 
+async function assertWebCheckoutAllowed(db: AppDatabase, env: RuntimeEnv, phoneNumber: string): Promise<void> {
+  if (env.APP_ENV !== "staging") {
+    await assertClosedBetaPhoneAllowed(db, env, phoneNumber);
+    return;
+  }
+  if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED || !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
+    throw new Error("Staging checkout writes are disabled.");
+  }
+  const phone = normalizeNigerianWhatsAppPhone(phoneNumber);
+  if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone)
+    || !await isClosedBetaPhoneAuthorized(db, closedBetaPolicy(env), phone)) {
+    throw new Error("Staging checkout is limited to approved WhatsApp testers.");
+  }
+}
+
 export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput, injectedPaymentProvider?: PaymentProvider): Promise<CheckoutResult> {
-  if (env.MOCK_PAYMENT_PROVIDER) {
+  if (env.APP_ENV === "staging") {
+    await assertWebCheckoutAllowed(db, env, input.phoneNumber);
+  } else if (env.MOCK_PAYMENT_PROVIDER) {
     return await submitCheckout(db, page, input);
   }
   const provider = providerForWebSideEffect(env, injectedPaymentProvider, () => createPaymentProviderFromEnv(env), "payment");
@@ -4064,7 +4081,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   });
 
   try {
-    const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
+    const payment = effectivePaymentDeliveryMode(env) === "outbox"
       ? await queuePaymentInitialization(db, {
           orderId: created.order.id,
           method: "payment_link",

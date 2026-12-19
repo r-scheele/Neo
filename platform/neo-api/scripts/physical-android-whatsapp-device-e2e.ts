@@ -16,7 +16,7 @@ import {
 import { openDatabase, type AppDatabase } from "../src/shared/db";
 import { envSourceFromDotEnv, readEnv } from "../src/shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
-import { parseReleaseQualificationEvidence, sha256ReleaseQualificationJson, sha256ReleaseQualificationValue, verifyReleaseQualificationEvidence } from "../src/shared/release-qualification";
+import { databaseTargetSha256, parseReleaseQualificationEvidence, sha256ReleaseQualificationJson, sha256ReleaseQualificationValue, verifyReleaseQualificationEvidence } from "../src/shared/release-qualification";
 
 const SCENARIOS_PATH = resolve(process.cwd(), "assets/whatsapp-device-e2e/scenarios.json");
 const FLOW_ASSET_PATH = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
@@ -98,10 +98,9 @@ type CommerceCounts = {
   inventoryReservations: number;
 };
 
-async function main(): Promise<void> {
-const source = envSourceFromDotEnv();
+export async function runPhysicalAndroidQualification(source = envSourceFromDotEnv(), githubSha = process.env.GITHUB_SHA): Promise<void> {
 const env = readEnv(source);
-const options = readOptions(source);
+const options = readOptions(source, githubSha);
 const scenariosSource = await readFile(SCENARIOS_PATH);
 const scenarios = parseScenarios(JSON.parse(scenariosSource.toString("utf8")) as unknown);
 const stagingEvidenceSource = await readFile(options.stagingEvidencePath);
@@ -134,26 +133,29 @@ assert(stagingEvidence.payload?.target?.endpointOrigin === options.baseUrl.origi
 assert(options.ownerApprovedDevice, "The owner must approve this physical Android for qualification.");
 assert(options.simOwnershipConfirmed, "The owner must confirm the test SIM is installed and available.");
 assert(options.personalDataProtected, "Hide notifications and prepare the active Neo chat before capturing evidence.");
-await assertRuntimeHealth(options);
-const verifiedChat = await verifyStagingDeviceChat(stagePhoneId, options.neoPhone, async (id) => {
-  const version = env.META_GRAPH_API_VERSION ?? "v25.0";
-  assert(/^v[0-9]+\.[0-9]+$/.test(version), "Invalid Meta Graph API version.");
-  const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(id)}`);
-  url.searchParams.set("fields", "id,display_phone_number");
-  const response = await fetch(url, {
-    headers: { authorization: `Bearer ${required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN")}` },
-    redirect: "error", signal: AbortSignal.timeout(15_000),
-  });
-  assert(response.ok, "Meta could not verify the staging phone.");
-  return record(await response.json());
-});
-const device = await inspectPhysicalAndroid(options);
-assert(options.simPhone === normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE")),
-  "The phone's confirmed SIM must be the allowlisted Meta staging recipient.");
-
-const db = openDatabase(required(env.DATABASE_URL, "DATABASE_URL"));
+const databaseUrl = required(env.DATABASE_URL, "DATABASE_URL");
+const db = openDatabase(databaseUrl);
 let session: PhysicalAndroidSession | null = null;
 try {
+  assert(await databaseTargetSha256(db, databaseUrl) === verifiedTarget.databaseTargetSha256,
+    "The Android qualification database does not match the signed staging target.");
+  assert(options.simPhone === normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE"))
+    && env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(options.simPhone),
+  "The phone's confirmed SIM must be the allowlisted Meta staging recipient.");
+  await assertRuntimeHealth(options);
+  const verifiedChat = await verifyStagingDeviceChat(stagePhoneId, options.neoPhone, async (id) => {
+    const version = env.META_GRAPH_API_VERSION ?? "v25.0";
+    assert(/^v[0-9]+\.[0-9]+$/.test(version), "Invalid Meta Graph API version.");
+    const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(id)}`);
+    url.searchParams.set("fields", "id,display_phone_number");
+    const response = await fetch(url, {
+      headers: { authorization: `Bearer ${required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN")}` },
+      redirect: "error", signal: AbortSignal.timeout(15_000),
+    });
+    assert(response.ok, "Meta could not verify the staging phone.");
+    return record(await response.json());
+  });
+  const device = await inspectPhysicalAndroid(options);
   const before = await commerceCounts(db);
   session = await PhysicalAndroidSession.start(options);
   await session.openChat(verifiedChat, options.appPackage);
@@ -587,7 +589,7 @@ function stringList(value: unknown, label: string): string[] {
   return result;
 }
 
-function readOptions(source: Record<string, string | undefined>): Options {
+function readOptions(source: Record<string, string | undefined>, githubSha: string | undefined): Options {
   const baseUrl = new URL(required(source.WHATSAPP_DEVICE_E2E_BASE_URL, "WHATSAPP_DEVICE_E2E_BASE_URL"));
   baseUrl.pathname = "/";
   baseUrl.search = "";
@@ -618,7 +620,7 @@ function readOptions(source: Record<string, string | undefined>): Options {
     baseUrl,
     qualificationRunId: uuid(required(source.WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID, "WHATSAPP_DEVICE_E2E_QUALIFICATION_RUN_ID")),
     expectedRelease: required(source.WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE, "WHATSAPP_DEVICE_E2E_EXPECTED_RELEASE"),
-    expectedCommitSha: commitSha(required(source.WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA, "WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA")),
+    expectedCommitSha: commitSha(required(source.WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA, "WHATSAPP_DEVICE_E2E_EXPECTED_COMMIT_SHA"), githubSha),
     expectedImageDigest: imageDigest(required(source.WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST, "WHATSAPP_DEVICE_E2E_EXPECTED_IMAGE_DIGEST")),
     stagingEvidencePath: resolve(process.cwd(), source.WHATSAPP_DEVICE_E2E_STAGING_EVIDENCE_PATH?.trim()
       || "artifacts/whatsapp-staging-e2e/evidence.json"),
@@ -717,10 +719,10 @@ function uuid(value: string): string {
   return result;
 }
 
-function commitSha(value: string): string {
+function commitSha(value: string, githubSha: string | undefined): string {
   const result = value.toLowerCase();
   assert(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(result), "The device candidate requires a full Git SHA.");
-  assert(result === required(process.env.GITHUB_SHA, "GITHUB_SHA").toLowerCase(), "The device candidate must equal the checked-out Git SHA.");
+  assert(result === required(githubSha, "GITHUB_SHA").toLowerCase(), "The device candidate must equal the checked-out Git SHA.");
   return result;
 }
 
@@ -744,4 +746,4 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
 }
 
-await main();
+if (RUNNER_SOURCE_PATH === resolve(process.argv[1] ?? "")) await runPhysicalAndroidQualification();

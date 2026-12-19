@@ -29,6 +29,7 @@ jobs:
       WHATSAPP_E2E_QUALIFICATION_RUN_ID: ${{ vars.QUALIFICATION_RUN_UUID }}
       WHATSAPP_E2E_EXPECTED_RELEASE: ${{ vars.QUALIFICATION_APPLICATION_RELEASE }}
       WHATSAPP_E2E_EXPECTED_COMMIT_SHA: ${{ github.sha }}
+      WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256: ${{ vars.QUALIFICATION_STAGING_DATABASE_TARGET_SHA256 }}
       WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST: ${{ vars.QUALIFICATION_IMAGE_DIGEST }}
       WHATSAPP_E2E_QUERY: ${{ vars.QUALIFICATION_PRODUCT_QUERY }}
       WHATSAPP_E2E_EVIDENCE_PATH: artifacts/whatsapp-staging-e2e/evidence.json
@@ -52,6 +53,7 @@ jobs:
             "WHATSAPP_E2E_QUALIFICATION_RUN_ID",
             "WHATSAPP_E2E_EXPECTED_RELEASE",
             "WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST",
+            "WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256",
             "WHATSAPP_E2E_QUERY",
             "WHATSAPP_E2E_ATTESTATION_KEY_ID",
             "WHATSAPP_E2E_ATTESTATION_PRIVATE_KEY",
@@ -71,6 +73,9 @@ jobs:
           }
           if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(process.env.GITHUB_SHA.toLowerCase())) {
             throw new Error("The candidate commit must be a full Git SHA.");
+          }
+          if (!/^[a-f0-9]{64}$/.test(process.env.WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256)) {
+            throw new Error("Qualification requires the protected staging database fingerprint.");
           }
           if (!/^sha256:[a-f0-9]{64}$/.test(process.env.WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST)) {
             throw new Error("The deployed candidate must be identified by an immutable image digest.");

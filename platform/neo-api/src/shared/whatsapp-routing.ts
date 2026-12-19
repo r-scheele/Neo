@@ -13,9 +13,9 @@ import {
 } from "./platform/channel-routing";
 import type { VersionedContractId } from "./platform/domain-tools";
 import type { WhatsAppInboundWebhookEvent } from "./whatsapp-contracts";
-import { parseWhatsAppNumberRoutes, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
+import { configuredWhatsAppRouteAccessToken, parseWhatsAppNumberRoutes, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
 
-export { parseWhatsAppNumberRoutes, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
+export { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens, type WhatsAppNumberRouteConfig } from "./whatsapp-route-config";
 
 export type WhatsAppNumberRouteHealth = {
   routeId: string;
@@ -82,27 +82,6 @@ const SUPPORTED_WHATSAPP_VERTICAL_CONTRACTS: Readonly<Record<string, {
   },
 });
 
-export function parseWhatsAppRouteAccessTokens(value: string | undefined): ReadonlyMap<string, string> {
-  const trimmed = value?.trim();
-  if (!trimmed) return new Map();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed) as unknown;
-  } catch {
-    throw new Error("WHATSAPP_ROUTE_ACCESS_TOKENS must be valid JSON.");
-  }
-  const record = recordValue(parsed);
-  if (!record || Object.keys(record).length === 0) throw new Error("WHATSAPP_ROUTE_ACCESS_TOKENS must be a non-empty JSON object.");
-  const tokens = new Map<string, string>();
-  for (const [profileId, token] of Object.entries(record)) {
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(profileId) || typeof token !== "string" || !token.trim()) {
-      throw new Error("WHATSAPP_ROUTE_ACCESS_TOKENS requires stable profile IDs and non-empty secret values.");
-    }
-    tokens.set(profileId, token.trim());
-  }
-  return tokens;
-}
-
 export function resolveWhatsAppRouteAccessToken(
   route: ChannelRoute,
   credentials: {
@@ -112,11 +91,15 @@ export function resolveWhatsAppRouteAccessToken(
     routeAccessTokens?: string;
   },
 ): string {
-  const legacyCommerceRoute = route.domain === "commerce"
-    && route.accountId === credentials.legacyBusinessAccountId
-    && route.addressId === credentials.legacyPhoneNumberId;
-  if (legacyCommerceRoute && credentials.legacyAccessToken?.trim()) return credentials.legacyAccessToken.trim();
-  const token = parseWhatsAppRouteAccessTokens(credentials.routeAccessTokens).get(route.operationalProfile.credentialProfileId);
+  const token = configuredWhatsAppRouteAccessToken({
+    domain: route.domain, businessAccountId: route.accountId, phoneNumberId: route.addressId,
+    credentialProfileId: route.operationalProfile.credentialProfileId,
+  }, {
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: credentials.legacyBusinessAccountId,
+    META_WHATSAPP_PHONE_NUMBER_ID: credentials.legacyPhoneNumberId,
+    META_WHATSAPP_ACCESS_TOKEN: credentials.legacyAccessToken,
+    WHATSAPP_ROUTE_ACCESS_TOKENS: credentials.routeAccessTokens,
+  });
   if (!token) {
     throw new Error(`WhatsApp route ${route.routeId} requires secret credential profile ${route.operationalProfile.credentialProfileId} in WHATSAPP_ROUTE_ACCESS_TOKENS.`);
   }
@@ -124,7 +107,7 @@ export function resolveWhatsAppRouteAccessToken(
 }
 
 export function whatsappRouteDirectoryFromEnv(env: Pick<RuntimeEnv,
-  "APP_ENV" | "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_DISPLAY_PHONE_NUMBER" | "WHATSAPP_NUMBER_ROUTES"
+  "APP_ENV" | "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_DISPLAY_PHONE_NUMBER" | "META_CREDENTIAL_VERSION" | "WHATSAPP_NUMBER_ROUTES"
 >): ChannelRouteDirectory | undefined {
   const configured = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
   const routes = configured?.length ? configured : defaultCommerceRoute(env);
@@ -208,6 +191,23 @@ export function whatsappNumberRouteCertificationTarget(
   };
 }
 
+export function configuredStagingWhatsAppRoute(env: RuntimeEnv): ChannelRoute {
+  const directory = whatsappRouteDirectoryFromEnv(env);
+  const route = directory && [...directory.values()].find((candidate) => candidate.enabled
+    && candidate.environment === "staging" && candidate.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+    && candidate.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID);
+  if (!route) throw new Error("Staging Meta requires an enabled route for the configured sender.");
+  return route;
+}
+
+export function configuredWhatsAppCertificationTarget(
+  env: RuntimeEnv,
+  baseTarget: ProviderCertificationTarget,
+): ProviderCertificationTarget {
+  if (env.APP_ENV !== "staging" || baseTarget.provider !== "meta") return baseTarget;
+  return whatsappNumberRouteCertificationTarget(configuredStagingWhatsAppRoute(env), baseTarget);
+}
+
 export function whatsappNumberRouteReleaseTarget(
   route: ChannelRoute,
   deployment: { applicationRelease: string; applicationImageDigest: string; callbackUrl: string },
@@ -247,7 +247,7 @@ export function whatsappNumberRouteReleaseTarget(
   };
 }
 
-function defaultCommerceRoute(env: Pick<RuntimeEnv, "APP_ENV" | "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_DISPLAY_PHONE_NUMBER">): WhatsAppNumberRouteConfig[] {
+function defaultCommerceRoute(env: Pick<RuntimeEnv, "APP_ENV" | "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_DISPLAY_PHONE_NUMBER" | "META_CREDENTIAL_VERSION">): WhatsAppNumberRouteConfig[] {
   if (!env.META_WHATSAPP_BUSINESS_ACCOUNT_ID || !env.META_WHATSAPP_PHONE_NUMBER_ID) return [];
   return [{
     routeId: "commerce-primary",
@@ -260,7 +260,7 @@ function defaultCommerceRoute(env: Pick<RuntimeEnv, "APP_ENV" | "META_WHATSAPP_B
     turnContractVersion: "neo-commerce-whatsapp-turn-v1",
     displayPhoneNumber: env.META_WHATSAPP_DISPLAY_PHONE_NUMBER ?? "unconfigured",
     credentialProfileId: "commerce-meta-primary",
-    credentialVersion: "commerce-meta-unversioned",
+    credentialVersion: (env.APP_ENV === "staging" ? env.META_CREDENTIAL_VERSION : undefined) ?? "commerce-meta-unversioned",
     featureProfileId: "commerce-whatsapp-primary",
     templateProfileId: "commerce-templates-primary",
     flowProfileId: "commerce-flows-primary",
@@ -302,10 +302,6 @@ function assertSupportedVerticalContract(route: WhatsAppNumberRouteConfig): void
     || route.turnContractVersion !== supported.turnContractVersion) {
     throw new Error(`WHATSAPP_NUMBER_ROUTES route ${route.routeId} does not match a registered vertical contract.`);
   }
-}
-
-function recordValue(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function sha256(value: string): string {

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { parseWhatsAppNumberRoutes } from "./whatsapp-route-config";
+import { configuredWhatsAppRouteAccessToken, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
 
@@ -79,6 +79,7 @@ export type RuntimeEnv = {
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
   MOCK_WHATSAPP_PROVIDER: boolean;
   MOCK_PAYMENT_PROVIDER: boolean;
+  MOCK_PAYMENT_PROVIDER_EXPLICIT?: boolean;
   MOCK_LOGISTICS_PROVIDER: boolean;
   MOCK_AI_PROVIDER: boolean;
   MOCK_IDENTITY_PROVIDER: boolean;
@@ -413,6 +414,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     ...Object.fromEntries(ISOLATION_LIST_FIELDS.flatMap((field) => source[field] === undefined
       ? [] : [[field, source[field].split(",").map((part) => part.trim()).filter(Boolean)]])),
     ...mockFlags,
+    MOCK_PAYMENT_PROVIDER_EXPLICIT: Boolean(blankToUndefined(source.MOCK_PAYMENT_PROVIDER)) && mockFlags.MOCK_PAYMENT_PROVIDER,
     ...optionalStrings,
     ...optionalUrls,
   };
@@ -549,13 +551,13 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       if (!env.FLUTTERWAVE_SECRET_KEY) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_SECRET_KEY.");
       if (!env.FLUTTERWAVE_WEBHOOK_SECRET) issues.push("PAYMENT_PROVIDER=flutterwave requires FLUTTERWAVE_WEBHOOK_SECRET.");
     } else {
-      issues.push(`PAYMENT_PROVIDER must be paystack or flutterwave, received ${paymentProvider}.`);
+      issues.push(`PAYMENT_PROVIDER must be paystack or flutterwave.`);
     }
   }
 
   if (!env.MOCK_IDENTITY_PROVIDER) {
     if ((env.IDENTITY_PROVIDER ?? "paystack") !== "paystack") {
-      issues.push(`IDENTITY_PROVIDER must be paystack, received ${env.IDENTITY_PROVIDER}.`);
+      issues.push(`IDENTITY_PROVIDER must be paystack.`);
     } else if (!env.PAYSTACK_SECRET_KEY) {
       issues.push("MOCK_IDENTITY_PROVIDER=false requires PAYSTACK_SECRET_KEY.");
     }
@@ -571,7 +573,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       if (!env.DOJAH_APP_ID) issues.push("NIN_PROVIDER=dojah requires DOJAH_APP_ID.");
       if (!env.DOJAH_PRIVATE_KEY) issues.push("NIN_PROVIDER=dojah requires DOJAH_PRIVATE_KEY.");
     } else {
-      issues.push(`NIN_PROVIDER must be dojah or disabled, received ${env.NIN_PROVIDER}.`);
+      issues.push(`NIN_PROVIDER must be dojah or disabled.`);
     }
   }
 
@@ -588,7 +590,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     } else if (logisticsProvider === "manual") {
       // Production-safe disabled boundary: no automated quote or booking calls.
     } else {
-      issues.push(`LOGISTICS_PROVIDER must be kwik, sendbox, or manual, received ${logisticsProvider}.`);
+      issues.push(`LOGISTICS_PROVIDER must be kwik, sendbox, or manual.`);
     }
   }
 
@@ -598,12 +600,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     if (aiProvider === "openai" && !(env.OPENAI_API_KEY || env.AI_DRAFT_API_KEY || env.DEEPSEEK_API_KEY)) {
       issues.push("AI_DRAFT_PROVIDER=openai requires OPENAI_API_KEY, AI_DRAFT_API_KEY or DEEPSEEK_API_KEY.");
     } else if (aiProvider !== "openai") {
-      issues.push(`AI_DRAFT_PROVIDER must be openai, received ${aiProvider}.`);
+      issues.push(`AI_DRAFT_PROVIDER must be openai.`);
     }
   }
 
   if (env.UPLOAD_PROVIDER !== undefined && env.UPLOAD_PROVIDER !== "minio" && env.UPLOAD_PROVIDER !== "local") {
-    issues.push(`UPLOAD_PROVIDER must be minio or local, received ${env.UPLOAD_PROVIDER}.`);
+    issues.push(`UPLOAD_PROVIDER must be minio or local.`);
   }
   if (!env.MOCK_UPLOAD_PROVIDER && (env.UPLOAD_PROVIDER ?? "minio") !== "local") {
     for (const field of MINIO_SECRET_FIELDS) {
@@ -652,7 +654,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push(...validateEnvironmentIsolation(env));
   }
   if (issues.length > 0) {
-    throw new EnvError([...new Set(appEnv === "staging" ? issues.map((issue) => issue.split(", received ")[0]!) : issues)]);
+    throw new EnvError([...new Set(issues)]);
   }
 
   return env;
@@ -739,13 +741,32 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   }
   checkAddress(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, env.META_WHATSAPP_PHONE_NUMBER_ID,
     "META_WHATSAPP_BUSINESS_ACCOUNT_ID", "META_WHATSAPP_PHONE_NUMBER_ID");
+  let routes: ReturnType<typeof parseWhatsAppNumberRoutes>;
   try {
-    for (const route of parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES) ?? []) {
+    routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+    for (const route of routes ?? []) {
       if (route.environment !== "staging") issues.add("WHATSAPP_NUMBER_ROUTES");
       checkAddress(route.businessAccountId, route.phoneNumberId, "WHATSAPP_NUMBER_ROUTES", "WHATSAPP_NUMBER_ROUTES");
     }
   } catch {
     issues.add("WHATSAPP_NUMBER_ROUTES");
+  }
+  try {
+    parseWhatsAppRouteAccessTokens(env.WHATSAPP_ROUTE_ACCESS_TOKENS);
+    if (!env.MOCK_WHATSAPP_PROVIDER && routes?.length) {
+      if (!routes.some((route) => route.enabled && route.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+        && route.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID)) issues.add("WHATSAPP_NUMBER_ROUTES");
+      for (const route of routes.filter((candidate) => candidate.enabled)) {
+        if (!isStagingCredentialVersion(route.credentialVersion)) issues.add("WHATSAPP_NUMBER_ROUTES");
+        if (!configuredWhatsAppRouteAccessToken(route, env)) issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+      }
+    }
+  } catch {
+    issues.add("WHATSAPP_ROUTE_ACCESS_TOKENS");
+  }
+  if (!env.MOCK_WHATSAPP_PROVIDER) {
+    if (!isStagingCredentialVersion(env.META_CREDENTIAL_VERSION)) issues.add("META_CREDENTIAL_VERSION");
+    if (!env.META_WHATSAPP_ACCESS_TOKEN?.trim()) issues.add("META_WHATSAPP_ACCESS_TOKEN");
   }
   if (acknowledged && !seenAcknowledgedAccount) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
 
@@ -898,14 +919,14 @@ function readAllowedHostnames(value: string | undefined, label: string, issues: 
 
 function validateRouteAccessTokenMap(value: string, issues: string[]): void {
   try {
-    const parsed = JSON.parse(value) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0) throw new Error();
-    for (const [profileId, token] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!/^[a-z][a-z0-9-]{0,63}$/.test(profileId) || typeof token !== "string" || !token.trim()) throw new Error();
-    }
+    parseWhatsAppRouteAccessTokens(value);
   } catch {
     issues.push("WHATSAPP_ROUTE_ACCESS_TOKENS must be a non-empty JSON object of stable credential profile IDs to secret values.");
   }
+}
+
+export function effectivePaymentDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
+  return env.APP_ENV === "staging" ? "outbox" : env.PAYMENT_DELIVERY_MODE ?? "direct";
 }
 
 export function isFullyMocked(env: RuntimeEnv): boolean {
@@ -1158,10 +1179,19 @@ function requireCredentialVersion(value: string | undefined, field: string, issu
   const version = blankToUndefined(value);
   if (!version) {
     issues.push(`${field} is required in production and must identify the deployed credential rotation without containing the credential.`);
-  } else if (/^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(version)
-    || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(version) || version.length > 80) {
+  } else if (!isCredentialVersionLabel(version)) {
     issues.push(`${field} must be a non-secret version label using letters, numbers, dots, colons, slashes, underscores, or hyphens.`);
   }
+}
+
+function isStagingCredentialVersion(value: string | undefined): boolean {
+  const version = blankToUndefined(value);
+  return Boolean(version && isCredentialVersionLabel(version) && !/(?:^|-)unversioned$/i.test(version));
+}
+
+function isCredentialVersionLabel(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(value) && value.length <= 80
+    && !(/^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(value));
 }
 
 function isSupportedRuntimeDatabaseUrl(databaseUrl: string): boolean {

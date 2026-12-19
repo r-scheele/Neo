@@ -359,11 +359,12 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           additionalProperties: false,
           required: ["capability", "provider", "required", "certified"],
           properties: {
-            capability: { type: "string", enum: ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "payout"] },
+            capability: { type: "string", enum: ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity", "payout"] },
             provider: { type: "string" },
             required: { type: "boolean" },
             certified: { type: "boolean" },
             expiresAt: { type: "string", format: "date-time" },
+            targetSha256: { type: "string", pattern: "^[a-f0-9]{64}$", description: "Exact deployed certification target fingerprint in staging." },
           },
         },
         ProviderObservation: {

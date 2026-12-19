@@ -264,17 +264,34 @@ export async function providerCertificationOperationsPage(db: AppDatabase, envir
   return runs;
 }
 
+type ProviderCertificationHealth = {
+  capability: ProviderCapability;
+  provider: string;
+  required: boolean;
+  certified: boolean;
+  expiresAt?: string;
+  targetSha256?: string;
+};
+
+export function providerCertificationTargetSha256(target: ProviderCertificationTarget): string {
+  return createHash("sha256").update(JSON.stringify(normalizeTarget(target))).digest("hex");
+}
+
 export async function providerCertificationHealth(
   db: AppDatabase,
   env: RuntimeEnv,
   targets: Record<ProviderCapability, ProviderCertificationTarget>,
-): Promise<Array<{ capability: ProviderCapability; provider: string; required: boolean; certified: boolean; expiresAt?: string }>> {
-  const health: Array<{ capability: ProviderCapability; provider: string; required: boolean; certified: boolean; expiresAt?: string }> = [];
+): Promise<ProviderCertificationHealth[]> {
+  const health: ProviderCertificationHealth[] = [];
   for (const capability of PROVIDER_CAPABILITIES) {
     const target = targets[capability];
     const gate = providerCertificationGate(env, target);
     const certification = gate.required ? await validProviderCertification(db, target) : undefined;
-    health.push({ capability, provider: target.provider, required: gate.required, certified: !gate.required || Boolean(certification), expiresAt: certification?.expiresAt });
+    health.push({
+      capability, provider: target.provider, required: gate.required, certified: !gate.required || Boolean(certification),
+      expiresAt: certification?.expiresAt,
+      ...(env.APP_ENV === "staging" ? { targetSha256: providerCertificationTargetSha256(target) } : {}),
+    });
   }
   return health;
 }

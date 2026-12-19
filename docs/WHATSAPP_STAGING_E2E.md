@@ -93,7 +93,7 @@ PAYMENT_REFUNDS_ENABLED=false
 
 Production credentials remain only in the production secret store. Staging uses separate provider sandbox/test credentials and non-secret credential-version labels. All eight qualification capabilities (`whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, `object_storage`, `identity`, and `payout`) must have an exact provider, adapter version, credential version, and callback URL or explicit `null`. Disabled capabilities remain explicit targets; they are not omitted.
 
-Record exact-target staging certification for the real sandbox/test logistics quote adapter before the journey run. The Flow deliberately does not bypass the certification wrapper; an uncertified staging courier target fails the gate instead of silently falling back to a mock quote.
+Record exact-target staging certification for the sandbox logistics quote adapter before the journey. The runner checks the deployed certification and requires the Flow review’s observed quote provider to match it before signing promotion evidence. The protected provider targets use the staging WhatsApp route target printed by the provider certification plan, including the active credential version.
 
 ## Runner inputs
 
@@ -105,6 +105,7 @@ WHATSAPP_E2E_QUALIFICATION_RUN_ID=<UUID precommitted by the protected CI coordin
 WHATSAPP_E2E_EXPECTED_RELEASE=neo-app@0.1.0-<candidate-commit>
 WHATSAPP_E2E_EXPECTED_COMMIT_SHA=<full Git commit SHA>
 WHATSAPP_E2E_EXPECTED_IMAGE_DIGEST=sha256:<immutable deployed image digest>
+WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256=<approved staging database identity hash>
 WHATSAPP_E2E_QUERY=<specific in-stock staging product>
 WHATSAPP_E2E_EVIDENCE_PATH=artifacts/whatsapp-staging-e2e/evidence.json
 WHATSAPP_E2E_RESET_TEST_CONVERSATION=true
@@ -118,6 +119,8 @@ WHATSAPP_E2E_PRODUCTION_FLOW_ID=
 ```
 
 `WHATSAPP_E2E_QUERY` must resolve to a published, in-stock product whose seller has a pickup address that the configured real sandbox logistics provider can quote.
+
+In the protected `staging-qualification` environment, set `QUALIFICATION_STAGING_DATABASE_TARGET_SHA256` to the approved database identity hash for the runner. The hash binds the configured hostname and port to PostgreSQL’s current database and schema. The runner checks it before resetting the staging tester conversation. The Android runner checks the same identity against the signed staging artifact before starting a device session.
 
 The job must run in GitHub Actions. The runner reads and signs `GITHUB_REPOSITORY`, `GITHUB_WORKFLOW`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `GITHUB_JOB`, `GITHUB_REF`, and `GITHUB_SHA`; the expected commit must equal `GITHUB_SHA`.
 

@@ -30,6 +30,8 @@ const source = {
 test("staging configuration is explicit and staging markers cannot fall through to local", () => {
   for (const APP_ENV of [undefined, "", "local", "test", "production"]) {
     assert.throws(() => readEnv({ ...source, APP_ENV }), /APP_ENV.*staging/);
+    assert.throws(() => readEnv({ ...source, APP_ENV, UPLOAD_PROVIDER: "SYNTHETIC_UNSAFE_VALUE" }), (error: unknown) =>
+      error instanceof Error && error.message.includes("UPLOAD_PROVIDER") && !error.message.includes("SYNTHETIC_UNSAFE_VALUE"));
   }
   const env = readEnv({ ...source, APP_ENV: "staging" });
   assert.equal(env.AUTOMATED_COMMERCE_WRITES_ENABLED, false);
@@ -91,6 +93,7 @@ test("staging isolation matrix covers 65,536 combinations", () => {
               STAGING_ALLOWED_RECIPIENT_PHONES: hasRecipients ? ["+2348000000001"] : undefined,
               MINIO_ENDPOINT: "https://stage-storage.example.test", MINIO_BUCKET: "stage-fixtures",
               META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10002", META_WHATSAPP_PHONE_NUMBER_ID: "20002",
+              META_WHATSAPP_ACCESS_TOKEN: "synthetic-matrix-token", META_CREDENTIAL_VERSION: "matrix-meta-1",
             };
             const expected: string[] = [];
             if (APP_ENV !== "staging" && hasRecipients) expected.push("STAGING_ALLOWED_RECIPIENT_PHONES");
@@ -130,6 +133,11 @@ test("staging mutation commands and production-only canaries refuse before provi
   }
   try {
     for (const APP_ENV of ["staging", "", undefined]) {
+      for (const script of ["meta-whatsapp-profile-image", "meta-whatsapp-profile-website"]) {
+        const result = run(script, [], APP_ENV);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /profile changes are unavailable in staging/);
+      }
       for (const operation of ["--add-phone", "--request-sms", "--verify-sms"]) {
         const result = run("meta-whatsapp-homes-provision", ["--phone=+2348000000001", operation], APP_ENV);
         assert.equal(result.status, 1, result.stderr);
@@ -148,6 +156,50 @@ test("staging mutation commands and production-only canaries refuse before provi
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /runs only inside the production deployment/);
     }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+
+test("staging startup refuses a missing enabled route token before PostgreSQL opens", () => {
+  const routes = [
+    { routeId: "commerce-primary", domain: "commerce", businessAccountId: "10002", phoneNumberId: "20002",
+      displayPhoneNumber: "+2348000000010", credentialProfileId: "commerce-fixture",
+      eventContractVersion: "neo-commerce-provider-events-v1", turnContractVersion: "neo-commerce-whatsapp-turn-v1" },
+    { routeId: "homes-primary", domain: "homes", businessAccountId: "10002", phoneNumberId: "20003",
+      displayPhoneNumber: "+2348000000011", credentialProfileId: "homes-fixture",
+      eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1" },
+  ].map((route) => ({ ...route, tenantId: "neo", environment: "staging", credentialVersion: "fixture-rotation-1",
+    featureProfileId: "fixture-features", templateProfileId: "fixture-templates", flowProfileId: "fixture-flows",
+    evidenceProfileId: "fixture-evidence", enabled: true }));
+  const staging = {
+    ...source, APP_ENV: "staging", MOCK_WHATSAPP_PROVIDER: "false", META_APP_SECRET: "synthetic-meta-app",
+    META_WHATSAPP_ACCESS_TOKEN: "synthetic-meta-legacy", META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "synthetic-meta-verify",
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10002", META_WHATSAPP_PHONE_NUMBER_ID: "20002", META_CREDENTIAL_VERSION: "fixture-rotation-1",
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes),
+  };
+  const withToken = { ...staging, WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "homes-fixture": "synthetic-homes-route-token" }) };
+  assert.doesNotThrow(() => readEnv(withToken));
+  assert.throws(() => readEnv({ ...withToken, WHATSAPP_NUMBER_ROUTES: JSON.stringify(
+    routes.map((route) => ({ ...route, credentialVersion: "sk_test_synthetic_version" })),
+  ) }), /WHATSAPP_NUMBER_ROUTES/);
+  const supplied = readEnv(withToken);
+  assert.deepEqual(validateEnvironmentIsolation({ ...supplied, WHATSAPP_ROUTE_ACCESS_TOKENS: undefined }), ["WHATSAPP_ROUTE_ACCESS_TOKENS"]);
+  const cwd = mkdtempSync(join(tmpdir(), "neo-staging-startup-"));
+  const postgresTrap = 'data:text/javascript,' + encodeURIComponent(
+    'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.exit(93); } return post.call(this, message, ...args); };',
+  );
+  try {
+    const start = (env: typeof staging) => spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", postgresTrap,
+      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 });
+    const invalid = start(staging);
+    assert.equal(invalid.status, 1, invalid.stderr);
+    assert.match(invalid.stderr, /WHATSAPP_ROUTE_ACCESS_TOKENS/);
+    assert.doesNotMatch(invalid.stderr, /UNEXPECTED_POSTGRES/);
+    const valid = start(withToken);
+    assert.equal(valid.status, 93, valid.stderr);
+    assert.match(valid.stderr, /UNEXPECTED_POSTGRES/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

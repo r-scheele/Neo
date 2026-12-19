@@ -18,10 +18,12 @@ import { createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
 import { openDatabase, type AppDatabase } from "../src/shared/db";
 import { apiUrl, envSourceFromDotEnv, readEnv, type RuntimeEnv } from "../src/shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
-import { providerCertificationTargetsFromEnv } from "../src/shared/provider-certification";
+import { configuredStagingWhatsAppRoute, configuredWhatsAppCertificationTarget } from "../src/shared/whatsapp-routing";
+import { providerCertificationTargetsFromEnv, providerCertificationTargetSha256, type ProviderCertificationTarget } from "../src/shared/provider-certification";
 import {
   RELEASE_QUALIFICATION_RUNNER_VERSION,
   normalizeReleaseQualificationTarget,
+  databaseTargetSha256,
   assertQualificationAcceptedReply,
   signManualStagingDiagnostic,
   sha256ReleaseQualificationJson,
@@ -55,6 +57,7 @@ type Options = {
   expectedRelease: string;
   expectedCommitSha: string;
   expectedImageDigest: string;
+  expectedDatabaseTargetSha256: string;
   query: string;
   evidencePath: string;
   attestationPrivateKey: string;
@@ -108,186 +111,196 @@ type MetaFlowDetails = {
   preview?: { preview_url?: unknown; expires_at?: unknown };
 };
 
-const source = envSourceFromDotEnv();
-const env = readEnv(source);
-const options = readOptions(source);
-const startedAt = new Date().toISOString();
+export async function runStagingWhatsAppQualification(source = envSourceFromDotEnv(), githubSha = process.env.GITHUB_SHA): Promise<void> {
+  const env = readEnv(source);
+  const options = readOptions(source);
+  const startedAt = new Date().toISOString();
 
-assertEd25519PrivateKey(options.attestationPrivateKey);
-await assertStagingBoundary(env, options);
-const providerTargets = qualificationProviderTargets(env);
-const manual = env.LOGISTICS_PROVIDER === "manual" || env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED === true;
-assert(providerTargets.every((target) => ["disabled", "manual", "mock", "mock-hosted"].includes(target.provider) || target.credentialVersion !== "unversioned"),
-  "Every staging provider target requires a non-secret credential-version label before qualification.");
-const localFlowAsset = JSON.parse(await readFile(FLOW_ASSET_PATH, "utf8")) as FlowAsset;
-const databaseUrl = required(env.DATABASE_URL, "DATABASE_URL");
-const db = openDatabase(databaseUrl);
+  assertEd25519PrivateKey(options.attestationPrivateKey);
+  assertStagingBoundary(env, options, githubSha);
+  const certificationTargets = qualificationCertificationTargets(env);
+  const providerTargets = qualificationProviderTargets(certificationTargets);
+  const manual = env.LOGISTICS_PROVIDER === "manual" || env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED === true;
+  assert(providerTargets.every((target) => ["disabled", "manual", "mock", "mock-hosted"].includes(target.provider) || target.credentialVersion !== "unversioned"),
+    "Every staging provider target requires a non-secret credential-version label before qualification.");
+  const localFlowAsset = JSON.parse(await readFile(FLOW_ASSET_PATH, "utf8")) as FlowAsset;
+  const databaseUrl = required(env.DATABASE_URL, "DATABASE_URL");
+  const db = openDatabase(databaseUrl);
 
-try {
-  const health = await checkRuntimeHealth(options, env);
-  const meta = await checkMetaTargets(env, options, localFlowAsset);
-  const challenge = await checkWebhookVerification(options.baseUrl, required(env.META_WHATSAPP_WEBHOOK_VERIFY_TOKEN, "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN"));
-  const ping = await exchangeFlowRequest(options.baseUrl, env, localFlowAsset, { version: "3.0", action: "ping", data: {} });
-  assert(equalJson(ping.response, { data: { status: "active" } }), "The public Flow endpoint did not return the encrypted active ping response.");
+  try {
+    const databaseFingerprint = await databaseTargetSha256(db, databaseUrl);
+    assert(databaseFingerprint === options.expectedDatabaseTargetSha256, "The staging database does not match the protected qualification target.");
+    const health = await checkRuntimeHealth(options, env);
+    if (!manual) await assertDeployedLogisticsTarget(options.baseUrl, certificationTargets.logistics);
+    const meta = await checkMetaTargets(env, options, localFlowAsset);
+    const challenge = await checkWebhookVerification(options.baseUrl, required(env.META_WHATSAPP_WEBHOOK_VERIFY_TOKEN, "META_WHATSAPP_WEBHOOK_VERIFY_TOKEN"));
+    const ping = await exchangeFlowRequest(options.baseUrl, env, localFlowAsset, { version: "3.0", action: "ping", data: {} });
+    assert(equalJson(ping.response, { data: { status: "active" } }), "The public Flow endpoint did not return the encrypted active ping response.");
 
-  const buyerPhone = normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE"));
-  const { userId, sessionId } = await prepareTestConversation(db, buyerPhone, options);
-  const target = normalizeReleaseQualificationTarget({
-    release: options.expectedRelease,
-    commitSha: options.expectedCommitSha,
-    imageDigest: options.expectedImageDigest,
-    endpointOrigin: options.baseUrl.origin,
-    databaseTargetSha256: await databaseTargetSha256(db, databaseUrl),
-    providerEnvironment: health.providerEnvironment,
-    runtimeEnvironment: "staging",
-    sharedWabaAcknowledged: health.sharedWabaAcknowledged,
-    meta: {
-      wabaIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID")),
-      phoneNumberIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID")),
-      flowIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID")),
-      flowAssetSha256: sha256ReleaseQualificationJson(localFlowAsset),
-    },
-    providerTargets,
-    runner: {
-      version: RELEASE_QUALIFICATION_RUNNER_VERSION,
-      sourceSha256: sha256ReleaseQualificationValue(await readFile(RUNNER_SOURCE_PATH)),
-    },
-    ci: options.ci,
-  });
-  if (manual) {
-    const before = await commerceCounts(db);
-    const webhook = await postStagingMessageWebhook(options.baseUrl, env, buyerPhone, undefined);
-    const delivery = await waitForSingleDeliveredReply(db, webhook.inboxEventId, sessionId, buyerPhone, false);
-    await delay(QUIET_PERIOD_MS);
-    assert(await countRepliesForInbox(db, webhook.inboxEventId) === 1, "Expected one Meta-accepted diagnostic reply.");
-    assert(equalJson(await commerceCounts(db), before), "Manual staging diagnostics must not write commerce state.");
-    const diagnostic = signManualStagingDiagnostic({
-      target, qualificationRunId: options.qualificationRunId, completedAt: new Date().toISOString(),
-      inboxEventIdSha256: sha256ReleaseQualificationValue(webhook.inboxEventId),
-      providerMessageIdSha256: sha256ReleaseQualificationValue(delivery.providerReference),
-    }, { privateKey: options.attestationPrivateKey, keyId: options.attestationKeyId });
-    await mkdir(dirname(options.evidencePath), { recursive: true });
-    await writeFile(options.evidencePath, `${JSON.stringify(diagnostic, null, 2)}\n`, { mode: 0o600 });
-    console.log(JSON.stringify({ outcome: "diagnostic", promotionEligible: false, evidencePath: options.evidencePath }));
-  } else {
-    const launch = await createBuyerCheckoutFlowSession(db, {
-      actorUserId: userId,
-      chatSessionId: sessionId,
-      query: options.query,
-      tokenSecret: required(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"),
-    });
-
-    const before = await commerceCounts(db);
-    const journey = await driveBuyerCheckout(options.baseUrl, env, localFlowAsset, launch.flowToken);
-    const beforeCompletion = await commerceCounts(db);
-    assert(equalJson(beforeCompletion, before), "The Flow data-exchange journey created commerce records before the buyer submitted review.");
-
-    const completion = flowCompletion(journey.review.data);
-    const webhook = await postStagingMessageWebhook(options.baseUrl, env, buyerPhone, completion);
-    const delivery = await waitForSingleDeliveredReply(db, webhook.inboxEventId, sessionId, buyerPhone, true);
-    const after = await commerceCounts(db);
-
-    assert(after.carts === before.carts + 1, "Flow completion must stage exactly one cart.");
-    assert(after.pendingActions === before.pendingActions + 1, "Flow completion must stage exactly one pending checkout action.");
-    assert(after.orders === before.orders, "The staging E2E must not create an order.");
-    assert(after.payments === before.payments, "The staging E2E must not create a payment.");
-    assert(after.shipments === before.shipments, "The staging E2E must not create a shipment.");
-    assert(after.inventoryReservations === before.inventoryReservations, "The staging E2E must not reserve inventory.");
-    assert(after.shipmentQuotes === before.shipmentQuotes, "The staging E2E must not persist an accepted shipment quote.");
-
-    await delay(QUIET_PERIOD_MS);
-    const quietReplyCount = await countRepliesForInbox(db, webhook.inboxEventId);
-    assert(quietReplyCount === 1, `Expected one reply after the quiet period; observed ${quietReplyCount}.`);
-
-    const completedAt = new Date().toISOString();
-    const evidence = signReleaseQualificationEvidence({
-      outcome: "passed",
-      qualificationRunId: options.qualificationRunId,
-      startedAt,
-      completedAt,
-      durationMs: Date.parse(completedAt) - Date.parse(startedAt),
-      target,
-      assertions: {
-        endpoint: {
-          health: true,
-          readiness: true,
-          webhookVerification: challenge,
-          encryptedPing: true,
-        },
-        meta: {
-          flowName: meta.name,
-          flowStatus: meta.status,
-          flowHealth: meta.health,
-          validationErrors: 0,
-          previewAvailable: true,
-          previewExpiresAt: required(meta.previewExpiresAt, "Meta preview expiry"),
-          remoteAssetMatchesCandidate: true,
-        },
-        journey: {
-          querySha256: sha256ReleaseQualificationValue(options.query),
-          flowSessionIdSha256: sha256ReleaseQualificationValue(launch.session.id),
-          startScreen: launch.startScreen,
-          matchCount: launch.matchCount,
-          sellerCount: launch.sellerCount,
-          steps: [ping.evidence, ...journey.steps],
-          reviewReached: true,
-          completionWebhookAccepted: true,
-          inboxEventIdSha256: sha256ReleaseQualificationValue(webhook.inboxEventId),
-          exactlyOneReply: true,
-          replyBodySha256: sha256ReleaseQualificationValue(delivery.body),
-          providerMessageIdSha256: sha256ReleaseQualificationValue(delivery.providerReference),
-          expectedButtons: ["Pay Now", "Edit Checkout", "Cancel"],
-          quietPeriodMs: QUIET_PERIOD_MS,
-        },
-        safeguards: {
-          productionHostsRejected: true,
-          productionMetaTargetsRejected: true,
-          dedicatedClosedBetaRecipient: true,
-          realMoneyEnabled: false,
-          payoutTransfersEnabled: false,
-          paymentRefundsEnabled: false,
-          noOrderCreated: true,
-          noPaymentCreated: true,
-          noShipmentCreated: true,
-          noInventoryReserved: true,
-          before,
-          after,
-        },
-      },
-    }, {
-      privateKey: options.attestationPrivateKey,
-      keyId: options.attestationKeyId,
-    });
-
-    await mkdir(dirname(options.evidencePath), { recursive: true });
-    await writeFile(options.evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
-    console.log(JSON.stringify({
-      outcome: "passed",
-      evidencePath: options.evidencePath,
+    const buyerPhone = normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE"));
+    const route = configuredStagingWhatsAppRoute(env);
+    assert(route.domain === "commerce", "The staging checkout runner requires a Commerce sender.");
+    const { userId, sessionId } = await prepareTestConversation(db, buyerPhone, route.routeId, options);
+    const target = normalizeReleaseQualificationTarget({
       release: options.expectedRelease,
       commitSha: options.expectedCommitSha,
       imageDigest: options.expectedImageDigest,
-      qualificationRunId: evidence.payload.qualificationRunId,
-      evidenceSha256: sha256ReleaseQualificationJson(evidence),
-      keyId: evidence.keyId,
-      environment: health.providerEnvironment,
-      endpoint: options.baseUrl.origin,
-      flowStatus: meta.status,
-      exactlyOneReply: true,
-      zeroMoneyMovement: true,
-    }, null, 2));
+      endpointOrigin: options.baseUrl.origin,
+      databaseTargetSha256: databaseFingerprint,
+      providerEnvironment: health.providerEnvironment,
+      runtimeEnvironment: "staging",
+      sharedWabaAcknowledged: health.sharedWabaAcknowledged,
+      meta: {
+        wabaIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID")),
+        phoneNumberIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID")),
+        flowIdSha256: sha256ReleaseQualificationValue(required(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID")),
+        flowAssetSha256: sha256ReleaseQualificationJson(localFlowAsset),
+      },
+      providerTargets,
+      runner: {
+        version: RELEASE_QUALIFICATION_RUNNER_VERSION,
+        sourceSha256: sha256ReleaseQualificationValue(await readFile(RUNNER_SOURCE_PATH)),
+      },
+      ci: options.ci,
+    });
+    if (manual) {
+      const before = await commerceCounts(db);
+      const webhook = await postStagingMessageWebhook(options.baseUrl, env, buyerPhone, undefined);
+      const delivery = await waitForSingleDeliveredReply(db, webhook.inboxEventId, sessionId, buyerPhone, false);
+      await delay(QUIET_PERIOD_MS);
+      assert(await countRepliesForInbox(db, webhook.inboxEventId) === 1, "Expected one Meta-accepted diagnostic reply.");
+      assert(equalJson(await commerceCounts(db), before), "Manual staging diagnostics must not write commerce state.");
+      const diagnostic = signManualStagingDiagnostic({
+        target, qualificationRunId: options.qualificationRunId, completedAt: new Date().toISOString(),
+        inboxEventIdSha256: sha256ReleaseQualificationValue(webhook.inboxEventId),
+        providerMessageIdSha256: sha256ReleaseQualificationValue(delivery.providerReference),
+      }, { privateKey: options.attestationPrivateKey, keyId: options.attestationKeyId });
+      await mkdir(dirname(options.evidencePath), { recursive: true });
+      await writeFile(options.evidencePath, `${JSON.stringify(diagnostic, null, 2)}\n`, { mode: 0o600 });
+      console.log(JSON.stringify({ outcome: "diagnostic", promotionEligible: false, evidencePath: options.evidencePath }));
+    } else {
+      const launch = await createBuyerCheckoutFlowSession(db, {
+        actorUserId: userId,
+        chatSessionId: sessionId,
+        query: options.query,
+        tokenSecret: required(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"),
+      });
+
+      const before = await commerceCounts(db);
+      const journey = await driveBuyerCheckout(launch.flowToken, certificationTargets.logistics.provider,
+        (request) => exchangeFlowRequest(options.baseUrl, env, localFlowAsset, request));
+      const beforeCompletion = await commerceCounts(db);
+      assert(equalJson(beforeCompletion, before), "The Flow data-exchange journey created commerce records before the buyer submitted review.");
+
+      const completion = flowCompletion(journey.review.data);
+      const webhook = await postStagingMessageWebhook(options.baseUrl, env, buyerPhone, completion);
+      const delivery = await waitForSingleDeliveredReply(db, webhook.inboxEventId, sessionId, buyerPhone, true);
+      const after = await commerceCounts(db);
+
+      assert(after.carts === before.carts + 1, "Flow completion must stage exactly one cart.");
+      assert(after.pendingActions === before.pendingActions + 1, "Flow completion must stage exactly one pending checkout action.");
+      assert(after.orders === before.orders, "The staging E2E must not create an order.");
+      assert(after.payments === before.payments, "The staging E2E must not create a payment.");
+      assert(after.shipments === before.shipments, "The staging E2E must not create a shipment.");
+      assert(after.inventoryReservations === before.inventoryReservations, "The staging E2E must not reserve inventory.");
+      assert(after.shipmentQuotes === before.shipmentQuotes, "The staging E2E must not persist an accepted shipment quote.");
+
+      await delay(QUIET_PERIOD_MS);
+      const quietReplyCount = await countRepliesForInbox(db, webhook.inboxEventId);
+      assert(quietReplyCount === 1, `Expected one reply after the quiet period; observed ${quietReplyCount}.`);
+
+      await assertDeployedLogisticsTarget(options.baseUrl, certificationTargets.logistics);
+      const completedAt = new Date().toISOString();
+      const evidence = signReleaseQualificationEvidence({
+        outcome: "passed",
+        qualificationRunId: options.qualificationRunId,
+        startedAt,
+        completedAt,
+        durationMs: Date.parse(completedAt) - Date.parse(startedAt),
+        target,
+        assertions: {
+          endpoint: {
+            health: true,
+            readiness: true,
+            webhookVerification: challenge,
+            encryptedPing: true,
+          },
+          meta: {
+            flowName: meta.name,
+            flowStatus: meta.status,
+            flowHealth: meta.health,
+            validationErrors: 0,
+            previewAvailable: true,
+            previewExpiresAt: required(meta.previewExpiresAt, "Meta preview expiry"),
+            remoteAssetMatchesCandidate: true,
+          },
+          journey: {
+            querySha256: sha256ReleaseQualificationValue(options.query),
+            flowSessionIdSha256: sha256ReleaseQualificationValue(launch.session.id),
+            startScreen: launch.startScreen,
+            matchCount: launch.matchCount,
+            sellerCount: launch.sellerCount,
+            steps: [ping.evidence, ...journey.steps],
+            reviewReached: true,
+            quoteProvider: journey.quoteProvider,
+            completionWebhookAccepted: true,
+            inboxEventIdSha256: sha256ReleaseQualificationValue(webhook.inboxEventId),
+            exactlyOneReply: true,
+            replyBodySha256: sha256ReleaseQualificationValue(delivery.body),
+            providerMessageIdSha256: sha256ReleaseQualificationValue(delivery.providerReference),
+            expectedButtons: ["Pay Now", "Edit Checkout", "Cancel"],
+            quietPeriodMs: QUIET_PERIOD_MS,
+          },
+          safeguards: {
+            productionHostsRejected: true,
+            productionMetaTargetsRejected: true,
+            dedicatedClosedBetaRecipient: true,
+            realMoneyEnabled: false,
+            payoutTransfersEnabled: false,
+            paymentRefundsEnabled: false,
+            noOrderCreated: true,
+            noPaymentCreated: true,
+            noShipmentCreated: true,
+            noInventoryReserved: true,
+            before,
+            after,
+          },
+        },
+      }, {
+        privateKey: options.attestationPrivateKey,
+        keyId: options.attestationKeyId,
+      });
+
+      await mkdir(dirname(options.evidencePath), { recursive: true });
+      await writeFile(options.evidencePath, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+      console.log(JSON.stringify({
+        outcome: "passed",
+        evidencePath: options.evidencePath,
+        release: options.expectedRelease,
+        commitSha: options.expectedCommitSha,
+        imageDigest: options.expectedImageDigest,
+        qualificationRunId: evidence.payload.qualificationRunId,
+        evidenceSha256: sha256ReleaseQualificationJson(evidence),
+        keyId: evidence.keyId,
+        environment: health.providerEnvironment,
+        endpoint: options.baseUrl.origin,
+        flowStatus: meta.status,
+        exactlyOneReply: true,
+        zeroMoneyMovement: true,
+      }, null, 2));
+    }
+  } finally {
+    await db.close();
   }
-} finally {
-  await db.close();
 }
 
-async function assertStagingBoundary(env: RuntimeEnv, options: Options): Promise<void> {
+function assertStagingBoundary(env: RuntimeEnv, options: Options, githubSha: string | undefined): void {
   assert(env.APP_ENV === "staging", "Qualification requires APP_ENV=staging.");
   assert(env.RUN_LIVE_INTEGRATION_TESTS, "RUN_LIVE_INTEGRATION_TESTS=true is required.");
   assert(env.APPLICATION_RELEASE === options.expectedRelease, "APPLICATION_RELEASE must exactly match WHATSAPP_E2E_EXPECTED_RELEASE.");
   assert(options.ci.provider === "github-actions", "Release qualification must run inside protected GitHub Actions.");
   assert(options.ci.runId.length > 0 && options.ci.runAttempt > 0, "GitHub Actions run identity is required.");
-  assert(options.expectedCommitSha === required(process.env.GITHUB_SHA, "GITHUB_SHA").toLowerCase(),
+  assert(options.expectedCommitSha === required(githubSha, "GITHUB_SHA").toLowerCase(),
     "WHATSAPP_E2E_EXPECTED_COMMIT_SHA must exactly match the checked-out GitHub commit.");
   assert(/^staging-/.test(required(env.PROVIDER_CERTIFICATION_ENVIRONMENT, "PROVIDER_CERTIFICATION_ENVIRONMENT")),
     "PROVIDER_CERTIFICATION_ENVIRONMENT must start with staging-.");
@@ -346,6 +359,15 @@ async function checkRuntimeHealth(options: Options, env: RuntimeEnv): Promise<{ 
   const sharedWabaAcknowledged = env.META_WHATSAPP_BUSINESS_ACCOUNT_ID === options.productionWabaId;
   assert(health.sharedWabaAcknowledged === sharedWabaAcknowledged, "Staging health does not match the expected shared WABA acknowledgement.");
   return { providerEnvironment: String(health.providerEnvironment), sharedWabaAcknowledged };
+}
+
+async function assertDeployedLogisticsTarget(baseUrl: URL, target: ProviderCertificationTarget): Promise<void> {
+  const response = await fetch(new URL("/health/providers", baseUrl), { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  const health = await jsonObject(response, "staging provider health");
+  const logistics = arrayRecords(health.certification).find((entry) => entry.capability === "logistics");
+  assert(logistics?.provider === target.provider && logistics.required === true && logistics.certified === true
+    && logistics.targetSha256 === providerCertificationTargetSha256(target),
+  "The deployed logistics certification does not match the expected staging target.");
 }
 
 async function checkMetaTargets(
@@ -415,10 +437,11 @@ async function checkWebhookVerification(baseUrl: URL, verifyToken: string): Prom
   return true;
 }
 
-async function prepareTestConversation(db: AppDatabase, phoneNumber: string, options: Options): Promise<{ userId: string; sessionId: string }> {
+async function prepareTestConversation(db: AppDatabase, phoneNumber: string, routeId: string, options: Options): Promise<{ userId: string; sessionId: string }> {
+  assert(options.resetTestConversation, "Dedicated staging test state reset was not authorized.");
   const user = await findUserByPhoneNumber(db, phoneNumber)
     ?? await createUser(db, { phoneNumber, name: "Neo staging E2E buyer", roles: ["buyer"], defaultLocation: "Lagos" });
-  const identity = `whatsapp:${phoneNumber}`;
+  const identity = `whatsapp:${routeId}:${phoneNumber}`;
   const existing = await db.queryOne<{ id: string }>(
     "SELECT id FROM chat_sessions WHERE conversation_identity = $1",
     [identity],
@@ -444,13 +467,16 @@ async function prepareTestConversation(db: AppDatabase, phoneNumber: string, opt
       [sessionId, user.id, phoneNumber, now, now, identity, identity],
     );
   }
-  assert(options.resetTestConversation, "Dedicated staging test state reset was not authorized.");
   return { userId: user.id, sessionId };
 }
 
-async function driveBuyerCheckout(baseUrl: URL, env: RuntimeEnv, asset: FlowAsset, flowToken: string) {
+export async function driveBuyerCheckout(
+  flowToken: string,
+  expectedQuoteProvider: string,
+  exchange: (request: WhatsAppFlowEndpointRequest) => Promise<{ response: FlowEndpointResponse; evidence: StepEvidence }>,
+) {
   const steps: StepEvidence[] = [];
-  let result = await exchangeFlowRequest(baseUrl, env, asset, {
+  let result = await exchange({
     version: "3.0",
     action: "INIT",
     flow_token: flowToken,
@@ -499,7 +525,7 @@ async function driveBuyerCheckout(baseUrl: URL, env: RuntimeEnv, asset: FlowAsse
       throw new Error(`The E2E runner has no transition for Flow screen ${screen}.`);
     }
 
-    result = await exchangeFlowRequest(baseUrl, env, asset, {
+    result = await exchange({
       version: "3.0",
       action: "data_exchange",
       screen,
@@ -510,7 +536,9 @@ async function driveBuyerCheckout(baseUrl: URL, env: RuntimeEnv, asset: FlowAsse
   }
 
   assert(result.response.screen === "REVIEW", `The buyer checkout did not reach REVIEW; stopped at ${result.response.screen ?? "no screen"}.`);
-  return { review: result.response, steps };
+  const quoteProvider = textValue(result.response.data.quote_provider);
+  assert(quoteProvider === expectedQuoteProvider, "The observed checkout quote provider does not match the certified staging target.");
+  return { review: result.response, steps, quoteProvider };
 }
 
 async function exchangeFlowRequest(
@@ -723,8 +751,11 @@ function readOptions(source: Record<string, string | undefined>): Options {
   baseUrl.pathname = "/";
   baseUrl.search = "";
   baseUrl.hash = "";
+  const expectedDatabaseTargetSha256 = required(source.WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256, "WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256");
+  assert(/^[a-f0-9]{64}$/.test(expectedDatabaseTargetSha256), "WHATSAPP_E2E_EXPECTED_DATABASE_TARGET_SHA256 must be a SHA-256 hex value.");
   return {
     baseUrl,
+    expectedDatabaseTargetSha256,
     qualificationRunId: uuid(required(source.WHATSAPP_E2E_QUALIFICATION_RUN_ID, "WHATSAPP_E2E_QUALIFICATION_RUN_ID")),
     expectedRelease: safeLabel(required(source.WHATSAPP_E2E_EXPECTED_RELEASE, "WHATSAPP_E2E_EXPECTED_RELEASE")),
     expectedCommitSha: commitSha(required(source.WHATSAPP_E2E_EXPECTED_COMMIT_SHA, "WHATSAPP_E2E_EXPECTED_COMMIT_SHA")),
@@ -794,7 +825,7 @@ function equalJson(left: unknown, right: unknown): boolean {
   return canonicalJson(left) === canonicalJson(right);
 }
 
-function qualificationProviderTargets(env: RuntimeEnv): ReleaseQualificationProviderTarget[] {
+function qualificationCertificationTargets(env: RuntimeEnv) {
   const payout = "disabled";
   const targets = providerCertificationTargetsFromEnv(env, {
     whatsapp: "meta",
@@ -803,6 +834,11 @@ function qualificationProviderTargets(env: RuntimeEnv): ReleaseQualificationProv
     identity: env.NIN_PROVIDER ?? "dojah",
     payout,
   });
+  targets.whatsapp = configuredWhatsAppCertificationTarget(env, targets.whatsapp);
+  return targets;
+}
+
+function qualificationProviderTargets(targets: ReturnType<typeof qualificationCertificationTargets>): ReleaseQualificationProviderTarget[] {
   return Object.values(targets).map((target) => ({
     capability: target.capability,
     provider: target.provider,
@@ -810,20 +846,6 @@ function qualificationProviderTargets(env: RuntimeEnv): ReleaseQualificationProv
     credentialVersion: target.credentialVersion,
     callbackUrl: target.callbackUrl ?? null,
   }));
-}
-
-async function databaseTargetSha256(db: AppDatabase, databaseUrl: string): Promise<string> {
-  const identity = await db.queryOne<{ database_name: string; schema_name: string }>(
-    "SELECT current_database() AS database_name, current_schema() AS schema_name",
-  );
-  assert(Boolean(identity?.database_name && identity.schema_name), "The staging database identity could not be resolved.");
-  const url = new URL(databaseUrl);
-  return sha256ReleaseQualificationJson({
-    hostname: url.hostname.toLowerCase(),
-    port: url.port || "5432",
-    database: identity!.database_name,
-    schema: identity!.schema_name,
-  });
 }
 
 function assertEd25519PrivateKey(value: string): void {
@@ -887,3 +909,5 @@ function assert(condition: unknown, message: string): asserts condition {
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds));
 }
+
+if (RUNNER_SOURCE_PATH === resolve(process.argv[1] ?? "")) await runStagingWhatsAppQualification();

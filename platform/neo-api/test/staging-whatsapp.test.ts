@@ -8,7 +8,9 @@ import { createAppServer } from "../src/entry/dev-server";
 import { createOpenApiDocument } from "../src/entry/openapi";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
-import { createPaystackPaymentProvider } from "../src/shared/payments";
+import { createFlutterwavePaymentProvider, createPaystackPaymentProvider } from "../src/shared/payments";
+import { createPaystackPayoutProvider } from "../src/shared/payout-provider";
+import { createKwikLogisticsProviderFromEnv, createSendboxLogisticsProviderFromEnv } from "../src/shared/shipments";
 import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
@@ -18,11 +20,27 @@ const env = {
   APP_URL: "https://staging.example.test",
   META_APP_SECRET: "synthetic-webhook-secret",
   META_WHATSAPP_ACCESS_TOKEN: "synthetic-meta-token",
+  META_CREDENTIAL_VERSION: "meta-staging-fixture",
   META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10001",
   META_WHATSAPP_PHONE_NUMBER_ID: "20002",
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: ["20001"],
   STAGING_ALLOWED_RECIPIENT_PHONES: ["+2348000000001"],
 } as RuntimeEnv;
+
+const runtime: RuntimeEnv = {
+  ...env,
+  DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL,
+  AUTH_SESSION_SECRET: "synthetic-auth-secret-for-http-testing",
+  META_WHATSAPP_FLOW_PRIVATE_KEY: "synthetic-no-decryption-on-refused-requests",
+  PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-http",
+  PRODUCTION_FORBIDDEN_HOSTS: ["production.example.test"],
+  PRODUCTION_FORBIDDEN_DB_HOSTS: ["production-db.example.test"],
+  PRODUCTION_FORBIDDEN_WABA_IDS: ["10001"],
+  STAGING_ACKNOWLEDGED_SHARED_WABA_ID: "10001",
+  MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+  MOCK_IDENTITY_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, MOCK_NIN_PROVIDER: true,
+  PROCESS_ROLE: "web",
+};
 
 test("staging Meta dispatch refuses unapproved recipients and production senders before fetch", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ messages: [{ id: "wamid.synthetic" }] }));
@@ -45,20 +63,22 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
     const provider = createMetaWhatsAppProviderFromEnv(env);
     const channelRoutes = whatsappRouteDirectoryFromEnv(env);
     let statusCalls = 0;
-    function signedEnvelope(phoneIds: string[]) {
+    function signedEnvelope(phoneIds: Array<string | undefined>, status = false) {
       const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{
         id: "10001",
         changes: phoneIds.map((phone) => ({ field: "messages", value: {
-          metadata: { phone_number_id: phone },
-          messages: [{ id: "wamid.synthetic", from: "2348000000001", type: "text", text: { body: "help" } }],
+          ...(phone === undefined ? {} : { metadata: { phone_number_id: phone } }),
+          ...(status
+            ? { statuses: [{ id: "wamid.synthetic", recipient_id: "2348000000001", status: "delivered" }] }
+            : { messages: [{ id: "wamid.synthetic", from: "2348000000001", type: "text", text: { body: "help" } }] }),
         } })),
       }] });
       const signature = `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(rawBody).digest("hex")}`;
       return { rawBody, signature };
     }
-    async function receive(phoneIds: string[]) {
+    async function receive(phoneIds: Array<string | undefined>, status = false) {
       return await receiveWhatsAppCallback(db, {
-        provider, ...signedEnvelope(phoneIds), channelRoutes, environment: "staging",
+        provider, ...signedEnvelope(phoneIds, status), channelRoutes, environment: "staging",
         async receiveApplicationStatuses() { statusCalls += 1; return false; },
       });
     }
@@ -69,22 +89,15 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
     assert.equal(statusCalls, 0);
     assert.equal((await receive(["20002"]))?.duplicate, false);
     assert.equal((await receive(["20002"]))?.duplicate, true);
+    const beforeStatus = statusCalls;
+    await assert.rejects(receive([undefined], true), /receiving number/);
+    await assert.rejects(receive(["20002", undefined], true), /receiving number/);
+    assert.equal(statusCalls, beforeStatus);
+    assert.equal((await receive(["20002"], true))?.event.eventType, "whatsapp_status");
+    assert.equal(statusCalls, beforeStatus + 1);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events"))?.count), 2);
 
     const testKey = "sk_test_synthetic_fixture";
-    const runtime: RuntimeEnv = {
-      ...env,
-      DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL,
-      AUTH_SESSION_SECRET: "synthetic-auth-secret-for-http-testing",
-      META_WHATSAPP_FLOW_PRIVATE_KEY: "synthetic-no-decryption-on-refused-requests",
-      PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-http",
-      PRODUCTION_FORBIDDEN_HOSTS: ["production.example.test"],
-      PRODUCTION_FORBIDDEN_DB_HOSTS: ["production-db.example.test"],
-      PRODUCTION_FORBIDDEN_WABA_IDS: ["10001"],
-      STAGING_ACKNOWLEDGED_SHARED_WABA_ID: "10001",
-      MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
-      MOCK_IDENTITY_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, MOCK_NIN_PROVIDER: true,
-      PROCESS_ROLE: "web",
-    };
     assert.throws(() => createAppServer({ db, env: { ...runtime, PAYSTACK_SECRET_KEY: "sk_live_synthetic_refused" } }), /PAYSTACK_SECRET_KEY/);
     const server = createAppServer({
       db, env: runtime, whatsappProvider: provider, paymentProvider: createPaystackPaymentProvider({ secretKey: testKey }),
@@ -137,6 +150,66 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
       assert.equal(Number(after?.inbox), Number(before?.inbox) + 1);
     } finally {
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+
+test("staging callbacks verify the selected provider before consuming a durable rate limit", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const secret = "synthetic-staging-callback";
+    const kwik = createKwikLogisticsProviderFromEnv({
+      ...runtime, LOGISTICS_PROVIDER: "kwik", MOCK_LOGISTICS_PROVIDER: false,
+      KWIK_API_BASE_URL: "https://kwik.example.test", KWIK_CLIENT_ID: "synthetic-client",
+      KWIK_CLIENT_SECRET: "synthetic-secret", KWIK_WEBHOOK_SECRET: secret,
+    });
+    const sendbox = createSendboxLogisticsProviderFromEnv({
+      ...runtime, LOGISTICS_PROVIDER: "sendbox", MOCK_LOGISTICS_PROVIDER: false,
+      SENDBOX_API_BASE_URL: "https://sandbox.staging.sendbox.co",
+      SENDBOX_API_KEY: "synthetic-sandbox-token", SENDBOX_WEBHOOK_SECRET: secret,
+    });
+    const paystack = createPaystackPayoutProvider({ secretKey: "sk_test_staging_fixture" });
+    const flutterwave = createFlutterwavePaymentProvider({ secretKey: "FLWSECK_TEST-staging-fixture", webhookSecret: secret });
+    const now = new Date().toISOString();
+    const counts = async () => await db.queryOne<{ buckets: number; inbox: number }>(
+      "SELECT (SELECT COUNT(*)::int FROM rate_limit_buckets) buckets, (SELECT COUNT(*)::int FROM inbox_events) inbox",
+    );
+    for (const fixture of [
+      { path: "flutterwave", header: "flutterwave-signature", encoding: "base64", key: secret, algorithm: "sha256",
+        providers: { paymentProvider: flutterwave }, payload: { id: "staging-flutterwave", type: "charge.completed",
+          data: { id: 876, tx_ref: "staging-fixture", status: "succeeded", amount: 100, currency: "NGN", created_at: now } } },
+      { path: "kwik", header: "x-kwik-signature", encoding: "hex", key: secret, algorithm: "sha256",
+        providers: { logisticsProvider: kwik }, payload: { id: "staging-kwik", tracking_number: "STAGE-KWIK-1", status: "in_transit" } },
+      { path: "sendbox", header: "x-sendbox-signature", encoding: "hex", key: secret, algorithm: "sha256",
+        providers: { logisticsProvider: sendbox }, payload: { event_id: "staging-sendbox", tracking_code: "STAGE-SENDBOX-1", status_code: "in_transit" } },
+      { path: "payout", header: "x-paystack-signature", encoding: "hex", key: "sk_test_staging_fixture", algorithm: "sha512",
+        providers: { payoutProvider: paystack }, payload: { event: "transfer.pending", data: { reference: "staging-payout",
+          transfer_code: "TRF_staging_fixture", status: "pending", amount: 10_000, currency: "NGN", updatedAt: now } } },
+    ] as const) {
+      const server = createAppServer({ db, env: runtime, ...fixture.providers });
+      try {
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/${fixture.path}`;
+        const body = JSON.stringify(fixture.payload);
+        const send = (signature: string) => fetch(url, { method: "POST", body, headers: { [fixture.header]: signature } });
+        const before = await counts();
+        assert.ok(before);
+        const refused = await send("incorrect");
+        assert.equal(refused.status, 401, fixture.path);
+        await refused.text();
+        assert.deepEqual(await counts(), before);
+        const signature = createHmac(fixture.algorithm, fixture.key).update(body).digest(fixture.encoding);
+        const accepted = await send(signature);
+        assert.equal(accepted.status, 200, `${fixture.path}: ${await accepted.text()}`);
+        assert.deepEqual(await counts(), { buckets: before.buckets + 1, inbox: before.inbox + 1 }, fixture.path);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     }
   } finally {
     await db.close();
