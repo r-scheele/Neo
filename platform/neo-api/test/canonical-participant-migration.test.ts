@@ -51,6 +51,10 @@ test("migration 172 is inert on populated data and the dormant backfill preserve
     assert.ok(await db.queryOne(
       "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_privacy_requests_one_open_deletion_per_phone'",
     ));
+    assert.deepEqual(
+      await db.query("SELECT id, phone_number, identity_state FROM users WHERE identity_state <> 'active' ORDER BY id"),
+      [{ id: "deleted-commerce", phone_number: "deleted:historical-request", identity_state: "erased" }],
+    );
     await insertFixtureUser(db, "suspended", "+2348000000109");
     await db.execute("UPDATE users SET identity_state = 'suspended' WHERE id = 'suspended'");
     await insertFixtureHomesParticipant(db, "homes-suspended", "+2348000000109");

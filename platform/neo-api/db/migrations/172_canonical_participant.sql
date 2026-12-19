@@ -8,6 +8,9 @@ INSERT INTO canonical_participant_tenants (tenant_id) VALUES ('neo'), ('neo-home
 
 ALTER TABLE users ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'active'
   CHECK (identity_state IN ('active', 'suspended', 'erased'));
+-- Commerce privacy fulfilment already replaced these phones with 'deleted:<request id>'.
+-- Keep updated_at: this records an existing erasure, it is not a new account change.
+UPDATE users SET identity_state = 'erased' WHERE phone_number LIKE 'deleted:%';
 
 ALTER TABLE homes_participants
   ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
@@ -115,6 +118,8 @@ CREATE TABLE web_checkout_identity_proofs (
   verified_at TEXT,
   consumed_at TEXT
 );
+-- Retention is expiry-based (see PLATFORM_IDENTITY_DATA_CLASSIFICATION); this index serves the purge.
+CREATE INDEX idx_web_checkout_identity_proofs_expiry ON web_checkout_identity_proofs(expires_at);
 
 CREATE TABLE homes_staff_authorizations (
   id TEXT PRIMARY KEY,
@@ -132,4 +137,5 @@ CREATE TABLE homes_staff_authorizations (
   revoked_at TEXT
 );
 CREATE INDEX idx_homes_staff_authorizations_subject ON homes_staff_authorizations(tenant_id, participant_id);
+CREATE INDEX idx_homes_staff_authorizations_expiry ON homes_staff_authorizations(expires_at);
 -- neo:dialect=end

@@ -7,17 +7,25 @@ import { runMigrations, type AppDatabase } from "../src/shared/db";
 export const canonicalParticipantMigration = "172_canonical_participant.sql";
 export const fixtureTime = "2026-12-01T00:00:00.000Z";
 
-export async function migrateBeforeCanonicalParticipants(db: AppDatabase): Promise<void> {
+async function migrateSelected(db: AppDatabase, include: (name: string) => boolean): Promise<void> {
   const migrations = resolve("db/migrations");
-  const priorMigrations = mkdtempSync(join(tmpdir(), "neo-canonical-participant-"));
+  const selected = mkdtempSync(join(tmpdir(), "neo-canonical-participant-"));
   try {
     for (const name of readdirSync(migrations)) {
-      if (name.endsWith(".sql") && name < canonicalParticipantMigration) symlinkSync(join(migrations, name), join(priorMigrations, name));
+      if (name.endsWith(".sql") && include(name)) symlinkSync(join(migrations, name), join(selected, name));
     }
-    await runMigrations(db, priorMigrations);
+    await runMigrations(db, selected);
   } finally {
-    rmSync(priorMigrations, { recursive: true, force: true });
+    rmSync(selected, { recursive: true, force: true });
   }
+}
+
+export async function migrateBeforeCanonicalParticipants(db: AppDatabase): Promise<void> {
+  await migrateSelected(db, (name) => name < canonicalParticipantMigration);
+}
+
+export async function migrateThroughCanonicalParticipants(db: AppDatabase): Promise<void> {
+  await migrateSelected(db, (name) => name <= canonicalParticipantMigration);
 }
 
 export async function insertFixtureUser(db: AppDatabase, id: string, phone: string, roles = "[]"): Promise<void> {

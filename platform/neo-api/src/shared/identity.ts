@@ -39,13 +39,22 @@ type CanonicalHomesRow = {
   erased_at: string | null;
 };
 
+async function canonicalParticipantPhoneKey(db: AppDatabase, phoneNumber: string): Promise<string | undefined> {
+  return (await db.queryOne<{ phone: string | null }>("SELECT canonical_participant_phone_key($1) AS phone", [phoneNumber]))?.phone ?? undefined;
+}
+
+// Every spelling of one number takes the same lock: the key is the canonical
+// participant phone key, never the caller's string.
 export async function withCanonicalParticipantLock<T>(
   db: AppDatabase,
-  canonicalPhone: string,
-  action: (transaction: AppDatabase) => Promise<T>,
+  phoneNumber: string,
+  action: (transaction: AppDatabase, canonicalPhone: string) => Promise<T>,
 ): Promise<T> {
-  return db.transaction((transaction) =>
-    transaction.withAdvisoryLock(`canonical-participant:${canonicalPhone}`, () => action(transaction)));
+  return db.transaction(async (transaction) => {
+    const canonicalPhone = await canonicalParticipantPhoneKey(transaction, phoneNumber);
+    if (!canonicalPhone) throw new Error("A canonical participant lock needs a phone number with a canonical key.");
+    return transaction.withAdvisoryLock(`canonical-participant:${canonicalPhone}`, () => action(transaction, canonicalPhone));
+  });
 }
 
 export async function resolveCanonicalParticipant(
@@ -56,11 +65,10 @@ export async function resolveCanonicalParticipant(
   if (input.claim.kind === "stored_owner" && (
     input.claim.tenantId !== input.tenantId || input.claim.routeId !== input.routeId || input.claim.domain !== input.domain
   )) return undefined;
-  const phone = await db.queryOne<{ phone: string | null }>("SELECT canonical_participant_phone_key($1) AS phone", [input.phoneNumber]);
-  const canonicalPhone = phone?.phone;
-  if (!canonicalPhone || (input.domain === "homes" && !/^\+234[789][0-9]{9}$/.test(canonicalPhone))) return undefined;
+  const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
+  if (!phone || (input.domain === "homes" && !/^\+234[789][0-9]{9}$/.test(phone))) return undefined;
 
-  return withCanonicalParticipantLock(db, canonicalPhone, async (transaction) => {
+  return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
     if (!await transaction.queryOne("SELECT tenant_id FROM canonical_participant_tenants WHERE tenant_id = $1", [input.tenantId])) return undefined;
     const users = await transaction.query<CanonicalUserRow>(
       `SELECT id, phone_number, identity_state FROM users

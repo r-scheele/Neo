@@ -9,8 +9,16 @@ import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoA
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import {
   assertNeoCoreDataClassificationCovers,
+  assertPlatformIdentityDataClassificationCovers,
   NEO_CORE_DATA_CLASSIFICATION,
+  PLATFORM_IDENTITY_DATA_CLASSIFICATION,
+  PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION,
 } from "../src/neo-core/data-classification";
+import {
+  canonicalParticipantMigration,
+  migrateBeforeCanonicalParticipants,
+  migrateThroughCanonicalParticipants,
+} from "./canonical-participant-fixture";
 import {
   acceptNeoWorkspaceInvitation,
   createNeoWorkspaceInvitation,
@@ -214,6 +222,57 @@ test("classification registry covers every Neo Core table and declares privacy/r
     await db.execute('CREATE TABLE IF NOT EXISTS "neo_unclassified_table" (id INTEGER PRIMARY KEY)');
     const expanded = await tables();
     assert.throws(() => assertNeoCoreDataClassificationCovers(expanded), /Missing: neo_unclassified_table/);
+  } finally {
+    await db.close();
+  }
+});
+
+test("platform identity registry classifies every table migration 172 creates", async () => {
+  assert.equal(PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION, canonicalParticipantMigration);
+  const db = openTestDatabase();
+  try {
+    const tables = async () => (await db.query<{ name: string }>(
+      `SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+       AND relkind IN ('r', 'p') ORDER BY relname`,
+    )).map(({ name }) => name);
+    await migrateBeforeCanonicalParticipants(db);
+    const before = new Set(await tables());
+    await migrateThroughCanonicalParticipants(db);
+    const created = (await tables()).filter((name) => !before.has(name));
+    assertPlatformIdentityDataClassificationCovers(created);
+    assert.deepEqual(created, ["canonical_participant_tenants", "homes_staff_authorizations", "web_checkout_identity_proofs"]);
+
+    assert.equal(new Set(PLATFORM_IDENTITY_DATA_CLASSIFICATION.map((entry) => entry.table)).size, PLATFORM_IDENTITY_DATA_CLASSIFICATION.length);
+    const identifying = /phone|hash|digest|user_id|participant_id|session_id|subject_id/;
+    for (const entry of PLATFORM_IDENTITY_DATA_CLASSIFICATION) {
+      assert.ok(entry.retention.note.trim() && entry.deletion.note.trim(), entry.table);
+      assert.ok(entry.legalHold === "supported" || entry.legalHold === "not_applicable");
+      if (entry.retention.kind === "days_after_expiry" || entry.retention.kind === "fixed_days") {
+        assert.ok(Number.isInteger(entry.retention.days) && entry.retention.days! > 0, entry.table);
+      }
+      const columns = (await db.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+        [entry.table],
+      )).map(({ column_name }) => column_name);
+      for (const field of entry.privacySensitiveFields) assert.ok(columns.includes(field), `${entry.table}.${field} is not a column`);
+      for (const column of columns.filter((name) => identifying.test(name))) {
+        assert.ok(entry.privacySensitiveFields.includes(column), `${entry.table}.${column} is not classified as privacy-sensitive`);
+      }
+      if (columns.includes("expires_at")) {
+        assert.equal(entry.retention.kind, "days_after_expiry", `${entry.table} must expire from expires_at`);
+        assert.ok(await db.queryOne(
+          "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 AND indexdef LIKE '%(expires_at)%'",
+          [entry.table],
+        ), `${entry.table} needs an expiry index for its purge`);
+      }
+    }
+    const proofs = PLATFORM_IDENTITY_DATA_CLASSIFICATION.find((entry) => entry.table === "web_checkout_identity_proofs");
+    assert.equal(proofs?.deletion.method, "participant_erase");
+    assert.ok(proofs?.privacySensitiveFields.includes("canonical_phone"));
+
+    await db.execute('CREATE TABLE "unclassified_identity_table" (id TEXT PRIMARY KEY)');
+    const expanded = (await tables()).filter((name) => !before.has(name));
+    assert.throws(() => assertPlatformIdentityDataClassificationCovers(expanded), /Missing: unclassified_identity_table/);
   } finally {
     await db.close();
   }
