@@ -15,7 +15,7 @@ import type { PaymentProvider } from "../shared/payments";
 import { isNeoWhatsAppStatusOnly, NeoPublicAccessError } from "../neo-core/public-access";
 import { NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import type { AppDatabase } from "../shared/db";
-import type { RuntimeEnv } from "../shared/env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "../shared/env";
 import type { UploadStorage } from "../shared/uploads";
 import type { WebResponse } from "./web";
 import { renderNeoCopyNotice } from "./neo-programme-pages";
@@ -86,7 +86,7 @@ export async function neoPublicRegistrationResponse(
   const programme = { workspaceId, instanceId };
   const root = `/register/${workspaceId}/${instanceId}`;
   const start = `${root}/start`;
-  const secure = env.APP_ENV !== "local" && env.APP_ENV !== "test" ? "; Secure" : "";
+  const secure = isRemoteDeployedEnv(env) ? "; Secure" : "";
   const stamp = (path: string, value: string) => createHmac("sha256", secret).update(JSON.stringify(["neo-portal-csrf", path, value])).digest();
   const nameFor = (path: string) => `neo_portal_${createHash("sha256").update(path).digest("hex").slice(0, 20)}`;
   const credentialFor = (path: string) => {

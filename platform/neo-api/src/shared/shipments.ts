@@ -724,6 +724,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
   const api = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
     const response = await fetch(new URL(path, `${baseUrl}/`), {
       method: "POST",
+      ...(env.APP_ENV === "staging" && { redirect: "error" as const }),
       headers: { Accept: "application/json", Authorization: env.SENDBOX_API_KEY!, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),

@@ -307,13 +307,23 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
         HealthResponse: {
           type: "object",
           additionalProperties: false,
-          required: ["ok", "appEnv", "applicationRelease", "providerEnvironment", "mockProvidersEnabled", "closedBeta"],
+          required: ["ok", "appEnv", "environment", "certificationEnvironment", "sharedWabaAcknowledged",
+            "applicationRelease", "applicationImageDigest", "providerEnvironment", "mockProvidersEnabled", "closedBeta", "publicTesting", "capabilityTruth"],
           properties: {
             ok: { type: "boolean", const: true },
             appEnv: { type: "string", enum: ["local", "test", "staging", "production"] },
+            environment: { type: "string", enum: ["local", "test", "staging", "production"] },
+            certificationEnvironment: { type: "string" },
+            sharedWabaAcknowledged: { type: "boolean" },
             applicationRelease: { type: "string", description: "Immutable non-secret build or commit label reported by the running process." },
+            applicationImageDigest: { type: "string" },
             providerEnvironment: { type: "string", description: "Non-secret exact-target environment label used for provider evidence." },
             mockProvidersEnabled: { type: "boolean" },
+            publicTesting: {
+              type: "object", additionalProperties: false, required: ["commerce", "homes"],
+              properties: { commerce: { type: "boolean" }, homes: { type: "boolean" } },
+            },
+            capabilityTruth: { type: "object" },
             closedBeta: {
               type: "object",
               additionalProperties: false,

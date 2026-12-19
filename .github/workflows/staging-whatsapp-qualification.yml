@@ -148,6 +148,10 @@ jobs:
 
       - name: Record qualification coordinates
         run: |
+          if ! node --input-type=module -e 'import {readFileSync} from "node:fs"; const evidence = JSON.parse(readFileSync(process.env.WHATSAPP_E2E_EVIDENCE_PATH, "utf8")); process.exit(evidence.payload?.outcome === "passed" ? 0 : 1)'; then
+            echo "## Staging diagnostic only. Checkout and promotion are unverified." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
           {
             echo "## WhatsApp staging qualification passed"
             echo

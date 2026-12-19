@@ -94,6 +94,7 @@ export function createNinVerificationProviderFromEnv(env: RuntimeEnv): NinVerifi
       const url = new URL("/api/v1/kyc/nin", baseUrl);
       url.searchParams.set("nin", validNin(input.nin));
       const response = await fetch(url, {
+        ...(env.APP_ENV === "staging" && { redirect: "error" as const }),
         headers: { AppId: appId, Authorization: privateKey, Accept: "application/json" },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });

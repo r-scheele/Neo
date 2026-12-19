@@ -1,3 +1,4 @@
+import type { AppEnv } from "../shared/env";
 import { createHash } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
@@ -27,7 +28,7 @@ export function createHomesRewardSandboxPaymentProvider(input: { secretKey: stri
 }
 
 export async function initializeHomesRewardPayment(db: AppDatabase, input: HomesWorkplaceScope & {
-  rewardId: string; acceptedDigest: string; environment: "local" | "test" | "production"; provider: PaymentProvider;
+  rewardId: string; acceptedDigest: string; environment: AppEnv; provider: PaymentProvider;
   evidence: HomesRewardEvidenceReader; callbackUrl: string;
 }): Promise<{ status: string; checkoutUrl: string | null }> {
   requireSandbox(input.environment, input.provider);
@@ -69,7 +70,7 @@ export async function initializeHomesRewardPayment(db: AppDatabase, input: Homes
 }
 
 export async function receiveHomesRewardPayment(db: AppDatabase, input: {
-  environment: "local" | "test" | "production"; provider: PaymentProvider; rawBody: string; signature?: string;
+  environment: AppEnv; provider: PaymentProvider; rawBody: string; signature?: string;
   evidence: HomesRewardEvidenceReader;
 }): Promise<{ accepted: true; inboxEventId: string; duplicate: boolean }> {
   requireSandbox(input.environment, input.provider);

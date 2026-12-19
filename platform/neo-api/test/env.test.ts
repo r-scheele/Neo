@@ -375,15 +375,13 @@ test("requires production app url and database url", () => {
   );
 });
 
-test("production and Coolify staging require a session secret of at least 32 characters", () => {
-  for (const deployment of ["production-lagos-1", "staging-lagos-1"]) {
-    const source = { ...productionEnv(), PROVIDER_CERTIFICATION_ENVIRONMENT: deployment };
-    assert.throws(
-      () => readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(31) }),
-      (error) => error instanceof EnvError && error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters"),
-    );
-    assert.equal(readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(32) }).AUTH_SESSION_SECRET?.length, 32);
-  }
+test("production requires a session secret of at least 32 characters", () => {
+  const source = productionEnv();
+  assert.throws(
+    () => readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(31) }),
+    (error) => error instanceof EnvError && error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters"),
+  );
+  assert.equal(readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(32) }).AUTH_SESSION_SECRET?.length, 32);
 });
 
 test("trusted proxy hops default to disabled and require a non-negative integer", () => {

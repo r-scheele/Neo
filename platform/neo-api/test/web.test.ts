@@ -1,3 +1,5 @@
+import { createBuyerOrderAuthChallenge } from "../src/commerce/buyer-auth";
+import { createCreatorAuthChallenge } from "../src/shared/creator-auth";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -4714,3 +4716,30 @@ function close(server: Server): Promise<void> {
     server.close((error) => (error ? reject(error) : resolve()));
   });
 }
+
+test("buyer order, admin, seller and creator verify paths set Secure for staging and production", async () => {
+  await withWebDbAsync(async (db) => {
+    const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    const admin = await createUser(db, { phoneNumber: "+2348000000141", roles: ["ops_admin"], name: "Cookie Admin" });
+    const creator = await createUser(db, { phoneNumber: "+2348000000142", name: "Cookie Creator" });
+    await createCreatorProfile(db, { actor: { actorType: "user", actorId: creator.id }, displayName: "Cookie Creator", handle: "cookie-creator", userId: creator.id });
+    for (const APP_ENV of ["staging", "production", "test"] as const) {
+      const env = { ...testEnv, APP_ENV };
+      const cases = [
+        [`/orders/${checkout.order.orderNumber}/verify`, await createBuyerOrderAuthChallenge(db, checkout.order.orderNumber, "+2348090001111")],
+        ["/admin/verify", await createAdminAuthChallenge(db, admin.phoneNumber)],
+        ["/seller/verify", await createSellerAuthChallenge(db, fixture.sellerPhone)],
+        ["/creator/verify", await createCreatorAuthChallenge(db, creator.phoneNumber)],
+      ] as const;
+      for (const [path, challenge] of cases) {
+        const result = await webResponseForRequest(db, env, "GET", `${path}?token=${challenge.token}`, undefined, {
+          uploadStorage: { get: assert.fail, put: assert.fail, remove: assert.fail },
+        });
+        assert.equal(result?.status, 303, path);
+        const cookie = result?.headers?.["Set-Cookie"] ?? "";
+        assert.match(cookie, /; HttpOnly/i, path);
+        assert.equal(/; Secure(?:;|$)/i.test(cookie), APP_ENV !== "test", `${APP_ENV} ${path}`);
+      }
+    }
+  });
+});

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { apiUrl, type RuntimeEnv } from "./env";
+import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
@@ -98,7 +98,7 @@ export type ProviderCertificationGate = {
 
 export function providerCertificationGate(env: RuntimeEnv, target: ProviderCertificationTarget): ProviderCertificationGate {
   return {
-    required: env.APP_ENV === "production" && !["mock", "mock-hosted", "manual", "disabled"].includes(target.provider),
+    required: isRemoteDeployedEnv(env) && !["mock", "mock-hosted", "manual", "disabled"].includes(target.provider),
     target,
   };
 }

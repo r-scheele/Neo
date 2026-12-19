@@ -10,6 +10,7 @@ import {
   parseReleaseQualificationEvidence,
   parseReleaseQualificationProviderTargetsJson,
   sha256ReleaseQualificationValue,
+  signManualStagingDiagnostic,
   signReleaseQualificationEvidence,
   verifyReleaseQualificationEvidence,
   type ReleaseQualificationEvidence,
@@ -357,6 +358,8 @@ function targetFixture(): ReleaseQualificationTarget {
     endpointOrigin: "https://staging-api.withneo.app",
     databaseTargetSha256: digest("staging-database-target"),
     providerEnvironment: "staging-lagos-1",
+    runtimeEnvironment: "staging",
+    sharedWabaAcknowledged: false,
     meta: {
       wabaIdSha256: digest("waba-id"),
       phoneNumberIdSha256: digest("phone-id"),
@@ -402,3 +405,30 @@ function assertError(action: () => unknown, code: ReleaseQualificationError["cod
     error instanceof ReleaseQualificationError && error.code === code,
   `Expected ReleaseQualificationError(${code}).`);
 }
+
+test("qualification refuses a completed superseded reply or a reply to the wrong tester", async () => {
+  const { assertQualificationAcceptedReply } = await import("../src/shared/release-qualification");
+  const tester = "+2348000000001";
+  const accepted = { provider: "meta", provider_reference: "wamid.synthetic", canonical_payload_json: JSON.stringify({ message: { toPhoneNumber: tester } }) };
+  assert.doesNotThrow(() => assertQualificationAcceptedReply(accepted, tester));
+  assert.throws(() => assertQualificationAcceptedReply({ ...accepted, provider_reference: "superseded:command-1" }, tester), /Meta-accepted/);
+  assert.throws(() => assertQualificationAcceptedReply({ ...accepted, provider_reference: "outbox:command-1" }, tester), /Meta-accepted/);
+  assert.throws(() => assertQualificationAcceptedReply(accepted, "+2348000000002"), /approved tester/);
+});
+
+test("manual staging qualification evidence cannot authorize promotion", () => {
+  const target = targetFixture();
+  const logistics = target.providerTargets.find((item) => item.capability === "logistics")!;
+  logistics.provider = "manual";
+  const diagnostic = signManualStagingDiagnostic({
+    target, qualificationRunId, completedAt: verificationTime.toISOString(),
+    inboxEventIdSha256: digest("synthetic-signed-receipt"), providerMessageIdSha256: digest("wamid.synthetic"),
+  }, { privateKey, keyId });
+  assert.equal(diagnostic.payload.promotionEligible, false);
+  assert.ok(diagnostic.payload.unproved.includes("checkout_completion"));
+  assert.throws(() => parseReleaseQualificationEvidence(diagnostic), /Unsupported release qualification evidence version/);
+  const mislabeled = signReleaseQualificationEvidence({ ...payloadFixture(), target }, { privateKey, keyId });
+  assert.throws(() => verifyReleaseQualificationEvidence(mislabeled, {
+    target, publicKey, keyId, qualificationRunId, notBefore, now: verificationTime,
+  }), /certified logistics endpoint/);
+});

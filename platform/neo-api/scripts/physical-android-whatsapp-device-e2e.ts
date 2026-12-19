@@ -9,13 +9,14 @@ import {
   hashDeviceReleaseValue,
   normalizeDeviceReleaseTarget,
   signDeviceReleaseEvidence,
+  verifyStagingDeviceChat,
   type DeviceReleaseCoverage,
   type DeviceReleaseScenarioEvidence,
 } from "../src/shared/device-release-qualification";
 import { openDatabase, type AppDatabase } from "../src/shared/db";
 import { envSourceFromDotEnv, readEnv } from "../src/shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
-import { sha256ReleaseQualificationJson } from "../src/shared/release-qualification";
+import { parseReleaseQualificationEvidence, sha256ReleaseQualificationJson, sha256ReleaseQualificationValue, verifyReleaseQualificationEvidence } from "../src/shared/release-qualification";
 
 const SCENARIOS_PATH = resolve(process.cwd(), "assets/whatsapp-device-e2e/scenarios.json");
 const FLOW_ASSET_PATH = resolve(process.cwd(), "assets/whatsapp-flows/buyer-checkout.json");
@@ -104,10 +105,25 @@ const options = readOptions(source);
 const scenariosSource = await readFile(SCENARIOS_PATH);
 const scenarios = parseScenarios(JSON.parse(scenariosSource.toString("utf8")) as unknown);
 const stagingEvidenceSource = await readFile(options.stagingEvidencePath);
-const stagingEvidence = JSON.parse(stagingEvidenceSource.toString("utf8")) as {
-  version?: unknown;
-  payload?: { target?: { release?: unknown; commitSha?: unknown; imageDigest?: unknown; endpointOrigin?: unknown } };
-};
+const stagingEvidence = parseReleaseQualificationEvidence(JSON.parse(stagingEvidenceSource.toString("utf8")));
+const stagePhoneId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
+const stageWabaId = required(env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, "META_WHATSAPP_BUSINESS_ACCOUNT_ID");
+const stageFlowId = required(env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID, "META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID");
+const verifiedTarget = stagingEvidence.payload.target;
+assert(env.APP_ENV === "staging", "Device qualification requires APP_ENV=staging.");
+assert(verifiedTarget.ci.runId === required(source.STAGING_QUALIFICATION_RUN_ID, "STAGING_QUALIFICATION_RUN_ID"), "The staging evidence is from a different CI run.");
+assert(verifiedTarget.meta.phoneNumberIdSha256 === sha256ReleaseQualificationValue(stagePhoneId)
+  && verifiedTarget.meta.wabaIdSha256 === sha256ReleaseQualificationValue(stageWabaId)
+  && verifiedTarget.meta.flowIdSha256 === sha256ReleaseQualificationValue(stageFlowId), "Staging evidence does not match the configured Meta targets.");
+assert(verifiedTarget.sharedWabaAcknowledged === Boolean(env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID)
+  && verifiedTarget.providerEnvironment === env.PROVIDER_CERTIFICATION_ENVIRONMENT, "Staging evidence does not match the environment.");
+verifyReleaseQualificationEvidence(stagingEvidence, {
+  target: verifiedTarget,
+  qualificationRunId: stagingEvidence.payload.qualificationRunId,
+  keyId: required(source.WHATSAPP_E2E_ATTESTATION_KEY_ID, "WHATSAPP_E2E_ATTESTATION_KEY_ID"),
+  publicKey: required(source.WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY, "WHATSAPP_E2E_ATTESTATION_PUBLIC_KEY"),
+  notBefore: new Date(Date.now() - 24 * 60 * 60 * 1000),
+});
 const startedAt = new Date().toISOString();
 
 assert(stagingEvidence.version === "neo-whatsapp-staging-e2e-v2", "The device gate requires the signed v2 staging artifact.");
@@ -119,6 +135,18 @@ assert(options.ownerApprovedDevice, "The owner must approve this physical Androi
 assert(options.simOwnershipConfirmed, "The owner must confirm the test SIM is installed and available.");
 assert(options.personalDataProtected, "Hide notifications and prepare the active Neo chat before capturing evidence.");
 await assertRuntimeHealth(options);
+const verifiedChat = await verifyStagingDeviceChat(stagePhoneId, options.neoPhone, async (id) => {
+  const version = env.META_GRAPH_API_VERSION ?? "v25.0";
+  assert(/^v[0-9]+\.[0-9]+$/.test(version), "Invalid Meta Graph API version.");
+  const url = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(id)}`);
+  url.searchParams.set("fields", "id,display_phone_number");
+  const response = await fetch(url, {
+    headers: { authorization: `Bearer ${required(env.META_WHATSAPP_ACCESS_TOKEN, "META_WHATSAPP_ACCESS_TOKEN")}` },
+    redirect: "error", signal: AbortSignal.timeout(15_000),
+  });
+  assert(response.ok, "Meta could not verify the staging phone.");
+  return record(await response.json());
+});
 const device = await inspectPhysicalAndroid(options);
 assert(options.simPhone === normalizeNigerianWhatsAppPhone(required(env.META_WHATSAPP_TEST_RECIPIENT_PHONE, "META_WHATSAPP_TEST_RECIPIENT_PHONE")),
   "The phone's confirmed SIM must be the allowlisted Meta staging recipient.");
@@ -128,7 +156,7 @@ let session: PhysicalAndroidSession | null = null;
 try {
   const before = await commerceCounts(db);
   session = await PhysicalAndroidSession.start(options);
-  await session.openChat(options.neoPhone, options.appPackage);
+  await session.openChat(verifiedChat, options.appPackage);
   const initialSource = await session.source();
   assertAuthenticatedOfficialClient(initialSource, options.appPackage);
 
@@ -420,7 +448,7 @@ async function assertRuntimeHealth(options: Options): Promise<void> {
   const healthResponse = await fetch(new URL("/health", options.baseUrl), { signal: AbortSignal.timeout(15_000) });
   const health = await healthResponse.json() as Record<string, unknown>;
   assert(healthResponse.ok && health.ok === true, `Staging /health failed with HTTP ${healthResponse.status}.`);
-  assert(health.appEnv === "production", "Staging must run the production runtime path.");
+  assert(health.appEnv === "staging", "Device qualification requires the staging runtime.");
   assert(health.applicationRelease === options.expectedRelease, "Staging is not running the exact release.");
   assert(health.applicationImageDigest === options.expectedImageDigest, "Staging is not running the exact image.");
   assert(health.mockProvidersEnabled === false, "Staging reports mocked providers.");

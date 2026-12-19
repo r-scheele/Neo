@@ -6,7 +6,7 @@ Neo can run as one container on a VPS while managed services provide durable inf
 
 ## Mandatory pre-production gate
 
-Do not deploy a public WhatsApp release candidate directly to production. First deploy the exact immutable commit/image to an isolated Coolify staging application and pass [`npm run e2e:staging:whatsapp`](WHATSAPP_STAGING_E2E.md) against its separate Meta development app/test WABA, database, public endpoints, and sandbox/test providers.
+Do not deploy a public WhatsApp release candidate directly to production. First deploy the exact immutable commit/image to an isolated Coolify staging application and pass [`npm run e2e:staging:whatsapp`](WHATSAPP_STAGING_E2E.md) against its isolated Meta sender, database, public endpoints, and sandbox providers.
 
 Public production promotion requires a passing `neo-whatsapp-staging-e2e-v2` artifact for the exact `APPLICATION_RELEASE` and `APPLICATION_IMAGE_DIGEST`, no more than 24 hours old, plus the signed official-client artifact described in the staging runbook. The deployed `/health` response must expose that same immutable lowercase `sha256:` digest. Any rebuild, commit change, image digest change, Flow asset change, provider-target change, credential-version change, or expired evidence returns the candidate to staging.
 
@@ -228,3 +228,14 @@ curl -fsS https://docs.withneo.app/api-reference | grep -q 'id="swagger-ui"'
 `npm run whatsapp:smoke:meta` performs only the legacy read-only Meta credential check and does not qualify a release. Its former `--send` path is disabled. The staging E2E gate owns pre-production buyer-journey evidence; `npm run providers:canary` remains the separately approved exact-target operational-certification tool.
 
 The certification plan is read-only and does not certify a deployment. The canary command is intentionally absent from routine deployment checks because it contacts live providers and may create an external action. It refuses implicit local/test environments or missing/unversioned credential labels before provider contact. After deployment, follow [the live-provider certification runbook](PROVIDER_CERTIFICATION.md) for deliberately approved canary drills, reviewed observations, immutable recording, expiry, rotation, revocation, and rollback. Recording independently requires the evidence's embedded capability and complete target to match the current deployment; configuration changes require a new drill, not relabelled evidence. Do not enable a capability merely because its deterministic tests pass.
+
+
+### Staging environment
+
+Use the [staging template](../platform/neo-api/deploy/coolify/staging.env.example) and set `APP_ENV=staging` explicitly. A staged deployment requires the `staging-` certification label, a maintained list of production targets that staging must refuse, and an E.164 allowlist of approved WhatsApp test recipients. Keep PostgreSQL, private storage, the Meta sender ID and checkout Flow, and payment callback credentials separate. Production still uses `APP_ENV=production`.
+
+When the existing Meta account is shared, `STAGING_ACKNOWLEDGED_SHARED_WABA_ID` must match that account exactly. Always deny the production phone-number ID, and bind inbound and outbound traffic to the staging phone-number ID. Provisioning and Flow or catalogue mutations stay blocked from staging until ownership can be verified under #91.
+
+Use test Paystack or Flutterwave credentials. Sendbox uses its [documented staging origin](https://docs.sendbox.co/api/basics), and Dojah uses its [sandbox origin](https://dojah.io/blog/testing-kyc-integration-fintech). Kwik stays on mock or manual delivery until its sandbox can be verified. Verify scoped provider credentials and callback URLs in #91 before opening ingress.
+
+To roll back, pause staging ingress and workers, reconcile any accepted provider work, then restore the previous isolated image and its matching environment configuration as a pair. Verify the release, staging destinations and queue state before resuming.

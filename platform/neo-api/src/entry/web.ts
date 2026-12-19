@@ -95,7 +95,7 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
 import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
@@ -753,7 +753,7 @@ async function buyerOrderWebResponse(
       const order = await getOrder(db, verifiedSession.orderId);
       const continuation = buyerOrderContinuation(url);
       return redirectResponse(continuation?.page === "dispute" ? orderDisputePath(order, continuation.issue) : orderTrackingPath(order), {
-        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Order link failed.";
@@ -1239,7 +1239,7 @@ async function adminWebResponse(
     try {
       const verifiedSession = await verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
       return redirectResponse("/admin", {
-        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
@@ -1600,7 +1600,7 @@ async function sellerWebResponse(
       const requestedReturn = url.searchParams.get("returnTo");
       const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff" ? requestedReturn : "/seller";
       return redirectResponse(returnTo, {
-        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Magic link failed.";
@@ -2076,7 +2076,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
     if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Creator sessions are not configured.");
     try {
       const verified = await verifyCreatorAuthChallenge(db, url.searchParams.get("token") ?? "");
-      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }) });
+      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }) });
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Magic link failed.") };
     }
@@ -4291,7 +4291,7 @@ async function submitAdminPrivacyReview(
     notes: required(form.get("notes") ?? undefined, "Review notes"),
     executionEnabled: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true,
     uploadStorage: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
-      ? (uploadStorage ?? (env.APP_ENV === "production" ? undefined : createUploadStorageFromEnv(env)))
+      ? (uploadStorage ?? (isRemoteDeployedEnv(env) ? undefined : createUploadStorageFromEnv(env)))
       : undefined,
   });
 }
@@ -5733,7 +5733,7 @@ function marketingLandingUrl(env: RuntimeEnv, brandId: "neo" | "commerce" | "hom
       ? env.NEO_HOMES_SITE_URL
       : env.NEO_PARENT_SITE_URL;
   if (explicitlyConfigured) return explicitlyConfigured.replace(/\/$/, "");
-  if (env.APP_ENV !== "production") return neoBrand(brandId).landingPath;
+  if (!isProductionEnv(env)) return neoBrand(brandId).landingPath;
   if (brandId === "commerce") return neoCommerceSiteUrl(env);
   if (brandId === "homes") return neoHomesSiteUrl(env);
   return neoParentSiteUrl(env);
@@ -6278,7 +6278,7 @@ function requestUploadStorage(env: RuntimeEnv, request: WebRequestContext | unde
 
 function providerForWebSideEffect<T>(env: RuntimeEnv, injected: T | undefined, createLocal: () => T, label: string): T {
   if (injected) return injected;
-  if (env.APP_ENV === "production") throw new Error(`Certified ${label} provider injection is required in production.`);
+  if (isRemoteDeployedEnv(env)) throw new Error(`Certified ${label} provider injection is required in ${env.APP_ENV}.`);
   return createLocal();
 }
 

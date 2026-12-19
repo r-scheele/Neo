@@ -1,3 +1,4 @@
+import type { RuntimeEnv } from "../../shared/env";
 import type { AppDatabase } from "../../shared/db";
 import type { HomesMobileRouteContext } from "../homes-mobile-router";
 import {
@@ -43,9 +44,9 @@ export type HomesAccessPassResponse = { status: number; body: unknown };
  * signed-callback boundary the real provider uses. Production never reaches
  * this branch, so an unconfigured provider still answers 503.
  */
-function localSandboxCheckout(): ReturnType<typeof createSandboxHomesAccessCheckoutProvider> | undefined {
-  if (process.env.APP_ENV !== "local" || process.env.MOCK_PAYMENT_PROVIDER !== "true") return undefined;
-  const secret = process.env.HOMES_ACCESS_SANDBOX_SECRET?.trim();
+function localSandboxCheckout(env: RuntimeEnv): ReturnType<typeof createSandboxHomesAccessCheckoutProvider> | undefined {
+  if (env.APP_ENV !== "local" || !env.MOCK_PAYMENT_PROVIDER) return undefined;
+  const secret = env.HOMES_ACCESS_SANDBOX_SECRET?.trim();
   if (!secret) return undefined;
   return createSandboxHomesAccessCheckoutProvider({ secret });
 }
@@ -55,7 +56,7 @@ export async function handleHomesMobileAccessPassRoute(ctx: HomesMobileRouteCont
   const prefix = "/api/homes/access-passes";
   if (ctx.pathname !== prefix && !ctx.pathname.startsWith(`${prefix}/`)) return false;
   const path = ctx.pathname.slice(prefix.length) || "/";
-  const sandbox = localSandboxCheckout();
+  const sandbox = localSandboxCheckout(ctx.env);
   if (path === "/webhook") {
     if (!sandbox) {
       ctx.sendJson(503, { error: "No payment provider callback is configured." });

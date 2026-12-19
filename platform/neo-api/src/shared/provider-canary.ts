@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type { RuntimeEnv } from "./env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { createPaymentProviderFromEnv, type PaymentProvider } from "./payments";
 import {
   providerCertificationTargetsFromEnv,
@@ -402,7 +402,7 @@ function canaryTargets(env: RuntimeEnv) {
     payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : env.PAYMENT_PROVIDER ?? "paystack",
     logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : env.LOGISTICS_PROVIDER ?? "kwik",
     identity: env.MOCK_NIN_PROVIDER ? "mock" : env.NIN_PROVIDER ?? "dojah",
-    payout: env.APP_ENV === "production" ? "disabled" : "mock-hosted",
+    payout: isRemoteDeployedEnv(env) ? "disabled" : "mock-hosted",
   });
 }
 

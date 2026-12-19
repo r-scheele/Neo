@@ -1,7 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 
 import type { PayoutRecipientType } from "./domain";
-import type { RuntimeEnv } from "./env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 
 export type HostedPayoutVerificationStart = {
   hostedUrl: string;
@@ -198,10 +198,11 @@ export function createPayoutProviderFromEnv(env: RuntimeEnv): PayoutProvider {
       },
     });
   }
+  if (env.APP_ENV === "staging") return disabledPayoutProvider;
   if ((env.PAYOUT_PROVIDER ?? "paystack") === "paystack" && env.PAYSTACK_SECRET_KEY) {
     return createPaystackPayoutProvider({ secretKey: env.PAYSTACK_SECRET_KEY });
   }
-  return env.APP_ENV !== "production" && env.MOCK_IDENTITY_PROVIDER ? createMockPayoutProvider() : disabledPayoutProvider;
+  return !isRemoteDeployedEnv(env) && env.MOCK_IDENTITY_PROVIDER ? createMockPayoutProvider() : disabledPayoutProvider;
 }
 
 export function createPaystackPayoutProvider(config: { secretKey: string; baseUrl?: string; timeoutMs?: number }): PayoutProvider {
