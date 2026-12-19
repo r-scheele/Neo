@@ -5,7 +5,7 @@ import type { AppDatabase } from "../shared/db";
 import type { DeliveryMode } from "../shared/durable-queue";
 import type { OrderRecord } from "./orders";
 import { getOrder, transitionOrderStatus } from "./orders";
-import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, queueShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
+import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, queueRetryableShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
 
 export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch" | "complete_order";
 
@@ -126,7 +126,7 @@ export async function applySellerOrderAction(
 
   if (input.stagingCommerceEnv?.APP_ENV === "staging") {
     if (!input.logisticsProvider) throw new Error("A configured logistics provider is required for queued dispatch.");
-    await queueShipmentQuote(db, {
+    await queueRetryableShipmentQuote(db, {
       orderId: input.order.id, pickupAddressId: input.merchant.pickupAddressId,
       deliveryAddressId: input.order.deliveryAddressId, provider: input.logisticsProvider,
       actor, idempotencyKey: `seller-order:${input.order.id}:quote:${pendingQuote?.id ?? "initial"}`,
