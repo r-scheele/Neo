@@ -122,7 +122,7 @@ export async function processHomesDemandConversation(
     const created = await createOrResumeHomesSearchDraft(db, {
       tenantId: input.tenantId, actorId: input.event.fromPhoneNumber, phoneNumber: input.event.fromPhoneNumber,
       conversationIdentity: input.conversationIdentity, sourceRouteId: input.routeId, sourceEventId: input.sourceEventId,
-      traceId: input.traceId, now, canonical: input.canonical,
+      traceId: input.traceId, now, canonical: input.canonical, inboundEventId: input.sourceEventId,
     });
     participant = created.participant;
     draft = created.subscription;

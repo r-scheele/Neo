@@ -43,6 +43,7 @@ import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsApp
 import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
+import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
 
 export type WhatsAppSendCommandPayload = {
@@ -847,10 +848,12 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
             message = homesReply("This home's media changed before it could be sent. Choose current options to see its latest details.", [{ id: "my options", title: "Current options" }]);
           }
         }
-        await provider.sendMessage({
+        // The reply goes out (or is queued) under the canonical participant lock erasure takes, after
+        // a last look at the inbox row: a message erased while its turn ran is never answered.
+        await whileInboundMessageLive(db, event, async () => await provider.sendMessage({
           toPhoneNumber: event.payload.fromPhoneNumber,
           ...message,
-        });
+        }));
         if (!useOutbox && message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [event.tenantId, event.id]);
         return { outcome: result.outcome, listingId: result.listingId, writes: result.writes };
       },
@@ -903,7 +906,13 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // A claimed event can be erased before its handler runs; its claim copy still holds the
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
-      return await dispatchDomainInbox(db, queueDirectory, event);
+      try {
+        return await dispatchDomainInbox(db, queueDirectory, event);
+      } catch (error) {
+        // Erasure emptied the message after this check; the turn stopped before it created or sent anything.
+        if (error instanceof InboundMessageErasedError) return { outcome: "privacy_erased" };
+        throw error;
+      }
     },
     async outbox(command: OutboxCommand) {
       return await dispatchDomainOutbox(db, queueDirectory, command) as { providerReference?: string; response?: unknown } | void;
@@ -923,6 +932,19 @@ function whatsappProviderForRoute(dependencies: RuntimeWorkerDependencies, route
     throw new Error(`WhatsApp route ${routeId} has no bound provider credential profile.`);
   }
   return provider ?? dependencies.whatsappProvider;
+}
+
+/**
+ * Runs a Homes reply under the sender's canonical participant lock, the lock erasure holds while
+ * it empties the number's inbox events, and only while this event is not erased. Either the reply
+ * is sent or queued before erasure starts, where erasure then cancels anything queued, or erasure
+ * has committed and nothing is sent.
+ */
+async function whileInboundMessageLive<T>(db: AppDatabase, event: InboxEvent<WhatsAppInboundWebhookEvent>, action: () => Promise<T>): Promise<T> {
+  const live = async (database: AppDatabase) => { await assertInboundEventNotErased(database, event.id); return await action(); };
+  return canonicalParticipantPhoneKeyOf(event.payload.fromPhoneNumber)
+    ? await withCanonicalParticipantLock(db, event.payload.fromPhoneNumber, async (transaction) => await live(transaction))
+    : await live(db);
 }
 
 async function isLateConversationEvent(db: AppDatabase, event: InboxEvent): Promise<boolean> {

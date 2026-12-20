@@ -25,7 +25,30 @@ export type CanonicalParticipantContext = {
   readonly domain: CanonicalDomain;
   readonly phoneNumber: string;
   readonly claim: { readonly kind: "verified_entry" } | { readonly kind: "stored_owner"; readonly binding: StoredOwnerBinding };
+  /** The inbox event whose turn is resolving identity. Resolution refuses once erasure has emptied it. */
+  readonly inboundEventId?: string;
 };
+
+/**
+ * The inbound message whose turn is running was erased by privacy erasure after its worker
+ * claimed it. Nothing may be created from it and it must not be answered.
+ */
+export class InboundMessageErasedError extends Error {
+  constructor() {
+    super("The inbound message was erased while its turn ran.");
+    this.name = "InboundMessageErasedError";
+  }
+}
+
+/**
+ * Throws InboundMessageErasedError when privacy erasure has emptied this inbox event. Called
+ * under the canonical participant lock that erasure holds, the answer cannot change until the
+ * caller's transaction ends.
+ */
+export async function assertInboundEventNotErased(db: AppDatabase, inboxEventId: string): Promise<void> {
+  const row = await db.queryOne<{ privacy_erased_at: string | null }>("SELECT privacy_erased_at FROM inbox_events WHERE id = $1", [inboxEventId]);
+  if (row?.privacy_erased_at) throw new InboundMessageErasedError();
+}
 
 export type CanonicalParticipant = {
   userId: string;
@@ -51,10 +74,14 @@ export function isCanonicalParticipantContext(value: unknown): value is Canonica
 export function canonicalEntryFromVerifiedRoute(
   route: { routeId: string; tenantId: string; domain: string; enabled?: boolean } | undefined,
   phoneNumber: string,
+  inboundEventId?: string,
 ): CanonicalParticipantContext | undefined {
   if (!route || route.enabled === false || !route.routeId.trim() || !route.tenantId.trim()) return undefined;
   if (route.domain !== "commerce" && route.domain !== "homes") return undefined;
-  return canonicalContext({ tenantId: route.tenantId, routeId: route.routeId, domain: route.domain, phoneNumber, claim: { kind: "verified_entry" } });
+  return canonicalContext({
+    tenantId: route.tenantId, routeId: route.routeId, domain: route.domain, phoneNumber, claim: { kind: "verified_entry" },
+    ...(inboundEventId ? { inboundEventId } : {}),
+  });
 }
 
 /** A Homes Mobile challenge consumed in this transaction, loaded by its ID. */
@@ -141,6 +168,9 @@ export async function resolveCanonicalParticipant(
   if (!phone || (input.domain === "homes" && !isCanonicalHomesPhone(phone))) return undefined;
 
   return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
+    // Erasure holds this lock while it empties the number's inbox events: a turn whose message
+    // it erased stops here instead of creating a new participant from it.
+    if (input.inboundEventId) await assertInboundEventNotErased(transaction, input.inboundEventId);
     if (!await isCanonicalParticipantTenant(transaction, input.tenantId)) return undefined;
     const users = await transaction.query<CanonicalUserRow>(
       `SELECT id, phone_number, identity_state FROM users

@@ -216,7 +216,8 @@ export async function addApprovedTester(
     outcome: row.status,
     sourceEventId: input.sourceEventId,
     traceId: input.traceId,
-    metadata: { phoneNumber },
+    // IDs and versions only: the tester's number stays on the tester row, which erasure clears.
+    metadata: { testerVersion: row.version },
     now,
   });
   return mapTester(row);
@@ -255,7 +256,7 @@ export async function revokeApprovedTester(
     outcome: row.status,
     sourceEventId: input.sourceEventId,
     traceId: input.traceId,
-    metadata: { phoneNumber: row.phone_number },
+    metadata: { testerVersion: row.version },
     now,
   });
   await recordPlatformAudit(db, actor, {

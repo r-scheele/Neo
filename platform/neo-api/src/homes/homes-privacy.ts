@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION } from "../neo-core/data-classification";
+import {
+  HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER, type ParticipantErasureColumns,
+} from "../neo-core/data-classification";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
@@ -55,7 +57,16 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     }
     // Capture the canonical link before it is cleared; audit records only this opaque ID.
     const canonicalParticipantId = participant.user_id;
-    const revoked = await revokeHomesAccess(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, now });
+    const phoneKey = canonicalParticipantPhoneKeyOf(participant.canonical_phone);
+    // The number pattern and the subject IDs select rows below; neither ever edits text.
+    const selectors = phoneKey ? (await transaction.queryOne<{ pattern: string; subjects: string[] }>(
+      "SELECT homes_privacy_phone_pattern($3) AS pattern, homes_privacy_subject_ids($1, $2, $3) AS subjects",
+      [input.tenantId, participant.id, phoneKey.slice(-10)],
+    ))! : undefined;
+    const revoked = await revokeHomesAccess(transaction, {
+      tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, now,
+      pattern: selectors?.pattern, subjects: selectors?.subjects ?? [participant.id],
+    });
     await transaction.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) SELECT storage_key,tenant_id,version,$1 FROM homes_profile_photos WHERE tenant_id=$2 AND participant_id=$3 ON CONFLICT DO NOTHING", [now, input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_workplaces WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
@@ -126,8 +137,8 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     await transaction.execute("UPDATE homes_match_alerts SET conversation_identity = $1 WHERE tenant_id = $2 AND recipient_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
     // Every column the classification registry marks for redaction, in the rows the participant
     // wrote, owns or is a party to.
-    const textRedacted = canonicalParticipantPhoneKeyOf(participant.canonical_phone)
-      ? await redactClassifiedParticipantText(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone })
+    const textRedacted = selectors
+      ? await replaceClassifiedParticipantText(transaction, { tenantId: input.tenantId, participantId: participant.id, pattern: selectors.pattern })
       : {};
     // Erase and unlink first, redact history while the row still proves which number is being
     // redacted, then replace the number. All three commit together or not at all.
@@ -135,12 +146,23 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       "UPDATE homes_participants SET user_id = NULL, erased_at = $1, updated_at = $1 WHERE id = $2",
       [now, participant.id],
     );
-    const redacted = canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+    const redacted = phoneKey
       ? (await transaction.queryOne<{ counts: Record<string, number> | string }>(
         "SELECT homes_privacy_redact_participant_history($1, $2, $3, $4) AS counts",
         [input.tenantId, participant.id, participant.canonical_phone, authorityReference(input.authority)],
       ))?.counts
       : undefined;
+    // A closed-beta tester entry for the number keeps its ID, staff actors and outcome, not the
+    // phone or the staff note about the person. After the routine, which finds staff actions on
+    // the entry through its phone.
+    revoked.testers = phoneKey ? Number((await transaction.execute(
+      `UPDATE homes_approved_testers SET phone_number = 'deleted:tester:' || id,
+         note = CASE WHEN note IS NULL OR note = '' THEN note ELSE $4 END,
+         revoke_reason = CASE WHEN revoke_reason IS NULL OR revoke_reason = '' THEN revoke_reason ELSE $4 END,
+         status = 'revoked', revoked_at = COALESCE(revoked_at, $1), version = version + 1, updated_at = $1
+       WHERE tenant_id = $2 AND canonical_participant_phone_key(phone_number) = $3`,
+      [now, input.tenantId, phoneKey, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER],
+    )).changes) : 0;
     await transaction.execute(
       "UPDATE homes_participants SET canonical_phone = $1, updated_at = $2 WHERE id = $3",
       [homesErasureMarker(participant.id), now, participant.id],
@@ -191,9 +213,11 @@ function authorityReference(authority: HomesErasureAuthority): string {
  */
 async function revokeHomesAccess(
   db: AppDatabase,
-  input: { tenantId: string; participantId: string; phone: string; now: string },
+  input: { tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[] },
 ): Promise<Record<string, number>> {
-  const { tenantId, participantId, phone, now } = input;
+  const { tenantId, participantId, phone, now, subjects } = input;
+  // Without a canonical number there is nothing to match: this pattern matches no text.
+  const pattern = input.pattern ?? "$^";
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
@@ -214,7 +238,7 @@ async function revokeHomesAccess(
   counts.outboxCommands = await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
-       aggregate_id = 'erased:' || id, trace_id = homes_privacy_redact_text(trace_id, $4),
+       aggregate_id = 'erased:' || id, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
@@ -229,36 +253,45 @@ async function revokeHomesAccess(
          canonical_payload_json::jsonb ->> 'recipientParticipantId' = $6
          OR canonical_payload_json::jsonb ->> 'seekerParticipantId' = $6
          OR canonical_payload_json::jsonb ->> 'listerParticipantId' = $6
-         OR homes_privacy_redact_text(canonical_payload_json, $4) <> canonical_payload_json
+         OR canonical_payload_json ~ $4
          OR (status IN ('pending', 'retry', 'processing', 'reconciling') AND canonical_payload_json::jsonb ->> 'kind' = 'introduction'
            AND canonical_payload_json::jsonb ->> 'introductionId' IN (
              SELECT id FROM homes_introductions WHERE tenant_id = $2 AND $6 IN (seeker_participant_id, lister_participant_id))))))`,
-    [now, tenantId, keys, digits, key, participantId],
+    [now, tenantId, keys, pattern, key, participantId],
   );
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
   counts.inboxEvents = await count(
     `UPDATE inbox_events SET privacy_erased_at = $1, conversation_key = 'erased:' || id, payload_json = '{}', result_json = NULL,
-       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = homes_privacy_redact_text(trace_id, $4),
+       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
        status = CASE WHEN status IN ('completed', 'dead_letter') THEN status ELSE 'dead_letter' END,
        error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,
-    [now, tenantId, keys, digits],
+    [now, tenantId, keys, pattern],
   );
-  // Reviewed WhatsApp and app actions keep their outcome, not the number: the actor, the
-  // conversation session, the payload and the shown summary all name the participant.
+  // Reviewed WhatsApp, app and staff actions keep their outcome, not the person: the actor, the
+  // conversation session, the payload and the shown summary can all name the participant, and a
+  // staff review of one of its subjects shows its profile.
   counts.confirmations = await count(
     `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', displayed_summary = 'Homes personal data deleted',
        actor_id = 'deleted:' || id, session_id = 'deleted:' || id, result_json = NULL, confirmation_event_id = NULL,
-       idempotency_key = CASE WHEN homes_privacy_redact_text(idempotency_key, $3) <> idempotency_key THEN 'deleted:' || id ELSE idempotency_key END,
+       idempotency_key = CASE WHEN idempotency_key ~ $3 THEN 'deleted:' || id ELSE idempotency_key END,
        status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END, updated_at = $1
      WHERE tenant_id = $2 AND domain = 'homes' AND actor_id NOT LIKE 'deleted:%' AND (
        actor_id IN ($4, $5, 'participant:' || $5)
-       OR homes_privacy_redact_text(actor_id, $3) <> actor_id
-       OR homes_privacy_redact_text(session_id, $3) <> session_id
-       OR homes_privacy_redact_text(canonical_payload_json, $3) <> canonical_payload_json
-       OR homes_privacy_redact_text(displayed_summary, $3) <> displayed_summary
-       OR homes_privacy_redact_text(COALESCE(result_json, ''), $3) <> COALESCE(result_json, ''))`,
-    [now, tenantId, digits, phone, participantId],
+       OR subject_id = ANY($6::text[])
+       OR actor_id ~ $3 OR session_id ~ $3 OR canonical_payload_json ~ $3 OR displayed_summary ~ $3
+       OR COALESCE(result_json, '') ~ $3)`,
+    [now, tenantId, pattern, phone, participantId, subjects],
+  );
+  // Audit snapshots of the participant's subjects become the stub; actor, action, entity and
+  // time stay. Checkout and grant audits hold amounts and opaque IDs only and are kept.
+  counts.auditSnapshots = await count(
+    `UPDATE audit_logs SET before_snapshot = CASE WHEN before_snapshot IS NULL THEN NULL ELSE $3 END,
+       after_snapshot = CASE WHEN after_snapshot IS NULL THEN NULL ELSE $3 END, ip_address = NULL
+     WHERE entity_type = ANY($1::text[]) AND entity_id = ANY($2::text[])
+       AND (before_snapshot IS DISTINCT FROM $3 AND before_snapshot IS NOT NULL
+         OR after_snapshot IS DISTINCT FROM $3 AND after_snapshot IS NOT NULL OR ip_address IS NOT NULL)`,
+    [HOMES_ERASURE_AUDIT_ENTITY_TYPES, subjects, PARTICIPANT_ERASURE_JSON_STUB],
   );
   counts.sessions = await count("DELETE FROM homes_mobile_sessions WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   counts.challenges = await count(
@@ -319,47 +352,56 @@ async function revokeHomesAccess(
     [now, tenantId, participantId],
   );
   await db.execute("DELETE FROM homes_mobile_privacy_settings WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
-  // A closed-beta tester entry for the number keeps its ID, staff actors and outcome, not the phone.
-  counts.testers = await count(
-    `UPDATE homes_approved_testers SET phone_number = 'deleted:tester:' || id, note = homes_privacy_redact_text(note, $3),
-       revoke_reason = homes_privacy_redact_text(revoke_reason, $3), status = 'revoked', revoked_at = COALESCE(revoked_at, $1),
-       version = version + 1, updated_at = $1
-     WHERE tenant_id = $2 AND canonical_participant_phone_key(phone_number) = $4`,
-    [now, tenantId, digits, key],
-  );
   return counts;
 }
 
+/** Audit entity types whose rows are the participant's own subjects (see homes_privacy_subject_ids). */
+const HOMES_ERASURE_AUDIT_ENTITY_TYPES = ["homes_participant", "homes_inspection_agent", "homes_inspection_request", "homes_approved_tester", "homes_listing"];
+
+/** Each redacted column of a registry entry with the fixed SQL value that replaces it whole. */
+export function participantErasureReplacements(columns: ParticipantErasureColumns): Array<[string, string]> {
+  return [
+    ...(columns.redact ?? []).map((column): [string, string] => [column, `'${PARTICIPANT_ERASURE_TEXT_PLACEHOLDER}'`]),
+    // The row id keeps a replaced value unique under the column's UNIQUE constraint.
+    ...(columns.redactDistinct ?? []).map((column): [string, string] => [column, `'${PARTICIPANT_ERASURE_TEXT_PLACEHOLDER} #' || id`]),
+    ...(columns.redactJson ?? []).map((column): [string, string] => [column, `'${PARTICIPANT_ERASURE_JSON_STUB}'`]),
+  ];
+}
+
 /**
- * Redacts every spelling of the participant's number from each redact and redactJson column of
- * HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, in the rows the entry's owner condition selects
- * within the tenant. Returns the rows changed per table.
+ * Replaces whole every non-empty redact, redactDistinct and redactJson value of
+ * HOMES_PARTICIPANT_ERASURE_CLASSIFICATION in the rows the participant owns, and in rows it is a
+ * party to whose redacted text names its number. Each owner or party condition is one indexed
+ * lookup, so the number pattern only runs over rows already found that way. The pattern only
+ * selects; no stored text is parsed or edited, so no stored value can make erasure fail.
+ * Returns the rows changed per table.
  */
-async function redactClassifiedParticipantText(
+export async function replaceClassifiedParticipantText(
   db: AppDatabase,
-  input: { tenantId: string; participantId: string; phone: string },
+  input: { tenantId: string; participantId: string; pattern: string },
 ): Promise<Record<string, number>> {
-  const digits = (canonicalParticipantPhoneKeyOf(input.phone) ?? input.phone).slice(-10);
-  const pattern = (await db.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [digits]))!.pattern;
   const counts: Record<string, number> = {};
   for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
-    const text = columns.redact ?? [];
-    const distinct = columns.redactDistinct ?? [];
-    const json = columns.redactJson ?? [];
-    if (text.length + distinct.length + json.length === 0) continue;
-    if (!columns.owner) throw new Error(`${table} has redacted columns but no owner condition.`);
-    const assignments = [
-      ...text.map((column) => `${column} = homes_privacy_redact_text(${column}, $3)`),
-      // The row id keeps a redacted value unique: "fee 0803…" and "fee +234 803…" both become "fee [erased]".
-      ...distinct.map((column) => `${column} = CASE WHEN ${column} ~ $4 THEN homes_privacy_redact_text(${column}, $3) || ' #' || id ELSE ${column} END`),
-      ...json.map((column) => `${column} = homes_privacy_redact_json(${column}, $3)`),
-    ];
-    const changed = await db.execute(
-      `UPDATE ${table} SET ${assignments.join(", ")}
-       WHERE tenant_id = $1 AND (${columns.owner}) AND (${[...text, ...distinct, ...json].map((column) => `${column} ~ $4`).join(" OR ")})`,
-      [input.tenantId, input.participantId, digits, pattern],
-    );
-    if (Number(changed.changes) > 0) counts[table] = Number(changed.changes);
+    const replacements = participantErasureReplacements(columns);
+    if (replacements.length === 0) continue;
+    if (!columns.owner?.length) throw new Error(`${table} has redacted columns but no owner condition.`);
+    const assignments = replacements.map(([column, value]) => `${column} = CASE WHEN ${column} IS NULL OR ${column} = '' THEN ${column} ELSE ${value} END`).join(", ");
+    const pending = replacements.map(([column, value]) => `(${column} <> '' AND ${column} IS DISTINCT FROM ${value})`).join(" OR ");
+    const mentions = replacements.map(([column]) => `${column} ~ $3`).join(" OR ");
+    let changed = 0;
+    for (const condition of columns.owner) {
+      changed += Number((await db.execute(
+        `UPDATE ${table} SET ${assignments} WHERE tenant_id = $1 AND (${condition}) AND (${pending})`,
+        [input.tenantId, input.participantId],
+      )).changes);
+    }
+    for (const condition of columns.party ?? []) {
+      changed += Number((await db.execute(
+        `UPDATE ${table} SET ${assignments} WHERE tenant_id = $1 AND (${condition}) AND (${pending}) AND (${mentions})`,
+        [input.tenantId, input.participantId, input.pattern],
+      )).changes);
+    }
+    if (changed > 0) counts[table] = changed;
   }
   return counts;
 }

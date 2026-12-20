@@ -11,12 +11,13 @@ import { upsertHomesAccessOffer } from "../src/homes/mobile-access-passes/access
 import { hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
-import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION } from "../src/neo-core/data-classification";
+import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER } from "../src/neo-core/data-classification";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { claimNextInboxEvent, claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, getOutboxCommand, receiveInboxEvent, replayInboxEvent, replayOutboxCommand, resolveOutboxReconciliation } from "../src/shared/durable-queue";
+import { insertAuditLogAsync } from "../src/shared/audit";
 import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
@@ -294,7 +295,7 @@ async function seedErasureSubjects(db: AppDatabase, input: { participantId: stri
  */
 const PARTICIPANT_TEXT_COLUMNS: Record<string, { text: string[]; json: string[] }> = {
   homes_inspection_agent_ratings: { text: ["comment"], json: [] },
-  homes_inspection_agents: { text: ["city", "service_area", "scope_summary"], json: ["services", "languages"] },
+  homes_inspection_agents: { text: ["city", "service_area", "scope_summary", "approval_reference"], json: ["services", "languages"] },
   homes_inspection_bookings: { text: ["scope", "cancellation_reason"], json: [] },
   homes_inspection_evidence: { text: ["notes"], json: ["checklist_json"] },
   homes_inspection_reports: { text: ["summary", "findings"], json: ["checklist_json"] },
@@ -312,6 +313,9 @@ const PARTICIPANT_TEXT_COLUMNS: Record<string, { text: string[]; json: string[] 
   homes_shortlist: { text: ["note"], json: [] },
   homes_verification_reviews: { text: ["review_note"], json: [] },
 };
+
+/** Columns under a UNIQUE constraint: replaced by the placeholder and the row id. Named here, not read from the registry. */
+const DISTINCT_TEXT_COLUMNS: Record<string, string[]> = { homes_listing_fees: ["label"], homes_listing_report_evidence: ["note"] };
 
 /** Every column the participant-erasure registry redacts, by table. */
 function registryRedactedColumns(): Map<string, { text: string[]; json: string[] }> {
@@ -366,6 +370,31 @@ async function seedClassifiedText(db: AppDatabase, input: { participantId: strin
     [TENANT, participantId, JSON.stringify({ displayName: "Zainab Probe-Agent", experience: written, phone }), now]);
   await insert("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'rate_agent', 'mutation-control', 'payload-hash-control', $3, $4)",
     [TENANT, requesterParticipantId, JSON.stringify({ rated: true }), now]);
+  // Results other actors stored that name the participant: a counterparty's quoted request with its
+  // number in the agent's scope, and a staff action on its agent profile that carries no number at all.
+  await insert("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'requestInspection', 'mutation-counterparty', 'payload-hash-counterparty', $3, $4)",
+    [TENANT, requesterParticipantId, JSON.stringify({ quote: { scope: written } }), now]);
+  await insert("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, 'staff-user-x', 'recordIdentityCheck', 'mutation-staff', 'payload-hash-staff', $2, $3)",
+    [TENANT, JSON.stringify({ agentId: "agent-x", note: "Spoke to Zainab Probe-Agent" }), now]);
+  // A report someone else filed on the participant's listing that does not name its number stays theirs.
+  await insert(`INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, status, source_event_id, created_at, updated_at)
+      VALUES ('listing-report-z', $1, $2, $3, 'Photos look out of date', 'open', 'listing-report-z', $4, $4)`, [TENANT, listingId, requesterParticipantId, now]);
+  await insert("INSERT INTO users (id, phone_number, roles_json, created_at, updated_at) VALUES ('staff-user-x', '+2348000079901', '[\"ops_admin\"]', $1, $1)", [now]);
+  // Staff history and audit copies: a closed-beta tester entry for the number, and staff actions and
+  // audit snapshots on the participant's tester entry, agent profile and an inspection request it was offered.
+  await insert("INSERT INTO homes_approved_testers (id, tenant_id, phone_number, note, status, version, added_by_user_id, created_at, updated_at) VALUES ('tester-x', $1, $2, 'Tester Zainab Probe-Agent', 'active', 1, 'staff-user-x', $3, $3)", [TENANT, phone, now]);
+  const staffEvent = (id: string, subjectType: string, subjectId: string, metadata: unknown) => insert(
+    `INSERT INTO homes_staff_action_events (id, tenant_id, actor_user_id, actor_role, action_type, subject_type, subject_id, reason, outcome, source_event_id, trace_id, metadata_json, created_at)
+     VALUES ($1, $2, 'staff-user-x', 'ops_admin', $1, $3, $4, 'Reviewed the record', 'done', $1, $1, $5, $6)`, [id, TENANT, subjectType, subjectId, JSON.stringify(metadata), now]);
+  await staffEvent("staff-tester", "homes_approved_tester", "tester-x", { phoneNumber: phone });
+  await staffEvent("staff-agent", "homes_inspection_agent", "agent-x", { detail: { displayName: "Zainab Probe-Agent", scopeSummary: written } });
+  await staffEvent("staff-request", "homes_inspection_request", "inspection-y", { detail: { quote: { scope: "Walkthroughs by Zainab Probe-Agent" } } });
+  await staffEvent("staff-names", "homes_listing_report", "listing-report-z", { note: `Reporter asked staff to call ${phone}` });
+  await staffEvent("staff-control", "homes_staff_launch_controls", TENANT, { flags: { demand: true } });
+  const audit = (entityType: string, entityId: string, after: unknown) => insertAuditLogAsync(db, { actor: { actorType: "admin", actorId: "staff-user-x", ipAddress: "10.0.0.7" }, action: `${entityType}.reviewed`, entityType, entityId, before: { version: 1 }, after });
+  await audit("homes_inspection_agent", "agent-x", { displayName: "Zainab Probe-Agent", scopeSummary: written });
+  await audit("homes_approved_tester", "tester-x", { phoneNumber: phone });
+  await audit("homes_access_checkout", "checkout-control", { amountMinorUnits: 500_000, currency: "NGN" });
 
   const rows: Record<string, string[]> = {
     homes_inspection_agent_ratings: ["id = 'rating-x'", "id = 'rating-y'"],
@@ -411,6 +440,9 @@ async function seedClassifiedText(db: AppDatabase, input: { participantId: strin
   await db.execute("UPDATE homes_listing_fees SET label = $1 WHERE id = 'fee-x2'", [`Agency fee ${phone}`]);
   await db.execute("UPDATE homes_listing_report_evidence SET note = $1 WHERE id = 'report-evidence-x'", [`Photo from ${spellings[0]}`]);
   await db.execute("UPDATE homes_listing_report_evidence SET note = $1 WHERE id = 'report-evidence-x2'", [`Photo from ${phone}`]);
+  // An owned value that names the person but not the number is still the participant's: replaced whole.
+  await db.execute("INSERT INTO homes_listing_fees (id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, source_event_id, created_at, updated_at) VALUES ('fee-x3', $1, $2, $3, 'Agency fee for Zainab Probe-Agent', 1000, 'NGN', 'one_time', 'fee-x3', $4, $4)",
+    [TENANT, listingId, participantId, now]);
   // A JSON column holding legacy text that is not JSON is redacted as text.
   await db.execute("UPDATE homes_rental_cost_reviews SET previous_legacy_json = $1 WHERE id = 'cost-review-x'", [`legacy note: ${written}`]);
   // A live counterpart's row that mentions the erased number is theirs, not the erased person's.
@@ -547,15 +579,14 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
       { bank_code: "", bank_name: "", account_number_encrypted: "", account_last4: "0000", account_name: "", status: "removed" });
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_inspection_payment_destinations WHERE participant_id = $1 AND (account_number_encrypted <> '' OR account_name <> '' OR bank_code <> '')", [session.participantId]))?.count), 0);
     assert.deepEqual(await db.queryOne("SELECT display_name, experience FROM homes_inspection_applications WHERE id = 'application-x'"), { display_name: "[erased]", experience: "[erased]" });
-    // Every spelling of the number in the participant's inspection text is erased, as agent and as requester.
-    const erasedText = `call ${phoneSpellings(phone).map(() => "[erased]").join(", or ")}, or [erased]`;
+    // The participant's inspection text is replaced whole, as agent and as requester.
+    const erasedText = PARTICIPANT_ERASURE_TEXT_PLACEHOLDER;
     assert.deepEqual(await db.queryOne(`SELECT r.note, a.scope_summary, b.cancellation_reason, e.notes, rep.summary FROM homes_inspection_requests r
       JOIN homes_inspection_agents a ON a.id = 'agent-x' JOIN homes_inspection_bookings b ON b.id = 'booking-x'
       JOIN homes_inspection_evidence e ON e.id = 'evidence-x' JOIN homes_inspection_reports rep ON rep.id = 'report-x' WHERE r.id = 'inspection-x'`), {
-      note: `Gate code with security; ${erasedText}`, scope_summary: `Walkthroughs; ${erasedText}`, cancellation_reason: `Agent rescheduled; ${erasedText}`,
-      notes: `Gate locked; ${erasedText}`, summary: `Questions; ${erasedText}`,
+      note: erasedText, scope_summary: erasedText, cancellation_reason: erasedText, notes: erasedText, summary: erasedText,
     });
-    assert.equal((await db.queryOne<{ reason: string }>("SELECT cancellation_reason AS reason FROM homes_inspection_bookings WHERE id = 'booking-y'"))?.reason, `Agent unavailable; ${erasedText}`);
+    assert.equal((await db.queryOne<{ reason: string }>("SELECT cancellation_reason AS reason FROM homes_inspection_bookings WHERE id = 'booking-y'"))?.reason, erasedText);
     for (const spelling of phoneSpellings(phone).slice(0, -1)) assert.deepEqual(await rowsContaining(db, spelling, OTHER_TENANT), {}, spelling);
     // The open checkout can no longer be paid; a late signed payment goes to refund review, not to a pass.
     assert.deepEqual(await db.queryOne("SELECT status, failure_code, provider_checkout_url FROM homes_access_checkouts WHERE id = $1", [subjects.checkout.id]),
@@ -568,11 +599,11 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
       { status: "failed", payment_evidence_id: null, grant_id: null, paid_at: null });
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'homes_access.checkout_refund_review' AND entity_id = $1", [subjects.checkout.id]))?.count), 1);
     assert.deepEqual(await db.queryOne("SELECT includes, expense_description, refund_terms FROM homes_inspection_offers WHERE id = 'offer-x'"),
-      { includes: "Walkthrough and photos; WhatsApp [erased]", expense_description: "Transport, receipts to [erased]", refund_terms: "Refund on request via [erased]" });
+      { includes: erasedText, expense_description: erasedText, refund_terms: erasedText });
     const marker = `deleted:participant:${session.participantId}`;
     for (const table of ["homes_access_events", "homes_journey_events", "homes_connection_events"]) {
       const row = await db.queryOne<{ actor_id: string; metadata_json: string }>(`SELECT actor_id, metadata_json FROM ${table} WHERE id LIKE '%-event-x'`);
-      assert.deepEqual([row?.actor_id, row?.metadata_json], [marker, JSON.stringify({ contact: "[erased]" })], table);
+      assert.deepEqual([row?.actor_id, row?.metadata_json], [marker, PARTICIPANT_ERASURE_JSON_STUB], table);
     }
     await assertProtectedTablesRefuseWrites(db, session.participantId, before.listing.id);
 
@@ -580,7 +611,7 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
     // Neo account is preserved by Homes-only erasure; the other tenant is the control.
     assert.deepEqual(await rowsContaining(db, digits, OTHER_TENANT), { users: 1 });
     assert.deepEqual(await db.queryOne("SELECT phone_number, note, status, added_by_user_id FROM homes_approved_testers WHERE id = 'tester-a'"),
-      { phone_number: "deleted:tester:tester-a", note: "Invited [erased] from the beta list", status: "revoked", added_by_user_id: controlUser.id });
+      { phone_number: "deleted:tester:tester-a", note: erasedText, status: "revoked", added_by_user_id: controlUser.id });
     assert.deepEqual(await db.query(`SELECT * FROM homes_participants WHERE tenant_id = $1 ORDER BY id`, [OTHER_TENANT]), control);
     assert.deepEqual(await db.query(`SELECT * FROM homes_listing_events WHERE tenant_id = $1 ORDER BY id`, [OTHER_TENANT]), controlEvents);
     assert.equal((await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE phone_number = '+2348000073099'"))?.phone_number, "+2348000073099");
@@ -645,26 +676,48 @@ for (const path of ["homes-only", "canonical"] as const) {
       console.log("deleted by a dedicated step:", [...new Set(after.filter((entry) => entry.deleted).map((entry) => entry.where.split(".")[0]))].join(", ") || "none");
       for (const entry of after.filter((value) => !value.deleted)) {
         assert.equal(entry.matches, false, `${entry.where} still holds the number: ${entry.value}`);
-        // Redacted by the registry step, or cleared or replaced by a dedicated step: either way the
-        // seeded value, which matched, is gone. Redacted JSON stays JSON.
-        if (entry.json && entry.value && entry.column !== "previous_legacy_json") assert.doesNotThrow(() => JSON.parse(entry.value!), `${entry.where} is no longer JSON`);
+        // Replaced whole by the fixed placeholder, or cleared by a dedicated step: never edited in place.
+        const placeholder = entry.json ? PARTICIPANT_ERASURE_JSON_STUB : PARTICIPANT_ERASURE_TEXT_PLACEHOLDER;
+        const distinct = DISTINCT_TEXT_COLUMNS[entry.where.split(".")[0]!]?.includes(entry.column);
+        if (!distinct) assert.ok(entry.value === null || entry.value === "" || entry.value === placeholder, `${entry.where} was not replaced whole: ${entry.value}`);
       }
-      const json = JSON.parse((await db.queryOne<{ value: string }>("SELECT evidence_json AS value FROM homes_listing_risk_signals WHERE id = 'risk-x'"))!.value);
-      assert.deepEqual(json, { note: "evidence_json: call " + Array(12).fill("[erased]").join(", or "), "[erased]": "contact", list: ["[erased]", "[erased]", "keep"], nested: { to: "[erased]" }, n: "[erased]" });
-      assert.equal((await db.queryOne<{ value: string }>("SELECT previous_legacy_json AS value FROM homes_rental_cost_reviews WHERE id = 'cost-review-x'"))?.value,
-        "legacy note: call " + Array(12).fill("[erased]").join(", or "));
+      assert.equal((await db.queryOne<{ value: string }>("SELECT evidence_json AS value FROM homes_listing_risk_signals WHERE id = 'risk-x'"))?.value, PARTICIPANT_ERASURE_JSON_STUB);
+      // A JSON column holding legacy text that is not JSON gets the same stub.
+      assert.equal((await db.queryOne<{ value: string }>("SELECT previous_legacy_json AS value FROM homes_rental_cost_reviews WHERE id = 'cost-review-x'"))?.value, PARTICIPANT_ERASURE_JSON_STUB);
       // Values under a UNIQUE constraint stay distinct.
-      assert.deepEqual((await db.query<{ label: string }>("SELECT label FROM homes_listing_fees WHERE id IN ('fee-x', 'fee-x2') ORDER BY id")).map((row) => row.label),
-        ["Agency fee [erased] #fee-x", "Agency fee [erased] #fee-x2"]);
+      assert.deepEqual((await db.query<{ label: string }>("SELECT label FROM homes_listing_fees WHERE id IN ('fee-x', 'fee-x2', 'fee-x3') ORDER BY id")).map((row) => row.label),
+        ["[erased] #fee-x", "[erased] #fee-x2", "[erased] #fee-x3"]);
       assert.deepEqual((await db.query<{ note: string }>("SELECT note FROM homes_listing_report_evidence WHERE report_id = 'listing-report-x' ORDER BY id")).map((row) => row.note),
         // The mobile request also deletes the reporter's evidence after erasure.
-        path === "homes-only" ? [] : ["Photo from [erased] #report-evidence-x", "Photo from [erased] #report-evidence-x2"]);
+        path === "homes-only" ? [] : ["[erased] #report-evidence-x", "[erased] #report-evidence-x2"]);
+      // A counterparty's row that names the number is replaced whole; one that does not is kept.
+      assert.equal((await db.queryOne<{ comment: string }>("SELECT comment FROM homes_inspection_agent_ratings WHERE id = 'rating-y'"))?.comment, "[erased]");
+      assert.equal((await db.queryOne<{ reason: string }>("SELECT reason FROM homes_listing_reports WHERE id = 'listing-report-z'"))?.reason, "Photos look out of date");
+      // Staff history keeps actor, subject, reason and outcome; its metadata copies become the stub.
+      assert.deepEqual(await db.query("SELECT id, reason, metadata_json FROM homes_staff_action_events WHERE id LIKE 'staff-%' ORDER BY id"), [
+        { id: "staff-agent", reason: "Reviewed the record", metadata_json: PARTICIPANT_ERASURE_JSON_STUB },
+        { id: "staff-control", reason: "Reviewed the record", metadata_json: JSON.stringify({ flags: { demand: true } }) },
+        { id: "staff-names", reason: "Reviewed the record", metadata_json: PARTICIPANT_ERASURE_JSON_STUB },
+        { id: "staff-request", reason: "Reviewed the record", metadata_json: PARTICIPANT_ERASURE_JSON_STUB },
+        { id: "staff-tester", reason: "Reviewed the record", metadata_json: PARTICIPANT_ERASURE_JSON_STUB },
+      ]);
+      await assert.rejects(() => db.execute("UPDATE homes_staff_action_events SET metadata_json = $1 WHERE id = 'staff-control'", [PARTICIPANT_ERASURE_JSON_STUB]), /immutable/);
+      await assert.rejects(() => db.execute("DELETE FROM homes_staff_action_events WHERE id = 'staff-agent'"), /immutable/);
+      assert.deepEqual(await db.query("SELECT entity_id, before_snapshot, after_snapshot, ip_address FROM audit_logs WHERE actor_id = 'staff-user-x' ORDER BY entity_id"), [
+        { entity_id: "agent-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: null },
+        { entity_id: "checkout-control", before_snapshot: JSON.stringify({ version: 1 }), after_snapshot: JSON.stringify({ amountMinorUnits: 500_000, currency: "NGN" }), ip_address: "10.0.0.7" },
+        { entity_id: "tester-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: null },
+      ]);
+      assert.deepEqual(await db.queryOne("SELECT phone_number, note, status FROM homes_approved_testers WHERE id = 'tester-x'"), { phone_number: "deleted:tester:tester-x", note: "[erased]", status: "revoked" });
       // A live counterpart's own row is not the erased participant's to rewrite.
       assert.equal((await db.queryOne<{ label: string }>("SELECT label FROM homes_listing_fees WHERE id = 'fee-control'"))?.label, control);
-      // The inspection cache keeps its replay key and digest; the result is a stub. The live requester's row is untouched.
-      assert.deepEqual(await db.query("SELECT actor_id, source_event_id, payload_hash, result_json FROM homes_inspection_mutation_results WHERE source_event_id IN ('mutation-x', 'mutation-control') ORDER BY source_event_id"), [
+      // The inspection cache keeps its replay keys and digests. The participant's own result and other
+      // actors' results that name it become the stub; a live requester's unrelated result is untouched.
+      assert.deepEqual(await db.query("SELECT actor_id, source_event_id, payload_hash, result_json FROM homes_inspection_mutation_results WHERE source_event_id LIKE 'mutation-%' ORDER BY source_event_id"), [
         { actor_id: subjects.requester.participant.id, source_event_id: "mutation-control", payload_hash: "payload-hash-control", result_json: JSON.stringify({ rated: true }) },
-        { actor_id: session.participantId, source_event_id: "mutation-x", payload_hash: "payload-hash-x", result_json: '{"privacyErased":true}' },
+        { actor_id: subjects.requester.participant.id, source_event_id: "mutation-counterparty", payload_hash: "payload-hash-counterparty", result_json: PARTICIPANT_ERASURE_JSON_STUB },
+        { actor_id: "staff-user-x", source_event_id: "mutation-staff", payload_hash: "payload-hash-staff", result_json: PARTICIPANT_ERASURE_JSON_STUB },
+        { actor_id: session.participantId, source_event_id: "mutation-x", payload_hash: "payload-hash-x", result_json: PARTICIPANT_ERASURE_JSON_STUB },
       ]);
       // Outside the erasure routine the cache stays append-only, for the erased row and for a live one.
       await assert.rejects(() => db.execute("UPDATE homes_inspection_mutation_results SET result_json = '{}' WHERE source_event_id = 'mutation-x'"), /immutable/);
@@ -677,6 +730,53 @@ for (const path of ["homes-only", "canonical"] as const) {
     } finally { await runtime.close(); }
   });
 }
+
+test("stored values a counterparty shaped against erasure never stop it: deep, escaped and invalid JSON are replaced whole", async () => {
+  const runtime = await startRuntime();
+  const { db } = runtime;
+  try {
+    const phone = "+2348000073131";
+    const d = phone.slice(-10);
+    const spaced = `0${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`;
+    const seeded = await seedWhatsAppHistory(db, phone);
+    const owner = await createUser(db, { phoneNumber: "+2348099900131", name: "Reviewer", roles: ["ops_admin"] });
+    const subjects = await seedErasureSubjects(db, { participantId: seeded.participant.id, phone, listingId: seeded.listing.id, reviewerUserId: owner.id });
+    const counterparty = subjects.requester.participant.id;
+    let nested: unknown = `tenant said call ${spaced}`;
+    for (let depth = 0; depth < 1000; depth += 1) nested = [nested];
+    const hostile: Record<string, string> = {
+      "evidence-deep": JSON.stringify({ gate: nested }),
+      // Far deeper than PostgreSQL's JSON parser accepts: a parse would fail, a text match does not.
+      "evidence-deeper": `${"[".repeat(100_000)}"call ${spaced}"${"]".repeat(100_000)}`,
+      "evidence-escaped": JSON.stringify({ gate: `call 0${d.slice(0, 3)}\n${d.slice(3, 6)}\n${d.slice(6)}` }),
+      "evidence-invalid": `not json {{{ ${phone}`,
+      "evidence-clean": JSON.stringify({ gate: "locked" }),
+    };
+    const now = new Date().toISOString();
+    // The counterparty's checklists on an inspection the participant requested: party rows, kept unless they name the number.
+    for (const [id, checklist] of Object.entries(hostile)) {
+      await db.execute(
+        `INSERT INTO homes_inspection_evidence (id, tenant_id, request_id, booking_id, listing_id, kind, checklist_json, visibility, created_by_participant_id, source_event_id, created_at)
+         VALUES ($1, $2, 'inspection-x', 'booking-x', $3, 'note', $4, 'requester', $5, $1, $6)`,
+        [id, TENANT, seeded.listing.id, checklist, counterparty, now],
+      );
+    }
+    await db.execute("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'submitInspectionEvidence', 'mutation-deeper', 'digest', $3, $4)",
+      [TENANT, counterparty, hostile["evidence-deeper"], now]);
+    assert.equal(await db.queryOne("SELECT checklist_json::jsonb FROM homes_inspection_evidence WHERE id = 'evidence-deeper'").then(() => "parsed", () => "refused"), "refused", "the fixture is beyond the JSON parser");
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: seeded.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-hostile", traceId: "erase-hostile",
+      authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
+
+    assert.equal((await db.queryOne<{ erased: boolean }>("SELECT erased_at IS NOT NULL AS erased FROM homes_participants WHERE id = $1", [seeded.participant.id]))?.erased, true);
+    assert.deepEqual(Object.fromEntries((await db.query<{ id: string; checklist_json: string }>("SELECT id, checklist_json FROM homes_inspection_evidence WHERE id = ANY($1::text[])", [Object.keys(hostile)]))
+      .map((row) => [row.id, row.checklist_json])), {
+      "evidence-deep": PARTICIPANT_ERASURE_JSON_STUB, "evidence-deeper": PARTICIPANT_ERASURE_JSON_STUB, "evidence-escaped": PARTICIPANT_ERASURE_JSON_STUB,
+      "evidence-invalid": PARTICIPANT_ERASURE_JSON_STUB, "evidence-clean": hostile["evidence-clean"],
+    });
+    assert.equal((await db.queryOne<{ result_json: string }>("SELECT result_json FROM homes_inspection_mutation_results WHERE source_event_id = 'mutation-deeper'"))?.result_json, PARTICIPANT_ERASURE_JSON_STUB);
+  } finally { await runtime.close(); }
+});
 
 test("a send settling after erasure leaves no provider data on the erased rows and the inbox never hands them out", async () => {
   const runtime = await startRuntime();
@@ -789,17 +889,38 @@ test("the erasure scope binds to the erased participant's own number and deletio
     await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073081|canonical:stranger-request`, redactOwn[0], [...redactOwn[1]]), /immutable/, "another person's request");
     await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073082|homes:${authority.requestId}`,
       "UPDATE homes_connection_events SET actor_id = $1, metadata_json = $2 WHERE id = 'connection-counterpart'", [marker, JSON.stringify({ contact: "[erased]" })]), /immutable/, "the live counterpart's number");
-    // The inspection cache admits only the fixed stub, for the erased actor, keeping key and digest.
-    for (const [actor, sourceEventId] of [[participantId, "cache-own"], [other.participant.id, "cache-other"]]) {
+    // The inspection cache admits only the fixed stub, keeping key and digest: for the erased actor's
+    // own result and another actor's result that names it, never for an unrelated one.
+    for (const [actor, sourceEventId, result] of [[participantId, "cache-own", { phone }], [other.participant.id, "cache-other-names", { phone }],
+      [other.participant.id, "cache-other-names-id", { participantId }], [other.participant.id, "cache-other", { rated: true }]] as const) {
       await db.execute("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'apply_to_inspect', $3, 'digest', $4, $5)",
-        [TENANT, actor, sourceEventId, JSON.stringify({ phone }), now]);
+        [TENANT, actor, sourceEventId, JSON.stringify(result), now]);
     }
     const ownScope = `${TENANT}|${participantId}|8000073081|homes:${authority.requestId}`;
     const stub = '{"privacyErased":true}';
-    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-own'", [stub]), /rolled back/, "the stub for the erased actor passes");
-    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-own'", ['{"rewritten":true}']), /immutable/, "any other result");
-    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1, payload_hash = 'other' WHERE source_event_id = 'cache-own'", [stub]), /immutable/, "a changed digest");
-    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-other'", [stub]), /immutable/, "another actor's result");
+    const cache = (sourceEventId: string, result = stub, extra = "") => attempt(ownScope, `UPDATE homes_inspection_mutation_results SET result_json = $1${extra} WHERE source_event_id = '${sourceEventId}'`, [result]);
+    await assert.rejects(() => cache("cache-own"), /rolled back/, "the stub for the erased actor passes");
+    await assert.rejects(() => cache("cache-other-names"), /rolled back/, "the stub for another actor's result naming the number passes");
+    await assert.rejects(() => cache("cache-other-names-id"), /rolled back/, "the stub for another actor's result naming the participant passes");
+    await assert.rejects(() => cache("cache-own", '{"rewritten":true}'), /immutable/, "any other result");
+    await assert.rejects(() => cache("cache-own", stub, ", payload_hash = 'other'"), /immutable/, "a changed digest");
+    await assert.rejects(() => cache("cache-other"), /immutable/, "another actor's unrelated result");
+    // Staff history admits only the metadata stub, on the erased participant's subjects or metadata naming it.
+    const staffEvent = (id: string, subjectId: string, metadata: unknown) => db.execute(
+      `INSERT INTO homes_staff_action_events (id, tenant_id, actor_user_id, actor_role, action_type, subject_type, subject_id, reason, outcome, source_event_id, trace_id, metadata_json, created_at)
+       VALUES ($1, $2, 'staff-x', 'ops_admin', 'review', 'homes_participant', $3, 'Reviewed', 'done', $1, $1, $4, $5)`, [id, TENANT, subjectId, JSON.stringify(metadata), now]);
+    await db.execute("INSERT INTO users (id, phone_number, roles_json, created_at, updated_at) VALUES ('staff-x', '+2348000079902', '[\"ops_admin\"]', $1, $1)", [now]);
+    await staffEvent("staff-own", participantId, { version: 1 });
+    await staffEvent("staff-names", other.participant.id, { contact: phone });
+    await staffEvent("staff-other", other.participant.id, { version: 1 });
+    const staff = (id: string, set: string, params: unknown[] = [stub]) => attempt(ownScope, `UPDATE homes_staff_action_events SET ${set} WHERE id = '${id}'`, params);
+    await assert.rejects(() => staff("staff-own", "metadata_json = $1"), /rolled back/, "the stub on the erased participant's subject passes");
+    await assert.rejects(() => staff("staff-names", "metadata_json = $1"), /rolled back/, "the stub on metadata naming the number passes");
+    await assert.rejects(() => staff("staff-own", "metadata_json = $1", ['{"rewritten":true}']), /immutable/, "any other metadata");
+    await assert.rejects(() => staff("staff-own", "metadata_json = $1, reason = 'changed'"), /immutable/, "a changed reason");
+    await assert.rejects(() => staff("staff-other", "metadata_json = $1"), /immutable/, "another subject's unrelated history");
+    await assert.rejects(() => db.execute("UPDATE homes_staff_action_events SET metadata_json = $1 WHERE id = 'staff-own'", [stub]), /immutable/, "outside erasure");
+    await assert.rejects(() => db.execute("DELETE FROM homes_staff_action_events WHERE id = 'staff-own'"), /immutable/, "delete");
 
     await deleteHomesParticipantData(db, { tenantId: TENANT, participantId, actorId: "privacy-fulfilment", sourceEventId: "scope", traceId: "scope", authority });
     assert.equal((await db.queryOne<{ actor_id: string }>("SELECT actor_id FROM homes_connection_events WHERE id = 'connection-counterpart'"))?.actor_id, otherPhone);
@@ -1046,13 +1167,15 @@ const P54_REDACTED: Record<string, string> = {
   fullwidth: "\uff10\uff18\uff10\uff13\uff11\uff12\uff13\uff10\uff10\uff10\uff11",
   arabic_indic: "\u0660\u0668\u0660\u0663\u0661\u0662\u0663\u0660\u0660\u0660\u0661", zero_width_inside: "0803\u200b123\u200b0001",
   intl_00: "002348031230001", intl_00_spaced: "00234 803 123 0001", plus_space_234: "+ 234 803 123 0001",
+  // Stored JSON text escapes control characters: a number split by a line break or tab still matches.
+  json_escaped_newline: "0803\\n123\\n0001", json_escaped_tab: "0803\\t123\\t0001", json_escaped_crlf: "0803\\r\\n123 0001",
 };
 const P54_KEPT: Record<string, string> = {
   longer_after: "+23480312300012", longer_before: "98031230001", embedded_in_digits: "1180312300019", other_number: "+2348031230002",
   partial9: "803123000", amount: "8,031,230,001", account_number_like: "0123456789", date_like: "2026-08-03 12:30:00 01",
 };
 
-test("redaction erases every written spelling of the number and leaves longer numbers alone", async () => {
+test("the number selector recognises every written spelling of the number and leaves longer numbers alone", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   try {

@@ -83,10 +83,11 @@ export async function processHomesConversation(
 
 // The signed ingress attaches the route binding to the event. Identity may be provisioned
 // only when that binding is the exact Homes route and tenant this turn runs under.
-function homesCanonicalEntry(input: { tenantId: string; routeId: string; event: WhatsAppInboundWebhookEvent }): CanonicalParticipantContext | undefined {
+// The source event is the worker's inbox event, so resolution can refuse a message erased mid-turn.
+function homesCanonicalEntry(input: { tenantId: string; routeId: string; sourceEventId: string; event: WhatsAppInboundWebhookEvent }): CanonicalParticipantContext | undefined {
   const route = input.event.channelRoute;
   if (!route || route.domain !== "homes" || route.tenantId !== input.tenantId || route.routeId !== input.routeId) return undefined;
-  return canonicalEntryFromVerifiedRoute(route, input.event.fromPhoneNumber);
+  return canonicalEntryFromVerifiedRoute(route, input.event.fromPhoneNumber, input.sourceEventId);
 }
 
 export async function processHomesSupplyConversation(
@@ -128,6 +129,7 @@ export async function processHomesSupplyConversation(
       traceId: input.traceId,
       now,
       canonical: input.canonical,
+      inboundEventId: input.sourceEventId,
     });
     participant = created.participant;
     listing = created.listing;

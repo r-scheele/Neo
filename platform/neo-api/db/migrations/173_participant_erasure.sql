@@ -114,20 +114,24 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT '[' || digit || chr(65296 + digit::int) || chr(1632 + digit::int) || chr(1776 + digit::int) || ']';
 $$;
 
--- The written forms of the 10-digit national number that redaction recognises:
+-- The written forms of the 10-digit national number that erasure recognises:
 -- * prefix +234, 00234, 234, 0, (0), +234 (0) or none (fullwidth plus too);
 -- * up to three separators between any two digits, from: whitespace (space, tab, line breaks),
 --   no-break, narrow no-break, figure and thin spaces, zero-width space and joiner, the hyphen
---   and dash family (U+2010-U+2015), and . / ( ) _ -;
+--   and dash family (U+2010-U+2015), . / ( ) _ -, and the JSON escapes \n \r \t \b \f, so a
+--   number split by a line break inside stored JSON text is still recognised;
 -- * every digit in ASCII, fullwidth, Arabic-Indic or extended Arabic-Indic form.
 -- Not recognised: numbers spelled in words, or digits split by other characters. The digit
--- guards on both sides leave a longer run of adjacent digits untouched; a run joined to the
--- number by a separator is redacted too (over-redaction, never under). Every quantifier is
--- bounded, so matching stays linear in the input.
+-- guards on both sides leave a longer run of adjacent digits alone. Every quantifier is
+-- bounded, so matching stays linear in the input and never fails on any text.
+--
+-- The pattern only SELECTS rows and values. Erasure never edits text with it: a selected value
+-- is replaced whole by a fixed placeholder (see homes_privacy_redact_participant_history and
+-- replaceClassifiedParticipantText).
 CREATE FUNCTION homes_privacy_phone_pattern(phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   WITH parts AS (
-    SELECT '[\s\u00a0\u2007\u2009\u202f\u200b\u2060\ufeff\u2010-\u2015./()_-]{0,3}' AS sep,
+    SELECT '(?:[\s\u00a0\u2007\u2009\u202f\u200b\u2060\ufeff\u2010-\u2015./()_-]|\\[nrtbf]){0,3}' AS sep,
            '[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]' AS any_digit,
            homes_privacy_digit_class('0') AS zero
   )
@@ -140,46 +144,35 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   FROM parts;
 $$;
 
+-- Diagnostic only: shows which spellings the pattern recognises. Erasure never calls it.
 CREATE FUNCTION homes_privacy_redact_text(value TEXT, phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT regexp_replace(value, homes_privacy_phone_pattern(phone_digits), '[erased]', 'g');
 $$;
 
--- JSON stays valid JSON: strings and keys are redacted as text, and a number that is the
--- phone number becomes the string "[erased]". Text that is not JSON is redacted as text.
-CREATE FUNCTION homes_privacy_redact_jsonb(value JSONB, phone_digits TEXT) RETURNS JSONB
-LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
-BEGIN
-  CASE jsonb_typeof(value)
-    WHEN 'object' THEN
-      RETURN COALESCE((SELECT jsonb_object_agg(homes_privacy_redact_text(item.key, phone_digits), homes_privacy_redact_jsonb(item.value, phone_digits))
-        FROM jsonb_each(value) AS item), '{}'::jsonb);
-    WHEN 'array' THEN
-      RETURN COALESCE((SELECT jsonb_agg(homes_privacy_redact_jsonb(item.value, phone_digits) ORDER BY item.position)
-        FROM jsonb_array_elements(value) WITH ORDINALITY AS item(value, position)), '[]'::jsonb);
-    WHEN 'string' THEN
-      RETURN to_jsonb(homes_privacy_redact_text(value #>> '{}', phone_digits));
-    WHEN 'number' THEN
-      IF homes_privacy_redact_text(value::text, phone_digits) <> value::text THEN RETURN to_jsonb('[erased]'::text); END IF;
-      RETURN value;
-    ELSE
-      RETURN value;
-  END CASE;
-END;
+-- True when stored text names the participant: any recognised spelling of the number, or one of
+-- its subject IDs. A plain match over the text, never a parse, so no stored value can make it fail.
+CREATE FUNCTION homes_privacy_mentions(value TEXT, pattern TEXT, subject_ids TEXT[]) RETURNS BOOLEAN
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+  SELECT value IS NOT NULL AND (value ~ pattern OR EXISTS (SELECT 1 FROM unnest(subject_ids) AS subject(id) WHERE strpos(value, subject.id) > 0));
 $$;
 
-CREATE FUNCTION homes_privacy_redact_json(value TEXT, phone_digits TEXT) RETURNS TEXT
-LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
-DECLARE parsed JSONB;
-BEGIN
-  IF homes_privacy_redact_text(value, phone_digits) = value THEN RETURN value; END IF;
-  BEGIN
-    parsed := value::jsonb;
-  EXCEPTION WHEN others THEN
-    RETURN homes_privacy_redact_text(value, phone_digits);
-  END;
-  RETURN homes_privacy_redact_jsonb(parsed, phone_digits)::text;
-END;
+-- The IDs under which records written by other people name one Homes participant: the
+-- participant, its inspection agent profiles, its listings, the inspection requests it made or
+-- was offered, and closed-beta tester entries for its number.
+CREATE FUNCTION homes_privacy_subject_ids(p_tenant TEXT, p_participant TEXT, p_digits TEXT) RETURNS TEXT[]
+LANGUAGE SQL STABLE AS $$
+  SELECT array_agg(DISTINCT subject.id ORDER BY subject.id) FROM (
+    SELECT p_participant AS id
+    UNION ALL SELECT id FROM homes_inspection_agents WHERE tenant_id = p_tenant AND participant_id = p_participant
+    UNION ALL SELECT id FROM homes_listings WHERE tenant_id = p_tenant AND owner_participant_id = p_participant
+    UNION ALL SELECT id FROM homes_inspection_requests WHERE tenant_id = p_tenant AND requester_participant_id = p_participant
+    UNION ALL SELECT request.id FROM homes_inspection_requests request
+      JOIN homes_inspection_agents agent ON agent.id = request.agent_id AND agent.tenant_id = request.tenant_id
+      WHERE request.tenant_id = p_tenant AND agent.participant_id = p_participant
+    UNION ALL SELECT id FROM homes_approved_testers
+      WHERE tenant_id = p_tenant AND right(canonical_participant_phone_key(phone_number), 10) = p_digits
+  ) subject;
 $$;
 
 CREATE FUNCTION homes_privacy_connection_subject_owned(p_tenant TEXT, p_participant TEXT, p_type TEXT, p_id TEXT) RETURNS BOOLEAN
@@ -200,8 +193,9 @@ CREATE FUNCTION homes_privacy_erasure_update_allowed(target TEXT, old_row JSONB,
 LANGUAGE plpgsql STABLE SET search_path FROM CURRENT AS $$
 DECLARE
   scope TEXT := current_setting('neo.homes_erasure_scope', true);
-  scope_tenant TEXT; scope_participant TEXT; digits TEXT; request_ref TEXT; marker TEXT;
-  allowed TEXT[]; field TEXT; old_value TEXT; new_value TEXT; changed BOOLEAN := FALSE;
+  scope_tenant TEXT; scope_participant TEXT; digits TEXT; request_ref TEXT; marker TEXT; pattern TEXT;
+  stub CONSTANT TEXT := '{"privacyErased":true}';
+  allowed TEXT[]; owned BOOLEAN := FALSE; field TEXT; old_value TEXT; new_value TEXT; changed BOOLEAN := FALSE;
 BEGIN
   IF scope IS NULL OR scope = '' THEN RETURN FALSE; END IF;
   scope_tenant := split_part(scope, '|', 1);
@@ -221,6 +215,7 @@ BEGIN
       AND request_type = 'deletion' AND status <> 'rejected'
       AND right(canonical_participant_phone_key(phone_number), 10) = digits))
   ) THEN RETURN FALSE; END IF;
+  pattern := homes_privacy_phone_pattern(digits);
 
   IF target = 'homes_listing_events' THEN
     IF old_row ->> 'owner_participant_id' IS DISTINCT FROM scope_participant THEN RETURN FALSE; END IF;
@@ -234,29 +229,42 @@ BEGIN
     END IF;
     allowed := ARRAY['actor_id', 'trace_id', 'metadata_json'];
   ELSIF target = 'homes_inspection_offers' THEN
+    -- The participant's own offer text, written as its inspection agent: replaced whether or not it names the number.
     IF NOT EXISTS (SELECT 1 FROM homes_inspection_agents WHERE id = old_row ->> 'agent_id'
         AND tenant_id = scope_tenant AND participant_id = scope_participant) THEN RETURN FALSE; END IF;
     allowed := ARRAY['includes', 'expense_description', 'refund_terms'];
+    owned := TRUE;
   ELSIF target = 'homes_inspection_mutation_results' THEN
     -- The idempotency cache keeps its key and payload hash, so a retry still conflicts instead
-    -- of running again; only the stored result is replaced, and only by the fixed stub.
-    RETURN old_row ->> 'actor_id' = scope_participant
+    -- of running again. A result the participant's own action stored, or any actor's result that
+    -- names the participant, is replaced by the fixed stub and nothing else.
+    RETURN (old_row ->> 'actor_id' = scope_participant
+        OR homes_privacy_mentions(old_row ->> 'result_json', pattern, homes_privacy_subject_ids(scope_tenant, scope_participant, digits)))
       AND (old_row - 'result_json') = (new_row - 'result_json')
-      AND new_row ->> 'result_json' = '{"privacyErased":true}'
-      AND old_row ->> 'result_json' IS DISTINCT FROM '{"privacyErased":true}';
+      AND new_row ->> 'result_json' = stub
+      AND old_row ->> 'result_json' IS DISTINCT FROM stub;
+  ELSIF target = 'homes_staff_action_events' THEN
+    -- A staff action on one of the participant's subjects, or whose metadata names the
+    -- participant: the metadata becomes the stub. Actor, action, subject, reason and outcome stay.
+    RETURN (old_row ->> 'subject_id' = ANY(homes_privacy_subject_ids(scope_tenant, scope_participant, digits))
+        OR homes_privacy_mentions(old_row ->> 'metadata_json', pattern, homes_privacy_subject_ids(scope_tenant, scope_participant, digits)))
+      AND (old_row - 'metadata_json') = (new_row - 'metadata_json')
+      AND new_row ->> 'metadata_json' = stub
+      AND old_row ->> 'metadata_json' IS DISTINCT FROM stub;
   ELSE
     RETURN FALSE;
   END IF;
 
+  -- History rows: an approved field that names the number (any field of an owned row) is
+  -- replaced whole, by the marker for an actor, the stub for JSON and '[erased]' for text.
   FOR field IN SELECT key FROM jsonb_each(old_row) UNION SELECT key FROM jsonb_each(new_row) LOOP
     IF (old_row -> field) IS DISTINCT FROM (new_row -> field) THEN
       IF NOT field = ANY(allowed) THEN RETURN FALSE; END IF;
       old_value := old_row ->> field;
       new_value := new_row ->> field;
-      IF old_value IS NULL OR homes_privacy_redact_text(old_value, digits) = old_value THEN RETURN FALSE; END IF;
-      IF field = 'actor_id' THEN
-        IF new_value IS DISTINCT FROM marker THEN RETURN FALSE; END IF;
-      ELSIF new_value IS DISTINCT FROM homes_privacy_redact_text(old_value, digits) THEN
+      IF old_value IS NULL OR old_value = '' THEN RETURN FALSE; END IF;
+      IF NOT owned AND old_value !~ pattern THEN RETURN FALSE; END IF;
+      IF new_value IS DISTINCT FROM (CASE WHEN field = 'actor_id' THEN marker WHEN field = 'metadata_json' THEN stub ELSE '[erased]' END) THEN
         RETURN FALSE;
       END IF;
       changed := TRUE;
@@ -308,6 +316,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION reject_homes_staff_action_event_mutation() RETURNS TRIGGER AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND homes_privacy_erasure_update_allowed(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;
+  RAISE EXCEPTION 'Homes staff action events are immutable.';
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION protect_homes_inspection_offer() RETURNS TRIGGER AS $$
 BEGIN
   IF TG_OP = 'UPDATE' AND homes_privacy_erasure_update_allowed(TG_TABLE_NAME, to_jsonb(OLD), to_jsonb(NEW)) THEN RETURN NEW; END IF;
@@ -325,13 +340,16 @@ $$ LANGUAGE plpgsql;
 -- The single routine that redacts immutable Homes history. The caller holds the canonical
 -- participant lock and has already marked the participant erased and unlinked in the same
 -- transaction; it replaces the number with the marker right after this returns. The scope is
--- transaction-local and cleared before the routine returns.
+-- transaction-local and cleared before the routine returns. Every change replaces a whole
+-- value with a fixed one; no stored text is parsed or edited.
 CREATE FUNCTION homes_privacy_redact_participant_history(p_tenant TEXT, p_participant TEXT, p_phone TEXT, p_request_ref TEXT)
 RETURNS JSONB LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 DECLARE
   digits TEXT := right(canonical_participant_phone_key(p_phone), 10);
   pattern TEXT;
+  subjects TEXT[];
   marker TEXT := 'deleted:participant:' || p_participant;
+  stub CONSTANT TEXT := '{"privacyErased":true}';
   counts JSONB := '{}';
   changed INTEGER;
 BEGIN
@@ -339,61 +357,113 @@ BEGIN
     RAISE EXCEPTION 'Homes history redaction needs the erased canonical phone.';
   END IF;
   pattern := homes_privacy_phone_pattern(digits);
+  subjects := homes_privacy_subject_ids(p_tenant, p_participant, digits);
   PERFORM set_config('neo.homes_erasure_scope', concat_ws('|', p_tenant, p_participant, digits, p_request_ref), true);
 
   UPDATE homes_listing_events SET
     actor_id = CASE WHEN actor_id ~ pattern THEN marker ELSE actor_id END,
-    trace_id = homes_privacy_redact_text(trace_id, digits), metadata_json = homes_privacy_redact_text(metadata_json, digits)
+    trace_id = CASE WHEN trace_id ~ pattern THEN '[erased]' ELSE trace_id END,
+    metadata_json = CASE WHEN metadata_json ~ pattern THEN stub ELSE metadata_json END
   WHERE tenant_id = p_tenant AND owner_participant_id = p_participant
     AND (actor_id ~ pattern OR trace_id ~ pattern OR metadata_json ~ pattern);
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('listingEvents', changed);
 
   UPDATE homes_search_events SET
     actor_id = CASE WHEN actor_id ~ pattern THEN marker ELSE actor_id END,
-    trace_id = homes_privacy_redact_text(trace_id, digits), metadata_json = homes_privacy_redact_text(metadata_json, digits)
+    trace_id = CASE WHEN trace_id ~ pattern THEN '[erased]' ELSE trace_id END,
+    metadata_json = CASE WHEN metadata_json ~ pattern THEN stub ELSE metadata_json END
   WHERE tenant_id = p_tenant AND participant_id = p_participant
     AND (actor_id ~ pattern OR trace_id ~ pattern OR metadata_json ~ pattern);
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('searchEvents', changed);
 
   UPDATE homes_access_events SET
     actor_id = CASE WHEN actor_id ~ pattern THEN marker ELSE actor_id END,
-    trace_id = homes_privacy_redact_text(trace_id, digits), metadata_json = homes_privacy_redact_text(metadata_json, digits)
+    trace_id = CASE WHEN trace_id ~ pattern THEN '[erased]' ELSE trace_id END,
+    metadata_json = CASE WHEN metadata_json ~ pattern THEN stub ELSE metadata_json END
   WHERE tenant_id = p_tenant AND participant_id = p_participant
     AND (actor_id ~ pattern OR trace_id ~ pattern OR metadata_json ~ pattern);
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('accessEvents', changed);
 
   UPDATE homes_journey_events SET
     actor_id = CASE WHEN actor_id ~ pattern THEN marker ELSE actor_id END,
-    metadata_json = homes_privacy_redact_text(metadata_json, digits)
+    metadata_json = CASE WHEN metadata_json ~ pattern THEN stub ELSE metadata_json END
   WHERE tenant_id = p_tenant AND participant_id = p_participant AND (actor_id ~ pattern OR metadata_json ~ pattern);
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('journeyEvents', changed);
 
-  UPDATE homes_connection_events SET
-    actor_id = CASE WHEN actor_id ~ pattern THEN marker ELSE actor_id END,
-    trace_id = homes_privacy_redact_text(trace_id, digits), metadata_json = homes_privacy_redact_text(metadata_json, digits)
-  WHERE tenant_id = p_tenant AND (actor_id ~ pattern OR trace_id ~ pattern OR metadata_json ~ pattern)
-    AND homes_privacy_connection_subject_owned(p_tenant, p_participant, subject_type, subject_id);
+  -- Connection subjects are found through their indexed participant columns first.
+  WITH owned(subject_type, subject_id) AS (
+    SELECT 'match', id FROM homes_matches WHERE tenant_id = p_tenant AND seeker_participant_id = p_participant
+    UNION SELECT 'match', id FROM homes_matches WHERE tenant_id = p_tenant AND lister_participant_id = p_participant
+    UNION SELECT 'alert', id FROM homes_match_alerts WHERE tenant_id = p_tenant AND recipient_participant_id = p_participant
+    UNION SELECT 'interest', id FROM homes_interests WHERE tenant_id = p_tenant AND seeker_participant_id = p_participant
+    UNION SELECT 'consent', id FROM homes_introduction_consents WHERE tenant_id = p_tenant AND participant_id = p_participant
+    UNION SELECT 'introduction', id FROM homes_introductions WHERE tenant_id = p_tenant AND seeker_participant_id = p_participant
+    UNION SELECT 'introduction', id FROM homes_introductions WHERE tenant_id = p_tenant AND lister_participant_id = p_participant
+  )
+  UPDATE homes_connection_events event SET
+    actor_id = CASE WHEN event.actor_id ~ pattern THEN marker ELSE event.actor_id END,
+    trace_id = CASE WHEN event.trace_id ~ pattern THEN '[erased]' ELSE event.trace_id END,
+    metadata_json = CASE WHEN event.metadata_json ~ pattern THEN stub ELSE event.metadata_json END
+  FROM owned
+  WHERE event.tenant_id = p_tenant AND event.subject_type = owned.subject_type AND event.subject_id = owned.subject_id
+    AND (event.actor_id ~ pattern OR event.trace_id ~ pattern OR event.metadata_json ~ pattern);
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('connectionEvents', changed);
 
+  -- Offer text the participant wrote as an inspection agent.
   UPDATE homes_inspection_offers SET
-    includes = homes_privacy_redact_text(includes, digits),
-    expense_description = homes_privacy_redact_text(expense_description, digits),
-    refund_terms = homes_privacy_redact_text(refund_terms, digits)
-  WHERE tenant_id = p_tenant AND (includes ~ pattern OR expense_description ~ pattern OR refund_terms ~ pattern)
-    AND agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = p_tenant AND participant_id = p_participant);
+    includes = CASE WHEN includes IS NULL OR includes = '' THEN includes ELSE '[erased]' END,
+    expense_description = CASE WHEN expense_description IS NULL OR expense_description = '' THEN expense_description ELSE '[erased]' END,
+    refund_terms = CASE WHEN refund_terms IS NULL OR refund_terms = '' THEN refund_terms ELSE '[erased]' END
+  WHERE tenant_id = p_tenant
+    AND agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = p_tenant AND participant_id = p_participant)
+    AND (COALESCE(includes, '') NOT IN ('', '[erased]') OR COALESCE(expense_description, '') NOT IN ('', '[erased]')
+      OR COALESCE(refund_terms, '') NOT IN ('', '[erased]'));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('inspectionOffers', changed);
 
-  -- Replayed results of the participant's inspection actions (name, experience, reports, bank,
-  -- access and preference results) become a stub; the key and payload hash stay.
-  UPDATE homes_inspection_mutation_results SET result_json = '{"privacyErased":true}'
-  WHERE tenant_id = p_tenant AND actor_id = p_participant AND result_json IS DISTINCT FROM '{"privacyErased":true}';
+  -- Replayed results of the participant's own inspection actions, and any staff or counterparty
+  -- result that names the participant, become the stub; the key and payload hash stay.
+  UPDATE homes_inspection_mutation_results SET result_json = stub
+  WHERE tenant_id = p_tenant AND result_json IS DISTINCT FROM stub
+    AND (actor_id = p_participant OR homes_privacy_mentions(result_json, pattern, subjects));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('inspectionMutationResults', changed);
+
+  -- Staff actions on the participant's subjects, or whose metadata names it: metadata becomes the stub.
+  UPDATE homes_staff_action_events SET metadata_json = stub
+  WHERE tenant_id = p_tenant AND metadata_json IS DISTINCT FROM stub
+    AND (subject_id = ANY(subjects) OR homes_privacy_mentions(metadata_json, pattern, subjects));
+  GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('staffActionEvents', changed);
 
   PERFORM set_config('neo.homes_erasure_scope', '', true);
   RETURN counts;
 END;
 $$;
 REVOKE ALL ON FUNCTION homes_privacy_redact_participant_history(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+
+-- Erasure finds a participant's rows through these owner columns before it looks at any text,
+-- so its cost follows the participant's own rows, not the size of the tenant.
+CREATE INDEX idx_homes_erasure_ratings_requester ON homes_inspection_agent_ratings(tenant_id, requester_participant_id);
+CREATE INDEX idx_homes_erasure_bookings_listing ON homes_inspection_bookings(tenant_id, listing_id);
+CREATE INDEX idx_homes_erasure_evidence_creator ON homes_inspection_evidence(tenant_id, created_by_participant_id);
+CREATE INDEX idx_homes_erasure_evidence_listing ON homes_inspection_evidence(tenant_id, listing_id);
+CREATE INDEX idx_homes_erasure_reports_agent ON homes_inspection_reports(tenant_id, agent_participant_id);
+CREATE INDEX idx_homes_erasure_reports_request ON homes_inspection_reports(tenant_id, request_id);
+CREATE INDEX idx_homes_erasure_reports_listing ON homes_inspection_reports(tenant_id, listing_id);
+CREATE INDEX idx_homes_erasure_offers_agent ON homes_inspection_offers(tenant_id, agent_id);
+CREATE INDEX idx_homes_erasure_fees_owner ON homes_listing_fees(tenant_id, owner_participant_id);
+CREATE INDEX idx_homes_erasure_media_owner ON homes_listing_media(tenant_id, owner_participant_id);
+CREATE INDEX idx_homes_erasure_listing_reports_reporter ON homes_listing_reports(tenant_id, reporter_participant_id);
+CREATE INDEX idx_homes_erasure_tasks_match ON homes_operations_tasks(tenant_id, match_id);
+CREATE INDEX idx_homes_erasure_cost_reviews_owner ON homes_rental_cost_reviews(tenant_id, owner_participant_id);
+CREATE INDEX idx_homes_erasure_self_visits_participant ON homes_self_visits(tenant_id, participant_id);
+CREATE INDEX idx_homes_erasure_self_visits_match ON homes_self_visits(tenant_id, match_id);
+CREATE INDEX idx_homes_erasure_shortlist_match ON homes_shortlist(tenant_id, match_id);
+CREATE INDEX idx_homes_erasure_verification_report ON homes_verification_reviews(tenant_id, inspection_report_id);
+CREATE INDEX idx_homes_erasure_matches_seeker ON homes_matches(tenant_id, seeker_participant_id);
+CREATE INDEX idx_homes_erasure_matches_lister ON homes_matches(tenant_id, lister_participant_id);
+CREATE INDEX idx_homes_erasure_listing_events_owner ON homes_listing_events(tenant_id, owner_participant_id);
+CREATE INDEX idx_homes_erasure_search_events_participant ON homes_search_events(tenant_id, participant_id);
+CREATE INDEX idx_homes_erasure_access_events_participant ON homes_access_events(tenant_id, participant_id);
+CREATE INDEX idx_homes_erasure_journey_events_participant ON homes_journey_events(tenant_id, participant_id);
 
 -- PostgreSQL searches pg_temp first for relations unless it is named, and resolves unqualified
 -- functions through the caller's search_path. Pin the functions that read or write tables, and
@@ -405,6 +475,7 @@ DECLARE routine TEXT;
 BEGIN
   FOREACH routine IN ARRAY ARRAY[
     'homes_privacy_connection_subject_owned(TEXT, TEXT, TEXT, TEXT)',
+    'homes_privacy_subject_ids(TEXT, TEXT, TEXT)',
     'homes_privacy_erasure_update_allowed(TEXT, JSONB, JSONB)',
     'homes_privacy_redact_participant_history(TEXT, TEXT, TEXT, TEXT)',
     'reject_homes_listing_event_mutation()',
@@ -413,7 +484,8 @@ BEGIN
     'reject_homes_access_event_mutation()',
     'reject_homes_journey_event_mutation()',
     'protect_homes_inspection_offer()',
-    'reject_homes_inspection_event_mutation()'
+    'reject_homes_inspection_event_mutation()',
+    'reject_homes_staff_action_event_mutation()'
   ] LOOP
     EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', routine, current_schema());
   END LOOP;

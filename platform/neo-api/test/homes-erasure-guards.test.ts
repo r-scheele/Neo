@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { guardDurableWorkerPass } from "../src/entry/dev-server";
+import { once } from "node:events";
+import { createAppServer, guardDurableWorkerPass } from "../src/entry/dev-server";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
@@ -14,6 +15,7 @@ import { claimNextInboxEvent, completeInboxEvent, enqueueOutboxCommand, failInbo
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
+import type { RuntimeEnv } from "../src/shared/env";
 import type { UploadStorage } from "../src/shared/uploads";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -113,6 +115,52 @@ test("a payment whose paid write lands after erasure committed goes to refund re
     assert.equal(reviews.length, 1);
     assert.equal(JSON.parse(reviews[0]!.after_snapshot).reason, "paid_during_privacy_erasure");
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'homes_access.checkout_paid' AND entity_id = $1", [seeded.checkout.id]))?.count), 0);
+  } finally {
+    await peer?.close();
+    await db.close();
+  }
+});
+
+test("a confirmation for a checkout that had already failed, racing an erasure that leaves it alone, goes to refund review", async () => {
+  // Erasure closes only open and paid checkouts. One that failed before it keeps its failure, so the
+  // paid write is stopped by the erased owner alone when a late confirmation passes the owner check first.
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema });
+  let peer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const seeded = await seedCheckout(db, "+2348000074004", "failed-race");
+    assert.equal((await seeded.webhook(db, "failed-first", "payment_failed")).checkout.failureCode, "provider_failed");
+    const authority = await homesErasureAuthority(db, TENANT, seeded.participantId);
+    let erasure = "not run";
+    const wrapped = new Proxy(db, {
+      get(target, property) {
+        if (property === "transaction") return (callback: (transaction: AppDatabase) => Promise<unknown>) => target.transaction((transaction) => callback(new Proxy(transaction, {
+          get(inner, name) {
+            if (name === "execute") return async (sql: string, params?: unknown[]) => {
+              if (/INSERT INTO homes_access_payment_evidence/.test(sql) && erasure === "not run") {
+                erasure = "running";
+                erasure = await deleteHomesParticipantData(peer!, { tenantId: TENANT, participantId: seeded.participantId, actorId: "privacy-fulfilment", sourceEventId: "erase-failed-race", traceId: "erase-failed-race", authority })
+                  .then(() => "committed", (error: Error) => `failed: ${error.message}`);
+              }
+              return inner.execute(sql, params as never);
+            };
+            const value = Reflect.get(inner, name);
+            return typeof value === "function" ? value.bind(inner) : value;
+          },
+        })));
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const result = await seeded.webhook(wrapped, "late-pay", "payment_confirmed");
+    assert.equal(erasure, "committed");
+    assert.deepEqual([result.checkout.status, result.checkout.failureCode], ["failed", "refund_review"]);
+    const row = await checkoutRow(db, seeded.checkout.id);
+    assert.deepEqual([row?.status, row?.failure_code, row?.grant_id, row?.paid_at], ["failed", "refund_review", null, null]);
+    const reviews = await refundReviews(db, seeded.checkout.id);
+    assert.deepEqual(reviews.map((review) => JSON.parse(review.after_snapshot).reason), ["paid_during_privacy_erasure"]);
   } finally {
     await peer?.close();
     await db.close();
@@ -240,6 +288,157 @@ test("the runtime inbox handler never dispatches a claimed message that erasure 
   } finally { await db.close(); }
 });
 
+function runtimeHandlers(db: AppDatabase, mode: "direct" | "outbox", sent: WhatsAppOutboundMessage[]) {
+  const storage: UploadStorage = { async get() { throw new Error("none"); }, async put() {}, async remove() {} };
+  const provider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) { sent.push(message); return { providerMessageId: `wamid.s${sent.length}`, rawPayload: {} }; } };
+  return createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: mode, paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesSupplyEnabled: true,
+    homesDemandEnabled: true, homesMatchingEnabled: true, appUrl: "http://127.0.0.1:3290", uploadStorage: storage } as never);
+}
+
+// A route bound to the tenant provisions canonical identity; a bare route keeps the participant domain-only.
+const homesInbound = (db: AppDatabase, phone: string, id: string, body: string, route: "canonical" | "domain-only" = "domain-only") => receiveInboxEvent(db, { tenantId: TENANT, domain: "homes",
+  eventContractVersion: "neo-homes-provider-events-v1", provider: "mock", eventType: "whatsapp_message", providerEventId: id, conversationKey: `${ROUTE}:${phone}`, traceId: id,
+  payload: { eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {},
+    channelRoute: route === "canonical" ? { routeId: ROUTE, domain: "homes", tenantId: TENANT } : { routeId: ROUTE, domain: "homes" } } } as never);
+
+for (const [mode, route] of [["direct", "canonical"], ["outbox", "domain-only"]] as const) test(`a turn whose message is erased just after the runtime's check creates no participant and sends nothing [${mode}, ${route}]`, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const phone = mode === "direct" ? "+2348000074041" : "+2348000074042";
+    const sent: WhatsAppOutboundMessage[] = [];
+    let participantId = "";
+    let erasure = "not armed";
+    // Erasure commits right after the runtime handler's own look at the inbox row, before the turn resolves identity.
+    const racing = new Proxy(db, { get(target, property) {
+      if (property === "queryOne") return async (sql: string, params?: unknown[]) => {
+        const result = await target.queryOne(sql, params as never);
+        if (erasure === "armed" && /SELECT privacy_erased_at FROM inbox_events/.test(sql)) {
+          erasure = "running";
+          erasure = await erase(db, db, participantId, `turn-${mode}`).then(() => "committed", (error: Error) => `failed: ${error.message}`);
+        }
+        return result;
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const handlers = runtimeHandlers(racing, mode, sent);
+    const first = await homesInbound(db, phone, `wamid.turn-first-${mode}`, "Hi, I want to rent a flat", route);
+    await handlers.inbox((await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }))!);
+    await completeInboxEvent(db, first.event.id, {});
+    participantId = (await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]))!.id;
+    const sendsBefore = sent.length;
+    await homesInbound(db, phone, `wamid.turn-second-${mode}`, `Hi, I want to rent a flat in Yaba, call me on ${phone}`, route);
+    const claimed = (await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }))!;
+    erasure = "armed";
+    assert.deepEqual(await handlers.inbox(claimed), { outcome: "privacy_erased" });
+    assert.equal(erasure, "committed");
+    assert.equal(sent.length, sendsBefore, "the erased message was answered");
+    assert.deepEqual(await db.query("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]), [], "the erased message enrolled the number again");
+    assert.deepEqual(await db.query("SELECT id FROM outbox_commands WHERE domain = 'homes' AND privacy_erased_at IS NULL AND aggregate_id = $1", [`${ROUTE}:${phone}`]), [], "a reply was queued");
+    assert.equal((await completeInboxEvent(db, claimed.id, {})).status, "dead_letter");
+  } finally { await db.close(); }
+});
+
+// The first two turns write to rows erasure holds; the last one only reads, so only the canonical
+// participant lock around its reply makes it wait for erasure.
+for (const [body, phone] of [["My budget is 2 million, call me on +2348000074043", "+2348000074043"], ["Hi, I want to rent a flat, call me on +2348000074044", "+2348000074044"],
+  ["homes:search:keep", "+2348000074045"]] as const) test(`a turn running while erasure is in flight waits for it and then sends nothing [${body.split(",")[0]}]`, async () => {
+  // Three sessions: the worker, an erasure held open by a gate after it marks the participant erased,
+  // and the gate's holder. The turn starts while erasure holds its locks; the gate opens once both wait.
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema });
+  let eraser: AppDatabase | undefined;
+  let gate: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    eraser = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    gate = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const sent: WhatsAppOutboundMessage[] = [];
+    const handlers = runtimeHandlers(db, "direct", sent);
+    const first = await homesInbound(db, phone, "wamid.inflight-first", "Hi, I want to rent a flat");
+    await handlers.inbox((await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }))!);
+    await completeInboxEvent(db, first.event.id, {});
+    const participantId = (await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]))!.id;
+    const authority = await homesErasureAuthority(db, TENANT, participantId);
+    await db.execute("CREATE FUNCTION erasure_gate() RETURNS TRIGGER AS $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('erasure-gate')); RETURN NEW; END; $$ LANGUAGE plpgsql");
+    await db.execute("CREATE TRIGGER erasure_gate AFTER UPDATE ON homes_participants FOR EACH ROW WHEN (NEW.erased_at IS NOT NULL AND OLD.erased_at IS NULL) EXECUTE FUNCTION erasure_gate()");
+    await homesInbound(db, phone, "wamid.inflight-second", body);
+    const claimed = (await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }))!;
+    const sendsBefore = sent.length;
+    const waiting = async (count: number) => {
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        const row = await gate!.queryOne<{ count: number }>(
+          "SELECT COUNT(*)::int AS count FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()");
+        if (Number(row?.count) >= count) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`fewer than ${count} sessions waited`);
+    };
+    let erasure: Promise<string> | undefined;
+    let turn: Promise<unknown> | undefined;
+    await gate.withAdvisoryLock("erasure-gate", async () => {
+      erasure = deleteHomesParticipantData(eraser!, { tenantId: TENANT, participantId, actorId: "privacy-fulfilment", sourceEventId: "erase-inflight", traceId: "erase-inflight", authority })
+        .then(() => "committed", (error: Error) => `failed: ${error.message}`);
+      await waiting(1);
+      turn = handlers.inbox(claimed).catch((error: Error) => `threw: ${error.message}`);
+      await waiting(2);
+    });
+    assert.equal(await erasure, "committed");
+    assert.deepEqual(await turn, { outcome: "privacy_erased" });
+    assert.equal(sent.length, sendsBefore, "the erased number was answered after erasure committed");
+    assert.deepEqual(await db.query("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]), []);
+  } finally {
+    await gate?.close();
+    await eraser?.close();
+    await db.close();
+  }
+});
+
+test("the app's worker loop contains a pass that throws and keeps processing", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  let thrown = 0;
+  // The first inbox claim the loop makes fails once, as a dropped connection would. The claim runs in
+  // a transaction, so the failure is raised there, outside every per-event and per-sweep catch.
+  const failOnce = (database: AppDatabase): AppDatabase => new Proxy(database, { get(target, property) {
+    if (property === "query" || property === "queryOne" || property === "execute") return async (sql: string, params?: unknown[]) => {
+      if (thrown === 0 && /FROM inbox_events event\b/.test(sql)) { thrown += 1; throw Object.assign(new Error("claim for +2348000074051 failed"), { code: "ECONNRESET" }); }
+      return (target[property] as (sql: string, params?: unknown[]) => Promise<unknown>).call(target, sql, params);
+    };
+    if (property === "transaction") return async (action: (transaction: AppDatabase) => Promise<unknown>, options?: { requireTopLevel?: boolean }) =>
+      await target.transaction(async (transaction) => await action(failOnce(transaction)), options);
+    const value = Reflect.get(target, property);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const failing = failOnce(db);
+  const env: RuntimeEnv = { APP_ENV: "test", APP_URL: "http://127.0.0.1:3291", RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+    MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, AUTH_SESSION_SECRET: "worker-guard-secret" } as RuntimeEnv;
+  const server = createAppServer({ db: failing, env });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const status = await receiveInboxEvent(db, { tenantId: TENANT, domain: "homes", eventContractVersion: "neo-homes-provider-events-v1", provider: "mock", eventType: "whatsapp_status",
+      providerEventId: "wamid.status-guard", conversationKey: `${ROUTE}:+2348000074051`, traceId: "status-guard", payload: { providerMessageId: "wamid.status-guard", status: "delivered" } } as never);
+    let row: { status: string } | undefined;
+    for (let attempt = 0; attempt < 600 && row?.status !== "completed"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      row = await db.queryOne<{ status: string }>("SELECT status FROM inbox_events WHERE id = $1", [status.event.id]);
+    }
+    assert.equal(thrown, 1, "the failing pass ran");
+    assert.equal(row?.status, "completed", "a later pass processed the queue");
+    assert.deepEqual(rejections, [], "a failed pass escaped the worker loop");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.off("unhandledRejection", onRejection);
+    await db.close();
+  }
+});
+
 test("a failed worker pass is contained and logs only the error name and a stable code", async () => {
   const lines: Array<[string, { error: string; code: string }]> = [];
   const log = (message: string, fields: { error: string; code: string }) => { lines.push([message, fields]); };
@@ -280,10 +479,11 @@ test("trigger functions ignore an allowance planted earlier on the search path",
     // Every Homes trigger and privacy routine resolves names in the migration schema only.
     const unpinned = await db.query<{ proname: string }>(
       `SELECT proname FROM pg_proc WHERE pronamespace = current_schema()::regnamespace
-         AND (proname LIKE 'reject_homes_%' OR proname IN ('protect_homes_inspection_offer', 'homes_privacy_erasure_update_allowed', 'homes_privacy_redact_participant_history', 'homes_privacy_connection_subject_owned'))
+         AND (proname LIKE 'reject_homes_%' OR proname IN ('protect_homes_inspection_offer', 'homes_privacy_erasure_update_allowed', 'homes_privacy_redact_participant_history',
+           'homes_privacy_connection_subject_owned', 'homes_privacy_subject_ids'))
          AND NOT (COALESCE(proconfig, '{}') @> ARRAY[format('search_path=%s, pg_temp', current_schema())])`,
     );
-    assert.deepEqual(unpinned.map((row) => row.proname).filter((name) => /^reject_homes_(listing|search|connection|access|journey|inspection)_event_mutation$|^protect_homes_inspection_offer$|^homes_privacy_/.test(name)), []);
+    assert.deepEqual(unpinned.map((row) => row.proname).filter((name) => /^reject_homes_(listing|search|connection|access|journey|inspection|staff_action)_event_mutation$|^protect_homes_inspection_offer$|^homes_privacy_/.test(name)), []);
   } finally {
     await db.execute(`DROP SCHEMA IF EXISTS ${evil} CASCADE`).catch(() => undefined);
     await db.close();

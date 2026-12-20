@@ -308,10 +308,13 @@ test("participant erasure classifies every text and JSON column of every Homes a
          AND (left(relname, 6) = 'homes_' OR relname = ANY($1::text[])) ORDER BY relname`,
       [[...PARTICIPANT_ERASURE_SHARED_TABLES]],
     )).map(({ name }) => name);
-    // Every column that can hold text: a new free-text or JSON column must be classified before it ships.
+    // Every column that can hold text: only numbers, booleans and times may stay unclassified, so a
+    // new text, JSON, array, citext or other user-defined column must be classified before it ships.
     const textColumnsOf = async (table: string) => (await db.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1
-         AND data_type IN ('text', 'character varying', 'character', 'json', 'jsonb') ORDER BY column_name`,
+         AND data_type NOT IN ('smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision', 'boolean', 'date',
+           'timestamp without time zone', 'timestamp with time zone', 'time without time zone', 'time with time zone', 'interval')
+         ORDER BY column_name`,
       [table],
     )).map(({ column_name }) => column_name);
     const homesTables = await tables();
@@ -331,10 +334,12 @@ test("participant erasure classifies every text and JSON column of every Homes a
       assert.deepEqual(participantErasureColumnGaps({ table, participantErasure: columns }, await textColumnsOf(table)), [], `${table} has unclassified or doubly classified text columns`);
       const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
       if (redacted.length === 0) continue;
-      assert.ok(columns.owner, `${table} redacts columns but has no owner condition`);
-      // The owner condition is valid SQL scoped by tenant and participant.
-      assert.match(columns.owner!, /\$2/, `${table} owner condition must name the participant`);
-      await db.queryOne(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = $1 AND (${columns.owner})`, ["tenant", "participant"]);
+      assert.ok(columns.owner?.length, `${table} redacts columns but has no owner condition`);
+      // Each owner and party condition is valid SQL scoped by tenant and participant.
+      for (const condition of [...columns.owner!, ...(columns.party ?? [])]) {
+        assert.match(condition, /\$2/, `${table} condition must name the participant`);
+        await db.queryOne(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = $1 AND (${condition})`, ["tenant", "participant"]);
+      }
       assert.ok(!guarded.has(table), `${table} refuses UPDATE in a trigger; erase it in a dedicated step`);
       for (const column of [...(columns.redact ?? []), ...(columns.redactJson ?? [])]) {
         const collides = unique.some((index) => index.table_name === table && new RegExp(`[(, ]${column}[,)]`).test(index.definition));
@@ -348,6 +353,8 @@ test("participant erasure classifies every text and JSON column of every Homes a
     assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["private_note"]);
     await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN extra_json JSONB");
     assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["extra_json", "private_note"]);
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN aliases TEXT[], ADD COLUMN contact UUID, ADD COLUMN amount NUMERIC, ADD COLUMN seen_at TIMESTAMPTZ");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["aliases", "contact", "extra_json", "private_note"]);
     await db.execute('CREATE TABLE "homes_unclassified" (id TEXT PRIMARY KEY, note TEXT)');
     const expanded = await tables();
     assert.throws(() => assertParticipantErasureClassificationCovers(expanded), /Missing: homes_unclassified/);
@@ -355,6 +362,60 @@ test("participant erasure classifies every text and JSON column of every Homes a
   } finally {
     await db.close();
   }
+});
+
+test("participant erasure labels other than redaction stay exactly as reviewed", () => {
+  // The ratchet proves every column is listed once, not that its label is honest. These are the
+  // reviewed lists: moving a column out of erasedByStep or deferred into structured, or calling
+  // participant text not personal, changes them and fails here until it is reviewed again.
+  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
+    (entry.participantErasure[kind] ?? []).length > 0 ? [[entry.table, [...entry.participantErasure[kind]!].sort().join(" ")]] : []));
+  assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome reason trace_id" });
+  assert.deepEqual(labels("notPersonal"), {
+      homes_access_offer_prices: "summary title",
+      homes_access_products: "benefits_json",
+      homes_listing_relationships: "label",
+      homes_mover_rewards: "disclosure_json",
+      homes_privacy_requests: "acknowledgement deleted_summary retained_records",
+      homes_rental_fee_types: "aliases_json default_payment_stage display_name payment_stages_json percentage_bases_json short_name",
+      homes_report_reasons: "evidence_kinds guidance label",
+      homes_reward_policies: "cancellation_rule dispute_rule eligibility_milestone fraud_review_rules payout_eligibility_rule reversal_rule",
+    });
+  assert.deepEqual(labels("erasedByStep"), {
+      audit_logs: "after_snapshot before_snapshot ip_address",
+      homes_access_checkouts: "provider_checkout_url",
+      homes_access_events: "actor_id metadata_json trace_id",
+      homes_access_payment_evidence: "evidence_json",
+      homes_approved_testers: "note phone_number revoke_reason",
+      homes_connection_events: "actor_id metadata_json trace_id",
+      homes_identity_checks: "evidence_reference review_note",
+      homes_inspection_agents: "display_name",
+      homes_inspection_applications: "display_name experience review_reference",
+      homes_inspection_arrangements: "access_note",
+      homes_inspection_mutation_results: "result_json",
+      homes_inspection_offers: "expense_description includes refund_terms",
+      homes_inspection_payment_destinations: "account_last4 account_name account_number_encrypted bank_code bank_name",
+      homes_inspection_provider_preferences: "areas_json",
+      homes_journey_events: "actor_id metadata_json",
+      homes_listing_events: "actor_id metadata_json trace_id",
+      homes_listings: "conversation_identity",
+      homes_match_alerts: "conversation_identity",
+      homes_mobile_auth_challenges: "canonical_phone",
+      homes_mobile_device_tokens: "push_token",
+      homes_mobile_notifications: "body deep_link last_error payload_json title",
+      homes_mobile_session_events: "actor_id metadata_json",
+      homes_mobile_sessions: "canonical_phone device_label",
+      homes_participants: "canonical_phone",
+      homes_rental_cost_drafts: "input_json",
+      homes_search_events: "actor_id metadata_json trace_id",
+      homes_search_subscriptions: "apartment_type area_label conversation_identity hard_requirements preferences",
+      homes_staff_action_events: "metadata_json",
+      homes_workplaces: "label location_source",
+      inbox_events: "conversation_key error_message payload_json result_json trace_id",
+      outbox_aggregate_sequences: "aggregate_id",
+      outbox_commands: "aggregate_id canonical_payload_json error_message provider_reference response_json trace_id",
+      platform_pending_confirmations: "actor_id canonical_payload_json confirmation_event_id displayed_summary idempotency_key result_json session_id",
+    });
 });
 
 test("the identity proof purge enforces the registry retention windows", async () => {

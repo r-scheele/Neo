@@ -504,6 +504,9 @@ test("launch controls default to production safe and every tester change is audi
       traceId: "homes-staff:tester",
     });
     assert.equal(tester.status, "active");
+    // Staff history names the tester entry, not its number: erasure clears the number on the entry.
+    assert.deepEqual(await db.query("SELECT subject_id, metadata_json FROM homes_staff_action_events WHERE action_type = 'add_approved_tester'"),
+      [{ subject_id: tester.id, metadata_json: JSON.stringify({ testerVersion: 1 }) }]);
     const withTester = await readLaunchControls(db, opsActor);
     assert.equal(withTester.activeTesterCount, 1);
     assert.equal(withTester.approvedTesters.length, 1);

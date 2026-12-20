@@ -3,7 +3,7 @@ import { basename, extname } from "node:path";
 
 import type { AppDatabase } from "../shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
-import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../shared/identity";
+import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
 import {
   cancelDomainConfirmation,
   claimDomainConfirmation,
@@ -150,10 +150,13 @@ const HOMES_LISTING_CONFIRMATIONS = defineDomainConfirmationRegistration<"homes"
  * through the canonical resolver, which creates or links the canonical user under the
  * identity lock. Excluded claims (alias conflicts, suspended or erased owners) and
  * tenants outside the first-party set stay domain-only and never create a user.
+ * A WhatsApp turn passes its inbox event as inboundEventId: a domain-only participant is then
+ * found or created under the canonical participant lock erasure takes, after a look at that
+ * event, so a message erased mid-turn never enrols its number again.
  */
 export async function getOrCreateHomesParticipant(
   db: AppDatabase,
-  input: { tenantId: string; phoneNumber: string; now?: string; canonical?: CanonicalParticipantContext },
+  input: { tenantId: string; phoneNumber: string; now?: string; canonical?: CanonicalParticipantContext; inboundEventId?: string },
 ): Promise<HomesParticipant> {
   const tenantId = required(input.tenantId, "Homes tenant");
   const canonicalPhone = normalizeNigerianWhatsAppPhone(input.phoneNumber);
@@ -166,12 +169,24 @@ export async function getOrCreateHomesParticipant(
       if (linked) return mapParticipant(linked);
     }
   }
+  const inboundEventId = input.inboundEventId;
+  if (inboundEventId && canonicalParticipantPhoneKeyOf(canonicalPhone)) {
+    return await withCanonicalParticipantLock(db, canonicalPhone, async (transaction) => {
+      await assertInboundEventNotErased(transaction, inboundEventId);
+      return await findOrInsertHomesParticipant(transaction, tenantId, canonicalPhone, input.now);
+    });
+  }
+  if (inboundEventId) await assertInboundEventNotErased(db, inboundEventId);
+  return await findOrInsertHomesParticipant(db, tenantId, canonicalPhone, input.now);
+}
+
+async function findOrInsertHomesParticipant(db: AppDatabase, tenantId: string, canonicalPhone: string, at?: string): Promise<HomesParticipant> {
   const existing = await db.queryOne<ParticipantRow>(
     "SELECT * FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
     [tenantId, canonicalPhone],
   );
   if (existing) return mapParticipant(existing);
-  const now = input.now ?? new Date().toISOString();
+  const now = at ?? new Date().toISOString();
   try {
     await db.execute(
       `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at)
@@ -201,6 +216,7 @@ export async function createOrResumeHomesListingDraft(
     traceId: string;
     now?: string;
     canonical?: CanonicalParticipantContext;
+    inboundEventId?: string;
   },
 ): Promise<{ participant: HomesParticipant; listing: HomesListing; created: boolean }> {
   const participant = await getOrCreateHomesParticipant(db, input);
