@@ -7,6 +7,7 @@ const noon = "2026-07-16T11:00:00.000Z"; // 12:00 in Lagos
 test("greeting style mirrors how the customer opened", () => {
   assert.deepEqual(greetingStyle("Good evening, Neo", noon), { opener: "Good evening!", pidgin: false });
   assert.deepEqual(greetingStyle("morning", noon), { opener: "Morning!", pidgin: false });
+  assert.deepEqual(greetingStyle("Good night ma", noon), { opener: "Good night!", pidgin: false });
   assert.deepEqual(greetingStyle("Heyyyyyy", noon), { opener: "Heyyy!", pidgin: false });
   assert.deepEqual(greetingStyle("helo", noon), { opener: "Hello!", pidgin: false });
   assert.deepEqual(greetingStyle("How you dey?", noon), { opener: "How far!", pidgin: true });
@@ -31,6 +32,7 @@ test("greeting text is normalised the way phones type it", () => {
   assert.equal(normalizeGreetingText("Hello ❤️🙏🏾!"), "Hello!");
   // An item emoji may be the request itself, so it is kept and the message stays off the greeting path.
   assert.equal(normalizeGreetingText("Hi 👟"), "Hi 👟");
+  assert.equal(normalizeGreetingText("Hi 😊 good morning"), "Hi good morning");
 });
 
 test("greeting normalisation stays linear on long hostile input", () => {
@@ -47,7 +49,9 @@ test("unusable model text is rejected", () => {
   assert.equal(acceptableGreeting("Hey there 😊"), "Hey there 😊");
   for (const value of ["", "   ", 42, undefined, "a".repeat(241), "One\nTwo\nThree", "Pay ₦5000 now", "Visit www.example.com", "**Hi**", "<b>Hi</b>",
     "Hey! Visit neo.ng to shop.", "Message me at wa.me/neo", "~Free delivery~ today!", "Hey there!\r\nHow far?", "I can get you a great discount today.", "Big sale this week!",
-    "Hi\u2028there", "Hello \u202Eneo", "Welcome! Want to buy or sell something?", "Hello, I can help you order food"]) {
+    "Hi\u2028there", "Hello \u202Eneo", "Welcome! Want to buy or sell something?", "Hello, I can help you order food",
+    "Hi\u0085there", "Hi\u200Bthere", "Hi \u061Cthere", "Hi ١٢٣", "What have you bought lately?", "Visit our store!", "Hello sellers!",
+    `Hello! ${"a".repeat(160)}`]) {
     assert.equal(acceptableGreeting(value), undefined, String(value));
   }
 });

@@ -4,7 +4,8 @@ import { createOpenAiJsonPlannerTransport } from "./whatsapp-provider";
 export const GREETING_PROMPT_VERSION = "neo-greeting-prompt-v1" as const;
 
 const GREETING_REQUEST_TIMEOUT_MS = 5_000;
-const GREETING_MAX_LENGTH = 240;
+// Short enough that a greeting line plus a checkpoint stays well inside WhatsApp's 1024-character interactive body.
+const GREETING_MAX_LENGTH = 160;
 
 export type GreetingContext = {
   /** The customer's greeting, already confirmed to be a pure greeting. */
@@ -45,29 +46,27 @@ export async function composeGreetingReply(writer: GreetingWriter | undefined, i
 
 /** Rejects model output that is empty, too long, multi-paragraph, or contains links, domains, markup, numbers (prices, phone numbers, times) or offers Neo did not verify. */
 export function acceptableGreeting(value: unknown): string | undefined {
-  if (typeof value !== "string" || /[\r\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(value)) return undefined;
+  // Control and format characters (CR, NEL, zero-width, bidi overrides, line separators) are never needed in a greeting.
+  if (typeof value !== "string" || /[\p{Cf}\u2028\u2029]|(?!\n)\p{Cc}/u.test(value)) return undefined;
   const text = value.replace(/[ \t]+/g, " ").trim();
   if (!text || text.length > GREETING_MAX_LENGTH) return undefined;
   if (text.split("\n").length > 2) return undefined;
-  if (/https?:|www\.|\b[\w-]+\.(?:[a-z]{2,})\b|[<>`*_~[\]{}]|\d|[₦$€£%]/i.test(text)) return undefined;
-  if (/\b(?:free|discounts?|deals?|offers?|promo(?:tion)?s?|sales?|deliver(?:y|ies|ed)?|prices?|naira|cheap(?:est)?|guarantee[sd]?|buy(?:ing)?|sell(?:ing)?|shop(?:ping)?|orders?)\b/i.test(text)) return undefined;
+  if (/https?:|www\.|\b[\w-]+\.(?:[a-z]{2,})\b|[<>`*_~[\]{}]|\p{Nd}|[₦$€£%]/iu.test(text)) return undefined;
+  if (/\b(?:free|discounts?|deals?|offers?|promo(?:tion)?s?|sales?|deliver\w*|prices?|naira|cheap\w*|guarantee\w*|buy\w*|bought|sell\w*|sold|purchas\w*|shop\w*|stores?|orders?)\b/i.test(text)) return undefined;
   // Other text (a recap or checkpoint) may follow the greeting, so it must end as a sentence.
   return /[\p{L}\p{N}]$/u.test(text) ? `${text}.` : text;
 }
 
 /** Greeting gestures and faces that may trail a greeting. Any other emoji (👟, 📦) may carry a request, so it keeps the message away from the greeting path. */
 const GREETING_EMOJI = new Set(Array.from("👋🙏😊🙂☺❤😁🤗😀😃😄🥰😍✌🤝💯🔥😎"));
-const TRAILING_GREETING_NOISE = new Set([...GREETING_EMOJI, " ", "!", ".", "?", ",", "\uFE0F", "\u200D", ...Array.from("🏻🏼🏽🏾🏿")]);
+const GREETING_EMOJI_MODIFIERS = new Set(["\uFE0F", "\u200D", ...Array.from("🏻🏼🏽🏾🏿")]);
 
-/** Normalises how people type greetings on phones: smart apostrophes, repeated spaces and trailing greeting emoji. Linear time. */
+/** Normalises how people type greetings on phones: smart apostrophes, greeting emoji anywhere and repeated spaces. Linear time. */
 export function normalizeGreetingText(body: string): string {
-  const characters = Array.from(body.replace(/[’‘`]/g, "'").replace(/\s+/g, " ").trim());
-  let end = characters.length;
-  while (end > 0 && TRAILING_GREETING_NOISE.has(characters[end - 1]!)) end -= 1;
-  // Keep the punctuation that belongs to the words; only emoji are dropped.
-  const kept = characters.slice(0, end).join("");
-  const tail = characters.slice(end).filter((character) => /[!.?,]/.test(character)).join("");
-  return `${kept}${tail}`.trim();
+  const kept = Array.from(body.replace(/[’‘`]/g, "'"))
+    .map((character) => (GREETING_EMOJI.has(character) ? " " : GREETING_EMOJI_MODIFIERS.has(character) ? "" : character))
+    .join("");
+  return kept.replace(/\s+/g, " ").replace(/ ([!.?,])/g, "$1").trim();
 }
 
 type GreetingStyle = { opener: string; pidgin: boolean };
@@ -76,7 +75,7 @@ type GreetingStyle = { opener: string; pidgin: boolean };
 export function greetingStyle(body: string, now: string): GreetingStyle {
   const text = normalizeGreetingText(body).toLowerCase().replace(/[!.?,]+/g, " ").replace(/\s+/g, " ").trim();
   if (/\b(?:how\s+far|you\s+dey|how\s+body)\b/.test(text)) return { opener: "How far!", pidgin: true };
-  const dayPart = /\b(?:(good)\s+)?(morning|afternoon|evening|day)\b/.exec(text);
+  const dayPart = /\b(?:(good)\s+)?(morning|afternoon|evening|night|day)\b/.exec(text);
   if (dayPart) {
     const part = dayPart[2]!;
     return { opener: dayPart[1] || part === "day" ? `Good ${part}!` : `${capitalise(part)}!`, pidgin: false };

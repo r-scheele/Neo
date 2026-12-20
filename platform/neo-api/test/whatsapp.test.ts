@@ -1306,6 +1306,11 @@ test("natural greeting variants get a friendly reply that mirrors the customer's
     ["How body?", `How far! ${pidginIntro}`],
     ["Hi,", `Hi! ${intro}`],
     ["whats up", `Hey! All good here. ${intro}`],
+    ["Good morning ma", `Good morning! ${intro}`],
+    ["Hello boss", `Hello! ${intro}`],
+    ["Hi bro 👋🏾", `Hi! ${intro}`],
+    ["Good night", `Good night! ${intro}`],
+    ["Hi 😊 good morning", `Good morning! ${intro}`],
   ];
 
   for (const [index, [greeting, reply]] of greetings.entries()) {
@@ -1357,6 +1362,31 @@ test("a model-written greeting is used when valid and replaced by the mirrored r
       assert.equal(typeof telemetry?.modelLatencyMs, "number");
     });
   }
+});
+
+test("a model greeting written before the workflow changed is replaced and recorded as state_changed", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111113";
+    await ingestMockWhatsApp(db, "state-change-greeting-1", "Hello", phone);
+    const planner: ConversationPlanner = {
+      name: "greeting-writer",
+      plan() {
+        throw new Error("a pure greeting must not invoke the planner");
+      },
+      async greet(input) {
+        assert.equal(input.activeWorkflow, false);
+        // Another turn starts a checkout between the model call and the transaction.
+        await db.execute("UPDATE chat_sessions SET state = 'buyer_order_payment_pending', role_context = 'buyer' WHERE phone_number = $1", [phone]);
+        return "Hi again! What do you need today?";
+      },
+    };
+    const result = await ingestMockWhatsApp(db, "state-change-greeting-2", "Hi", phone, { conversationPlanner: planner });
+    assert.doesNotMatch(result.outboundMessage?.body ?? "", /What do you need today/);
+    assert.match(result.outboundMessage?.body ?? "", /^Hi! /);
+    const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
+    const telemetry = (JSON.parse(decision?.tool_results_json ?? "{}") as { greeting?: { source?: string; modelFailure?: string } }).greeting;
+    assert.deepEqual({ source: telemetry?.source, modelFailure: telemetry?.modelFailure }, { source: "fallback", modelFailure: "state_changed" });
+  });
 });
 
 test("a model greeting is reused only for the activity state it was written for", () => {

@@ -9341,10 +9341,12 @@ function isGeneralHelpRequest(body: string | undefined): boolean {
   ].some((pattern) => pattern.test(value));
 }
 
+// Forms of address people add to a greeting ("Good morning ma", "Hello boss").
+const GREETING_ADDRESS = "(?:[\\s,]+(?:o|there|neo|sir|ma|madam|ma'am|boss|bro|sis|dear|all|everyone|guys|fam|chief|oga))*";
 const GREETING_PART = [
-  "(?:hi+|hello+|helo+|hey+|yo+|greetings)(?:\\s+o)?(?:[\\s,]+(?:there|neo))*",
-  "(?:(?:good\\s+)?(?:morning|afternoon|evening)|good\\s+day)(?:\\s+o)?(?:[\\s,]+neo)?",
-  "(?:how\\s+(?:are\\s+(?:you|u)(?:\\s+doing)?|you\\s+dey|far|body)|how'?s\\s+it\\s+going|what'?s\\s+up|wass?up|sup)(?:[\\s,]+neo)?",
+  `(?:hi+|hello+|helo+|hey+|yo+|greetings)${GREETING_ADDRESS}`,
+  `(?:(?:good\\s+)?(?:morning|afternoon|evening|night)|good\\s+day)${GREETING_ADDRESS}`,
+  `(?:how\\s+(?:are\\s+(?:you|u)(?:\\s+doing)?|you\\s+dey|far|body)|how'?s\\s+it\\s+going|what'?s\\s+up|wass?up|sup)${GREETING_ADDRESS}`,
 ].join("|");
 
 // An allow-list on purpose: only these greetings (up to three combined, e.g. "Hi Neo, good morning 👋") skip the planner, and only these reach the greeting model.
