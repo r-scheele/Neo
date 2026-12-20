@@ -31,8 +31,8 @@ This journey is implemented for the dedicated Homes route. Its explicit open-con
 - **Best response display:** Send one short sentence with two large buttons. If the buyer already asked for something clear, skip the menu and show the answer.
 - **What the buyer sees:** A short welcome or an immediate response to their request
 - **How the buyer interacts:** Type a request freely or tap one of two or three starting actions
-- **Recommended writing:** **Greeting only:** “Hi, I’m Neo. Tell me what you want to buy, or choose an option below.” **Clear request:** “I’ll help you find that.”
-- **Primary action:** `Find a product`, `Sell on Neo`, or continue typing
+- **Recommended writing:** **Greeting only:** a short, friendly reply that mirrors how the customer greeted (“Good evening! I’m Neo. Tell me what you need, and I’ll help you get it done.”, “How far! Na Neo be this. Wetin you need make I help you do?”). Neo introduces itself only on first contact. **Clear request:** “I’ll help you find that.”
+- **Primary action:** the customer types what they need; the greeting shows no menu
 
 ## 2. Describe a need
 
