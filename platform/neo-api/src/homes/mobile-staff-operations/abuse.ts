@@ -139,7 +139,8 @@ export async function resolveAbuseReport(
       entityType: "homes_listing_report",
       entityId: input.reportId,
       before: { status: result.fromStatus },
-      after: { status: result.report.status, ...(input.outcome === "escalated" ? { escalationReason: outcomeReason } : { outcomeReason }), listingId: result.report.listing_id },
+      // IDs and status only: the staff reason stays on the report and the staff action event.
+      after: { status: result.report.status, listingId: result.report.listing_id },
     });
   }
   return mapReport(result.report, actor);

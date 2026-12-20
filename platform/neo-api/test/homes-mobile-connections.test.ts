@@ -31,6 +31,12 @@ import {
 } from "../src/homes/mobile-connections/index";
 import { handleHomesMobileConnectionsRoute } from "../src/homes/mobile-connections/routes";
 import { HomesConnectionsError, type HomesConnectionsScope } from "../src/homes/mobile-connections/types";
+import { randomUUID } from "node:crypto";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { listHomesProperties } from "../src/homes/homes-renter-journey";
+import { inspectionListingContext } from "../src/homes/mobile-inspection-trust/arrangements";
+import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
@@ -647,6 +653,43 @@ test("MC-22 contact privacy honors introduced switches, owner/staff and tenant b
     const replay = await confirmHomesMobileListerConsent(db, lister, { token: consent.token!, requestId: "privacy-replay", now: NOW });
     assert.equal(replay.status, "introduced");
     assert.equal(replay.sharedContact, null, "Even completed consent replay respects the other owner's latest switch");
+  } finally { await db.close(); }
+});
+
+test("MC-23 after the lister is erased the seeker's connections, properties and inspection views still answer, and the seeker's report keeps its own words", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { listing, match } = await seedMatch(db);
+    const seeker = await seekerScope(db);
+    const lister = await listerScope(db);
+    const review = await stageHomesMobileInterest(db, seeker, { matchId: match.id, now: NOW });
+    await confirmHomesMobileInterest(db, seeker, { token: review.token!, requestId: "mc23-confirm", now: NOW });
+    const consent = await stageHomesMobileListerConsent(db, lister, { interestId: review.interestId, now: NOW });
+    await confirmHomesMobileListerConsent(db, lister, { token: consent.token!, requestId: "mc23-approve", now: NOW });
+    assert.ok((await db.queryOne<{ rental_costs_json: string | null }>("SELECT rental_costs_json FROM homes_listings WHERE id = $1", [listing.id]))?.rental_costs_json, "the listing has an itemised breakdown");
+    // The seeker's own report on the listing names the lister's number in its details only.
+    const reportId = randomUUID();
+    const reason = "Asked for a deposit before any viewing";
+    await db.execute("INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, details, status, source_event_id, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,'open','mc23-report',$7,$7)",
+      [reportId, TENANT, listing.id, seeker.participantId, reason, "He said pay N200,000 to 0800 000 0411 first.", NOW]);
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: lister.participantId, actorId: "privacy-fulfilment", sourceEventId: "mc23-erase", traceId: "mc23-erase",
+      authority: await homesErasureAuthority(db, TENANT, lister.participantId) });
+
+    // The breakdown held the lister's charge names and description: cleared, not replaced by a stub a reader would parse.
+    assert.equal((await db.queryOne<{ rental_costs_json: string | null }>("SELECT rental_costs_json FROM homes_listings WHERE id = $1", [listing.id]))?.rental_costs_json, null);
+    const connections = await listIntroducedConnections(db, seeker);
+    assert.equal(connections.length, 1);
+    assert.equal(connections[0]?.listing.listingId, listing.id);
+    assert.equal(connections[0]?.listing.rentMinorUnits, 3_500_000_00);
+    const properties = await listHomesProperties(db, { tenantId: TENANT, participantId: seeker.participantId });
+    assert.equal(properties.length, 1);
+    assert.equal(properties[0]?.listingId, listing.id);
+    // The withdrawn listing is no longer open for inspection: a not-found answer, not a failure.
+    const actor = await resolveInspectionActor(db, { tenantId: TENANT, participantId: seeker.participantId });
+    await assert.rejects(() => inspectionListingContext(db, actor, listing.id), { name: "InspectionTrustError", code: "not_found" });
+    assert.deepEqual(await db.queryOne("SELECT reason, details FROM homes_listing_reports WHERE id = $1", [reportId]), { reason, details: "[erased]" });
   } finally { await db.close(); }
 });
 

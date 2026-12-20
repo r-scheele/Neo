@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import {
-  HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER, type ParticipantErasureColumns,
+  HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER,
+  type ParticipantErasureColumns,
 } from "../neo-core/data-classification";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
@@ -91,9 +92,10 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       ]);
     }
     await transaction.execute("DELETE FROM homes_rental_cost_drafts WHERE tenant_id=$1 AND owner_participant_id=$2", [input.tenantId, input.participantId]);
-    await transaction.execute(`UPDATE homes_rental_cost_reviews SET input_json=(input_json::jsonb-'originalDescription')::text,breakdown_json=(breakdown_json::jsonb-'originalDescription')::text,
-      previous_breakdown_json=CASE WHEN previous_breakdown_json IS NULL THEN NULL ELSE (previous_breakdown_json::jsonb-'originalDescription')::text END WHERE tenant_id=$1 AND owner_participant_id=$2`, [input.tenantId, input.participantId]);
-    await transaction.execute("UPDATE homes_listings SET rental_costs_json=(rental_costs_json::jsonb-'originalDescription')::text WHERE tenant_id=$1 AND owner_participant_id=$2 AND rental_costs_json IS NOT NULL", [input.tenantId, input.participantId]);
+    // The published breakdown holds the lister's charge names, explanations and description.
+    // It is cleared, never parsed, so no stored value can stop erasure. Counterparty views read a
+    // missing breakdown as costs not itemised; the rent and fee rows stay.
+    await transaction.execute("UPDATE homes_listings SET rental_costs_json=NULL WHERE tenant_id=$1 AND owner_participant_id=$2 AND rental_costs_json IS NOT NULL", [input.tenantId, input.participantId]);
     const listings = await transaction.execute(`UPDATE homes_listings SET status = 'withdrawn', latitude = NULL, longitude = NULL,
       location_source = NULL, location_provenance_event_id = NULL, review_digest = NULL, withdrawn_at = $1,
       version = version + 1, updated_at = $2 WHERE tenant_id = $3 AND owner_participant_id = $4 AND status IN ('draft','review','published')`,
@@ -249,14 +251,17 @@ async function revokeHomesAccess(
        -- Homes notifications are filed under their match or search, not the conversation key: any
        -- that names the participant or carries the number, and every undelivered introduction
        -- that would disclose either side of one of the participant's introductions.
+       -- The payload is compact JSON the server wrote (enqueueOutboxCommand); it is matched as text
+       -- and never cast, so no payload can make erasure fail.
        OR (command_type = 'domain_notification' AND (
-         canonical_payload_json::jsonb ->> 'recipientParticipantId' = $6
-         OR canonical_payload_json::jsonb ->> 'seekerParticipantId' = $6
-         OR canonical_payload_json::jsonb ->> 'listerParticipantId' = $6
+         strpos(canonical_payload_json, '"recipientParticipantId":"' || $6 || '"') > 0
+         OR strpos(canonical_payload_json, '"seekerParticipantId":"' || $6 || '"') > 0
+         OR strpos(canonical_payload_json, '"listerParticipantId":"' || $6 || '"') > 0
          OR canonical_payload_json ~ $4
-         OR (status IN ('pending', 'retry', 'processing', 'reconciling') AND canonical_payload_json::jsonb ->> 'kind' = 'introduction'
-           AND canonical_payload_json::jsonb ->> 'introductionId' IN (
-             SELECT id FROM homes_introductions WHERE tenant_id = $2 AND $6 IN (seeker_participant_id, lister_participant_id))))))`,
+         OR (status IN ('pending', 'retry', 'processing', 'reconciling') AND strpos(canonical_payload_json, '"kind":"introduction"') > 0
+           AND EXISTS (SELECT 1 FROM homes_introductions introduction WHERE introduction.tenant_id = $2
+             AND $6 IN (introduction.seeker_participant_id, introduction.lister_participant_id)
+             AND strpos(canonical_payload_json, '"introductionId":"' || introduction.id || '"') > 0)))))`,
     [now, tenantId, keys, pattern, key, participantId],
   );
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
@@ -283,15 +288,21 @@ async function revokeHomesAccess(
        OR COALESCE(result_json, '') ~ $3)`,
     [now, tenantId, pattern, phone, participantId, subjects],
   );
-  // Audit snapshots of the participant's subjects become the stub; actor, action, entity and
-  // time stay. Checkout and grant audits hold amounts and opaque IDs only and are kept.
+  // Audit snapshots of the participant's subjects, of reports by, on or about it (staff outcome
+  // and escalation reasons) and of its access grants (staff revoke reasons) become the stub. Actor,
+  // action, entity, time and IP stay: Homes never records a participant's IP, so any IP on these
+  // rows is the staff member's. Checkout audits hold amounts and opaque IDs only and are kept.
   counts.auditSnapshots = await count(
     `UPDATE audit_logs SET before_snapshot = CASE WHEN before_snapshot IS NULL THEN NULL ELSE $3 END,
-       after_snapshot = CASE WHEN after_snapshot IS NULL THEN NULL ELSE $3 END, ip_address = NULL
-     WHERE entity_type = ANY($1::text[]) AND entity_id = ANY($2::text[])
-       AND (before_snapshot IS DISTINCT FROM $3 AND before_snapshot IS NOT NULL
-         OR after_snapshot IS DISTINCT FROM $3 AND after_snapshot IS NOT NULL OR ip_address IS NOT NULL)`,
-    [HOMES_ERASURE_AUDIT_ENTITY_TYPES, subjects, PARTICIPANT_ERASURE_JSON_STUB],
+       after_snapshot = CASE WHEN after_snapshot IS NULL THEN NULL ELSE $3 END
+     WHERE (before_snapshot IS DISTINCT FROM $3 AND before_snapshot IS NOT NULL OR after_snapshot IS DISTINCT FROM $3 AND after_snapshot IS NOT NULL)
+       AND ((entity_type = ANY($1::text[]) AND entity_id = ANY($2::text[]))
+         OR (entity_type = 'homes_listing_report' AND entity_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $4 AND (
+           reporter_participant_id = $5
+           OR listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $4 AND owner_participant_id = $5)
+           OR ${HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS.replaceAll("$1", "$4").replaceAll("$2", "$5")})))
+         OR (entity_type = 'homes_access_grant' AND entity_id IN (SELECT id FROM homes_access_grants WHERE tenant_id = $4 AND participant_id = $5)))`,
+    [HOMES_ERASURE_AUDIT_ENTITY_TYPES, subjects, PARTICIPANT_ERASURE_JSON_STUB, tenantId, participantId],
   );
   counts.sessions = await count("DELETE FROM homes_mobile_sessions WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   counts.challenges = await count(
@@ -369,12 +380,14 @@ export function participantErasureReplacements(columns: ParticipantErasureColumn
 }
 
 /**
- * Replaces whole every non-empty redact, redactDistinct and redactJson value of
- * HOMES_PARTICIPANT_ERASURE_CLASSIFICATION in the rows the participant owns, and in rows it is a
- * party to whose redacted text names its number. Each owner or party condition is one indexed
- * lookup, so the number pattern only runs over rows already found that way. The pattern only
- * selects; no stored text is parsed or edited, so no stored value can make erasure fail.
- * Returns the rows changed per table.
+ * Replaces whole the values HOMES_PARTICIPANT_ERASURE_CLASSIFICATION marks for redaction:
+ * - in rows the owner conditions select, every non-empty redact, redactDistinct and redactJson
+ *   value the participant wrote;
+ * - in those rows' writtenByOthers columns, and in rows the party conditions select, only each
+ *   value that itself names the number. The row's other values belong to someone else and stay.
+ * Each owner or party condition is one indexed lookup, so the number pattern only runs over rows
+ * already found that way. The pattern only selects; no stored text is parsed or edited, so no
+ * stored value can make erasure fail. Returns the rows changed per table.
  */
 export async function replaceClassifiedParticipantText(
   db: AppDatabase,
@@ -385,22 +398,28 @@ export async function replaceClassifiedParticipantText(
     const replacements = participantErasureReplacements(columns);
     if (replacements.length === 0) continue;
     if (!columns.owner?.length) throw new Error(`${table} has redacted columns but no owner condition.`);
-    const assignments = replacements.map(([column, value]) => `${column} = CASE WHEN ${column} IS NULL OR ${column} = '' THEN ${column} ELSE ${value} END`).join(", ");
-    const pending = replacements.map(([column, value]) => `(${column} <> '' AND ${column} IS DISTINCT FROM ${value})`).join(" OR ");
-    const mentions = replacements.map(([column]) => `${column} ~ $3`).join(" OR ");
+    const others = new Set(columns.writtenByOthers ?? []);
+    for (const column of others) {
+      if (!replacements.some(([name]) => name === column)) throw new Error(`${table}.${column} is writtenByOthers but not redacted.`);
+    }
+    // A whole value, or the value only where it names the number ($3). The placeholder and the
+    // stub never match the pattern, so a replaced value is not selected again.
+    const whole = ([column, value]: [string, string]) => ({
+      set: `${column} = CASE WHEN ${column} IS NULL OR ${column} = '' THEN ${column} ELSE ${value} END`,
+      pending: `(${column} <> '' AND ${column} IS DISTINCT FROM ${value})`,
+    });
+    const named = ([column, value]: [string, string]) => ({
+      set: `${column} = CASE WHEN ${column} ~ $3 THEN ${value} ELSE ${column} END`,
+      pending: `${column} ~ $3`,
+    });
+    const statement = async (condition: string, parts: Array<{ set: string; pending: string }>, usesPattern: boolean) => Number((await db.execute(
+      `UPDATE ${table} SET ${parts.map((part) => part.set).join(", ")} WHERE tenant_id = $1 AND (${condition}) AND (${parts.map((part) => part.pending).join(" OR ")})`,
+      usesPattern ? [input.tenantId, input.participantId, input.pattern] : [input.tenantId, input.participantId],
+    )).changes);
     let changed = 0;
-    for (const condition of columns.owner) {
-      changed += Number((await db.execute(
-        `UPDATE ${table} SET ${assignments} WHERE tenant_id = $1 AND (${condition}) AND (${pending})`,
-        [input.tenantId, input.participantId],
-      )).changes);
-    }
-    for (const condition of columns.party ?? []) {
-      changed += Number((await db.execute(
-        `UPDATE ${table} SET ${assignments} WHERE tenant_id = $1 AND (${condition}) AND (${pending}) AND (${mentions})`,
-        [input.tenantId, input.participantId, input.pattern],
-      )).changes);
-    }
+    const ownerParts = replacements.map((replacement) => others.has(replacement[0]) ? named(replacement) : whole(replacement));
+    for (const condition of columns.owner) changed += await statement(condition, ownerParts, others.size > 0);
+    for (const condition of columns.party ?? []) changed += await statement(condition, replacements.map(named), true);
     if (changed > 0) counts[table] = changed;
   }
   return counts;

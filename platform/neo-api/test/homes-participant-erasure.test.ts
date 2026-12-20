@@ -13,6 +13,9 @@ import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER } from "../src/neo-core/data-classification";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
+import { RentalCostError, validateRentalCostDraft } from "../src/homes/homes-rental-costs";
+import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
+import { applyToInspect } from "../src/homes/mobile-inspection-trust/providers";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -704,9 +707,10 @@ for (const path of ["homes-only", "canonical"] as const) {
       await assert.rejects(() => db.execute("UPDATE homes_staff_action_events SET metadata_json = $1 WHERE id = 'staff-control'", [PARTICIPANT_ERASURE_JSON_STUB]), /immutable/);
       await assert.rejects(() => db.execute("DELETE FROM homes_staff_action_events WHERE id = 'staff-agent'"), /immutable/);
       assert.deepEqual(await db.query("SELECT entity_id, before_snapshot, after_snapshot, ip_address FROM audit_logs WHERE actor_id = 'staff-user-x' ORDER BY entity_id"), [
-        { entity_id: "agent-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: null },
+        // The IP on a staff audit row is the staff member's (Homes never records a participant's IP) and stays.
+        { entity_id: "agent-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: "10.0.0.7" },
         { entity_id: "checkout-control", before_snapshot: JSON.stringify({ version: 1 }), after_snapshot: JSON.stringify({ amountMinorUnits: 500_000, currency: "NGN" }), ip_address: "10.0.0.7" },
-        { entity_id: "tester-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: null },
+        { entity_id: "tester-x", before_snapshot: PARTICIPANT_ERASURE_JSON_STUB, after_snapshot: PARTICIPANT_ERASURE_JSON_STUB, ip_address: "10.0.0.7" },
       ]);
       assert.deepEqual(await db.queryOne("SELECT phone_number, note, status FROM homes_approved_testers WHERE id = 'tester-x'"), { phone_number: "deleted:tester:tester-x", note: "[erased]", status: "revoked" });
       // A live counterpart's own row is not the erased participant's to rewrite.
@@ -1167,12 +1171,22 @@ const P54_REDACTED: Record<string, string> = {
   fullwidth: "\uff10\uff18\uff10\uff13\uff11\uff12\uff13\uff10\uff10\uff10\uff11",
   arabic_indic: "\u0660\u0668\u0660\u0663\u0661\u0662\u0663\u0660\u0660\u0660\u0661", zero_width_inside: "0803\u200b123\u200b0001",
   intl_00: "002348031230001", intl_00_spaced: "00234 803 123 0001", plus_space_234: "+ 234 803 123 0001",
+  // Security review 4 (S725D-6): further separators, each on its own.
+  fullwidth_hyphen_sep: "0803\uff0d123\uff0d0001", minus_sign_sep: "0803\u2212123\u22120001", soft_hyphen_sep: "0803\u00ad123\u00ad0001",
+  zwnj_sep: "0803\u200c123\u200c0001", comma_sep: "0803,123,0001", url_space_sep: "0803%20123%200001", json_escaped_slash: '{"to":"0803\\/123\\/0001"}',
+  // A comma-grouped amount with exactly the same ten digits is now read as the number too.
+  amount_same_digits: "8,031,230,001",
   // Stored JSON text escapes control characters: a number split by a line break or tab still matches.
   json_escaped_newline: "0803\\n123\\n0001", json_escaped_tab: "0803\\t123\\t0001", json_escaped_crlf: "0803\\r\\n123 0001",
 };
 const P54_KEPT: Record<string, string> = {
   longer_after: "+23480312300012", longer_before: "98031230001", embedded_in_digits: "1180312300019", other_number: "+2348031230002",
-  partial9: "803123000", amount: "8,031,230,001", account_number_like: "0123456789", date_like: "2026-08-03 12:30:00 01",
+  partial9: "803123000", account_number_like: "0123456789", date_like: "2026-08-03 12:30:00 01",
+  // Declared as not recognised: four separators in a row, words, Devanagari digits, JSON \uXXXX digit escapes,
+  // and a URL-encoded space right before the number (its 0 counts as an adjacent digit).
+  url_space_lead: "call%200803%20123%200001",
+  four_separators: "0803 - - 123 0001", words: "zero eight zero three one two three zero zero zero one",
+  devanagari: "\u0966\u096e\u0966\u0969\u0967\u0968\u0969\u0966\u0966\u0966\u0967", json_unicode_digits: "\\u0030\\u0038\\u0030\\u0033\\u0031\\u0032\\u0033\\u0030\\u0030\\u0030\\u0031",
 };
 
 test("the number selector recognises every written spelling of the number and leaves longer numbers alone", async () => {
@@ -1263,4 +1277,219 @@ test("erasure queues on the canonical participant lock that credential issuance 
     await peer?.close();
     await primary.close();
   }
+});
+
+/** The national number written with spaces, as a counterparty would type it. */
+function spacedNumber(phone: string): string {
+  const d = phone.slice(-10);
+  return `0${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`;
+}
+
+/** An approved inspection agent profile for a participant, with free slots. */
+async function seedAgent(db: AppDatabase, id: string, participantId: string, slots: string[]) {
+  const now = new Date().toISOString();
+  const later = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+  await db.execute(
+    `INSERT INTO homes_inspection_agents (id, tenant_id, participant_id, display_name, status, city, service_area, services, inspection_fee_minor_units, currency, fee_cadence,
+       cancellation_window_hours, scope_summary, approval_reference, approved_at, approval_expires_at, created_at, updated_at)
+     VALUES ($1, $2, $3, 'Agent', 'active', 'Abuja', 'Jabi', '["walkthrough"]', 500000, 'NGN', 'per_inspection', 24, 'Walkthroughs', 'approval', $4, $5, $4, $4)`,
+    [id, TENANT, participantId, now, later],
+  );
+  for (const [index, slot] of slots.entries()) {
+    const starts = new Date(Date.parse(later) + index * 7200000).toISOString();
+    await db.execute("INSERT INTO homes_inspection_agent_slots (id, tenant_id, agent_id, starts_at, ends_at, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'open', $6, $6)",
+      [slot, TENANT, id, starts, new Date(Date.parse(starts) + 3600000).toISOString(), now]);
+  }
+}
+
+// ENG-PLAN 096/099 and section 132: keep records that belong to others and their narrative; only a
+// value that names the erased number goes. Review 5 (R5-2) and security review 4 (S725D-2, -3, -4).
+test("erasure replaces only the values that name the number in records other people wrote, including disputes about its inspections and their audit copies", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const phone = "+2348000075101";
+    const spaced = spacedNumber(phone);
+    const now = new Date().toISOString();
+    const a = await seedWhatsAppHistory(db, phone, TENANT, "r5-a");
+    const b = await seedWhatsAppHistory(db, "+2348000075102", TENANT, "r5-b");
+    const c = await seedWhatsAppHistory(db, "+2348000075103", TENANT, "r5-c");
+    const staff = await createUser(db, { phoneNumber: "+2348099975101", name: "Staff", roles: ["ops_admin"] });
+    await seedAgent(db, "agent-a", a.participant.id, ["slot-a1"]);
+    await seedAgent(db, "agent-c", c.participant.id, ["slot-c1"]);
+    const request = (id: string, listingId: string, requester: string, agentId: string, scope: string, note: string, quoteScope: string) => db.execute(
+      `INSERT INTO homes_inspection_requests (id, tenant_id, listing_id, listing_version, requester_participant_id, agent_id, status, scope, note, quote_scope, source_event_id, created_at, updated_at)
+       VALUES ($1, $2, $3, 1, $4, $5, 'completed', $6, $7, $8, $1, $9, $9)`, [id, TENANT, listingId, requester, agentId, scope, note, quoteScope, now]);
+    // A asked agent C to inspect C's listing; C's quote and C's offer are C's words.
+    await request("request-a", c.listing.id, a.participant.id, "agent-c", "Check the borehole", "Gate code 4471", "Two-hour walkthrough with photos");
+    await request("request-a2", c.listing.id, a.participant.id, "agent-c", "Second visit", "n", `Requester asked me to call ${spaced}`);
+    await db.execute(
+      `INSERT INTO homes_inspection_offers (id, tenant_id, request_id, agent_id, version, status, fee_minor_units, includes, slot_id, report_due_at, expense_minor_units,
+         expense_description, cancellation_window_hours, cancellation_fee_minor_units, refund_terms, expires_at, created_at)
+       VALUES ('offer-c', $1, 'request-a', 'agent-c', 1, 'submitted', 500000, $2, 'slot-c1', $3, 0, 'Transport', 24, 0, 'Full refund a day ahead', $3, $3)`,
+      [TENANT, `Walkthrough; requester said WhatsApp ${spaced}`, now],
+    );
+    // B asked A, as agent, to inspect C's listing: B's scope and note are B's.
+    await request("request-b", c.listing.id, b.participant.id, "agent-a", "Check the generator and borehole", "Gate code 4471", `Agent A, call ${spaced}`);
+    await db.execute(
+      `INSERT INTO homes_inspection_bookings (id, tenant_id, request_id, agent_id, slot_id, listing_id, requester_participant_id, status, starts_at, ends_at, fee_minor_units, currency,
+         cancellation_window_hours, scope, confirmed_at, listing_version, created_at, updated_at)
+       VALUES ('booking-b', $1, 'request-b', 'agent-a', 'slot-a1', $2, $3, 'completed', $4, $5, 500000, 'NGN', 24, 'Check the generator', $4, 1, $4, $4)`,
+      [TENANT, c.listing.id, b.participant.id, now, new Date(Date.parse(now) + 3600000).toISOString()],
+    );
+    // A's report on B's inspection: the renter's deliverable.
+    await db.execute(
+      `INSERT INTO homes_inspection_reports (id, tenant_id, request_id, booking_id, listing_id, agent_participant_id, status, summary, findings, checklist_json, submitted_at, created_at, updated_at)
+       VALUES ('report-a', $1, 'request-b', 'booking-b', $2, $3, 'submitted', 'Roof sound; damp in the kitchen', $4, '{"roof":"ok"}', $5, $5, $5)`,
+      [TENANT, c.listing.id, a.participant.id, `Lister asked me to call ${spaced}`, now],
+    );
+    // Staff and system safety records on A's listing.
+    await db.execute("INSERT INTO homes_listing_risk_signals (id, tenant_id, listing_id, kind, severity, summary, review_note, evidence_json, evidence_hash, status, created_at, updated_at) VALUES ('risk-a', $1, $2, 'price_outlier', 'low', 'Rent far above the area median', $3, '{\"medianMinor\":100}', 'h', 'open', $4, $4)",
+      [TENANT, a.listing.id, `Staff called ${spaced}`, now]);
+    await db.execute("INSERT INTO homes_verification_reviews (id, tenant_id, listing_id, inspection_report_id, status, evidence_version, review_note, created_at, updated_at) VALUES ('verification-a', $1, $2, 'report-a', 'pending', 1, 'Photos match the inspection', $3, $3)",
+      [TENANT, a.listing.id, now]);
+    const report = (id: string, listingId: string, reporter: string, reason: string, details: string | null, outcome: string | null) => db.execute(
+      `INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, details, status, source_event_id, outcome_reason, reviewed_by_user_id, reviewed_at, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $1, $8, $9, $10, $10, $10)`,
+      [id, TENANT, listingId, reporter, reason, details, outcome ? "resolved" : "open", outcome, outcome ? staff.id : null, now]);
+    await report("dispute-b", c.listing.id, b.participant.id, "inspection_dispute:agent no-show", `Agent A (${spaced}) never arrived and asked for cash`, "Refund approved");
+    await report("report-on-a", a.listing.id, b.participant.id, "Deposit before viewing", `He said pay to ${spaced} first`, null);
+    await report("report-by-a", c.listing.id, a.participant.id, "Photos are fake", null, "Dismissed after review");
+    await report("report-control", b.listing.id, c.participant.id, "Wrong rent", `Lister ${spaced} is not on this listing`, "Corrected");
+    // Audit copies written before staff audits held IDs only.
+    await db.execute("INSERT INTO homes_access_products (id, tenant_id, code, version, duration_hours, benefits_json, status, created_at, updated_at) VALUES ('product-r5', $1, 'urgency', 1, 24, '{}', 'active', $2, $2)", [TENANT, now]);
+    await db.execute(`INSERT INTO homes_access_grants (id, tenant_id, participant_id, product_id, product_version, benefits_json, source, status, review_digest, created_at, updated_at)
+      VALUES ('grant-a', $1, $2, 'product-r5', 1, '{}', 'operations', 'revoked', 'digest', $3, $3)`, [TENANT, a.participant.id, now]);
+    const audit = (entityType: string, entityId: string, after: unknown) => insertAuditLogAsync(db, { actor: { actorType: "admin", actorId: staff.id }, action: `${entityType}.r5`, entityType, entityId, before: { status: "open" }, after });
+    for (const id of ["dispute-b", "report-on-a", "report-by-a", "report-control"]) await audit("homes_listing_report", id, { status: "resolved", outcomeReason: `confirmed on ${spaced}` });
+    await audit("homes_access_grant", "grant-a", { status: "revoked", reason: `Agent A shared passes, ${spaced}` });
+    // Cached results and staff metadata that name A only by one of its IDs, among many other IDs.
+    const cache = (key: string, actor: string, result: unknown) => db.execute(
+      "INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'r5', $3, 'digest', $4, $5)",
+      [TENANT, actor, key, JSON.stringify(result), now]);
+    await cache("cache-names-a", b.participant.id, { ids: [randomUUID(), a.participant.id, randomUUID()] });
+    await cache("cache-control", b.participant.id, { ids: [randomUUID(), b.participant.id] });
+    const staffEvent = (id: string, metadata: unknown) => db.execute(
+      `INSERT INTO homes_staff_action_events (id, tenant_id, actor_user_id, actor_role, action_type, subject_type, subject_id, reason, outcome, source_event_id, trace_id, metadata_json, created_at)
+       VALUES ($1, $2, $3, 'ops_admin', 'r5', 'homes_launch', $2, 'Reviewed', 'done', $1, $1, $4, $5)`, [id, TENANT, staff.id, JSON.stringify(metadata), now]);
+    await staffEvent("staff-names-a", { listings: [c.listing.id, a.listing.id] });
+    await staffEvent("staff-control-r5", { listings: [c.listing.id] });
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: a.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-r5", traceId: "erase-r5",
+      authority: await homesErasureAuthority(db, TENANT, a.participant.id) });
+
+    const rows = async (sql: string) => await db.query(sql);
+    // A's own request text goes; the agent's quote stays unless it names the number.
+    assert.deepEqual(await rows("SELECT id, scope, note, quote_scope FROM homes_inspection_requests WHERE id IN ('request-a', 'request-a2', 'request-b') ORDER BY id"), [
+      { id: "request-a", scope: "[erased]", note: "[erased]", quote_scope: "Two-hour walkthrough with photos" },
+      { id: "request-a2", scope: "[erased]", note: "[erased]", quote_scope: "[erased]" },
+      { id: "request-b", scope: "Check the generator and borehole", note: "Gate code 4471", quote_scope: "[erased]" },
+    ]);
+    // Another agent's offer on A's request: only the value naming the number.
+    assert.deepEqual(await db.queryOne("SELECT includes, expense_description, refund_terms FROM homes_inspection_offers WHERE id = 'offer-c'"),
+      { includes: "[erased]", expense_description: "Transport", refund_terms: "Full refund a day ahead" });
+    assert.deepEqual(await db.queryOne("SELECT scope FROM homes_inspection_bookings WHERE id = 'booking-b'"), { scope: "Check the generator" });
+    assert.deepEqual(await db.queryOne("SELECT summary, findings, checklist_json FROM homes_inspection_reports WHERE id = 'report-a'"),
+      { summary: "Roof sound; damp in the kitchen", findings: "[erased]", checklist_json: '{"roof":"ok"}' });
+    assert.deepEqual(await db.queryOne("SELECT summary, review_note, evidence_json FROM homes_listing_risk_signals WHERE id = 'risk-a'"),
+      { summary: "Rent far above the area median", review_note: "[erased]", evidence_json: '{"medianMinor":100}' });
+    assert.deepEqual(await db.queryOne("SELECT review_note FROM homes_verification_reviews WHERE id = 'verification-a'"), { review_note: "Photos match the inspection" });
+    assert.deepEqual(await rows("SELECT id, reason, details, outcome_reason FROM homes_listing_reports WHERE id IN ('dispute-b', 'report-on-a', 'report-by-a', 'report-control') ORDER BY id"), [
+      // The dispute about A's inspection on C's listing is found through B's booking of agent A.
+      { id: "dispute-b", reason: "inspection_dispute:agent no-show", details: "[erased]", outcome_reason: "Refund approved" },
+      { id: "report-by-a", reason: "[erased]", details: null, outcome_reason: "Dismissed after review" },
+      { id: "report-control", reason: "Wrong rent", details: `Lister ${spaced} is not on this listing`, outcome_reason: "Corrected" },
+      { id: "report-on-a", reason: "Deposit before viewing", details: "[erased]", outcome_reason: null },
+    ]);
+    // Audit copies of reports by, on or about A, and of A's grants, become the stub; another report's stays.
+    assert.deepEqual(Object.fromEntries((await db.query<{ entity_id: string; after_snapshot: string }>("SELECT entity_id, after_snapshot FROM audit_logs WHERE action LIKE '%.r5' ORDER BY entity_id"))
+      .map((row) => [row.entity_id, row.after_snapshot])), {
+      "dispute-b": PARTICIPANT_ERASURE_JSON_STUB, "grant-a": PARTICIPANT_ERASURE_JSON_STUB, "report-by-a": PARTICIPANT_ERASURE_JSON_STUB,
+      "report-control": JSON.stringify({ status: "resolved", outcomeReason: `confirmed on ${spaced}` }), "report-on-a": PARTICIPANT_ERASURE_JSON_STUB,
+    });
+    // An ID of A found among other IDs selects the cached result or staff metadata; others stay.
+    assert.deepEqual(Object.fromEntries((await db.query<{ source_event_id: string; result_json: string }>("SELECT source_event_id, result_json FROM homes_inspection_mutation_results WHERE operation = 'r5'"))
+      .map((row) => [row.source_event_id, row.result_json === PARTICIPANT_ERASURE_JSON_STUB])), { "cache-names-a": true, "cache-control": false });
+    assert.deepEqual(Object.fromEntries((await db.query<{ id: string; metadata_json: string }>("SELECT id, metadata_json FROM homes_staff_action_events WHERE action_type = 'r5'"))
+      .map((row) => [row.id, row.metadata_json === PARTICIPANT_ERASURE_JSON_STUB])), { "staff-names-a": true, "staff-control-r5": false });
+    await assert.rejects(() => db.execute("UPDATE homes_inspection_offers SET refund_terms = '[erased]' WHERE id = 'offer-c'"), /immutable/);
+  } finally { await db.close(); }
+});
+
+for (const path of ["homes-only", "canonical"] as const) {
+  test(`a NUL stored in the owner's cost text or a notification never stops erasure, and new cost text cannot hold one [${path}]`, async () => {
+    const runtime = await startRuntime();
+    const { db } = runtime;
+    try {
+      const phone = path === "homes-only" ? "+2348000075111" : "+2348000075121";
+      if (path === "canonical") await createUser(db, { phoneNumber: phone, name: "Canonical NUL owner", roles: ["buyer"] });
+      const seeded = await seedWhatsAppHistory(db, phone, TENANT, `nul-${path}`);
+      const { session } = await runtime.signIn(phone);
+      assert.equal(session.participantId, seeded.participant.id);
+      const now = new Date().toISOString();
+      // JSON.stringify writes a NUL as the \u0000 escape, which PostgreSQL's jsonb refuses.
+      const costs = JSON.stringify({ rent: "3500000", originalDescription: "Flat in Jabi\u0000 pasted from another app", charges: [] });
+      assert.match(costs, /\\u0000/);
+      await db.execute("UPDATE homes_listings SET rental_costs_json = $1 WHERE id = $2", [costs, seeded.listing.id]);
+      await db.execute(`INSERT INTO homes_rental_cost_reviews (id, tenant_id, listing_id, owner_participant_id, listing_version, input_json, breakdown_json, previous_breakdown_json, digest, request_key, request_digest, created_at, expires_at)
+        VALUES ('cost-review-nul', $1, $2, $3, 1, $4, $4, $4, 'd', 'cost-review-nul', 'rd', $5, $5)`, [TENANT, seeded.listing.id, seeded.participant.id, costs, now]);
+      const notification = await enqueueOutboxCommand(db, {
+        tenantId: TENANT, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+        aggregateType: "homes_listing", aggregateId: seeded.listing.id, payload: { kind: "rental_cost_change", listingId: seeded.listing.id, recipientParticipantId: seeded.participant.id, note: "Jabi\u0000" },
+        idempotencyKey: `nul-notification-${path}`, orderingSequence: 0, provider: "meta",
+      });
+      // Notifications that name the participant only as one side of a match, and one about someone else.
+      const sideNotification = (key: string, payload: Record<string, unknown>) => enqueueOutboxCommand(db, {
+        tenantId: TENANT, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+        aggregateType: "homes_listing", aggregateId: seeded.listing.id, payload: { kind: "match_update", listingId: seeded.listing.id, ...payload },
+        idempotencyKey: `${key}-${path}`, orderingSequence: 0, provider: "meta",
+      });
+      const asSeeker = await sideNotification("nul-seeker", { seekerParticipantId: seeded.participant.id, listerParticipantId: randomUUID() });
+      const asLister = await sideNotification("nul-lister", { seekerParticipantId: randomUUID(), listerParticipantId: seeded.participant.id });
+      const other = await sideNotification("nul-other", { seekerParticipantId: randomUUID(), listerParticipantId: randomUUID() });
+      assert.equal(await db.queryOne("SELECT input_json::jsonb FROM homes_rental_cost_reviews WHERE id = 'cost-review-nul'").then(() => "parsed", () => "refused"), "refused", "the fixture is beyond jsonb");
+
+      if (path === "homes-only") {
+        await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: seeded.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-nul", traceId: "erase-nul",
+          authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
+      } else {
+        const admin = await createUser(db, { phoneNumber: "+2348099975121", name: "Privacy admin", roles: ["ops_admin"] });
+        const opened = await createPrivacyDeletionRequest(db, { userId: session.userId!, phoneNumber: phone });
+        const completed = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: opened.request.id, status: "completed",
+          notes: "Execute canonical erasure.", executionEnabled: true, uploadStorage: memoryStorage() });
+        assert.equal(completed.status, "completed");
+      }
+
+      assert.equal((await db.queryOne<{ erased: boolean }>("SELECT erased_at IS NOT NULL AS erased FROM homes_participants WHERE id = $1", [seeded.participant.id]))?.erased, true);
+      assert.equal((await db.queryOne<{ value: string | null }>("SELECT rental_costs_json AS value FROM homes_listings WHERE id = $1", [seeded.listing.id]))?.value, null);
+      assert.deepEqual(await db.queryOne("SELECT input_json, breakdown_json, previous_breakdown_json FROM homes_rental_cost_reviews WHERE id = 'cost-review-nul'"),
+        { input_json: PARTICIPANT_ERASURE_JSON_STUB, breakdown_json: PARTICIPANT_ERASURE_JSON_STUB, previous_breakdown_json: PARTICIPANT_ERASURE_JSON_STUB });
+      // The notification naming the participant is found by its text, without a cast, and cancelled.
+      assert.deepEqual(await db.queryOne("SELECT status, canonical_payload_json FROM outbox_commands WHERE id = $1", [notification.command.id]), { status: "cancelled", canonical_payload_json: "{}" });
+      assert.deepEqual(Object.fromEntries((await db.query<{ id: string; status: string }>("SELECT id, status FROM outbox_commands WHERE id = ANY($1::text[])", [[asSeeker.command.id, asLister.command.id, other.command.id]]))
+        .map((row) => [row.id === asSeeker.command.id ? "seeker" : row.id === asLister.command.id ? "lister" : "other", row.status])), { seeker: "cancelled", lister: "cancelled", other: "pending" });
+      // New cost text cannot carry a NUL at all.
+      assert.throws(() => validateRentalCostDraft({ rent: "3500000", rentPeriod: "annual", rentPeriods: 1, charges: [], otherChargesConfirmed: true, originalDescription: "Flat\u0000" }), RentalCostError);
+      assert.doesNotThrow(() => validateRentalCostDraft({ rent: "3500000", rentPeriod: "annual", rentPeriods: 1, charges: [], otherChargesConfirmed: true, originalDescription: "Flat \\u0000 typed out" }));
+    } finally { await runtime.close(); }
+  });
+}
+
+// Security review 4 (S725D-7): an inspection action whose actor was resolved before erasure.
+test("an inspection action resolved before erasure writes nothing once the participant is erased", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const seeded = await seedWhatsAppHistory(db, "+2348000075131", TENANT, "stale-actor");
+    const actor = await resolveInspectionActor(db, { tenantId: TENANT, participantId: seeded.participant.id });
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: seeded.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-stale", traceId: "erase-stale",
+      authority: await homesErasureAuthority(db, TENANT, seeded.participant.id) });
+    await assert.rejects(() => applyToInspect(db, actor, { displayName: "Late Applicant", experience: "Five years", sourceEventId: "late-apply" }), { name: "InspectionTrustError", code: "not_signed_in" });
+    assert.deepEqual(await db.query("SELECT id FROM homes_inspection_applications WHERE participant_id = $1", [seeded.participant.id]), []);
+    assert.deepEqual(await db.query("SELECT source_event_id FROM homes_inspection_mutation_results WHERE actor_id = $1", [seeded.participant.id]), []);
+    // A live participant's action still goes through.
+    const live = await seedWhatsAppHistory(db, "+2348000075132", TENANT, "live-actor");
+    await applyToInspect(db, await resolveInspectionActor(db, { tenantId: TENANT, participantId: live.participant.id }), { displayName: "Live Applicant", experience: "Five years", sourceEventId: "live-apply" });
+    assert.equal((await db.query("SELECT id FROM homes_inspection_applications WHERE participant_id = $1", [live.participant.id])).length, 1);
+  } finally { await db.close(); }
 });

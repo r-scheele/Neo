@@ -708,6 +708,9 @@ test("confirmed product creation, grant expiry and revocation preserve existing 
     grants = await listAccessGrants(db, actor); assert.deepEqual(grants.map(item => item.grant.status).sort(), ["expired", "revoked"]);
     const audit = await db.query<{ reason: string }>("SELECT reason FROM homes_staff_action_events WHERE action_type = 'activate_access_grant'");
     assert.ok(audit.every(event => event.reason === "Approved support request"));
+    // The platform audit of a revocation holds IDs and status only; the staff reason stays on the staff action event.
+    const revokedAudit = await db.queryOne<{ after_snapshot: string }>("SELECT after_snapshot FROM audit_logs WHERE action = 'homes.access_grant.revoked' AND entity_id = $1", [revoking.grant.id]);
+    assert.deepEqual(JSON.parse(revokedAudit!.after_snapshot), { status: "revoked", participantId: second.participant.id });
   } finally { await db.close(); }
 });
 
@@ -818,7 +821,9 @@ test("shared audit preserves original listing and report states, and rejection u
     const rejection = rows.find(row => row.action === "homes.listing.rejected")!;
     const resolution = rows.find(row => row.action === "homes.abuse_report.reviewed")!;
     assert.equal(JSON.parse(rejection.before_snapshot).status, "draft"); assert.equal(JSON.parse(rejection.after_snapshot).status, "rejected");
-    assert.equal(JSON.parse(resolution.before_snapshot).status, "open"); assert.equal(JSON.parse(resolution.after_snapshot).status, "resolved");
+    assert.equal(JSON.parse(resolution.before_snapshot).status, "open");
+    // IDs and status only: the staff outcome reason stays on the report and the staff action event.
+    assert.deepEqual(JSON.parse(resolution.after_snapshot), { status: "resolved", listingId: listing.id });
     const event = await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM homes_listing_events WHERE listing_id = $1 AND event_type = 'listing_rejected'", [listing.id]);
     assert.equal(JSON.parse(event!.metadata_json).terminal, true);
   } finally { await db.close(); }

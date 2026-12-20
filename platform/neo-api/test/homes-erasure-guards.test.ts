@@ -19,6 +19,8 @@ import type { RuntimeEnv } from "../src/shared/env";
 import type { UploadStorage } from "../src/shared/uploads";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
+import { applyToInspect } from "../src/homes/mobile-inspection-trust/providers";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const TENANT = "neo-homes";
@@ -367,10 +369,13 @@ for (const [body, phone] of [["My budget is 2 million, call me on +2348000074043
     await homesInbound(db, phone, "wamid.inflight-second", body);
     const claimed = (await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }))!;
     const sendsBefore = sent.length;
+    // Counts only this test's sessions: those waiting, directly or through another waiter, on the
+    // gate holder. It runs inside withAdvisoryLock, so it runs on the holder's own connection.
     const waiting = async (count: number) => {
       for (let attempt = 0; attempt < 600; attempt += 1) {
         const row = await gate!.queryOne<{ count: number }>(
-          "SELECT COUNT(*)::int AS count FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()");
+          `WITH RECURSIVE chain(pid) AS (SELECT pg_backend_pid() UNION SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid)))
+           SELECT (COUNT(*) - 1)::int AS count FROM chain`);
         if (Number(row?.count) >= count) return;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
@@ -486,6 +491,53 @@ test("trigger functions ignore an allowance planted earlier on the search path",
     assert.deepEqual(unpinned.map((row) => row.proname).filter((name) => /^reject_homes_(listing|search|connection|access|journey|inspection|staff_action)_event_mutation$|^protect_homes_inspection_offer$|^homes_privacy_/.test(name)), []);
   } finally {
     await db.execute(`DROP SCHEMA IF EXISTS ${evil} CASCADE`).catch(() => undefined);
+    await db.close();
+  }
+});
+
+// Security review 4 (S725D-7): an app inspection action whose actor was resolved before an erasure
+// that is still in flight waits for it, then writes nothing.
+test("an inspection action racing an erasure in flight waits for it and writes nothing for the erased participant", async () => {
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema });
+  let eraser: AppDatabase | undefined;
+  let gate: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    eraser = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    gate = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const draft = await seedParticipant(db, "+2348000075141", "inspection-race");
+    const actor = await resolveInspectionActor(db, { tenantId: TENANT, participantId: draft.participant.id });
+    const authority = await homesErasureAuthority(db, TENANT, draft.participant.id);
+    await db.execute("CREATE FUNCTION erasure_gate() RETURNS TRIGGER AS $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('erasure-gate')); RETURN NEW; END; $$ LANGUAGE plpgsql");
+    await db.execute("CREATE TRIGGER erasure_gate AFTER UPDATE ON homes_participants FOR EACH ROW WHEN (NEW.erased_at IS NOT NULL AND OLD.erased_at IS NULL) EXECUTE FUNCTION erasure_gate()");
+    // Sessions waiting, directly or through another waiter, on the gate holder (this connection).
+    const waiting = async (count: number) => {
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        const row = await gate!.queryOne<{ count: number }>(
+          `WITH RECURSIVE chain(pid) AS (SELECT pg_backend_pid() UNION SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid)))
+           SELECT (COUNT(*) - 1)::int AS count FROM chain`);
+        if (Number(row?.count) >= count) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`fewer than ${count} sessions waited`);
+    };
+    let erasure: Promise<string> | undefined;
+    let apply: Promise<unknown> | undefined;
+    await gate.withAdvisoryLock("erasure-gate", async () => {
+      erasure = deleteHomesParticipantData(eraser!, { tenantId: TENANT, participantId: draft.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-inspection-race", traceId: "erase-inspection-race", authority })
+        .then(() => "committed", (error: Error) => `failed: ${error.message}`);
+      await waiting(1);
+      apply = applyToInspect(db, actor, { displayName: "Racing Applicant", experience: "Five years", sourceEventId: "racing-apply" })
+        .then(() => "applied", (error: { code?: string }) => `refused: ${error.code}`);
+      await waiting(2);
+    });
+    assert.equal(await erasure, "committed");
+    assert.equal(await apply, "refused: not_signed_in");
+    assert.deepEqual(await db.query("SELECT id FROM homes_inspection_applications WHERE participant_id = $1", [draft.participant.id]), []);
+  } finally {
+    await gate?.close();
+    await eraser?.close();
     await db.close();
   }
 });

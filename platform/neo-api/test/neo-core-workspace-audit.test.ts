@@ -368,9 +368,22 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
   // The ratchet proves every column is listed once, not that its label is honest. These are the
   // reviewed lists: moving a column out of erasedByStep or deferred into structured, or calling
   // participant text not personal, changes them and fails here until it is reviewed again.
-  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
+  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep" | "writtenByOthers") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
     (entry.participantErasure[kind] ?? []).length > 0 ? [[entry.table, [...entry.participantErasure[kind]!].sort().join(" ")]] : []));
   assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome reason trace_id" });
+  // Text someone else writes in the participant's own rows: replaced only where it names the number.
+  assert.deepEqual(labels("writtenByOthers"), {
+    homes_inspection_evidence: "checklist_json notes",
+    homes_inspection_reports: "checklist_json findings summary",
+    homes_inspection_requests: "quote_scope",
+    homes_listing_reports: "escalation_reason outcome_reason",
+    homes_listing_risk_signals: "evidence_json review_note summary",
+    homes_verification_reviews: "review_note",
+  });
+  for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+    const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
+    for (const column of columns.writtenByOthers ?? []) assert.ok(redacted.includes(column), `${table}.${column} is writtenByOthers but not redacted`);
+  }
   assert.deepEqual(labels("notPersonal"), {
       homes_access_offer_prices: "summary title",
       homes_access_products: "benefits_json",
@@ -398,7 +411,7 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
       homes_inspection_provider_preferences: "areas_json",
       homes_journey_events: "actor_id metadata_json",
       homes_listing_events: "actor_id metadata_json trace_id",
-      homes_listings: "conversation_identity",
+      homes_listings: "conversation_identity rental_costs_json",
       homes_match_alerts: "conversation_identity",
       homes_mobile_auth_challenges: "canonical_phone",
       homes_mobile_device_tokens: "push_token",

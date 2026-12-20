@@ -117,13 +117,17 @@ $$;
 -- The written forms of the 10-digit national number that erasure recognises:
 -- * prefix +234, 00234, 234, 0, (0), +234 (0) or none (fullwidth plus too);
 -- * up to three separators between any two digits, from: whitespace (space, tab, line breaks),
---   no-break, narrow no-break, figure and thin spaces, zero-width space and joiner, the hyphen
---   and dash family (U+2010-U+2015), . / ( ) _ -, and the JSON escapes \n \r \t \b \f, so a
---   number split by a line break inside stored JSON text is still recognised;
+--   no-break, narrow no-break, figure and thin spaces, zero-width space, non-joiner and joiner,
+--   soft hyphen, the hyphen and dash family (U+2010-U+2015), minus sign (U+2212), fullwidth
+--   hyphen-minus (U+FF0D), . , / ( ) _ -, a URL-encoded space (%20), and the JSON escapes
+--   \n \r \t \b \f \/, so a number split by a line break or slash inside stored JSON text is
+--   still recognised;
 -- * every digit in ASCII, fullwidth, Arabic-Indic or extended Arabic-Indic form.
--- Not recognised: numbers spelled in words, or digits split by other characters. The digit
--- guards on both sides leave a longer run of adjacent digits alone. Every quantifier is
--- bounded, so matching stays linear in the input and never fails on any text.
+-- Not recognised: numbers spelled in words, digits in other scripts (such as Devanagari), digits
+-- written as JSON \uXXXX escapes, and digits split by four or more separators or by other
+-- characters, or a URL-encoded space directly before the number (its 0 reads as a digit). The
+-- digit guards on both sides leave a longer run of adjacent digits alone. Every
+-- quantifier is bounded, so matching stays linear in the input and never fails on any text.
 --
 -- The pattern only SELECTS rows and values. Erasure never edits text with it: a selected value
 -- is replaced whole by a fixed placeholder (see homes_privacy_redact_participant_history and
@@ -131,7 +135,7 @@ $$;
 CREATE FUNCTION homes_privacy_phone_pattern(phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   WITH parts AS (
-    SELECT '(?:[\s\u00a0\u2007\u2009\u202f\u200b\u2060\ufeff\u2010-\u2015./()_-]|\\[nrtbf]){0,3}' AS sep,
+    SELECT '(?:[\s\u00a0\u00ad\u2007\u2009\u200b\u200c\u202f\u2060\ufeff\u2010-\u2015\u2212\uff0d.,/()_-]|\\[nrtbf/]|%20){0,3}' AS sep,
            '[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]' AS any_digit,
            homes_privacy_digit_class('0') AS zero
   )
@@ -150,11 +154,19 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT regexp_replace(value, homes_privacy_phone_pattern(phone_digits), '[erased]', 'g');
 $$;
 
+-- Subject IDs are server UUIDs. Text names one when a UUID-shaped token in it is in the set: one
+-- pass over the text however many subjects there are. Any other ID is looked for as a substring.
+CREATE FUNCTION homes_privacy_uuid_pattern() RETURNS TEXT
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+  SELECT '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+$$;
+
 -- True when stored text names the participant: any recognised spelling of the number, or one of
 -- its subject IDs. A plain match over the text, never a parse, so no stored value can make it fail.
 CREATE FUNCTION homes_privacy_mentions(value TEXT, pattern TEXT, subject_ids TEXT[]) RETURNS BOOLEAN
 LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
-  SELECT value IS NOT NULL AND (value ~ pattern OR EXISTS (SELECT 1 FROM unnest(subject_ids) AS subject(id) WHERE strpos(value, subject.id) > 0));
+  SELECT value IS NOT NULL AND (value ~ pattern
+    OR EXISTS (SELECT 1 FROM unnest(subject_ids) AS subject(id) WHERE strpos(value, subject.id) > 0));
 $$;
 
 -- The IDs under which records written by other people name one Homes participant: the
@@ -229,11 +241,17 @@ BEGIN
     END IF;
     allowed := ARRAY['actor_id', 'trace_id', 'metadata_json'];
   ELSIF target = 'homes_inspection_offers' THEN
-    -- The participant's own offer text, written as its inspection agent: replaced whether or not it names the number.
-    IF NOT EXISTS (SELECT 1 FROM homes_inspection_agents WHERE id = old_row ->> 'agent_id'
-        AND tenant_id = scope_tenant AND participant_id = scope_participant) THEN RETURN FALSE; END IF;
+    -- The participant's own offer text, written as its inspection agent: replaced whether or not
+    -- it names the number. Another agent's offer on a request the participant made: only a value
+    -- that names the number.
+    IF EXISTS (SELECT 1 FROM homes_inspection_agents WHERE id = old_row ->> 'agent_id'
+        AND tenant_id = scope_tenant AND participant_id = scope_participant) THEN
+      owned := TRUE;
+    ELSIF NOT EXISTS (SELECT 1 FROM homes_inspection_requests WHERE id = old_row ->> 'request_id'
+        AND tenant_id = scope_tenant AND requester_participant_id = scope_participant) THEN
+      RETURN FALSE;
+    END IF;
     allowed := ARRAY['includes', 'expense_description', 'refund_terms'];
-    owned := TRUE;
   ELSIF target = 'homes_inspection_mutation_results' THEN
     -- The idempotency cache keeps its key and payload hash, so a retry still conflicts instead
     -- of running again. A result the participant's own action stored, or any actor's result that
@@ -348,6 +366,8 @@ DECLARE
   digits TEXT := right(canonical_participant_phone_key(p_phone), 10);
   pattern TEXT;
   subjects TEXT[];
+  uuid_subjects TEXT[];
+  other_subjects TEXT[];
   marker TEXT := 'deleted:participant:' || p_participant;
   stub CONSTANT TEXT := '{"privacyErased":true}';
   counts JSONB := '{}';
@@ -358,6 +378,9 @@ BEGIN
   END IF;
   pattern := homes_privacy_phone_pattern(digits);
   subjects := homes_privacy_subject_ids(p_tenant, p_participant, digits);
+  -- Split once, so the tenant-wide scans below cost one pass per row, not one per subject.
+  uuid_subjects := ARRAY(SELECT id FROM unnest(subjects) AS subject(id) WHERE id ~ ('^' || homes_privacy_uuid_pattern() || '$'));
+  other_subjects := ARRAY(SELECT id FROM unnest(subjects) AS subject(id) WHERE id !~ ('^' || homes_privacy_uuid_pattern() || '$'));
   PERFORM set_config('neo.homes_erasure_scope', concat_ws('|', p_tenant, p_participant, digits, p_request_ref), true);
 
   UPDATE homes_listing_events SET
@@ -420,17 +443,31 @@ BEGIN
       OR COALESCE(refund_terms, '') NOT IN ('', '[erased]'));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('inspectionOffers', changed);
 
+  -- Offer text other agents wrote on requests the participant made: only a value naming the number.
+  UPDATE homes_inspection_offers SET
+    includes = CASE WHEN includes ~ pattern THEN '[erased]' ELSE includes END,
+    expense_description = CASE WHEN expense_description ~ pattern THEN '[erased]' ELSE expense_description END,
+    refund_terms = CASE WHEN refund_terms ~ pattern THEN '[erased]' ELSE refund_terms END
+  WHERE tenant_id = p_tenant
+    AND request_id IN (SELECT id FROM homes_inspection_requests WHERE tenant_id = p_tenant AND requester_participant_id = p_participant)
+    AND (includes ~ pattern OR expense_description ~ pattern OR refund_terms ~ pattern);
+  GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('counterpartyInspectionOffers', changed);
+
   -- Replayed results of the participant's own inspection actions, and any staff or counterparty
   -- result that names the participant, become the stub; the key and payload hash stay.
   UPDATE homes_inspection_mutation_results SET result_json = stub
   WHERE tenant_id = p_tenant AND result_json IS DISTINCT FROM stub
-    AND (actor_id = p_participant OR homes_privacy_mentions(result_json, pattern, subjects));
+    AND (actor_id = p_participant OR result_json ~ pattern
+      OR EXISTS (SELECT 1 FROM regexp_matches(result_json, homes_privacy_uuid_pattern(), 'g') AS token(parts) WHERE token.parts[1] = ANY(uuid_subjects))
+      OR EXISTS (SELECT 1 FROM unnest(other_subjects) AS subject(id) WHERE strpos(result_json, subject.id) > 0));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('inspectionMutationResults', changed);
 
   -- Staff actions on the participant's subjects, or whose metadata names it: metadata becomes the stub.
   UPDATE homes_staff_action_events SET metadata_json = stub
   WHERE tenant_id = p_tenant AND metadata_json IS DISTINCT FROM stub
-    AND (subject_id = ANY(subjects) OR homes_privacy_mentions(metadata_json, pattern, subjects));
+    AND (subject_id = ANY(subjects) OR metadata_json ~ pattern
+      OR EXISTS (SELECT 1 FROM regexp_matches(metadata_json, homes_privacy_uuid_pattern(), 'g') AS token(parts) WHERE token.parts[1] = ANY(uuid_subjects))
+      OR EXISTS (SELECT 1 FROM unnest(other_subjects) AS subject(id) WHERE strpos(metadata_json, subject.id) > 0));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('staffActionEvents', changed);
 
   PERFORM set_config('neo.homes_erasure_scope', '', true);
@@ -449,6 +486,7 @@ CREATE INDEX idx_homes_erasure_reports_agent ON homes_inspection_reports(tenant_
 CREATE INDEX idx_homes_erasure_reports_request ON homes_inspection_reports(tenant_id, request_id);
 CREATE INDEX idx_homes_erasure_reports_listing ON homes_inspection_reports(tenant_id, listing_id);
 CREATE INDEX idx_homes_erasure_offers_agent ON homes_inspection_offers(tenant_id, agent_id);
+CREATE INDEX idx_homes_erasure_offers_request ON homes_inspection_offers(tenant_id, request_id);
 CREATE INDEX idx_homes_erasure_fees_owner ON homes_listing_fees(tenant_id, owner_participant_id);
 CREATE INDEX idx_homes_erasure_media_owner ON homes_listing_media(tenant_id, owner_participant_id);
 CREATE INDEX idx_homes_erasure_listing_reports_reporter ON homes_listing_reports(tenant_id, reporter_participant_id);

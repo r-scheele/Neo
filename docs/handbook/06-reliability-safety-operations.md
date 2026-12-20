@@ -108,7 +108,11 @@ message erased mid-turn creates no participant and is never answered. A failed w
 and a stable code (never the message) and retried on the next tick. Reviewed WhatsApp, app and staff
 confirmations that name the participant or one of its subjects keep their outcome but lose the actor,
 session, payload and summary. Bank destinations are cleared and inspection applications and offer
-text are replaced.
+text are replaced. An inspection action whose actor was resolved before erasure re-checks the
+participant under a share lock inside its own transaction, so it waits for an erasure in flight and
+then writes nothing. A listing's itemised cost breakdown (`rental_costs_json`), which carries the
+lister's charge names, explanations and description, is cleared to NULL rather than parsed or
+stubbed; counterparties then see the rent and the fee rows without the itemised breakdown.
 
 Free text and JSON are covered by one registry, `HOMES_PARTICIPANT_ERASURE_CLASSIFICATION` in
 `src/neo-core/data-classification.ts`. Every text and JSON column of every `homes_*` table and of the
@@ -119,32 +123,46 @@ is not classified, and another pins the reviewed non-redaction labels.
 
 Erasure never edits stored text. A redacted value is replaced whole: text by `[erased]`, JSON by
 `{"privacyErased":true}`, and a value under a UNIQUE constraint by `[erased] #<row id>`. Each
-registry entry names owner conditions (rows the participant wrote or owns, every value replaced)
-and party conditions (rows someone else wrote about something the participant is party to, such as
-a booking with its agent profile or a report on its listing, replaced only when their text names
-the number). Each condition is one indexed lookup (migration 173 adds the missing owner indexes),
-so the number pattern only runs over rows already found that way: at 100,000 unrelated rows per
-table the registry step takes milliseconds. Because nothing is parsed, no stored value, however deep,
-large, escaped or invalid, can make erasure fail.
+registry entry names owner conditions (rows the participant wrote or owns: every value it wrote is
+replaced) and party conditions (rows someone else wrote about something the participant is party
+to, such as a booking with its agent profile, a report on its listing, or a dispute a renter filed
+about an inspection the participant did as agent). In party rows only a value that itself names the
+number is replaced; the row's other values stay. Columns someone else writes inside the
+participant's own rows are listed as `writtenByOthers` and treated the same way: an agent's quote on
+the participant's request, staff outcome and escalation reasons on its report, staff and system
+risk-signal and verification notes on its listing, and the inspection report and evidence a renter
+received from it as agent. Other agents' offers on its requests are handled the same way by the
+history routine. So a reported participant who erases does not wipe the reporter's narrative or a
+staff safety note, unless that value names the number. Each condition is one indexed lookup
+(migration 173 adds the missing indexes), so the number pattern only runs over rows already found
+that way: at 100,000 unrelated rows per table the registry step takes about 0.1 s. Because nothing
+is parsed or cast, no stored value, however deep, large, escaped, invalid or holding a NUL escape,
+can make erasure fail; notification payloads are matched as text too.
 
 The same applies to copies other people's records hold. The inspection idempotency cache keeps every
 replay key and payload digest; the participant's own results, and any staff or counterparty result
 that names its number or one of its subject IDs (the participant, its agent profiles, listings,
 inspection requests it made or was offered, and closed-beta tester entries), become the stub. Staff
-action metadata on those subjects or naming them becomes the stub, and audit snapshots of those
-subjects become the stub with the IP cleared; actor, action, subject, reason, outcome and time stay.
+action metadata on those subjects or naming them becomes the stub. Audit snapshots of those
+subjects, of reports by, on or about the participant, and of its access grants become the stub;
+actor, action, subject, reason, outcome, time and IP stay (Homes never records a participant's IP,
+so an IP on these rows is the staff member's). The tenant-wide cache and staff scans match subject
+IDs as UUID tokens against the set in one pass per row, so their cost does not grow with the number
+of subjects (about 1 s at 100,000 rows, with or without 2,001 subjects).
 Both history tables admit only that exact change through the erasure allowance; ordinary updates and
 deletes still fail. Staff writers now record only IDs, versions and status in metadata and audit
-snapshots, never a phone number, profile or scope text. Staff-written `reason` and `outcome` free
-text is the one declared gap.
+snapshots, never a phone number, profile, scope text or staff reason. Staff-written `reason` and
+`outcome` free text on staff action events is the one declared gap.
 
 The number pattern matches the national number with a `+234`, `234`, `00234`, `0` or `(0)` prefix or
-none, with up to three separators between digits (spaces, tabs, line breaks, no-break and
-zero-width spaces, dashes including en and em dashes, dots, slashes, underscores, parentheses, and
-the JSON escapes `\n`, `\r`, `\t`, `\b`, `\f`), and in ASCII, fullwidth or Arabic-Indic digits. It
-leaves longer digit runs alone and runs in linear time. It does not recognise numbers written as
-words, and it selects a separator-joined longer run that contains the same ten digits (for example
-a `+1` number); both are declared.
+none, with up to three separators between digits (spaces, tabs, line breaks, no-break, zero-width
+spaces, non-joiner and joiner, soft hyphen, dashes including en and em dashes, the minus sign and
+fullwidth hyphen-minus, dots, commas, slashes, underscores, parentheses, a URL-encoded space `%20`,
+and the JSON escapes `\n`, `\r`, `\t`, `\b`, `\f`, `\/`), and in ASCII, fullwidth or Arabic-Indic
+digits. It leaves longer digit runs alone and runs in linear time. Declared as not recognised:
+numbers written as words, four or more separators in a row, Devanagari and other digit scripts,
+digits written as JSON `\uXXXX` escapes, and a `%20` directly before the number. It selects a
+separator-joined longer run, or a comma-grouped amount, that contains the same ten digits.
 
 Open access-pass checkouts are closed (`privacy_erased`), and a paid checkout that never became a
 pass moves to `refund_review` with an audit row. A signed payment that still arrives, including one
