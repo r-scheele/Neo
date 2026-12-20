@@ -56,6 +56,7 @@ import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImage
 import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
+import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v2" as const;
@@ -381,12 +382,12 @@ export function createConversationPlannerFromEnv(env: RuntimeEnv): ConversationP
 }
 
 export function createOpenAiConversationPlanner(config: OpenAiConversationPlannerConfig): ConversationPlanner {
-  return createOpenAiConversationPlannerProvider(config, {
+  return { ...createOpenAiConversationPlannerProvider(config, {
     payload: openAiConversationPlannerPayload,
     interpret: (output, input) => constrainConversationPlan(normalizeConversationPlan(output), input),
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
     schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
-  });
+  }), greet: createOpenAiGreetingWriter(config) };
 }
 
 export const mockCatalogueAiProvider: CatalogueAiProvider = {
@@ -590,6 +591,18 @@ export async function ingestWhatsAppWebhook(
     && existingSupportCase?.automationScope !== "conversation"
     && isSupportContinueRequest(event.body);
   const explicitSupportInteraction = supportStatusRequested || supportUpdateRequested;
+  // The model call happens outside the transaction; the transaction reuses the reply only if the activity state it was written for still holds.
+  const greetingActiveWorkflow = conversationSupportHold || Boolean(existingSession && hasActiveGreetingWorkflow(existingSession, readChatMetadata(existingSession)));
+  // An idle seller gets the seller workspace summary instead of a greeting line, so the model is not asked.
+  const greetingShown = !(existingSession?.roleContext === "seller" && !greetingActiveWorkflow);
+  const preparedGreeting = pureGreetingRequested && greetingShown && !input.lateEvent && conversationPlanner.greet
+    ? await prepareModelGreeting(conversationPlanner.greet, {
+        body: event.body ?? "",
+        now,
+        firstContact: !existingSession,
+        activeWorkflow: greetingActiveWorkflow,
+      })
+    : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
@@ -1313,6 +1326,7 @@ export async function ingestWhatsAppWebhook(
                   : route.state;
     let nextMetadata = metadata;
     let outboundMessage: MessageEventRecord | undefined;
+    let greetingSource: "model" | "fallback" | undefined;
     let merchant: MerchantRecord | undefined;
     let store: StoreRecord | undefined;
     let product: ProductRecord | undefined;
@@ -1723,10 +1737,10 @@ export async function ingestWhatsAppWebhook(
     } else if (pureGreetingRequested) {
       const conversationHold = openCase?.automationScope === "conversation";
       const activeWorkflow = conversationHold || hasActiveGreetingWorkflow(session, metadata);
-      const greeting = composeContextAwareGreeting({
+      const greeting = greetingForTurn(preparedGreeting, {
         body: event.body ?? "",
         now,
-        sequence: (metadata.presentation?.greetingSequence ?? 0) + 1,
+        sequence: Math.max(1, Math.trunc((metadata.presentation?.greetingSequence ?? 0) + 1)),
         firstContact: !existingSession,
         activeWorkflow,
       });
@@ -1741,10 +1755,10 @@ export async function ingestWhatsAppWebhook(
       const content = conversationHold && openCase
         ? textInputPrompt(`${greeting.body}\n\nYour support case ${openCase.reference} is still open, and automation remains paused until an assigned support person resumes the conversation.`)
         : session.state === "buyer_order_confirmation_pending"
-          ? await buyerCheckoutReturnLaterRecapMessage(transaction, { session, prefix: "Welcome back.", now })
+          ? await buyerCheckoutReturnLaterRecapMessage(transaction, { session, prefix: greeting.body, now })
         : activeWorkflow
           ? session.roleContext === "buyer"
-            ? buyerReturnLaterRecapMessage(session, metadata)
+            ? buyerReturnLaterRecapMessage(session, metadata, greeting.body)
             : await activeWorkflowGreetingMessage(transaction, { session, user, metadata, prefix: greeting.body, appUrl: input.appUrl, now })
           : roleContext === "seller"
             ? await sellerWorkspaceEntryMessage(transaction, {
@@ -1753,7 +1767,9 @@ export async function ingestWhatsAppWebhook(
                 attentionEnabled: input.retentionSellerAttentionEnabled === true,
                 returning: true,
               })
-            : buyerEntryMenuMessage(greeting.body);
+            : textInputPrompt(greeting.body);
+      // Telemetry only for turns that actually show the greeting line (an idle seller sees the workspace summary instead).
+      if (conversationHold || session.state === "buyer_order_confirmation_pending" || activeWorkflow || roleContext !== "seller") greetingSource = greeting.source;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
     } else if (categoryBrowseRequested) {
       const pendingActionPreserved = Boolean(metadata.buyerDiscovery?.pendingActionId);
@@ -2613,6 +2629,7 @@ export async function ingestWhatsAppWebhook(
       selectedVariantId: selectedRecommendation?.variantId,
       orderId: order?.id,
       paymentId: payment?.id,
+      ...(greetingSource ? { greeting: { source: greetingSource, modelFailure: preparedGreeting?.failure ?? (preparedGreeting && greetingSource === "fallback" ? "state_changed" : undefined), modelLatencyMs: preparedGreeting?.latencyMs } } : {}),
     };
     await insertConversationDecision(transaction, {
       trace: decisionTrace,
@@ -8697,14 +8714,14 @@ function hasActiveGreetingWorkflow(session: ChatSessionRecord, metadata: ChatMet
   return false;
 }
 
-function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: ChatMetadata): WhatsAppOutboundMessageContent {
+function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: ChatMetadata, opener: string): WhatsAppOutboundMessageContent {
   const discovery = metadata.buyerDiscovery;
   const selectedTitle = discovery?.recommendations?.find((item) => item.variantId === discovery.selectedVariantId)?.title;
   const body = session.state === "buyer_order_payment_pending" && discovery?.orderNumber
-    ? `Welcome back. ${selectedTitle ?? "Your order"} is awaiting payment.`
+    ? `${opener} ${selectedTitle ?? "Your order"} is awaiting payment.`
     : discovery?.query
-      ? `Welcome back. You were looking for ${discovery.query}. Current results will be refreshed before you continue.`
-      : "Welcome back. Your unfinished shopping task is still available and will be refreshed before you continue.";
+      ? `${opener} You were looking for ${discovery.query}. Current results will be refreshed before you continue.`
+      : `${opener} Your unfinished shopping task is still available and will be refreshed before you continue.`;
   return interactiveButtons(body, [
     { id: "Continue current task", title: "Continue" },
     { id: "Cancel this task", title: "Cancel this task" },
@@ -8724,52 +8741,25 @@ function isReturnLaterCloseRequest(body: string | undefined): boolean {
   return body?.trim().toLowerCase() === "close this task";
 }
 
-function composeContextAwareGreeting(input: {
-  body: string;
-  now: string;
-  sequence: number;
-  firstContact: boolean;
-  activeWorkflow: boolean;
-}): { body: string; sequence: number } {
-  const salutation = greetingSalutation(input.body, input.now);
-  const sequence = Math.max(1, Math.trunc(input.sequence));
-  if (input.firstContact) {
-    return {
-      body: NEO_ENTRY_GREETING,
-      sequence,
-    };
-  }
-  const index = (sequence - 1) % 3;
-  if (input.activeWorkflow) {
-    return {
-      body: [
-        `${salutation}! We can continue where you left off.`,
-        "Hi again—your current step is still ready.",
-        "Welcome back—we can continue where you left off.",
-      ][index]!,
-      sequence,
-    };
-  }
-  return {
-    body: NEO_ENTRY_GREETING,
-    sequence,
-  };
+type PreparedGreeting = GreetingReply & { firstContact: boolean; activeWorkflow: boolean };
+
+async function prepareModelGreeting(
+  writer: NonNullable<ConversationPlanner["greet"]>,
+  input: { body: string; now: string; firstContact: boolean; activeWorkflow: boolean },
+): Promise<PreparedGreeting> {
+  const reply = await composeGreetingReply(writer, { ...input, sequence: 1 });
+  return { ...reply, firstContact: input.firstContact, activeWorkflow: input.activeWorkflow };
 }
 
-function greetingSalutation(body: string, now: string): "Good morning" | "Good afternoon" | "Good evening" | "Hi" {
-  if (/\b(?:good\s+)?morning\b/i.test(body)) return "Good morning";
-  if (/\b(?:good\s+)?afternoon\b/i.test(body)) return "Good afternoon";
-  if (/\b(?:good\s+)?evening\b/i.test(body)) return "Good evening";
-  const hourText = new Intl.DateTimeFormat("en-NG", {
-    hour: "2-digit",
-    hourCycle: "h23",
-    timeZone: "Africa/Lagos",
-  }).format(new Date(now));
-  const hour = Number.parseInt(hourText, 10);
-  if (hour >= 5 && hour < 12) return "Good morning";
-  if (hour >= 12 && hour < 17) return "Good afternoon";
-  if (hour >= 17 && hour < 22) return "Good evening";
-  return "Hi";
+/** Uses the model-written greeting when the activity state it was written for still holds inside the transaction; otherwise a deterministic reply that mirrors the customer's greeting. */
+export function greetingForTurn(
+  prepared: PreparedGreeting | undefined,
+  input: { body: string; now: string; sequence: number; firstContact: boolean; activeWorkflow: boolean },
+): { body: string; sequence: number; source: "model" | "fallback" } {
+  const reusable = prepared?.source === "model"
+    && prepared.firstContact === input.firstContact
+    && prepared.activeWorkflow === input.activeWorkflow;
+  return { body: reusable ? prepared.body : fallbackGreeting(input), sequence: input.sequence, source: reusable ? "model" : "fallback" };
 }
 
 async function activeWorkflowGreetingMessage(
@@ -9351,12 +9341,20 @@ function isGeneralHelpRequest(body: string | undefined): boolean {
   ].some((pattern) => pattern.test(value));
 }
 
+// Forms of address people add to a greeting ("Good morning ma", "Hello boss").
+const GREETING_ADDRESS = "(?:[\\s,]+(?:o|there|neo|sir|ma|madam|ma'am|boss|bro|sis|dear|all|everyone|guys|fam|chief|oga))*";
+const GREETING_PART = [
+  `(?:hi+|hello+|helo+|hey+|yo+|greetings)${GREETING_ADDRESS}`,
+  `(?:(?:good\\s+)?(?:morning|afternoon|evening|night)|good\\s+day)${GREETING_ADDRESS}`,
+  `(?:how\\s+(?:are\\s+(?:you|u)(?:\\s+doing)?|you\\s+dey|far|body)|how'?s\\s+it\\s+going|what'?s\\s+up|wass?up|sup)${GREETING_ADDRESS}`,
+].join("|");
+
+// An allow-list on purpose: only these greetings (up to three combined, e.g. "Hi Neo, good morning 👋") skip the planner, and only these reach the greeting model.
+const GREETING_PATTERN = new RegExp(`^(?:${GREETING_PART})(?:[\\s,!.?]+(?:${GREETING_PART})){0,2}[!.?,]*$`, "i");
+const GREETING_MAX_LENGTH = 160;
+
 function isGreetingRequest(value: string): boolean {
-  return [
-    /^(?:hi+|hello+|helo+|hey+|yo+|greetings)(?:\s+o)?(?:[\s,]+(?:there|neo))?[!.?]*$/i,
-    /^(?:(?:good\s+)?(?:morning|afternoon|evening)|good\s+day)(?:[\s,]+neo)?[!.?]*$/i,
-    /^(?:how\s+(?:are\s+(?:you|u)(?:\s+doing)?|you\s+dey|far)|how's\s+it\s+going|what's\s+up|wass?up|sup)(?:[\s,]+neo)?[!.?]*$/i,
-  ].some((pattern) => pattern.test(value));
+  return value.length <= GREETING_MAX_LENGTH && GREETING_PATTERN.test(normalizeGreetingText(value));
 }
 
 function isExplicitIntentSwitch(currentIntent: string | undefined, nextIntent: ChatIntent, body: string | undefined): boolean {

@@ -7,6 +7,7 @@ import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { GreetingWriter } from "./conversation-greeting";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -332,6 +333,8 @@ export type ConversationPlanner = {
   providerRequestsPerPlan?: number;
   plan(input: ConversationPlannerInput): MaybePromise<ConversationPlan>;
   capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
+  /** Writes a short reply to a pure greeting in the customer's own style. Optional; a deterministic mirrored reply is used without it. */
+  greet?: GreetingWriter;
 };
 
 export type OpenAiConversationPlannerConfig = {
