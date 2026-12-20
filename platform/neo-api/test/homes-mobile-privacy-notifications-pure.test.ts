@@ -49,6 +49,7 @@ test("pure report transaction rolls back an evidence failure and reuses a lost-r
       throw new Error(`Unexpected query ${sql}`);
     },
     async queryOne(sql:string){
+      if(sql.includes("FROM homes_participants"))return{erased_at:null};
       if(sql.includes("homes_listings"))return{id:"listing",owner_participant_id:"owner",status:"published"};
       if(sql.includes("homes_listing_reports"))return report;
       throw new Error(`Unexpected read ${sql}`);

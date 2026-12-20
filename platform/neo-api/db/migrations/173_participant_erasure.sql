@@ -77,7 +77,10 @@ WITH confirmations AS MATERIALIZED (
          parsed.payload #>> '{channelRoute,domain}' AS route_domain,
          parsed.payload #>> '{channelRoute,routeId}' AS route_id,
          canonical_participant_phone_key(parsed.payload ->> 'fromPhoneNumber') AS phone_key
-  FROM inbox_events origin CROSS JOIN LATERAL (SELECT origin.payload_json::jsonb AS payload) parsed
+  -- A payload holding a \u0000 escape cannot be cast (jsonb refuses it); it is skipped, so its
+  -- request stays in scope review instead of failing the migration.
+  FROM inbox_events origin
+  CROSS JOIN LATERAL (SELECT CASE WHEN strpos(origin.payload_json, '\u0000') = 0 THEN origin.payload_json::jsonb END AS payload) parsed
   WHERE origin.event_type = 'whatsapp_message' AND EXISTS (SELECT 1 FROM confirmations)
 ), proof AS (
   SELECT confirmation.request_id, confirmation.tenant_id, confirmation.domain, origin.route_id, origin.id AS origin_id,
@@ -118,14 +121,19 @@ $$;
 -- * prefix +234, 00234, 234, 0, (0), +234 (0) or none (fullwidth plus too);
 -- * up to three separators between any two digits, from: whitespace (space, tab, line breaks),
 --   no-break, narrow no-break, figure and thin spaces, zero-width space, non-joiner and joiner,
---   soft hyphen, the hyphen and dash family (U+2010-U+2015), minus sign (U+2212), fullwidth
---   hyphen-minus (U+FF0D), . , / ( ) _ -, a URL-encoded space (%20), and the JSON escapes
+--   word joiner and BOM, the direction marks (LRM, RLM, ALM) and the bidi embedding, override and
+--   isolate controls (U+202A-U+202E, U+2066-U+2069), soft hyphen, the hyphen and dash family
+--   (U+2010-U+2015), minus sign (U+2212), fullwidth hyphen-minus (U+FF0D),
+--   . , / ( ) _ - : ; |, a URL-encoded space (%20), and the JSON escapes
 --   \n \r \t \b \f \/, so a number split by a line break or slash inside stored JSON text is
 --   still recognised;
 -- * every digit in ASCII, fullwidth, Arabic-Indic or extended Arabic-Indic form.
--- Not recognised: numbers spelled in words, digits in other scripts (such as Devanagari), digits
--- written as JSON \uXXXX escapes, and digits split by four or more separators or by other
--- characters, or a URL-encoded space directly before the number (its 0 reads as a digit). The
+-- Not recognised: numbers spelled in words, digits in other scripts or forms (such as Devanagari,
+-- Bengali, superscript or circled), letters standing for digits, digits or separators written as
+-- JSON \uXXXX escapes or HTML entities, digits split by four or more separators or by other
+-- characters (such as the middle dot, bullet, U+FE63, + ~ # quotes, backslash, brackets, the
+-- ellipsis, fullwidth stops and parentheses, or %2D), and a URL-encoded space directly before the
+-- number (its 0 reads as a digit). The
 -- digit guards on both sides leave a longer run of adjacent digits alone. Every
 -- quantifier is bounded, so matching stays linear in the input and never fails on any text.
 --
@@ -135,7 +143,7 @@ $$;
 CREATE FUNCTION homes_privacy_phone_pattern(phone_digits TEXT) RETURNS TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   WITH parts AS (
-    SELECT '(?:[\s\u00a0\u00ad\u2007\u2009\u200b\u200c\u202f\u2060\ufeff\u2010-\u2015\u2212\uff0d.,/()_-]|\\[nrtbf/]|%20){0,3}' AS sep,
+    SELECT '(?:[\s\u00a0\u00ad\u061c\u2007\u2009\u200b-\u200f\u202a-\u202f\u2060\u2066-\u2069\ufeff\u2010-\u2015\u2212\uff0d.,/()_:;|-]|\\[nrtbf/]|%20){0,3}' AS sep,
            '[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]' AS any_digit,
            homes_privacy_digit_class('0') AS zero
   )
@@ -154,11 +162,21 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT regexp_replace(value, homes_privacy_phone_pattern(phone_digits), '[erased]', 'g');
 $$;
 
--- Subject IDs are server UUIDs. Text names one when a UUID-shaped token in it is in the set: one
--- pass over the text however many subjects there are. Any other ID is looked for as a substring.
+-- Subject IDs are server UUIDs. One pass over the text reads the first 28 characters of every
+-- UUID-shaped token, in either case. Only when one of them is the start of a subject ID is the
+-- text, lowered once, searched for the subject IDs that start that way: one search per subject
+-- ID whose first 28 characters appear, never one per subject (the CTEs are materialised). A
+-- token consumes only those 28 characters, which leaves the last 8 of its 12-digit tail, so no
+-- earlier token can swallow the start of a subject ID glued to other hex text, and a subject ID
+-- glued to hex text after it is still read. Any other ID is looked for as a substring.
 CREATE FUNCTION homes_privacy_uuid_pattern() RETURNS TEXT
 LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
   SELECT '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+$$;
+
+CREATE FUNCTION homes_privacy_uuid_head_pattern() RETURNS TEXT
+LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
+  SELECT '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}(?=[0-9a-f]{8})';
 $$;
 
 -- True when stored text names the participant: any recognised spelling of the number, or one of
@@ -166,7 +184,7 @@ $$;
 CREATE FUNCTION homes_privacy_mentions(value TEXT, pattern TEXT, subject_ids TEXT[]) RETURNS BOOLEAN
 LANGUAGE SQL IMMUTABLE PARALLEL SAFE AS $$
   SELECT value IS NOT NULL AND (value ~ pattern
-    OR EXISTS (SELECT 1 FROM unnest(subject_ids) AS subject(id) WHERE strpos(value, subject.id) > 0));
+    OR EXISTS (SELECT 1 FROM unnest(subject_ids) AS subject(id) WHERE strpos(lower(value), lower(subject.id)) > 0));
 $$;
 
 -- The IDs under which records written by other people name one Homes participant: the
@@ -367,6 +385,7 @@ DECLARE
   pattern TEXT;
   subjects TEXT[];
   uuid_subjects TEXT[];
+  uuid_heads TEXT[];
   other_subjects TEXT[];
   marker TEXT := 'deleted:participant:' || p_participant;
   stub CONSTANT TEXT := '{"privacyErased":true}';
@@ -379,8 +398,9 @@ BEGIN
   pattern := homes_privacy_phone_pattern(digits);
   subjects := homes_privacy_subject_ids(p_tenant, p_participant, digits);
   -- Split once, so the tenant-wide scans below cost one pass per row, not one per subject.
-  uuid_subjects := ARRAY(SELECT id FROM unnest(subjects) AS subject(id) WHERE id ~ ('^' || homes_privacy_uuid_pattern() || '$'));
-  other_subjects := ARRAY(SELECT id FROM unnest(subjects) AS subject(id) WHERE id !~ ('^' || homes_privacy_uuid_pattern() || '$'));
+  uuid_subjects := ARRAY(SELECT lower(id) FROM unnest(subjects) AS subject(id) WHERE id ~* ('^' || homes_privacy_uuid_pattern() || '$'));
+  uuid_heads := ARRAY(SELECT DISTINCT left(id, 28) FROM unnest(uuid_subjects) AS subject(id));
+  other_subjects := ARRAY(SELECT id FROM unnest(subjects) AS subject(id) WHERE id !~* ('^' || homes_privacy_uuid_pattern() || '$'));
   PERFORM set_config('neo.homes_erasure_scope', concat_ws('|', p_tenant, p_participant, digits, p_request_ref), true);
 
   UPDATE homes_listing_events SET
@@ -458,7 +478,12 @@ BEGIN
   UPDATE homes_inspection_mutation_results SET result_json = stub
   WHERE tenant_id = p_tenant AND result_json IS DISTINCT FROM stub
     AND (actor_id = p_participant OR result_json ~ pattern
-      OR EXISTS (SELECT 1 FROM regexp_matches(result_json, homes_privacy_uuid_pattern(), 'g') AS token(parts) WHERE token.parts[1] = ANY(uuid_subjects))
+      OR CASE WHEN EXISTS (SELECT 1 FROM regexp_matches(result_json, homes_privacy_uuid_head_pattern(), 'gi') AS token(parts) WHERE lower(token.parts[1]) = ANY(uuid_heads))
+        THEN EXISTS (WITH matched AS MATERIALIZED (SELECT subject.id FROM unnest(uuid_subjects) AS subject(id)
+              JOIN (SELECT DISTINCT lower(token.parts[1]) AS head FROM regexp_matches(result_json, homes_privacy_uuid_head_pattern(), 'gi') AS token(parts)) AS found ON left(subject.id, 28) = found.head),
+            folded AS MATERIALIZED (SELECT lower(result_json) AS text)
+          SELECT 1 FROM matched, folded WHERE strpos(folded.text, matched.id) > 0)
+        ELSE FALSE END
       OR EXISTS (SELECT 1 FROM unnest(other_subjects) AS subject(id) WHERE strpos(result_json, subject.id) > 0));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('inspectionMutationResults', changed);
 
@@ -466,7 +491,12 @@ BEGIN
   UPDATE homes_staff_action_events SET metadata_json = stub
   WHERE tenant_id = p_tenant AND metadata_json IS DISTINCT FROM stub
     AND (subject_id = ANY(subjects) OR metadata_json ~ pattern
-      OR EXISTS (SELECT 1 FROM regexp_matches(metadata_json, homes_privacy_uuid_pattern(), 'g') AS token(parts) WHERE token.parts[1] = ANY(uuid_subjects))
+      OR CASE WHEN EXISTS (SELECT 1 FROM regexp_matches(metadata_json, homes_privacy_uuid_head_pattern(), 'gi') AS token(parts) WHERE lower(token.parts[1]) = ANY(uuid_heads))
+        THEN EXISTS (WITH matched AS MATERIALIZED (SELECT subject.id FROM unnest(uuid_subjects) AS subject(id)
+              JOIN (SELECT DISTINCT lower(token.parts[1]) AS head FROM regexp_matches(metadata_json, homes_privacy_uuid_head_pattern(), 'gi') AS token(parts)) AS found ON left(subject.id, 28) = found.head),
+            folded AS MATERIALIZED (SELECT lower(metadata_json) AS text)
+          SELECT 1 FROM matched, folded WHERE strpos(folded.text, matched.id) > 0)
+        ELSE FALSE END
       OR EXISTS (SELECT 1 FROM unnest(other_subjects) AS subject(id) WHERE strpos(metadata_json, subject.id) > 0));
   GET DIAGNOSTICS changed = ROW_COUNT; counts := counts || jsonb_build_object('staffActionEvents', changed);
 

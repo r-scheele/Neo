@@ -371,13 +371,13 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
   const labels = (kind: "deferred" | "notPersonal" | "erasedByStep" | "writtenByOthers") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
     (entry.participantErasure[kind] ?? []).length > 0 ? [[entry.table, [...entry.participantErasure[kind]!].sort().join(" ")]] : []));
   assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome reason trace_id" });
-  // Text someone else writes in the participant's own rows: replaced only where it names the number.
+  // Text only someone else writes in the participant's own rows: replaced only where it names the
+  // number. The report and evidence an agent writes, and risk evidence copying the lister's labels,
+  // are the participant's own and are replaced whole (security review 5, S725E-1; R6-1).
   assert.deepEqual(labels("writtenByOthers"), {
-    homes_inspection_evidence: "checklist_json notes",
-    homes_inspection_reports: "checklist_json findings summary",
     homes_inspection_requests: "quote_scope",
     homes_listing_reports: "escalation_reason outcome_reason",
-    homes_listing_risk_signals: "evidence_json review_note summary",
+    homes_listing_risk_signals: "review_note summary",
     homes_verification_reviews: "review_note",
   });
   for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {

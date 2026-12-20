@@ -5,10 +5,10 @@ import { createServer } from "node:http";
 import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
-import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { createOrResumeHomesListingDraft, getOrCreateHomesParticipant, reportHomesListing } from "../src/homes/homes-listings";
 import { applyHomesAccessCheckoutWebhook, createSandboxHomesAccessCheckoutProvider, startHomesAccessCheckout } from "../src/homes/mobile-access-passes/access-pass-checkout";
 import { upsertHomesAccessOffer } from "../src/homes/mobile-access-passes/access-pass-offers";
-import { hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
+import { createHomesMobileAuthChallenge, hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, PARTICIPANT_ERASURE_JSON_STUB, PARTICIPANT_ERASURE_TEXT_PLACEHOLDER } from "../src/neo-core/data-classification";
@@ -16,6 +16,10 @@ import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { RentalCostError, validateRentalCostDraft } from "../src/homes/homes-rental-costs";
 import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
 import { applyToInspect } from "../src/homes/mobile-inspection-trust/providers";
+import { submitInspectionEvidence, submitInspectionReport } from "../src/homes/mobile-inspection-trust/evidence";
+import { confirmInspectionBooking, requestInspection } from "../src/homes/mobile-inspection-trust/requests";
+import { confirmStaffOperation, stageStaffOperation } from "../src/homes/mobile-staff-operations/service";
+import type { StaffActionType, StaffActor } from "../src/homes/mobile-staff-operations/types";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -27,6 +31,7 @@ import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/share
 import type { UploadStorage } from "../src/shared/uploads";
 import type { WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { grantHomesStaffProof, homesErasureAuthority } from "./homes-erasure-fixture";
+import { NOW as TRUST_NOW, seedListing as seedTrustListing, storage as trustStorage } from "./homes-mobile-inspection-trust-fixture";
 
 const TENANT = "neo-homes";
 const ROUTE = "homes-primary";
@@ -1174,6 +1179,10 @@ const P54_REDACTED: Record<string, string> = {
   // Security review 4 (S725D-6): further separators, each on its own.
   fullwidth_hyphen_sep: "0803\uff0d123\uff0d0001", minus_sign_sep: "0803\u2212123\u22120001", soft_hyphen_sep: "0803\u00ad123\u00ad0001",
   zwnj_sep: "0803\u200c123\u200c0001", comma_sep: "0803,123,0001", url_space_sep: "0803%20123%200001", json_escaped_slash: '{"to":"0803\\/123\\/0001"}',
+  // Security review 5 (S725E-3): joiner, direction marks and bidi controls, and : ; |.
+  zwj_sep: "0803\u200d123\u200d0001", lrm_sep: "0803\u200e123\u200e0001", rlm_sep: "0803\u200f123\u200f0001", alm_sep: "0803\u061c123\u061c0001",
+  lre_pdf_sep: "0803\u202a123\u202c0001", rlo_sep: "0803\u202e123\u202e0001", lri_pdi_groups: "\u2066+234\u2069 \u2066803\u2069 \u2066123\u2069 \u20660001\u2069",
+  colon_sep: "0803:123:0001", semicolon_sep: "0803;123;0001", pipe_sep: "0803|123|0001",
   // A comma-grouped amount with exactly the same ten digits is now read as the number too.
   amount_same_digits: "8,031,230,001",
   // Stored JSON text escapes control characters: a number split by a line break or tab still matches.
@@ -1186,6 +1195,10 @@ const P54_KEPT: Record<string, string> = {
   // and a URL-encoded space right before the number (its 0 counts as an adjacent digit).
   url_space_lead: "call%200803%20123%200001",
   four_separators: "0803 - - 123 0001", words: "zero eight zero three one two three zero zero zero one",
+  // Security review 5 (S725E-3): further separators and digit forms that stay declared as not recognised.
+  middle_dot: "0803\u00b7123\u00b70001", bullet: "0803\u2022123\u20220001", tilde: "0803~123~0001", plus_sep: "0803+123+0001",
+  backslash: "0803\\123\\0001", pct2d: "0803%2D123%2D0001", html_nbsp: "0803&nbsp;123&nbsp;0001",
+  bengali: "\u09e6\u09ee\u09e6\u09e9\u09e7\u09e8\u09e9\u09e6\u09e6\u09e6\u09e7",
   devanagari: "\u0966\u096e\u0966\u0969\u0967\u0968\u0969\u0966\u0966\u0966\u0967", json_unicode_digits: "\\u0030\\u0038\\u0030\\u0033\\u0031\\u0032\\u0033\\u0030\\u0030\\u0030\\u0031",
 };
 
@@ -1369,11 +1382,18 @@ test("erasure replaces only the values that name the number in records other peo
       [TENANT, actor, key, JSON.stringify(result), now]);
     await cache("cache-names-a", b.participant.id, { ids: [randomUUID(), a.participant.id, randomUUID()] });
     await cache("cache-control", b.participant.id, { ids: [randomUUID(), b.participant.id] });
+    // Crafted spellings of one of A's IDs: capitals, glued after a UUID-shaped hex run, glued before hex (S725E-4, R6-3).
+    await cache("cache-upper-a", b.participant.id, { ref: a.participant.id.toUpperCase() });
+    await cache("cache-glued-a", b.participant.id, { ref: `aaaaaaaa-bbbb-cccc-dddd-eeee${a.participant.id}` });
+    await cache("cache-glued-after-a", b.participant.id, { ref: `${a.participant.id}ab` });
+    await cache("cache-near-a", b.participant.id, { ref: `${a.participant.id.slice(0, 8)}-0000-4000-8000-000000000000` });
+    await cache("cache-near28-a", b.participant.id, { ref: `${a.participant.id.slice(0, 28)}${a.participant.id.endsWith("0") ? "11111111" : "00000000"}` });
     const staffEvent = (id: string, metadata: unknown) => db.execute(
       `INSERT INTO homes_staff_action_events (id, tenant_id, actor_user_id, actor_role, action_type, subject_type, subject_id, reason, outcome, source_event_id, trace_id, metadata_json, created_at)
        VALUES ($1, $2, $3, 'ops_admin', 'r5', 'homes_launch', $2, 'Reviewed', 'done', $1, $1, $4, $5)`, [id, TENANT, staff.id, JSON.stringify(metadata), now]);
     await staffEvent("staff-names-a", { listings: [c.listing.id, a.listing.id] });
     await staffEvent("staff-control-r5", { listings: [c.listing.id] });
+    await staffEvent("staff-glued-a", { ref: `AAAAAAAA-BBBB-CCCC-DDDD-EEEE${a.listing.id.toUpperCase()}` });
 
     await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: a.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-r5", traceId: "erase-r5",
       authority: await homesErasureAuthority(db, TENANT, a.participant.id) });
@@ -1389,10 +1409,12 @@ test("erasure replaces only the values that name the number in records other peo
     assert.deepEqual(await db.queryOne("SELECT includes, expense_description, refund_terms FROM homes_inspection_offers WHERE id = 'offer-c'"),
       { includes: "[erased]", expense_description: "Transport", refund_terms: "Full refund a day ahead" });
     assert.deepEqual(await db.queryOne("SELECT scope FROM homes_inspection_bookings WHERE id = 'booking-b'"), { scope: "Check the generator" });
+    // A wrote this report as agent: its own text goes whole (security review 5, S725E-1).
     assert.deepEqual(await db.queryOne("SELECT summary, findings, checklist_json FROM homes_inspection_reports WHERE id = 'report-a'"),
-      { summary: "Roof sound; damp in the kitchen", findings: "[erased]", checklist_json: '{"roof":"ok"}' });
+      { summary: "[erased]", findings: "[erased]", checklist_json: PARTICIPANT_ERASURE_JSON_STUB });
+    // Risk evidence copies A's listing labels, so it becomes the stub; the staff summary stays (R6-1).
     assert.deepEqual(await db.queryOne("SELECT summary, review_note, evidence_json FROM homes_listing_risk_signals WHERE id = 'risk-a'"),
-      { summary: "Rent far above the area median", review_note: "[erased]", evidence_json: '{"medianMinor":100}' });
+      { summary: "Rent far above the area median", review_note: "[erased]", evidence_json: PARTICIPANT_ERASURE_JSON_STUB });
     assert.deepEqual(await db.queryOne("SELECT review_note FROM homes_verification_reviews WHERE id = 'verification-a'"), { review_note: "Photos match the inspection" });
     assert.deepEqual(await rows("SELECT id, reason, details, outcome_reason FROM homes_listing_reports WHERE id IN ('dispute-b', 'report-on-a', 'report-by-a', 'report-control') ORDER BY id"), [
       // The dispute about A's inspection on C's listing is found through B's booking of agent A.
@@ -1409,9 +1431,10 @@ test("erasure replaces only the values that name the number in records other peo
     });
     // An ID of A found among other IDs selects the cached result or staff metadata; others stay.
     assert.deepEqual(Object.fromEntries((await db.query<{ source_event_id: string; result_json: string }>("SELECT source_event_id, result_json FROM homes_inspection_mutation_results WHERE operation = 'r5'"))
-      .map((row) => [row.source_event_id, row.result_json === PARTICIPANT_ERASURE_JSON_STUB])), { "cache-names-a": true, "cache-control": false });
+      .map((row) => [row.source_event_id, row.result_json === PARTICIPANT_ERASURE_JSON_STUB])),
+      { "cache-names-a": true, "cache-control": false, "cache-upper-a": true, "cache-glued-a": true, "cache-glued-after-a": true, "cache-near-a": false, "cache-near28-a": false });
     assert.deepEqual(Object.fromEntries((await db.query<{ id: string; metadata_json: string }>("SELECT id, metadata_json FROM homes_staff_action_events WHERE action_type = 'r5'"))
-      .map((row) => [row.id, row.metadata_json === PARTICIPANT_ERASURE_JSON_STUB])), { "staff-names-a": true, "staff-control-r5": false });
+      .map((row) => [row.id, row.metadata_json === PARTICIPANT_ERASURE_JSON_STUB])), { "staff-names-a": true, "staff-control-r5": false, "staff-glued-a": true });
     await assert.rejects(() => db.execute("UPDATE homes_inspection_offers SET refund_terms = '[erased]' WHERE id = 'offer-c'"), /immutable/);
   } finally { await db.close(); }
 });
@@ -1491,5 +1514,112 @@ test("an inspection action resolved before erasure writes nothing once the parti
     const live = await seedWhatsAppHistory(db, "+2348000075132", TENANT, "live-actor");
     await applyToInspect(db, await resolveInspectionActor(db, { tenantId: TENANT, participantId: live.participant.id }), { displayName: "Live Applicant", experience: "Five years", sourceEventId: "live-apply" });
     assert.equal((await db.query("SELECT id FROM homes_inspection_applications WHERE participant_id = $1", [live.participant.id])).length, 1);
+  } finally { await db.close(); }
+});
+
+// Security review 5 (S725E-1, probe p80): the report and evidence an agent wrote are its own words.
+// When it erases they go whole, whatever spelling of its number, name, e-mail or address they hold.
+for (const path of ["homes-only", "canonical"] as const) {
+  test(`an erased agent's own report and evidence leave no copy of its name, contact details or number [${path}]`, async (context) => {
+    context.mock.timers.enable({ apis: ["Date"], now: Date.parse(TRUST_NOW) });
+    const db = openTestDatabase();
+    await runMigrations(db);
+    try {
+      const phone = "+2348031230001";
+      const [name, email, home] = ["Tunde Bakare", "tunde.bakare@example.com", "12 Admiralty Way"];
+      const staffUser = await createUser(db, { phoneNumber: "+2348000001005", name: "Staff", roles: ["ops_admin"] });
+      const staff: StaffActor = { userId: staffUser.id, phoneNumber: staffUser.phoneNumber, role: "ops_admin", sessionId: "ops-session", tenantId: TENANT };
+      const staffConfirm = async (actionType: StaffActionType, subjectId: string, options: Record<string, string>, eventId: string) => {
+        const staged = await stageStaffOperation(db, staff, { actionType, subjectId, options, reason: "Reviewed", now: TRUST_NOW, expiresAt: "2026-08-03T10:10:00.000Z" });
+        await confirmStaffOperation(db, staff, { actionType, subjectId, token: staged.token, sourceEventId: eventId, traceId: eventId, now: TRUST_NOW });
+      };
+      const challenge = await createHomesMobileAuthChallenge(db, { tenantId: TENANT, phoneNumber: phone } as never);
+      const signedIn = await verifyHomesMobileChallengeAndCreateSession(db, { tenantId: TENANT, challengeId: challenge.challengeId, code: (challenge as { code: string }).code, platform: "native" } as never);
+      const a = (signedIn.session as { participantId: string }).participantId;
+      const profile = { displayName: name, city: "Abuja", serviceArea: "Jabi", services: ["listing_inspection"], languages: ["English"], inspectionFeeMinorUnits: 10_000, feeCadence: "per_inspection",
+        cancellationWindowHours: 24, cancellationFeeMinorUnits: 0, scopeSummary: "Walkthrough with photos", approvalReference: "ap-a", approvedAt: "2026-08-01T09:00:00.000Z",
+        approvalExpiresAt: "2027-08-01T09:00:00.000Z", status: "active" };
+      await staffConfirm("register_inspection_agent", a, { profile: JSON.stringify(profile), expectedVersion: "0" }, "register-a");
+      const agent = (await db.queryOne<{ id: string; version: number }>("SELECT id, version FROM homes_inspection_agents WHERE participant_id = $1", [a]))!;
+      await staffConfirm("publish_inspection_slots", agent.id, { slots: JSON.stringify([{ startsAt: "2026-08-10T09:00:00.000Z", endsAt: "2026-08-10T10:00:00.000Z" }]), expectedVersion: String(agent.version) }, "slots-a");
+      const slot = (await db.queryOne<{ id: string }>("SELECT id FROM homes_inspection_agent_slots WHERE agent_id = $1", [agent.id]))!;
+      const listing = await seedTrustListing(db, "+2348000001002", "Jabi, Abuja near FMC");
+      const b = await getOrCreateHomesParticipant(db, { tenantId: TENANT, phoneNumber: "+2348000001003", now: TRUST_NOW });
+      const renter = await resolveInspectionActor(db, { tenantId: TENANT, participantId: b.id });
+      const request = await requestInspection(db, renter, { listingId: listing.id, agentId: agent.id, scope: "Check water pressure", note: "Gate code 4471", traceId: "t", now: TRUST_NOW, sourceEventId: "b-request" });
+      const { booking } = await confirmInspectionBooking(db, renter, { requestId: request.id, slotId: slot.id, expectedQuoteVersion: request.quote!.quoteVersion, sourceEventId: "b-book", traceId: "t", now: TRUST_NOW });
+      const at = "2026-08-10T09:30:00.000Z";
+      context.mock.timers.setTime(Date.parse(at));
+      const asAgent = await resolveInspectionActor(db, { tenantId: TENANT, participantId: a });
+      await submitInspectionEvidence(db, asAgent, { bookingId: booking.id, kind: "note", notes: "Call me on 0803 123 0001", sourceEventId: "a-evidence-1", traceId: "t", now: at });
+      await submitInspectionEvidence(db, asAgent, { bookingId: booking.id, kind: "note", sourceEventId: "a-evidence-2", traceId: "t", now: at,
+        notes: `Inspector ${name}, ${email}, home ${home}; zero eight zero three one two three zero zero zero one; 0803\u00b7123\u00b70001; 0803 -  123 -  0001` });
+      await submitInspectionEvidence(db, asAgent, { bookingId: booking.id, kind: "checklist", checklist: { inspector: name, contact: "0803~123~0001", home }, sourceEventId: "a-evidence-3", traceId: "t", now: at });
+      await submitInspectionReport(db, asAgent, { bookingId: booking.id, summary: `Report by ${name} (${email})`, findings: `Damp kitchen; I live at ${home}`,
+        checklist: { signedBy: name, phone: "0803#123#0001" }, sourceEventId: "a-report", traceId: "t", now: at });
+      context.mock.timers.setTime(Date.parse("2026-08-11T09:30:00.000Z"));
+
+      if (path === "homes-only") {
+        await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: a, actorId: `participant:${a}`, sourceEventId: "erase-agent", traceId: "erase-agent", authority: await homesErasureAuthority(db, TENANT, a) });
+      } else {
+        const userId = (await db.queryOne<{ user_id: string }>("SELECT user_id FROM homes_participants WHERE id = $1", [a]))!.user_id;
+        const admin = await createUser(db, { phoneNumber: "+2348099900077", name: "Privacy admin", roles: ["ops_admin"] });
+        const opened = await createPrivacyDeletionRequest(db, { userId, phoneNumber: phone });
+        const reviewed = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: opened.request.id, status: "completed", notes: "Verified", executionEnabled: true, uploadStorage: trustStorage });
+        assert.equal(reviewed.status, "completed");
+      }
+
+      assert.deepEqual(await db.queryOne("SELECT summary, findings, checklist_json FROM homes_inspection_reports WHERE booking_id = $1", [booking.id]),
+        { summary: "[erased]", findings: "[erased]", checklist_json: PARTICIPANT_ERASURE_JSON_STUB });
+      const evidence = await db.query<{ notes: string | null; checklist_json: string | null }>("SELECT notes, checklist_json FROM homes_inspection_evidence WHERE booking_id = $1 ORDER BY source_event_id", [booking.id]);
+      assert.equal(evidence.length, 3);
+      for (const row of evidence) {
+        assert.ok(row.notes === null || row.notes === "[erased]", `evidence note kept: ${row.notes}`);
+        assert.ok(row.checklist_json === null || row.checklist_json === PARTICIPANT_ERASURE_JSON_STUB, `evidence checklist kept: ${row.checklist_json}`);
+      }
+      // The renter's own words stay, and so do the agreed terms (the agent's quote) in the renter's records.
+      assert.deepEqual(await db.queryOne("SELECT scope, note, quote_scope FROM homes_inspection_requests WHERE id = $1", [request.id]),
+        { scope: "Check water pressure", note: "Gate code 4471", quote_scope: "Walkthrough with photos" });
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_inspection_bookings WHERE id = $1", [booking.id]))?.status, "completed");
+
+      const d = phone.slice(-10);
+      const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+      const needles: Record<string, string> = {
+        digits: d, intl: phone, spaced: `0${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`, middot: "0803\u00b7123\u00b70001", tilde: "0803~123~0001", hash_sep: "0803#123#0001",
+        words: "zero eight zero three", four_separators: "0803 -  123 -  0001", sha: sha(phone), sha_tenant: sha(`${TENANT}:${phone}`), md5: createHash("md5").update(phone).digest("hex"),
+        name, email, home,
+      };
+      const tables = await db.query<{ name: string }>("SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'p') ORDER BY relname");
+      const residue: Record<string, string[]> = {};
+      for (const [label, needle] of Object.entries(needles)) for (const table of tables) {
+        const found = await db.queryOne<{ count: string }>(`SELECT COUNT(*) AS count FROM "${table.name}" x WHERE strpos(x::text, $1) > 0`, [needle]);
+        if (Number(found?.count)) (residue[label] ??= []).push(`${table.name}(${found?.count})`);
+      }
+      // Homes-only erasure keeps the shared canonical user row by design (the account is not erased).
+      assert.deepEqual(residue, path === "homes-only" ? { digits: ["users(1)"], intl: ["users(1)"] } : {});
+    } finally { await db.close(); }
+  });
+}
+
+// Security review 5 (S725E-2, probe p84): a listing report or a push registration whose session was
+// resolved before erasure writes nothing once the participant is erased.
+test("a listing report or a push registration resolved before erasure writes nothing once the participant is erased", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const stale = await seedWhatsAppHistory(db, "+2348000075133", TENANT, "stale-writes");
+    const other = await seedWhatsAppHistory(db, "+2348000075134", TENANT, "stale-writes-lister");
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: stale.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-stale-writes", traceId: "erase-stale-writes",
+      authority: await homesErasureAuthority(db, TENANT, stale.participant.id) });
+    const report = (participantId: string, key: string) => reportHomesListing(db, { tenantId: TENANT, listingId: other.listing.id, reporterParticipantId: participantId, reason: "Scam", details: "Call 0800 007 5133", sourceEventId: key });
+    const device = (participantId: string, token: string) => registerHomesDeviceToken(db, { tenantId: TENANT, participantId, platform: "ios", pushToken: token });
+    await assert.rejects(() => report(stale.participant.id, "late-report"), /Sign in/);
+    await assert.rejects(() => device(stale.participant.id, "ExponentPushToken[late-after-erasure]"), /Sign in/);
+    assert.deepEqual(await db.query("SELECT id FROM homes_listing_reports WHERE reporter_participant_id = $1", [stale.participant.id]), []);
+    assert.deepEqual(await db.query("SELECT id FROM homes_mobile_device_tokens WHERE participant_id = $1", [stale.participant.id]), []);
+    // A live participant still reports and registers.
+    const live = await seedWhatsAppHistory(db, "+2348000075135", TENANT, "live-writes");
+    assert.equal((await report(live.participant.id, "live-report")).status, "open");
+    assert.equal((await device(live.participant.id, "ExponentPushToken[live-device]")).token.status, "active");
   } finally { await db.close(); }
 });

@@ -127,13 +127,17 @@ registry entry names owner conditions (rows the participant wrote or owns: every
 replaced) and party conditions (rows someone else wrote about something the participant is party
 to, such as a booking with its agent profile, a report on its listing, or a dispute a renter filed
 about an inspection the participant did as agent). In party rows only a value that itself names the
-number is replaced; the row's other values stay. Columns someone else writes inside the
-participant's own rows are listed as `writtenByOthers` and treated the same way: an agent's quote on
-the participant's request, staff outcome and escalation reasons on its report, staff and system
-risk-signal and verification notes on its listing, and the inspection report and evidence a renter
-received from it as agent. Other agents' offers on its requests are handled the same way by the
-history routine. So a reported participant who erases does not wipe the reporter's narrative or a
-staff safety note, unless that value names the number. Each condition is one indexed lookup
+number is replaced; the row's other values stay. Columns that only someone else writes, even inside
+the participant's own rows, are listed as `writtenByOthers` and treated the same way: an agent's
+quote on the participant's request, staff outcome and escalation reasons on its report, and staff
+and system risk-signal summaries and verification notes on its listing. Other agents' offers on its
+requests are handled the same way by the history routine. So a reported participant who erases does
+not wipe the reporter's narrative or a staff safety note, unless that value names the number. Text
+the participant wrote itself is never `writtenByOthers`: the inspection report and evidence it wrote
+as agent are replaced whole when it erases (the renter keeps the booking, its status and times), and
+risk evidence, which copies its listing's area label, becomes the stub. One copy of its own words
+stays in someone else's record: the quote it gave as agent, which the renter's request and booking
+keep as the terms they agreed, unless it names the number. Each condition is one indexed lookup
 (migration 173 adds the missing indexes), so the number pattern only runs over rows already found
 that way: at 100,000 unrelated rows per table the registry step takes about 0.1 s. Because nothing
 is parsed or cast, no stored value, however deep, large, escaped, invalid or holding a NUL escape,
@@ -146,9 +150,12 @@ inspection requests it made or was offered, and closed-beta tester entries), bec
 action metadata on those subjects or naming them becomes the stub. Audit snapshots of those
 subjects, of reports by, on or about the participant, and of its access grants become the stub;
 actor, action, subject, reason, outcome, time and IP stay (Homes never records a participant's IP,
-so an IP on these rows is the staff member's). The tenant-wide cache and staff scans match subject
-IDs as UUID tokens against the set in one pass per row, so their cost does not grow with the number
-of subjects (about 1 s at 100,000 rows, with or without 2,001 subjects).
+so an IP on these rows is the staff member's). The tenant-wide cache and staff scans read the first
+28 characters of every UUID-shaped token, in either case, in one pass per row, and search the text
+for a subject ID only when its first 28 characters appear. Their cost does not grow with the number
+of subjects (about 1 to 2 s at 100,000 rows, with or without 2,001 subjects), and a subject ID glued
+to other hex text or written in capitals is still found. Text crafted to hold the first 28
+characters of many subject IDs costs one search per such ID.
 Both history tables admit only that exact change through the erasure allowance; ordinary updates and
 deletes still fail. Staff writers now record only IDs, versions and status in metadata and audit
 snapshots, never a phone number, profile, scope text or staff reason. Staff-written `reason` and
@@ -156,12 +163,17 @@ snapshots, never a phone number, profile, scope text or staff reason. Staff-writ
 
 The number pattern matches the national number with a `+234`, `234`, `00234`, `0` or `(0)` prefix or
 none, with up to three separators between digits (spaces, tabs, line breaks, no-break, zero-width
-spaces, non-joiner and joiner, soft hyphen, dashes including en and em dashes, the minus sign and
-fullwidth hyphen-minus, dots, commas, slashes, underscores, parentheses, a URL-encoded space `%20`,
-and the JSON escapes `\n`, `\r`, `\t`, `\b`, `\f`, `\/`), and in ASCII, fullwidth or Arabic-Indic
-digits. It leaves longer digit runs alone and runs in linear time. Declared as not recognised:
-numbers written as words, four or more separators in a row, Devanagari and other digit scripts,
-digits written as JSON `\uXXXX` escapes, and a `%20` directly before the number. It selects a
+spaces, non-joiner and joiner, word joiner, the direction marks LRM, RLM and ALM and the bidi
+embedding, override and isolate controls, soft hyphen, dashes including en and em dashes, the minus
+sign and fullwidth hyphen-minus, dots, commas, colons, semicolons, vertical bars, slashes,
+underscores, parentheses, a URL-encoded space `%20`, and the JSON escapes `\n`, `\r`, `\t`, `\b`,
+`\f`, `\/`), and in ASCII, fullwidth or Arabic-Indic digits. It leaves longer digit runs alone and
+runs in linear time. Declared as not recognised: numbers written as words, four or more separators
+in a row, Devanagari, Bengali, superscript, circled and other digit forms, letters standing for
+digits, digits or separators written as JSON `\uXXXX` escapes or HTML entities, other separators
+(middle dot, bullet, small hyphen-minus U+FE63, `+`, `~`, `#`, quotes and apostrophes, backslash,
+brackets and braces, the ellipsis, fullwidth stops and parentheses, `%2D`, `&nbsp;`), and a `%20`
+directly before the number. It selects a
 separator-joined longer run, or a comma-grouped amount, that contains the same ten digits.
 
 Open access-pass checkouts are closed (`privacy_erased`), and a paid checkout that never became a

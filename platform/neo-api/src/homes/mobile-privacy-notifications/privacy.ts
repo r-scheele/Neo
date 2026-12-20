@@ -299,6 +299,7 @@ async function confirmHomesPrivacyRequestLocked(
     "Audit history of listing and search changes",
     "Homes event history kept for the platform record",
     "Records that belong to the other person in a match or an introduction",
+    "Inspection requests, bookings and reports that belong to someone else, and staff notes on your listings. Any value in them that names your number is removed; an inspection quote you gave as an agent stays in the renter's records unless it names your number",
   ];
   const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value. Every signed in device, verification code, push registration and staff access was removed.`;
   await db.execute(

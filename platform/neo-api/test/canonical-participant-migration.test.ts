@@ -128,6 +128,18 @@ test("migration 173 backfills links once, coordinates duplicates, backfills veri
     await db.execute("UPDATE users SET identity_state = 'suspended' WHERE id = 'suspended'");
     await insertFixtureHomesParticipant(db, "homes-suspended", "+2348000000109");
     await seedScopeBackfillFixture(db);
+    // Security review 5 (S725E-5): one historical inbound message holding a \u0000 escape, which
+    // jsonb refuses, must not fail the migration; its request stays in scope review.
+    await insertConfirmation(db, { actionId: "nul-action", chatId: "scoped-chat", userId: "scoped-owner", requestId: "nul-origin-request", eventId: "wamid.nul" });
+    await db.execute(
+      `INSERT INTO privacy_requests (id, user_id, phone_number, request_type, status, confirmation_code, requested_at)
+       VALUES ('nul-origin-request', 'scoped-owner', '+2348000000110', 'deletion', 'completed', 'SYNTHETIC-N', $1)`, [fixtureTime]);
+    await db.execute(
+      `INSERT INTO inbox_events (id, provider, event_type, provider_event_id, conversation_key, occurred_at, receipt_order,
+         payload_json, payload_hash, status, next_attempt_at, created_at, updated_at, tenant_id, domain, trace_id)
+       VALUES ('nul-origin', 'mock', 'whatsapp_message', 'wamid.nul', 'commerce-route:+2348000000110', $1, 9000005, $2, 'hash', 'completed', $1, $1, $1, 'neo', 'commerce', 'nul-origin')`,
+      [fixtureTime, '{"providerMessageId":"wamid.nul","fromPhoneNumber":"+2348000000110","text":"a\\u0000b","channelRoute":{"tenantId":"neo","domain":"commerce","routeId":"commerce-route"}}']);
+    await assert.rejects(() => db.queryOne("SELECT payload_json::jsonb FROM inbox_events WHERE id = 'nul-origin'"), /unsupported Unicode escape sequence/);
     const usersBefore = (await db.query("SELECT id FROM users")).length;
 
     await runMigrations(db);
@@ -186,6 +198,7 @@ test("migration 173 backfills links once, coordinates duplicates, backfills veri
     ), [
       { id: "ambiguous-request", tenant_id: null, domain: null, route_id: null, verified_origin_id: null, scope_review_required: true },
       { id: "foreign-origin-request", tenant_id: null, domain: null, route_id: null, verified_origin_id: null, scope_review_required: true },
+      { id: "nul-origin-request", tenant_id: null, domain: null, route_id: null, verified_origin_id: null, scope_review_required: true },
       { id: "scoped-request", tenant_id: "neo", domain: "commerce", route_id: "commerce-route", verified_origin_id: "scoped-origin", scope_review_required: false },
     ]);
     assert.equal((await db.queryOne<{ scope_review_required: boolean }>("SELECT scope_review_required FROM privacy_requests WHERE id = 'old-request-a'"))?.scope_review_required, true);

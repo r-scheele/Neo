@@ -5,7 +5,8 @@ import test from "node:test";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { once } from "node:events";
 import { createAppServer, guardDurableWorkerPass } from "../src/entry/dev-server";
-import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { createOrResumeHomesListingDraft, reportHomesListing } from "../src/homes/homes-listings";
+import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { activateHomesAccessCheckout, applyHomesAccessCheckoutWebhook, createSandboxHomesAccessCheckoutProvider, startHomesAccessCheckout } from "../src/homes/mobile-access-passes/access-pass-checkout";
@@ -535,6 +536,58 @@ test("an inspection action racing an erasure in flight waits for it and writes n
     assert.equal(await erasure, "committed");
     assert.equal(await apply, "refused: not_signed_in");
     assert.deepEqual(await db.query("SELECT id FROM homes_inspection_applications WHERE participant_id = $1", [draft.participant.id]), []);
+  } finally {
+    await gate?.close();
+    await eraser?.close();
+    await db.close();
+  }
+});
+
+// Security review 5 (S725E-2): a listing report and a push registration whose session was resolved
+// before an erasure that is still in flight wait for it, then write nothing.
+test("a listing report and a push registration racing an erasure in flight wait for it and write nothing for the erased participant", async () => {
+  const schema = `neo_test_${randomUUID().replaceAll("-", "")}`;
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema });
+  let eraser: AppDatabase | undefined;
+  let gate: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    eraser = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    gate = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    const draft = await seedParticipant(db, "+2348000075151", "write-race");
+    const lister = await seedParticipant(db, "+2348000075152", "write-race-lister");
+    const authority = await homesErasureAuthority(db, TENANT, draft.participant.id);
+    await db.execute("CREATE FUNCTION erasure_gate() RETURNS TRIGGER AS $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('erasure-gate')); RETURN NEW; END; $$ LANGUAGE plpgsql");
+    await db.execute("CREATE TRIGGER erasure_gate AFTER UPDATE ON homes_participants FOR EACH ROW WHEN (NEW.erased_at IS NOT NULL AND OLD.erased_at IS NULL) EXECUTE FUNCTION erasure_gate()");
+    const waiting = async (count: number) => {
+      for (let attempt = 0; attempt < 600; attempt += 1) {
+        const row = await gate!.queryOne<{ count: number }>(
+          `WITH RECURSIVE chain(pid) AS (SELECT pg_backend_pid() UNION SELECT a.pid FROM pg_stat_activity a JOIN chain c ON c.pid = ANY(pg_blocking_pids(a.pid)))
+           SELECT (COUNT(*) - 1)::int AS count FROM chain`);
+        if (Number(row?.count) >= count) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`fewer than ${count} sessions waited`);
+    };
+    let erasure: Promise<string> | undefined;
+    let report: Promise<string> | undefined;
+    let device: Promise<string> | undefined;
+    await gate.withAdvisoryLock("erasure-gate", async () => {
+      erasure = deleteHomesParticipantData(eraser!, { tenantId: TENANT, participantId: draft.participant.id, actorId: "privacy-fulfilment", sourceEventId: "erase-write-race", traceId: "erase-write-race", authority })
+        .then(() => "committed", (error: Error) => `failed: ${error.message}`);
+      await waiting(1);
+      report = reportHomesListing(db, { tenantId: TENANT, listingId: lister.listing.id, reporterParticipantId: draft.participant.id, reason: "Scam", details: "Call 0800 007 5151", sourceEventId: "racing-report" })
+        .then(() => "written", (error: Error) => `refused: ${error.message}`);
+      await waiting(2);
+      device = registerHomesDeviceToken(db, { tenantId: TENANT, participantId: draft.participant.id, platform: "ios", pushToken: "ExponentPushToken[racing-device]" })
+        .then(() => "written", (error: Error) => `refused: ${error.message}`);
+      await waiting(3);
+    });
+    assert.equal(await erasure, "committed");
+    assert.equal(await report, "refused: Sign in with your WhatsApp number to continue.");
+    assert.equal(await device, "refused: Sign in with your WhatsApp number to continue.");
+    assert.deepEqual(await db.query("SELECT id FROM homes_listing_reports WHERE reporter_participant_id = $1", [draft.participant.id]), []);
+    assert.deepEqual(await db.query("SELECT id FROM homes_mobile_device_tokens WHERE participant_id = $1", [draft.participant.id]), []);
   } finally {
     await gate?.close();
     await eraser?.close();

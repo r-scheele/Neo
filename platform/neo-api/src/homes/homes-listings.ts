@@ -669,6 +669,17 @@ export async function rejectHomesListing(
   return await terminalListingTransition(db, input, "rejected", "listing_rejected");
 }
 
+/**
+ * Share-locks a participant row inside the caller's transaction and refuses one that is gone or
+ * erased. A write whose session was resolved before an erasure committed waits for it here, then
+ * writes nothing for the erased participant. Take it before any other row lock.
+ */
+export async function requireLiveHomesParticipant(transaction: AppDatabase, tenantId: string, participantId: string): Promise<void> {
+  const participant = await transaction.queryOne<{ erased_at: string | null }>(
+    "SELECT erased_at FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR SHARE", [tenantId, participantId]);
+  if (!participant || participant.erased_at) throw new Error("Sign in with your WhatsApp number to continue.");
+}
+
 export async function reportHomesListing(
   db: AppDatabase,
   input: { tenantId: string; listingId: string; reporterParticipantId: string; reason: string; details?: string; sourceEventId: string; now?: string },
@@ -676,6 +687,8 @@ export async function reportHomesListing(
   const reason = boundedText(input.reason, "Homes report reason", 120);
   const details = input.details ? boundedText(input.details, "Homes report details", 1_000) : undefined;
   const now = input.now ?? new Date().toISOString();
+  return await db.transaction(async (db) => {
+  await requireLiveHomesParticipant(db, input.tenantId, input.reporterParticipantId);
   const existing = await db.queryOne<{ id: string; status: "open" }>(
     `SELECT id, status FROM homes_listing_reports
      WHERE tenant_id = $1 AND listing_id = $2 AND reporter_participant_id = $3 AND source_event_id = $4`,
@@ -689,7 +702,8 @@ export async function reportHomesListing(
     ) VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9)`,
     [id, input.tenantId, input.listingId, input.reporterParticipantId, reason, details ?? null, input.sourceEventId, now, now],
   );
-  return { id, status: "open" };
+  return { id, status: "open" as const };
+  });
 }
 
 export function homesListingReviewSummary(listing: HomesListing, fees: HomesListingFee[], media: HomesListingMedia[]): string {
