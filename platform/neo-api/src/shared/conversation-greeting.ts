@@ -19,36 +19,62 @@ export type GreetingContext = {
 
 export type GreetingWriter = (input: GreetingContext) => Promise<string>;
 
-export type GreetingReply = { body: string; source: "model" | "fallback" };
+export type GreetingReply = {
+  body: string;
+  source: "model" | "fallback";
+  /** Why the model reply was not used; absent when the model answered or no model is configured. */
+  failure?: "provider_error" | "rejected_text";
+  latencyMs?: number;
+};
 
 /** Writes a friendly reply that mirrors how the customer greeted Neo. Falls back to deterministic wording when the model is absent, slow, failing or returns unusable text. */
 export async function composeGreetingReply(writer: GreetingWriter | undefined, input: GreetingContext): Promise<GreetingReply> {
-  if (writer) {
-    try {
-      const accepted = acceptableGreeting(await writer(input));
-      if (accepted) return { body: accepted, source: "model" };
-    } catch {
-      // The greeting must never fail a turn; use the deterministic reply instead.
-    }
+  if (!writer) return { body: fallbackGreeting(input), source: "fallback" };
+  const startedAt = performance.now();
+  let failure: GreetingReply["failure"];
+  try {
+    const accepted = acceptableGreeting(await writer(input));
+    if (accepted) return { body: accepted, source: "model", latencyMs: Math.round(performance.now() - startedAt) };
+    failure = "rejected_text";
+  } catch {
+    // The greeting must never fail a turn; use the deterministic reply instead.
+    failure = "provider_error";
   }
-  return { body: fallbackGreeting(input), source: "fallback" };
+  return { body: fallbackGreeting(input), source: "fallback", failure, latencyMs: Math.round(performance.now() - startedAt) };
 }
 
-/** Rejects model output that is empty, too long, multi-paragraph, or contains links, markup or numbers (prices, phone numbers, times) Neo did not verify. */
+/** Rejects model output that is empty, too long, multi-paragraph, or contains links, domains, markup, numbers (prices, phone numbers, times) or offers Neo did not verify. */
 export function acceptableGreeting(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== "string" || /[\r\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(value)) return undefined;
   const text = value.replace(/[ \t]+/g, " ").trim();
   if (!text || text.length > GREETING_MAX_LENGTH) return undefined;
   if (text.split("\n").length > 2) return undefined;
-  if (/https?:|www\.|[<>`*_[\]{}]|\d/i.test(text)) return undefined;
-  return text;
+  if (/https?:|www\.|\b[\w-]+\.(?:[a-z]{2,})\b|[<>`*_~[\]{}]|\d|[₦$€£%]/i.test(text)) return undefined;
+  if (/\b(?:free|discounts?|deals?|offers?|promo(?:tion)?s?|sales?|deliver(?:y|ies|ed)?|prices?|naira|cheap(?:est)?|guarantee[sd]?|buy(?:ing)?|sell(?:ing)?|shop(?:ping)?|orders?)\b/i.test(text)) return undefined;
+  // Other text (a recap or checkpoint) may follow the greeting, so it must end as a sentence.
+  return /[\p{L}\p{N}]$/u.test(text) ? `${text}.` : text;
+}
+
+/** Greeting gestures and faces that may trail a greeting. Any other emoji (👟, 📦) may carry a request, so it keeps the message away from the greeting path. */
+const GREETING_EMOJI = new Set(Array.from("👋🙏😊🙂☺❤😁🤗😀😃😄🥰😍✌🤝💯🔥😎"));
+const TRAILING_GREETING_NOISE = new Set([...GREETING_EMOJI, " ", "!", ".", "?", ",", "\uFE0F", "\u200D", ...Array.from("🏻🏼🏽🏾🏿")]);
+
+/** Normalises how people type greetings on phones: smart apostrophes, repeated spaces and trailing greeting emoji. Linear time. */
+export function normalizeGreetingText(body: string): string {
+  const characters = Array.from(body.replace(/[’‘`]/g, "'").replace(/\s+/g, " ").trim());
+  let end = characters.length;
+  while (end > 0 && TRAILING_GREETING_NOISE.has(characters[end - 1]!)) end -= 1;
+  // Keep the punctuation that belongs to the words; only emoji are dropped.
+  const kept = characters.slice(0, end).join("");
+  const tail = characters.slice(end).filter((character) => /[!.?,]/.test(character)).join("");
+  return `${kept}${tail}`.trim();
 }
 
 type GreetingStyle = { opener: string; pidgin: boolean };
 
 /** Mirrors the customer's own greeting: "Good evening" gets "Good evening!", "How far" gets Pidgin, "Hey" gets "Hey!". */
 export function greetingStyle(body: string, now: string): GreetingStyle {
-  const text = body.trim().toLowerCase().replace(/[!.?,]+/g, " ").replace(/\s+/g, " ").trim();
+  const text = normalizeGreetingText(body).toLowerCase().replace(/[!.?,]+/g, " ").replace(/\s+/g, " ").trim();
   if (/\b(?:how\s+far|you\s+dey|how\s+body)\b/.test(text)) return { opener: "How far!", pidgin: true };
   const dayPart = /\b(?:(good)\s+)?(morning|afternoon|evening|day)\b/.exec(text);
   if (dayPart) {
@@ -70,8 +96,8 @@ export function fallbackGreeting(input: GreetingContext): string {
   const index = (Math.max(1, Math.trunc(input.sequence)) - 1) % 3;
   if (input.activeWorkflow) {
     return `${opener} ${(pidgin
-      ? ["Make we continue from where we stop.", "Your last step still dey here.", "We fit continue where you stop."]
-      : ["We can pick up where you left off.", "Good to see you again—your last step is still here.", "Welcome back—let’s continue where you left off."])[index]}`;
+      ? ["Make we continue from where we stop.", "E good to see you again.", "We fit continue where you stop."]
+      : ["We can pick up where you left off.", "Good to see you again.", "Welcome back—let’s continue where you left off."])[index]}`;
   }
   if (input.firstContact) {
     return pidgin
@@ -97,9 +123,11 @@ function capitalise(value: string): string {
 
 /** A model-written greeting using the same OpenAI-compatible Responses transport as the conversation planner, with one short attempt. */
 export function createOpenAiGreetingWriter(config: OpenAiConversationPlannerConfig): GreetingWriter {
-  const { generate } = createOpenAiJsonPlannerTransport({ ...config, maximumAttempts: 1, requestTimeoutMs: GREETING_REQUEST_TIMEOUT_MS });
+  const timeoutMs = Math.min(config.requestTimeoutMs ?? GREETING_REQUEST_TIMEOUT_MS, GREETING_REQUEST_TIMEOUT_MS);
+  const { generate } = createOpenAiJsonPlannerTransport({ ...config, maximumAttempts: 1, requestTimeoutMs: timeoutMs });
   return async (input) => {
-    const { proposedOutput } = await generate((model) => openAiGreetingPayload(model, input));
+    // The transport's own timer stops at the response headers; this signal also bounds reading the body.
+    const { proposedOutput } = await generate((model) => openAiGreetingPayload(model, input), AbortSignal.timeout(timeoutMs));
     return String(proposedOutput.reply ?? "");
   };
 }
@@ -120,13 +148,13 @@ export function openAiGreetingPayload(model: string, input: GreetingContext): Re
           input.activeWorkflow
             ? "They have something unfinished; a separate message will show where they left off, so do not ask what they need."
             : "End by inviting them, in their own style, to tell you what they need.",
-          "Use one or two short sentences. Do not list services or mention buying, selling, prices, numbers, times, links or promises. Use at most one emoji, and only if their message feels casual.",
+          "Use one or two short sentences. Do not list services or mention buying, selling, prices, numbers, times, links, offers or promises. Use at most one emoji, and only if their message feels casual.",
           "Return only a JSON object with the field reply.",
         ].join(" "),
       },
       {
         role: "user",
-        content: JSON.stringify({ greeting: input.body.slice(0, 80), localTimeInNigeria: local }),
+        content: JSON.stringify({ greeting: Array.from(input.body.trim()).slice(0, 80).join(""), localTimeInNigeria: local }),
       },
     ],
     text: {

@@ -17,7 +17,7 @@ import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/shared/whatsapp-flow-token";
 import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlanner, type ConversationReplyMode } from "../src/shared/commerce-conversation-contracts";
 import { createMockWhatsAppSignature, createMetaWhatsAppProvider, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
-import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, ingestWhatsAppWebhook, messageEventsForSession, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/commerce/orders";
 import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProvider } from "../src/shared/payments";
@@ -1297,6 +1297,15 @@ test("natural greeting variants get a friendly reply that mirrors the customer's
     ["How far?", `How far! ${pidginIntro}`],
     ["How you dey, Neo?", `How far! ${pidginIntro}`],
     ["What's up?", `Hey! All good here. ${intro}`],
+    ["What’s up", `Hey! All good here. ${intro}`],
+    ["How’s it going?", `I’m doing well, thanks for asking! ${intro}`],
+    ["Hi 👋", `Hi! ${intro}`],
+    ["Hello Neo 😊", `Hello! ${intro}`],
+    ["Hi Neo, good morning", `Good morning! ${intro}`],
+    ["Hey there Neo", `Hey! ${intro}`],
+    ["How body?", `How far! ${pidginIntro}`],
+    ["Hi,", `Hi! ${intro}`],
+    ["whats up", `Hey! All good here. ${intro}`],
   ];
 
   for (const [index, [greeting, reply]] of greetings.entries()) {
@@ -1341,8 +1350,24 @@ test("a model-written greeting is used when valid and replaced by the mirrored r
       assert.deepEqual(requests, [{ body: greeting, firstContact: true, activeWorkflow: false }]);
       assert.equal(result.outboundMessage?.body, reply);
       assert.equal(result.outboundMessage?.messageType, "text");
+      const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
+      const telemetry = (JSON.parse(decision?.tool_results_json ?? "{}") as { greeting?: { source?: string; modelFailure?: string; modelLatencyMs?: number } }).greeting;
+      assert.equal(telemetry?.source, index === 0 ? "model" : "fallback");
+      assert.equal(telemetry?.modelFailure, [undefined, "rejected_text", "rejected_text", "provider_error"][index]);
+      assert.equal(typeof telemetry?.modelLatencyMs, "number");
     });
   }
+});
+
+test("a model greeting is reused only for the activity state it was written for", () => {
+  const prepared = { body: "Evening! Nice to hear from you.", source: "model" as const, firstContact: false, activeWorkflow: false };
+  const context = { body: "Good evening", now: "2026-07-16T18:00:00.000Z", sequence: 2, firstContact: false, activeWorkflow: false };
+  assert.deepEqual(greetingForTurn(prepared, context), { body: "Evening! Nice to hear from you.", sequence: 2, source: "model" });
+  const changed = greetingForTurn(prepared, { ...context, activeWorkflow: true });
+  assert.equal(changed.source, "fallback");
+  assert.match(changed.body, /^Good evening! /);
+  assert.equal(greetingForTurn({ ...prepared, source: "fallback" }, context).source, "fallback");
+  assert.equal(greetingForTurn(undefined, context).body, "Good evening! Good to hear from you. What do you need?");
 });
 
 test("buyer entry buttons route deterministically without planner help", async () => {
@@ -1521,10 +1546,12 @@ test("returning to an active checkout shows one refreshed recap with continue an
     assert.equal(second.session.currentIntent, fixture.staged.session.currentIntent);
     assert.equal(secondMetadata.buyerDiscovery?.pendingActionId, originalMetadata.buyerDiscovery?.pendingActionId);
     assert.equal(secondMetadata.presentation?.greetingSequence, 2);
-    assert.match(first.outboundMessage?.body ?? "", /Welcome back/i);
-    assert.match(first.outboundMessage?.body ?? "", /reviewing an order from/i);
-    assert.match(first.outboundMessage?.body ?? "", /Price, stock, and the delivery quote still match/i);
-    assert.equal(first.outboundMessage?.body, second.outboundMessage?.body);
+    assert.match(first.outboundMessage?.body ?? "", /^Good morning! /);
+    assert.match(second.outboundMessage?.body ?? "", /^How far! /);
+    for (const greeting of [first, second]) {
+      assert.match(greeting.outboundMessage?.body ?? "", /reviewing an order from/i);
+      assert.match(greeting.outboundMessage?.body ?? "", /Price, stock, and the delivery quote still match/i);
+    }
     assert.deepEqual(firstButtons.map((button) => button.id), ["Continue current task", "Cancel this task"]);
     assert.deepEqual(firstButtons.map((button) => button.title), ["Continue", "Cancel this task"]);
     assert.deepEqual(JSON.parse(firstDecision?.required_tools_json ?? "[]"), []);
@@ -1596,13 +1623,26 @@ test("greetings preserve seller work and keep routine support open in parallel",
       intent: "product_creation",
       roleContext: "seller",
     });
-    const draftGreeting = await ingestMockWhatsApp(db, "greeting-workflow-product-hello", "Hello Neo", sellerPhone);
+    const greetRequests: Array<{ firstContact: boolean; activeWorkflow: boolean }> = [];
+    const draftGreeting = await ingestMockWhatsApp(db, "greeting-workflow-product-hello", "Hello Neo", sellerPhone, {
+      conversationPlanner: {
+        name: "greeting-writer",
+        plan() {
+          throw new Error("a pure greeting must not invoke the planner");
+        },
+        async greet(input) {
+          greetRequests.push({ firstContact: input.firstContact, activeWorkflow: input.activeWorkflow });
+          return "Hello again! Good to see you.";
+        },
+      },
+    });
+    assert.deepEqual(greetRequests, [{ firstContact: false, activeWorkflow: true }]);
     const draftButtons = (draftGreeting.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
 
     assert.equal(draft.session.state, "product_creation_confirm");
     assert.equal(draftGreeting.session.state, "product_creation_confirm");
     assert.deepEqual(draftButtons.map((button) => button.id), ["publish", "edit details", "keep as draft"]);
-    assert.match(draftGreeting.outboundMessage?.body ?? "", /^Hello! (?:We can pick up where you left off|Good to see you again—your last step is still here|Welcome back—let’s continue where you left off)\./);
+    assert.match(draftGreeting.outboundMessage?.body ?? "", /^Hello again! Good to see you\.\n\n/);
     assert.match(draftGreeting.outboundMessage?.body ?? "", /Indigo Ankara Dress/i);
 
     const published = await confirmDraftPublication(db, "greeting-workflow-product-publish", sellerPhone, {
@@ -2266,11 +2306,23 @@ test("idle seller greetings preserve the completed workspace without exposing pa
   await withWhatsAppDb(async (db) => {
     await ingestMockWhatsApp(db, "wa-event-register-reset-1", "Register my shop", "+2348011111111", { intent: "seller_registration", roleContext: "seller" });
     await ingestMockWhatsApp(db, "wa-event-register-reset-2", "Hi");
+    let greetCalls = 0;
     const result = await ingestMockWhatsApp(db, "wa-event-register-reset-3", "Hi Neo", "+2348011111111", {
-      intent: "seller_registration",
-      roleContext: "seller",
       appUrl: "https://app.example.test",
+      conversationPlanner: {
+        name: "greeting-writer",
+        plan() {
+          throw new Error("a pure greeting must not invoke the planner");
+        },
+        async greet() {
+          greetCalls += 1;
+          return "Hi! What can I do for you?";
+        },
+      },
     });
+    assert.equal(greetCalls, 0, "an idle seller sees the workspace summary, so no greeting is written");
+    const idleDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
+    assert.equal((JSON.parse(idleDecision?.tool_results_json ?? "{}") as { greeting?: unknown }).greeting, undefined);
     const metadata = result.session.metadata as { sellerRegistration?: unknown };
 
     assert.equal(result.session.currentIntent, "seller_registration");
@@ -3315,7 +3367,7 @@ test("compound buyer turns preserve confirmed constraints and persist a validate
     const casualState = (casual.session.metadata as typeof metadata).commerceState;
     assert.equal(casual.session.state, second.session.state);
     assert.equal(casual.outboundMessage?.messageType, "interactive");
-    assert.match(casual.outboundMessage?.body ?? "", /Welcome back\. You were looking for leather loafers brown size 43 in Kaduna tomorrow/i);
+    assert.match(casual.outboundMessage?.body ?? "", /^I’m doing well, thanks for asking! .+ You were looking for leather loafers brown size 43 in Kaduna tomorrow/i);
     assert.deepEqual(((casual.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title), ["Continue", "Cancel this task"]);
     assert.equal(casualState?.buyer.colour, "brown");
     assert.equal(casualState?.buyer.size, "43");
