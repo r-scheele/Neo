@@ -77,19 +77,35 @@ WITH confirmations AS MATERIALIZED (
          parsed.payload #>> '{channelRoute,domain}' AS route_domain,
          parsed.payload #>> '{channelRoute,routeId}' AS route_id,
          canonical_participant_phone_key(parsed.payload ->> 'fromPhoneNumber') AS phone_key
-  -- A payload holding a \u0000 escape cannot be cast (jsonb refuses it); it is skipped, so its
-  -- request stays in scope review instead of failing the migration.
+  -- Only payloads jsonb accepts are parsed. A \u0000 escape, a lone surrogate (a split emoji)
+  -- or any other text jsonb refuses would otherwise abort the migration and the deploy.
   FROM inbox_events origin
-  CROSS JOIN LATERAL (SELECT CASE WHEN strpos(origin.payload_json, '\u0000') = 0 THEN origin.payload_json::jsonb END AS payload) parsed
+  CROSS JOIN LATERAL (SELECT pg_input_is_valid(origin.payload_json, 'jsonb') AS valid) checked
+  CROSS JOIN LATERAL (SELECT CASE WHEN checked.valid THEN origin.payload_json::jsonb END AS payload) parsed
+  WHERE origin.event_type = 'whatsapp_message' AND checked.valid AND EXISTS (SELECT 1 FROM confirmations)
+), unparseable AS MATERIALIZED (
+  SELECT origin.id, origin.tenant_id, origin.domain, origin.payload_json AS raw
+  FROM inbox_events origin
   WHERE origin.event_type = 'whatsapp_message' AND EXISTS (SELECT 1 FROM confirmations)
-), proof AS (
-  SELECT confirmation.request_id, confirmation.tenant_id, confirmation.domain, origin.route_id, origin.id AS origin_id,
-         count(*) OVER (PARTITION BY confirmation.request_id) AS proofs
+    AND NOT pg_input_is_valid(origin.payload_json, 'jsonb')
+), candidates AS (
+  SELECT confirmation.request_id, confirmation.tenant_id, confirmation.domain, origin.route_id, origin.id AS origin_id
   FROM confirmations confirmation
   JOIN origins origin ON origin.message_id = confirmation.confirmation_event_id
     AND origin.tenant_id = confirmation.tenant_id AND origin.domain = confirmation.domain
     AND origin.route_tenant = confirmation.tenant_id AND origin.route_domain = confirmation.domain
     AND origin.phone_key = confirmation.phone_key
+  UNION ALL
+  -- An origin that cannot be parsed may still be this confirmation's message. It counts as a
+  -- candidate with no route, so its request stays in scope review rather than being scoped to
+  -- whichever other origin happened to parse.
+  SELECT confirmation.request_id, confirmation.tenant_id, confirmation.domain, NULL, origin.id
+  FROM confirmations confirmation
+  JOIN unparseable origin ON origin.tenant_id = confirmation.tenant_id AND origin.domain = confirmation.domain
+    AND strpos(origin.raw, confirmation.confirmation_event_id) > 0
+), proof AS (
+  SELECT candidate.*, count(*) OVER (PARTITION BY candidate.request_id) AS proofs
+  FROM candidates candidate
 )
 UPDATE privacy_requests request
 SET tenant_id = proof.tenant_id, domain = proof.domain, route_id = proof.route_id,
