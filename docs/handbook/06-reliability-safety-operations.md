@@ -99,22 +99,48 @@ revoked or either side is erased. Dispatch and erasure lock the introduction bef
 participants, so an erasure waits for an in-flight send instead of deadlocking with it. A send that
 settles after erasure leaves no provider response or reference on the erased row; a row cancelled
 while its send was in flight records only that it completed (`privacy_erased_in_flight`), and a
-late failure or deferral on an erased row is a no-op. A failed worker pass is logged by error name
-and retried on the next tick. Reviewed WhatsApp and app confirmations keep their outcome but lose the
-actor, session, payload and summary. Bank destinations are cleared, inspection applications, request
-notes, offer text, agent scope summaries, evidence notes, report summaries and booking cancellation
-reasons are redacted. Redaction matches every usual spelling of the national number (`+234`, `234`,
-`0`, `(0)` or no prefix, with spaces, dashes, dots or parentheses) and leaves longer digit runs
-alone. Open access-pass checkouts are closed (`privacy_erased`); a signed payment that still arrives
-is never a pass and is recorded as `refund_review` for staff, with no refund sent. The participant keeps an opaque `deleted:participant:<id>` marker
+late failure or deferral on an erased row is a no-op. Inbound messages are settled the same way: the
+worker re-reads the claimed row under the conversation lock and never runs the handler for an erased
+message, and a late completion or failure of an erased inbox row records nothing. A failed worker
+pass is logged by error name and a stable code (never the message) and retried on the next tick.
+Reviewed WhatsApp and app confirmations keep their outcome but lose the actor, session, payload and
+summary. Bank destinations are cleared and inspection applications and offer text are redacted.
+
+Free text and JSON are covered by one registry, `HOMES_PARTICIPANT_ERASURE_CLASSIFICATION` in
+`src/neo-core/data-classification.ts`. Every text and JSON column of every `homes_*` table and of the
+shared queue and confirmation tables is listed exactly once: redacted on erasure (with the SQL owner
+condition that scopes it to rows the participant wrote, owns or is a party to, in the same tenant),
+erased by a dedicated step, structured, never personal, or deferred. Erasure redacts every
+redacted column of the owned rows from that registry, so the agent's scope summary copied onto
+another person's request or booking, report findings and checklists, rating comments, dispute
+reasons and listing fees are all reached. A test fails when a new text or JSON column, or a new
+Homes table, is not classified. JSON columns are redacted inside keys, strings and numbers and stay
+valid JSON; a value under a UNIQUE constraint gets its row id appended so two redacted values never
+collide. The inspection idempotency cache keeps its replay key and payload digest, and its result
+becomes `{"privacyErased":true}` through the same erasure allowance; ordinary updates still fail.
+
+Redaction matches the national number with a `+234`, `234`, `00234`, `0` or `(0)` prefix or none,
+with up to three separator characters between digits (spaces, tabs, line breaks, no-break and
+zero-width spaces, dashes including en and em dashes, dots, slashes, underscores, parentheses), and
+in ASCII, fullwidth or Arabic-Indic digits. It leaves longer digit runs alone and runs in linear
+time. It does not recognise numbers written as words, and it over-redacts a separator-joined
+longer run that contains the same ten digits (for example a `+1` number); both are declared.
+
+Open access-pass checkouts are closed (`privacy_erased`), and a paid checkout that never became a
+pass moves to `refund_review` with an audit row. A signed payment that still arrives, including one
+whose paid write races the erasure, is never a pass: the paid write is guarded on the owner not
+being erased, and the checkout is recorded as `refund_review` for staff, with no refund sent. A
+later failure callback never clears `refund_review`. Staff do not yet have a listing of refund
+reviews; that is a follow-up. The participant keeps an opaque `deleted:participant:<id>` marker
 with no user link, so the same number can enrol again as a new participant. Immutable Homes history
 is redacted only by `homes_privacy_redact_participant_history` inside the erasure transaction: the
 event triggers admit a change only for an erased, unlinked participant that still holds the number
 being redacted, with a deletion request of that participant or number. Ordinary UPDATE and DELETE
 still fail, and once the marker replaces the number no scope can name it again. The application
 owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other roles out; the state
-check is what makes a call outside erasure harmless, and the routines pin `search_path` to their
-schema with `pg_temp` last so a temporary table cannot fake that state. Canonical account erasure erases the linked
+check is what makes a call outside erasure harmless. The routines and the history, inspection-offer
+and inspection-event trigger functions pin `search_path` to their schema with `pg_temp` last, so
+neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
 Homes participant first, before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired

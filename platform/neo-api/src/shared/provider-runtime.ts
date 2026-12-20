@@ -22,7 +22,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -900,6 +900,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
   const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...(dependencies.domainQueueRegistrations ?? []));
   return {
     async inbox(event: InboxEvent) {
+      // A claimed event can be erased before its handler runs; its claim copy still holds the
+      // message, so it is never dispatched once the row is erased.
+      if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
       return await dispatchDomainInbox(db, queueDirectory, event);
     },
     async outbox(command: OutboxCommand) {

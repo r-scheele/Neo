@@ -9,8 +9,12 @@ import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoA
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import {
   assertNeoCoreDataClassificationCovers,
+  assertParticipantErasureClassificationCovers,
   assertPlatformIdentityDataClassificationCovers,
+  HOMES_PARTICIPANT_ERASURE_CLASSIFICATION,
   NEO_CORE_DATA_CLASSIFICATION,
+  PARTICIPANT_ERASURE_SHARED_TABLES,
+  participantErasureColumnGaps,
   PLATFORM_IDENTITY_DATA_CLASSIFICATION,
   PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION,
   type NeoCoreTableClassification,
@@ -290,6 +294,64 @@ test("platform identity registry classifies every table and column created from 
     await db.execute('CREATE TABLE "unclassified_identity_table" (id TEXT PRIMARY KEY)');
     const expanded = (await tables()).filter((name) => !before.has(name) && !name.startsWith("neo_"));
     assert.throws(() => assertPlatformIdentityDataClassificationCovers(expanded), /Missing: unclassified_identity_table/);
+  } finally {
+    await db.close();
+  }
+});
+
+test("participant erasure classifies every text and JSON column of every Homes and shared queue table", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tables = async () => (await db.query<{ name: string }>(
+      `SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'p')
+         AND (left(relname, 6) = 'homes_' OR relname = ANY($1::text[])) ORDER BY relname`,
+      [[...PARTICIPANT_ERASURE_SHARED_TABLES]],
+    )).map(({ name }) => name);
+    // Every column that can hold text: a new free-text or JSON column must be classified before it ships.
+    const textColumnsOf = async (table: string) => (await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1
+         AND data_type IN ('text', 'character varying', 'character', 'json', 'jsonb') ORDER BY column_name`,
+      [table],
+    )).map(({ column_name }) => column_name);
+    const homesTables = await tables();
+    assertParticipantErasureClassificationCovers(homesTables);
+    assert.equal(new Set(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.map((entry) => entry.table)).size, HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.length);
+
+    // Tables whose rows a trigger refuses to UPDATE can only be reached by a dedicated, allowance-gated step.
+    const guarded = new Set((await db.query<{ name: string }>(
+      `SELECT DISTINCT c.relname AS name FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE c.relnamespace = current_schema()::regnamespace AND NOT t.tgisinternal AND (t.tgtype & 16) <> 0`,
+    )).map(({ name }) => name));
+    const unique = await db.query<{ table_name: string; definition: string }>(
+      `SELECT c.relname AS table_name, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+        WHERE c.relnamespace = current_schema()::regnamespace AND i.indisunique`,
+    );
+    for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+      assert.deepEqual(participantErasureColumnGaps({ table, participantErasure: columns }, await textColumnsOf(table)), [], `${table} has unclassified or doubly classified text columns`);
+      const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
+      if (redacted.length === 0) continue;
+      assert.ok(columns.owner, `${table} redacts columns but has no owner condition`);
+      // The owner condition is valid SQL scoped by tenant and participant.
+      assert.match(columns.owner!, /\$2/, `${table} owner condition must name the participant`);
+      await db.queryOne(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = $1 AND (${columns.owner})`, ["tenant", "participant"]);
+      assert.ok(!guarded.has(table), `${table} refuses UPDATE in a trigger; erase it in a dedicated step`);
+      for (const column of [...(columns.redact ?? []), ...(columns.redactJson ?? [])]) {
+        const collides = unique.some((index) => index.table_name === table && new RegExp(`[(, ]${column}[,)]`).test(index.definition));
+        assert.ok(!collides, `${table}.${column} is UNIQUE: classify it as redactDistinct so redaction cannot collide`);
+      }
+    }
+
+    // The ratchet catches a new free-text column and a new Homes table.
+    const fees = HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.find((entry) => entry.table === "homes_listing_fees")!;
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN private_note TEXT");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["private_note"]);
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN extra_json JSONB");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["extra_json", "private_note"]);
+    await db.execute('CREATE TABLE "homes_unclassified" (id TEXT PRIMARY KEY, note TEXT)');
+    const expanded = await tables();
+    assert.throws(() => assertParticipantErasureClassificationCovers(expanded), /Missing: homes_unclassified/);
+    assert.throws(() => assertParticipantErasureClassificationCovers(homesTables.filter((name) => name !== "homes_listing_fees")), /Extra: homes_listing_fees/);
   } finally {
     await db.close();
   }

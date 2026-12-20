@@ -343,7 +343,11 @@ export async function completeInboxEvent(db: AppDatabase, id: string, result?: u
        lease_expires_at = NULL, updated_at = $4 WHERE id = $5 AND status = 'processing'`,
       [result === undefined ? null : canonicalJson(result), outcome, now, now, id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Inbox event is not claimed for completion.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedInboxSettlement(transaction, id);
+      if (erased) return erased;
+      throw new Error("Inbox event is not claimed for completion.");
+    }
     const event = await getInboxEvent(transaction, id);
     await recordInboxQueueLifecycle(transaction, event, {
       code: "queue.completed",
@@ -391,7 +395,11 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
        error_type = $3, error_message = $4, updated_at = $5 WHERE id = $6 AND status = 'processing'`,
       [status, next, errorName(error), errorMessage(error), now, event.id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Inbox event is not claimed for failure.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedInboxSettlement(transaction, event.id);
+      if (erased) return erased;
+      throw new Error("Inbox event is not claimed for failure.");
+    }
     const failed = await getInboxEvent(transaction, event.id);
     await recordInboxQueueLifecycle(transaction, failed, {
       code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
@@ -504,6 +512,19 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
  * Privacy erasure cancels and empties a row even while its send is in flight. That row is
  * already settled: a late failure, deferral or ambiguity writes nothing onto it.
  */
+// Privacy erasure settles an in-flight inbox event itself: the payload is gone and the row is a
+// dead letter. The worker that still held the claim has nothing to record, and it is not an error.
+async function erasedInboxSettlement(db: AppDatabase, id: string): Promise<InboxEvent | undefined> {
+  const erased = await db.queryOne("SELECT id FROM inbox_events WHERE id = $1 AND status IN ('completed', 'dead_letter') AND privacy_erased_at IS NOT NULL", [id]);
+  return erased ? await getInboxEvent(db, id) : undefined;
+}
+
+/** True once privacy erasure has emptied this inbox event; its handler must not run. */
+export async function inboxEventPrivacyErased(db: AppDatabase, id: string): Promise<boolean> {
+  const row = await db.queryOne<{ privacy_erased_at: string | null }>("SELECT privacy_erased_at FROM inbox_events WHERE id = $1", [id]);
+  return Boolean(row?.privacy_erased_at);
+}
+
 async function erasedOutboxSettlement(db: AppDatabase, id: string): Promise<OutboxCommand | undefined> {
   const erased = await db.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND status IN ('cancelled', 'completed') AND privacy_erased_at IS NOT NULL", [id]);
   return erased ? await getOutboxCommand(db, id) : undefined;
@@ -532,7 +553,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         occurredAt: options.now ?? inbox.updatedAt,
         stage: "provider",
       });
-      const result = await db.withAdvisoryLock(`conversation:${inbox.conversationKey}`, () => handlers.inbox(inbox));
+      // Erasure may have emptied the event after the claim. Under the conversation lock the
+      // handler sees the row as it is now, so an erased message is settled without a reply.
+      const result = await db.withAdvisoryLock(`conversation:${inbox.conversationKey}`, async () =>
+        await inboxEventPrivacyErased(db, inbox.id) ? { outcome: "privacy_erased" } : await handlers.inbox(inbox));
       options.afterHandler?.("inbox", inbox.id);
       const outcome = typeof result === "object" && result && "outcome" in result ? String((result as { outcome: unknown }).outcome) : "processed";
       await completeInboxEvent(db, inbox.id, result, options.now, outcome);

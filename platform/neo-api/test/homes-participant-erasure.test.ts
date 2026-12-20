@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
@@ -11,6 +11,7 @@ import { upsertHomesAccessOffer } from "../src/homes/mobile-access-passes/access
 import { hashChallengeCode, updateHomesLinkedProfile, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { createHomesMobileRouter } from "../src/homes/homes-mobile-router";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION } from "../src/neo-core/data-classification";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
@@ -283,7 +284,162 @@ async function seedErasureSubjects(db: AppDatabase, input: { participantId: stri
      VALUES ('connection-event-x', $1, 'match', 'match-x', $2, 'interest_expressed', 'connection-x', $3, $4, $5)`,
     [TENANT, phone, `trace:${phone}`, JSON.stringify({ contact: phone }), now],
   );
-  return { alert: alert.command.id, delivered: delivered.command.id, checkout, checkoutProvider };
+  return { alert: alert.command.id, delivered: delivered.command.id, checkout, checkoutProvider, requester };
+}
+
+/**
+ * The free-text and JSON columns the participant can write, or that copy what they wrote, named
+ * here and not read from the registry: a column the registry stops redacting stays seeded with the
+ * number and fails the scan. Every column the registry redacts must also be listed here.
+ */
+const PARTICIPANT_TEXT_COLUMNS: Record<string, { text: string[]; json: string[] }> = {
+  homes_inspection_agent_ratings: { text: ["comment"], json: [] },
+  homes_inspection_agents: { text: ["city", "service_area", "scope_summary"], json: ["services", "languages"] },
+  homes_inspection_bookings: { text: ["scope", "cancellation_reason"], json: [] },
+  homes_inspection_evidence: { text: ["notes"], json: ["checklist_json"] },
+  homes_inspection_reports: { text: ["summary", "findings"], json: ["checklist_json"] },
+  homes_inspection_requests: { text: ["scope", "note", "quote_scope"], json: [] },
+  homes_listing_fees: { text: ["label"], json: [] },
+  homes_listing_media: { text: ["original_name", "room_label"], json: [] },
+  homes_listing_report_evidence: { text: ["note"], json: [] },
+  homes_listing_reports: { text: ["reason", "details", "outcome_reason", "escalation_reason"], json: [] },
+  homes_listing_risk_signals: { text: ["summary", "review_note"], json: ["evidence_json"] },
+  homes_listings: { text: ["apartment_type", "area_label"], json: ["rental_costs_json"] },
+  homes_mobile_listing_profiles: { text: ["agency_name"], json: [] },
+  homes_operations_tasks: { text: ["question", "reply"], json: ["context_json"] },
+  homes_rental_cost_reviews: { text: [], json: ["input_json", "breakdown_json", "previous_breakdown_json", "previous_legacy_json"] },
+  homes_self_visits: { text: ["access_evidence", "outcome", "charges_text", "meeting_details", "preferred_slots"], json: [] },
+  homes_shortlist: { text: ["note"], json: [] },
+  homes_verification_reviews: { text: ["review_note"], json: [] },
+};
+
+/** Every column the participant-erasure registry redacts, by table. */
+function registryRedactedColumns(): Map<string, { text: string[]; json: string[] }> {
+  const map = new Map<string, { text: string[]; json: string[] }>();
+  for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+    const text = [...(columns.redact ?? []), ...(columns.redactDistinct ?? [])];
+    const json = [...(columns.redactJson ?? [])];
+    if (text.length + json.length > 0) map.set(table, { text, json });
+  }
+  return map;
+}
+
+/**
+ * One row the participant owns, wrote or is a party to in every table the registry redacts, then
+ * every redacted column of those rows set to text holding the number in every spelling. The rows
+ * are named here, not found through the registry's owner conditions, so a narrowed condition
+ * leaves a seeded row unredacted and fails the scan. A live counterpart's fee and inspection cache
+ * row carry the number too and must be kept.
+ */
+async function seedClassifiedText(db: AppDatabase, input: { participantId: string; phone: string; listingId: string; requesterParticipantId: string; requesterListingId: string }) {
+  const { participantId, phone, listingId, requesterParticipantId, requesterListingId } = input;
+  const now = new Date().toISOString();
+  const later = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+  const d = phone.slice(-10);
+  const spellings = [...phoneSpellings(phone), phone, `00234 ${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`, `0${d.slice(0, 3)}\u00a0${d.slice(3, 6)}\u2013${d.slice(6)}`,
+    `0${d.slice(0, 3)}/${d.slice(3, 6)}/${d.slice(6)}`, [..."0" + d].map((digit) => String.fromCharCode(0xff10 + Number(digit))).join("")];
+  const written = `call ${spellings.join(", or ")}`;
+  await db.execute("UPDATE homes_inspection_requests SET agent_id = 'agent-x' WHERE id = 'inspection-y'");
+  const insert = async (sql: string, params: unknown[]) => { await db.execute(sql, params); };
+  await insert("INSERT INTO homes_inspection_agent_ratings (id, tenant_id, booking_id, agent_id, requester_participant_id, rating, comment, source_event_id, created_at) VALUES ('rating-x', $1, 'booking-x', 'agent-x', $2, 4, 'ok', 'rating-x', $3)", [TENANT, participantId, now]);
+  await insert("INSERT INTO homes_inspection_agent_ratings (id, tenant_id, booking_id, agent_id, requester_participant_id, rating, comment, source_event_id, created_at) VALUES ('rating-y', $1, 'booking-y', 'agent-x', $2, 2, 'ok', 'rating-y', $3)", [TENANT, requesterParticipantId, now]);
+  for (const [id, listing, owner] of [["fee-x", listingId, participantId], ["fee-x2", listingId, participantId], ["fee-control", requesterListingId, requesterParticipantId]]) {
+    await insert("INSERT INTO homes_listing_fees (id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, source_event_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $1, 1000, 'NGN', 'one_time', $1, $5, $5)", [id, TENANT, listing, owner, now]);
+  }
+  await insert(`INSERT INTO homes_listing_media (id, tenant_id, listing_id, owner_participant_id, classification, media_type, status, provider, provider_media_id, provider_message_id, source_event_id,
+      original_name, content_type, byte_size, content_sha256, storage_key, created_at) VALUES ('media-x', $1, $2, $3, 'interior', 'photo', 'private_draft', 'meta', 'pm-x', 'pmsg-x', 'media-x', 'x.jpg', 'image/jpeg', 100, 'sha', 'storage/media-x', $4)`, [TENANT, listingId, participantId, now]);
+  await insert(`INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, status, source_event_id, created_at, updated_at, escalation_reason, escalated_by_user_id, escalated_at)
+      VALUES ('listing-report-x', $1, $2, $3, 'inspection_dispute:x', 'open', 'listing-report-x', $4, $4, 'x', 'staff-x', $4)`, [TENANT, requesterListingId, participantId, now]);
+  for (const id of ["report-evidence-x", "report-evidence-x2"]) {
+    await insert("INSERT INTO homes_listing_report_evidence (id, tenant_id, report_id, evidence_kind, note, created_at) VALUES ($1, $2, 'listing-report-x', 'photo', $1, $3)", [id, TENANT, now]);
+  }
+  await insert("INSERT INTO homes_listing_risk_signals (id, tenant_id, listing_id, kind, severity, summary, evidence_json, evidence_hash, status, created_at, updated_at) VALUES ('risk-x', $1, $2, 'price_outlier', 'low', 'x', '{}', 'h', 'open', $3, $3)", [TENANT, listingId, now]);
+  await insert("INSERT INTO homes_mobile_listing_profiles (tenant_id, listing_id, owner_participant_id, lister_role, agency_name, created_at, updated_at) VALUES ($1, $2, $3, 'agent', 'x', $4, $4)", [TENANT, listingId, participantId, now]);
+  await insert("INSERT INTO homes_operations_tasks (id, tenant_id, participant_id, match_id, kind, status, context_json, question, source_event_id, created_at, updated_at) VALUES ('task-x', $1, $2, 'match-x', 'question', 'waiting', '{}', 'x', 'task-x', $3, $3)", [TENANT, participantId, now]);
+  await insert(`INSERT INTO homes_rental_cost_reviews (id, tenant_id, listing_id, owner_participant_id, listing_version, input_json, breakdown_json, digest, request_key, request_digest, created_at, expires_at)
+      VALUES ('cost-review-x', $1, $2, $3, 1, '{}', '{}', 'd', 'cost-review-x', 'rd', $4, $5)`, [TENANT, listingId, participantId, now, later]);
+  await insert("INSERT INTO homes_self_visits (id, tenant_id, participant_id, match_id, status, created_at, updated_at) VALUES ('visit-x', $1, $2, 'match-x', 'requested', $3, $3)", [TENANT, participantId, now]);
+  await insert("INSERT INTO homes_shortlist (tenant_id, participant_id, match_id, saved, note, updated_at) VALUES ($1, $2, 'match-x', true, 'x', $3)", [TENANT, participantId, now]);
+  await insert("INSERT INTO homes_verification_reviews (id, tenant_id, listing_id, inspection_report_id, status, evidence_version, created_at, updated_at) VALUES ('verification-x', $1, $2, 'report-x', 'pending', 1, $3, $3)", [TENANT, listingId, now]);
+  // The inspection idempotency cache: the erased agent's own result, and a live requester's.
+  await insert("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'apply_to_inspect', 'mutation-x', 'payload-hash-x', $3, $4)",
+    [TENANT, participantId, JSON.stringify({ displayName: "Zainab Probe-Agent", experience: written, phone }), now]);
+  await insert("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'rate_agent', 'mutation-control', 'payload-hash-control', $3, $4)",
+    [TENANT, requesterParticipantId, JSON.stringify({ rated: true }), now]);
+
+  const rows: Record<string, string[]> = {
+    homes_inspection_agent_ratings: ["id = 'rating-x'", "id = 'rating-y'"],
+    homes_inspection_agents: ["id = 'agent-x'"],
+    homes_inspection_bookings: ["id = 'booking-x'", "id = 'booking-y'"],
+    homes_inspection_evidence: ["id = 'evidence-x'"],
+    homes_inspection_reports: ["id = 'report-x'"],
+    homes_inspection_requests: ["id = 'inspection-x'", "id = 'inspection-y'"],
+    homes_listing_fees: ["id = 'fee-x'", "id = 'fee-x2'"],
+    homes_listing_media: ["id = 'media-x'"],
+    homes_listing_report_evidence: ["id = 'report-evidence-x'", "id = 'report-evidence-x2'"],
+    homes_listing_reports: ["id = 'listing-report-x'"],
+    homes_listing_risk_signals: ["id = 'risk-x'"],
+    homes_listings: [`id = '${listingId}'`],
+    homes_mobile_listing_profiles: [`listing_id = '${listingId}'`],
+    homes_operations_tasks: ["id = 'task-x'"],
+    homes_rental_cost_reviews: ["id = 'cost-review-x'"],
+    homes_self_visits: ["id = 'visit-x'"],
+    homes_shortlist: ["match_id = 'match-x'"],
+    homes_verification_reviews: ["id = 'verification-x'"],
+  };
+  // Fixture coverage: every column the registry redacts is seeded here.
+  for (const [table, columns] of registryRedactedColumns()) {
+    for (const column of [...columns.text, ...columns.json]) {
+      assert.ok([...(PARTICIPANT_TEXT_COLUMNS[table]?.text ?? []), ...(PARTICIPANT_TEXT_COLUMNS[table]?.json ?? [])].includes(column), `${table}.${column} is redacted but not seeded`);
+    }
+  }
+  assert.deepEqual(Object.keys(rows).sort(), Object.keys(PARTICIPANT_TEXT_COLUMNS).sort(), "the fixture seeds a row in every table with participant text");
+  for (const [table, predicates] of Object.entries(rows)) {
+    const { text, json } = PARTICIPANT_TEXT_COLUMNS[table]!;
+    for (const [index, predicate] of predicates.entries()) {
+      const values = [
+        ...text.map((column) => `${table}.${column} ${index}: ${written}`),
+        ...json.map((column) => JSON.stringify({ note: `${column}: ${written}`, [phone]: "contact", list: [phone, Number(d), "keep"], nested: { to: spellings[1] }, n: Number(d) })),
+      ];
+      const assignments = [...text, ...json].map((column, position) => `${column} = $${position + 1}`).join(", ");
+      const changed = await db.execute(`UPDATE ${table} SET ${assignments} WHERE tenant_id = '${TENANT}' AND ${predicate}`, values);
+      assert.equal(Number(changed.changes), 1, `${table} ${predicate}`);
+    }
+  }
+  // Two owned values that differ only in how the number is written still redact to distinct values.
+  await db.execute("UPDATE homes_listing_fees SET label = $1 WHERE id = 'fee-x'", [`Agency fee ${spellings[0]}`]);
+  await db.execute("UPDATE homes_listing_fees SET label = $1 WHERE id = 'fee-x2'", [`Agency fee ${phone}`]);
+  await db.execute("UPDATE homes_listing_report_evidence SET note = $1 WHERE id = 'report-evidence-x'", [`Photo from ${spellings[0]}`]);
+  await db.execute("UPDATE homes_listing_report_evidence SET note = $1 WHERE id = 'report-evidence-x2'", [`Photo from ${phone}`]);
+  // A JSON column holding legacy text that is not JSON is redacted as text.
+  await db.execute("UPDATE homes_rental_cost_reviews SET previous_legacy_json = $1 WHERE id = 'cost-review-x'", [`legacy note: ${written}`]);
+  // A live counterpart's row that mentions the erased number is theirs, not the erased person's.
+  const control = `control ${OTHER_TENANT}: ${written}`;
+  await db.execute("UPDATE homes_listing_fees SET label = $1 WHERE id = 'fee-control'", [control]);
+  return { rows, control };
+}
+
+/** Every table where a raw row scan finds any of the needles, outside rows carrying the exclude marker. */
+async function rowsContainingAny(db: AppDatabase, needles: Record<string, string>, exclude: string): Promise<Record<string, Record<string, number>>> {
+  const found: Record<string, Record<string, number>> = {};
+  for (const [label, needle] of Object.entries(needles)) {
+    const hits = await rowsContaining(db, needle, exclude);
+    if (Object.keys(hits).length > 0) found[label] = hits;
+  }
+  return found;
+}
+
+/** The spellings and digests security review 2 scanned for (p52). */
+function scanNeedles(phone: string): Record<string, string> {
+  const d = phone.slice(-10);
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  return {
+    contiguous10: d, spaced_local: `0${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`, spaced_intl: `+234 ${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`,
+    dashed: `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}`, dotted: `${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6)}`,
+    paren0_intl: `+234 (0) ${d.slice(0, 3)} ${d.slice(3, 6)} ${d.slice(6)}`, paren_area: `(0${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`,
+    sha256_phone: sha(phone), sha256_tenant_phone: sha(`${TENANT}:${phone}`), short_digest: sha(phone).slice(0, 12), md5_phone: createHash("md5").update(phone).digest("hex"),
+    agent_name: "Zainab Probe-Agent",
+  };
 }
 
 /** Ordinary writes to one seeded row of every protected Homes history table still fail. */
@@ -445,6 +601,83 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
   } finally { await runtime.close(); }
 });
 
+for (const path of ["homes-only", "canonical"] as const) {
+  test(`every column the erasure registry redacts is erased and the database holds no spelling or digest of the number [${path}]`, async () => {
+    const runtime = await startRuntime();
+    const { db } = runtime;
+    try {
+      const phone = path === "homes-only" ? "+2348000073111" : "+2348000073121";
+      const digits = phone.slice(-10);
+      if (path === "canonical") await createUser(db, { phoneNumber: phone, name: "Canonical registry owner", roles: ["buyer"] });
+      const before = await seedWhatsAppHistory(db, phone);
+      const { token, session } = await runtime.signIn(phone);
+      const subjects = await seedErasureSubjects(db, { participantId: session.participantId, phone, listingId: before.listing.id, reviewerUserId: session.userId! });
+      const { rows, control } = await seedClassifiedText(db, { participantId: session.participantId, phone, listingId: before.listing.id,
+        requesterParticipantId: subjects.requester.participant.id, requesterListingId: subjects.requester.listing.id });
+      const pattern = (await db.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [digits]))!.pattern;
+      const columnValues = async () => {
+        const values: Array<{ where: string; column: string; json: boolean; value: string | null; matches: boolean; deleted: boolean }> = [];
+        for (const [table, predicates] of Object.entries(rows)) {
+          const { text, json } = PARTICIPANT_TEXT_COLUMNS[table]!;
+          for (const predicate of predicates) {
+            for (const column of [...text, ...json]) {
+              const row = await db.queryOne<{ value: string | null; matches: boolean }>(`SELECT ${column} AS value, COALESCE(${column} ~ $1, false) AS matches FROM ${table} WHERE tenant_id = $2 AND ${predicate}`, [pattern, TENANT]);
+              // A row a dedicated step deletes holds nothing any more.
+              values.push({ where: `${table}.${column} (${predicate})`, column, json: json.includes(column), value: row?.value ?? null, matches: row?.matches ?? false, deleted: !row });
+            }
+          }
+        }
+        return values;
+      };
+      for (const entry of await columnValues()) assert.ok(entry.matches, `${entry.where} holds the number before erasure`);
+
+      if (path === "homes-only") {
+        assert.match((await runtime.eraseOverHttp(token, "registry")).status, /^completed/);
+      } else {
+        const admin = await createUser(db, { phoneNumber: "+2348099900121", name: "Privacy admin", roles: ["ops_admin"] });
+        const opened = await createPrivacyDeletionRequest(db, { userId: session.userId!, phoneNumber: phone });
+        const completed = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: opened.request.id, status: "completed",
+          notes: "Execute canonical erasure.", executionEnabled: true, uploadStorage: memoryStorage() });
+        assert.equal(completed.status, "completed");
+      }
+
+      const after = await columnValues();
+      console.log("deleted by a dedicated step:", [...new Set(after.filter((entry) => entry.deleted).map((entry) => entry.where.split(".")[0]))].join(", ") || "none");
+      for (const entry of after.filter((value) => !value.deleted)) {
+        assert.equal(entry.matches, false, `${entry.where} still holds the number: ${entry.value}`);
+        // Redacted by the registry step, or cleared or replaced by a dedicated step: either way the
+        // seeded value, which matched, is gone. Redacted JSON stays JSON.
+        if (entry.json && entry.value && entry.column !== "previous_legacy_json") assert.doesNotThrow(() => JSON.parse(entry.value!), `${entry.where} is no longer JSON`);
+      }
+      const json = JSON.parse((await db.queryOne<{ value: string }>("SELECT evidence_json AS value FROM homes_listing_risk_signals WHERE id = 'risk-x'"))!.value);
+      assert.deepEqual(json, { note: "evidence_json: call " + Array(12).fill("[erased]").join(", or "), "[erased]": "contact", list: ["[erased]", "[erased]", "keep"], nested: { to: "[erased]" }, n: "[erased]" });
+      assert.equal((await db.queryOne<{ value: string }>("SELECT previous_legacy_json AS value FROM homes_rental_cost_reviews WHERE id = 'cost-review-x'"))?.value,
+        "legacy note: call " + Array(12).fill("[erased]").join(", or "));
+      // Values under a UNIQUE constraint stay distinct.
+      assert.deepEqual((await db.query<{ label: string }>("SELECT label FROM homes_listing_fees WHERE id IN ('fee-x', 'fee-x2') ORDER BY id")).map((row) => row.label),
+        ["Agency fee [erased] #fee-x", "Agency fee [erased] #fee-x2"]);
+      assert.deepEqual((await db.query<{ note: string }>("SELECT note FROM homes_listing_report_evidence WHERE report_id = 'listing-report-x' ORDER BY id")).map((row) => row.note),
+        // The mobile request also deletes the reporter's evidence after erasure.
+        path === "homes-only" ? [] : ["Photo from [erased] #report-evidence-x", "Photo from [erased] #report-evidence-x2"]);
+      // A live counterpart's own row is not the erased participant's to rewrite.
+      assert.equal((await db.queryOne<{ label: string }>("SELECT label FROM homes_listing_fees WHERE id = 'fee-control'"))?.label, control);
+      // The inspection cache keeps its replay key and digest; the result is a stub. The live requester's row is untouched.
+      assert.deepEqual(await db.query("SELECT actor_id, source_event_id, payload_hash, result_json FROM homes_inspection_mutation_results WHERE source_event_id IN ('mutation-x', 'mutation-control') ORDER BY source_event_id"), [
+        { actor_id: subjects.requester.participant.id, source_event_id: "mutation-control", payload_hash: "payload-hash-control", result_json: JSON.stringify({ rated: true }) },
+        { actor_id: session.participantId, source_event_id: "mutation-x", payload_hash: "payload-hash-x", result_json: '{"privacyErased":true}' },
+      ]);
+      // Outside the erasure routine the cache stays append-only, for the erased row and for a live one.
+      await assert.rejects(() => db.execute("UPDATE homes_inspection_mutation_results SET result_json = '{}' WHERE source_event_id = 'mutation-x'"), /immutable/);
+      await assert.rejects(() => db.execute("UPDATE homes_inspection_mutation_results SET result_json = '{\"privacyErased\":true}' WHERE source_event_id = 'mutation-control'"), /immutable/);
+      await assert.rejects(() => db.execute("DELETE FROM homes_inspection_mutation_results WHERE source_event_id = 'mutation-x'"), /immutable/);
+
+      // Whole database, every table: no spelling or digest of the number outside the control rows.
+      // Homes-only erasure keeps the canonical Neo account; canonical erasure removes it too.
+      assert.deepEqual(await rowsContainingAny(db, scanNeedles(phone), OTHER_TENANT), path === "homes-only" ? { contiguous10: { users: 1 } } : {});
+    } finally { await runtime.close(); }
+  });
+}
+
 test("a send settling after erasure leaves no provider data on the erased rows and the inbox never hands them out", async () => {
   const runtime = await startRuntime();
   const { db } = runtime;
@@ -556,6 +789,17 @@ test("the erasure scope binds to the erased participant's own number and deletio
     await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073081|canonical:stranger-request`, redactOwn[0], [...redactOwn[1]]), /immutable/, "another person's request");
     await assert.rejects(() => attempt(`${TENANT}|${participantId}|8000073082|homes:${authority.requestId}`,
       "UPDATE homes_connection_events SET actor_id = $1, metadata_json = $2 WHERE id = 'connection-counterpart'", [marker, JSON.stringify({ contact: "[erased]" })]), /immutable/, "the live counterpart's number");
+    // The inspection cache admits only the fixed stub, for the erased actor, keeping key and digest.
+    for (const [actor, sourceEventId] of [[participantId, "cache-own"], [other.participant.id, "cache-other"]]) {
+      await db.execute("INSERT INTO homes_inspection_mutation_results (tenant_id, actor_id, operation, source_event_id, payload_hash, result_json, created_at) VALUES ($1, $2, 'apply_to_inspect', $3, 'digest', $4, $5)",
+        [TENANT, actor, sourceEventId, JSON.stringify({ phone }), now]);
+    }
+    const ownScope = `${TENANT}|${participantId}|8000073081|homes:${authority.requestId}`;
+    const stub = '{"privacyErased":true}';
+    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-own'", [stub]), /rolled back/, "the stub for the erased actor passes");
+    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-own'", ['{"rewritten":true}']), /immutable/, "any other result");
+    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1, payload_hash = 'other' WHERE source_event_id = 'cache-own'", [stub]), /immutable/, "a changed digest");
+    await assert.rejects(() => attempt(ownScope, "UPDATE homes_inspection_mutation_results SET result_json = $1 WHERE source_event_id = 'cache-other'", [stub]), /immutable/, "another actor's result");
 
     await deleteHomesParticipantData(db, { tenantId: TENANT, participantId, actorId: "privacy-fulfilment", sourceEventId: "scope", traceId: "scope", authority });
     assert.equal((await db.queryOne<{ actor_id: string }>("SELECT actor_id FROM homes_connection_events WHERE id = 'connection-counterpart'"))?.actor_id, otherPhone);
@@ -744,6 +988,11 @@ test("canonical account erasure leaves no Homes queue row that can be claimed, r
     await createUser(db, { phoneNumber: phone, name: "Canonical queue owner", roles: ["buyer"] });
     const { session } = await runtime.signIn(phone);
     const queue = await seedQueue(db, phone, "canonical");
+    // A reply on another Homes route with no inbound row: its key exists only on the outbox row.
+    const secondary = await enqueueOutboxCommand(db, {
+      tenantId: TENANT, domain: "homes", commandType: "whatsapp_reply", aggregateType: "conversation", aggregateId: `homes-secondary:${phone}`,
+      payload: { to: phone, body: "From the second route" }, idempotencyKey: "reply-secondary", orderingSequence: 1, provider: "mock",
+    });
     const admin = await createUser(db, { phoneNumber: "+2348099900061", name: "Privacy admin", roles: ["ops_admin"] });
     const opened = await createPrivacyDeletionRequest(db, { userId: session.userId!, phoneNumber: phone });
     const completed = await reviewPrivacyRequest(db, {
@@ -755,8 +1004,8 @@ test("canonical account erasure leaves no Homes queue row that can be claimed, r
     const inbox = await db.query<{ status: string; erased: boolean; conversation_key: string }>(
       "SELECT status, privacy_erased_at IS NOT NULL AS erased, conversation_key FROM inbox_events WHERE id = ANY($1::text[]) ORDER BY id", [[queue.pending, queue.dead]]);
     const outbox = await db.query<{ status: string; erased: boolean; aggregate_id: string }>(
-      "SELECT status, privacy_erased_at IS NOT NULL AS erased, aggregate_id FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY id", [[queue.reply, queue.deadReply]]);
-    assert.equal(inbox.length + outbox.length, 4);
+      "SELECT status, privacy_erased_at IS NOT NULL AS erased, aggregate_id FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY id", [[queue.reply, queue.deadReply, secondary.command.id]]);
+    assert.equal(inbox.length + outbox.length, 5);
     for (const row of [...inbox, ...outbox]) {
       assert.equal(row.erased, true, "every Homes queue row of the number is privacy-erased");
       assert.ok(["cancelled", "dead_letter"].includes(row.status), `${row.status} is not a claimable state`);
@@ -770,7 +1019,7 @@ test("canonical account erasure leaves no Homes queue row that can be claimed, r
     await assert.rejects(() => replayOutboxCommand(db, queue.deadReply, { actorType: "admin", actorId: "ops" }), /no longer available/);
     await assert.rejects(() => replayOutboxCommand(db, queue.reply, { actorType: "admin", actorId: "ops" }), /no longer available|can be replayed/);
     // Far in the future every lease and backoff has expired; no worker is ever handed these rows.
-    const ours = new Set([queue.pending, queue.dead, queue.reply, queue.deadReply]);
+    const ours = new Set([queue.pending, queue.dead, queue.reply, queue.deadReply, secondary.command.id]);
     for (let claimed = await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" }); claimed; claimed = await claimNextInboxEvent(db, "worker", { now: "2099-01-01T00:00:00.000Z" })) {
       assert.ok(!ours.has(claimed.id), "an erased inbox row was claimed");
     }
@@ -780,19 +1029,53 @@ test("canonical account erasure leaves no Homes queue row that can be claimed, r
   } finally { await runtime.close(); }
 });
 
+/**
+ * Security review 2's spelling table (p54). Words for digits are not recognised. A separator-joined
+ * longer run (a +1 number with the same ten digits, "1-803-…-9") is over-redacted, which is declared.
+ */
+const P54_REDACTED: Record<string, string> = {
+  contiguous_intl: "+2348031230001", contiguous_234: "2348031230001", contiguous_local: "08031230001", bare10: "8031230001",
+  spaced_local: "0803 123 0001", spaced_intl: "+234 803 123 0001", paren0_intl: "+234 (0) 803 123 0001", paren0_nospace: "+234(0)8031230001",
+  paren_area: "(0803) 123-0001", paren_intl_area: "+234 (803) 123-0001", dashed: "803-123-0001", dotted: "0803.123.0001",
+  double_space: "0803  123  0001", plus234_0: "+23408031230001", every_digit_spaced: "0 8 0 3 1 2 3 0 0 0 1",
+  in_url_wa_me: "https://wa.me/2348031230001?text=hi", in_url_encoded_plus: "tel:%2B2348031230001", in_json: '{"phone":"+2348031230001"}',
+  in_json_escaped: '{\\"to\\":\\"+2348031230001\\"}', after_letters: "phone08031230001end", tel_scheme: "tel:+234-803-123-0001",
+  hash_prefixed: "#08031230001", slash_sep: "0803/123/0001", underscore_sep: "0803_123_0001", nbsp_sep: "0803\u00a0123\u00a00001",
+  narrow_nbsp_sep: "0803\u202f123\u202f0001", en_dash_sep: "0803\u2013123\u20130001", em_dash_sep: "0803\u2014123\u20140001", tab_sep: "0803\t123\t0001",
+  newline_split: "0803 123\n0001", crlf_split: "0803 123\r\n0001", triple_space: "0803   123   0001",
+  fullwidth: "\uff10\uff18\uff10\uff13\uff11\uff12\uff13\uff10\uff10\uff10\uff11",
+  arabic_indic: "\u0660\u0668\u0660\u0663\u0661\u0662\u0663\u0660\u0660\u0660\u0661", zero_width_inside: "0803\u200b123\u200b0001",
+  intl_00: "002348031230001", intl_00_spaced: "00234 803 123 0001", plus_space_234: "+ 234 803 123 0001",
+};
+const P54_KEPT: Record<string, string> = {
+  longer_after: "+23480312300012", longer_before: "98031230001", embedded_in_digits: "1180312300019", other_number: "+2348031230002",
+  partial9: "803123000", amount: "8,031,230,001", account_number_like: "0123456789", date_like: "2026-08-03 12:30:00 01",
+};
+
 test("redaction erases every written spelling of the number and leaves longer numbers alone", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   try {
-    const redact = async (value: string) => (await db.queryOne<{ value: string }>("SELECT homes_privacy_redact_text($1, '8031400001') AS value", [value]))!.value;
+    const redact = async (value: string, digits = "8031400001") => (await db.queryOne<{ value: string }>("SELECT homes_privacy_redact_text($1, $2) AS value", [value, digits]))!.value;
     for (const spelling of ["+2348031400001", "2348031400001", "08031400001", "8031400001", "0803 140 0001", "+234 803 140 0001", "803-140-0001", "0803.140.0001",
-      "(0803) 140 0001", "+234 (0) 803 140 0001", "+234-803-140-0001", "+23408031400001", ...phoneSpellings("+2348031400001")]) {
+      "(0803) 140 0001", "+234 (0) 803 140 0001", "+234-803-140-0001", "+23408031400001", "002348031400001", ...phoneSpellings("+2348031400001")]) {
       assert.equal(await redact(spelling), "[erased]", spelling);
     }
     assert.equal(await redact("call 0803 140 0001 now, or id:2348031400001:x"), "call [erased] now, or id:[erased]:x");
-    for (const longer of ["+23480314000012", "98031400001", "002348031400001", "80314000012", "18031400001", "0803 140 00012", "08031400002"]) {
+    for (const longer of ["+23480314000012", "98031400001", "80314000012", "18031400001", "0803 140 00012", "08031400002", "0002348031400001"]) {
       assert.equal(await redact(longer), longer, `${longer} is a different number`);
     }
+    for (const [label, value] of Object.entries(P54_REDACTED)) {
+      const out = await redact(`note: ${value} .`, "8031230001");
+      assert.ok(out.includes("[erased]") && !/8031230001|803.?123.?0001/.test(out), `${label}: ${JSON.stringify(out)}`);
+    }
+    for (const [label, value] of Object.entries(P54_KEPT)) assert.equal(await redact(`note: ${value} .`, "8031230001"), `note: ${value} .`, label);
+    // A separator run longer than three characters is no longer one number.
+    assert.equal(await redact("0803    123 0001", "8031230001"), "0803    123 0001");
+    // Cost stays linear: a megabyte of near misses is scanned well inside a second.
+    const started = Date.now();
+    await db.queryOne("SELECT length(homes_privacy_redact_text(repeat('0 8 0 3 1 2 3 0 0 0 ', 50000), '8031230001')) AS n");
+    assert.ok(Date.now() - started < 5_000, "near-miss scan is not linear");
   } finally { await db.close(); }
 });
 

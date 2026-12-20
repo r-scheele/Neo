@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { HOMES_PARTICIPANT_ERASURE_CLASSIFICATION } from "../neo-core/data-classification";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
@@ -123,6 +124,11 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     await transaction.execute("UPDATE homes_listings SET conversation_identity = $1 WHERE tenant_id = $2 AND owner_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
     await transaction.execute("UPDATE homes_search_subscriptions SET conversation_identity = $1 WHERE tenant_id = $2 AND participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
     await transaction.execute("UPDATE homes_match_alerts SET conversation_identity = $1 WHERE tenant_id = $2 AND recipient_participant_id = $3", [erasedConversation, input.tenantId, participant.id]);
+    // Every column the classification registry marks for redaction, in the rows the participant
+    // wrote, owns or is a party to.
+    const textRedacted = canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+      ? await redactClassifiedParticipantText(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone })
+      : {};
     // Erase and unlink first, redact history while the row still proves which number is being
     // redacted, then replace the number. All three commit together or not at all.
     await transaction.execute(
@@ -147,7 +153,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       before: { status: "identifiable" },
       after: {
         status: "pseudonymized", canonicalParticipantId, authority: input.authority.kind, searchesDeleted: searches.length,
-        listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes, revoked,
+        listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes, revoked, textRedacted,
         historyRedacted: typeof redacted === "string" ? JSON.parse(redacted) : redacted ?? {},
       },
     });
@@ -269,41 +275,28 @@ async function revokeHomesAccess(
      WHERE tenant_id = $2 AND participant_id = $3 AND display_name <> '[erased]'`,
     [now, tenantId, participantId],
   );
-  // As a requester the participant's own free text can carry the number; the request stays for the agent.
-  counts.inspectionRequests = await count(
-    `UPDATE homes_inspection_requests SET note = homes_privacy_redact_text(note, $3), scope = homes_privacy_redact_text(scope, $3), updated_at = $1
-     WHERE tenant_id = $2 AND requester_participant_id = $4
-       AND (homes_privacy_redact_text(COALESCE(note, ''), $3) <> COALESCE(note, '') OR homes_privacy_redact_text(scope, $3) <> scope)`,
-    [now, tenantId, digits, participantId],
-  );
-  // Free text the participant wrote as an agent or as a party to a booking keeps no number.
-  counts.inspectionAgentText = await count(
-    `UPDATE homes_inspection_agents SET scope_summary = homes_privacy_redact_text(scope_summary, $3), updated_at = $1
-     WHERE tenant_id = $2 AND participant_id = $4 AND homes_privacy_redact_text(scope_summary, $3) <> scope_summary`,
-    [now, tenantId, digits, participantId],
-  );
-  counts.inspectionEvidenceNotes = await count(
-    `UPDATE homes_inspection_evidence SET notes = homes_privacy_redact_text(notes, $2)
-     WHERE tenant_id = $1 AND created_by_participant_id = $3 AND notes IS NOT NULL AND homes_privacy_redact_text(notes, $2) <> notes`,
-    [tenantId, digits, participantId],
-  );
-  counts.inspectionReportSummaries = await count(
-    `UPDATE homes_inspection_reports SET summary = homes_privacy_redact_text(summary, $3), updated_at = $1
-     WHERE tenant_id = $2 AND agent_participant_id = $4 AND homes_privacy_redact_text(summary, $3) <> summary`,
-    [now, tenantId, digits, participantId],
-  );
-  counts.inspectionBookingReasons = await count(
-    `UPDATE homes_inspection_bookings SET cancellation_reason = homes_privacy_redact_text(cancellation_reason, $3), updated_at = $1
-     WHERE tenant_id = $2 AND cancellation_reason IS NOT NULL AND homes_privacy_redact_text(cancellation_reason, $3) <> cancellation_reason
-       AND (requester_participant_id = $4 OR agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $2 AND participant_id = $4))`,
-    [now, tenantId, digits, participantId],
-  );
-  // An open checkout cannot be paid once its owner is erased; a late payment goes to refund review.
-  counts.checkoutsClosed = await count(
-    `UPDATE homes_access_checkouts SET status = 'failed', failure_code = 'privacy_erased', provider_checkout_url = NULL, updated_at = $1, version = version + 1
-     WHERE tenant_id = $2 AND participant_id = $3 AND status IN ('pending', 'awaiting_payment')`,
+  // An open checkout cannot be paid once its owner is erased, and a paid one that never became a
+  // pass is held for staff refund review: the owner can no longer activate it. One statement, so
+  // a payment write racing it is re-read after it commits. No refund is sent here.
+  const closedCheckouts = await db.query<{ id: string; failure_code: string; amount_minor_units: number | string; currency: string }>(
+    `UPDATE homes_access_checkouts SET status = 'failed',
+       failure_code = CASE WHEN status = 'paid' THEN 'refund_review' ELSE 'privacy_erased' END,
+       provider_checkout_url = NULL, updated_at = $1, version = version + 1
+     WHERE tenant_id = $2 AND participant_id = $3 AND (status IN ('pending', 'awaiting_payment') OR (status = 'paid' AND grant_id IS NULL))
+     RETURNING id, failure_code, amount_minor_units, currency`,
     [now, tenantId, participantId],
   );
+  counts.checkoutsClosed = closedCheckouts.length;
+  for (const checkout of closedCheckouts.filter((row) => row.failure_code === "refund_review")) {
+    await insertAuditLogAsync(db, {
+      actor: { actorType: "system", actorId: "homes-privacy" },
+      action: "homes_access.checkout_refund_review",
+      entityType: "homes_access_checkout",
+      entityId: checkout.id,
+      before: { status: "paid" },
+      after: { status: "failed", failureCode: "refund_review", reason: "paid_before_privacy_erasure", amountMinorUnits: Number(checkout.amount_minor_units), currency: checkout.currency },
+    });
+  }
   await db.execute("DELETE FROM homes_inspection_provider_preferences WHERE tenant_id = $1 AND participant_id = $2", [tenantId, participantId]);
   // Bank events reference their destinations, so a destination stays as a cleared, unusable row.
   counts.paymentDestinations = await count(
@@ -334,6 +327,40 @@ async function revokeHomesAccess(
      WHERE tenant_id = $2 AND canonical_participant_phone_key(phone_number) = $4`,
     [now, tenantId, digits, key],
   );
+  return counts;
+}
+
+/**
+ * Redacts every spelling of the participant's number from each redact and redactJson column of
+ * HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, in the rows the entry's owner condition selects
+ * within the tenant. Returns the rows changed per table.
+ */
+async function redactClassifiedParticipantText(
+  db: AppDatabase,
+  input: { tenantId: string; participantId: string; phone: string },
+): Promise<Record<string, number>> {
+  const digits = (canonicalParticipantPhoneKeyOf(input.phone) ?? input.phone).slice(-10);
+  const pattern = (await db.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [digits]))!.pattern;
+  const counts: Record<string, number> = {};
+  for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+    const text = columns.redact ?? [];
+    const distinct = columns.redactDistinct ?? [];
+    const json = columns.redactJson ?? [];
+    if (text.length + distinct.length + json.length === 0) continue;
+    if (!columns.owner) throw new Error(`${table} has redacted columns but no owner condition.`);
+    const assignments = [
+      ...text.map((column) => `${column} = homes_privacy_redact_text(${column}, $3)`),
+      // The row id keeps a redacted value unique: "fee 0803…" and "fee +234 803…" both become "fee [erased]".
+      ...distinct.map((column) => `${column} = CASE WHEN ${column} ~ $4 THEN homes_privacy_redact_text(${column}, $3) || ' #' || id ELSE ${column} END`),
+      ...json.map((column) => `${column} = homes_privacy_redact_json(${column}, $3)`),
+    ];
+    const changed = await db.execute(
+      `UPDATE ${table} SET ${assignments.join(", ")}
+       WHERE tenant_id = $1 AND (${columns.owner}) AND (${[...text, ...distinct, ...json].map((column) => `${column} ~ $4`).join(" OR ")})`,
+      [input.tenantId, input.participantId, digits, pattern],
+    );
+    if (Number(changed.changes) > 0) counts[table] = Number(changed.changes);
+  }
   return counts;
 }
 

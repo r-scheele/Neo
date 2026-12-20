@@ -114,6 +114,24 @@ const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", window
 const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
+/** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
+export function durableWorkerFailureCode(error: unknown): string {
+  const code = typeof error === "object" && error !== null && "code" in error ? (error as { code: unknown }).code : undefined;
+  return typeof code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : "unclassified";
+}
+
+/**
+ * Runs one worker pass. A failed pass is retried on the next tick; it must never take the process
+ * down. Only the error name and a stable code are logged: messages can carry queue or personal data.
+ */
+export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (message: string, fields: { error: string; code: string }) => void): Promise<void> {
+  try {
+    await pass();
+  } catch (error) {
+    log?.("Durable worker pass failed", { error: error instanceof Error ? error.name : "UnknownError", code: durableWorkerFailureCode(error) });
+  }
+}
+
 export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
@@ -388,54 +406,52 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     workerRunning = true;
     input.onWorkerStateChange?.(true);
     try {
-      if (Date.now() - lastHomesMediaCleanup >= 30_000) {
-        lastHomesMediaCleanup = Date.now();
-        await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
-      }
-      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
-        lastNeoDocumentCleanup = Date.now();
-        await purgeExpiredProfileMemory(db).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
-        });
-        const logCleanupFailure = (error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
-        };
-        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
-        await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
-        });
-      }
-      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
-        lastIdentityProofPurge = Date.now();
-        await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Identity proof purge failed", error instanceof Error ? error.name : "UnknownError");
-        });
-      }
-      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
-        lastWorkflowDeadlineSweep = Date.now();
-        await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
-        });
-      }
-      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
-        lastNeoCampaignSweep = Date.now();
-        await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
-          if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
-        });
-      }
-      for (let index = 0; index < 50 && !shuttingDown; index += 1) {
-        if (input.workerEnabled?.() === false) break;
-        const startedAt = Date.now();
-        const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox });
-        if (result.outbox?.commandType === NEO_SCHEDULED_COMMAND) {
-          await neoCoreTelemetry.scheduledResult(db, result.outbox, startedAt);
+      await guardDurableWorkerPass(async () => {
+        if (Date.now() - lastHomesMediaCleanup >= 30_000) {
+          lastHomesMediaCleanup = Date.now();
+          await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
         }
-        if (!result.inbox && !result.outbox) break;
-      }
-    } catch (error) {
-      // A failed worker pass is retried on the next tick; it must never take the process down.
-      // Only the error name is logged: messages can carry queue or personal data.
-      if (env.APP_ENV !== "test") console.error("Durable worker pass failed", error instanceof Error ? error.name : "UnknownError");
+        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
+          lastNeoDocumentCleanup = Date.now();
+          await purgeExpiredProfileMemory(db).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
+          });
+          const logCleanupFailure = (error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+          };
+          await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
+          await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
+          });
+        }
+        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
+          lastIdentityProofPurge = Date.now();
+          await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Identity proof purge failed", error instanceof Error ? error.name : "UnknownError");
+          });
+        }
+        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
+          lastWorkflowDeadlineSweep = Date.now();
+          await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
+          });
+        }
+        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
+          lastNeoCampaignSweep = Date.now();
+          await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
+          });
+        }
+        for (let index = 0; index < 50 && !shuttingDown; index += 1) {
+          if (input.workerEnabled?.() === false) break;
+          const startedAt = Date.now();
+          const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox });
+          if (result.outbox?.commandType === NEO_SCHEDULED_COMMAND) {
+            await neoCoreTelemetry.scheduledResult(db, result.outbox, startedAt);
+          }
+          if (!result.inbox && !result.outbox) break;
+        }
+      }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
       workerRunning = false;
       input.onWorkerStateChange?.(false);
