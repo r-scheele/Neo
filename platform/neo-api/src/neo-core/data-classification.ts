@@ -1,5 +1,9 @@
 export const NEO_CORE_DATA_CLASSIFICATION_VERSION = "neo-core-data-classification-v1" as const;
 
+function cols(list: string): readonly string[] {
+  return list.split(/\s+/).filter(Boolean);
+}
+
 export type NeoCoreDataRetention = {
   kind: "while_active" | "fixed_days" | "days_after_expiry" | "legal_hold";
   days?: number;
@@ -11,13 +15,61 @@ export type NeoCoreDataDeletion = {
   note: string;
 };
 
+/**
+ * How Homes participant erasure treats each text or JSON column of a table. Every such column
+ * is in exactly one list; the ratchet in neo-core-workspace-audit.test.ts fails on any column
+ * left out, so a new free-text column cannot ship without a decision.
+ */
+export type ParticipantErasureColumns = {
+  /**
+   * SQL conditions ($1 = tenant, $2 = participant), each on one indexed column, selecting the
+   * rows the participant wrote or owns. Erasure replaces every non-empty redact, redactDistinct
+   * and redactJson value in these rows whole, except the writtenByOthers columns. Required when
+   * the table has such columns.
+   */
+  owner?: readonly string[];
+  /**
+   * SQL conditions selecting rows another person wrote about something the participant is a
+   * party to (a booking with its agent profile, a report on its listing or about its
+   * inspection). In these rows only a value that itself names the participant's number is
+   * replaced whole; the row's other values stay.
+   */
+  party?: readonly string[];
+  /**
+   * Redacted columns that only someone other than the participant writes, even in the rows the
+   * owner conditions select: a staff or system note on the participant's listing, an agent's
+   * quote on its request, a staff reason on its report. Treated as in party rows: replaced whole
+   * only when the value names the number. Text the participant writes itself (such as the report
+   * and evidence it wrote as agent) or text copied from it (such as its area label in risk
+   * evidence) never belongs here. Each must also be in redact, redactDistinct or redactJson.
+   */
+  writtenByOthers?: readonly string[];
+  /** Free text that can hold participant data: replaced whole by "[erased]". */
+  redact?: readonly string[];
+  /** Free text under a UNIQUE constraint: replaced by "[erased] #<row id>", so replacements never collide. */
+  redactDistinct?: readonly string[];
+  /** JSON text that can hold participant data: replaced whole by {"privacyErased":true}. */
+  redactJson?: readonly string[];
+  /** Personal columns a dedicated erasure step deletes, clears, replaces with a marker or stub. */
+  erasedByStep?: readonly string[];
+  /** Machine values: IDs, codes, enums, timestamps, amounts, digests, hashes, storage keys. */
+  structured?: readonly string[];
+  /** Text that never holds participant data, such as catalogue or policy text. */
+  notPersonal?: readonly string[];
+  /** Staff-authored free text erasure does not reach yet; listed as a follow-up in the PR. */
+  deferred?: readonly string[];
+};
+
 export type NeoCoreTableClassification = {
   table: string;
   category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit" | "identity";
   privacySensitiveFields: string[];
+  /** Columns explicitly reviewed as not personal. Required for tables created from migration 172 on. */
+  nonSensitiveFields?: string[];
   retention: NeoCoreDataRetention;
   deletion: NeoCoreDataDeletion;
   legalHold: "supported" | "not_applicable";
+  participantErasure?: ParticipantErasureColumns;
 };
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
@@ -553,9 +605,9 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
 ];
 
-// Platform identity tables created by migration 172. They are not `neo_` tables, so
-// the Neo Core ratchet does not see them; their own ratchet compares this list with
-// every table that migration 172 adds to the catalogue.
+// Platform identity tables created from migration 172 on. They are not `neo_` tables, so
+// the Neo Core ratchet does not see them; their own ratchet compares the registries with
+// every table created from this migration on and requires each column to be classified.
 export const PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION = "172_canonical_participant.sql" as const;
 
 export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
@@ -563,6 +615,7 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     table: "canonical_participant_tenants",
     category: "identity",
     privacySensitiveFields: [],
+    nonSensitiveFields: ["tenant_id"],
     retention: { kind: "while_active", note: "Deployment-owned first-party tenant eligibility. Holds tenant IDs only and no personal data." },
     deletion: { method: "operator_managed", note: "Changed only by a reviewed migration or operator action. Removing a tenant makes it ineligible for canonical resolution and deletes no participant data." },
     legalHold: "not_applicable",
@@ -571,21 +624,159 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     table: "web_checkout_identity_proofs",
     category: "identity",
     privacySensitiveFields: ["canonical_phone", "subject_id", "intent_digest", "browser_verifier_hash", "token_hash"],
-    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. Delete it 7 days after expires_at, consumed or not. The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
-    deletion: { method: "participant_erase", note: "Erasure deletes every proof whose canonical_phone has the subject's canonical key, under the canonical participant lock and in the erasure transaction. Proofs are never copied to audit." },
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "intent_type", "expires_at", "verified_at", "consumed_at"],
+    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. purgeExpiredCanonicalIdentityProofs deletes it 7 days after expires_at, consumed or not (hourly worker sweep). The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
+    deletion: { method: "participant_erase", note: "Canonical account erasure (privacy-fulfilment identity handler) deletes every proof whose canonical_phone has the subject's canonical key, in the erasure transaction. Proofs are never copied to audit." },
     legalHold: "not_applicable",
   },
   {
     table: "homes_staff_authorizations",
     category: "identity",
     privacySensitiveFields: ["participant_id", "user_id", "homes_session_id", "admin_session_id", "verifier_hash", "credential_hash"],
-    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. Delete it 30 days after expires_at, which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
-    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Participant erasure or staff revocation sets revoked_at in the same transaction, so the derived credential stops verifying, and the expiry purge removes the row." },
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "expires_at", "approved_at", "redeemed_at", "revoked_at"],
+    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. purgeExpiredCanonicalIdentityProofs deletes it 30 days after expires_at (hourly worker sweep), which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
+    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Homes participant erasure deletes the participant's rows in the erasure transaction; revocation sets revoked_at and clears credential_hash, so the derived credential stops verifying." },
     legalHold: "supported",
+    participantErasure: { structured: cols("id tenant_id route_id participant_id user_id homes_session_id admin_session_id verifier_hash credential_hash expires_at approved_at redeemed_at revoked_at") },
   },
 ];
 
-function assertDataClassificationCovers(label: string, registry: readonly NeoCoreTableClassification[], tables: readonly string[]): void {
+/** Shared tables outside homes_* that hold Homes participant content. */
+/**
+ * Reports, such as inspection disputes, filed by a renter who booked the participant as its
+ * inspection agent for that listing. A report stores only its listing and reporter, so the booking
+ * pair links it to the agent.
+ */
+export const HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS = "(listing_id, reporter_participant_id) IN (SELECT listing_id, requester_participant_id FROM homes_inspection_bookings WHERE tenant_id = $1 AND agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2))";
+/** What participant erasure writes in place of a whole text value. */
+export const PARTICIPANT_ERASURE_TEXT_PLACEHOLDER = "[erased]" as const;
+/** What participant erasure writes in place of a whole JSON value: valid JSON, never parsed from the old value. */
+export const PARTICIPANT_ERASURE_JSON_STUB = '{"privacyErased":true}' as const;
+
+export const PARTICIPANT_ERASURE_SHARED_TABLES = ["audit_logs", "inbox_events", "outbox_aggregate_sequences", "outbox_commands", "platform_pending_confirmations"] as const;
+
+export type ParticipantErasureTableClassification = { table: string; participantErasure: ParticipantErasureColumns };
+
+/**
+ * Every column that can hold text (anything but numbers, booleans and times) of every homes_*
+ * table and of PARTICIPANT_ERASURE_SHARED_TABLES, classified for Homes participant erasure.
+ * deleteHomesParticipantData replaces every redact, redactDistinct and redactJson value the
+ * participant wrote whole in the rows the owner conditions select; in party rows and writtenByOthers
+ * columns it replaces only a value that names the number. Tables guarded by an immutable-history
+ * trigger have no such columns and are handled by the 173 routine instead.
+ */
+export const HOMES_PARTICIPANT_ERASURE_CLASSIFICATION: readonly ParticipantErasureTableClassification[] = [
+  ...PLATFORM_IDENTITY_DATA_CLASSIFICATION.flatMap((entry) => entry.participantErasure && entry.table.startsWith("homes_")
+    ? [{ table: entry.table, participantErasure: entry.participantErasure }] : []),
+  { table: "audit_logs", participantErasure: { erasedByStep: cols("before_snapshot after_snapshot ip_address"), structured: cols("id actor_type actor_id action entity_type entity_id created_at") } },
+  { table: "homes_access_checkout_events", participantErasure: { structured: cols("id tenant_id checkout_id provider provider_event_id_hash event_type currency occurred_at payload_digest created_at") } },
+  { table: "homes_access_checkouts", participantErasure: { erasedByStep: cols("provider_checkout_url"), structured: cols("id tenant_id participant_id offer_price_id product_id currency status provider provider_reference_hash payment_evidence_id grant_id failure_code expires_at paid_at activated_at refunded_at created_at updated_at") } },
+  { table: "homes_access_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id grant_id participant_id event_type source_event_id created_at") } },
+  { table: "homes_access_grants", participantErasure: { structured: cols("id tenant_id participant_id product_id benefits_json source payment_evidence_id status review_digest starts_at expires_at activated_at revoked_at created_at updated_at") } },
+  { table: "homes_access_offer_prices", participantErasure: { notPersonal: cols("title summary"), structured: cols("id tenant_id product_id currency status created_at updated_at") } },
+  { table: "homes_access_payment_evidence", participantErasure: { erasedByStep: cols("evidence_json"), structured: cols("id tenant_id participant_id provider provider_reference_hash status currency observed_at created_at updated_at") } },
+  { table: "homes_access_products", participantErasure: { notPersonal: cols("benefits_json"), structured: cols("id tenant_id code status created_at updated_at") } },
+  { table: "homes_approved_testers", participantErasure: { erasedByStep: cols("phone_number note revoke_reason"), structured: cols("id tenant_id status added_by_user_id revoked_by_user_id created_at updated_at revoked_at") } },
+  { table: "homes_connection_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id subject_type subject_id event_type source_event_id created_at") } },
+  { table: "homes_identity_checks", participantErasure: { erasedByStep: cols("evidence_reference review_note"), structured: cols("id tenant_id participant_id level status method reviewed_by_staff_id expires_at created_at updated_at") } },
+  { table: "homes_inspection_agent_ratings", participantErasure: { owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)"], redact: cols("comment"), structured: cols("id tenant_id booking_id agent_id requester_participant_id source_event_id created_at") } },
+  { table: "homes_inspection_agent_slots", participantErasure: { structured: cols("id tenant_id agent_id starts_at ends_at status created_at updated_at") } },
+  { table: "homes_inspection_agents", participantErasure: { owner: ["participant_id = $2"], redact: cols("city service_area scope_summary approval_reference"), redactJson: cols("services languages"), erasedByStep: cols("display_name"), structured: cols("id tenant_id participant_id status currency fee_cadence approved_at approval_expires_at created_at updated_at") } },
+  { table: "homes_inspection_applications", participantErasure: { erasedByStep: cols("display_name experience review_reference"), structured: cols("id tenant_id participant_id status reviewed_by created_at updated_at") } },
+  { table: "homes_inspection_arrangements", participantErasure: { erasedByStep: cols("access_note"), structured: cols("tenant_id listing_id updated_at") } },
+  { table: "homes_inspection_bank_events", participantErasure: { structured: cols("id tenant_id participant_id destination_id action source_event_id created_at") } },
+  { table: "homes_inspection_bookings", participantErasure: { owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("scope cancellation_reason"), structured: cols("id tenant_id request_id agent_id slot_id listing_id requester_participant_id status starts_at ends_at currency confirmed_at cancelled_at created_at updated_at") } },
+  { table: "homes_inspection_events", participantErasure: { structured: cols("id tenant_id request_id booking_id listing_id actor_participant_id actor_role event_type from_status to_status source_event_id trace_id metadata_json created_at") } },
+  { table: "homes_inspection_evidence", participantErasure: { owner: ["created_by_participant_id = $2"], party: ["request_id IN (SELECT id FROM homes_inspection_requests WHERE tenant_id = $1 AND requester_participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("notes"), redactJson: cols("checklist_json"), structured: cols("id tenant_id request_id booking_id listing_id kind listing_media_id storage_key content_type content_sha256 visibility created_by_participant_id source_event_id created_at") } },
+  { table: "homes_inspection_mutation_results", participantErasure: { erasedByStep: cols("result_json"), structured: cols("tenant_id actor_id operation source_event_id payload_hash created_at") } },
+  { table: "homes_inspection_offers", participantErasure: { erasedByStep: cols("includes expense_description refund_terms"), structured: cols("id tenant_id request_id agent_id status slot_id report_due_at expires_at created_at") } },
+  { table: "homes_inspection_payment_attempts", participantErasure: { structured: cols("id tenant_id booking_id charge_kind recipient_participant_id status provider_reference quote_digest capture_journal_id created_at updated_at") } },
+  { table: "homes_inspection_payment_destinations", participantErasure: { erasedByStep: cols("bank_code bank_name account_number_encrypted account_last4 account_name"), structured: cols("id tenant_id participant_id status created_at updated_at") } },
+  { table: "homes_inspection_photo_cleanup", participantErasure: { structured: cols("storage_key tenant_id created_at") } },
+  { table: "homes_inspection_provider_preferences", participantErasure: { erasedByStep: cols("areas_json"), structured: cols("tenant_id participant_id updated_at") } },
+  { table: "homes_inspection_reports", participantErasure: { owner: ["agent_participant_id = $2"], party: ["request_id IN (SELECT id FROM homes_inspection_requests WHERE tenant_id = $1 AND requester_participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("summary findings"), redactJson: cols("checklist_json"), structured: cols("id tenant_id request_id booking_id listing_id agent_participant_id status submitted_at created_at updated_at") } },
+  { table: "homes_inspection_requests", participantErasure: { owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("scope note quote_scope"), writtenByOthers: cols("quote_scope"), structured: cols("id tenant_id listing_id requester_participant_id agent_id status currency quote_expires_at chosen_slot_id source_event_id created_at updated_at preferred_start preferred_end selected_offer_id") } },
+  { table: "homes_interests", participantErasure: { structured: cols("id tenant_id match_id listing_id subscription_id seeker_participant_id status review_digest expressed_at created_at updated_at") } },
+  { table: "homes_introduction_consents", participantErasure: { structured: cols("id tenant_id match_id interest_id participant_id party status match_digest consented_at source_event_id created_at updated_at") } },
+  { table: "homes_introductions", participantErasure: { structured: cols("id tenant_id match_id interest_id listing_id subscription_id seeker_participant_id lister_participant_id status introduction_digest introduced_at created_at disclosure_revoked_at") } },
+  { table: "homes_journey_events", participantErasure: { erasedByStep: cols("actor_id metadata_json"), structured: cols("id tenant_id participant_id subject_id event_type source_event_id created_at") } },
+  { table: "homes_listing_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id listing_id owner_participant_id event_type from_status to_status source_event_id created_at") } },
+  { table: "homes_listing_fees", participantErasure: { owner: ["owner_participant_id = $2"], redactDistinct: cols("label"), structured: cols("id tenant_id listing_id owner_participant_id currency cadence source_event_id created_at updated_at due_timing") } },
+  { table: "homes_listing_media", participantErasure: { owner: ["owner_participant_id = $2"], redact: cols("original_name room_label"), structured: cols("id tenant_id listing_id owner_participant_id classification media_type status provider provider_media_id provider_message_id source_event_id content_type content_sha256 storage_key created_at approved_at removed_at capture_date") } },
+  { table: "homes_listing_relationships", participantErasure: { notPersonal: cols("label"), structured: cols("code") } },
+  { table: "homes_listing_report_evidence", participantErasure: { owner: ["report_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $1 AND reporter_participant_id = $2)"], party: ["report_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $1 AND listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2))"], redactDistinct: cols("note"), structured: cols("id tenant_id report_id evidence_kind created_at") } },
+  { table: "homes_listing_reports", participantErasure: { owner: ["reporter_participant_id = $2"], party: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)", HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS], redact: cols("reason details outcome_reason escalation_reason"), writtenByOthers: cols("outcome_reason escalation_reason"), structured: cols("id tenant_id listing_id reporter_participant_id status source_event_id created_at updated_at reviewed_by_user_id reviewed_at escalated_by_user_id escalated_at") } },
+  { table: "homes_listing_risk_signals", participantErasure: { owner: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("summary review_note"), redactJson: cols("evidence_json"), writtenByOthers: cols("summary review_note"), structured: cols("id tenant_id listing_id kind severity evidence_hash status reviewed_by_staff_id created_at updated_at") } },
+  { table: "homes_listings", participantErasure: { owner: ["owner_participant_id = $2"], redact: cols("apartment_type area_label"), erasedByStep: cols("conversation_identity rental_costs_json"), structured: cols("id tenant_id owner_participant_id source_route_id source_event_id status currency rent_period availability_date location_source location_provenance_event_id review_digest expires_at published_at withdrawn_at rejected_at created_at updated_at") } },
+  { table: "homes_match_alerts", participantErasure: { erasedByStep: cols("conversation_identity"), structured: cols("id tenant_id match_id recipient_participant_id route_id eligibility_digest status idempotency_key outbox_command_id provider_reference_hash error_code created_at updated_at delivered_at") } },
+  { table: "homes_matches", participantErasure: { structured: cols("id tenant_id listing_id subscription_id seeker_participant_id lister_participant_id status eligibility_digest reason_json distance_evidence_type travel_evidence_id created_at updated_at") } },
+  { table: "homes_media_chapters", participantErasure: { structured: cols("id tenant_id media_id storage_key content_sha256 created_at") } },
+  { table: "homes_media_cleanup", participantErasure: { structured: cols("storage_key tenant_id media_id created_at") } },
+  { table: "homes_media_dispatches", participantErasure: { structured: cols("tenant_id participant_id match_id category item_id status source_event_id created_at") } },
+  { table: "homes_media_images", participantErasure: { structured: cols("tenant_id media_id storage_key content_sha256 created_at") } },
+  { table: "homes_media_preference", participantErasure: { structured: cols("tenant_id participant_id mode updated_at") } },
+  { table: "homes_mobile_auth_challenges", participantErasure: { erasedByStep: cols("canonical_phone"), structured: cols("id tenant_id route_id mode code_hash expires_at consumed_at created_at") } },
+  { table: "homes_mobile_device_tokens", participantErasure: { erasedByStep: cols("push_token"), structured: cols("id tenant_id participant_id session_id platform token_fingerprint app_version status revoked_reason revoked_at replaced_by_token_id created_at updated_at") } },
+  { table: "homes_mobile_listing_profiles", participantErasure: { owner: ["owner_participant_id = $2"], redact: cols("agency_name"), structured: cols("tenant_id listing_id owner_participant_id lister_role created_at updated_at") } },
+  { table: "homes_mobile_notification_deliveries", participantErasure: { structured: cols("notification_id device_id token_fingerprint delivered_at provider_reference") } },
+  { table: "homes_mobile_notification_preferences", participantErasure: { structured: cols("tenant_id participant_id kind updated_at") } },
+  { table: "homes_mobile_notifications", participantErasure: { erasedByStep: cols("title body deep_link payload_json last_error"), structured: cols("id tenant_id participant_id kind target_type target_id idempotency_key status delivery_channel read_at delivered_at created_at updated_at") } },
+  { table: "homes_mobile_privacy_settings", participantErasure: { structured: cols("tenant_id participant_id updated_at") } },
+  { table: "homes_mobile_session_events", participantErasure: { erasedByStep: cols("actor_id metadata_json"), structured: cols("id tenant_id session_id participant_id event_type source_event_id created_at") } },
+  { table: "homes_mobile_sessions", participantErasure: { erasedByStep: cols("canonical_phone device_label"), structured: cols("id tenant_id route_id participant_id token_hash platform expires_at revoked_at created_at last_seen_at") } },
+  { table: "homes_mover_declarations", participantErasure: { structured: cols("tenant_id listing_id participant_id relationship_code status verification_reference property_identity verified_by verified_at updated_at") } },
+  { table: "homes_mover_rewards", participantErasure: { notPersonal: cols("disclosure_json"), structured: cols("id tenant_id listing_id match_id introduction_id seeker_participant_id mover_participant_id property_identity policy_version currency disclosure_digest accepted_at seeker_confirmed_at mover_confirmed_at expires_at payment_status provider provider_reference checkout_url capture_journal_id reversal_journal_id payout_status payout_reference payout_journal_id created_at updated_at") } },
+  { table: "homes_operations_tasks", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("question reply"), redactJson: cols("context_json"), structured: cols("id tenant_id participant_id match_id kind status owner_user_id source_event_id created_at updated_at") } },
+  { table: "homes_participants", participantErasure: { erasedByStep: cols("canonical_phone"), structured: cols("id tenant_id source_channel created_at updated_at user_id erased_at") } },
+  { table: "homes_privacy_requests", participantErasure: { notPersonal: cols("acknowledgement deleted_summary retained_records"), structured: cols("id tenant_id participant_id request_type subject_id status source_event_id confirmation_token created_at updated_at completed_at") } },
+  { table: "homes_profile_photos", participantErasure: { structured: cols("tenant_id participant_id version storage_key content_type content_sha256 updated_at") } },
+  { table: "homes_rental_cost_drafts", participantErasure: { erasedByStep: cols("input_json"), structured: cols("tenant_id listing_id owner_participant_id updated_at") } },
+  { table: "homes_rental_cost_reviews", participantErasure: { owner: ["owner_participant_id = $2"], redactJson: cols("input_json breakdown_json previous_breakdown_json previous_legacy_json"), structured: cols("id tenant_id listing_id owner_participant_id digest request_key request_digest created_at expires_at confirmed_at") } },
+  { table: "homes_rental_fee_types", participantErasure: { notPersonal: cols("display_name short_name aliases_json percentage_bases_json payment_stages_json default_payment_stage"), structured: cols("id") } },
+  { table: "homes_renter_context", participantErasure: { structured: cols("tenant_id participant_id selected_match_id pending_kind pending_visit_id updated_at") } },
+  { table: "homes_report_reasons", participantErasure: { notPersonal: cols("label guidance evidence_kinds"), structured: cols("id reason_code created_at") } },
+  { table: "homes_reward_adjustments", participantErasure: { structured: cols("provider_reference adjustment_type provider_case_reference currency source_event_id occurred_at journal_id") } },
+  { table: "homes_reward_events", participantErasure: { structured: cols("id tenant_id reward_id listing_id actor_id event_type source_event_id payload_digest created_at") } },
+  { table: "homes_reward_payment_attempts", participantErasure: { structured: cols("provider_reference reward_id provider status capture_journal_id refund_journal_id created_at updated_at") } },
+  { table: "homes_reward_policies", participantErasure: { notPersonal: cols("eligibility_milestone fraud_review_rules cancellation_rule reversal_rule dispute_rule payout_eligibility_rule"), structured: cols("version tenant_id environment currency effective_at settlement_policy_version") } },
+  { table: "homes_reward_provider_events", participantErasure: { structured: cols("provider event_id reward_id payload_digest journal_id created_at") } },
+  { table: "homes_search_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id subscription_id participant_id event_type from_status to_status source_event_id created_at") } },
+  { table: "homes_search_subscriptions", participantErasure: { erasedByStep: cols("conversation_identity apartment_type area_label hard_requirements preferences"), structured: cols("id tenant_id participant_id source_route_id source_event_id status reference_location_source reference_location_event_id currency max_rent_period fee_treatment move_in_start move_in_end travel_mode notification_preference notification_consent_at notification_consent_event_id review_digest activated_at paused_at expires_at deleted_at created_at updated_at") } },
+  { table: "homes_self_visits", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("access_evidence outcome charges_text meeting_details preferred_slots"), structured: cols("id tenant_id participant_id match_id status slot_at created_at updated_at") } },
+  { table: "homes_shortlist", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("note"), structured: cols("tenant_id participant_id match_id updated_at") } },
+  { table: "homes_staff_action_events", participantErasure: { erasedByStep: cols("metadata_json"), deferred: cols("reason outcome trace_id"), structured: cols("id tenant_id actor_user_id actor_role action_type subject_type subject_id source_event_id created_at") } },
+  { table: "homes_staff_launch_controls", participantErasure: { structured: cols("tenant_id updated_by_user_id updated_at") } },
+  { table: "homes_travel_evidence", participantErasure: { structured: cols("id tenant_id listing_id subscription_id evidence_type provider travel_mode observed_at fresh_until provider_reference_hash created_at") } },
+  { table: "homes_verification_reviews", participantErasure: { owner: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)", "inspection_report_id IN (SELECT id FROM homes_inspection_reports WHERE tenant_id = $1 AND agent_participant_id = $2)"], redact: cols("review_note"), writtenByOthers: cols("review_note"), structured: cols("id tenant_id listing_id inspection_report_id status reviewed_by_staff_id valid_from expires_at created_at updated_at") } },
+  { table: "homes_visit_reminders", participantErasure: { structured: cols("id tenant_id participant_id visit_id due_at status route_id completed_by updated_at") } },
+  { table: "homes_workplace_changes", participantErasure: { structured: cols("tenant_id participant_id source_event_id payload_digest created_at") } },
+  { table: "homes_workplaces", participantErasure: { erasedByStep: cols("label location_source"), structured: cols("tenant_id participant_id updated_at") } },
+  { table: "inbox_events", participantErasure: { erasedByStep: cols("conversation_key payload_json result_json error_message trace_id"), structured: cols("id provider event_type provider_event_id occurred_at provider_sequence payload_hash status next_attempt_at lease_owner lease_expires_at error_type completed_at created_at updated_at outcome tenant_id domain event_contract_version privacy_erased_at") } },
+  { table: "outbox_aggregate_sequences", participantErasure: { erasedByStep: cols("aggregate_id"), structured: cols("aggregate_type") } },
+  { table: "outbox_commands", participantErasure: { erasedByStep: cols("aggregate_id canonical_payload_json response_json error_message provider_reference trace_id"), structured: cols("id command_type aggregate_type action_id idempotency_key provider status next_attempt_at lease_owner lease_expires_at reconciliation_status error_type completed_at created_at updated_at tenant_id domain command_contract_version privacy_erased_at") } },
+  { table: "platform_pending_confirmations", participantErasure: { erasedByStep: cols("actor_id session_id canonical_payload_json displayed_summary result_json idempotency_key confirmation_event_id"), structured: cols("id tenant_id domain action_type action_contract_version payload_schema_version subject_type subject_id payload_digest status expires_at confirmation_digest created_at updated_at completed_at") } },
+];
+
+/** Columns an erasure entry leaves unclassified, classifies twice, or names but the table lacks. */
+export function participantErasureColumnGaps(entry: ParticipantErasureTableClassification, columns: readonly string[]): string[] {
+  const listed = participantErasureLists(entry.participantErasure).flatMap(([, list]) => list);
+  const counts = new Map<string, number>();
+  for (const column of listed) counts.set(column, (counts.get(column) ?? 0) + 1);
+  const gaps = columns.filter((column) => counts.get(column) !== 1);
+  for (const column of counts.keys()) if (!columns.includes(column)) gaps.push(`${column} (not a column)`);
+  return gaps.sort();
+}
+
+export function participantErasureLists(columns: ParticipantErasureColumns): Array<[keyof ParticipantErasureColumns, readonly string[]]> {
+  return (["redact", "redactDistinct", "redactJson", "erasedByStep", "structured", "notPersonal", "deferred"] as const)
+    .map((key) => [key, columns[key] ?? []] as [keyof ParticipantErasureColumns, readonly string[]]);
+}
+
+export function assertParticipantErasureClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Homes participant erasure", HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, tables);
+}
+
+function assertDataClassificationCovers(label: string, registry: readonly { table: string }[], tables: readonly string[]): void {
   const registered = new Set(registry.map((entry) => entry.table));
   const missing = tables.filter((table) => !registered.has(table));
   const extra = [...registered].filter((table) => !tables.includes(table));

@@ -4,8 +4,7 @@ import test from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import {
   exportNeoDocumentChecklist, getEligibleNeoDocumentReminder, getPublicNeoDocumentChecklist,
@@ -25,6 +24,7 @@ import type { UploadStorage } from "../src/shared/uploads";
 import {
   educationChecklist, educationConsultantDefinition, educationDocumentPolicy, educationForm, educationReviewerPermissions,
 } from "../src/neo-core/education-consultant";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const day = 86_400_000;
 
@@ -317,7 +317,7 @@ test("education consultant intake resumes uploads, routes review, and exports th
     MOCK_LOGISTICS_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
   };
   async function cookieFor(phoneNumber: string) {
-    const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+    const participant = await verifiedHomesParticipant(db, phoneNumber);
     const { token } = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
     return homesMobileSessionCookie(token).split(";")[0];
   }

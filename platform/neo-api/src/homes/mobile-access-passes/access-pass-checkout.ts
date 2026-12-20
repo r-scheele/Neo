@@ -291,6 +291,27 @@ export async function applyHomesAccessCheckoutWebhook(db: AppDatabase, input: {
 
       if (event.type === "payment_confirmed") {
         if (["active", "paid", "refunded"].includes(checkout.status)) return { checkout: mapCheckout(checkout), duplicate: false };
+        // Erasure closes the owner's open checkouts. Money that still arrives is not a pass: the
+        // checkout stays failed and the payment is recorded for staff refund review. No refund is sent.
+        const owner = await db.queryOne<{ erased_at: string | null }>("SELECT erased_at FROM homes_participants WHERE id = $1 AND tenant_id = $2", [checkout.participant_id, input.tenantId]);
+        const holdForRefundReview = async (reason: string) => {
+          await db.execute(
+            "UPDATE homes_access_checkouts SET status = 'failed', failure_code = 'refund_review', updated_at = $1, version = version + 1 WHERE id = $2 AND status NOT IN ('active','paid','refunded') AND failure_code IS DISTINCT FROM 'refund_review'",
+            [now, checkout.id],
+          );
+          await insertAuditLogAsync(db, {
+            actor: { actorType: "provider", actorId: event.provider },
+            action: "homes_access.checkout_refund_review",
+            entityType: "homes_access_checkout",
+            entityId: checkout.id,
+            before: { status: checkout.status, failureCode: checkout.failure_code },
+            after: { status: "failed", failureCode: "refund_review", reason, amountMinorUnits: event.amountMinorUnits ?? null, currency: event.currency ?? null },
+          });
+          return { checkout: mapCheckout((await getHomesAccessCheckoutRow(db, { tenantId: input.tenantId, checkoutId: checkout.id }))!), duplicate: false };
+        };
+        if (owner?.erased_at || checkout.failure_code === "privacy_erased" || checkout.failure_code === "refund_review") {
+          return await holdForRefundReview("paid_after_privacy_erasure");
+        }
         // A confirmation must state the money it paid. A callback that omits the
         // amount or the currency is not evidence of anything, so it never pays.
         if (event.amountMinorUnits === undefined || !Number.isSafeInteger(Number(event.amountMinorUnits)) || Number(event.amountMinorUnits) !== Number(checkout.amount_minor_units)) {
@@ -317,12 +338,24 @@ export async function applyHomesAccessCheckoutWebhook(db: AppDatabase, input: {
           evidence: { eventType: event.type, checkoutId: checkout.id },
           now,
         });
-        await db.execute(
+        // The owner check above ran on an earlier snapshot. An erasure that committed since then
+        // has closed this checkout; the guard re-reads both, so the money goes to refund review.
+        const paid = await db.execute(
           `UPDATE homes_access_checkouts SET status = 'paid', paid_at = $1, payment_evidence_id = $2, provider = $3,
             provider_reference_hash = COALESCE(provider_reference_hash, $4), failure_code = NULL, updated_at = $5, version = version + 1
-           WHERE id = $6`,
+           WHERE id = $6 AND status NOT IN ('active','paid','refunded')
+             AND failure_code IS DISTINCT FROM 'privacy_erased' AND failure_code IS DISTINCT FROM 'refund_review'
+             AND NOT EXISTS (SELECT 1 FROM homes_participants owner WHERE owner.id = homes_access_checkouts.participant_id
+               AND owner.tenant_id = homes_access_checkouts.tenant_id AND owner.erased_at IS NOT NULL)`,
           [now, evidenceId, event.provider, event.providerReference ? sha256(event.providerReference) : null, now, checkout.id],
         );
+        if (Number(paid.changes) !== 1) {
+          const current = (await getHomesAccessCheckoutRow(db, { tenantId: input.tenantId, checkoutId: checkout.id }))!;
+          if (["active", "paid", "refunded"].includes(current.status)) return { checkout: mapCheckout(current), duplicate: true };
+          // Erasure clears payment evidence of the erased participant; this one arrived after it.
+          await db.execute("UPDATE homes_access_payment_evidence SET evidence_json = '{}', amount_minor_units = NULL, currency = NULL, updated_at = $1 WHERE id = $2", [now, evidenceId]);
+          return await holdForRefundReview("paid_during_privacy_erasure");
+        }
         await insertAuditLogAsync(db, {
           actor: { actorType: "provider", actorId: event.provider },
           action: "homes_access.checkout_paid",
@@ -503,7 +536,8 @@ async function getHomesAccessCheckoutRow(db: AppDatabase, input: { tenantId: str
 
 async function failCheckout(db: AppDatabase, input: { tenantId: string; checkoutId: string; failureCode: string; now: string }): Promise<void> {
   const changed = await db.execute(
-    "UPDATE homes_access_checkouts SET status = 'failed', failure_code = $1, updated_at = $2, version = version + 1 WHERE id = $3 AND status NOT IN ('active','paid','refunded')",
+    // A refund review records that money arrived after erasure; a later callback never clears it.
+    "UPDATE homes_access_checkouts SET status = 'failed', failure_code = $1, updated_at = $2, version = version + 1 WHERE id = $3 AND status NOT IN ('active','paid','refunded') AND failure_code IS DISTINCT FROM 'refund_review'",
     [input.failureCode, input.now, input.checkoutId],
   );
   if (Number(changed.changes) === 1) {

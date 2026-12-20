@@ -59,10 +59,12 @@ export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayloa
   kind: "introduction";
   introductionId: string;
   recipientParticipantId: string;
-  otherPhoneNumber: string;
+  /** Jobs queued before contacts were resolved at send time; never written now. */
+  otherPhoneNumber?: string;
   routeId: string;
   channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
-  toPhoneNumber: string;
+  /** Jobs queued before contacts were resolved at send time; never written now. */
+  toPhoneNumber?: string;
 };
 
 type ListingRow = {
@@ -285,16 +287,15 @@ export async function queueHomesIntroductionNotifications(db: AppDatabase, input
 }): Promise<string[]> {
   const introduction = await db.queryOne<{ match_id: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT match_id, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [input.introductionId, input.tenantId]);
   if (!introduction) throw new Error("Homes introduction is unavailable.");
-  const seekerPhone = await participantPhone(db, input.tenantId, introduction.seeker_participant_id);
-  const listerPhone = await participantPhone(db, input.tenantId, introduction.lister_participant_id);
   const commands: string[] = [];
-  for (const recipient of [{ id: introduction.seeker_participant_id, phone: seekerPhone, other: listerPhone }, { id: introduction.lister_participant_id, phone: listerPhone, other: seekerPhone }]) {
+  // Contacts are resolved from the participant records at send time, so a queued job never
+  // carries either number and erasure before dispatch leaves nothing to deliver.
+  for (const recipientParticipantId of [introduction.seeker_participant_id, introduction.lister_participant_id]) {
     const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
       tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
       aggregateType: "homes_match", aggregateId: introduction.match_id, payload: { kind: "introduction", introductionId: input.introductionId,
-        recipientParticipantId: recipient.id, otherPhoneNumber: recipient.other, routeId: input.routeId,
-        channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: recipient.phone },
-      idempotencyKey: `homes-introduction:${input.introductionId}:${recipient.id}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
+        recipientParticipantId, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId } },
+      idempotencyKey: `homes-introduction:${input.introductionId}:${recipientParticipantId}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
     });
     commands.push(queued.command.id);
   }
@@ -655,11 +656,30 @@ if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(prev
 const delivery = await send(preview.message);
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }
-export async function dispatchHomesIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, send: () => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
-const introduction = await db.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT status, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [command.payload.introductionId, command.tenantId]);
-if (!introduction || introduction.status !== "introduced" || ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(command.payload.recipientParticipantId)) return { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
-const delivery = await send();
+export type HomesIntroductionContacts = { toPhoneNumber: string; otherPhoneNumber: string };
+export async function dispatchHomesIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, send: (contacts: HomesIntroductionContacts) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
+const suppressed = { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
+// Erasure revokes disclosure and erases the participant under row locks; sharing those rows for
+// the send makes erasure wait for an in-flight send and every later send see the erasure.
+return await db.transaction(async (db) => {
+const introduction = await db.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string; disclosure_revoked_at: string | null }>(
+  "SELECT status, seeker_participant_id, lister_participant_id, disclosure_revoked_at FROM homes_introductions WHERE id = $1 AND tenant_id = $2 FOR SHARE",
+  [command.payload.introductionId, command.tenantId]);
+const recipientId = command.payload.recipientParticipantId;
+if (!introduction || introduction.status !== "introduced" || introduction.disclosure_revoked_at !== null
+  || ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(recipientId)) return suppressed;
+const otherId = recipientId === introduction.seeker_participant_id ? introduction.lister_participant_id : introduction.seeker_participant_id;
+const people = await db.query<{ id: string; canonical_phone: string; erased_at: string | null }>(
+  "SELECT id, canonical_phone, erased_at FROM homes_participants WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR SHARE",
+  [command.tenantId, [recipientId, otherId]]);
+const recipient = people.find((person) => person.id === recipientId);
+const other = people.find((person) => person.id === otherId);
+if (!recipient || !other || recipient.erased_at !== null || other.erased_at !== null
+  || recipient.canonical_phone.startsWith("deleted:") || other.canonical_phone.startsWith("deleted:")
+  || (command.payload.toPhoneNumber !== undefined && command.payload.toPhoneNumber !== recipient.canonical_phone)) return suppressed;
+const delivery = await send({ toPhoneNumber: recipient.canonical_phone, otherPhoneNumber: other.canonical_phone });
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+});
 }
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
 function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: row.tenant_id, listingId: row.listing_id, listingVersion: row.listing_version, subscriptionId: row.subscription_id, subscriptionVersion: row.subscription_version, seekerParticipantId: row.seeker_participant_id, listerParticipantId: row.lister_participant_id, status: row.status, eligibilityDigest: row.eligibility_digest, reasons: JSON.parse(row.reason_json) as string[], annualTotalMinorUnits: Number(row.annual_total_minor_units), ...(row.distance_km !== null ? { distanceKm: Number(row.distance_km), distanceEvidenceType: "great_circle" as const } : {}), ...(row.travel_evidence_id ? { travelEvidenceId: row.travel_evidence_id } : {}), createdAt: row.created_at, updatedAt: row.updated_at }; }

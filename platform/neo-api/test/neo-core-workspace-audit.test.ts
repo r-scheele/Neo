@@ -9,15 +9,20 @@ import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoA
 import { createProgrammeInstance } from "../src/neo-core/programme-runtime";
 import {
   assertNeoCoreDataClassificationCovers,
+  assertParticipantErasureClassificationCovers,
   assertPlatformIdentityDataClassificationCovers,
+  HOMES_PARTICIPANT_ERASURE_CLASSIFICATION,
   NEO_CORE_DATA_CLASSIFICATION,
+  PARTICIPANT_ERASURE_SHARED_TABLES,
+  participantErasureColumnGaps,
   PLATFORM_IDENTITY_DATA_CLASSIFICATION,
   PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION,
+  type NeoCoreTableClassification,
 } from "../src/neo-core/data-classification";
+import { purgeExpiredCanonicalIdentityProofs } from "../src/shared/identity";
 import {
   canonicalParticipantMigration,
   migrateBeforeCanonicalParticipants,
-  migrateThroughCanonicalParticipants,
 } from "./canonical-participant-fixture";
 import {
   acceptNeoWorkspaceInvitation,
@@ -227,7 +232,17 @@ test("classification registry covers every Neo Core table and declares privacy/r
   }
 });
 
-test("platform identity registry classifies every table migration 172 creates", async () => {
+// Columns an entry leaves unclassified, or classifies twice. Every column must be listed as
+// privacy-sensitive or explicitly non-sensitive (R724-10), so a new payer_email cannot slip through.
+function columnClassificationGaps(entry: NeoCoreTableClassification, columns: readonly string[]): string[] {
+  const sensitive = new Set(entry.privacySensitiveFields);
+  const nonSensitive = new Set(entry.nonSensitiveFields ?? []);
+  const gaps = columns.filter((column) => sensitive.has(column) === nonSensitive.has(column));
+  for (const field of [...sensitive, ...nonSensitive]) if (!columns.includes(field)) gaps.push(`${field} (not a column)`);
+  return gaps.sort();
+}
+
+test("platform identity registry classifies every table and column created from migration 172 on", async () => {
   assert.equal(PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION, canonicalParticipantMigration);
   const db = openTestDatabase();
   try {
@@ -235,26 +250,30 @@ test("platform identity registry classifies every table migration 172 creates", 
       `SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace
        AND relkind IN ('r', 'p') ORDER BY relname`,
     )).map(({ name }) => name);
+    const columnsOf = async (table: string) => (await db.query<{ column_name: string }>(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+      [table],
+    )).map(({ column_name }) => column_name);
     await migrateBeforeCanonicalParticipants(db);
     const before = new Set(await tables());
-    await migrateThroughCanonicalParticipants(db);
-    const created = (await tables()).filter((name) => !before.has(name));
-    assertPlatformIdentityDataClassificationCovers(created);
-    assert.deepEqual(created, ["canonical_participant_tenants", "homes_staff_authorizations", "web_checkout_identity_proofs"]);
+    // Every migration from 172 on, not only 172. neo_ tables have their own exact registry above.
+    await runMigrations(db);
+    const createdSince172 = (await tables()).filter((name) => !before.has(name));
+    const neoCoreTables = new Set(NEO_CORE_DATA_CLASSIFICATION.map((entry) => entry.table));
+    for (const table of createdSince172.filter((name) => name.startsWith("neo_"))) assert.ok(neoCoreTables.has(table), table);
+    assertPlatformIdentityDataClassificationCovers(createdSince172.filter((name) => !name.startsWith("neo_")));
 
     assert.equal(new Set(PLATFORM_IDENTITY_DATA_CLASSIFICATION.map((entry) => entry.table)).size, PLATFORM_IDENTITY_DATA_CLASSIFICATION.length);
-    const identifying = /phone|hash|digest|user_id|participant_id|session_id|subject_id/;
+    const identifying = /phone|hash|digest|user_id|participant_id|session_id|subject_id|email|name|address/;
     for (const entry of PLATFORM_IDENTITY_DATA_CLASSIFICATION) {
       assert.ok(entry.retention.note.trim() && entry.deletion.note.trim(), entry.table);
       assert.ok(entry.legalHold === "supported" || entry.legalHold === "not_applicable");
       if (entry.retention.kind === "days_after_expiry" || entry.retention.kind === "fixed_days") {
         assert.ok(Number.isInteger(entry.retention.days) && entry.retention.days! > 0, entry.table);
       }
-      const columns = (await db.query<{ column_name: string }>(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
-        [entry.table],
-      )).map(({ column_name }) => column_name);
-      for (const field of entry.privacySensitiveFields) assert.ok(columns.includes(field), `${entry.table}.${field} is not a column`);
+      const columns = await columnsOf(entry.table);
+      assert.ok(entry.nonSensitiveFields, `${entry.table} must list its non-sensitive columns explicitly`);
+      assert.deepEqual(columnClassificationGaps(entry, columns), [], `${entry.table} has unclassified or doubly classified columns`);
       for (const column of columns.filter((name) => identifying.test(name))) {
         assert.ok(entry.privacySensitiveFields.includes(column), `${entry.table}.${column} is not classified as privacy-sensitive`);
       }
@@ -266,13 +285,189 @@ test("platform identity registry classifies every table migration 172 creates", 
         ), `${entry.table} needs an expiry index for its purge`);
       }
     }
-    const proofs = PLATFORM_IDENTITY_DATA_CLASSIFICATION.find((entry) => entry.table === "web_checkout_identity_proofs");
-    assert.equal(proofs?.deletion.method, "participant_erase");
-    assert.ok(proofs?.privacySensitiveFields.includes("canonical_phone"));
+    const proofs = PLATFORM_IDENTITY_DATA_CLASSIFICATION.find((entry) => entry.table === "web_checkout_identity_proofs")!;
+    assert.equal(proofs.deletion.method, "participant_erase");
+    assert.ok(proofs.privacySensitiveFields.includes("canonical_phone"));
 
+    await db.execute("ALTER TABLE web_checkout_identity_proofs ADD COLUMN payer_email TEXT");
+    assert.deepEqual(columnClassificationGaps(proofs, await columnsOf("web_checkout_identity_proofs")), ["payer_email"]);
     await db.execute('CREATE TABLE "unclassified_identity_table" (id TEXT PRIMARY KEY)');
-    const expanded = (await tables()).filter((name) => !before.has(name));
+    const expanded = (await tables()).filter((name) => !before.has(name) && !name.startsWith("neo_"));
     assert.throws(() => assertPlatformIdentityDataClassificationCovers(expanded), /Missing: unclassified_identity_table/);
+  } finally {
+    await db.close();
+  }
+});
+
+test("participant erasure classifies every text and JSON column of every Homes and shared queue table", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tables = async () => (await db.query<{ name: string }>(
+      `SELECT relname AS name FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r', 'p')
+         AND (left(relname, 6) = 'homes_' OR relname = ANY($1::text[])) ORDER BY relname`,
+      [[...PARTICIPANT_ERASURE_SHARED_TABLES]],
+    )).map(({ name }) => name);
+    // Every column that can hold text: only numbers, booleans and times may stay unclassified, so a
+    // new text, JSON, array, citext or other user-defined column must be classified before it ships.
+    const textColumnsOf = async (table: string) => (await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1
+         AND data_type NOT IN ('smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision', 'boolean', 'date',
+           'timestamp without time zone', 'timestamp with time zone', 'time without time zone', 'time with time zone', 'interval')
+         ORDER BY column_name`,
+      [table],
+    )).map(({ column_name }) => column_name);
+    const homesTables = await tables();
+    assertParticipantErasureClassificationCovers(homesTables);
+    assert.equal(new Set(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.map((entry) => entry.table)).size, HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.length);
+
+    // Tables whose rows a trigger refuses to UPDATE can only be reached by a dedicated, allowance-gated step.
+    const guarded = new Set((await db.query<{ name: string }>(
+      `SELECT DISTINCT c.relname AS name FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+        WHERE c.relnamespace = current_schema()::regnamespace AND NOT t.tgisinternal AND (t.tgtype & 16) <> 0`,
+    )).map(({ name }) => name));
+    const unique = await db.query<{ table_name: string; definition: string }>(
+      `SELECT c.relname AS table_name, pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+        WHERE c.relnamespace = current_schema()::regnamespace AND i.indisunique`,
+    );
+    for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+      assert.deepEqual(participantErasureColumnGaps({ table, participantErasure: columns }, await textColumnsOf(table)), [], `${table} has unclassified or doubly classified text columns`);
+      const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
+      if (redacted.length === 0) continue;
+      assert.ok(columns.owner?.length, `${table} redacts columns but has no owner condition`);
+      // Each owner and party condition is valid SQL scoped by tenant and participant.
+      for (const condition of [...columns.owner!, ...(columns.party ?? [])]) {
+        assert.match(condition, /\$2/, `${table} condition must name the participant`);
+        await db.queryOne(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = $1 AND (${condition})`, ["tenant", "participant"]);
+      }
+      assert.ok(!guarded.has(table), `${table} refuses UPDATE in a trigger; erase it in a dedicated step`);
+      for (const column of [...(columns.redact ?? []), ...(columns.redactJson ?? [])]) {
+        const collides = unique.some((index) => index.table_name === table && new RegExp(`[(, ]${column}[,)]`).test(index.definition));
+        assert.ok(!collides, `${table}.${column} is UNIQUE: classify it as redactDistinct so redaction cannot collide`);
+      }
+    }
+
+    // The ratchet catches a new free-text column and a new Homes table.
+    const fees = HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.find((entry) => entry.table === "homes_listing_fees")!;
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN private_note TEXT");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["private_note"]);
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN extra_json JSONB");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["extra_json", "private_note"]);
+    await db.execute("ALTER TABLE homes_listing_fees ADD COLUMN aliases TEXT[], ADD COLUMN contact UUID, ADD COLUMN amount NUMERIC, ADD COLUMN seen_at TIMESTAMPTZ");
+    assert.deepEqual(participantErasureColumnGaps(fees, await textColumnsOf("homes_listing_fees")), ["aliases", "contact", "extra_json", "private_note"]);
+    await db.execute('CREATE TABLE "homes_unclassified" (id TEXT PRIMARY KEY, note TEXT)');
+    const expanded = await tables();
+    assert.throws(() => assertParticipantErasureClassificationCovers(expanded), /Missing: homes_unclassified/);
+    assert.throws(() => assertParticipantErasureClassificationCovers(homesTables.filter((name) => name !== "homes_listing_fees")), /Extra: homes_listing_fees/);
+  } finally {
+    await db.close();
+  }
+});
+
+test("participant erasure labels other than redaction stay exactly as reviewed", () => {
+  // The ratchet proves every column is listed once, not that its label is honest. These are the
+  // reviewed lists: moving a column out of erasedByStep or deferred into structured, or calling
+  // participant text not personal, changes them and fails here until it is reviewed again.
+  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep" | "writtenByOthers") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
+    (entry.participantErasure[kind] ?? []).length > 0 ? [[entry.table, [...entry.participantErasure[kind]!].sort().join(" ")]] : []));
+  assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome reason trace_id" });
+  // Text only someone else writes in the participant's own rows: replaced only where it names the
+  // number. The report and evidence an agent writes, and risk evidence copying the lister's labels,
+  // are the participant's own and are replaced whole (security review 5, S725E-1; R6-1).
+  assert.deepEqual(labels("writtenByOthers"), {
+    homes_inspection_requests: "quote_scope",
+    homes_listing_reports: "escalation_reason outcome_reason",
+    homes_listing_risk_signals: "review_note summary",
+    homes_verification_reviews: "review_note",
+  });
+  for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
+    const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
+    for (const column of columns.writtenByOthers ?? []) assert.ok(redacted.includes(column), `${table}.${column} is writtenByOthers but not redacted`);
+  }
+  assert.deepEqual(labels("notPersonal"), {
+      homes_access_offer_prices: "summary title",
+      homes_access_products: "benefits_json",
+      homes_listing_relationships: "label",
+      homes_mover_rewards: "disclosure_json",
+      homes_privacy_requests: "acknowledgement deleted_summary retained_records",
+      homes_rental_fee_types: "aliases_json default_payment_stage display_name payment_stages_json percentage_bases_json short_name",
+      homes_report_reasons: "evidence_kinds guidance label",
+      homes_reward_policies: "cancellation_rule dispute_rule eligibility_milestone fraud_review_rules payout_eligibility_rule reversal_rule",
+    });
+  assert.deepEqual(labels("erasedByStep"), {
+      audit_logs: "after_snapshot before_snapshot ip_address",
+      homes_access_checkouts: "provider_checkout_url",
+      homes_access_events: "actor_id metadata_json trace_id",
+      homes_access_payment_evidence: "evidence_json",
+      homes_approved_testers: "note phone_number revoke_reason",
+      homes_connection_events: "actor_id metadata_json trace_id",
+      homes_identity_checks: "evidence_reference review_note",
+      homes_inspection_agents: "display_name",
+      homes_inspection_applications: "display_name experience review_reference",
+      homes_inspection_arrangements: "access_note",
+      homes_inspection_mutation_results: "result_json",
+      homes_inspection_offers: "expense_description includes refund_terms",
+      homes_inspection_payment_destinations: "account_last4 account_name account_number_encrypted bank_code bank_name",
+      homes_inspection_provider_preferences: "areas_json",
+      homes_journey_events: "actor_id metadata_json",
+      homes_listing_events: "actor_id metadata_json trace_id",
+      homes_listings: "conversation_identity rental_costs_json",
+      homes_match_alerts: "conversation_identity",
+      homes_mobile_auth_challenges: "canonical_phone",
+      homes_mobile_device_tokens: "push_token",
+      homes_mobile_notifications: "body deep_link last_error payload_json title",
+      homes_mobile_session_events: "actor_id metadata_json",
+      homes_mobile_sessions: "canonical_phone device_label",
+      homes_participants: "canonical_phone",
+      homes_rental_cost_drafts: "input_json",
+      homes_search_events: "actor_id metadata_json trace_id",
+      homes_search_subscriptions: "apartment_type area_label conversation_identity hard_requirements preferences",
+      homes_staff_action_events: "metadata_json",
+      homes_workplaces: "label location_source",
+      inbox_events: "conversation_key error_message payload_json result_json trace_id",
+      outbox_aggregate_sequences: "aggregate_id",
+      outbox_commands: "aggregate_id canonical_payload_json error_message provider_reference response_json trace_id",
+      platform_pending_confirmations: "actor_id canonical_payload_json confirmation_event_id displayed_summary idempotency_key result_json session_id",
+    });
+});
+
+test("the identity proof purge enforces the registry retention windows", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const now = "2026-12-15T10:00:00.000Z";
+    const daysAgo = (days: number) => new Date(Date.parse(now) - days * 86_400_000).toISOString();
+    const proofRetention = PLATFORM_IDENTITY_DATA_CLASSIFICATION.find((entry) => entry.table === "web_checkout_identity_proofs")!.retention.days!;
+    const staffRetention = PLATFORM_IDENTITY_DATA_CLASSIFICATION.find((entry) => entry.table === "homes_staff_authorizations")!.retention.days!;
+    for (const [id, expiresAt] of [["proof-old", daysAgo(proofRetention + 1)], ["proof-recent", daysAgo(proofRetention - 1)], ["proof-live", daysAgo(-1)]]) {
+      await db.execute(
+        `INSERT INTO web_checkout_identity_proofs (id, tenant_id, route_id, canonical_phone, intent_type, subject_id, intent_digest,
+           browser_verifier_hash, token_hash, expires_at) VALUES ($1, 'neo', 'commerce-route', '+2348000000301', 'checkout', 'cart', 'd', 'v', $1, $2)`,
+        [id, expiresAt],
+      );
+    }
+    const user = await createUser(db, { phoneNumber: "+2348000000302", name: "Staff fixture", roles: ["ops_admin"] });
+    await db.execute(
+      `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, user_id, created_at, updated_at)
+       VALUES ('purge-participant', 'neo-homes', '+2348000000302', 'whatsapp', $1, $2, $2)`,
+      [user.id, now],
+    );
+    await db.execute(
+      `INSERT INTO homes_mobile_sessions (id, tenant_id, route_id, participant_id, canonical_phone, token_hash, platform, expires_at, created_at, last_seen_at)
+       VALUES ('purge-session', 'neo-homes', 'homes-route', 'purge-participant', '+2348000000302', 'purge-token', 'native', $1, $2, $2)`,
+      [daysAgo(-1), now],
+    );
+    for (const [id, expiresAt] of [["staff-old", daysAgo(staffRetention + 1)], ["staff-recent", daysAgo(staffRetention - 1)]]) {
+      await db.execute(
+        `INSERT INTO homes_staff_authorizations (id, tenant_id, route_id, participant_id, user_id, homes_session_id, verifier_hash, expires_at)
+         VALUES ($1, 'neo-homes', 'homes-route', 'purge-participant', $2, 'purge-session', $1, $3)`,
+        [id, user.id, expiresAt],
+      );
+    }
+    assert.deepEqual(await purgeExpiredCanonicalIdentityProofs(db, now), { checkoutProofs: 1, staffAuthorizations: 1 });
+    assert.deepEqual((await db.query<{ id: string }>("SELECT id FROM web_checkout_identity_proofs ORDER BY id")).map((row) => row.id), ["proof-live", "proof-recent"]);
+    assert.deepEqual((await db.query<{ id: string }>("SELECT id FROM homes_staff_authorizations ORDER BY id")).map((row) => row.id), ["staff-recent"]);
+    assert.deepEqual(await purgeExpiredCanonicalIdentityProofs(db, now), { checkoutProofs: 0, staffAuthorizations: 0 });
   } finally {
     await db.close();
   }

@@ -1,3 +1,4 @@
+import { eraseLinkedHomesParticipant } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
 
@@ -123,7 +124,9 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM waitlist_leads
           WHERE phone_number = $4 OR raw_phone_number = $4)
         + (SELECT COUNT(*) FROM closed_beta_enrollments
-          WHERE phone_number = $4) AS count`,
+          WHERE phone_number = $4)
+        + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return Number(row?.count ?? 0) > 0
@@ -131,6 +134,12 @@ const identityHandler = defineHandler({
       : [];
   },
   async execute(db, { subject, now }) {
+    // The verified Homes link was already erased before any category ran (see
+    // runPrivacyFulfilment). A matching phone alone never reaches another holder's Homes records.
+    await db.execute(
+      "DELETE FROM web_checkout_identity_proofs WHERE canonical_participant_phone_key(canonical_phone) = canonical_participant_phone_key($1)",
+      [subject.phoneNumber],
+    );
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -156,7 +165,7 @@ const identityHandler = defineHandler({
     );
     await db.execute(
       `UPDATE users
-       SET phone_number = $1, email = NULL, name = NULL, default_location = NULL, updated_at = $2
+       SET phone_number = $1, email = NULL, name = NULL, default_location = NULL, identity_state = 'erased', updated_at = $2
        WHERE id = $3`,
       [deletedSubjectReference(subject), now, subject.userId],
     );
@@ -183,7 +192,9 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM audit_logs
           WHERE actor_id = $1
             OR position($4 in COALESCE(before_snapshot, '')) > 0
-            OR position($4 in COALESCE(after_snapshot, '')) > 0) AS count`,
+            OR position($4 in COALESCE(after_snapshot, '')) > 0)
+        + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return outcomeForCount(row?.count);
@@ -713,6 +724,13 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
     },
   });
   for (const handler of privacyFulfilmentRegistry) await handler.plan(db, input.subject, input.now);
+
+  // Loss of access comes before any category: the linked Homes participant is erased (its
+  // sessions, proofs and queued work keyed by the number) while the number and the queue keys
+  // are still intact, and a legal hold on a category never keeps that access alive.
+  if (input.executionEnabled) {
+    await eraseLinkedHomesParticipant(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+  }
 
   for (const category of [
     "retention_preferences",

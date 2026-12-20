@@ -92,6 +92,34 @@ Then refresh the checkout screen in the app and tap Activate.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).
 
+## Canonical participant cutover (migrations 172 and 173)
+
+Migrations run at server start, each in its own transaction. 172 is inert. 173 links Homes
+participants to canonical users, coordinates duplicate open privacy requests, backfills verified
+request scope and installs the restricted erasure redaction. Apply both with writers paused:
+
+1. Stop every API and worker instance of the old release, so no sign-in, WhatsApp, privacy or
+   Homes write runs during the migration. Inbound webhooks are retried by the provider.
+2. Bound lock waits for the migration connection: `ALTER DATABASE <db> SET lock_timeout = '5s';`
+   (new sessions only). A lock that cannot be taken fails the migration transaction, which rolls
+   back without a partial link.
+3. Start one instance of the new release and let it apply 172 and 173. Check
+   `SELECT id FROM schema_migrations WHERE id IN ('172_canonical_participant.sql', '173_participant_erasure.sql')`
+   returns two rows and `SELECT count(*) FROM users WHERE phone_number LIKE 'deleted:%' AND identity_state <> 'erased'` returns 0.
+4. `ALTER DATABASE <db> RESET lock_timeout;`, then start the remaining instances.
+
+Measured locally (PostgreSQL 17, synthetic population, `time-cutover.mts` in the 88B evidence):
+
+| Users / Homes participants / inbox events | 172 | 173 |
+| --- | --- | --- |
+| 50,000 / 50,000 / 50,000 | 0.26 s | 2.8 s |
+| 200,000 / 200,000 / 200,000 | 0.59 s | 10.7 s |
+
+173 grows roughly linearly; most of the time is the participant backfill. It runs `ANALYZE` on the
+tables it reads first, because 172's expression indexes have no statistics until then and the
+backfill would otherwise plan as nested loops. Migrations are forward-only: do not roll back to a
+release older than 172 once 173 has linked participants.
+
 ## Neo Core model budgets
 
 Set `NEO_MODEL_BUDGET` to a JSON object to enable model calls for workspace

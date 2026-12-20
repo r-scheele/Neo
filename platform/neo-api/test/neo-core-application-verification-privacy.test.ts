@@ -9,8 +9,7 @@ import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/comm
 import { createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { createNeoVerificationService } from "../src/neo-core/identity-verification";
@@ -21,6 +20,7 @@ import type { ConversationPlannerInput } from "../src/shared/commerce-conversati
 import { openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { createObservability, type Observability } from "../src/shared/observability";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 function identifierMarkers(value: string) {
   const bytes = Buffer.from(value);
@@ -105,7 +105,7 @@ test("application verification keeps evidence out of server logs, telemetry and 
     await revokeNeoWorkspaceMember(db, { ...ownerScope, memberId: member.id });
 
     async function cookieFor(phoneNumber: string) {
-      const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+      const participant = await verifiedHomesParticipant(db, phoneNumber);
       const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
       return homesMobileSessionCookie(session.token).split(";")[0]!;
     }

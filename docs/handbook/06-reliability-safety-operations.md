@@ -74,6 +74,128 @@ WhatsApp phone identity anchors buyer and seller conversation state. Protected w
 
 Buyer, seller, creator, and admin sessions are scoped separately.
 
+A verified number has one canonical Neo participant across Commerce and first-party Homes tenants.
+WhatsApp routes, Homes sign-in challenges and stored sessions resolve it through
+`resolveCanonicalParticipant` under the per-number advisory lock (`withCanonicalParticipantLock`).
+The resolver accepts only a context built server-side from a signed channel route, a consumed
+challenge or a stored session loaded by ID; a client-supplied participant or user ID never reaches
+it. Aliases, suspended or erased owners and conflicting claims are refused rather than linked.
+
+An ordinary Homes session never carries staff authority, whatever roles the linked account holds.
+Staff stage a one-use handoff from their Homes session and approve it on a CSRF-protected admin page
+within 15 minutes of step-up, from the admin account that owns the Homes link. The original client
+then redeems it with a verifier only it holds. The short-lived proof travels in
+`X-Neo-Homes-Staff-Proof` (native) or the `homes_staff_proof` cookie (web, `Path=/api/homes`), and
+every staff route, including the reward inner guard, re-verifies it against the live admin session,
+Homes session, link, tenant, route and role.
+
+Homes erasure runs in one transaction under the same per-number lock. It deletes sessions on every
+device, challenges for the number, push registrations, notifications, staff proof and identity
+checks; it cancels and clears owned inbox and outbox rows (`privacy_erased_at`, never claimed or
+replayed again), including Homes notifications that name the participant or carry the number and
+every undelivered introduction for either side, and revokes introduction disclosure. Introductions
+resolve both contacts from the participant records at send time and send nothing once disclosure is
+revoked or either side is erased. Dispatch and erasure lock the introduction before the
+participants, so an erasure waits for an in-flight send instead of deadlocking with it. A send that
+settles after erasure leaves no provider response or reference on the erased row; a row cancelled
+while its send was in flight records only that it completed (`privacy_erased_in_flight`), and a
+late failure or deferral on an erased row is a no-op. Inbound messages are settled the same way: the
+worker re-reads the claimed row under the conversation lock and never runs the handler for an erased
+message, and a late completion or failure of an erased inbox row records nothing. A turn already
+running when erasure starts re-reads its inbox row under the canonical participant lock that erasure
+holds, when it resolves or enrols its participant and when it sends or queues its reply, so a
+message erased mid-turn creates no participant and is never answered. A failed worker pass is logged by error name
+and a stable code (never the message) and retried on the next tick. Reviewed WhatsApp, app and staff
+confirmations that name the participant or one of its subjects keep their outcome but lose the actor,
+session, payload and summary. Bank destinations are cleared and inspection applications and offer
+text are replaced. An inspection action whose actor was resolved before erasure re-checks the
+participant under a share lock inside its own transaction, so it waits for an erasure in flight and
+then writes nothing. A listing's itemised cost breakdown (`rental_costs_json`), which carries the
+lister's charge names, explanations and description, is cleared to NULL rather than parsed or
+stubbed; counterparties then see the rent and the fee rows without the itemised breakdown.
+
+Free text and JSON are covered by one registry, `HOMES_PARTICIPANT_ERASURE_CLASSIFICATION` in
+`src/neo-core/data-classification.ts`. Every text and JSON column of every `homes_*` table and of the
+shared queue, confirmation and audit tables, and every other column that can hold text (anything but
+numbers, booleans and times), is listed exactly once: redacted on erasure, erased by a dedicated
+step, structured, never personal, or deferred. A test fails when a new column, or a new Homes table,
+is not classified, and another pins the reviewed non-redaction labels.
+
+Erasure never edits stored text. A redacted value is replaced whole: text by `[erased]`, JSON by
+`{"privacyErased":true}`, and a value under a UNIQUE constraint by `[erased] #<row id>`. Each
+registry entry names owner conditions (rows the participant wrote or owns: every value it wrote is
+replaced) and party conditions (rows someone else wrote about something the participant is party
+to, such as a booking with its agent profile, a report on its listing, or a dispute a renter filed
+about an inspection the participant did as agent). In party rows only a value that itself names the
+number is replaced; the row's other values stay. Columns that only someone else writes, even inside
+the participant's own rows, are listed as `writtenByOthers` and treated the same way: an agent's
+quote on the participant's request, staff outcome and escalation reasons on its report, and staff
+and system risk-signal summaries and verification notes on its listing. Other agents' offers on its
+requests are handled the same way by the history routine. So a reported participant who erases does
+not wipe the reporter's narrative or a staff safety note, unless that value names the number. Text
+the participant wrote itself is never `writtenByOthers`: the inspection report and evidence it wrote
+as agent are replaced whole when it erases (the renter keeps the booking, its status and times), and
+risk evidence, which copies its listing's area label, becomes the stub. One copy of its own words
+stays in someone else's record: the quote it gave as agent, which the renter's request and booking
+keep as the terms they agreed, unless it names the number. Each condition is one indexed lookup
+(migration 173 adds the missing indexes), so the number pattern only runs over rows already found
+that way: at 100,000 unrelated rows per table the registry step takes about 0.1 s. Because nothing
+is parsed or cast, no stored value, however deep, large, escaped, invalid or holding a NUL escape,
+can make erasure fail; notification payloads are matched as text too.
+
+The same applies to copies other people's records hold. The inspection idempotency cache keeps every
+replay key and payload digest; the participant's own results, and any staff or counterparty result
+that names its number or one of its subject IDs (the participant, its agent profiles, listings,
+inspection requests it made or was offered, and closed-beta tester entries), become the stub. Staff
+action metadata on those subjects or naming them becomes the stub. Audit snapshots of those
+subjects, of reports by, on or about the participant, and of its access grants become the stub;
+actor, action, subject, reason, outcome, time and IP stay (Homes never records a participant's IP,
+so an IP on these rows is the staff member's). The tenant-wide cache and staff scans read the first
+28 characters of every UUID-shaped token, in either case, in one pass per row, and search the text
+for a subject ID only when its first 28 characters appear. Their cost does not grow with the number
+of subjects (about 1 to 2 s at 100,000 rows, with or without 2,001 subjects), and a subject ID glued
+to other hex text or written in capitals is still found. Text crafted to hold the first 28
+characters of many subject IDs costs one search per such ID.
+Both history tables admit only that exact change through the erasure allowance; ordinary updates and
+deletes still fail. Staff writers now record only IDs, versions and status in metadata and audit
+snapshots, never a phone number, profile, scope text or staff reason. Staff-written `reason` and
+`outcome` free text on staff action events is the one declared gap.
+
+The number pattern matches the national number with a `+234`, `234`, `00234`, `0` or `(0)` prefix or
+none, with up to three separators between digits (spaces, tabs, line breaks, no-break, zero-width
+spaces, non-joiner and joiner, word joiner, the direction marks LRM, RLM and ALM and the bidi
+embedding, override and isolate controls, soft hyphen, dashes including en and em dashes, the minus
+sign and fullwidth hyphen-minus, dots, commas, colons, semicolons, vertical bars, slashes,
+underscores, parentheses, a URL-encoded space `%20`, and the JSON escapes `\n`, `\r`, `\t`, `\b`,
+`\f`, `\/`), and in ASCII, fullwidth or Arabic-Indic digits. It leaves longer digit runs alone and
+runs in linear time. Declared as not recognised: numbers written as words, four or more separators
+in a row, Devanagari, Bengali, superscript, circled and other digit forms, letters standing for
+digits, digits or separators written as JSON `\uXXXX` escapes or HTML entities, other separators
+(middle dot, bullet, small hyphen-minus U+FE63, `+`, `~`, `#`, quotes and apostrophes, backslash,
+brackets and braces, the ellipsis, fullwidth stops and parentheses, `%2D`, `&nbsp;`), and a `%20`
+directly before the number. It selects a
+separator-joined longer run, or a comma-grouped amount, that contains the same ten digits.
+
+Open access-pass checkouts are closed (`privacy_erased`), and a paid checkout that never became a
+pass moves to `refund_review` with an audit row. A signed payment that still arrives, including one
+whose paid write races the erasure, is never a pass: the paid write is guarded on the owner not
+being erased, and the checkout is recorded as `refund_review` for staff, with no refund sent. A
+later failure callback never clears `refund_review`. Staff do not yet have a listing of refund
+reviews; that is a follow-up. The participant keeps an opaque `deleted:participant:<id>` marker
+with no user link, so the same number can enrol again as a new participant. Immutable Homes history
+is changed only by `homes_privacy_redact_participant_history` inside the erasure transaction: the
+event triggers admit a change only for an erased, unlinked participant that still holds the number
+being redacted, with a deletion request of that participant or number. Ordinary UPDATE and DELETE
+still fail, and once the marker replaces the number no scope can name it again. The application
+owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other roles out; the state
+check is what makes a call outside erasure harmless. The routines and the history, inspection-offer,
+inspection-event and staff-action trigger functions pin `search_path` to their schema with `pg_temp` last, so
+neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
+Homes participant first, before any fulfilment category and while queue keys still hold the number
+(keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
+checkout identity proofs and sets `identity_state = 'erased'`. Expired
+proofs are purged hourly.
+
 ### Ownership
 
 Authorization is derived from backend relationships:

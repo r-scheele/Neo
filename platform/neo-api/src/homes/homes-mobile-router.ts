@@ -1,5 +1,4 @@
 import { homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
-import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../shared/db";
@@ -12,9 +11,7 @@ import { enqueueOutboxCommand } from "../shared/durable-queue";
 import { homesMobileAuthMessage, homesMobileAuthRouteAvailable, type HomesMobileAuthDeliveryPayload } from "./homes-mobile-auth-delivery";
 import {
   buildHomesParticipantOverview,
-  consumeHomesMobileAuthChallenge,
   createHomesMobileAuthChallenge,
-  createHomesMobileSession,
   homesMobileSessionCookie,
   homesMobileSessionCookieClear,
   HomesMobileAuthError,
@@ -22,10 +19,20 @@ import {
   HOMES_MOBILE_DEFAULT_TENANT_ID,
   resolveHomesMobileSession,
   revokeHomesMobileSession,
+  updateHomesLinkedProfile,
+  verifyHomesMobileChallengeAndCreateSession,
   type HomesMobileAuthErrorCode,
   type HomesMobileSession,
   type HomesStaffRole,
 } from "./homes-mobile-auth";
+import {
+  HOMES_STAFF_PROOF_COOKIE,
+  HOMES_STAFF_PROOF_HEADER,
+  HomesStaffAuthorizationError,
+  redeemHomesStaffHandoff,
+  stageHomesStaffHandoff,
+  verifyHomesStaffAuthorization,
+} from "./homes-staff-authorization";
 
 export type HomesMobileRouteContext = {
   req: IncomingMessage;
@@ -36,7 +43,7 @@ export type HomesMobileRouteContext = {
   db: AppDatabase;
   env: RuntimeEnv;
   requireSession: () => Promise<HomesMobileSession>;
-  requireStaffSession: () => Promise<HomesMobileSession & { userId: string; staffRole: HomesStaffRole }>;
+  requireStaffSession: () => Promise<HomesMobileSession & { userId: string; staffRole: HomesStaffRole; staffAuthorizationId: string }>;
   readJsonBody: <T = Record<string, unknown>>() => Promise<T>;
   /** Raw request bytes, for provider callbacks that sign the exact body. */
   readRawBody?: () => Promise<string>;
@@ -131,18 +138,26 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       return true;
     }
     let session: HomesMobileSession | undefined;
+    let staffAuthorizationId: string | undefined;
     const requireSession = async (): Promise<HomesMobileSession> => {
-      if (!session) session = await resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
+      if (!session) {
+        const ordinary = await resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
+        // Staff scope comes only from a verified explicit staff proof bound to this session.
+        const credential = ordinary ? homesStaffProofFromRequest(req) : undefined;
+        const staff = ordinary && credential ? await verifyHomesStaffAuthorization(db, { credential, session: ordinary }) : undefined;
+        if (staff) staffAuthorizationId = staff.authorizationId;
+        session = ordinary && staff ? { ...ordinary, userId: staff.userId, staffRole: staff.staffRole, isStaff: true } : ordinary;
+      }
       if (!session) throw new HomesMobileRequestError(401, "unauthenticated", "Sign in with your WhatsApp number to continue.");
       await requireHomesAdmission(db, env, session.canonicalPhone);
       return session;
     };
-    const requireStaffSession = async (): Promise<HomesMobileSession & { userId: string; staffRole: HomesStaffRole }> => {
+    const requireStaffSession = async (): Promise<HomesMobileSession & { userId: string; staffRole: HomesStaffRole; staffAuthorizationId: string }> => {
       const current = await requireSession();
-      if (!current.isStaff || !current.staffRole || !current.userId) {
+      if (!current.isStaff || !current.staffRole || !current.userId || !staffAuthorizationId) {
         throw new HomesMobileRequestError(403, "staff_required", "This action is for authorised Neo Homes staff.");
       }
-      return current as HomesMobileSession & { userId: string; staffRole: HomesStaffRole };
+      return { ...current, userId: current.userId, staffRole: current.staffRole, staffAuthorizationId };
     };
 
     const ctx: HomesMobileRouteContext = { ...base, db, env, requireSession, requireStaffSession, readJsonBody, readRawBody, sendJson };
@@ -162,6 +177,27 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       }
       if (method === "POST" && (pathname === "/api/homes/auth/sign-out" || pathname === "/api/auth/sign-out")) {
         await handleSignOut(ctx, res);
+        return true;
+      }
+      if (method === "POST" && pathname === "/api/homes/staff/handoff") {
+        const current = await requireSession();
+        const body = await readJsonBody<{ verifierHash?: unknown }>();
+        const staged = await stageHomesStaffHandoff(db, { session: current, verifierHash: typeof body.verifierHash === "string" ? body.verifierHash : "" });
+        sendJson(200, { ok: true, handoffId: staged.handoffId, expiresAt: staged.expiresAt, approvalUrl: `/admin/homes-staff/${staged.handoffId}` });
+        return true;
+      }
+      const redeem = method === "POST" ? /^\/api\/homes\/staff\/handoff\/([^/]+)\/redeem$/.exec(pathname) : null;
+      if (redeem) {
+        const current = await requireSession();
+        const body = await readJsonBody<{ verifier?: unknown }>();
+        const redeemed = await redeemHomesStaffHandoff(db, { handoffId: decodeURIComponent(redeem[1]), verifier: typeof body.verifier === "string" ? body.verifier : "", session: current });
+        if (current.platform === "web") {
+          const secure = env.APP_ENV !== "local" && env.APP_ENV !== "test" ? "; Secure" : "";
+          res.setHeader("set-cookie", `${HOMES_STAFF_PROOF_COOKIE}=${encodeURIComponent(redeemed.credential)}; HttpOnly; SameSite=Strict; Path=/api/homes; Max-Age=${Math.max(0, Math.floor((Date.parse(redeemed.expiresAt) - Date.now()) / 1000))}${secure}`);
+          sendJson(200, { ok: true, expiresAt: redeemed.expiresAt });
+        } else {
+          sendJson(200, { ok: true, staffProof: redeemed.credential, expiresAt: redeemed.expiresAt });
+        }
         return true;
       }
       if (method === "GET" && pathname === "/api/homes/me") {
@@ -187,6 +223,10 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         return true;
       }
       if (error instanceof HomesMobileRequestError) {
+        sendJson(error.status, { ok: false, error: error.code, message: error.message });
+        return true;
+      }
+      if (error instanceof HomesStaffAuthorizationError) {
         sendJson(error.status, { ok: false, error: error.code, message: error.message });
         return true;
       }
@@ -291,16 +331,14 @@ async function handleVerify(ctx: HomesMobileRouteContext, input: HomesMobileRout
   const code = typeof body.code === "string" ? body.code : "";
   if (!challengeId || !code) throw new HomesMobileRequestError(400, "verification_required", "Enter the verification code you received.");
 
-  const consumed = await consumeHomesMobileAuthChallenge(ctx.db, { challengeId, code });
-  await requireHomesAdmission(ctx.db, ctx.env, consumed.canonicalPhone);
   const platform = ctx.req.headers["x-roam-platform"] === "native" ? "native" : "web";
-  const created = await createHomesMobileSession(ctx.db, {
+  const created = await verifyHomesMobileChallengeAndCreateSession(ctx.db, {
     tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID,
-    routeId: consumed.routeId,
-    participantId: consumed.participantId,
-    canonicalPhone: consumed.canonicalPhone,
+    challengeId,
+    code,
     platform,
     deviceLabel: typeof body.deviceLabel === "string" ? body.deviceLabel.slice(0, 120) : "",
+    admit: async (phone) => await requireHomesAdmission(ctx.db, ctx.env, phone),
   });
   const overview = await buildHomesParticipantOverview(ctx.db, { participantId: created.session.participantId });
 
@@ -366,14 +404,10 @@ async function handleProfileUpdate(ctx: HomesMobileRouteContext): Promise<void> 
   const fullName = [firstName, lastName].filter(Boolean).join(" ");
   const now = new Date().toISOString();
 
-  const existing = await ctx.db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number = $1", [session.canonicalPhone]);
-  if (existing) {
-    await ctx.db.execute("UPDATE users SET name = $1, default_location = $2, updated_at = $3 WHERE id = $4", [fullName || null, location || null, now, existing.id]);
-  } else {
-    await ctx.db.execute(
-      "INSERT INTO users (id, phone_number, email, name, roles_json, default_location, created_at, updated_at) VALUES ($1,$2,NULL,$3,'[]',$4,$5,$5)",
-      [randomUUID(), session.canonicalPhone, fullName || null, location || null, now],
-    );
+  // Shared profile data is written only through the participant's canonical link. A legacy
+  // unlinked participant stays domain-only and creates no Commerce user here.
+  if (!await updateHomesLinkedProfile(ctx.db, session, { name: fullName || null, location: location || null, now })) {
+    throw new HomesMobileRequestError(409, "profile_link_required", "Your profile cannot be updated until this Homes account is linked to your Neo account.");
   }
 
   const updatedSession = { ...session, displayName: fullName || null, location };
@@ -405,6 +439,16 @@ function mobileUserFromSession(session: HomesMobileSession) {
     isStaff: session.isStaff,
     staffRole: session.staffRole ?? null,
   };
+}
+
+function homesStaffProofFromRequest(req: IncomingMessage): string | undefined {
+  const header = req.headers[HOMES_STAFF_PROOF_HEADER];
+  if (typeof header === "string" && header.trim()) return header.trim();
+  const cookie = typeof req.headers.cookie === "string"
+    ? req.headers.cookie.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${HOMES_STAFF_PROOF_COOKIE}=`))
+    : undefined;
+  if (!cookie) return undefined;
+  try { return decodeURIComponent(cookie.slice(HOMES_STAFF_PROOF_COOKIE.length + 1)) || undefined; } catch { return undefined; }
 }
 
 export function homesMobileTokenFromRequest(req: IncomingMessage): string | undefined {

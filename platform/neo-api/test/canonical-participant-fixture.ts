@@ -2,7 +2,9 @@ import { mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { getOrCreateHomesParticipant, type HomesParticipant } from "../src/homes/homes-listings";
 import { runMigrations, type AppDatabase } from "../src/shared/db";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 
 export const canonicalParticipantMigration = "172_canonical_participant.sql";
 export const fixtureTime = "2026-12-01T00:00:00.000Z";
@@ -85,4 +87,13 @@ export async function seedCanonicalParticipantMigrationFixture(db: AppDatabase):
             ('old-request-b', 'commerce-only', '+2348000000199', 'deletion', 'fulfilment_blocked', 'SYNTHETIC-B', $1)`,
     [fixtureTime],
   );
+}
+
+/**
+ * A Homes participant provisioned as a verified first contact on the Homes route, so it is
+ * linked to its canonical user the way WhatsApp entry and mobile sign-in link it.
+ */
+export async function verifiedHomesParticipant(db: AppDatabase, phoneNumber: string, tenantId = "neo-homes"): Promise<HomesParticipant> {
+  const canonical = canonicalEntryFromVerifiedRoute({ routeId: "homes-primary", tenantId, domain: "homes" }, phoneNumber);
+  return await getOrCreateHomesParticipant(db, { tenantId, phoneNumber, canonical });
 }

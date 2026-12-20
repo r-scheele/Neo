@@ -1,3 +1,4 @@
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -251,7 +252,7 @@ test("Both Homes deletion paths erase cash caps and unresolved budgets", async (
       if (mode === "search") {
         const review = await stageHomesSearchAction(db, { ...scope, action: "delete_search", expectedVersion: search.version, sourceEventId: "delete-review-fields", traceId: mode, now: "2026-08-03T12:00:00.000Z", expiresAt: "2026-08-03T12:15:00.000Z" });
         await confirmHomesSearchAction(db, { ...scope, action: "delete_search", token: review.token, confirmationEventId: "delete-fields", traceId: mode, now: "2026-08-03T12:01:00.000Z" });
-      } else await deleteHomesParticipantData(db, { tenantId: scope.tenantId, participantId: scope.participantId, actorId: phone, sourceEventId: "delete-participant-fields", traceId: mode });
+      } else await deleteHomesParticipantData(db, { tenantId: scope.tenantId, participantId: scope.participantId, actorId: phone, sourceEventId: "delete-participant-fields", traceId: mode, authority: await homesErasureAuthority(db, scope.tenantId, scope.participantId) });
       assert.deepEqual(await db.queryOne("SELECT max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions WHERE id = $1", [search.id]), { max_upfront_minor_units: null, unresolved_budget_minor_units: null });
     }
   } finally { await db.close(); }

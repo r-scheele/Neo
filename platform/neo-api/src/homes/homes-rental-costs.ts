@@ -39,6 +39,11 @@ export class RentalCostError extends Error {
 export function validateRentalCostDraft(value: unknown): asserts value is RentalCostsInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new RentalCostError("Costs", "Enter a structured cost draft.");
   const input = value as Record<string, unknown>;
+  // A NUL has no place in cost text, and PostgreSQL's JSON type cannot hold it.
+  JSON.stringify(input, (_key, item: unknown) => {
+    if (typeof item === "string" && item.includes("\0")) throw new RentalCostError("Costs", "Costs: remove the unsupported control character.");
+    return item;
+  });
   for (const [field, label, limit, required] of [["rent", "Rent", 100, true], ["enteredTotalPackage", "Entered Total package", 100, false], ["originalDescription", "Description", 12000, false]] as const) {
     if ((required || input[field] !== undefined) && (typeof input[field] !== "string" || input[field].length > limit)) throw new RentalCostError(label, `${label}: enter text of at most ${limit} characters.`);
   }

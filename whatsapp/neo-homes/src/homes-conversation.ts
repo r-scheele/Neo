@@ -2,6 +2,7 @@ import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
+import { canonicalEntryFromVerifiedRoute, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { processHomesDemandConversation } from "./homes-demand-conversation";
@@ -53,6 +54,7 @@ export async function processHomesConversation(
   db: AppDatabase,
   input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
 ): Promise<HomesSupplyConversationResult> {
+  input = { ...input, canonical: homesCanonicalEntry(input) };
   const renter = await processHomesRenterConversation(db, input);
   if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };
@@ -79,6 +81,15 @@ export async function processHomesConversation(
   return result("homes_feature_disabled", text("Neo is not accepting this request on this number yet. Nothing was saved."), undefined, 0);
 }
 
+// The signed ingress attaches the route binding to the event. Identity may be provisioned
+// only when that binding is the exact Homes route and tenant this turn runs under.
+// The source event is the worker's inbox event, so resolution can refuse a message erased mid-turn.
+function homesCanonicalEntry(input: { tenantId: string; routeId: string; sourceEventId: string; event: WhatsAppInboundWebhookEvent }): CanonicalParticipantContext | undefined {
+  const route = input.event.channelRoute;
+  if (!route || route.domain !== "homes" || route.tenantId !== input.tenantId || route.routeId !== input.routeId) return undefined;
+  return canonicalEntryFromVerifiedRoute(route, input.event.fromPhoneNumber, input.sourceEventId);
+}
+
 export async function processHomesSupplyConversation(
   db: AppDatabase,
   input: {
@@ -92,6 +103,7 @@ export async function processHomesSupplyConversation(
     uploadStorage?: UploadStorage;
     mediaConfig?: { baseUrl: string; secret: string };
     now?: string;
+    canonical?: CanonicalParticipantContext;
   },
 ): Promise<HomesSupplyConversationResult> {
   const now = input.now ?? new Date().toISOString();
@@ -116,6 +128,8 @@ export async function processHomesSupplyConversation(
       sourceEventId: input.sourceEventId,
       traceId: input.traceId,
       now,
+      canonical: input.canonical,
+      inboundEventId: input.sourceEventId,
     });
     participant = created.participant;
     listing = created.listing;

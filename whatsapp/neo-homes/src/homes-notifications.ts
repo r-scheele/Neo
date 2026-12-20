@@ -43,9 +43,9 @@ return delivery;
 }
 
 async function deliverIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
-return await dispatchHomesIntroductionNotification(db, command, async () => {
-const body = `Both people consented. You can now contact the other person on ${command.payload.otherPhoneNumber}. This introduction is Neo Homes' terminal MVP outcome; Neo has not arranged rent, inspection, escrow, or tenancy.`;
-const delivery = await provider.sendMessage({ toPhoneNumber: command.payload.toPhoneNumber, messageType: "text", body, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+return await dispatchHomesIntroductionNotification(db, command, async (contacts) => {
+const body = `Both people consented. You can now contact the other person on ${contacts.otherPhoneNumber}. This introduction is Neo Homes' terminal MVP outcome; Neo has not arranged rent, inspection, escrow, or tenancy.`;
+const delivery = await provider.sendMessage({ toPhoneNumber: contacts.toPhoneNumber, messageType: "text", body, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
 return delivery;
 });
 }

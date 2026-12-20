@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
+import { canonicalEntryFromConsumedHomesChallenge, canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { getOrCreateHomesParticipant } from "./homes-listings";
 import { revokeHomesDeviceTokensForSession } from "./mobile-privacy-notifications/devices";
@@ -302,7 +303,7 @@ export async function consumeHomesMobileAuthChallenge(
   const code = input.code.trim();
   if (!challengeId || !code) throw new HomesMobileAuthError("verification_required", "Enter the verification code you received.");
 
-  const result = await db.transaction(async (transaction) => {
+  const consume = async (transaction: AppDatabase): Promise<{ error: HomesMobileAuthError } | { participantId: string; canonicalPhone: string; routeId: string }> => {
     const row = await transaction.queryOne<ChallengeRow>(
       "SELECT * FROM homes_mobile_auth_challenges WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
       [challengeId, tenantId],
@@ -326,11 +327,59 @@ export async function consumeHomesMobileAuthChallenge(
     );
     if (Number(claimed.changes) !== 1) throw new HomesMobileAuthError("challenge_consumed", "That verification code was already used.");
 
-    const participant = await getOrCreateHomesParticipant(transaction, { tenantId, phoneNumber: row.canonical_phone, now });
+    const canonical = await canonicalEntryFromConsumedHomesChallenge(transaction, { tenantId, challengeId: row.id });
+    const participant = await getOrCreateHomesParticipant(transaction, { tenantId, phoneNumber: row.canonical_phone, now, canonical });
     return { participantId: participant.id, canonicalPhone: row.canonical_phone, routeId: row.route_id };
-  });
+  };
+  const peek = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_mobile_auth_challenges WHERE id = $1 AND tenant_id = $2", [challengeId, tenantId]);
+  if (!peek) throw new HomesMobileAuthError("challenge_not_found", "That verification request is not available.");
+  const result = await withHomesChallengeIdentityLock(db, peek.canonical_phone, consume);
   // Throw after commit so failed attempts cannot be rolled back.
-  if (result.error) throw result.error;
+  if ("error" in result) throw result.error;
+  return result;
+}
+
+// Issuance and erasure serialize on the same canonical participant lock. The lock is taken
+// before the challenge row lock, so a concurrent erasure either sees the session or deletes
+// the challenge before it can be consumed.
+async function withHomesChallengeIdentityLock<T>(db: AppDatabase, phone: string, action: (transaction: AppDatabase) => Promise<T>): Promise<T> {
+  return canonicalParticipantPhoneKeyOf(phone)
+    ? await withCanonicalParticipantLock(db, phone, async (transaction) => await action(transaction))
+    : await db.transaction(action);
+}
+
+/**
+ * Consumes a challenge, provisions or resolves the participant, rechecks admission and
+ * issues the session in one transaction under the identity lock. Attempt accounting and a
+ * consumed challenge still commit when the request returns an error.
+ */
+export async function verifyHomesMobileChallengeAndCreateSession(
+  db: AppDatabase,
+  input: {
+    tenantId?: string; challengeId: string; code: string; platform: "native" | "web"; deviceLabel?: string; now?: string;
+    admit?: (canonicalPhone: string) => Promise<void>;
+  },
+): Promise<{ token: string; session: HomesMobileSession }> {
+  const tenantId = input.tenantId?.trim() || HOMES_MOBILE_DEFAULT_TENANT_ID;
+  const challengeId = input.challengeId.trim();
+  if (!challengeId || !input.code.trim()) throw new HomesMobileAuthError("verification_required", "Enter the verification code you received.");
+  const peek = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_mobile_auth_challenges WHERE id = $1 AND tenant_id = $2", [challengeId, tenantId]);
+  if (!peek) throw new HomesMobileAuthError("challenge_not_found", "That verification request is not available.");
+  const result = await withHomesChallengeIdentityLock(db, peek.canonical_phone, async (transaction): Promise<{ error: Error } | { token: string; session: HomesMobileSession }> => {
+    let consumed: { participantId: string; canonicalPhone: string; routeId: string };
+    try {
+      consumed = await consumeHomesMobileAuthChallenge(transaction, { tenantId, challengeId, code: input.code, now: input.now });
+    } catch (error) {
+      if (error instanceof HomesMobileAuthError && error.code === "invalid_verification_code") return { error };
+      throw error;
+    }
+    try { await input.admit?.(consumed.canonicalPhone); } catch (error) { return { error: error as Error }; }
+    return await createHomesMobileSession(transaction, {
+      tenantId, routeId: consumed.routeId, participantId: consumed.participantId, canonicalPhone: consumed.canonicalPhone,
+      platform: input.platform, deviceLabel: input.deviceLabel, now: input.now,
+    });
+  });
+  if ("error" in result) throw result.error;
   return result;
 }
 
@@ -427,11 +476,7 @@ export async function buildHomesParticipantOverview(
   );
   if (!participant) throw new Error("Homes participant is unavailable.");
 
-  const platformUser = await db.queryOne<PlatformUserRow>(
-    "SELECT id, name, email, roles_json, default_location FROM users WHERE phone_number = $1",
-    [participant.canonical_phone],
-  );
-  const staffRole = platformUser ? staffRoleForUser(platformUser.roles_json) : undefined;
+  const platformUser = await linkedPlatformUser(db, tenantId, participant.id);
 
   const searchRows = await listHomesSearches(db, { tenantId, participantId });
   const listingRows = await db.query<{
@@ -612,20 +657,6 @@ export function homesMobileSessionCookieClear(): string {
   return `${HOMES_MOBILE_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
 }
 
-function staffRoleForUser(rolesJson: string): HomesStaffRole | undefined {
-  let roles: string[] = [];
-  try {
-    const parsed = JSON.parse(rolesJson);
-    if (Array.isArray(parsed)) roles = parsed.filter((role): role is string => typeof role === "string");
-  } catch {
-    roles = [];
-  }
-  for (const role of ["super_admin", "ops_admin", "support_admin"] as const) {
-    if (roles.includes(role)) return role;
-  }
-  return undefined;
-}
-
 function safeJsonArray(value: string): string[] {
   try {
     const parsed = JSON.parse(value);
@@ -644,13 +675,41 @@ async function loadHomesMobileSession(db: AppDatabase, input: { tenantId: string
   return await mapHomesMobileSession(db, row);
 }
 
-async function mapHomesMobileSession(db: AppDatabase, row: SessionRow): Promise<HomesMobileSession> {
-  const platformUser = await db.queryOne<PlatformUserRow>(
-    "SELECT id, name, email, roles_json, default_location FROM users WHERE phone_number = $1",
-    [row.canonical_phone],
+// Shared profile data comes only through the participant's canonical link, never by
+// matching a phone. An unlinked (legacy or excluded) participant stays domain-only.
+/**
+ * Writes shared profile fields through the participant's current canonical link only. The
+ * guard is re-read inside the write, so a session resolved before an erasure, unlink or
+ * relink committed changes nothing. Returns whether the canonical user was updated.
+ */
+export async function updateHomesLinkedProfile(
+  db: AppDatabase,
+  session: Pick<HomesMobileSession, "userId" | "participantId" | "tenantId">,
+  input: { name: string | null; location: string | null; now: string },
+): Promise<boolean> {
+  if (!session.userId) return false;
+  const updated = await db.execute(
+    `UPDATE users SET name = $1, default_location = $2, updated_at = $3
+     WHERE id = $4 AND identity_state = 'active' AND id = (SELECT user_id FROM homes_participants WHERE id = $5 AND tenant_id = $6 AND erased_at IS NULL)`,
+    [input.name, input.location, input.now, session.userId, session.participantId, session.tenantId],
   );
+  return Number(updated.changes) === 1;
+}
+
+async function linkedPlatformUser(db: AppDatabase, tenantId: string, participantId: string): Promise<PlatformUserRow | undefined> {
+  return await db.queryOne<PlatformUserRow>(
+    `SELECT u.id, u.name, u.email, u.roles_json, u.default_location FROM homes_participants p
+     JOIN users u ON u.id = p.user_id AND u.identity_state = 'active'
+     WHERE p.id = $1 AND p.tenant_id = $2 AND p.erased_at IS NULL`,
+    [participantId, tenantId],
+  );
+}
+
+async function mapHomesMobileSession(db: AppDatabase, row: SessionRow): Promise<HomesMobileSession> {
+  const platformUser = await linkedPlatformUser(db, row.tenant_id, row.participant_id);
   const photo = await db.queryOne<{ version: string }>("SELECT version FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [row.tenant_id, row.participant_id]);
-  const staffRole = platformUser ? staffRoleForUser(platformUser.roles_json) : undefined;
+  // An ordinary Homes session never carries staff authority, whatever roles the linked
+  // user holds. The router adds staff scope only after verifying an explicit staff proof.
   return {
     sessionId: row.id,
     tenantId: row.tenant_id,
@@ -662,8 +721,8 @@ async function mapHomesMobileSession(db: AppDatabase, row: SessionRow): Promise<
     photoVersion: photo?.version ?? null,
     location: platformUser?.default_location ?? "",
     userId: platformUser?.id ?? null,
-    staffRole: staffRole ?? null,
-    isStaff: Boolean(staffRole),
+    staffRole: null,
+    isStaff: false,
     platform: row.platform,
     createdAt: row.created_at,
     expiresAt: row.expires_at,

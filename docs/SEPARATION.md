@@ -47,6 +47,8 @@ one level deeper. `npm run typecheck` and the Homes/Commerce test suites were re
 ## What stayed the same
 
 - One canonical participant identity, one session mechanism and one PostgreSQL database.
+  Both channels resolve that identity through `src/shared/identity.ts`; Homes erasure and staff
+  proof live in `src/homes/homes-privacy.ts` and `src/homes/homes-staff-authorization.ts`.
 - Migration history is preserved and a new migration continues the sequence (100).
 - Commerce and WhatsApp routes still mount through the same HTTP entrypoint; separation is by
   ownership and dependency direction, not by duplicating a server.

@@ -1,3 +1,4 @@
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
@@ -5,10 +6,11 @@ import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
-import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
+import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesIntroductionNotifications, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
+import { readHomesConnectionContact } from "../src/homes/mobile-connections/projections";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
   stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, withdrawHomesListing, type HomesListing, type HomesListingFee,
@@ -607,6 +609,10 @@ test("MV-05 interest and introduction require current seeker and lister consent 
     assert.equal(metrics.introductions, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    // Erasing either party revokes the introduction's contact disclosure; the record itself is kept.
+    assert.equal((await db.queryOne<{ disclosure_revoked_at: string | null }>("SELECT disclosure_revoked_at FROM homes_introductions"))?.disclosure_revoked_at, null);
+    await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: expressed.listerParticipantId, actorId: "privacy-fulfilment", sourceEventId: "erase-lister", traceId: "erase-lister", authority: await homesErasureAuthority(db, "neo-homes", expressed.listerParticipantId) });
+    assert.ok((await db.queryOne<{ disclosure_revoked_at: string | null }>("SELECT disclosure_revoked_at FROM homes_introductions"))?.disclosure_revoked_at);
   } finally { await db.close(); }
 });
 
@@ -618,13 +624,13 @@ test("MV-07 privacy deletion clears Homes subscriptions and suppresses derived m
     const listing = await seedListing(db, "+2348000000091", "Gwarinpa, Abuja", 9.0765, 7.3986);
     const search = await seedSearch(db, "+2348000000092", "Gwarinpa, Abuja", 4_000_000_00, true);
     await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "privacy-match", traceId: "trace-privacy-match", now: "2026-08-03T15:00:00.000Z" });
-    const result = await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: search.participantId, actorId: "privacy-fulfilment", sourceEventId: "privacy-delete", traceId: "trace-privacy-delete", now: "2026-08-03T15:01:00.000Z" });
+    const result = await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: search.participantId, actorId: "privacy-fulfilment", sourceEventId: "privacy-delete", traceId: "trace-privacy-delete", now: "2026-08-03T15:01:00.000Z", authority: await homesErasureAuthority(db, "neo-homes", search.participantId) });
     assert.equal(result.searchesDeleted, 1);
     assert.equal(result.alertsSuppressed, 1);
     assert.deepEqual(await db.queryOne("SELECT status, area_label, reference_latitude, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [search.id]), { status: "deleted", area_label: null, reference_latitude: null, max_upfront_minor_units: null, unresolved_budget_minor_units: null, notification_consent: false });
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts"))?.status, "suppressed");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_matches"))?.status, "stale");
-    assert.match((await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [search.participantId]))!.canonical_phone, /^deleted:[a-f0-9]{64}$/);
+    assert.match((await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [search.participantId]))!.canonical_phone, new RegExp(`^deleted:participant:${search.participantId}$`));
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   } finally { await db.close(); }
 });
@@ -647,6 +653,170 @@ test("MV-07 an ambiguous Homes alert stays pending while its exact command enter
     const reconciliating = await failOutboxCommand(db, claimed, failure, "2099-08-03T16:01:01.000Z");
     assert.equal(reconciliating.status, "reconciling");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts"))?.status, "pending");
+  } finally { await db.close(); }
+});
+
+/** Lister +2348000000081 and seeker +2348000000082 reach a mutual introduction with both notifications queued. */
+async function introducePair(db: AppDatabase) {
+  const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" };
+  const listing = await seedListing(db, "+2348000000081", "Gwarinpa, Abuja", 9.0765, 7.3986);
+  const search = await seedSearch(db, "+2348000000082", "Gwarinpa, Abuja", 4_000_000_00, true);
+  const match = (await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress, sourceEventId: "pub-intro", traceId: "trace-intro", now: "2026-08-03T14:00:00.000Z" })).eligible[0]!;
+  const interest = await stageHomesInterest(db, { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: search.participantId, actorId: "+2348000000082", conversationIdentity: "homes-primary:+2348000000082", sourceEventId: "interest-review", traceId: "trace-interest", expiresAt: "2026-08-03T14:20:00.000Z", now: "2026-08-03T14:01:00.000Z" });
+  const expressed = await confirmHomesInterest(db, { tenantId: "neo-homes", interestId: interest.interestId, seekerParticipantId: search.participantId, actorId: "+2348000000082", conversationIdentity: "homes-primary:+2348000000082", token: interest.token, confirmationEventId: "interest-confirm", traceId: "trace-interest-confirm", now: "2026-08-03T14:04:00.000Z" });
+  const consent = await stageHomesListerConsent(db, { tenantId: "neo-homes", matchId: match.id, interestId: interest.interestId, listerParticipantId: expressed.listerParticipantId, actorId: "+2348000000081", conversationIdentity: "homes-primary:+2348000000081", expiresAt: "2026-08-03T14:30:00.000Z", now: "2026-08-03T14:05:00.000Z" });
+  const introduced = await confirmHomesListerConsent(db, { tenantId: "neo-homes", matchId: match.id, interestId: interest.interestId, listerParticipantId: expressed.listerParticipantId, actorId: "+2348000000081", conversationIdentity: "homes-primary:+2348000000081", token: consent.token, confirmationEventId: "lister-consent", traceId: "trace-consent", now: "2026-08-03T14:06:00.000Z" });
+  const ids = await queueHomesIntroductionNotifications(db, { tenantId: "neo-homes", introductionId: introduced.introductionId, routeId: "homes-primary", channelAddress, traceId: "trace-intro-send" });
+  const erase = async (participantId: string, suffix: string) => await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId, actorId: "privacy-fulfilment", sourceEventId: `erase-${suffix}`, traceId: `erase-${suffix}`, authority: await homesErasureAuthority(db, "neo-homes", participantId) });
+  return { seeker: search.participantId, lister: expressed.listerParticipantId, introductionId: introduced.introductionId, ids, erase };
+}
+
+/** A provider that records each message and holds the send open until released. */
+function heldProvider() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const sent: WhatsAppOutboundMessage[] = [];
+  const provider = { ...mockWhatsAppProvider, sendMessage: async (message: WhatsAppOutboundMessage) => { sent.push(message); await gate; return { providerMessageId: `wamid.held-${sent.length}`, rawPayload: { contacts: [{ wa_id: message.toPhoneNumber.slice(1) }] } }; } } as WhatsAppProvider;
+  return { provider, sent, release, started: async () => { while (sent.length === 0) await new Promise((resolve) => setImmediate(resolve)); } };
+}
+const pause = async (ms: number) => { const start = performance.now(); while (performance.now() - start < ms) await new Promise((resolve) => setTimeout(resolve, 20)); };
+
+test("an erasure waits for an in-flight introduction send, later sends are suppressed and the contact is withdrawn", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const seekerScope = { tenantId: "neo-homes", participantId: pair.seeker, conversationIdentity: "whatsapp:+2348000000082", displayName: null };
+    assert.deepEqual(await readHomesConnectionContact(db, seekerScope, pair.lister), { visible: true, canonicalPhone: "+2348000000081", basis: "completed_introduction" });
+    const [toSeeker, toLister] = await Promise.all(pair.ids.map((id) => getOutboxCommand<HomesDomainNotificationCommandPayload>(db, id)));
+    const held = heldProvider();
+    const delivery = deliverHomesDomainNotification(db, toSeeker!, held.provider);
+    await held.started();
+    let erased = false;
+    const erasure = pair.erase(pair.lister, "in-flight").then(() => { erased = true; });
+    await pause(500);
+    assert.equal(erased, false, "erasure must wait for the send that already read the contacts");
+    held.release();
+    assert.match((await delivery).providerReference, /^wamid\.held-1$/);
+    await erasure;
+    assert.deepEqual(held.sent.map((message) => message.toPhoneNumber), ["+2348000000082"]);
+    assert.match((await deliverHomesDomainNotification(db, toLister!, held.provider)).providerReference, /:suppressed$/);
+    assert.equal(held.sent.length, 1);
+    // The seeker no longer sees a contact for the erased lister, not even its marker.
+    assert.deepEqual(await readHomesConnectionContact(db, seekerScope, pair.lister), { visible: false, canonicalPhone: null, basis: "not_authorized" });
+    assert.deepEqual(await readHomesConnectionContact(db, { ...seekerScope, authorizedStaff: true }, pair.lister), { visible: false, canonicalPhone: null, basis: "not_authorized" });
+    // The introduction's disclosure is revoked, so it no longer shows the live seeker's number either.
+    assert.deepEqual(await readHomesConnectionContact(db, { ...seekerScope, participantId: pair.lister, conversationIdentity: "whatsapp:+2348000000081" }, pair.seeker),
+      { visible: false, canonicalPhone: null, basis: "not_authorized" });
+  } finally { await db.close(); }
+});
+
+test("introduction dispatch and erasure take their locks in one order and never deadlock", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const worker = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    const pair = await introducePair(db);
+    let erasure: Promise<string> | undefined;
+    // Dispatch's own statements, in its order, on another connection, with an erasure started in between.
+    const dispatch = await worker.transaction(async (transaction) => {
+      await transaction.queryOne("SELECT status FROM homes_introductions WHERE id = $1 AND tenant_id = $2 FOR SHARE", [pair.introductionId, "neo-homes"]);
+      erasure = pair.erase(pair.lister, "deadlock").then(() => "committed", (error: Error & { code?: string }) => `failed ${error.code ?? ""}`);
+      await pause(400);
+      await transaction.query("SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR SHARE", ["neo-homes", [pair.seeker, pair.lister]]);
+      return "dispatch proceeded";
+    }).catch((error: Error & { code?: string }) => `dispatch failed ${error.code ?? ""}`);
+    assert.equal(dispatch, "dispatch proceeded");
+    assert.equal(await erasure, "committed");
+    assert.ok((await db.queryOne<{ erased_at: string | null }>("SELECT erased_at FROM homes_participants WHERE id = $1", [pair.lister]))?.erased_at);
+  } finally { await worker.close(); await db.close(); }
+});
+
+test("an erasure that commits between a send and its settlement never crashes the worker", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const held = heldProvider();
+    let erasure: Promise<unknown> | undefined;
+    const run = runDurableWorkerOnce(db, { inbox: async () => undefined, outbox: async (command) => {
+      const result = await deliverHomesDomainNotification(db, command as never, held.provider);
+      await erasure; // the erasure, already waiting for the send's locks, commits before settlement
+      return result;
+    } }, { workerId: "worker-race" });
+    await held.started();
+    erasure = pair.erase(pair.lister, "race");
+    await pause(200);
+    held.release();
+    const settled = await run;
+    assert.equal(settled.outbox?.status, "completed", "the send happened, so the row records it");
+    assert.deepEqual(await db.query("SELECT status, error_type, canonical_payload_json, response_json, provider_reference FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY status", [pair.ids]), [
+      { status: "cancelled", error_type: "privacy_erased", canonical_payload_json: "{}", response_json: null, provider_reference: null },
+      { status: "completed", error_type: "privacy_erased_in_flight", canonical_payload_json: "{}", response_json: null, provider_reference: null },
+    ]);
+
+    // A send that fails after its recipient was erased also settles without an error.
+    const reply = await enqueueOutboxCommand(db, { tenantId: "neo-homes", domain: "homes", commandType: "whatsapp_reply", aggregateType: "conversation",
+      aggregateId: "homes-primary:+2348000000082", payload: { to: "+2348000000082", body: "Still there?" }, idempotencyKey: "reply-race", orderingSequence: 1, provider: "mock" });
+    const failures: string[] = [];
+    const failedRun = await runDurableWorkerOnce(db, { inbox: async () => undefined, outbox: async () => {
+      await pair.erase(pair.seeker, "race-seeker");
+      throw new TransientProviderError("provider timed out");
+    }, afterOutboxFailure: (command) => { failures.push(command.status); } }, { workerId: "worker-race" });
+    assert.equal(failedRun.outbox?.id, reply.command.id);
+    assert.deepEqual(failures, ["cancelled"]);
+    assert.deepEqual(await db.queryOne("SELECT status, error_type, error_message, aggregate_id = 'erased:' || id AS rekeyed FROM outbox_commands WHERE id = $1", [reply.command.id]),
+      { status: "cancelled", error_type: "privacy_erased_in_flight", error_message: null, rekeyed: true });
+  } finally { await db.close(); }
+});
+
+test("erasure before dispatch suppresses both jobs", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" };
+    const listing = await seedListing(db, "+2348000000081", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000082", "Gwarinpa, Abuja", 4_000_000_00, true);
+    const match = (await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress, sourceEventId: "pub-intro", traceId: "trace-intro", now: "2026-08-03T14:00:00.000Z" })).eligible[0]!;
+    const interest = await stageHomesInterest(db, { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: search.participantId, actorId: "+2348000000082", conversationIdentity: "homes-primary:+2348000000082", sourceEventId: "interest-review", traceId: "trace-interest", expiresAt: "2026-08-03T14:20:00.000Z", now: "2026-08-03T14:01:00.000Z" });
+    const expressed = await confirmHomesInterest(db, { tenantId: "neo-homes", interestId: interest.interestId, seekerParticipantId: search.participantId, actorId: "+2348000000082", conversationIdentity: "homes-primary:+2348000000082", token: interest.token, confirmationEventId: "interest-confirm", traceId: "trace-interest-confirm", now: "2026-08-03T14:04:00.000Z" });
+    const consent = await stageHomesListerConsent(db, { tenantId: "neo-homes", matchId: match.id, interestId: interest.interestId, listerParticipantId: expressed.listerParticipantId, actorId: "+2348000000081", conversationIdentity: "homes-primary:+2348000000081", expiresAt: "2026-08-03T14:30:00.000Z", now: "2026-08-03T14:05:00.000Z" });
+    const introduced = await confirmHomesListerConsent(db, { tenantId: "neo-homes", matchId: match.id, interestId: interest.interestId, listerParticipantId: expressed.listerParticipantId, actorId: "+2348000000081", conversationIdentity: "homes-primary:+2348000000081", token: consent.token, confirmationEventId: "lister-consent", traceId: "trace-consent", now: "2026-08-03T14:06:00.000Z" });
+    const ids = await queueHomesIntroductionNotifications(db, { tenantId: "neo-homes", introductionId: introduced.introductionId, routeId: "homes-primary", channelAddress, traceId: "trace-intro-send" });
+    // A job queued before contacts were resolved at send time still carries both numbers.
+    const legacy = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+      tenantId: "neo-homes", domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_match", aggregateId: match.id, payload: { kind: "introduction", introductionId: introduced.introductionId, recipientParticipantId: search.participantId,
+        otherPhoneNumber: "+2348000000081", toPhoneNumber: "+2348000000082", routeId: "homes-primary", channelAddress: { ...channelAddress, routeId: "homes-primary" } },
+      idempotencyKey: "homes-introduction-legacy", orderingSequence: 1, provider: "meta", traceId: "trace-legacy",
+    });
+    const jobs = [...ids, legacy.command.id];
+    // Workers that claimed the jobs before erasure hold these in memory.
+    const held = await Promise.all(jobs.map((id) => getOutboxCommand<HomesDomainNotificationCommandPayload>(db, id)));
+    for (const job of held.slice(0, 2)) assert.doesNotMatch(JSON.stringify(job.payload), /800000008[12]/, "a queued introduction carries no number");
+    const sent: WhatsAppOutboundMessage[] = [];
+    const capture = { ...mockWhatsAppProvider, sendMessage: async (message: WhatsAppOutboundMessage) => { sent.push(message); return { providerMessageId: `wamid.intro-${sent.length}`, rawPayload: {} }; } } as WhatsAppProvider;
+    // Before erasure the seeker's job resolves both contacts from the records at send time.
+    await deliverHomesDomainNotification(db, held[0]!, capture);
+    assert.deepEqual(sent.map((message) => [message.toPhoneNumber, message.body?.includes("+2348000000081")]), [["+2348000000082", true]]);
+    sent.length = 0;
+
+    await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: expressed.listerParticipantId, actorId: "privacy-fulfilment", sourceEventId: "erase-lister", traceId: "erase-lister", authority: await homesErasureAuthority(db, "neo-homes", expressed.listerParticipantId) });
+
+    const rows = await db.query<{ status: string; erased: boolean; canonical_payload_json: string }>(
+      "SELECT status, privacy_erased_at IS NOT NULL AS erased, canonical_payload_json FROM outbox_commands WHERE id = ANY($1::text[])", [jobs]);
+    assert.deepEqual(rows.map((row) => [row.status, row.erased, row.canonical_payload_json]), jobs.map(() => ["cancelled", true, "{}"]));
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands x WHERE x::text LIKE '%8000000081%'"))?.count), 0);
+    for (const job of held) {
+      const result = await deliverHomesDomainNotification(db, job, capture);
+      assert.match(result.providerReference, /:suppressed$/);
+    }
+    assert.deepEqual(sent, [], "nothing is sent to either side after erasure");
   } finally { await db.close(); }
 });
 

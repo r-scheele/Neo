@@ -3,6 +3,7 @@ import { basename, extname } from "node:path";
 
 import type { AppDatabase } from "../shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
+import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
 import {
   cancelDomainConfirmation,
   claimDomainConfirmation,
@@ -143,18 +144,49 @@ const HOMES_LISTING_CONFIRMATIONS = defineDomainConfirmationRegistration<"homes"
   },
 });
 
+/**
+ * Finds or creates the Homes participant for a verified number. With a verified
+ * canonical context for the same tenant and number, first-party provisioning goes
+ * through the canonical resolver, which creates or links the canonical user under the
+ * identity lock. Excluded claims (alias conflicts, suspended or erased owners) and
+ * tenants outside the first-party set stay domain-only and never create a user.
+ * A WhatsApp turn passes its inbox event as inboundEventId: a domain-only participant is then
+ * found or created under the canonical participant lock erasure takes, after a look at that
+ * event, so a message erased mid-turn never enrols its number again.
+ */
 export async function getOrCreateHomesParticipant(
   db: AppDatabase,
-  input: { tenantId: string; phoneNumber: string; now?: string },
+  input: { tenantId: string; phoneNumber: string; now?: string; canonical?: CanonicalParticipantContext; inboundEventId?: string },
 ): Promise<HomesParticipant> {
   const tenantId = required(input.tenantId, "Homes tenant");
   const canonicalPhone = normalizeNigerianWhatsAppPhone(input.phoneNumber);
+  const canonical = input.canonical;
+  if (canonical && canonical.domain === "homes" && canonical.tenantId === tenantId && canonical.claim.kind === "verified_entry"
+    && normalizeNigerianWhatsAppPhone(canonical.phoneNumber) === canonicalPhone) {
+    const resolved = await resolveCanonicalParticipant(db, canonical);
+    if (resolved?.participantId) {
+      const linked = await db.queryOne<ParticipantRow>("SELECT * FROM homes_participants WHERE id = $1 AND tenant_id = $2", [resolved.participantId, tenantId]);
+      if (linked) return mapParticipant(linked);
+    }
+  }
+  const inboundEventId = input.inboundEventId;
+  if (inboundEventId && canonicalParticipantPhoneKeyOf(canonicalPhone)) {
+    return await withCanonicalParticipantLock(db, canonicalPhone, async (transaction) => {
+      await assertInboundEventNotErased(transaction, inboundEventId);
+      return await findOrInsertHomesParticipant(transaction, tenantId, canonicalPhone, input.now);
+    });
+  }
+  if (inboundEventId) await assertInboundEventNotErased(db, inboundEventId);
+  return await findOrInsertHomesParticipant(db, tenantId, canonicalPhone, input.now);
+}
+
+async function findOrInsertHomesParticipant(db: AppDatabase, tenantId: string, canonicalPhone: string, at?: string): Promise<HomesParticipant> {
   const existing = await db.queryOne<ParticipantRow>(
     "SELECT * FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
     [tenantId, canonicalPhone],
   );
   if (existing) return mapParticipant(existing);
-  const now = input.now ?? new Date().toISOString();
+  const now = at ?? new Date().toISOString();
   try {
     await db.execute(
       `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at)
@@ -183,6 +215,8 @@ export async function createOrResumeHomesListingDraft(
     sourceEventId: string;
     traceId: string;
     now?: string;
+    canonical?: CanonicalParticipantContext;
+    inboundEventId?: string;
   },
 ): Promise<{ participant: HomesParticipant; listing: HomesListing; created: boolean }> {
   const participant = await getOrCreateHomesParticipant(db, input);
@@ -635,6 +669,17 @@ export async function rejectHomesListing(
   return await terminalListingTransition(db, input, "rejected", "listing_rejected");
 }
 
+/**
+ * Share-locks a participant row inside the caller's transaction and refuses one that is gone or
+ * erased. A write whose session was resolved before an erasure committed waits for it here, then
+ * writes nothing for the erased participant. Take it before any other row lock.
+ */
+export async function requireLiveHomesParticipant(transaction: AppDatabase, tenantId: string, participantId: string): Promise<void> {
+  const participant = await transaction.queryOne<{ erased_at: string | null }>(
+    "SELECT erased_at FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR SHARE", [tenantId, participantId]);
+  if (!participant || participant.erased_at) throw new Error("Sign in with your WhatsApp number to continue.");
+}
+
 export async function reportHomesListing(
   db: AppDatabase,
   input: { tenantId: string; listingId: string; reporterParticipantId: string; reason: string; details?: string; sourceEventId: string; now?: string },
@@ -642,6 +687,8 @@ export async function reportHomesListing(
   const reason = boundedText(input.reason, "Homes report reason", 120);
   const details = input.details ? boundedText(input.details, "Homes report details", 1_000) : undefined;
   const now = input.now ?? new Date().toISOString();
+  return await db.transaction(async (db) => {
+  await requireLiveHomesParticipant(db, input.tenantId, input.reporterParticipantId);
   const existing = await db.queryOne<{ id: string; status: "open" }>(
     `SELECT id, status FROM homes_listing_reports
      WHERE tenant_id = $1 AND listing_id = $2 AND reporter_participant_id = $3 AND source_event_id = $4`,
@@ -655,7 +702,8 @@ export async function reportHomesListing(
     ) VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9)`,
     [id, input.tenantId, input.listingId, input.reporterParticipantId, reason, details ?? null, input.sourceEventId, now, now],
   );
-  return { id, status: "open" };
+  return { id, status: "open" as const };
+  });
 }
 
 export function homesListingReviewSummary(listing: HomesListing, fees: HomesListingFee[], media: HomesListingMedia[]): string {

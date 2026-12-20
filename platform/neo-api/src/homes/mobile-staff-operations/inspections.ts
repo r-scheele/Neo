@@ -93,7 +93,15 @@ export async function applyStaffInspectionOperation(db: AppDatabase, actor: Staf
   const subjectType = action === "assign_inspection_agent" ? "homes_inspection_request" : "homes_inspection_agent";
   const auditSubjectId = Array.isArray(detail) ? subjectId : detail.id;
   await recordStaffActionEvent(db, { tenantId: actor.tenantId, actorUserId: actor.userId, actorRole: actor.role, actionType: action, subjectType, subjectId: auditSubjectId,
-    reason, outcome: action === "assign_inspection_agent" ? "agent_offered" : action === "register_inspection_agent" ? "approval_recorded" : "availability_published", sourceEventId: context.sourceEventId, traceId: context.traceId, metadata: { detail }, now });
-  await recordPlatformAudit(db, actor, { action, entityType: subjectType, entityId: auditSubjectId, before: { version: subjectVersion }, after: detail });
+    reason, outcome: action === "assign_inspection_agent" ? "agent_offered" : action === "register_inspection_agent" ? "approval_recorded" : "availability_published", sourceEventId: context.sourceEventId, traceId: context.traceId, metadata: inspectionOperationRecord(detail), now });
+  await recordPlatformAudit(db, actor, { action, entityType: subjectType, entityId: auditSubjectId, before: { version: subjectVersion }, after: inspectionOperationRecord(detail) });
   return { outcome: action === "assign_inspection_agent" ? "agent_offered" : action === "register_inspection_agent" ? "approval_recorded" : "availability_published" };
+}
+
+/**
+ * What staff history and audit keep about an inspection operation: IDs, versions and status.
+ * Profiles, names, scope and quote text stay on their own rows, which participant erasure clears.
+ */
+function inspectionOperationRecord(detail: { id: string; version: number; status: string } | Array<{ id: string }>): Record<string, unknown> {
+  return Array.isArray(detail) ? { slotIds: detail.map((slot) => slot.id) } : { id: detail.id, version: detail.version, status: detail.status };
 }

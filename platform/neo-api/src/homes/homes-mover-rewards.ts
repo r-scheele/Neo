@@ -1,13 +1,14 @@
 import type { AppEnv } from "../shared/env";
 import { createHash, randomUUID } from "node:crypto";
 
+import { verifyHomesStaffAuthorization } from "./homes-staff-authorization";
 import type { AppDatabase } from "../shared/db";
-import { getUser } from "../commerce/commerce";
 import { publicHomesApartmentReference } from "./homes-listings";
 import type { HomesWorkplaceScope } from "./homes-workplaces";
 import { enqueueHomesDeviceNotification } from "./mobile-privacy-notifications/notifications";
 
-export type HomesRewardStaffScope = { sessionId: string; tenantId: string; participantId: string; userId: string };
+// The staff authorization is the verified explicit staff proof; see homes-staff-authorization.ts.
+export type HomesRewardStaffScope = { sessionId: string; tenantId: string; routeId: string; participantId: string; userId: string; authorizationId: string };
 
 export const HOMES_MOVER_DECLARATION = "I currently live here and I am moving out.";
 export const HOMES_MOVER_DISCLOSURE = "No Neo agent fee applies to this mover-listed apartment. A small thank-you is due to the person moving out only after a successful handover.";
@@ -292,13 +293,14 @@ export function requireRewardParty(reward: HomesMoverReward, participantId: stri
   if (![reward.seeker_participant_id, reward.mover_participant_id].includes(participantId)) throw new Error("This thank-you is unavailable for your account.");
 }
 export async function requireRewardStaff(db: AppDatabase, staff: HomesRewardStaffScope, operationsOnly: boolean): Promise<void> {
-  const row = await db.queryOne<{ canonical_phone: string }>(`SELECT p.canonical_phone FROM homes_mobile_sessions s
-    JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
-    WHERE s.id=$1 AND s.tenant_id=$2 AND s.participant_id=$3 AND s.revoked_at IS NULL AND s.expires_at>$4`,
-    [staff.sessionId, staff.tenantId, staff.participantId, new Date().toISOString()]);
-  const user = row ? await getUser(db, staff.userId) : null;
+  // The same verifier as requireStaffSession: live Homes and admin sessions, the current
+  // canonical link, exact tenant, route and session, and the user's current role.
+  const proof = await verifyHomesStaffAuthorization(db, {
+    authorizationId: staff.authorizationId, userId: staff.userId,
+    session: { sessionId: staff.sessionId, tenantId: staff.tenantId, routeId: staff.routeId, participantId: staff.participantId },
+  });
   const allowed = operationsOnly ? ["ops_admin", "super_admin"] : ["support_admin", "ops_admin", "super_admin"];
-  if (!row || user?.phoneNumber !== row.canonical_phone || !user.roles.some((role) => allowed.includes(role))) throw new Error("Current authorised staff access is required.");
+  if (!proof || !allowed.includes(proof.staffRole)) throw new Error("Current authorised staff access is required.");
 }
 export async function withHomesRewardLock<T>(db: AppDatabase, rewardId: string, action: (tx: AppDatabase) => Promise<T>): Promise<T> {
   return await db.withAdvisoryLock(`homes-reward:${rewardId}`, async () => await db.transaction(action));

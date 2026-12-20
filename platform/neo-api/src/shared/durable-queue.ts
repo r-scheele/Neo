@@ -190,6 +190,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
            SELECT event.id FROM inbox_events event
            WHERE ((event.status IN ('pending', 'retry') AND event.next_attempt_at <= $1)
              OR (event.status = 'processing' AND event.lease_expires_at <= $2))
+           AND event.privacy_erased_at IS NULL
            AND NOT EXISTS (
              SELECT 1 FROM inbox_events active
              WHERE active.conversation_key = event.conversation_key AND active.id <> event.id
@@ -261,6 +262,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            FROM outbox_commands command
            WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+           AND command.privacy_erased_at IS NULL
            AND ($6 OR command.command_type <> 'neo_scheduled_action')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
            AND NOT EXISTS (
@@ -341,7 +343,11 @@ export async function completeInboxEvent(db: AppDatabase, id: string, result?: u
        lease_expires_at = NULL, updated_at = $4 WHERE id = $5 AND status = 'processing'`,
       [result === undefined ? null : canonicalJson(result), outcome, now, now, id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Inbox event is not claimed for completion.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedInboxSettlement(transaction, id);
+      if (erased) return erased;
+      throw new Error("Inbox event is not claimed for completion.");
+    }
     const event = await getInboxEvent(transaction, id);
     await recordInboxQueueLifecycle(transaction, event, {
       code: "queue.completed",
@@ -356,10 +362,16 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
   const now = input.now ?? new Date().toISOString();
   return await db.transaction(async (transaction) => {
     const changed = await transaction.execute(
-      `UPDATE outbox_commands SET status = 'completed', provider_reference = COALESCE($1, provider_reference), response_json = $2,
+      // A send still settling when its participant was erased keeps the erased row empty: the raw
+      // provider response and reference can carry the recipient's number. A row erasure cancelled
+      // while its send was in flight records that the send happened, and nothing else.
+      `UPDATE outbox_commands SET status = 'completed',
+       provider_reference = CASE WHEN privacy_erased_at IS NULL THEN COALESCE($1, provider_reference) ELSE NULL END,
+       response_json = CASE WHEN privacy_erased_at IS NULL THEN $2 ELSE NULL END,
        reconciliation_status = CASE WHEN reconciliation_status = 'pending' THEN 'succeeded' ELSE reconciliation_status END,
        completed_at = $3, lease_owner = NULL, lease_expires_at = NULL, updated_at = $4
-       WHERE id = $5 AND status IN ('processing', 'reconciling')`,
+       WHERE id = $5 AND (status IN ('processing', 'reconciling')
+         OR (status = 'cancelled' AND privacy_erased_at IS NOT NULL AND error_type = 'privacy_erased_in_flight'))`,
       [input.providerReference ?? null, input.response === undefined ? null : canonicalJson(input.response), now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimable for completion.");
@@ -383,7 +395,11 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
        error_type = $3, error_message = $4, updated_at = $5 WHERE id = $6 AND status = 'processing'`,
       [status, next, errorName(error), errorMessage(error), now, event.id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Inbox event is not claimed for failure.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedInboxSettlement(transaction, event.id);
+      if (erased) return erased;
+      throw new Error("Inbox event is not claimed for failure.");
+    }
     const failed = await getInboxEvent(transaction, event.id);
     await recordInboxQueueLifecycle(transaction, failed, {
       code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
@@ -404,7 +420,11 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
          WHERE id = $6 AND status = 'processing'`,
         [error.providerReference ?? null, error.response === undefined ? null : canonicalJson(error.response), error.name, error.message, now, command.id],
       );
-      if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for reconciliation.");
+      if (Number(changed.changes) !== 1) {
+        const erased = await erasedOutboxSettlement(transaction, command.id);
+        if (erased) return erased;
+        throw new Error("Outbox command is not claimed for reconciliation.");
+      }
       const failed = await getOutboxCommand(transaction, command.id);
       await recordOutboxQueueLifecycle(transaction, failed, {
         code: "queue.reconciling",
@@ -446,7 +466,11 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
        WHERE id = $7 AND status = 'processing'`,
       [status, terminal ? now : retryAt(command.attempts, now, command.id), errorName(error), errorMessage(error), providerResponse, now, command.id],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for failure.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedOutboxSettlement(transaction, command.id);
+      if (erased) return erased;
+      throw new Error("Outbox command is not claimed for failure.");
+    }
     const failed = await getOutboxCommand(transaction, command.id);
     await recordOutboxQueueLifecycle(transaction, failed, {
       code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
@@ -469,7 +493,11 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
        WHERE id = $3 AND status = 'processing'`,
       [until, now, command.id, response === undefined ? null : canonicalJson(response)],
     );
-    if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimed for deferral.");
+    if (Number(changed.changes) !== 1) {
+      const erased = await erasedOutboxSettlement(transaction, command.id);
+      if (erased) return erased;
+      throw new Error("Outbox command is not claimed for deferral.");
+    }
     const deferred = await getOutboxCommand(transaction, command.id);
     await recordOutboxQueueLifecycle(transaction, deferred, {
       code: "queue.deferred",
@@ -478,6 +506,28 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
     });
     return deferred;
   });
+}
+
+/**
+ * Privacy erasure cancels and empties a row even while its send is in flight. That row is
+ * already settled: a late failure, deferral or ambiguity writes nothing onto it.
+ */
+// Privacy erasure settles an in-flight inbox event itself: the payload is gone and the row is a
+// dead letter. The worker that still held the claim has nothing to record, and it is not an error.
+async function erasedInboxSettlement(db: AppDatabase, id: string): Promise<InboxEvent | undefined> {
+  const erased = await db.queryOne("SELECT id FROM inbox_events WHERE id = $1 AND status IN ('completed', 'dead_letter') AND privacy_erased_at IS NOT NULL", [id]);
+  return erased ? await getInboxEvent(db, id) : undefined;
+}
+
+/** True once privacy erasure has emptied this inbox event; its handler must not run. */
+export async function inboxEventPrivacyErased(db: AppDatabase, id: string): Promise<boolean> {
+  const row = await db.queryOne<{ privacy_erased_at: string | null }>("SELECT privacy_erased_at FROM inbox_events WHERE id = $1", [id]);
+  return Boolean(row?.privacy_erased_at);
+}
+
+async function erasedOutboxSettlement(db: AppDatabase, id: string): Promise<OutboxCommand | undefined> {
+  const erased = await db.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND status IN ('cancelled', 'completed') AND privacy_erased_at IS NOT NULL", [id]);
+  return erased ? await getOutboxCommand(db, id) : undefined;
 }
 
 export type ScheduledOutboxHandler = {
@@ -503,7 +553,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         occurredAt: options.now ?? inbox.updatedAt,
         stage: "provider",
       });
-      const result = await db.withAdvisoryLock(`conversation:${inbox.conversationKey}`, () => handlers.inbox(inbox));
+      // Erasure may have emptied the event after the claim. Under the conversation lock the
+      // handler sees the row as it is now, so an erased message is settled without a reply.
+      const result = await db.withAdvisoryLock(`conversation:${inbox.conversationKey}`, async () =>
+        await inboxEventPrivacyErased(db, inbox.id) ? { outcome: "privacy_erased" } : await handlers.inbox(inbox));
       options.afterHandler?.("inbox", inbox.id);
       const outcome = typeof result === "object" && result && "outcome" in result ? String((result as { outcome: unknown }).outcome) : "processed";
       await completeInboxEvent(db, inbox.id, result, options.now, outcome);
@@ -655,7 +708,7 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
     const before = await getInboxEvent(transaction, id);
     if (!["dead_letter"].includes(before.status)) throw new Error("Only dead-letter inbox events can be replayed.");
     const changed = await transaction.execute(
-      "UPDATE inbox_events SET status = 'pending', attempts = 0, next_attempt_at = $1, error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status = 'dead_letter'",
+      "UPDATE inbox_events SET status = 'pending', attempts = 0, next_attempt_at = $1, error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status = 'dead_letter' AND privacy_erased_at IS NULL",
       [now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Inbox event is no longer available for replay.");
@@ -684,7 +737,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
-       error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling')`,
+       error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling') AND privacy_erased_at IS NULL`,
       [now, now, id],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for replay.");
@@ -742,7 +795,8 @@ export async function resolveOutboxReconciliation(
   return await db.transaction(async (transaction) => {
     const changed = input.outcome === "succeeded"
       ? await transaction.execute(
-        `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded', provider_reference = $1,
+        `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded',
+         provider_reference = CASE WHEN privacy_erased_at IS NULL THEN $1 ELSE NULL END,
          error_type = NULL, error_message = $2, completed_at = $3, updated_at = $4 WHERE id = $5
            AND (status = 'reconciling' OR ($6 AND status = 'dead_letter'))`,
         [providerReference, note, now, now, id, lateMessageDelivery],

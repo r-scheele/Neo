@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
+import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../../shared/identity";
 import { deleteHomesParticipantData } from "../homes-privacy";
 import { confirmHomesSearchAction, stageHomesSearchAction } from "../homes-searches";
 import { revokeHomesDeviceTokensForParticipant } from "./devices";
@@ -227,6 +228,21 @@ export async function confirmHomesPrivacyRequest(
   db: AppDatabase,
   input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
 ): Promise<HomesPrivacyRequest> {
+  // Erasure and credential issuance share the canonical participant lock, taken first.
+  const participant = await db.queryOne<{ canonical_phone: string }>(
+    "SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2",
+    [input.participantId, input.tenantId],
+  );
+  const confirm = () => confirmHomesPrivacyRequestLocked(db, input);
+  return participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+    ? await withCanonicalParticipantLock(db, participant.canonical_phone, async () => await confirm())
+    : await confirm();
+}
+
+async function confirmHomesPrivacyRequestLocked(
+  db: AppDatabase,
+  input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
+): Promise<HomesPrivacyRequest> {
   return db.withAdvisoryLock(`homes-privacy-confirm:${input.tenantId}:${input.requestId}`, () => db.transaction(async (db) => {
   const now = input.now ?? new Date().toISOString();
   const row = await db.queryOne<PrivacyRequestRow>(
@@ -273,6 +289,7 @@ export async function confirmHomesPrivacyRequest(
     actorId: `participant:${input.participantId}`,
     sourceEventId: input.confirmationEventId,
     traceId: `mobile:${input.confirmationEventId}`,
+    authority: { kind: "homes_privacy_request", requestId: row.id },
     now,
   });
 
@@ -282,8 +299,9 @@ export async function confirmHomesPrivacyRequest(
     "Audit history of listing and search changes",
     "Homes event history kept for the platform record",
     "Records that belong to the other person in a match or an introduction",
+    "Inspection requests, bookings and reports that belong to someone else, and staff notes on your listings. Any value in them that names your number is removed; an inspection quote you gave as an agent stays in the renter's records unless it names your number",
   ];
-  const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value.`;
+  const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value. Every signed in device, verification code, push registration and staff access was removed.`;
   await db.execute(
     `UPDATE homes_privacy_requests SET status = 'completed_with_retained_records', deleted_summary = $1, retained_records = $2,
        acknowledgement = $3, completed_at = $4, updated_at = $4 WHERE id = $5`,

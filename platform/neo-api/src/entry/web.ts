@@ -1,3 +1,4 @@
+import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -953,6 +954,24 @@ async function adminWebResponse(
 
   if (parts.length === 1 && method === "GET") {
     return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+  }
+
+  if (parts.length === 3 && parts[1] === "homes-staff") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to approve Homes staff access.");
+    const handoffId = parts[2] ?? "";
+    const page = (message: string, form = false) => pageShell("Approve Homes staff access", `<main class="page-shell"><section class="checkout-panel"><h1>Approve Homes staff access</h1><p>${escapeHtml(message)}</p>${form
+      ? `<form class="checkout-form" method="post" action="/admin/homes-staff/${encodeURIComponent(handoffId)}"><input type="hidden" name="${CSRF_FIELD_NAME}" value="${escapeHtml(csrfToken ?? "")}"><button type="submit">Approve staff access for this Homes session</button></form>`
+      : ""}</section></main>`);
+    if (method === "GET") return htmlResponse(page("Approve only a request you just started from your own Neo Homes app. The app will then finish staff sign-in.", true));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    try {
+      await approveHomesStaffHandoff(db, { handoffId, adminSessionId: session.session.id });
+      return htmlResponse(page("Approved. Return to the Neo Homes app to finish staff sign-in."));
+    } catch (error) {
+      if (!(error instanceof HomesStaffAuthorizationError)) throw error;
+      return { status: error.status, contentType: "text/html; charset=utf-8", body: page(error.message) };
+    }
   }
 
   if (parts.length === 2 && parts[1] === "conversation-traces" && method === "GET") {

@@ -37,6 +37,7 @@ import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../p
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
 import { payoutEligibilityForOwner } from "../../../platform/neo-api/src/shared/payout-verification";
+import { canonicalEntryFromVerifiedRoute, isCanonicalParticipantTenant, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone, type PrivacyRequestRecord } from "../../../platform/neo-api/src/shared/privacy";
 import { privacyDeletionChannelAdapter, privacyDeletionReviewBody, type PrivacyChannelOutcome, type PrivacyDeletionChannelAdapter } from "../../../platform/neo-api/src/shared/privacy-channel-adapter";
 import { orderRemedyCancellationSummary, orderRemedyChannelAdapter, orderRemedyRefundStatus, orderRemedyRefundSummary, type OrderRemedyChannelAdapter, type OrderRemedyChannelOutcome } from "../../../platform/neo-api/src/shared/order-remedy-channel-adapter";
@@ -1283,7 +1284,7 @@ export async function ingestWhatsAppWebhook(
                   : isPrivacyRequest
                     ? "privacy_request"
                     : route.intent;
-    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext);
+    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
     let roleContext =
       isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
     let currentIntent: ChatIntent = parsedIntent;
@@ -8185,9 +8186,19 @@ async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, 
   return getChatSession(db, sessionId);
 }
 
-async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, roleContext: ChatRoleContext): Promise<UserRecord> {
+async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, roleContext: ChatRoleContext, route?: WhatsAppInboundWebhookEvent["channelRoute"]): Promise<UserRecord> {
   const normalizedPhoneNumber = required(phoneNumber, "Phone number");
-  const existing = await findUserByPhoneNumber(db, normalizedPhoneNumber);
+  // A route-bound first contact resolves the canonical user under the identity lock, so a
+  // number already known from Homes keeps one user ID. An excluded claim (alias conflict,
+  // suspended or erased owner) may reuse only its exact existing row and never creates one.
+  // Only first-party tenants share the canonical identity; a workspace route keeps the legacy lookup.
+  const canonical = route?.domain === "commerce" && await isCanonicalParticipantTenant(db, route.tenantId)
+    ? canonicalEntryFromVerifiedRoute(route, normalizedPhoneNumber) : undefined;
+  const resolved = canonical ? await resolveCanonicalParticipant(db, canonical) : undefined;
+  const existing = resolved ? await getUser(db, resolved.userId) : await findUserByPhoneNumber(db, normalizedPhoneNumber);
+  if (canonical && !resolved && (!existing || (await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [existing.id]))?.identity_state !== "active")) {
+    throw new Error("This WhatsApp number needs an identity review before Neo can continue.");
+  }
 
   if (existing) {
     if (roleContext === "buyer" && !existing.roles.includes("buyer")) return await addUserRole(db, existing.id, "buyer");
