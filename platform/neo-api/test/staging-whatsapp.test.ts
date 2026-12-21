@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { createAppServer } from "../src/entry/dev-server";
 import { createOpenApiDocument } from "../src/entry/openapi";
@@ -55,6 +55,95 @@ test("staging Meta dispatch refuses unapproved recipients and production senders
   const result = await provider.sendMessage({ messageType: "text", body: "help", toPhoneNumber: "2348000000001" });
   assert.equal(result.providerMessageId, "wamid.synthetic");
   assert.equal(fetch.mock.callCount(), 1);
+  const file = { data: Buffer.from("synthetic"), contentType: "text/plain", fileName: "note.txt" };
+  await assert.rejects(async () => provider.uploadMedia!({ ...file, toPhoneNumber: "+2348000000002" }), /Staging WhatsApp/);
+  await assert.rejects(async () => provider.uploadMedia!(file), /Staging WhatsApp/);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+type StagingReply = { to: string; status: string; error_message: string | null };
+
+/** Sends a signed "hi" from each sender through the real staging server and worker, then returns every reply command and Meta send. */
+async function stagingReplies(t: TestContext, options: { senders: string[]; testers: string[]; stagingRecipients: string[]; openBeta: boolean }) {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const originalFetch = globalThis.fetch;
+    const metaSends: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      const target = input instanceof Request ? input.url : String(input);
+      if (target.startsWith("http://127.0.0.1:")) return await originalFetch(input, init);
+      metaSends.push(canonicalPhone(String((JSON.parse(String(init?.body ?? "{}")) as { to?: string }).to)));
+      return Response.json({ messages: [{ id: `wamid.synthetic-${metaSends.length}` }] });
+    });
+    const server = createAppServer({
+      db,
+      env: { ...runtime, PROCESS_ROLE: "all", AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+        COMMERCE_OPEN_BETA_ENABLED: options.openBeta, CLOSED_BETA_PHONE_NUMBERS: options.testers, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients },
+      whatsappProvider: createMetaWhatsAppProviderFromEnv({ ...env, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients }),
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      for (const [index, from] of options.senders.entries()) {
+        const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "10001", changes: [{ field: "messages", value: {
+          metadata: { phone_number_id: "20002" },
+          messages: [{ id: `wamid.staging-hi-${index}`, from: from.slice(1), type: "text", text: { body: "hi" } }],
+        } }] }] });
+        const response = await fetch(`${url}/webhooks/whatsapp`, {
+          method: "POST", body: rawBody, headers: { "x-hub-signature-256": `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(rawBody).digest("hex")}` },
+        });
+        assert.equal(response.status, 200, await response.text());
+      }
+      let replies: StagingReply[] = [];
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        const pending = await db.queryOne<{ count: number }>(
+          "SELECT COUNT(*)::int AS count FROM inbox_events WHERE status NOT IN ('completed', 'dead_letter')");
+        replies = (await db.query<StagingReply>(
+          `SELECT canonical_payload_json::jsonb #>> '{message,toPhoneNumber}' AS "to", status, error_message
+             FROM outbox_commands WHERE command_type = 'whatsapp_send' ORDER BY created_at, id`))
+          .map((reply) => ({ ...reply, to: canonicalPhone(reply.to) }));
+        if (pending?.count === 0 && replies.length > 0 && replies.every((reply) => ["completed", "dead_letter"].includes(reply.status))) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return { replies, metaSends };
+    } finally {
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await db.close();
+  }
+}
+
+function canonicalPhone(phone: string) {
+  return phone.replace(/^\+?/, "+");
+}
+
+function assertTesterReplied(replies: StagingReply[], metaSends: string[], tester: string) {
+  const testerReplies = replies.filter((reply) => reply.to === tester);
+  assert.ok(testerReplies.length > 0, "the tester got no reply command");
+  assert.deepEqual(testerReplies.map((reply) => reply.status), testerReplies.map(() => "completed"), testerReplies.map((reply) => reply.error_message).join("; "));
+  assert.ok(metaSends.length > 0 && metaSends.every((to) => to === tester), `Meta sends went to ${metaSends.length} recipients outside the tester`);
+}
+
+test("staging replies to an allowlisted closed-beta tester without certification and ignores other senders", async (t) => {
+  const tester = "+2348000000001";
+  const stagingOnly = "+2348000000003";
+  const { replies, metaSends } = await stagingReplies(t, { senders: [tester, stagingOnly], testers: [tester], stagingRecipients: [tester, stagingOnly], openBeta: false });
+  assertTesterReplied(replies, metaSends, tester);
+  assert.equal(replies.filter((reply) => reply.to === stagingOnly).length, 0, "a sender outside the tester allowlist gets no reply");
+});
+
+test("staging open beta still refuses any reply outside the staging recipient allowlist", async (t) => {
+  const tester = "+2348000000001";
+  const outsider = "+2348000000005";
+  const { replies, metaSends } = await stagingReplies(t, { senders: [tester, outsider], testers: [tester], stagingRecipients: [tester], openBeta: true });
+  assertTesterReplied(replies, metaSends, tester);
+  const refused = replies.filter((reply) => reply.to === outsider);
+  assert.ok(refused.length > 0, "open beta should accept the outsider inbound and attempt a reply");
+  assert.deepEqual(refused.map((reply) => reply.status), refused.map(() => "dead_letter"));
+  assert.ok(refused.every((reply) => /Staging WhatsApp dispatch refused/.test(reply.error_message ?? "")), refused.map((reply) => reply.error_message).join("; "));
 });
 
 test("staging checks the whole signed Meta envelope before any callback or inbox write", async () => {

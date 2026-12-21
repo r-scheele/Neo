@@ -215,8 +215,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), staging ? undefined : betaPolicy);
   const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
   const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
+  // Staging WhatsApp keeps the closed-beta tester lane so allowlisted testers get replies before
+  // certification. stageProvider still refuses any recipient outside STAGING_ALLOWED_RECIPIENT_PHONES
+  // and any production sender before this runs. Other staging provider effects stay certification-only.
   const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, rawWhatsAppProvider,
-    providerCertificationGate(env, certificationTargets.whatsapp), staging ? undefined : commerceAccessPolicy),
+    providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
   const homesSearchHandler = createHomesSearchAgentHandler({
     refreshMatches: async ({ db: searchDb, session, search }) => {
@@ -249,7 +252,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         db,
         provider,
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
-        staging ? undefined : closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
+        closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
       ), route?.addressId),
     ];
   }));
