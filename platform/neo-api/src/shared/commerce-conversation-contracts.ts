@@ -8,6 +8,7 @@ import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { GreetingWriter } from "./conversation-greeting";
+import type { ConversationalAct, ConversationalReplyWriter } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -302,6 +303,8 @@ export type ConversationPlan = {
   confirmationProvided?: boolean;
   responsePlan?: string;
   semanticDelta?: SemanticTurnDelta;
+  /** Set when the turn is conversation about Neo or a polite closing rather than a task; absent means none. */
+  conversationalAct?: ConversationalAct;
   providerResponseId?: string;
   providerUsage?: {
     inputTokens?: number;
@@ -316,6 +319,8 @@ export type ConversationPlannerInput = {
   messageType: MessageType;
   mediaUrl?: string;
   session?: Pick<ChatSessionRecord, "roleContext" | "currentIntent" | "state" | "metadata">;
+  /** What Neo can do in this chat right now, so the planner never steers toward a switched-off ability. */
+  capabilities?: readonly string[];
 };
 
 export type ConversationPlannerCapture = {
@@ -335,6 +340,8 @@ export type ConversationPlanner = {
   capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
   /** Writes a short reply to a pure greeting in the customer's own style. Optional; a deterministic mirrored reply is used without it. */
   greet?: GreetingWriter;
+  /** Answers a question about Neo from the live capability list, or acknowledges a polite closing. Optional; deterministic wording is used without it. */
+  converse?: ConversationalReplyWriter;
 };
 
 export type OpenAiConversationPlannerConfig = {

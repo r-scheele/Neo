@@ -641,6 +641,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
       body: "Abeg how much una suppose send me?",
       messageType: "text",
       session: { roleContext: "seller", currentIntent: "unknown", state: "identified" },
+      capabilities: ["Find products from sellers on Neo", "Show your payout summary"],
     });
     const headers = requestInit?.headers as Record<string, string>;
     const body = JSON.parse(String(requestInit?.body)) as {
@@ -683,6 +684,15 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.ok(body.text.format.schema.required.includes("extractedEntities"));
     assert.ok(body.text.format.schema.required.includes("requiredTools"));
     assert.ok(body.text.format.schema.required.includes("semanticDelta"));
+    assert.ok(body.text.format.schema.required.includes("conversationalAct"));
+    assert.deepEqual((body.text.format.schema.properties as unknown as { conversationalAct: { enum: string[] } }).conversationalAct.enum, ["none", "about_neo", "closing"]);
+    // The planner sees what this chat can do now and no longer turns questions about Neo into a buy/sell redirect.
+    assert.deepEqual(JSON.parse(body.input[1]!.content).neoCapabilities, ["Find products from sellers on Neo", "Show your payout summary"]);
+    assert.doesNotMatch(body.input[0]!.content, /redirects naturally to buying or selling/);
+    assert.match(body.input[0]!.content, /set conversationalAct to about_neo/);
+    assert.match(body.input[0]!.content, /set conversationalAct to closing/);
+    // A response without the field (an older recording) is still a valid plan with no conversational act.
+    assert.equal(plan.conversationalAct, "none");
     assert.deepEqual(body.text.format.schema.properties.semanticDelta.type, ["object", "null"]);
     assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("minimumPriceNaira"));
     assert.ok(body.text.format.schema.properties.extractedEntities.required.includes("maximumPriceNaira"));
@@ -2074,7 +2084,9 @@ test("routine human support stays open in parallel while shopping and tracking r
     assert.equal(resumeAttempt.supportCase, undefined);
     assert.match(resumeAttempt.outboundMessage?.body ?? "", /stays open for the support team/i);
     assert.match(resumeAttempt.outboundMessage?.body ?? "", /continue using Neo now/i);
-    assert.ok((resumeAttempt.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive);
+    // With nothing unfinished there is no pending choice, so the reply is plain text rather than a buy/sell menu.
+    assert.equal(resumeAttempt.outboundMessage?.messageType, "text");
+    assert.equal((resumeAttempt.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.deepEqual(
       (await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType),
       ["opened", "message_received"],
@@ -5455,7 +5467,9 @@ test("capability questions return a concise overview and reset clarification sta
 
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "identified");
-    assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
+    assert.match(result.outboundMessage?.body ?? "", /^I’m Neo\. Here’s what I can do for you in this chat right now:\n• Find products/);
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
   });
 });
 
@@ -5522,7 +5536,7 @@ test("varied capability questions never join the overview to a repetitive planne
         clarificationQuestion: "Sure—what do you want to buy or are you trying to start selling?",
       });
 
-      assert.equal(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
+      assert.match(result.outboundMessage?.body ?? "", /^I’m Neo\. Here’s what I can do for you in this chat right now:\n/, body);
       assert.equal((result.outboundMessage?.body?.match(/\?/g) ?? []).length, 0);
     });
   }
@@ -5558,7 +5572,7 @@ test("specific commerce requests are not mistaken for general capability questio
 
       assert.equal(result.session.currentIntent, "buyer_discovery");
       assert.equal(result.session.state, "buyer_discovery_no_results");
-      assert.notEqual(result.outboundMessage?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
+      assert.doesNotMatch(result.outboundMessage?.body ?? "", /Here’s what I can do for you in this chat/);
     });
   }
 });
@@ -8594,6 +8608,256 @@ async function assertWhatsAppProviderContract(provider: WhatsAppProvider): Promi
   assert.equal(event.fromPhoneNumber, "+2348011111111");
   assert.match(delivery.providerMessageId, /^mock_whatsapp_/);
 }
+
+test("a question about Neo is answered from the live capabilities as plain text, without a menu", async () => {
+  await withWhatsAppDb(async (db) => {
+    const plannerCapabilities: Array<readonly string[] | undefined> = [];
+    const writes: Array<{ kind: string; body: string; capabilities: string[] }> = [];
+    const planner: ConversationPlanner = {
+      name: "about-neo",
+      plan(input) {
+        plannerCapabilities.push(input.capabilities);
+        return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "about_neo" };
+      },
+      async converse(input) {
+        writes.push({ kind: input.kind, body: input.body, capabilities: input.capabilities.map((capability) => capability.id) });
+        return "I’m Neo. I can find products, track orders and help you open a shop. What do you need?";
+      },
+    };
+    const result = await ingestMockWhatsApp(db, "wa-event-about-neo-model", "Tell me the things you can do", "+2348011111131", { conversationPlanner: planner });
+
+    assert.equal(result.outboundMessage?.body, "I’m Neo. I can find products, track orders and help you open a shop. What do you need?");
+    assert.equal(result.outboundMessage?.messageType, "text");
+    assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0]?.kind, "about_neo");
+    // The test runtime has no payment provider, so checkout is not offered; verification has its Flow configured.
+    assert.ok(writes[0]?.capabilities.includes("catalogue_discovery"));
+    assert.ok(writes[0]?.capabilities.includes("seller_registration"));
+    assert.ok(!writes[0]?.capabilities.includes("buyer_checkout"));
+    assert.ok(!writes[0]?.capabilities.includes("seller_catalog_import"));
+    assert.ok(plannerCapabilities[0]?.some((summary) => /Find products/.test(summary)));
+    const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
+    const telemetry = (JSON.parse(decision?.tool_results_json ?? "{}") as { conversationalReply?: { kind?: string; source?: string; capabilityIds?: string[] } }).conversationalReply;
+    assert.equal(telemetry?.kind, "about_neo");
+    assert.equal(telemetry?.source, "model");
+    assert.deepEqual(telemetry?.capabilityIds, writes[0]?.capabilities);
+  });
+});
+
+test("without a model, a question about Neo lists every live capability, and known help phrasings work too", async () => {
+  await withWhatsAppDb(async (db) => {
+    const planner: ConversationPlanner = {
+      name: "about-neo-fallback",
+      plan() {
+        return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "about_neo" };
+      },
+    };
+    const asked = await ingestMockWhatsApp(db, "wa-event-about-neo-fallback", "so what are you able to help me with", "+2348011111132", { conversationPlanner: planner, retentionPostPurchaseEnabled: true });
+    assert.equal(asked.outboundMessage?.messageType, "text");
+    assert.equal((asked.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    const body = asked.outboundMessage?.body ?? "";
+    assert.match(body, /^I’m Neo\. Here’s what I can do for you in this chat right now:\n• Find products/);
+    assert.match(body, /• Change a delivery address, reschedule a delivery or report a delay/);
+    assert.match(body, /• Connect you with a person on the Neo team/);
+    assert.doesNotMatch(body, /check out and pay/);
+    assert.match(body, /Just tell me what you need\.$/);
+
+    // A short known phrasing is answered the same way even when the planner keeps it outside every task.
+    const known = await ingestMockWhatsApp(db, "wa-event-about-neo-known", "what can you do", "+2348011111133", { conversationPlanner: { name: "plain", plan: () => testPlan({ intent: "unknown", needsClarification: true, clarificationQuestion: "What would you like to buy?" }) } });
+    assert.equal(known.outboundMessage?.messageType, "text");
+    assert.match(known.outboundMessage?.body ?? "", /^I’m Neo\. Here’s what I can do/);
+  });
+});
+
+test("a polite closing gets a short acknowledgement, no question or buttons, and leaves the conversation as it was", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111134";
+    const before = await ingestMockWhatsApp(db, "wa-event-closing-setup", "I want to sell", phone, { intent: "seller_registration", roleContext: "seller" });
+    const sessionBefore = await getChatSession(db, before.session.id);
+    const closings: string[] = [];
+    const planner: ConversationPlanner = {
+      name: "closing",
+      plan() {
+        return { ...testPlan({ intent: "unknown", needsClarification: true, clarificationQuestion: "What would you like to sell?" }), conversationalAct: "closing" };
+      },
+      async converse(input) {
+        closings.push(input.kind);
+        return "Okay. What product would you like to find?";
+      },
+    };
+    const closed = await ingestMockWhatsApp(db, "wa-event-closing", "Okay, cool I'll let you know what I need help with later", phone, { conversationPlanner: planner });
+
+    assert.deepEqual(closings, ["closing"]);
+    // The model pushed a task, so the deterministic acknowledgement replaced it.
+    assert.equal(closed.outboundMessage?.body, "No problem. I’m here whenever you need me.");
+    assert.equal(closed.outboundMessage?.messageType, "text");
+    assert.equal((closed.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+    const sessionAfter = await getChatSession(db, closed.session.id);
+    assert.equal(sessionAfter.state, sessionBefore.state);
+    assert.equal(sessionAfter.currentIntent, sessionBefore.currentIntent);
+    assert.equal(sessionAfter.roleContext, sessionBefore.roleContext);
+    assert.deepEqual((sessionAfter.metadata as { sellerRegistration?: unknown } | undefined)?.sellerRegistration, (sessionBefore.metadata as { sellerRegistration?: unknown } | undefined)?.sellerRegistration);
+  });
+});
+
+test("a question about Neo or a goodbye in the middle of a task runs no workflow read and leaves the task as it was", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111137";
+    const searched = await ingestMockWhatsApp(db, "wa-event-mid-task-search", "find me black sneakers", phone, { intent: "buyer_discovery", roleContext: "buyer" });
+    const before = await getChatSession(db, searched.session.id);
+    assert.equal(before.currentIntent, "buyer_discovery");
+    for (const [index, [act, message]] of ([["about_neo", "so what else are you able to do for me"], ["closing", "alright, thanks, I'll check back later"]] as const).entries()) {
+      const planner: ConversationPlanner = {
+        name: `mid-task-${act}`,
+        plan() {
+          return { ...testPlan({ intent: "unknown", needsClarification: true, clarificationQuestion: "What product should I look for?" }), conversationalAct: act };
+        },
+      };
+      const goalsBefore = await db.query<{ id: string; status: string; updated_at: string }>("SELECT id, status, updated_at FROM conversation_goals WHERE chat_session_id = $1 ORDER BY id", [searched.session.id]);
+      const turn = await ingestMockWhatsApp(db, `wa-event-mid-task-${index}`, message, phone, { conversationPlanner: planner });
+      // Conversation opens, advances and closes no goal.
+      assert.deepEqual(await db.query("SELECT id, status, updated_at FROM conversation_goals WHERE chat_session_id = $1 ORDER BY id", [searched.session.id]), goalsBefore, act);
+      assert.equal(turn.outboundMessage?.messageType, "text");
+      assert.equal((turn.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+      assert.match(turn.outboundMessage?.body ?? "", act === "about_neo" ? /^I’m Neo\. Here’s what I can do/ : /^You’re welcome! I’m here whenever you need me\.$/);
+      const after = await getChatSession(db, turn.session.id);
+      assert.equal(after.state, before.state, act);
+      assert.equal(after.currentIntent, before.currentIntent, act);
+      assert.deepEqual((after.metadata as { buyerDiscovery?: unknown } | undefined)?.buyerDiscovery, (before.metadata as { buyerDiscovery?: unknown } | undefined)?.buyerDiscovery, act);
+      const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [turn.message.id]);
+      assert.deepEqual((JSON.parse(decision?.tool_results_json ?? "{}") as { executed?: string[] }).executed ?? [], [], act);
+    }
+  });
+});
+
+test("a goodbye while a seller is reviewing an order runs no seller read and leaves the orders step as it was", async () => {
+  await withWhatsAppDb(async (db) => {
+    const sellerPhone = "+2348011111111";
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "seller-goodbye-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", sellerPhone, { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "seller-goodbye-product-2");
+    const search = await ingestMockWhatsApp(db, "seller-goodbye-buyer-search", "Show me affordable wigs", "+2348022222491", { intent: "buyer_discovery", roleContext: "buyer" });
+    const ordered = await createDownstreamOrderFixture(db, search.session);
+    const payment = ordered.payment ?? await paymentForOrder(db, ordered.order?.id ?? "");
+    assert.ok(payment);
+    await processWhatsAppPaymentWebhook(db, { payload: { eventId: "seller-goodbye-payment", providerReference: payment.providerReference, status: "confirmed", payerName: "Ada Buyer" } });
+    await ingestMockWhatsApp(db, "seller-goodbye-orders-list", "View orders", sellerPhone, { intent: "seller_orders", roleContext: "seller" });
+    const selected = await ingestMockWhatsApp(db, "seller-goodbye-orders-select", "1", sellerPhone);
+    const before = await getChatSession(db, selected.session.id);
+    assert.equal(before.state, "seller_orders_selected");
+    assert.equal((before.metadata as { sellerOrders?: { step?: string } } | undefined)?.sellerOrders?.step, "selected");
+
+    const planner: ConversationPlanner = {
+      name: "seller-closing",
+      plan() {
+        return { ...testPlan({ intent: "unknown", needsClarification: true, clarificationQuestion: "Which order should I open?" }), conversationalAct: "closing", requiredTools: ["get_seller_order"] };
+      },
+    };
+    const closed = await ingestMockWhatsApp(db, "seller-goodbye-closing", "thanks, that's all", sellerPhone, { conversationPlanner: planner });
+    assert.equal(closed.outboundMessage?.body, "You’re welcome! I’m here whenever you need me.");
+    const after = await getChatSession(db, closed.session.id);
+    assert.equal(after.state, before.state);
+    assert.equal(after.currentIntent, before.currentIntent);
+    assert.deepEqual((after.metadata as { sellerOrders?: unknown } | undefined)?.sellerOrders, (before.metadata as { sellerOrders?: unknown } | undefined)?.sellerOrders);
+    const decision = await db.queryOne<{ tool_results_json: string; required_tools_json: string }>("SELECT tool_results_json, required_tools_json FROM conversation_decisions WHERE message_event_id = $1", [closed.message.id]);
+    // Neither the active orders step nor the planner's proposed read runs on a goodbye.
+    assert.deepEqual((JSON.parse(decision?.tool_results_json ?? "{}") as { executed?: string[] }).executed ?? [], []);
+    assert.deepEqual(JSON.parse(decision?.required_tools_json ?? "[]"), []);
+  });
+});
+
+test("a goodbye that also names a real task goes to that task's handler, and nothing typed is left unanswered", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111140";
+    const closingPlanner: ConversationPlanner = {
+      name: "closing-everywhere",
+      plan() {
+        return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "closing" };
+      },
+    };
+    // An explicit end-of-task command reaches its own handler, so no conversational reply is used.
+    const terminal = await ingestMockWhatsApp(db, "wa-event-closing-terminal", "I'm done shopping for now", phone, { conversationPlanner: closingPlanner });
+    assert.ok(terminal.outboundMessage?.body);
+    assert.notEqual(terminal.outboundMessage?.body, "No problem. I’m here whenever you need me.");
+    const terminalDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [terminal.message.id]);
+    assert.equal((JSON.parse(terminalDecision?.tool_results_json ?? "{}") as { conversationalReply?: { used?: boolean } }).conversationalReply?.used, false);
+    // Goodbyes that merely share words with task commands (attention, buy again, that one) still get their reply.
+    for (const [index, message] of ["Thanks for your attention, I'll get back to you", "Ok I'll come back and buy again later", "Thanks, I'll think about that one"].entries()) {
+      const turn = await ingestMockWhatsApp(db, `wa-event-closing-shared-words-${index}`, message, phone, { conversationPlanner: closingPlanner });
+      assert.ok(turn.outboundMessage?.body, message);
+      assert.equal(turn.outboundMessage?.messageType, "text", message);
+    }
+  });
+});
+
+test("shop verification still opens its signed Flow when the planner mistakes it for a question about Neo or a goodbye", async () => {
+  await withWhatsAppDb(async (db) => {
+    for (const [index, act] of (["about_neo", "closing"] as const).entries()) {
+      const rawBody = JSON.stringify({ eventId: `verify-mislabelled-${act}`, providerMessageId: `verify-mislabelled-${act}`, fromPhoneNumber: `+234801919192${index}`, messageType: "text", body: index ? "Verify my shop" : "Can you verify my shop?" });
+      const opened = await ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        conversationPlanner: { name: `mislabelled-${act}`, plan: () => ({ ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: act }) },
+        appUrl: "https://app.example.test",
+        verificationFlowId: "seller-identity-flow-test",
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+      });
+      assert.equal((opened.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "flow", act);
+      const decision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>("SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [opened.message.id]);
+      assert.deepEqual(JSON.parse(decision!.required_tools_json), ["open_seller_protected_handoff"], act);
+      assert.equal((JSON.parse(decision!.tool_results_json) as { conversationalReply?: { used?: boolean } }).conversationalReply?.used, false, act);
+    }
+  });
+});
+
+test("Neo does not claim in-WhatsApp checkout when the payment provider cannot take payment there", async () => {
+  await withWhatsAppDb(async (db) => {
+    const offered: string[][] = [];
+    const planner: ConversationPlanner = {
+      name: "checkout-claim",
+      plan(input) {
+        offered.push([...(input.capabilities ?? [])]);
+        return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "about_neo" };
+      },
+    };
+    for (const [index, paymentProvider] of [mockPaymentProvider, { ...mockPaymentProvider, name: "paystack" as const }].entries()) {
+      const rawBody = mockInboundBody({ eventId: `wa-event-checkout-claim-${index}`, providerMessageId: `wa-message-checkout-claim-${index}`, fromPhoneNumber: "+2348011111138", body: "can I pay for things here?" });
+      const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, paymentProvider, automatedCommerceWritesEnabled: true });
+      const claimsCheckout = /check out and pay/.test(result.outboundMessage?.body ?? "");
+      assert.equal(claimsCheckout, index === 1, paymentProvider.name);
+      assert.equal(offered[index]?.some((summary) => /check out and pay/.test(summary)), index === 1, paymentProvider.name);
+    }
+  });
+});
+
+test("a conversational act is ignored when the planner chose a task, and clarifications are plain text", async () => {
+  await withWhatsAppDb(async (db) => {
+    let wrote = false;
+    const taskPlanner: ConversationPlanner = {
+      name: "task-with-act",
+      plan() {
+        return { ...testPlan({ intent: "buyer_discovery", roleContext: "buyer", needsClarification: true, clarificationQuestion: "What would you like to buy?" }), conversationalAct: "closing" };
+      },
+      async converse() {
+        wrote = true;
+        return "Bye!";
+      },
+    };
+    const task = await ingestMockWhatsApp(db, "wa-event-act-ignored", "I need something", "+2348011111135", { conversationPlanner: taskPlanner });
+    assert.equal(wrote, false);
+    assert.notEqual(task.outboundMessage?.body, "No problem. I’m here whenever you need me.");
+
+    const unrelated = await ingestMockWhatsApp(db, "wa-event-unrelated-plain", "what's the weather in Lagos", "+2348011111136", {
+      intent: "unknown",
+      needsClarification: true,
+      clarificationQuestion: "I can’t help with weather here. What do you need from Neo?",
+    });
+    assert.equal(unrelated.outboundMessage?.body, "I can’t help with weather here. What do you need from Neo?");
+    assert.equal(unrelated.outboundMessage?.messageType, "text");
+    assert.equal((unrelated.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
+  });
+});
 
 async function ingestMockWhatsApp(
   db: AppDatabase,

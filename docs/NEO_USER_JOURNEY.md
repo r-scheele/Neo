@@ -33,6 +33,9 @@ This journey is implemented for the dedicated Homes route. Its explicit open-con
 - **How the buyer interacts:** Type a request freely
 - **Recommended writing:** **Greeting only:** a short, friendly reply that mirrors how the customer greeted (“Good evening! I’m Neo. Tell me what you need, and I’ll help you get it done.”, “How far! Na Neo be this. Wetin you need make I help you do?”). Neo introduces itself only on first contact. **Clear request:** “I’ll help you find that.”
 - **Primary action:** the customer types what they need; the greeting shows no menu
+- **Asking about Neo:** “What can you do?”, “Who are you?” or “Can you book flights?” gets a plain-text answer built from the capabilities switched on for that chat at that moment (`whatsapp/neo-commerce/src/commerce-capabilities.ts`). Neo lists every live capability when asked generally, says plainly when something is not available here, and never names an ability whose runtime switch is off or that is not wired yet.
+- **Wrapping up:** “Thanks”, “bye” or “I’ll let you know later” gets one short acknowledgement with no question, no suggestion and no buttons. Any unfinished task stays exactly where it was.
+- **No automatic menu:** a plain reply or clarification is plain text. Buttons appear only where a step builds them for a choice that is actually pending.
 
 ## 2. Describe a need
 
