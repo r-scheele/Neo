@@ -131,5 +131,6 @@ export type MetaWhatsAppProviderConfig = {
   graphApiVersion?: string;
   graphApiBaseUrl?: string;
   requestTimeoutMs?: number;
-  beforeDispatch?: (message: WhatsAppOutboundMessage) => void;
+  /** Runs before every Meta write, including media uploads, which carry only the recipient. */
+  beforeDispatch?: (message: Pick<WhatsAppOutboundMessage, "toPhoneNumber" | "channelAddress">) => void;
 };

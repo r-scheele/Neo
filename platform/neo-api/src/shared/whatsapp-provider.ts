@@ -195,6 +195,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
     },
     async uploadMedia(file) {
+      config.beforeDispatch?.({ toPhoneNumber: file.toPhoneNumber ?? "" });
       const form = new FormData();
       form.set("messaging_product", "whatsapp");
       form.set("type", required(file.contentType, "WhatsApp media content type"));

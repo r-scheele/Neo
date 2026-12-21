@@ -41,7 +41,7 @@ Staging is a separate system, not a flag on production:
 | App | Separate Coolify application and public HTTPS host, such as `staging-api.withneo.app` |
 | Database | Separate PostgreSQL database containing only staging/test records |
 | Meta | Staging phone-number ID, scoped access token, webhook token, Flow ID and Flow RSA key. Use a separate app and WABA or acknowledge the exact shared WABA. |
-| Recipient | Owner-controlled Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS` |
+| Recipient | Owner-controlled Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS`. Before Meta certification is recorded, staging still sends WhatsApp replies to recipients on `STAGING_ALLOWED_RECIPIENT_PHONES` that the route's beta access policy allows (Commerce: `CLOSED_BETA_PHONE_NUMBERS`, enrollments or open beta; Homes: its own beta settings). No other staging provider effect has this tester lane, and the staging allowlist always applies. |
 | Flow | Candidate asset uploaded to the staging Flow with its endpoint set to the staging `/webhooks/whatsapp/flows` URL |
 | Payments | Test-mode credentials only; real money disabled |
 | Logistics | A certified sandbox endpoint for promotion. Manual logistics can produce diagnostics only. |
