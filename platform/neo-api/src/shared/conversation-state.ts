@@ -291,7 +291,7 @@ export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationCont
   schemaVersion: "neo-domain-conversation-contract-v1",
   domain: "commerce",
   adapterVersion: COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
-  plannerContractVersion: "neo-whatsapp-conversation-plan-v2",
+  plannerContractVersion: "neo-whatsapp-conversation-plan-v3",
   stateSchemaVersion: COMMERCE_SESSION_STATE_SCHEMA_VERSION,
   createState: createCommerceSessionState,
   reduceDecision: reduceCommerceConversationDecision,

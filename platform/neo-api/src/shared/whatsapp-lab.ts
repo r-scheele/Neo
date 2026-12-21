@@ -546,7 +546,7 @@ const labConversationPlanner: ConversationPlanner = {
   name: "neo-whatsapp-lab",
   model: "deterministic-local",
   promptVersion: "neo-whatsapp-lab-v1",
-  schemaVersion: "neo-whatsapp-conversation-plan-v2",
+  schemaVersion: "neo-whatsapp-conversation-plan-v3",
   plan(input) {
     const body = (input.body ?? "").toLowerCase();
     const buyerTracking = (/\b(?:track|where\s+is|view)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i.test(input.body ?? ""))
