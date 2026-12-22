@@ -18,7 +18,10 @@ recipient verification to #103.
   evidence comes from a currency label, shorthand, a bound price cue, an
   attached period, or an answer to the amount field. Ignore ordinary numbers
   without that evidence, and ask which amount applies when marked values
-  compete for one field. Preserve salary period when
+  compete for one field. In Commerce search, an unmarked bound needs at least
+  ₦100. A plain amount reply or an amount identified by a period needs at
+  least ₦1,000. Bare integers from 1900 to 2099 are treated as possible years;
+  use the naira sign for a fee such as ₦2,000. Preserve salary period when
   stated. Treat missing period as unresolved in salary context. Never round
   fractional kobo or infer a payment amount from a bare message. Commerce
   retains its search-only bounds, span and whole-Naira interface.
@@ -42,7 +45,11 @@ recipient verification to #103.
 
 Country data holds the locale, currency, unit factors, numeric date order,
 IANA zone and phone rules. The parser is pure, with no migration, provider
-calls, or schema changes. An unread fee attempt is recorded in the existing listing audit before accepting fee completion. #97 should reuse this contract for transcript
+calls, or schema changes. Only a reply that looks like a fee attempt can
+leave an unread fee in the listing audit. A correction clears that fee by
+name. If the landlord says they are finished, ask once about the remaining
+unread fees. A second explicit finish completes the fee step. A named fee
+of ₦0 removes that fee. #97 should reuse this contract for transcript
 values and supply the original event time on both delivery and replay.
 
 ## Parser inventory

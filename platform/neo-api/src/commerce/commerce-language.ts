@@ -29,7 +29,7 @@ export function parseNigerianPriceConstraint(input: string): NigerianPriceConstr
     const floor = parsed.value.qualifier === "floor";
     const current = { ...span, ...(floor ? { minimumPriceNaira: price } : { maximumPriceNaira: price }) };
     if (!first) first = current;
-    else if (/^\s+(?:and|but)\s+$/i.test(input.slice(first.end, start)) && (first.minimumPriceNaira === undefined) === floor) {
+    else if (/^\s*(?:(?:and|but)\s+|,\s*)?$/i.test(input.slice(first.end, start)) && (first.minimumPriceNaira === undefined) === floor) {
       const minimumPriceNaira = floor ? price : first.minimumPriceNaira!;
       const maximumPriceNaira = floor ? first.maximumPriceNaira! : price;
       return minimumPriceNaira <= maximumPriceNaira ? { minimumPriceNaira, maximumPriceNaira, start: first.start, end, matchedText: input.slice(first.start, end) } : undefined;

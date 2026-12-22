@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseNigerianPriceConstraint } from "../src/commerce/commerce-language";
 import { scanLocalValues } from "../src/shared/local-values";
+import { isFeeCompletion, looksLikeFeeAttempt, parseFee, parseRent } from "../../../whatsapp/neo-homes/src/homes-conversation";
 import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
 
 // Baseline literals captured from programme/neo-core at 6f107a58.
@@ -136,7 +137,7 @@ const reviewHomes: Comparison[] = [
   ["2m yearly for 2 people",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
   ["2m yearly from 2027",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
   ["max 2 people, annual rent under ₦2m",[200000000,null,null,true],[[200000000,null,null,false],"Keep one clear rent amount"]],
-  ["2m yearly and 200k agency",[null,null,null,false],[[null,null,null,true],"Ask on ambiguity"]],
+  ["2m yearly and 200k agency",[null,null,null,false],[[200000000,null,null,false],"Keep rent separate from the named agency fee"]],
   ["₦2m/₦3m yearly",[null,null,null,true]],
   ["07112345678 yearly",[null,null,null,false]],
   ["07212345678 yearly",[null,null,null,false]],
@@ -315,4 +316,53 @@ test("round four everyday messages retain the intended bounds or ask about both 
   }
   assert.deepEqual(scanLocalValues("January 2027 monthly").amounts, []);
   assert.deepEqual(scanLocalValues("3 monthly").amounts, []);
+});
+
+test("round five everyday messages distinguish spending limits, listing amounts and fee replies", () => {
+  for (const message of ["NO", "None at all", "No fees here.", "No other fees!", "No more charges.", "That's all.", "Done!", "Nothing else.", "No fees thanks."]) {
+    assert.equal(isFeeCompletion(message), true, message);
+  }
+  for (const message of ["Thank you!", "Ok noted", "Can I pay the service fee later?", "How do I add photos?"]) {
+    assert.equal(looksLikeFeeAttempt(message), false, message);
+  }
+  assert.equal(parseFee("Agency price is 250k upfront").amountMinorUnits, 25_000_000);
+  assert.equal(parseFee("Service charge 0.").amountMinorUnits, 0);
+  assert.throws(() => parseFee("Legal 2001"), /add ₦/i);
+  assert.equal(parseFee("Legal ₦2001").amountMinorUnits, 200_100);
+  for (const [message, amount] of [
+    ["asking price is 900k yearly", 90_000_000],
+    ["last price na 400k annual", 40_000_000],
+    ["65,000naira monthly", 6_500_000],
+    ["3.1 miliion per year", 310_000_000],
+    ["asking under 900k yearly", undefined],
+  ] as const) assert.equal(parseRent(message)?.rentMinorUnits, amount, message);
+  for (const allowBareBudget of [false, true]) {
+    for (const [message, amount] of [
+      ["I earn 450k a month", undefined],
+      ["My present rent is 900k per year", undefined],
+      ["I set aside 200k monthly", undefined],
+      ["Service charge under 70k annually", undefined],
+      ["My landlord charges 600k annual", undefined],
+      ["within 90m radius of the school", undefined],
+      ["Salary 350k monthly, budget 850k yearly", 85_000_000],
+      ["Agency fee max 80k; my budget is 930k yearly", 93_000_000],
+    ] as const) {
+      const result = extractHomesFollowUpDemandCriteria(message, "2026-12-22T12:00:00Z", { allowBareBudget });
+      assert.equal(result.criteria.maxRentMinorUnits, amount, message);
+      assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
+    }
+  }
+  for (const [message, minimum, maximum] of [
+    ["No replicas please I need the jacket above 30k", 30000, undefined],
+    ["I don't mind paying above 18k", 18000, undefined],
+    ["No problem with clothes above 13k", 13000, undefined],
+    ["I no get more than 17k", undefined, 17000],
+    ["I don't want anything above 24k", undefined, 24000],
+    ["min 15000 max 40000 for the shoes", 15000, 40000],
+    ["at least 11k at most 19k", 11000, 19000],
+    ["Original pieces from 1995 to 2007", undefined, undefined],
+  ] as const) {
+    const result = parseNigerianPriceConstraint(message);
+    assert.deepEqual([result?.minimumPriceNaira, result?.maximumPriceNaira], [minimum, maximum], message);
+  }
 });

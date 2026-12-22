@@ -217,6 +217,10 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const created = await call("POST", "/api/homes/search-agent/searches");
     const searchId = (cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string }).searchId;
 
+    const salary = await call("POST", "/api/homes/search-agent/capture", { text: "My salary is 90k monthly." });
+    assert.equal(salary.status, 200);
+    assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units FROM homes_search_subscriptions WHERE id = $1", [searchId]), { max_rent_minor_units: null });
+
     const captured = await call("POST", "/api/homes/search-agent/capture", { text: "I need 2 bedroom around Gwarinpa, nothing pass ₦4m." });
     assert.equal(captured.status, 200);
     assert.equal(captured.payload.outcome, "capture_clarification_needed");

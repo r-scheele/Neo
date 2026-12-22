@@ -52,7 +52,10 @@ function extractHomesDemandCriteria(
   const proximity = body.match(/\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=\s*(?:[,.!?;]|\band\b|\bwithin\b|$))/i);
   const fallbackArea = directArea ? undefined : proximity;
   const area = directArea?.[1] ?? fallbackArea?.[1];
-  if (area) result.areaLabel = area.trim();
+  if (area) {
+    result.areaLabel = area.replace(/,([^,]+)$/, (tail, clause: string) =>
+      isNonBudgetAmount(clause) && scanLocalValues(clause, "reply").amounts.length ? "" : tail).trim();
+  }
   if (directArea && proximity) {
     result.preferences = [result.preferences, `Close to ${proximity[1].trim()}`].filter(Boolean).join("; ");
   }
@@ -85,7 +88,7 @@ function extractHomesDemandCriteria(
       budgets.length = 0;
     }
   }
-  if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
+  if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits && !isNonBudgetAmount(body) && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
     budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits, cue: false });
   }
   let ambiguousRentBudget: HomesDemandCriteriaExtraction["ambiguousRentBudget"];
@@ -114,8 +117,15 @@ function extractHomesDemandCriteria(
   };
 }
 
+function isNonBudgetAmount(clause: string): boolean {
+  const nonBudgetAmount = /\b(?:salary|income|earn(?:s|ing)?|make|take home|payday|(?:currently|usually) pay(?:ing)?|(?:am|was) paying|used to pay|landlord|(?:old|current|present) rent|sav(?:e|es|ing|ings)|set aside|put away|(?:agency|agent|legal|broker|service|caution|maintenance|security)\s*(?:fees?|charges?|deposit)?|fees?|deposit|USD|EUR|GBP)\b/i;
+  const ownBudget = /\b(?:budget|(?:my|our) (?:own )?limit|(?:can|could) (?:afford|pay|spend)|(?:can't|cannot) (?:afford|pay|spend))\b/i;
+  return nonBudgetAmount.test(clause) && !ownBudget.test(clause);
+}
+
 function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnits: number; cue: boolean } | string | undefined {
   const [first, ...others] = scanLocalValues(clause, allowBareBudget ? "reply" : undefined).amounts;
+  if (isNonBudgetAmount(clause)) return undefined;
   if (!first) return undefined;
   if (first.range) {
     const range = parseLocalMoney(`${first.token} to ${first.range.token}`, { declaredCurrency: first.declared || first.range.declared });

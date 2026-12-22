@@ -14,9 +14,9 @@ type Market = {
 export const nigeria = {
   locale: "en-NG",
   currency: "NGN",
-  currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|\s+naira$/gi,
+  currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|\s*naira$/gi,
   minorScale: 100n,
-  shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, mil: 1_000_000n, mill: 1_000_000n, milion: 1_000_000n, millon: 1_000_000n, mln: 1_000_000n, million: 1_000_000n },
+  shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, mil: 1_000_000n, mill: 1_000_000n, milion: 1_000_000n, miliion: 1_000_000n, millions: 1_000_000n, millon: 1_000_000n, mln: 1_000_000n, million: 1_000_000n },
   dateOrder: "day-first",
   timeZone: "Africa/Lagos",
   phone: nigerianMobileRules,
@@ -60,15 +60,17 @@ function writtenGroup(input: string): string {
     ? String(hundreds * 100 + tensIndex * 10 + onesIndex) : input;
 }
 
-const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|milion|millon|mill?|mln|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)/gi;
+const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|[.,]\d)/gi;
 const months = "january february march april may june july august september october november december".split(" ");
 const numericDate = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
 const namedDate = new RegExp(String.raw`^\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:${months.join("|")})(?:\s+\d{4})?\s*[.!?]?\s*$`, "i");
-const negative = /\b(?:no|not|nothing|never|without|(?:can|could|do|does|did|wo|would|should|is|are|must|have|has)n['’]?t|can[’']?t|cannot)\b/i;
-const moneyPrefix = /^(?:(?<approx>around|about|like|approximately)|(?<field>rent|total(?: package)?|upfront)|(?<floor>above|over|more than|exceeding|(?:not|no) below|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>(?:not|nothing|no) (?:above|over|exceeding)|under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?(?:budget|price)(?: (?:of|is|na))?|i (?:get|have)))(?=\b|\d)\s*[:=–—-]?\s*/i;
+const spendingNegation = /\b(?:(?:can(?:not|['’]?t)|won['’]?t|don['’]?t|doesn['’]?t|couldn['’]?t|didn['’]?t|shouldn['’]?t|mustn['’]?t|no|not)\s+(?:pay|spend|cost|go|afford|have|get|want)(?:\s+(?:to (?:pay|spend|go)|anything|any more|anything priced|it to cost))?|(?:isn|aren|shouldn|mustn|won)['’]?t\s+be|isn['’]?t|aren['’]?t|can(?:not|['’]?t)\s+be)\s*$/i;
+const priceField = /^(?:my )?(?:budget|price)(?: (?:of|is|na))?$/i;
+const moneyPrefix = /^(?:(?<approx>around|about|like|approximately)|(?<field>rent|total(?: package)?|upfront)|(?<floor>above|over|more than|exceeding|(?:not|no) below|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>(?:not|nothing|no) (?:above|over|exceeding)|under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no|nothing) more than|nothing pass|no pass|(?:can(?:not|[’\x27]?t)|must not) exceed|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?(?:budget|price)(?: (?:of|is|na))?|i (?:get|have)))(?=\b|\d)\s*[:=–—-]?\s*/i;
 const moneyLead = new RegExp("(?<!\\w)" + moneyPrefix.source.slice(1).replace("(?=\\b|\\d)", "") + "$", "i");
 
-export function scanLocalValues(source: string, mode?: "search" | "reply") {
+export function scanLocalValues(source: string, mode?: "search" | "reply" | "listing") {
+  const reply = mode === "reply" || mode === "listing";
   const minimum = mode === "search" ? 100 : 1000;
   const mask = (text: string) => " ".repeat(text.length);
   const searchable = source.replace(/(?:https?:\/\/|www\.)\S+/gi, mask)
@@ -82,22 +84,25 @@ export function scanLocalValues(source: string, mode?: "search" | "reply") {
     const lead = moneyLead.exec(before);
     if (!lead && /[\w.#]$/.test(before)) return [];
     const { labelled, multiplier, digits } = moneyParts(token, nigeria);
-    if (isNigerianPhoneDigits(digits) || (!labelled && /m$/i.test(token) && /^\s+(?:from|away|off|apart|outside|inside|to(?!\s+[₦#\d]))\b/i.test(after))) return [];
+    if (isNigerianPhoneDigits(digits) || (!labelled && /m$/i.test(token) && /^\s+(?:from|away|off|apart|outside|inside|of|walk|radius|drive|square|to(?!\s+[₦#\d]))\b/i.test(after))) return [];
     const period = /^(?:\s*\/\s*|\s+(?:(?:per|a)\s+)?)(month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i.exec(after)?.[1];
     const grouped = digits.includes(","), size = Number(digits.replaceAll(",", ""));
     const year = /^(?:19|20)\d{2}$/.test(digits);
-    const marked = labelled || !!multiplier || (!!period && size >= 1000 && !year);
+    if (year && !labelled && !multiplier) return [];
+    const marked = labelled || !!multiplier || (!!period && size >= 1000);
     const cue = !!lead && /\b(?:rent|budget|price|total|upfront)\b/i.test(lead[0]);
     const leadLength = lead?.[0].length ?? 0;
-    const clause = before.slice(0, before.length - leadLength).split(/[,;.!?]|\b(?:but|and)\b/i).at(-1) ?? "";
-    const negatedFloor = /^(?:more than|above|over|exceeding)\b/i.test(lead?.[0] ?? "") ? negative.exec(clause) : null;
+    const clause = before.slice(0, before.length - leadLength).split(/[,;.!?]|\b(?:but|and|i want|give me|show me|i need)\b/i).at(-1) ?? "";
+    const negatedFloor = /^(?:more than|above|over|exceeding)\b/i.test(lead?.[0] ?? "") ? spendingNegation.exec(clause) : null;
     const bound = !!lead && (cue || (size >= minimum && (mode === "search" || !lead.groups?.floor) && (mode === "search" || !/^i\s/i.test(lead[0])) && (mode === "search" || /^\s*(?:[.,;!?/–—-]|$)/.test(after))));
-    const answer = mode === "reply" && ((size >= 1000 && !year) || /^\s*\d+(?:\.\d+)?[.!?]?\s*$/.test(text));
+    const listingZero = mode === "listing" && /^0(?:\.0+)?$/.test(digits);
+    const answer = reply && (listingZero || size >= 1000 || /^\s*\d+(?:\.\d+)?[.!?]?\s*$/.test(text));
     if (token.startsWith("#") && !bound && !answer && mode !== "search" && !!before.trim()) return [];
+    const cap = !!lead?.groups?.cap && !(mode === "listing" && priceField.test(lead[0].replace(/[:=–—-]\s*$/, "").trim()));
     return [{ token, start, end, prefix: negatedFloor ? "under" : lead?.[0].replace(/[:=–—-]\s*$/, "").trim(), cue: cue || !!lead?.groups?.cap || !!negatedFloor, explicit: labelled || !!multiplier, answer,
       leadLength: leadLength + (negatedFloor ? clause.length - negatedFloor.index : 0), marked, evidence: marked || bound || answer, grouped,
-      declared: grouped || (size >= minimum && (bound || answer || !!period)),
-      qualifier: lead?.groups?.approx ? "approximate" : negatedFloor || lead?.groups?.cap ? "cap" : lead?.groups?.floor ? "floor" : "exact" } as const];
+      declared: listingZero || grouped || (size >= minimum && (bound || answer || !!period)),
+      qualifier: lead?.groups?.approx ? "approximate" : negatedFloor || cap ? "cap" : lead?.groups?.floor ? "floor" : "exact" } as const];
   });
   const values = [];
   const explicit = amounts.some(amount => amount.explicit && amount.evidence);
