@@ -16,8 +16,10 @@ import {
   declineHomesMatch,
 } from "../homes-matching";
 import {
+  extractHomesBrowseBudget,
   extractHomesFollowUpDemandCriteria,
   homesLocalValueClarification,
+  type HomesBudgetReplies,
   type HomesInitialDemandCriteria,
 } from "../homes-language";
 import {
@@ -61,7 +63,7 @@ export type HomesSearchPlannerResult = {
 
 export type HomesSearchPlanner = {
   name: string;
-  capture(input: { text: string; now: string; search?: HomesSearchSubscription; pendingBudget?: HomesPendingBudget; missingFields: string[] }): Promise<HomesSearchPlannerResult>;
+  capture(input: { text: string; now: string; search?: HomesSearchSubscription; pendingBudget?: HomesPendingBudget; budgetReplies?: HomesBudgetReplies; missingFields: string[] }): Promise<HomesSearchPlannerResult>;
 };
 
 /**
@@ -72,7 +74,7 @@ export type HomesSearchPlanner = {
 export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
   name: "homes_canonical_capture",
   async capture(input) {
-    const extraction = extractHomesFollowUpDemandCriteria(input.text, input.now, {
+    const extraction = input.budgetReplies ? extractHomesBrowseBudget(input.text, input.now, input.budgetReplies).extraction : extractHomesFollowUpDemandCriteria(input.text, input.now, {
       allowBareBudget: input.missingFields[0] === "maximum rent",
       budgetKnown: !!(input.search?.maxRentMinorUnits || input.search?.maxUpfrontMinorUnits),
       pendingBudget: input.pendingBudget,
@@ -524,7 +526,7 @@ export type HomesSearchAgentCommand =
   | { type: "consent_alerts"; searchId: string; expectedVersion: number; payload: { consent: boolean; notificationPreference?: "standard" | "instant" } }
   | { type: "stage_action"; searchId: string; expectedVersion: number; action: HomesSearchAction }
   | { type: "confirm_action"; searchId: string; action: HomesSearchAction; confirmationId: string }
-  | { type: "capture_text"; text: string; searchId?: string; expectedVersion?: number }
+  | { type: "capture_text"; text: string; budgetReplies?: HomesBudgetReplies; searchId?: string; expectedVersion?: number }
   | { type: "decline_match"; matchId: string };
 
 export type HomesSearchAgentCommandResult = {
@@ -639,6 +641,7 @@ export async function runHomesSearchAgentCommand(
       try { plannerResult = await agent.planner.capture({
         text: command.text,
         now: new Date().toISOString(),
+        budgetReplies: command.budgetReplies,
         ...(draft ? { search: structuredClone(draft), pendingBudget: await homesPendingBudget(db, draft) } : {}),
         missingFields: [...missing],
       }); } catch {

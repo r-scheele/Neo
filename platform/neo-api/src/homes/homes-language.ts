@@ -1,5 +1,5 @@
 import { formatNaira } from "./homes-costs";
-import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
+import { amountUncertainty, localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
 
 export type HomesInitialDemandCriteria = Partial<Pick<
@@ -68,6 +68,45 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
     ...(clarify ? { moveDateNeedsClarification: clarify } : {}),
     ...(directArea && proximity ? { proximityReference: proximity[1].trim() } : {}),
   };
+}
+
+export type HomesBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string };
+
+/** Replay Browse's bounded budget replies against the same original description for browsing and capture. */
+export function extractHomesBrowseBudget(text: string, now: string, { budgetConfirmation, budgetAnswer }: HomesBudgetReplies) {
+  const original = extractHomesFollowUpDemandCriteria(text, now);
+  const extraction = { ...original, criteria: { ...original.criteria } };
+  let budgetApplied = false;
+  let replacing = false;
+  for (const reply of [budgetConfirmation, budgetAnswer]) {
+    const { unresolvedBudgetMinorUnits: amount, unconfirmedBudgetPeriod } = extraction.criteria;
+    if (!reply || budgetApplied || (!amount && !replacing)) continue;
+    const next = extractHomesFollowUpDemandCriteria(reply, now, {
+      allowBareBudget: true,
+      ...(amount ? { pendingBudget: { minorUnits: amount, unconfirmedPeriod: unconfirmedBudgetPeriod } } : {}),
+    });
+    const { maxRentMinorUnits, maxRentPeriod, maxUpfrontMinorUnits, unresolvedBudgetMinorUnits } = next.criteria;
+    if (maxRentMinorUnits || maxUpfrontMinorUnits) {
+      if (maxRentMinorUnits) Object.assign(extraction.criteria, { maxRentMinorUnits, maxRentPeriod });
+      if (maxUpfrontMinorUnits) extraction.criteria.maxUpfrontMinorUnits = maxUpfrontMinorUnits;
+      Object.assign(extraction.criteria, { unresolvedBudgetMinorUnits: null, unconfirmedBudgetPeriod: undefined });
+      extraction.budgetQuestion = undefined;
+      budgetApplied = true;
+    } else if (replacing || unresolvedBudgetMinorUnits === null) {
+      replacing = true;
+      Object.assign(extraction.criteria, { unresolvedBudgetMinorUnits: null, unconfirmedBudgetPeriod: undefined });
+      extraction.budgetQuestion = "What is your budget? Include the rent period or say Total package, for example ₦2m a year.";
+    } else if (next.budgetQuestion) {
+      extraction.budgetQuestion = next.budgetQuestion;
+      if (unresolvedBudgetMinorUnits) {
+        extraction.criteria.unresolvedBudgetMinorUnits = unresolvedBudgetMinorUnits;
+        extraction.criteria.unconfirmedBudgetPeriod = next.criteria.unconfirmedBudgetPeriod;
+      }
+    }
+  }
+  const budgetStep = budgetApplied ? undefined : replacing ? "replace"
+    : extraction.criteria.unresolvedBudgetMinorUnits ? (extraction.criteria.unconfirmedBudgetPeriod ? "confirm" : "meaning") : undefined;
+  return { original, extraction, budgetStep, budgetApplied } as const;
 }
 
 const pay = String.raw`(?:pay|spend|afford|do|offer|manage|go)`;
@@ -139,12 +178,23 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
   const choose = (from: typeof readings) => [...new Set(from.flatMap(({ values }) => values))].map(value => formatNaira(value)).join(" or ");
 
   const agreementStart = agreement.exec(body);
-  if (pending?.unconfirmedPeriod) {
-    const qualified = agreementStart && !/^[\s.!]*$/.test(body.slice(agreementStart[0].length));
-    const rejectedRestatement = negation.test(body) && readings.some(({ values }) => values.includes(pending.minorUnits));
-    if (qualified || rejectedRestatement) {
-      return confirm(pending.minorUnits, pending.unconfirmedPeriod, "I could not tell if that was a yes or a no. ");
+  const denies = /^\W*(?:no|nope|nah|not)\b/i.test(body);
+  const uncertainReply = !!pending && (amountUncertainty.test(body) || /\b(?:if|unless)\b/i.test(body));
+  const negativeReply = !!pending && negation.test(body);
+  if (pending) {
+    const { minorUnits, unconfirmedPeriod } = pending;
+    if (denies && !amounts.length) {
+      return ask(budgetKnown ? "Okay, your saved limit has not changed."
+        : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
     }
+    const replacement = readings.some(({ limit, amount, period, total, values }) => limit && !amount.range
+      && (amount.qualifier === "exact" || amount.qualifier === "cap") && (period || total) && values[0] && values[0] !== minorUnits);
+    const qualified = agreementStart && (uncertainReply || negativeReply
+      || (unconfirmedPeriod && !replacement && !/^[\s.!]*$/.test(body.slice(agreementStart[0].length))));
+    const rejectedRestatement = negativeReply && readings.some(({ values }) => values.includes(minorUnits));
+    if (qualified || rejectedRestatement) return unconfirmedPeriod
+      ? confirm(minorUnits, unconfirmedPeriod, "I could not tell if that was a yes or a no. ")
+      : meaning(minorUnits, "I could not tell which one you meant. ");
   }
 
   const limits = readings.filter(({ limit }) => limit);
@@ -174,8 +224,6 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
 
   if (pending?.unconfirmedPeriod && !amounts.length) {
     const { minorUnits, unconfirmedPeriod } = pending;
-    if (/^\W*(?:no|nope|nah|not)\b/i.test(body)) return ask(budgetKnown ? "Okay, your saved limit has not changed."
-      : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
     if (agreementStart) return unconfirmedPeriod === "unknown" ? meaning(minorUnits)
       : { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: unconfirmedPeriod } };
     return confirm(minorUnits, unconfirmedPeriod, "I could not tell if that was a yes or a no. ");
@@ -183,8 +231,8 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
 
   if (pending && !pending.unconfirmedPeriod) {
     const { minorUnits } = pending;
-    const answers = body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token)));
-    const answer = answers.filter(part => !hasOwnLabel(part) && !negation.test(part)).join(", ");
+    const answer = !amounts.length ? body : body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token))).join(", ");
+    if (negativeReply || uncertainReply || /or/i.test(answer) || hasOwnLabel(answer)) return meaning(minorUnits, "I could not tell which one you meant. ");
     if (/\b(?:entire|total|all[ -]?in|package|upfront)\b/i.test(answer)) return { amounts, budget: { maxUpfrontMinorUnits: minorUnits } };
     const period = rentPeriod(answer, true);
     if (period) return { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: period } };

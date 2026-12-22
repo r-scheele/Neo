@@ -32,11 +32,12 @@ recipient verification to #103.
   another word labels that same amount, as in “agency fee 100k”. A fee or
   landlord named elsewhere in the sentence does not matter. Otherwise Neo keeps
   the rest of the request and asks, naming the amount: “Is ₦500,000 a year your
-  limit?” The amount stays unresolved until the customer answers. A complete yes confirms
-  it, a no clears it, and a new explicit limit replaces it. Browse sends the
-  budget replies separately and keeps the original description and filters. If a reply cannot be used,
-  Neo says what was not understood before asking again. A word Neo does not know
-  beside an amount costs one question instead of a guess.
+  limit?” The amount stays unresolved until the customer answers. A complete yes
+  confirms it, a no clears it, and a new explicit limit replaces it. A qualified
+  reply leaves the amount pending at either the amount or the period question.
+  Browse keeps the original description and filters. It sends budget replies
+  separately for both browsing and saving a draft. A no leaves the other
+  results visible and asks for a new budget.
 - **Direction.** A negative before a spending word in the same clause makes a
   cap. If the direction is unclear, set no minimum.
 - **Dates.** Use the source event time to get the local calendar day in the

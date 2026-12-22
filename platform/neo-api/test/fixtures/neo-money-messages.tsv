@@ -300,3 +300,6 @@ reply	ask:20000:monthly	My monthly cost is 20k
 reply	ask:500000:annual	I rent for 500k yearly
 search	10000:20000	shoes more than 10k but i no fit pay pass 20k
 search	20000:	dont show me anything below 20k
+search	30000:	No replicas, I can pay more than 30k
+search	20000:40000	I cannot pay more than 40k, above 20k
+search	20000:30000	Shoes from twenty thousand to thirty thousand naira

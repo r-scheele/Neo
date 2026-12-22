@@ -39,6 +39,8 @@ function cardsOf(payload: SearchAgentResponse): HomesGenerativeCard[] {
   return (payload.cards ?? []).map((card) => parseGenerativeCard(card)).filter((card): card is HomesGenerativeCard => !!card);
 }
 
+export type BrowseBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string };
+
 export const searchAgentApi = {
   async bootstrap(): Promise<SearchAgentResponse> {
     const payload = await request<SearchAgentResponse>("/bootstrap");
@@ -102,8 +104,8 @@ export const searchAgentApi = {
     return { ...payload, screen: screenOf(payload) };
   },
 
-  async capture(text: string, searchId?: string, expectedVersion?: number): Promise<SearchAgentResponse> {
-    const payload = await request<SearchAgentResponse>("/capture", { method: "POST", body: JSON.stringify({ text, searchId, expectedVersion }) });
+  async capture(text: string, searchId?: string, expectedVersion?: number, budgetReplies?: BrowseBudgetReplies): Promise<SearchAgentResponse> {
+    const payload = await request<SearchAgentResponse>("/capture", { method: "POST", body: JSON.stringify({ text, searchId, expectedVersion, ...budgetReplies }) });
     return { ...payload, screen: payload.screen ? screenOf(payload) : undefined, cards: cardsOf(payload) };
   },
 

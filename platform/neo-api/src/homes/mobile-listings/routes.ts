@@ -3,8 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { UploadStorage } from "../../shared/uploads";
 import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes-mobile-auth";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { formatNaira } from "../homes-costs";
-import { extractHomesFollowUpDemandCriteria, homesLocalValueClarification } from "../homes-language";
+import { extractHomesBrowseBudget, homesLocalValueClarification } from "../homes-language";
 import { findHomesRequestedListings } from "../homes-matching";
 import { homesListingDraftReviewCard, homesListingMissingFieldsCard } from "./cards";
 import {
@@ -43,51 +42,6 @@ export type HomesListingsRouteDependencies = {
   onPublished?: (input: { db: HomesMobileListingsRouteContext["db"]; tenantId: string; listingId: string; routeId?: string | null }) => Promise<void>;
 };
 
-function browseBudget(text: string, confirmation: string, answer: string, now: string) {
-  const original = extractHomesFollowUpDemandCriteria(text, now);
-  let budget = original;
-  const respond = (reply: string) => {
-    const { unresolvedBudgetMinorUnits, unconfirmedBudgetPeriod } = budget.criteria;
-    if (!reply || !unresolvedBudgetMinorUnits) return;
-    const next = extractHomesFollowUpDemandCriteria(reply, now, {
-      allowBareBudget: true,
-      pendingBudget: { minorUnits: unresolvedBudgetMinorUnits, unconfirmedPeriod: unconfirmedBudgetPeriod },
-    });
-    const { maxRentMinorUnits, maxRentPeriod, maxUpfrontMinorUnits } = next.criteria;
-    const resolved = maxRentMinorUnits || maxUpfrontMinorUnits || next.criteria.unresolvedBudgetMinorUnits === null;
-    if (resolved || next.budgetQuestion) {
-      const newPending = next.criteria.unresolvedBudgetMinorUnits;
-      budget = {
-        ...next,
-        criteria: {
-          unresolvedBudgetMinorUnits: resolved ? undefined : newPending ?? unresolvedBudgetMinorUnits,
-          unconfirmedBudgetPeriod: resolved ? undefined : newPending === undefined ? unconfirmedBudgetPeriod : next.criteria.unconfirmedBudgetPeriod,
-          maxRentMinorUnits,
-          maxRentPeriod,
-          maxUpfrontMinorUnits,
-        },
-      };
-    }
-  };
-  if (original.criteria.unconfirmedBudgetPeriod) respond(confirmation);
-  if (!budget.criteria.unconfirmedBudgetPeriod) respond(answer);
-  const { unresolvedBudgetMinorUnits, unconfirmedBudgetPeriod, maxRentMinorUnits, maxRentPeriod, maxUpfrontMinorUnits } = budget.criteria;
-  const budgetStep = unresolvedBudgetMinorUnits ? (unconfirmedBudgetPeriod ? "confirm" : "meaning") : undefined;
-  const confirmedBudget = budget !== original && (maxRentMinorUnits || maxUpfrontMinorUnits)
-    ? [maxRentMinorUnits && `rent ${formatNaira(maxRentMinorUnits)} ${maxRentPeriod === "monthly" ? "monthly" : "yearly"}`,
-      maxUpfrontMinorUnits && `Total package ${formatNaira(maxUpfrontMinorUnits)}`].filter(Boolean).join(", ")
-    : undefined;
-  return {
-    original,
-    criteria: { ...original.criteria, maxRentMinorUnits: maxRentMinorUnits ?? original.criteria.maxRentMinorUnits,
-      maxRentPeriod: maxRentPeriod ?? original.criteria.maxRentPeriod, maxUpfrontMinorUnits: maxUpfrontMinorUnits ?? original.criteria.maxUpfrontMinorUnits,
-      unresolvedBudgetMinorUnits: undefined },
-    clarification: budget.budgetQuestion ?? homesLocalValueClarification({ ...original, budgetQuestion: undefined }),
-    budgetStep,
-    confirmedBudget,
-  };
-}
-
 export function createHomesListingsRouteHandler(
   dependencies: HomesListingsRouteDependencies,
 ): HomesMobileListingsRouteHandler {
@@ -103,9 +57,9 @@ export function createHomesListingsRouteHandler(
         const confirmation = ctx.url.searchParams.get("budgetConfirmation") ?? "";
         const answer = ctx.url.searchParams.get("budgetAnswer") ?? "";
         if (confirmation.length > 600 || answer.length > 600) throw new HomesListingsError("invalid_request", "Keep your budget reply under 600 characters.", 400);
-        const browse = browseBudget(text, confirmation, answer, new Date().toISOString());
+        const browse = extractHomesBrowseBudget(text, new Date().toISOString(), { budgetConfirmation: confirmation, budgetAnswer: answer });
         const clarification = /^\W*(?:yes|no)\W*$/i.test(text) ? "Describe the whole search, for example: 2 bedroom in Yaba, budget ₦2m a year."
-          : browse.clarification;
+          : homesLocalValueClarification(browse.extraction);
         if (clarification && !browse.budgetStep) {
           ctx.sendJson(200, { listings: [], clarification });
           return true;
@@ -113,16 +67,16 @@ export function createHomesListingsRouteHandler(
         if (text.trim() && Object.keys(browse.original.criteria).length === 0) {
           const area = publicHomesAreaLabel(text.trim());
           if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);
-          browse.criteria.areaLabel = area;
+          browse.extraction.criteria.areaLabel = area;
         }
         const sort = ctx.url.searchParams.get("sort") === "rent_asc" ? "rent_asc" : "newest";
-        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: browse.criteria, sort });
+        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: { ...browse.extraction.criteria, unresolvedBudgetMinorUnits: undefined }, sort });
         const listings = [];
         for (const listingId of ids) {
           const listing = await getHomesMobilePublishedListing(ctx.db, { tenantId, listingId });
           if (listing) listings.push({ ...listing, media: [] });
         }
-        ctx.sendJson(200, { listings, clarification, budgetStep: browse.budgetStep, confirmedBudget: browse.confirmedBudget });
+        ctx.sendJson(200, { listings, clarification, budgetStep: browse.budgetStep, budgetApplied: browse.budgetApplied });
         return true;
       }
       const session = await requireListingsSession(ctx);

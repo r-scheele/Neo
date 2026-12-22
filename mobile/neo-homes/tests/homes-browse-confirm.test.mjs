@@ -9,13 +9,13 @@ const h = (type, props, ...children) => ({ type, props: props ?? {}, children })
 const find = (node, matches) => !node || typeof node !== 'object' ? undefined : matches(node) ? node : (node.children ?? []).flat(Infinity).map(child => find(child, matches)).find(Boolean);
 
 function browse(answer) {
-  const state = [], requests = [];
+  const state = [], requests = [], navigations = [];
   let cursor = 0, load;
   const useState = initial => { const index = cursor++; if (!(index in state)) state[index] = initial; return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next; }]; };
   const components = Object.fromEntries(['Alert', 'Button', 'IconButton', 'Skeleton', 'Text', 'TextField'].map(name => [name, name]));
   const modules = {
     react: { useState, useRef: value => ({ current: value }), useCallback: callback => callback },
-    'expo-router': { useFocusEffect: callback => { load = callback; }, useRouter: () => ({}) }, 'expo-status-bar': { StatusBar: 'StatusBar' },
+    'expo-router': { useFocusEffect: callback => { load = callback; }, useRouter: () => ({ push: route => navigations.push(route) }) }, 'expo-status-bar': { StatusBar: 'StatusBar' },
     'react-native': { Keyboard: { dismiss() {} }, RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View', useWindowDimensions: () => ({ fontScale: 1 }) },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) }, '@/components/ui': components,
     '@/lib/auth/local-session': { useLocalAuth: () => ({ isSignedIn: true }) }, '@/lib/homes/format': { formatNairaMinorUnits: String },
@@ -25,7 +25,8 @@ function browse(answer) {
   new Function('exports', 'require', 'h', js)(module.exports, name => modules[name], h);
   const render = () => { cursor = 0; return module.exports.default(); };
   return {
-    requests, shown: () => find(render(), node => node.type === 'Alert')?.props.message, typed: () => find(render(), node => node.type === 'TextField').props.value,
+    requests, navigations, shown: () => find(render(), node => node.type === 'Alert')?.props.message, typed: () => find(render(), node => node.type === 'TextField').props.value,
+    save: () => find(render(), node => node.type === 'Button' && node.props.title === 'Save a request and enable matching alerts').props.onPress(),
     async submit(text, budget = false) {
       const field = budget ? 'Budget reply' : 'Area, apartment type and budget';
       const button = budget ? 'Apply budget reply' : 'Search apartments';
@@ -37,11 +38,13 @@ function browse(answer) {
 }
 
 test('browse carries budget replies separately from the original description', async () => {
-  const description = 'Studio in Wuse, I earned 1.2m';
+  const description = 'Studio in Wuse; I earned 1.2m. '.padEnd(600, 'x');
   const question = 'Is ₦1,200,000 your limit?';
   const meaning = 'Is it rent per year or Total package?';
   const screen = browse(({ text, budgetConfirmation, budgetAnswer }) => {
-    if (text !== description || budgetAnswer) return { listings: [] };
+    if (text !== description) return { listings: [] };
+    if (budgetAnswer) return { listings: [], budgetApplied: true };
+    if (budgetConfirmation?.toLowerCase() === 'no') return { listings: [], clarification: 'What is your budget?', budgetStep: 'replace' };
     return budgetConfirmation
       ? { listings: [], clarification: meaning, budgetStep: 'meaning' }
       : { listings: [], clarification: question, budgetStep: 'confirm' };
@@ -55,6 +58,13 @@ test('browse carries budget replies separately from the original description', a
   assert.deepEqual(screen.requests.at(-1), { text: description, sort: 'newest', budgetConfirmation: 'Yes', budgetAnswer: 'rent ₦1,200,000 per year' });
   assert.equal(screen.typed(), description);
   assert.equal(screen.shown(), undefined);
+  screen.save();
+  assert.deepEqual(screen.navigations.at(-1), { pathname: '/homes/search-agent/create', params: { description, budgetConfirmation: 'Yes', budgetAnswer: 'rent ₦1,200,000 per year' } });
+  await screen.submit(description);
+  await screen.submit('No', true);
+  assert.equal(screen.shown(), 'What is your budget?');
+  await screen.submit('one million naira yearly', true);
+  assert.deepEqual(screen.requests.at(-1), { text: description, sort: 'newest', budgetConfirmation: 'no', budgetAnswer: 'one million naira yearly' });
   await screen.submit('Duplex in Maitama');
   assert.deepEqual(screen.requests.at(-1), { text: 'Duplex in Maitama', sort: 'newest' });
 });

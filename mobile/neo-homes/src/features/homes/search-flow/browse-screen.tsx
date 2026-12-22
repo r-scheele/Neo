@@ -10,7 +10,7 @@ import { formatNairaMinorUnits } from "@/lib/homes/format";
 
 type Listing = { id: string; apartmentType?: string; areaLabel?: string; rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; availabilityDate?: string;
   rentalCosts?: { complete: boolean; totalPackageMinorUnits?: number; charges: { feeTypeId: string; label: string; amountMinorUnits?: number; inclusion: string }[] } };
-type Results = { listings: Listing[]; clarification?: string; budgetStep?: "confirm" | "meaning"; confirmedBudget?: string };
+type Results = { listings: Listing[]; clarification?: string; budgetStep?: "confirm" | "meaning" | "replace"; budgetApplied?: boolean };
 
 type BrowseQuery = { text: string; sort: string; budgetConfirmation?: string; budgetAnswer?: string };
 
@@ -58,12 +58,14 @@ export default function BrowseScreen() {
     if (!reply || !results?.budgetStep) return;
     Keyboard.dismiss();
     setAnswer("");
-    setQuery(results.budgetStep === "confirm"
-      ? { text: query.text, sort: query.sort, budgetConfirmation: reply }
-      : { ...query, budgetAnswer: reply });
+    if (results.budgetStep === "replace") {
+      setQuery({ ...query, budgetConfirmation: "no", budgetAnswer: reply });
+    } else if (results.budgetStep === "confirm" || !query.budgetConfirmation) {
+      setQuery({ text: query.text, sort: query.sort, budgetConfirmation: reply });
+    } else {
+      setQuery({ ...query, budgetAnswer: reply });
+    }
   };
-  const withBudget = results?.confirmedBudget ? `${query.text}, ${results.confirmedBudget}` : query.text;
-  const description = withBudget.length <= 600 ? withBudget : query.text;
   return <View className="flex-1 bg-surface" style={{ paddingTop: insets.top + 8 }}><ScrollView className="flex-1" contentContainerClassName="gap-5 px-5 pb-28"
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={loading && !!results} onRefresh={load} />}>
     <StatusBar style="dark" />
@@ -95,7 +97,8 @@ export default function BrowseScreen() {
       <Button title={openId === listing.id ? "Hide costs" : "View costs"} variant="secondary" size="sm" onPress={() => setOpenId(value => value === listing.id ? undefined : listing.id)} />
       {openId === listing.id ? <View className="gap-2">{listing.rentalCosts?.charges.map((charge, index) => <Text key={`${charge.feeTypeId}:${index}`} variant="caption">{charge.label}: {charge.amountMinorUnits === undefined ? "Not confirmed" : formatNairaMinorUnits(charge.amountMinorUnits)}, {charge.inclusion === "included" ? "included in Total package" : charge.inclusion === "separate" ? "paid separately" : "inclusion not confirmed"}</Text>)}<Text variant="caption" tone="muted">Supplier-reported terms. Confirm all charges before paying. Addresses and contacts stay private.</Text></View> : null}
     </View>)}
-    <Button title="Save a request and enable matching alerts" variant="secondary" style={{ height: "auto", minHeight: 56, paddingVertical: 12 }} onPress={() => router.push(isSignedIn ? { pathname: "/homes/search-agent/create", params: { description } } : "/sign-in")} />
+    <Button title="Save a request and enable matching alerts" variant="secondary" style={{ height: "auto", minHeight: 56, paddingVertical: 12 }} onPress={() => router.push(isSignedIn ? { pathname: "/homes/search-agent/create", params: { description: query.text,
+      ...(results?.budgetApplied ? { budgetConfirmation: query.budgetConfirmation, budgetAnswer: query.budgetAnswer } : {}) } } : "/sign-in")} />
     {isSignedIn ? <View className="gap-3"><Button title="My searches" variant="secondary" size="sm" onPress={() => router.push("/homes/search-agent/searches")} /><Button title="My matches" variant="secondary" size="sm" onPress={() => router.push("/homes/search-agent/matches")} /></View> : null}
   </ScrollView></View>;
 }

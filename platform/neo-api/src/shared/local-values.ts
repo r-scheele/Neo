@@ -73,6 +73,9 @@ function writtenGroup(input: string): string {
     ? String(hundreds * 100 + tensIndex * 10 + onesIndex) : input;
 }
 
+const smallWritten = `(?:${numberWords.join("|")})`;
+const underHundred = `(?:${smallWritten}|(?:${tensWords.filter(Boolean).join("|")})(?:[- ](?:${numberWords.slice(1, 10).join("|")}))?)`;
+const writtenToken = new RegExp(String.raw`\b(?:(?:${numberWords.slice(1, 10).join("|")})\s+hundred(?:\s+(?:and\s+)?${underHundred})?|${underHundred})\s+(?:(?:thousand|millions?)(?:\s+naira)?|naira)\b`, "gi");
 const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|\.\d|(?<=\d),\d)/gi;
 const months = "january february march april may june july august september october november december".split(" ");
 const numericDate = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
@@ -81,10 +84,12 @@ const moneyLead = new RegExp(String.raw`(?<!\w)(?:(?<approx>around|about|like|ap
   + String.raw`|(?<cap>under|below|less than|up to|at most|max(?:imum)?(?: (?:rent|budget))?)|(?<floor>at least|min(?:imum)?|from)|(?<over>above|over|beyond|more than|exceed(?:ing)?|pass))`
   + String.raw`(?: (?:of|is|na))?\s*[:=–—-]?\s*$`, "i");
 export const negation = /\b(?:no|not|nothing|never|without|cannot|unable|refuse|(?:ca|wo|do|does|did|could|should|would|must|is|are|was|has|have)n['’]?t)\b/i;
+export const amountUncertainty = /\b(?:pending|unknown|negotiable|uncertain|unsure|tbc|tbd|maybe|(?:not(?:\s+yet)?|to be)\s+(?:sure|fixed|decided|confirmed|discussed)|or\s+so|(?:i|we)\s+(?:think|guess|suppose)|approximately|roughly|estimated)\b/i;
 const spending = String.raw`(?:pay|spend|go|afford|buy|exceed)(?:ing)?`;
 const wanting = new RegExp(String.raw`\b(?:${spending}|cost|get|have|want|need|take|be|do|suppose|show|send)\b`, "i");
 const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|show|send|me|us|it|even|anything)\b)*$`, "i");
-const clauseStart = /[,;.!?\n]|\b(?:but|and|abeg|please|pls)\b/i;
+const clauseStart = /[;.!?\n]|\b(?:but|and|abeg|please|pls)\b/i;
+const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "i");
 
 type Qualifier = "exact" | "cap" | "floor" | "approximate";
 
@@ -93,7 +98,17 @@ function readLead(before: string, after = "", search = false) {
   const lead = moneyLead.exec(before);
   if (!lead || (search && lead.groups!.rent)) return undefined;
   const { approx, cap, floor, over, name } = lead.groups!;
-  const clause = before.slice(0, lead.index).split(clauseStart).at(-1)!;
+  const sentence = before.slice(0, lead.index).split(clauseStart).at(-1)!;
+  const parts = sentence.split(",");
+  const nearest = parts.pop()!;
+  const refusal = parts.reverse().find((part) => {
+    const negative = negation.exec(part);
+    if (!negative || part.match(amountToken) || part.match(writtenToken)) return false;
+    const scope = part.slice(negative.index + negative[0].length);
+    return spendingVerb.test(scope) || /\b(?:think|believe|expect|suppose|reckon)\b/i.test(scope);
+  });
+  // A comma can introduce an aside inside the spending clause. Keep the governing refusal.
+  const clause = refusal ? [refusal, nearest].join(",") : nearest;
   const negative = negation.exec(clause);
   const governed = negative ? clause.slice(negative.index + negative[0].length) : "";
   const welcome = /\b(?:mind|problem|wahala|issue)\b/i.test(governed);
@@ -112,8 +127,9 @@ function readLead(before: string, after = "", search = false) {
   } else if (over) {
     const willing = new RegExp(String.raw`\b(?:can|could|will|fit|mind|(?:ready|willing|able|want|like|love|happy|prepared) to)\s+${spending}\b`, "i");
     qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || /\bif\b/i.test(clause) || /^\s*(?:is|na|be|are)\b/i.test(after)
-      || (new RegExp(String.raw`\b${spending}\b`, "i").test(clause) && !willing.test(clause)) ? "unclear" : "floor";
+      || (spendingVerb.test(clause) && !willing.test(clause)) ? "unclear" : "floor";
   }
+  if (qualifier === "floor" && amountUncertainty.test(clause)) qualifier = "unclear";
   return { qualifier, named: !!name, length: before.length - lead.index + (negated ? clause.length - negative!.index : 0) };
 }
 
@@ -126,14 +142,16 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
   const dates = [...searchable.matchAll(numericDate)].map(match => match[0]);
   if (namedDate.test(searchable)) dates.push(searchable.trim().replace(/[.!?]$/, ""));
   const text = searchable.replace(numericDate, mask).replace(namedDate, mask);
-  const found = [...text.matchAll(amountToken)].flatMap(match => {
+  const found = [...text.matchAll(amountToken), ...text.matchAll(writtenToken)].sort((a, b) => a.index - b.index).flatMap(match => {
     const token = match[0], at = match.index, end = at + token.length;
     const before = text.slice(Math.max(0, at - 80), at), after = text.slice(end);
     const lead = readLead(before, after, search);
     if (!lead && /[\w.#]$|\d,$/.test(before) && !/\d\s?[a-z]*\s+to$/i.test(before)) return [];
     const { labelled, multiplier, digits } = moneyParts(token, nigeria);
     if (isNigerianPhoneDigits(digits) || (!labelled && /m$/i.test(token) && /^\s+(?:from|away|off|apart|outside|inside|of|walk|radius|drive|square|to(?!\s+[₦#\d]))\b/i.test(after))) return [];
-    const explicit = labelled || !!multiplier;
+    // A written scale might be a count. Keep the token for ranges, but require money evidence to use it alone.
+    const written = /^[a-z]/i.test(token) && !labelled;
+    const explicit = labelled || (!!multiplier && (!written || !!lead || reply));
     if (!explicit && /^(?:19|20)\d{2}$/.test(digits)) return [];
     const size = Number(digits.replaceAll(",", "")), grouped = digits.includes(",");
     const period = localPeriod(after);
