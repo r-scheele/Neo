@@ -115,7 +115,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_task_evidence", category: "audit",
-    privacySensitiveFields: ["task_id", "id", "effect_id"],
+    privacySensitiveFields: ["task_id", "id", "effect_id", "unknown_fact_id"],
     nonSensitiveFields: ["kind", "execution_epoch", "occurred_at", "received_at", "provider_occurred_at", "wait_version", "consumed_version"],
     retention: { kind: "while_active", note: "Keep verified fact references with their task." },
     deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
@@ -846,7 +846,7 @@ export const HOMES_PARTICIPANT_ERASURE_CLASSIFICATION: readonly ParticipantErasu
   { table: "inbox_events", participantErasure: { erasedByStep: cols("conversation_key payload_json result_json error_message trace_id"), structured: cols("id provider event_type provider_event_id occurred_at provider_sequence payload_hash status next_attempt_at lease_owner lease_expires_at error_type completed_at created_at updated_at outcome tenant_id domain event_contract_version privacy_erased_at") } },
   { table: "outbox_aggregate_sequences", participantErasure: { erasedByStep: cols("aggregate_id"), structured: cols("aggregate_type") } },
   { table: "outbox_commands", participantErasure: { erasedByStep: cols("aggregate_id canonical_payload_json response_json error_message provider_reference trace_id"), structured: cols("id command_type aggregate_type action_id idempotency_key provider status next_attempt_at lease_owner lease_expires_at reconciliation_status error_type completed_at created_at updated_at tenant_id domain command_contract_version privacy_erased_at") } },
-  { table: "platform_pending_confirmations", participantErasure: { erasedByStep: cols("actor_id session_id canonical_payload_json displayed_summary result_json idempotency_key confirmation_event_id"), structured: cols("id tenant_id domain action_type action_contract_version payload_schema_version subject_type subject_id payload_digest status expires_at confirmation_digest created_at updated_at completed_at") } },
+  { table: "platform_pending_confirmations", participantErasure: { erasedByStep: cols("actor_id session_id canonical_payload_json displayed_summary result_json idempotency_key confirmation_event_id"), structured: cols("id tenant_id domain action_type action_contract_version payload_schema_version subject_type subject_id payload_digest status expires_at confirmation_digest created_at updated_at completed_at claimed_at") } },
 ];
 
 /** Columns an erasure entry leaves unclassified, classifies twice, or names but the table lacks. */

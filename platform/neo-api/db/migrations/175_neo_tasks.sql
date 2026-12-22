@@ -1,4 +1,10 @@
 -- neo:dialect=postgres
+ALTER TABLE platform_pending_confirmations ADD COLUMN claimed_at TIMESTAMPTZ;
+-- Existing rows already satisfy the narrower status constraint.
+ALTER TABLE platform_pending_confirmations DROP CONSTRAINT platform_pending_confirmations_status_check;
+ALTER TABLE platform_pending_confirmations ADD CONSTRAINT platform_pending_confirmations_status_check
+  CHECK (status IN ('awaiting_confirmation', 'executing', 'completed', 'cancelled', 'rejected', 'expired', 'invalidated')) NOT VALID;
+
 CREATE TABLE neo_task_erased_participants (
   participant_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   privacy_request_id TEXT NOT NULL
@@ -39,7 +45,7 @@ CREATE TABLE neo_tasks (
   CHECK ((actor_kind = 'system') = (actor_id IS NULL)),
   event_key TEXT NOT NULL,
   request_fingerprint TEXT CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
-  CHECK ((operation IN ('cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased')) = (request_fingerprint IS NULL)),
+  CHECK ((operation IN ('cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'prerequisite_stopped')) = (request_fingerprint IS NULL)),
   CHECK ((participant_id IS NULL) <> (tenant_id IS NULL)),
   CHECK ((origin_domain = 'workspace') = (tenant_id IS NOT NULL)),
   CHECK (tenant_id IS NULL OR origin_tenant_id = tenant_id),
@@ -101,25 +107,61 @@ CREATE INDEX idx_neo_task_dependencies_prerequisite ON neo_task_dependencies(pre
 CREATE TABLE neo_task_evidence (
   task_id TEXT NOT NULL REFERENCES neo_tasks(id) ON DELETE CASCADE,
   id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('signal', 'timer', 'human', 'completion', 'effect_unknown', 'effect_resolved', 'failure', 'compensation')),
+  kind TEXT NOT NULL CHECK (kind IN ('signal', 'timer', 'human', 'wait_timeout', 'completion', 'effect_unknown', 'effect_resolved', 'failure', 'compensation')),
   execution_epoch INTEGER NOT NULL CHECK (execution_epoch > 0),
   received_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   provider_occurred_at TIMESTAMPTZ,
   occurred_at TIMESTAMPTZ NOT NULL,
   wait_version INTEGER CHECK (wait_version > 0),
   effect_id TEXT,
+  unknown_fact_id TEXT,
   consumed_version INTEGER CHECK (consumed_version > 0),
-  CHECK ((kind IN ('signal', 'timer', 'human')) = (wait_version IS NOT NULL)),
+  CHECK ((kind IN ('signal', 'timer', 'human', 'wait_timeout')) = (wait_version IS NOT NULL)),
   CHECK ((kind IN ('effect_unknown', 'effect_resolved')) = (effect_id IS NOT NULL)),
-  PRIMARY KEY (task_id, id)
+  CHECK ((kind = 'effect_resolved') = (unknown_fact_id IS NOT NULL)),
+  PRIMARY KEY (task_id, id),
+  FOREIGN KEY (task_id, unknown_fact_id) REFERENCES neo_task_evidence(task_id, id)
 );
 
-CREATE UNIQUE INDEX idx_neo_task_effect_fact ON neo_task_evidence(task_id, effect_id, kind, execution_epoch) WHERE effect_id IS NOT NULL;
+CREATE INDEX idx_neo_task_effect_fact ON neo_task_evidence(task_id, effect_id) WHERE kind = 'effect_unknown';
+CREATE INDEX idx_neo_task_effect_resolution ON neo_task_evidence(task_id, unknown_fact_id) WHERE consumed_version IS NOT NULL;
+
+CREATE FUNCTION neo_task_fact_is_open(target TEXT, unknown_id TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT NOT EXISTS (
+    SELECT 1 FROM neo_task_evidence resolution
+    WHERE resolution.task_id = target AND resolution.unknown_fact_id = unknown_id
+      AND resolution.kind = 'effect_resolved' AND resolution.consumed_version IS NOT NULL
+  )
+$$;
 
 CREATE FUNCTION neo_task_guard_fact() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+  checked_at TIMESTAMPTZ;
 BEGIN
   IF TG_OP = 'INSERT' AND NEW.consumed_version IS NULL THEN
-    NEW.occurred_at := LEAST(NEW.received_at, NEW.provider_occurred_at);
+    IF NEW.kind = 'effect_unknown' THEN
+      -- Serialize inserts against settlement and another receipt for this graph.
+      PERFORM root.id FROM neo_tasks root JOIN (
+        WITH RECURSIVE ancestors AS (
+          SELECT id, parent_id FROM neo_tasks WHERE id = NEW.task_id
+          UNION ALL SELECT parent.id, parent.parent_id FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
+        )
+        SELECT id FROM ancestors WHERE parent_id IS NULL
+      ) ancestry ON root.id = ancestry.id FOR UPDATE OF root;
+      IF EXISTS (
+        SELECT 1 FROM neo_task_evidence fact
+        WHERE fact.task_id = NEW.task_id AND fact.effect_id = NEW.effect_id AND fact.kind = 'effect_unknown'
+          AND fact.id <> NEW.id AND neo_task_fact_is_open(fact.task_id, fact.id)
+      ) AND NOT EXISTS (SELECT 1 FROM neo_task_evidence WHERE task_id = NEW.task_id AND id = NEW.id) THEN
+        RAISE EXCEPTION 'This effect already has an open unknown fact' USING ERRCODE = '23514';
+      END IF;
+    END IF;
+    checked_at := clock_timestamp();
+    IF NEW.received_at > checked_at + INTERVAL '5 seconds' THEN
+      RAISE EXCEPTION 'Task receipt time is ahead of the database clock' USING ERRCODE = '23514';
+    END IF;
+    NEW.received_at := LEAST(NEW.received_at, checked_at);
+    NEW.occurred_at := NEW.received_at;
     RETURN NEW;
   END IF;
   IF TG_OP = 'UPDATE' AND pg_trigger_depth() > 1 AND OLD.consumed_version IS NULL
@@ -171,6 +213,8 @@ RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
     WHEN operation = 'wait' AND (current_state = 'running' OR (current_state = 'waiting_approval' AND requested_wait = current_state))
       AND requested_wait IN ('waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human') THEN requested_wait
     WHEN operation = 'continue' AND current_state IN ('waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human') THEN 'running'
+    WHEN operation = 'approval_declined' AND current_state = 'waiting_approval' THEN 'running'
+    WHEN operation = 'wait_timeout' AND current_state IN ('waiting_timer', 'waiting_signal', 'waiting_human') THEN 'running'
     WHEN operation = 'reconcile' AND current_state IN ('running', 'reconciling') THEN 'reconciling'
     WHEN operation = 'resolve' AND current_state = 'reconciling' THEN 'running'
     WHEN operation = 'pause' AND current_state <> 'paused' THEN 'paused'
@@ -179,7 +223,7 @@ RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
     WHEN operation = 'complete' AND current_state = 'running' THEN 'completed'
     WHEN operation = 'fail' AND current_state IN ('running', 'reconciling') THEN 'failed'
     WHEN operation = 'compensate' AND current_state IN ('running', 'reconciling') THEN 'compensated'
-    WHEN operation IN ('cancel', 'cascade_cancel', 'erase', 'prerequisite_erased') THEN 'cancelled'
+    WHEN operation IN ('cancel', 'cascade_cancel', 'erase', 'prerequisite_erased', 'prerequisite_stopped') THEN 'cancelled'
     WHEN operation IN ('expire', 'cascade_expire') THEN 'expired'
   END
 $$;
@@ -188,12 +232,20 @@ CREATE FUNCTION neo_task_has_unknown_effect(target TEXT) RETURNS BOOLEAN LANGUAG
   SELECT EXISTS (
     SELECT 1 FROM neo_task_evidence unresolved
     WHERE unresolved.task_id = target AND unresolved.kind = 'effect_unknown'
-      AND NOT EXISTS (
-        SELECT 1 FROM neo_task_evidence resolution
-        WHERE resolution.task_id = target AND resolution.effect_id = unresolved.effect_id
-          AND resolution.kind = 'effect_resolved' AND resolution.consumed_version IS NOT NULL
-      )
+      AND neo_task_fact_is_open(unresolved.task_id, unresolved.id)
   )
+$$;
+
+CREATE FUNCTION neo_task_subtree(target TEXT) RETURNS SETOF neo_tasks LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE subtree AS (
+    SELECT * FROM neo_tasks WHERE id = target
+    UNION ALL SELECT child.* FROM neo_tasks child JOIN subtree parent ON child.parent_id = parent.id
+  )
+  SELECT * FROM subtree
+$$;
+
+CREATE FUNCTION neo_task_subtree_has_unknown_effect(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM neo_task_subtree(target) task WHERE neo_task_has_unknown_effect(task.id))
 $$;
 
 CREATE FUNCTION neo_task_children_completed_at(target TEXT, minimum_successes INTEGER)
@@ -217,6 +269,46 @@ CREATE FUNCTION neo_task_erased_scope(target TEXT) RETURNS BOOLEAN LANGUAGE sql 
   )
 $$;
 
+CREATE FUNCTION neo_task_predecessors_available(target neo_tasks, eligibility_at TIMESTAMPTZ)
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE ancestors AS (
+    SELECT parent.* FROM neo_tasks parent WHERE parent.id = target.parent_id
+    UNION ALL SELECT parent.* FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
+  )
+  SELECT NOT EXISTS (
+    SELECT 1 FROM ancestors WHERE state NOT IN ('running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
+      OR deadline_at <= eligibility_at
+  ) AND NOT EXISTS (
+    SELECT 1 FROM neo_task_dependencies dependency JOIN neo_tasks prerequisite ON prerequisite.id = dependency.prerequisite_id
+    WHERE dependency.task_id = target.id AND prerequisite.state <> 'completed'
+  )
+$$;
+
+CREATE FUNCTION neo_task_has_completable_receipt(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM neo_task_subtree(target) task
+    JOIN neo_task_evidence fact ON fact.task_id = task.id AND fact.kind = 'completion'
+      AND fact.execution_epoch = task.execution_epoch AND fact.consumed_version IS NULL
+    JOIN users actor ON actor.id = task.initiated_by_user_id AND actor.identity_state = 'active'
+    WHERE task.state = 'running' AND task.min_successful_children IS NULL
+      AND (task.deadline_at IS NULL OR fact.received_at < task.deadline_at)
+      AND neo_task_predecessors_available(task, fact.received_at)
+      AND NOT neo_task_subtree_has_unknown_effect(task.id) AND NOT neo_task_erased_scope(task.id)
+      AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = actor.id)
+      AND ((task.tenant_id IS NULL AND canonical_participant_phone_key(actor.phone_number) = actor.phone_number) OR EXISTS (
+        SELECT 1 FROM neo_workspaces workspace JOIN neo_workspace_members member ON member.workspace_id = workspace.id
+        JOIN neo_workspace_roles role ON role.id = member.role_id AND role.workspace_id = workspace.id
+        WHERE workspace.id = task.tenant_id AND workspace.status = 'active'
+          AND member.user_id = actor.id AND member.status = 'active'
+          AND (workspace.owner_user_id = actor.id OR (role.key <> 'owner'
+            AND role.permissions_json::jsonb ? 'programme.manage' AND EXISTS (
+              SELECT 1 FROM neo_workspace_member_scopes scope
+              WHERE scope.member_id = member.id AND scope.scope_type = 'workspace' AND scope.scope_ref = workspace.id
+            )))
+      ))
+  )
+$$;
+
 CREATE FUNCTION neo_task_consume_fact(previous neo_tasks, proposed neo_tasks, required_kind TEXT)
 RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
 DECLARE
@@ -226,8 +318,12 @@ BEGIN
     RAISE EXCEPTION 'Task operation needs verified evidence' USING ERRCODE = '23514';
   END IF;
   IF required_kind IS NULL THEN RETURN proposed.event_occurred_at; END IF;
-  IF required_kind = 'approval' THEN
-    SELECT (CASE WHEN proposed.operation = 'wait' THEN approval.created_at ELSE approval.completed_at END)::timestamptz
+  IF required_kind IN ('approval', 'approval_declined') THEN
+    SELECT CASE
+      WHEN proposed.operation = 'wait' THEN approval.created_at::timestamptz
+      WHEN proposed.operation = 'approval_declined' THEN approval.updated_at::timestamptz
+      ELSE COALESCE(approval.claimed_at, approval.completed_at::timestamptz)
+    END
       INTO verified_at
     FROM platform_pending_confirmations approval
     WHERE approval.id = proposed.evidence_ref AND approval.tenant_id = previous.origin_tenant_id
@@ -236,9 +332,11 @@ BEGIN
       AND approval.canonical_payload_json::jsonb->'taskEpoch' = to_jsonb(previous.execution_epoch)
       AND CASE WHEN proposed.operation = 'wait' THEN
         approval.status = 'awaiting_confirmation' AND approval.expires_at::timestamptz > proposed.changed_at
+      WHEN proposed.operation = 'approval_declined' THEN
+        approval.id = previous.approval_id AND approval.status IN ('cancelled', 'rejected', 'expired')
       ELSE
         approval.id = previous.approval_id AND approval.status = 'completed'
-        AND approval.completed_at::timestamptz < approval.expires_at::timestamptz
+        AND (approval.claimed_at IS NOT NULL OR approval.completed_at::timestamptz < approval.expires_at::timestamptz)
         AND approval.confirmation_event_id IS NOT NULL AND approval.confirmation_digest IS NOT NULL
       END
     FOR SHARE;
@@ -246,16 +344,12 @@ BEGIN
     UPDATE neo_task_evidence fact SET consumed_version = proposed.state_version
     WHERE fact.task_id = previous.id AND fact.id = proposed.evidence_ref AND fact.kind = required_kind
       AND fact.execution_epoch = previous.execution_epoch AND fact.consumed_version IS NULL
-      AND (proposed.operation <> 'continue' OR fact.wait_version = previous.state_version)
+      AND (proposed.operation NOT IN ('continue', 'wait_timeout') OR fact.wait_version = previous.state_version)
+      AND (required_kind <> 'effect_unknown' OR neo_task_fact_is_open(fact.task_id, fact.id))
       AND (required_kind <> 'effect_resolved' OR EXISTS (
         SELECT 1 FROM neo_task_evidence unknown
-        WHERE unknown.task_id = fact.task_id AND unknown.effect_id = fact.effect_id
-          AND unknown.kind = 'effect_unknown' AND unknown.consumed_version IS NOT NULL
-      ))
-      AND (required_kind NOT IN ('effect_resolved', 'effect_unknown') OR NOT EXISTS (
-        SELECT 1 FROM neo_task_evidence settled
-        WHERE settled.task_id = fact.task_id AND settled.effect_id = fact.effect_id
-          AND settled.kind = 'effect_resolved' AND settled.consumed_version IS NOT NULL
+        WHERE unknown.task_id = fact.task_id AND unknown.id = fact.unknown_fact_id AND unknown.effect_id = fact.effect_id
+          AND unknown.kind = 'effect_unknown' AND neo_task_fact_is_open(unknown.task_id, unknown.id)
       ))
     RETURNING fact.occurred_at INTO verified_at;
   END IF;
@@ -267,6 +361,8 @@ $$;
 CREATE FUNCTION neo_task_guard() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
   task_parent neo_tasks;
+  ancestor_count INTEGER;
+  blocked_ancestor BOOLEAN;
   expected_prior TEXT;
   expected_state TEXT;
   eligibility_at TIMESTAMPTZ;
@@ -302,14 +398,17 @@ BEGIN
           OR (task_parent.deadline_at IS NOT NULL AND task_parent.deadline_at <= NEW.changed_at) THEN
         RAISE EXCEPTION 'Parent is unavailable for attachment' USING ERRCODE = '23514';
       END IF;
-      IF EXISTS (
-        WITH RECURSIVE ancestors AS (
-          SELECT parent.* FROM neo_tasks parent WHERE parent.id = task_parent.parent_id
-          UNION ALL SELECT parent.* FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
-        )
-        SELECT 1 FROM ancestors WHERE state NOT IN ('created', 'running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
-          OR deadline_at <= NEW.changed_at
-      ) THEN
+      WITH RECURSIVE ancestors AS (
+        SELECT task_parent.*
+        UNION ALL SELECT parent.* FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
+      )
+      SELECT count(*), bool_or(state NOT IN ('created', 'running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
+        OR deadline_at <= NEW.changed_at)
+      INTO ancestor_count, blocked_ancestor FROM ancestors;
+      IF ancestor_count >= 20 THEN
+        RAISE EXCEPTION 'Task nesting may contain at most 20 levels' USING ERRCODE = '23514', CONSTRAINT = 'neo_task_depth_limit';
+      END IF;
+      IF blocked_ancestor THEN
         RAISE EXCEPTION 'An ancestor is unavailable for attachment' USING ERRCODE = '23514';
       END IF;
     END IF;
@@ -345,8 +444,8 @@ BEGIN
      OR (NEW.operation = 'edit' AND NEW.wait_reason IS DISTINCT FROM OLD.wait_reason)
      OR (NEW.operation = 'expire' AND (OLD.deadline_at IS NULL OR OLD.deadline_at > NEW.changed_at))
      OR (NEW.operation = 'edit' AND NEW.deadline_at IS DISTINCT FROM OLD.deadline_at AND NEW.deadline_at <= NEW.changed_at)
-     OR (NEW.operation NOT IN ('cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased') AND
-       ((NEW.operation IN ('start', 'wait', 'continue', 'reconcile', 'resolve', 'complete', 'fail', 'compensate', 'expire')) <> (NEW.actor_kind = 'system')))
+     OR (NEW.operation NOT IN ('cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'prerequisite_stopped') AND
+       ((NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'wait_timeout', 'reconcile', 'resolve', 'complete', 'fail', 'compensate', 'expire')) <> (NEW.actor_kind = 'system')))
      OR (NEW.operation IN ('cascade_cancel', 'cascade_expire') AND pg_trigger_depth() < 2)
      OR (NEW.operation = 'erase' AND NOT (
        EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = NEW.participant_id)
@@ -359,7 +458,9 @@ BEGIN
          SELECT 1 FROM neo_task_dependencies WHERE task_id = OLD.id AND neo_task_erased_scope(prerequisite_id)
        )
      ))
-     OR (NEW.reason_code = 'prerequisite_unsatisfied' AND NEW.operation <> 'prerequisite_erased' AND (
+     OR (NEW.operation = 'prerequisite_stopped' AND (pg_trigger_depth() < 2 OR NEW.actor_kind <> 'system'
+       OR NEW.reason_code IS DISTINCT FROM 'prerequisite_unsatisfied'))
+     OR (NEW.reason_code = 'prerequisite_unsatisfied' AND NEW.operation NOT IN ('prerequisite_erased', 'prerequisite_stopped') AND (
        NEW.operation <> 'cancel' OR NOT EXISTS (
          SELECT 1 FROM neo_task_dependencies dependency JOIN neo_tasks prerequisite ON prerequisite.id = dependency.prerequisite_id
          WHERE dependency.task_id = NEW.id AND neo_task_terminal(prerequisite.state) AND prerequisite.state <> 'completed'
@@ -374,6 +475,8 @@ BEGIN
     WHEN 'continue' THEN CASE OLD.state
       WHEN 'waiting_timer' THEN 'timer' WHEN 'waiting_signal' THEN 'signal'
       WHEN 'waiting_human' THEN 'human' WHEN 'waiting_approval' THEN 'approval' END
+    WHEN 'approval_declined' THEN 'approval_declined'
+    WHEN 'wait_timeout' THEN 'wait_timeout'
     WHEN 'reconcile' THEN 'effect_unknown'
     WHEN 'resolve' THEN 'effect_resolved'
     WHEN 'fail' THEN 'failure'
@@ -383,13 +486,17 @@ BEGIN
   NEW.event_occurred_at := neo_task_consume_fact(OLD, NEW, required_kind);
   IF NEW.operation IN ('start', 'wait', 'continue', 'complete', 'fail', 'compensate', 'resume', 'edit')
     AND required_kind IS NULL THEN NEW.event_occurred_at := NEW.changed_at; END IF;
+  IF NEW.operation = 'expire' AND neo_task_has_completable_receipt(OLD.id) THEN
+    RAISE EXCEPTION 'A timely completion receipt must be settled before expiry' USING ERRCODE = '23514';
+  END IF;
   IF NEW.operation IN ('expire', 'complete') AND OLD.min_successful_children IS NOT NULL THEN
     children_completed_at := neo_task_children_completed_at(OLD.id, OLD.min_successful_children);
     IF NEW.operation = 'complete' AND children_completed_at IS NULL THEN
       RAISE EXCEPTION 'Task completion condition is not met' USING ERRCODE = '23514';
     END IF;
     deadline_completion := NEW.operation = 'expire' AND children_completed_at < OLD.deadline_at
-      AND NOT neo_task_has_unknown_effect(OLD.id);
+      AND NOT neo_task_subtree_has_unknown_effect(OLD.id)
+      AND neo_task_predecessors_available(OLD, children_completed_at);
     IF deadline_completion THEN
       NEW.state := 'completed';
       NEW.operation := 'complete';
@@ -404,33 +511,22 @@ BEGIN
     IF NEW.operation IN ('resolve', 'resume') THEN NEW.state := 'reconciling';
     ELSE RAISE EXCEPTION 'Task has an unresolved effect' USING ERRCODE = '23514'; END IF;
   END IF;
-  IF NEW.operation = 'complete' AND neo_task_has_unknown_effect(OLD.id) THEN
+  IF NEW.operation IN ('complete', 'compensate') AND neo_task_subtree_has_unknown_effect(OLD.id) THEN
     RAISE EXCEPTION 'Task has an unresolved effect' USING ERRCODE = '23514';
   END IF;
 
-  eligibility_at := CASE WHEN NEW.operation IN ('continue', 'complete', 'fail', 'compensate')
+  eligibility_at := CASE WHEN NEW.operation IN ('continue', 'approval_declined', 'wait_timeout', 'complete', 'fail', 'compensate')
     THEN NEW.event_occurred_at ELSE NEW.changed_at END;
-  IF NEW.operation NOT IN ('cancel', 'expire', 'cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'reconcile', 'resolve')
+  IF NEW.operation NOT IN ('cancel', 'expire', 'cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'prerequisite_stopped', 'reconcile', 'resolve')
     AND OLD.deadline_at <= eligibility_at THEN
     RAISE EXCEPTION 'Task deadline has passed' USING ERRCODE = '23514';
   END IF;
   NEW.approval_id := CASE WHEN NEW.operation = 'wait' AND required_kind = 'approval' THEN NEW.evidence_ref
     WHEN NEW.operation = 'edit' THEN OLD.approval_id END;
-  IF NOT COALESCE(deadline_completion, FALSE) AND (NEW.operation IN ('start', 'wait', 'continue', 'complete', 'fail', 'compensate')
-    OR (NEW.operation = 'resume' AND NEW.state = 'running')) THEN
-    IF EXISTS (
-      WITH RECURSIVE ancestors AS (
-        SELECT parent.* FROM neo_tasks parent WHERE parent.id = NEW.parent_id
-        UNION ALL SELECT parent.* FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
-      )
-      SELECT 1 FROM ancestors WHERE state NOT IN ('running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
-        OR deadline_at <= eligibility_at
-    ) OR EXISTS (
-      SELECT 1 FROM neo_task_dependencies dependency JOIN neo_tasks prerequisite ON prerequisite.id = dependency.prerequisite_id
-      WHERE dependency.task_id = NEW.id AND prerequisite.state <> 'completed'
-    ) THEN
-      RAISE EXCEPTION 'Task predecessors are unavailable' USING ERRCODE = '23514';
-    END IF;
+  IF (NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'wait_timeout', 'complete', 'fail', 'compensate')
+    OR (NEW.operation = 'resume' AND NEW.state = 'running'))
+    AND NOT neo_task_predecessors_available(OLD, eligibility_at) THEN
+    RAISE EXCEPTION 'Task predecessors are unavailable' USING ERRCODE = '23514';
   END IF;
   IF NEW.operation = 'edit' AND OLD.min_successful_children IS NOT NULL AND NEW.min_successful_children IS NULL
     AND EXISTS (SELECT 1 FROM neo_tasks WHERE parent_id = NEW.id) THEN
@@ -461,6 +557,22 @@ BEGIN
       event_occurred_at = CASE WHEN NEW.state = 'expired' THEN COALESCE(LEAST(deadline_at, NEW.event_occurred_at), NEW.event_occurred_at) ELSE NEW.event_occurred_at END, reason_code = 'ancestor_stopped', event_key = 'cascade:' || NEW.id || ':' || NEW.state_version, request_fingerprint = NULL
     WHERE parent_id = NEW.id AND owner_key = NEW.owner_key AND NOT neo_task_terminal(state);
   END IF;
+  IF NEW.state IN ('cancelled', 'expired', 'failed', 'compensated')
+    AND NEW.operation NOT IN ('cascade_cancel', 'cascade_expire', 'prerequisite_stopped') THEN
+    -- Siblings are updated in one statement. Each can still stop its own children.
+    WITH RECURSIVE blocked AS (
+      SELECT task_id FROM neo_task_dependencies WHERE prerequisite_id = NEW.id
+      UNION SELECT dependency.task_id FROM neo_task_dependencies dependency
+        JOIN blocked ON blocked.task_id = dependency.prerequisite_id
+    )
+    UPDATE neo_tasks task SET state = 'cancelled', operation = 'prerequisite_stopped',
+      state_version = task.state_version + 1, paused_from = NULL, wait_reason = NULL, approval_id = NULL,
+      evidence_kind = NULL, evidence_ref = NULL, actor_kind = 'system', actor_id = NULL,
+      changed_at = GREATEST(task.changed_at, NEW.changed_at), event_occurred_at = NEW.event_occurred_at,
+      reason_code = 'prerequisite_unsatisfied', event_key = 'prerequisite:' || NEW.id || ':' || NEW.state_version,
+      request_fingerprint = NULL
+    WHERE task.id IN (SELECT task_id FROM blocked) AND NOT neo_task_terminal(task.state);
+  END IF;
   RETURN NULL;
 END
 $$;
@@ -487,8 +599,10 @@ BEGIN
     SELECT 1 FROM neo_tasks child JOIN neo_tasks earlier ON earlier.id = NEW.prerequisite_id
     JOIN neo_tasks parent ON parent.id = NEW.parent_id
     WHERE child.id = NEW.task_id AND child.ordinal > earlier.ordinal
+      AND (earlier.state = 'completed' OR NOT neo_task_terminal(earlier.state))
       AND child.state = 'created' AND child.state_version = 1
       AND parent.state IN ('created', 'running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
+    FOR SHARE OF earlier
   ) THEN RETURN NEW; END IF;
   IF TG_OP = 'DELETE' AND (
     NOT EXISTS (SELECT 1 FROM neo_tasks WHERE id = OLD.task_id)

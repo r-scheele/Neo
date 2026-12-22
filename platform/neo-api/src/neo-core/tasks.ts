@@ -32,13 +32,15 @@ type CustomerAction =
   | { operation: "cancel"; reason?: "prerequisite_unsatisfied" }
   | { operation: "edit"; details: TaskDetails };
 type TaskEvidence = {
-  kind: "signal" | "timer" | "human" | "completion" | "effect_unknown" | "effect_resolved" | "failure" | "compensation" | "approval";
+  kind: "signal" | "timer" | "human" | "completion" | "effect_unknown" | "effect_resolved" | "failure" | "compensation" | "approval" | "approval_declined" | "wait_timeout";
   id: string;
 };
 type AdapterAction =
   | { operation: "start" | "expire" }
   | { operation: "wait"; reason: WaitReason; evidence?: TaskEvidence }
   | { operation: "continue" | "reconcile" | "resolve" | "fail" | "compensate"; evidence: TaskEvidence }
+  | { operation: "approval_declined"; evidence: TaskEvidence & { kind: "approval_declined" } }
+  | { operation: "wait_timeout"; evidence: TaskEvidence & { kind: "wait_timeout" } }
   | { operation: "complete"; evidence?: TaskEvidence };
 
 type Owner = {
@@ -147,8 +149,9 @@ async function withOwner<T>(
 function mapTaskError(error: unknown): never {
   const code = (error as { code?: string }).code;
   if (code === "23514" || code === "23503") {
-    console.warn("Neo task constraint refused", { code, detail: (error as Error).message });
-    throw new NeoTaskError("invalid", "Task operation is not allowed.");
+    const detail = (error as Error).message;
+    console.warn("Neo task constraint refused", { code, detail });
+    throw new NeoTaskError("invalid", detail === "Task nesting may contain at most 20 levels" ? detail : "Task operation is not allowed.");
   }
   throw error;
 }
@@ -273,6 +276,9 @@ export function getNeoTask(db: AppDatabase, actor: NeoTaskActor, taskId: string)
       id: row.id, purpose: row.purpose, state: row.state, version: row.state_version, epoch: row.execution_epoch,
       parentId: row.parent_id, goalId: row.goal_id,
       ancestorEpochs: await ancestorEpochs(transaction, row),
+      hasUnresolvedEffect: (await transaction.queryOne<{ present: boolean }>(
+        "SELECT neo_task_subtree_has_unknown_effect($1) AS present", [row.id],
+      ))!.present,
       deadlineAt: row.deadline_at && new Date(row.deadline_at).toISOString(),
       waitReason: row.wait_reason, evidenceRef: row.evidence_ref,
       definition: {
@@ -320,14 +326,31 @@ export async function transitionNeoTask(db: AppDatabase, actor: NeoTaskActor, in
 export async function settleNeoTask(db: AppDatabase, input: TransitionRequest & {
   action: AdapterAction;
 }, now = new Date().toISOString()) {
-  if (!["start", "wait", "continue", "reconcile", "resolve", "complete", "fail", "compensate", "expire"].includes(input.action.operation)) {
+  if (!["start", "wait", "continue", "approval_declined", "wait_timeout", "reconcile", "resolve", "complete", "fail", "compensate", "expire"].includes(input.action.operation)) {
     invalid("Invalid worker task operation.");
   }
   const task = await db.queryOne<TaskRow>("SELECT * FROM neo_tasks WHERE id = $1", [reference(input.taskId)]);
   if (!task) throw new NeoTaskError("not_found", "Task not found.");
   const settle = (transaction: AppDatabase, owner: Owner) => applyTaskTransition(transaction, owner, input, timestamp(now), true);
   if (task.tenant_id) {
-    return await withOwner(db, { kind: "workspace", workspaceId: task.tenant_id, actorUserId: task.initiated_by_user_id }, true, settle);
+    const workspaceId = task.tenant_id;
+    if (!["expire", "reconcile", "resolve"].includes(input.action.operation)) {
+      return await withOwner(db, { kind: "workspace", workspaceId, actorUserId: task.initiated_by_user_id }, true, settle);
+    }
+    try {
+      return await db.transaction(async (transaction) => {
+        const workspace = await transaction.queryOne(
+          "SELECT id FROM neo_workspaces WHERE id = $1 AND status = 'active' FOR SHARE", [workspaceId],
+        );
+        if (!workspace) throw new NeoTaskError("forbidden", "Task access denied.");
+        return await settle(transaction, {
+          ownerKey: `workspace:${workspaceId}`, actorKind: "workspace_member", actorId: task.initiated_by_user_id,
+          workspaceId, originTenantId: workspaceId, originDomain: "workspace",
+        });
+      });
+    } catch (error) {
+      return mapTaskError(error);
+    }
   }
   const participantId = task.participant_id;
   if (!participantId) throw new NeoTaskError("forbidden", "Task access denied.");

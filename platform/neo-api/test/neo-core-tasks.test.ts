@@ -14,6 +14,7 @@ import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase 
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { createPlatformLifecycleRecorder } from "../src/shared/platform/domain-observability";
+import { claimDomainConfirmation, completeDomainConfirmation, createDomainConfirmation } from "../src/shared/platform/domain-confirmation";
 import { applyPrivacyLegalHold, createPrivacyDeletionRequest, releasePrivacyLegalHold, reviewPrivacyRequest } from "../src/shared/privacy";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 
@@ -48,15 +49,19 @@ type FactKind = NonNullable<Extract<AdapterAction, { evidence?: unknown }>["evid
 
 async function fact(
   db: AppDatabase, taskId: string, kind: FactKind, at = now, id: string = randomUUID(),
-  options: { receivedAt?: string; effectId?: string; epoch?: number; waitVersion?: number } = {},
+  options: { receivedAt?: string; effectId?: string; epoch?: number; waitVersion?: number; unknownId?: string } = {},
 ) {
   await db.execute(
-    `INSERT INTO neo_task_evidence (task_id, id, kind, execution_epoch, received_at, provider_occurred_at, wait_version, effect_id)
+    `INSERT INTO neo_task_evidence (task_id, id, kind, execution_epoch, received_at, provider_occurred_at, wait_version, effect_id, unknown_fact_id)
      SELECT id, $2, $3, COALESCE($6, execution_epoch), $4, $5,
-       CASE WHEN $3 IN ('signal', 'timer', 'human') THEN COALESCE($7, state_version) END,
-       CASE WHEN $3 IN ('effect_unknown', 'effect_resolved') THEN $8 END
-     FROM neo_tasks WHERE id = $1`,
-    [taskId, id, kind, options.receivedAt ?? at, at, options.epoch ?? null, options.waitVersion ?? null, options.effectId ?? "synthetic-effect"],
+       CASE WHEN $3 IN ('signal', 'timer', 'human', 'wait_timeout') THEN COALESCE($7, state_version) END,
+       CASE WHEN $3 IN ('effect_unknown', 'effect_resolved') THEN $8 END,
+       CASE WHEN $3 = 'effect_resolved' THEN COALESCE($9, (
+         SELECT fact.id FROM neo_task_evidence fact WHERE fact.task_id = $1 AND fact.effect_id = $8 AND fact.kind = 'effect_unknown'
+           AND neo_task_fact_is_open(fact.task_id, fact.id)
+       )) END
+     FROM neo_tasks WHERE id = $1 ON CONFLICT (task_id, id) DO NOTHING`,
+    [taskId, id, kind, options.receivedAt ?? at, at, options.epoch ?? null, options.waitVersion ?? null, options.effectId ?? "synthetic-effect", options.unknownId ?? null],
   );
   return { kind, id };
 }
@@ -146,7 +151,8 @@ test("verified owners create once and graph links stay inside their owner and si
       const blocked = await createNeoTask(db, owner, { ...leaf, requestId: "blocked", parentId: first.id, prerequisites: [blockedBy.id] }, now);
       await assert.rejects(change(db, blocked, { operation: "cancel", reason: "prerequisite_unsatisfied" }), { code: "invalid" });
       await change(db, blockedBy, { operation: "cancel" });
-      await change(db, blocked, { operation: "cancel", reason: "prerequisite_unsatisfied" });
+      assert.equal((await getNeoTask(db, owner, blocked.id)).state, "cancelled");
+      assert.equal((await getNeoTaskHistory(db, owner, blocked.id))[0].reasonCode, "prerequisite_unsatisfied");
     } finally {
       await peer.close();
     }
@@ -382,6 +388,31 @@ test("Homes-only erasure removes a Homes-origin tree, including children attache
       ...leaf, parentId: untouched.id, prerequisites: [homesChild.id], requestId: "commerce-dependent",
     }, now);
     const commerceGrandchild = await createNeoTask(db, owner, { ...leaf, parentId: homesChild.id, requestId: "commerce-grandchild" }, now);
+    const tail = await createNeoTask(db, owner, {
+      ...leaf, parentId: untouched.id, prerequisites: [dependent.id], requestId: "dependent-tail",
+    }, now);
+    const otherHomes = (await resolveCanonicalParticipant(db, participant(other.context.phoneNumber, "homes").context))!;
+    await assert.rejects(db.execute(
+      `INSERT INTO neo_tasks (id, participant_id, purpose, state, state_version, changed_at, event_occurred_at,
+         operation, actor_kind, actor_id, event_key, request_fingerprint, origin_tenant_id, origin_domain,
+         origin_homes_participant_id, initiated_by_user_id)
+       SELECT 'synthetic-wrong-homes-origin', participant_id, purpose, state, state_version, changed_at, event_occurred_at,
+         operation, actor_kind, actor_id, 'synthetic-wrong-origin', request_fingerprint, origin_tenant_id, origin_domain,
+         $2, initiated_by_user_id FROM neo_tasks WHERE id = $1`, [homesChild.id, otherHomes.participantId],
+    ), /Homes origin is unavailable/, "SQL refuses a Homes origin owned by somebody else");
+    await change(db, untouched, { operation: "start" });
+    const runningHomes = await change(db, homesChild, { operation: "start" });
+    const runningGrandchild = await change(db, commerceGrandchild, { operation: "start" });
+    await change(db, runningGrandchild, { operation: "complete", evidence: await fact(db, commerceGrandchild.id, "completion") });
+    await change(db, runningHomes, { operation: "complete" });
+    await change(db, dependent, { operation: "start" });
+    const admin = await createUser(db, { phoneNumber: "+2348019600005", roles: ["ops_admin"] });
+    const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
+    await applyPrivacyLegalHold(db, {
+      requestId: request.id, category: "conversation_records", scopeReference: `neo-tasks:${canonical.userId}`,
+      legalBasis: "Synthetic legal obligation", notes: "Synthetic expired hold",
+      actor: { actorType: "admin", actorId: admin.id }, now: "2026-12-22T08:00:00.000Z", expiresAt: now,
+    });
     const authority = await homesErasureAuthority(db, "neo-homes", canonical.participantId);
     await deleteHomesParticipantData(db, {
       tenantId: "neo-homes", participantId: canonical.participantId, actorId: `participant:${canonical.participantId}`,
@@ -393,10 +424,11 @@ test("Homes-only erasure removes a Homes-origin tree, including children attache
     assert.deepEqual(await db.query("SELECT id FROM neo_tasks WHERE id = ANY($1)", [[homesChild.id, commerceGrandchild.id]]), [],
       "Homes children and their Commerce descendants must be physically deleted");
     const stopped = await getNeoTask(db, owner, dependent.id);
-    assert.equal(stopped.state, "cancelled");
+    assert.equal(stopped.state, "cancelled", "a completed prerequisite is cancelled downstream when its evidence is erased");
+    assert.equal((await getNeoTask(db, owner, tail.id)).state, "cancelled");
     assert.equal((await getNeoTaskHistory(db, owner, dependent.id))[0].reasonCode, "prerequisite_unsatisfied");
     await assert.rejects(getNeoTask(db, owner, commerceGrandchild.id), { code: "not_found" });
-    assert.equal((await getNeoTask(db, owner, untouched.id)).state, "created");
+    assert.equal((await getNeoTask(db, owner, untouched.id)).state, "running");
   });
 });
 
@@ -455,7 +487,7 @@ test("adapter settlement obeys verified receipt times, scoped approvals and paus
     current = await change(db, current, { operation: "continue", evidence: approval }, "verified-approval", beforeDeadline);
     current = await change(db, current, { operation: "wait", reason: "vendor" }, "vendor-wait", beforeDeadline);
     const exactly = await fact(db, child.id, "signal", deadlineAt);
-    const late = await fact(db, child.id, "signal", afterDeadline);
+    const late = await fact(db, child.id, "signal", beforeDeadline, randomUUID(), { receivedAt: afterDeadline });
     for (const evidence of [exactly, late]) {
       await assert.rejects(change(db, current, { operation: "continue", evidence }, randomUUID(), afterDeadline), { code: "invalid" });
     }
@@ -576,6 +608,9 @@ test("a Homes-origin hold preserves the stopped subtree and an account erase can
     const dependent = await createNeoTask(db, owner, {
       ...leaf, parentId: outer.id, prerequisites: [root.id], requestId: "held-prerequisite-dependent",
     }, now);
+    const tail = await createNeoTask(db, owner, {
+      ...leaf, parentId: outer.id, prerequisites: [dependent.id], requestId: "held-dependent-tail",
+    }, now);
     const child = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "held-commerce-child" }, now);
     const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
     const hold = await applyPrivacyLegalHold(db, {
@@ -590,6 +625,7 @@ test("a Homes-origin hold preserves the stopped subtree and an account erase can
     assert.equal((await db.queryOne<{ state: string }>("SELECT state FROM neo_tasks WHERE id = $1", [child.id]))?.state, "cancelled", "Homes task under hold must remain stopped");
     await assert.rejects(getNeoTask(db, owner, child.id), { code: "not_found" });
     assert.equal((await db.queryOne<{ state: string }>("SELECT state FROM neo_tasks WHERE id = $1", [dependent.id]))?.state, "cancelled");
+    assert.equal((await getNeoTask(db, owner, tail.id)).state, "cancelled");
     await assert.rejects(reviewPrivacyRequest(db, {
       actor, requestId: request.id, status: "rejected", notes: "Synthetic rejection", now,
     }), /Erasure has already started/);
@@ -667,11 +703,15 @@ test("facts are immutable and single use, and only answer their own wait or effe
       `UPDATE neo_tasks SET operation = 'resolve', state = 'running', state_version = state_version + 1,
         event_key = 'forged-resolution', evidence_kind = 'effect_resolved', evidence_ref = 'unverified' WHERE id = $1`, [task.id],
     ), { code: "23514" }, "database must reject a resolution without a verified fact");
-    const unmatched = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-other" });
+    const unmatched = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-other", unknownId: unknownA.id });
     await assert.rejects(change(db, active, { operation: "resolve", evidence: unmatched }), { code: "invalid" });
     const resolvedA = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-a" });
     active = await change(db, active, { operation: "resolve", evidence: resolvedA });
     assert.equal(active.state, "reconciling");
+    const retriedA = await fact(db, task.id, "effect_unknown", now, randomUUID(), { effectId: "effect-a" });
+    assert.deepEqual(await fact(db, task.id, "effect_unknown", now, retriedA.id, { effectId: "effect-a" }), retriedA);
+    await assert.rejects(fact(db, task.id, "effect_unknown", now, randomUUID(), { effectId: "effect-a" }), /already has an open unknown/);
+    active = await change(db, active, { operation: "reconcile", evidence: retriedA });
     await assert.rejects(change(db, active, { operation: "resolve", evidence: resolvedA }), { code: "invalid" });
     const oldResolution = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-b" });
     const paused = await change(db, active, { operation: "pause" });
@@ -679,7 +719,15 @@ test("facts are immutable and single use, and only answer their own wait or effe
     assert.equal(active.state, "reconciling");
     await assert.rejects(change(db, active, { operation: "resolve", evidence: oldResolution }), { code: "invalid" });
     const resolvedB = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-b" });
-    assert.equal((await change(db, active, { operation: "resolve", evidence: resolvedB })).state, "running");
+    active = await change(db, active, { operation: "resolve", evidence: resolvedB });
+    assert.equal(active.state, "reconciling", "a resolved effect can become unknown again");
+    const resolvedRetry = await fact(db, task.id, "effect_resolved", now, randomUUID(), { effectId: "effect-a", unknownId: retriedA.id });
+    const backToRunning = await change(db, active, { operation: "resolve", evidence: resolvedRetry });
+    assert.equal(backToRunning.state, "running");
+    await fact(db, task.id, "effect_unknown", now, randomUUID(), { effectId: "effect-a" });
+    const completion = await fact(db, task.id, "completion");
+    await assert.rejects(change(db, backToRunning, { operation: "complete", evidence: completion }), { code: "invalid" },
+      "completion refuses an effect that becomes unknown in a later epoch");
   });
 });
 
@@ -790,7 +838,15 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
       notes: "Synthetic rejection after a previous hold was released", now,
     }), /Erasure has already started/, "a previous hold must prevent rejection after release");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM privacy_requests WHERE id = $1", [request.id]))?.status, "fulfilment_blocked");
-    await createNeoTask(db, participant("+2348019600006"), { ...leaf, requestId: "rollback-private-content" }, now);
+    const retainedOwner = participant("+2348019600006");
+    const retained = await createNeoTask(db, retainedOwner, { ...leaf, requestId: "rollback-private-content" }, now);
+    for (let repeat = 0; repeat < 2; repeat++) {
+      await runMigrations(db);
+      assert.equal((await getNeoTask(db, retainedOwner, retained.id)).version, 1);
+      assert.equal((await db.queryOne<{ count: number }>(
+        "SELECT count(*) FROM schema_migrations WHERE id = '175_neo_tasks.sql'",
+      ))?.count, 1);
+    }
     await db.transaction(async (tx) => {
       await tx.execute("TRUNCATE TABLE neo_task_evidence, neo_task_events, neo_task_dependencies, neo_tasks");
     });
@@ -800,4 +856,244 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
     await db.close();
     await rm(previous, { recursive: true, force: true });
   }
+});
+
+test("prerequisite failure stops a long sibling chain and a task tree is limited to 20 levels", async () => {
+  await withDb(async (db) => {
+    const root = await createNeoTask(db, owner, { ...parent, requestId: "chain-root" }, now);
+    const first = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "chain-first" }, now);
+    await db.execute(
+      `INSERT INTO neo_tasks (id, participant_id, parent_id, purpose, state, state_version, changed_at, event_occurred_at,
+          operation, actor_kind, actor_id, event_key, request_fingerprint, origin_tenant_id, origin_domain, initiated_by_user_id)
+       SELECT 'chain-' || n, participant_id, $1, 'Synthetic chain', 'created', 1, $2, $2,
+          'create', 'participant', initiated_by_user_id, 'chain-create:' || n, repeat('0', 64), origin_tenant_id, origin_domain, initiated_by_user_id
+       FROM neo_tasks CROSS JOIN generate_series(1, 700) n WHERE id = $3 ORDER BY n`, [root.id, now, first.id],
+    );
+    await db.execute(
+      `INSERT INTO neo_task_dependencies (owner_key, parent_id, task_id, prerequisite_id)
+       SELECT owner_key, $1, 'chain-' || n, CASE WHEN n = 1 THEN $2 ELSE 'chain-' || (n - 1) END
+       FROM neo_tasks CROSS JOIN generate_series(1, 700) n WHERE id = $2`, [root.id, first.id],
+    );
+    await change(db, root, { operation: "start" });
+    const running = await change(db, first, { operation: "start" });
+    await change(db, running, { operation: "fail", evidence: await fact(db, first.id, "failure") });
+    assert.equal((await db.queryOne<{ count: number }>(
+      "SELECT count(*) FROM neo_tasks WHERE parent_id = $1 AND state = 'cancelled' AND reason_code = 'prerequisite_unsatisfied'", [root.id],
+    ))?.count, 700);
+    await assert.rejects(createNeoTask(db, owner, {
+      ...leaf, parentId: root.id, prerequisites: [first.id], requestId: "already-failed",
+    }, now), { code: "invalid" });
+
+    const deep = await createNeoTask(db, owner, { ...parent, requestId: "depth-1" }, now);
+    let parentId = deep.id;
+    for (let depth = 2; depth <= 20; depth++) {
+      parentId = (await createNeoTask(db, owner, { ...parent, parentId, requestId: `depth-${depth}` }, now)).id;
+    }
+    await assert.rejects(createNeoTask(db, owner, { ...leaf, parentId, requestId: "depth-21" }, now),
+      { code: "invalid", message: "Task nesting may contain at most 20 levels" });
+    await change(db, deep, { operation: "cancel" });
+    assert.equal((await getNeoTask(db, owner, parentId)).state, "cancelled");
+  });
+});
+
+test("approval claims and two typed unsuccessful wait outcomes use their persisted proof", async () => {
+  await withDb(async (db) => {
+    const actor = (await resolveCanonicalParticipant(db, owner.context))!;
+    const task = await createNeoTask(db, owner, { ...leaf, deadlineAt, requestId: "wait-outcomes" }, now);
+    let running = await change(db, task, { operation: "start" });
+    const registration = {
+      schemaVersion: "neo-domain-confirmation-registration-v1",
+      domain: "neo-task",
+      actionContractVersion: "synthetic-action-v1",
+      codecs: { payment: { payloadSchemaVersion: "synthetic-payment-v1", validate: (_payload: { taskEpoch: number }) => {} } },
+    } as const;
+    const binding = { tenantId: "neo", actorId: actor.userId, subjectId: task.id, sessionId: `neo-task:${task.id}` };
+    const makeApproval = (expiresAt: string) => createDomainConfirmation(db, registration, {
+      ...binding, actionType: "payment", subjectType: "neo_task", payload: { taskEpoch: 1 },
+      displayedSummary: "Synthetic approval", expiresAt, idempotencyKey: randomUUID(), now,
+    });
+    const expired = await makeApproval(now);
+    await assert.rejects(change(db, running, { operation: "wait", reason: "payment",
+      evidence: { kind: "approval", id: expired.confirmation.id } }), { code: "invalid" }, "expired approval cannot open a wait");
+    const timely = await makeApproval("2026-12-22T11:00:00.000Z");
+    const approval = { kind: "approval", id: timely.confirmation.id } as const;
+    let waiting = await change(db, running, { operation: "wait", reason: "payment", evidence: approval });
+    const declined = { kind: "approval_declined", id: approval.id } as const;
+    await assert.rejects(change(db, waiting, { operation: "approval_declined", evidence: declined }), { code: "invalid" });
+    await claimDomainConfirmation(db, registration, {
+      ...binding, token: timely.token, confirmationEventId: "synthetic-customer-reply", now: "2026-12-22T10:59:59.900Z",
+    });
+    await completeDomainConfirmation(db, registration, {
+      tenantId: binding.tenantId, id: approval.id, result: {}, now: afterDeadline,
+    });
+    await db.execute("UPDATE platform_pending_confirmations SET confirmation_event_id = NULL WHERE id = $1", [approval.id]);
+    await assert.rejects(change(db, waiting, { operation: "continue", evidence: approval }, randomUUID(), afterDeadline),
+      { code: "invalid" }, "approval must have a confirmation event");
+    await db.execute("UPDATE platform_pending_confirmations SET confirmation_event_id = 'synthetic-customer-reply' WHERE id = $1", [approval.id]);
+    running = await change(db, waiting, { operation: "continue", evidence: approval }, randomUUID(), afterDeadline);
+    assert.equal((await getNeoTaskHistory(db, owner, task.id))[0].occurredAt, "2026-12-22T10:59:59.900Z");
+
+    const otherTask = await createNeoTask(db, owner, { ...leaf, requestId: "legacy-approval" }, now);
+    const otherRunning = await change(db, otherTask, { operation: "start" });
+    const legacy = await createDomainConfirmation(db, registration, {
+      ...binding, subjectId: otherTask.id, sessionId: `neo-task:${otherTask.id}`, actionType: "payment",
+      subjectType: "neo_task", payload: { taskEpoch: 1 }, displayedSummary: "Synthetic legacy approval",
+      expiresAt: deadlineAt, idempotencyKey: randomUUID(), now,
+    });
+    const legacyEvidence = { kind: "approval", id: legacy.confirmation.id } as const;
+    waiting = await change(db, otherRunning, { operation: "wait", reason: "payment", evidence: legacyEvidence });
+    await db.execute(
+      `UPDATE platform_pending_confirmations SET status = 'completed', completed_at = $2, updated_at = $2,
+         confirmation_event_id = 'synthetic-legacy-event', confirmation_digest = 'synthetic' WHERE id = $1`,
+      [legacyEvidence.id, afterDeadline],
+    );
+    await assert.rejects(change(db, waiting, { operation: "continue", evidence: legacyEvidence }, randomUUID(), afterDeadline),
+      { code: "invalid" }, "a legacy row without a claim must have completed before expiry");
+    await db.execute("UPDATE platform_pending_confirmations SET status = 'rejected' WHERE id = $1", [legacyEvidence.id]);
+    const decline = { kind: "approval_declined", id: legacyEvidence.id } as const;
+    await assert.rejects(change(db, waiting, { operation: "continue", evidence: legacyEvidence }, randomUUID(), afterDeadline), { code: "invalid" });
+    running = await change(db, waiting, { operation: "approval_declined", evidence: decline }, randomUUID(), afterDeadline);
+    assert.deepEqual((await getNeoTaskHistory(db, owner, otherTask.id))[0].evidence, decline);
+    for (const reason of ["vendor", "scheduled", "operator"] as const) {
+      waiting = await change(db, running, { operation: "wait", reason }, randomUUID(), afterDeadline);
+      const incorrect: { kind: "wait_timeout"; id: string } = { kind: "wait_timeout", id: (await fact(db, otherTask.id, "wait_timeout", afterDeadline, randomUUID(), { waitVersion: waiting.version - 1 })).id };
+      await assert.rejects(change(db, waiting, { operation: "wait_timeout", evidence: incorrect }, randomUUID(), afterDeadline), { code: "invalid" });
+      const timeout = { kind: "wait_timeout", id: (await fact(db, otherTask.id, "wait_timeout", afterDeadline)).id } as const;
+      await assert.rejects(change(db, waiting, { operation: "continue", evidence: timeout }, randomUUID(), afterDeadline), { code: "invalid" });
+      running = await change(db, waiting, { operation: "wait_timeout", evidence: timeout }, randomUUID(), afterDeadline);
+      assert.equal((await getNeoTaskHistory(db, owner, otherTask.id))[0].operation, "wait_timeout");
+    }
+  });
+});
+
+test("expiry waits only for a completion that can settle, and ended children expose unknown effects", async () => {
+  await withDb(async (db) => {
+    const root = await createNeoTask(db, owner, { ...parent, deadlineAt, requestId: "expiry-root" }, now);
+    const child = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "expiry-child" }, now);
+    const activeRoot = await change(db, root, { operation: "start" });
+    const activeChild = await change(db, child, { operation: "start" });
+    const late = await fact(db, child.id, "completion", beforeDeadline, randomUUID(), { receivedAt: afterDeadline });
+    await assert.rejects(change(db, activeChild, { operation: "complete", evidence: late }, randomUUID(), afterDeadline),
+      { code: "invalid" }, "an ancestor deadline uses the receipt time");
+    const timely = await fact(db, child.id, "completion", beforeDeadline);
+    await assert.rejects(change(db, activeRoot, { operation: "expire" }, randomUUID(), deadlineAt), { code: "invalid" });
+    await change(db, activeChild, { operation: "complete", evidence: timely }, randomUUID(), deadlineAt);
+    assert.equal((await change(db, activeRoot, { operation: "expire" }, randomUUID(), deadlineAt)).state, "completed");
+
+    const blockedRoot = await createNeoTask(db, owner, { ...parent, deadlineAt, requestId: "unknown-expiry-root" }, now);
+    const blockedChild = await createNeoTask(db, owner, { ...leaf, parentId: blockedRoot.id, deadlineAt, requestId: "unknown-expiry-child" }, now);
+    const blocked = await change(db, blockedRoot, { operation: "start" });
+    const blockedRunning = await change(db, blockedChild, { operation: "start" });
+    const ready = await fact(db, blockedChild.id, "completion", beforeDeadline);
+    await assert.rejects(change(db, blockedRunning, { operation: "expire" }, randomUUID(), deadlineAt), { code: "invalid" });
+    await fact(db, blockedChild.id, "effect_unknown", beforeDeadline);
+    await assert.rejects(change(db, blockedRunning, { operation: "complete", evidence: ready }, randomUUID(), deadlineAt),
+      { code: "invalid" }, "an open effect blocks direct completion");
+    const compensation = await fact(db, blockedChild.id, "compensation", beforeDeadline);
+    await assert.rejects(change(db, blockedRunning, { operation: "compensate", evidence: compensation }, randomUUID(), deadlineAt),
+      { code: "invalid" }, "an open effect blocks compensation");
+    await assert.rejects(change(db, blocked, { operation: "expire" }, randomUUID(), beforeDeadline), { code: "invalid" });
+    assert.equal((await change(db, blocked, { operation: "expire" }, randomUUID(), deadlineAt)).state, "expired", "exact deadline permits expiry");
+    assert.equal((await getNeoTask(db, owner, blockedChild.id)).state, "expired");
+    assert.equal((await getNeoTask(db, owner, blockedRoot.id)).hasUnresolvedEffect, true);
+  });
+});
+
+test("the database clock caps receipt skew and parent deadline decisions stay strict", async () => {
+  await withDb(async (db) => {
+    const root = await createNeoTask(db, owner, { ...parent, deadlineAt: afterDeadline, requestId: "strict-parent" }, now);
+    const child = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "strict-child" }, now);
+    const activeRoot = await change(db, root, { operation: "start" });
+    const activeChild = await change(db, child, { operation: "start" });
+    const insert = (id: string, seconds: number) => db.execute(
+      `INSERT INTO neo_task_evidence (task_id, id, kind, execution_epoch, received_at)
+       VALUES ($1, $2, 'completion', 1, clock_timestamp() + $3 * interval '1 second')`, [child.id, id, seconds],
+    );
+    await insert("ordinary-clock-skew", 1);
+    assert.equal((await db.queryOne<{ clamped: boolean }>(
+      "SELECT received_at <= clock_timestamp() AND occurred_at = received_at AS clamped FROM neo_task_evidence WHERE id = 'ordinary-clock-skew'",
+    ))?.clamped, true, "receipt skew is clamped by the database");
+    await assert.rejects(insert("future-receipt", 6), /receipt time is ahead/);
+
+    await change(db, activeChild, { operation: "complete", evidence: await fact(db, child.id, "completion", deadlineAt) }, randomUUID(), deadlineAt);
+    const edited = await change(db, activeRoot, { operation: "edit", details: { ...parent, deadlineAt } }, randomUUID(), beforeDeadline);
+    assert.equal((await change(db, edited, { operation: "expire" }, randomUUID(), deadlineAt)).state, "expired",
+      "parent completion at the exact deadline loses");
+    const active = await createNeoTask(db, owner, { ...parent, requestId: "ancestor-state" }, now);
+    const branch = await createNeoTask(db, owner, { ...parent, parentId: active.id, requestId: "branch-state" }, now);
+    await change(db, active, { operation: "pause" });
+    await assert.rejects(createNeoTask(db, owner, { ...leaf, parentId: branch.id, requestId: "paused-ancestor" }, now),
+      { code: "invalid" }, "grandparent state vetoes attachment under a live direct parent");
+
+    const lateRoot = await createNeoTask(db, owner, { ...parent, deadlineAt, requestId: "late-root" }, now);
+    const success = await createNeoTask(db, owner, { ...leaf, parentId: lateRoot.id, requestId: "late-success" }, now);
+    const unsettled = await createNeoTask(db, owner, { ...leaf, parentId: lateRoot.id, requestId: "late-unknown" }, now);
+    const lateActive = await change(db, lateRoot, { operation: "start" });
+    const successActive = await change(db, success, { operation: "start" });
+    const unsettledActive = await change(db, unsettled, { operation: "start" });
+    await change(db, successActive, { operation: "complete", evidence: await fact(db, success.id, "completion") });
+    await fact(db, unsettled.id, "effect_unknown");
+    await change(db, unsettledActive, { operation: "cancel" });
+    await assert.rejects(change(db, lateActive, { operation: "complete" }), { code: "invalid" });
+    assert.equal((await change(db, lateActive, { operation: "expire" }, randomUUID(), afterDeadline)).state, "expired",
+      "an unknown effect in an ended child still prevents late parent completion");
+  });
+});
+
+test("workspace recovery survives lost membership but new task work still needs authority", async () => {
+  await withDb(async (db) => {
+    const lead = await createUser(db, { phoneNumber: "+2348019600003", roles: ["merchant_owner"] });
+    const member = await createUser(db, { phoneNumber: "+2348019600004", roles: ["merchant_owner"] });
+    const workspace = await createNeoWorkspace(db, { actorUserId: lead.id, name: "Synthetic Recovery Workspace", environment: "test" });
+    await db.execute(
+      `INSERT INTO neo_workspace_members (id, workspace_id, user_id, role_id, status, joined_at, updated_at)
+       SELECT 'recovery-member', $1, $2, id, 'active', $3, $3 FROM neo_workspace_roles WHERE workspace_id = $1 AND key = 'reviewer'`,
+      [workspace.id, member.id, now],
+    );
+    await db.execute("INSERT INTO neo_workspace_member_scopes VALUES ('recovery-member', 'workspace', $1)", [workspace.id]);
+    const actor = { kind: "workspace" as const, workspaceId: workspace.id, actorUserId: member.id };
+    const payload = { ...leaf, purpose: "synthetic.recovery", deadlineAt, requestId: "recovery-task" };
+    await assert.rejects(createNeoTask(db, actor, payload, now), { code: "forbidden" }, "a read-only member cannot write");
+    await db.execute(`UPDATE neo_workspace_members SET role_id = (SELECT id FROM neo_workspace_roles
+      WHERE workspace_id = $1 AND key = 'administrator') WHERE id = 'recovery-member'`, [workspace.id]);
+    const task = await createNeoTask(db, actor, payload, now);
+    const running = await change(db, task, { operation: "start" });
+    const completion = await fact(db, task.id, "completion");
+    await db.execute("UPDATE neo_workspace_members SET status = 'revoked' WHERE id = 'recovery-member'");
+    await assert.rejects(change(db, running, { operation: "wait", reason: "scheduled" }), { code: "forbidden" });
+    const unknown = await fact(db, task.id, "effect_unknown");
+    const recovering = await change(db, running, { operation: "reconcile", evidence: unknown });
+    const resolved = await change(db, recovering, { operation: "resolve", evidence: await fact(db, task.id, "effect_resolved") });
+    await assert.rejects(change(db, resolved, { operation: "complete", evidence: completion }), { code: "forbidden" });
+    assert.equal((await change(db, resolved, { operation: "expire" }, randomUUID(), deadlineAt)).state, "expired",
+      "an inactive workspace member cannot settle completion and does not jam expiry");
+
+    const personal = await createNeoTask(db, owner, { ...leaf, requestId: "inactive-owner" }, now);
+    const canonical = (await resolveCanonicalParticipant(db, owner.context))!;
+    await db.execute("UPDATE users SET identity_state = 'suspended' WHERE id = $1", [canonical.userId]);
+    await assert.rejects(change(db, personal, { operation: "start" }), { code: "forbidden" },
+      "the worker cannot start work for an inactive participant");
+  });
+});
+
+test("privacy fulfilment refuses completion if task rows survive deletion", async () => {
+  await withDb(async (db) => {
+    const task = await createNeoTask(db, owner, { ...leaf, requestId: "retained-by-fault" }, now);
+    const canonical = (await resolveCanonicalParticipant(db, owner.context))!;
+    const admin = await createUser(db, { phoneNumber: "+2348019600005", roles: ["ops_admin"] });
+    const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
+    await db.execute(`
+      CREATE FUNCTION synthetic_retain_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+      CREATE TRIGGER synthetic_retain_task BEFORE DELETE ON neo_tasks FOR EACH ROW EXECUTE FUNCTION synthetic_retain_task();
+    `);
+    const reviewed = await reviewPrivacyRequest(db, { actor: { actorId: admin.id, actorType: "admin" }, requestId: request.id,
+      notes: "Synthetic review with a retained task row.", status: "completed", now });
+    assert.equal(reviewed.status, "fulfilment_blocked");
+    const inventory = await db.queryOne<{ status: string; reason_code: string }>(
+      "SELECT status, reason_code FROM privacy_fulfilment_tasks WHERE privacy_request_id = $1 AND subject_reference = $2",
+      [request.id, `neo-tasks:${canonical.userId}`],
+    );
+    assert.deepEqual(inventory, { status: "blocked", reason_code: "postcondition_failed" }, "retained tasks fail the erasure postcondition");
+    assert.ok(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1", [task.id]));
+  });
 });
