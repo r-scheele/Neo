@@ -4,6 +4,7 @@ ALTER TABLE neo_document_revisions
   ADD COLUMN scan_digest TEXT,
   ADD COLUMN legacy_scan_retry_at TEXT,
   ADD COLUMN legacy_scan_reason TEXT CHECK (legacy_scan_reason IN ('infected', 'unsupported', 'missing', 'changed')),
+  ADD COLUMN legacy_copy_prior_status TEXT CHECK (legacy_copy_prior_status IN ('awaiting_review', 'accepted')),
   ADD CONSTRAINT neo_document_published_scan_state CHECK (
     status NOT IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')
     OR scan_state IS NULL OR scan_state = 'accepted'
@@ -27,3 +28,22 @@ CREATE INDEX idx_neo_document_legacy_scan
   ON neo_document_revisions (workspace_id, legacy_scan_retry_at NULLS FIRST, id)
   WHERE scan_state IS NULL AND (legacy_scan_reason IS NULL OR legacy_scan_reason IN ('missing', 'changed'))
     AND status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested');
+
+
+-- Clear scan fingerprints even when the previous release runs its cleanup query.
+CREATE FUNCTION neo_document_clear_scan_on_purge() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.status = 'purged' THEN
+    NEW.scan_state := NULL;
+    NEW.scan_attempts := 0;
+    NEW.scan_digest := NULL;
+    NEW.legacy_scan_retry_at := NULL;
+    NEW.legacy_copy_prior_status := NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER neo_document_clear_scan_on_purge
+  BEFORE UPDATE OF status ON neo_document_revisions
+  FOR EACH ROW EXECUTE FUNCTION neo_document_clear_scan_on_purge();

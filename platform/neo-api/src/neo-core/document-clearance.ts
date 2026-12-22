@@ -64,9 +64,10 @@ export function isDocumentScanState(value: string): value is DocumentScanState {
 }
 
 export async function inspectDocument(
-  file: IncomingUploadFile, inspect: NeoDocumentInspection, timeoutMs = DOCUMENT_SCAN_TIMEOUT_MS,
+  file: IncomingUploadFile, inspect: NeoDocumentInspection, timeoutMs = DOCUMENT_SCAN_TIMEOUT_MS, signal?: AbortSignal,
 ): Promise<DocumentScanState> {
   const controller = new AbortController();
+  const scanSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
   let timer: NodeJS.Timeout | undefined;
   try {
     const timeout = new Promise<"timed_out">((resolve) => {
@@ -75,8 +76,8 @@ export async function inspectDocument(
         controller.abort();
       }, timeoutMs);
     });
-    const state = await Promise.race([inspect({ ...file, data: Buffer.from(file.data) }, controller.signal), timeout]);
-    return controller.signal.aborted ? "timed_out" : isDocumentScanState(state) ? state : "failed";
+    const state = await Promise.race([inspect({ ...file, data: Buffer.from(file.data) }, scanSignal), timeout]);
+    return scanSignal.aborted ? "timed_out" : isDocumentScanState(state) ? state : "failed";
   } catch (error) {
     if (inspect.waitsForAbortCleanup) throw error;
     return "failed";

@@ -9,11 +9,16 @@ export function configuredDocumentScanner(executable?: string): NeoDocumentInspe
   if (!executable || !isAbsolute(executable)) return undefined;
   const inspect: NeoDocumentInspection = ({ data }, signal) => new Promise((resolve, reject) => {
     if (signal.aborted) return resolve("timed_out");
-    const child = spawn(executable, [], { detached: true, env: {}, stdio: ["pipe", "pipe", "ignore"] });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable, [], { detached: true, env: {}, stdio: ["pipe", "pipe", "ignore"] });
+    } catch {
+      return resolve("unavailable");
+    }
     let stdout = "";
     let bytes = 0;
     let stdinFailed = false;
-    let stopping: "timed_out" | "failed" | undefined;
+    let stopping: DocumentScanState | undefined;
     const deadline = setTimeout(() => terminate("timed_out"), 10_000);
     const abort = () => terminate("timed_out");
     signal.addEventListener("abort", abort, { once: true });
@@ -24,16 +29,17 @@ export function configuredDocumentScanner(executable?: string): NeoDocumentInspe
       resolve(result);
     }
 
-    function signalGroup(kind: NodeJS.Signals) {
-      if (!child.pid) return;
+    function signalGroup(kind: NodeJS.Signals | 0) {
+      if (!child.pid) return false;
       try {
-        process.kill(-child.pid, kind);
+        return process.kill(-child.pid, kind);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        return false;
       }
     }
 
-    function terminate(result: "timed_out" | "failed") {
+    function terminate(result: DocumentScanState) {
       if (stopping) return;
       stopping = result;
       try {
@@ -53,20 +59,25 @@ export function configuredDocumentScanner(executable?: string): NeoDocumentInspe
       }, SCANNER_KILL_GRACE_MS);
     }
 
-    child.on("error", () => { if (!stopping) finish(child.pid ? "failed" : "unavailable"); });
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.on("error", () => { if (!stopping) terminate("unavailable"); });
+    child.stdout?.on("data", (chunk: Buffer) => {
       bytes += chunk.byteLength;
       if (bytes > MAX_STDOUT_BYTES) terminate("failed");
       if (!stopping) stdout += chunk.toString();
     });
-    child.stdin.on("error", () => { stdinFailed = true; });
-    child.stdin.end(data);
+    child.stdin?.on("error", () => { stdinFailed = true; });
+    child.stdin?.end(data);
     child.on("close", (code) => {
       if (stopping) return;
       const verdict = stdout.trim();
-      if (code !== 0 || stdinFailed || !isDocumentScanState(verdict)) return finish("failed");
-      if (verdict === "timed_out") return terminate("timed_out");
-      finish(verdict);
+      const result = code === 0 && !stdinFailed && isDocumentScanState(verdict) ? verdict : "failed";
+      if (result === "timed_out") return terminate(result);
+      try {
+        if (signalGroup(0)) return terminate(result);
+      } catch {
+        return terminate(result);
+      }
+      finish(result);
     });
   });
   inspect.waitsForAbortCleanup = true;

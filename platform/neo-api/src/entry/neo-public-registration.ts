@@ -259,15 +259,16 @@ export async function neoPublicRegistrationResponse(
       const upload = documents?.canUpload && request.inspect && request.storage
         ? { path: uploadPath, guard: csrf(uploadPath, credential), replacementOnly: status.status === "changes_requested" } : undefined;
       const documentSection = renderDocuments(copy, data, documents, upload, Boolean(documents?.canUpload && !upload));
+      const optional = optionalDocumentChoices(copy, draft, documents);
       if (draft.replacement) {
         const submit = draft.replacement.canResubmit && documents?.canUpload
-          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}<button>${t("submitReplacement")}</button></form>` : "";
+          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${t("submitReplacement")}</button></form>` : "";
         return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit + paymentSection);
       }
       const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
       const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
       return renderPage(validationError ? 400 : 200, formText("title", draft.form.title),
-        error + renderDraft(copy, formText, draft, path, guard, documentSection) + paymentSection);
+        error + renderDraft(copy, formText, draft, path, guard, documentSection, optional) + paymentSection);
     }
     if (isCheckout) {
       const provider = request.programmeSandboxPayments;
@@ -290,10 +291,12 @@ export async function neoPublicRegistrationResponse(
       const expectedRevision = Number(form.get("revision"));
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return renderPage(400, copy.ui("registration"), returnLink(path, t("latestRevision")));
       if (form.get("action") === "submit") {
+        const omitUncheckedDocuments = form.getAll("omitDocument");
+        if (omitUncheckedDocuments.length > 50 || omitUncheckedDocuments.some((id) => !ID.test(id))) return forbidden();
         try {
           await db.transaction(async (tx) => {
             const documents = await getNeoRegistrationDocuments(tx, { ...documentScope, allowExhausted: true });
-            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision, allowReplacement: documents?.canUpload });
+            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision, omitUncheckedDocuments, allowReplacement: documents?.canUpload });
             await enqueueNeoRegistrationConfirmation(tx, scope);
           });
         } catch (error) {
@@ -432,7 +435,26 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
     }).join("")}</section>`;
 }
 
-function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string) {
+function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents) {
+  if (!documents) return "";
+  const choices = [];
+  for (const section of draft.form.sections) {
+    const row = draft.answers[section.key];
+    if (!row || Array.isArray(row)) continue;
+    for (const field of section.fields) {
+      const id = (row as Record<string, unknown>)[field.key];
+      if (field.type !== "file_upload" || field.required || typeof id !== "string") continue;
+      const item = documents.items.find(({ fieldKey, documentId }) => fieldKey === field.key && documentId === id);
+      if (!item || item.scan || (item.status !== "awaiting_review" && item.status !== "accepted")) {
+        const text = copy.web("Submit without {label}. This file has not cleared its check.", { label: item?.label ?? field.label });
+        choices.push(`<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
+      }
+    }
+  }
+  return choices.length ? `<fieldset><legend>${escapeHtml(copy.web("Optional documents"))}</legend>${choices.join("")}</fieldset>` : "";
+}
+
+function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string, optional: string) {
   const t = escapedUi(copy);
   const sections = draft.form.sections
     .filter(({ fields }) => fields.some(({ type }) => type !== "file_upload"))
@@ -452,7 +474,7 @@ function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, gua
   return `${description ? `<p>${escapeHtml(description)}</p>` : ""}<p id="save-help">${t("saveHelp")}</p>
     <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "save")}${fields}<button>${t("saveDraft")}</button></form>
     ${documents}
-    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "submit")}<button>${t("submitSavedDraft")}</button></form>`;
+    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "submit")}${optional}<button>${t("submitSavedDraft")}</button></form>`;
 }
 
 function renderField(copy: Copy, data: DataCopy, field: NeoFieldDefinition, name: string, value: unknown): string {

@@ -220,8 +220,9 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.equal(applicantList.items.find(({ submissionId }) => submissionId === first.submissionId)?.completion, "incomplete");
     assert.equal((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: async () => "unsupported" }, actor)).reasons.unsupported, 1);
     assert.doesNotMatch(await first.view(), /New copy needed/);
-    assert.deepEqual(await requestLegacyNeoDocumentCopies(db, localStorage, actor),
-      { reasons: { unsupported: 1, infected: 0, missing: 0, changed: 0 }, requested: 0 });
+    const copyPreview = await requestLegacyNeoDocumentCopies(db, localStorage, actor);
+    assert.deepEqual(copyPreview.reasons, { unsupported: 1, infected: 0, missing: 0, changed: 0 });
+    assert.equal(copyPreview.requested, 0);
     assert.equal((await getNeoDocumentChecklist(db, actor.actorUserId, review)).checklist[0]?.status, "accepted");
     assert.equal((await requestLegacyNeoDocumentCopies(db, localStorage, { ...actor, apply: true })).requested, 1);
     assert.equal((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor)).cleared, 0);
@@ -509,20 +510,48 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   }
   const stopDraftScanner = await startSyntheticDocumentServer(schema, storage, scanner);
   try {
-    await t.test("a pending legacy draft can upload a fresh copy and submit", async () => {
+    await t.test("a legacy draft saves both files and can choose whether to omit the pending optional file", async () => {
       const draftGuest = second;
+      const supportingUpload = uploadForm(await draftGuest.view(), syntheticPdf, "supporting_letter");
+      assert.equal((await upload(draftGuest, supportingUpload)).status, 303);
+      const draftAnswers = async () => (await recoverNeoFormDraft(db, {
+        ...draftGuest, token: draftGuest.formToken,
+      })).answers.student_details as Record<string, unknown>;
+      const originalIds = await draftAnswers();
+      const originalPrimary = originalIds.school_letter;
+      const originalSupporting = originalIds.supporting_letter;
+      assert.equal(typeof originalPrimary, "string");
+      assert.equal(typeof originalSupporting, "string");
       await db.execute(
-        `UPDATE neo_document_revisions revision SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0
-         FROM neo_document_requests request
-         WHERE request.workspace_id = revision.workspace_id AND request.id = revision.request_id AND request.submission_id = $1`,
-        [draftGuest.submissionId],
+        "UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0 WHERE id IN ($1, $2)",
+        [originalPrimary, originalSupporting],
       );
       const legacyPage = await draftGuest.view();
       assert.match(legacyPage, /File check pending. You can upload a fresh copy to continue/);
       assert.match(legacyPage, uploadControls);
-      assert.equal((await upload(draftGuest, uploadForm(legacyPage, syntheticReplacement))).status, 303);
-      const submitted = await request(draftGuest.path, draftGuest.cookie, postForm(await draftGuest.view(), "submit"));
+      const saved = await request(draftGuest.path, draftGuest.cookie, postForm(legacyPage, "save", {
+        "answer.student_details.0.student_name": "Tomi Ade Updated",
+        "answer.student_details.0.guardian_phone": "+2348014700102",
+        "answer.student_details.0.student_identifier": "NEO-ACAD-000102",
+        "answer.student_details.0.programme": "senior",
+      }));
+      assert.equal(saved.status, 303, await saved.text());
+      assert.equal((await draftAnswers()).school_letter, originalPrimary);
+      assert.equal((await draftAnswers()).supporting_letter, originalSupporting);
+      assert.equal((await upload(draftGuest, uploadForm(await draftGuest.view(), syntheticReplacement))).status, 303);
+      assert.notEqual((await draftAnswers()).school_letter, originalPrimary);
+      assert.equal((await draftAnswers()).supporting_letter, originalSupporting);
+      const ready = await draftGuest.view();
+      assert.match(ready, /Submit without Supporting letter/);
+      const withoutChoice = await request(draftGuest.path, draftGuest.cookie, postForm(ready, "submit"));
+      assert.equal(withoutChoice.status, 400);
+      assert.match(await withoutChoice.text(), /Provide a verified upload/);
+      const choice = postForm(ready, "submit");
+      choice.append("omitDocument", String(originalSupporting));
+      const submitted = await request(draftGuest.path, draftGuest.cookie, choice);
       assert.equal(submitted.status, 303, await submitted.text());
+      const stored = await db.queryOne<{ answers_json: string }>("SELECT answers_json FROM neo_programme_submissions WHERE id = $1", [draftGuest.submissionId]);
+      assert.equal(JSON.parse(stored!.answers_json).supporting_letter, undefined);
     });
   } finally {
     await stopDraftScanner();
