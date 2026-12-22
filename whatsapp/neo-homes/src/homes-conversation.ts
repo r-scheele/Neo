@@ -1,3 +1,4 @@
+import { parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -488,8 +489,8 @@ function mediaClassification(event: WhatsAppInboundWebhookEvent, existing: Homes
 
 function parseRent(value: string): { rentMinorUnits: number; rentPeriod: "monthly" | "annual" } | undefined {
   const period = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : undefined;
-  const amount = parseNaira(value);
-  return period && amount ? { rentMinorUnits: amount * 100, rentPeriod: period } : undefined;
+  const amount = parseListingAmount(value);
+  return period && amount ? { rentMinorUnits: amount, rentPeriod: period } : undefined;
 }
 
 function parseUpfrontPeriods(value: string, rentPeriod?: "monthly" | "annual"): number | undefined {
@@ -502,7 +503,7 @@ function parseUpfrontPeriods(value: string, rentPeriod?: "monthly" | "annual"): 
 }
 
 function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number } | undefined {
-  const amount = parseNaira(value);
+  const amount = parseListingAmount(value);
   if (!amount) return undefined;
   const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : /\bone[ -]time\b/i.test(value) ? "one_time" : "unknown";
   const dueTiming = /\b(?:upfront|included)\b/i.test(value) ? "upfront" : /\b(?:later|paid separately)\b/i.test(value) ? "later" : "unknown";
@@ -513,16 +514,22 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
   const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
   const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
   if (periodMatch && periodsDueUpfront === undefined) return undefined;
-  return { label, amountMinorUnits: amount * 100, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };
+  return { label, amountMinorUnits: amount, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };
 }
 
-function parseNaira(value: string): number | undefined {
-  const normalized = value.replace(/,/g, "");
-  const match = normalized.match(/(?:₦|ngn\s*)(\d+(?:\.\d+)?)\s*([km])?/i) ?? normalized.match(/(\d+(?:\.\d+)?)\s*([km])?/i);
-  if (!match) return undefined;
-  const multiplier = match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
-  const amount = Math.round(Number(match[1]) * multiplier);
-  return Number.isSafeInteger(amount * 100) && amount > 0 ? amount : undefined;
+function parseListingAmount(value: string): number | undefined {
+  const amount = /(?<![\w./+#-])(?:₦\s*|\bNGN\s*)\d[\d,]*(?:\.\d+)?(?:\s*[km])?(?![\w.]|,\d)/gi;
+  const labelled = [...value.matchAll(amount)];
+  if (labelled.length > 1) return undefined;
+  const token = labelled[0] ?? /(?<![\w./+#-])\d[\d,]*(?:\.\d+)?(?:\s*[km])?(?![\w.]|,\d)/i.exec(value);
+  if (!token) return undefined;
+  const before = value.slice(0, token.index);
+  const after = value.slice(token.index + token[0].length);
+  if (/(?:-|\b(?:under|above|around|about|like|max|between|from))\s*$/i.test(before) ||
+      /^\s*(?:[-–—]|\b(?:to|or|and|reach)\b)\s*(?:₦|NGN\s*)?\d/i.test(after)) return undefined;
+  const parsed = parseLocalMoney(token[0], { declaredCurrency: true });
+  return parsed.ok && parsed.value.qualifier === "exact" && parsed.value.minorUnits > 0
+    ? parsed.value.minorUnits : undefined;
 }
 
 function parseDate(value: string): string | undefined {

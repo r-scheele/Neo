@@ -3,7 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { UploadStorage } from "../../shared/uploads";
 import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes-mobile-auth";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { extractHomesFollowUpDemandCriteria } from "../homes-language";
+import { extractHomesFollowUpDemandCriteria, homesLocalValueClarification } from "../homes-language";
 import { findHomesRequestedListings } from "../homes-matching";
 import { homesListingDraftReviewCard, homesListingMissingFieldsCard } from "./cards";
 import {
@@ -55,6 +55,11 @@ export function createHomesListingsRouteHandler(
         const text = ctx.url.searchParams.get("text") ?? "";
         if (text.length > 600) throw new HomesListingsError("invalid_request", "Keep your search under 600 characters.", 400);
         const extraction = extractHomesFollowUpDemandCriteria(text, new Date().toISOString());
+        const clarification = homesLocalValueClarification(extraction);
+        if (clarification) {
+          ctx.sendJson(200, { listings: [], clarification });
+          return true;
+        }
         if (text.trim() && Object.keys(extraction.criteria).length === 0) {
           const area = publicHomesAreaLabel(text.trim());
           if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);

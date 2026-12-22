@@ -1,3 +1,5 @@
+import { parseLocalMoney } from "../shared/local-values";
+
 export type NigerianPriceConstraint = {
   minimumPriceNaira?: number;
   maximumPriceNaira?: number;
@@ -6,47 +8,39 @@ export type NigerianPriceConstraint = {
   end: number;
 };
 
-const PRICE_AMOUNT = String.raw`(?:₦|#|ngn\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?`;
-const PRICE_RANGE_PATTERN = new RegExp(
-  String.raw`(?:\b(?:between|from)\s+)?${PRICE_AMOUNT}\s*(?:-|–|—|to|and|reach)\s*${PRICE_AMOUNT}\b`,
+const PRICE_AMOUNT = String.raw`(?:₦\s*|#|ngn\s*)?(?:\d[\d,]*(?:\.\d+)?)(?:\s*(?:thousand|million|k|m))?(?![\w.]|,\d)`;
+const PRICE_RANGE = new RegExp(
+  String.raw`(?<![\w/#.\d,+-])(?:\b(?:between|from)\s+)?${PRICE_AMOUNT}\s*(?:-|–|—|\bto\b|\band\b|\breach\b)\s*${PRICE_AMOUNT}(?![/.-]\w)`,
   "i",
 );
-const PRICE_CEILING_PATTERN = new RegExp(
-  String.raw`\b(?:under|below|around|max(?:imum)?|up\s+to|less\s+than|at\s+most|not\s+more\s+than|no\s+more\s+than|no\s+pass|(?:my\s+)?budget(?:\s+(?:of|is|na|around))?|i\s+(?:get|have))\s*(?:₦|#|ngn\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b`,
-  "i",
-);
-const PRICE_FLOOR_PATTERN = new RegExp(
-  String.raw`\b(?:above|over|at\s+least|min(?:imum)?|not\s+less\s+than|no\s+less\s+than|from)\s*(?:₦|#|ngn\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b`,
+const PRICE_BOUND = new RegExp(
+  String.raw`\b(?:under|below|around|max(?:imum)?|up\s+to|less\s+than|at\s+most|(?:not|no)\s+more\s+than|no\s+pass|(?:my\s+)?budget(?:\s+(?:of|is|na))?(?:\s+around)?|i\s+(?:get|have)|above|over|at\s+least|min(?:imum)?|(?:not|no)\s+less\s+than|from)\s*${PRICE_AMOUNT}(?![/.-]\w)`,
   "i",
 );
 
 export function parseNigerianPriceConstraint(input: string): NigerianPriceConstraint | undefined {
-  const range = PRICE_RANGE_PATTERN.exec(input);
-  if (range && looksMonetary(range[0])) {
-    const sharedSuffix = range[2] || range[4];
-    const first = parseNaira(range[1], range[2] || sharedSuffix);
-    const second = parseNaira(range[3], range[4] || sharedSuffix);
-    if (first !== undefined && second !== undefined) {
-      return constraint(range, {
-        minimumPriceNaira: Math.min(first, second),
-        maximumPriceNaira: Math.max(first, second),
-      });
-    }
+  const searchable = input.replace(/(?:https?:\/\/|www\.)\S+/gi, (url) => " ".repeat(url.length));
+  const range = PRICE_RANGE.exec(searchable);
+  const rangeValue = range && parseLocalMoney(range[0]);
+  // An invalid monetary range cannot be safely reduced to a one-sided bound.
+  if (rangeValue && !rangeValue.ok && rangeValue.reason !== "missing_unit") return undefined;
+  const match = rangeValue?.ok ? range : PRICE_BOUND.exec(searchable);
+  if (!match) return undefined;
+  const parsed = match === range ? rangeValue : parseLocalMoney(match[0]);
+  if (!parsed?.ok) return undefined;
+  const value = parsed.value;
+  if (value.qualifier === "range") {
+    const minimumPriceNaira = wholeNaira(value.minimumMinorUnits);
+    const maximumPriceNaira = wholeNaira(value.maximumMinorUnits);
+    return minimumPriceNaira && maximumPriceNaira ? constraint(match, { minimumPriceNaira, maximumPriceNaira }) : undefined;
   }
+  const amount = wholeNaira(value.minorUnits);
+  if (amount === undefined) return undefined;
+  return constraint(match, value.qualifier === "floor" ? { minimumPriceNaira: amount } : { maximumPriceNaira: amount });
+}
 
-  const floor = PRICE_FLOOR_PATTERN.exec(input);
-  if (floor) {
-    const minimumPriceNaira = parseNaira(floor[1], floor[2]);
-    if (minimumPriceNaira !== undefined) return constraint(floor, { minimumPriceNaira });
-  }
-
-  const ceiling = PRICE_CEILING_PATTERN.exec(input);
-  if (ceiling) {
-    const maximumPriceNaira = parseNaira(ceiling[1], ceiling[2]);
-    if (maximumPriceNaira !== undefined) return constraint(ceiling, { maximumPriceNaira });
-  }
-
-  return undefined;
+function wholeNaira(minorUnits: number): number | undefined {
+  return minorUnits % 100 === 0 ? positiveNaira(minorUnits / 100) : undefined;
 }
 
 export function stripNigerianPriceConstraint(input: string): string {
@@ -81,23 +75,6 @@ function constraint(
     start: match.index,
     end: match.index + match[0].length,
   };
-}
-
-function looksMonetary(value: string): boolean {
-  return /(?:₦|#|\bngn\b|\b[0-9][0-9,.]*\s*(?:k|m|thousand|million)\b|[0-9],[0-9]{3})/i.test(value);
-}
-
-function parseNaira(value: string | undefined, suffix: string | undefined): number | undefined {
-  const amount = Number((value ?? "").replaceAll(",", ""));
-  if (!Number.isFinite(amount) || amount <= 0) return undefined;
-
-  const normalizedSuffix = suffix?.toLowerCase();
-  const multiplier = normalizedSuffix === "k" || normalizedSuffix === "thousand"
-    ? 1_000
-    : normalizedSuffix === "m" || normalizedSuffix === "million"
-      ? 1_000_000
-      : 1;
-  return positiveNaira(Math.round(amount * multiplier));
 }
 
 function positiveNaira(value: number | undefined): number | undefined {

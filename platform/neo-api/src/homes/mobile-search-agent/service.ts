@@ -17,6 +17,7 @@ import {
 } from "../homes-matching";
 import {
   extractHomesFollowUpDemandCriteria,
+  homesLocalValueClarification,
   type HomesInitialDemandCriteria,
 } from "../homes-language";
 import {
@@ -76,6 +77,8 @@ export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
       unresolvedBudgetMinorUnits: input.search?.unresolvedBudgetMinorUnits,
     });
     const questions: string[] = [];
+    const localValueQuestion = homesLocalValueClarification(extraction);
+    if (localValueQuestion) questions.push(localValueQuestion);
     if (extraction.ambiguousRentBudget) {
       questions.push(`Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit?`);
     }
