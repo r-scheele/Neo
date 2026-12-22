@@ -673,13 +673,18 @@ export async function dispatchHomesIntroductionNotification(
     const numberOwnerId = payload.recipientParticipantId === introduction.seeker_participant_id
       ? introduction.lister_participant_id : introduction.seeker_participant_id;
 
-    // Hold the owner's lock through the send. The settings row may not exist yet.
+    // Hold the owner's lock through the send to order it with settings changes and deletion.
     const owner = await transaction.queryOne(
-      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR SHARE",
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%' FOR SHARE",
       [tenantId, numberOwnerId],
     );
     if (!owner) return suppressed;
     const { contactVisibleAfterIntroduction } = await readHomesPrivacySettings(transaction, { tenantId, participantId: numberOwnerId });
+    const recipient = await transaction.queryOne(
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%'",
+      [tenantId, payload.recipientParticipantId],
+    );
+    if (!recipient) return suppressed;
     const delivery = await send(contactVisibleAfterIntroduction ? payload.otherPhoneNumber : null);
     return { providerReference: delivery.providerMessageId, ...(contactVisibleAfterIntroduction ? { response: delivery.rawPayload } : {}) };
   });
