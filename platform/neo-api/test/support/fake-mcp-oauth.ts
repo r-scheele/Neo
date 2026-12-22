@@ -25,6 +25,7 @@ type Options = {
   auth?: Partial<Record<Target, Auth>>;
   script?: readonly Step[];
   advertisedOrigin?: string;
+  crossOriginRedirect?: string;
   scenario?: string;
 };
 type Trace = {
@@ -100,6 +101,12 @@ export async function startFakeMcpOAuth(options: Options = {}) {
     const advertised = new URL(options.advertisedOrigin);
     assert(advertised.protocol === "https:" && advertised.origin === options.advertisedOrigin,
       "Advertised origin must be a bare HTTPS origin");
+  }
+  const crossOriginRedirect = options.crossOriginRedirect ? new URL(options.crossOriginRedirect) : undefined;
+  if (script.some(step => step.fault === "cross-origin-redirect")) {
+    assert(crossOriginRedirect?.protocol === "http:" && crossOriginRedirect.hostname === "127.0.0.1"
+      && crossOriginRedirect.port && !crossOriginRedirect.username && !crossOriginRedirect.password,
+      "Cross-origin redirect requires a loopback HTTP destination with a port");
   }
   const trace: Trace[] = [];
   const active = new Set<ServerResponse>();
@@ -196,7 +203,7 @@ export async function startFakeMcpOAuth(options: Options = {}) {
         case "cross-origin-redirect":
           applied = true;
           res.writeHead(307, { Location: fault === "cross-origin-redirect"
-            ? "https://redirect.fixture.test/mcp/beta" : resource(target === "alpha" ? "beta" : "alpha") }).end();
+            ? crossOriginRedirect!.href : endpoint(target === "alpha" ? "beta" : "alpha") }).end();
           return true;
         default:
           return false;
@@ -548,7 +555,7 @@ export async function startFakeMcpOAuth(options: Options = {}) {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         const frame = (message: object) => `data: ${JSON.stringify(message)}\n\n`;
         if (fault === "endless-stream") {
-          // Finite data with no terminal event. The caller must enforce its own bound.
+          // Send 360,448 bytes of comments, then keep the stream open without a terminal event.
           res.write(": synthetic boundary\n\n".repeat(16_384));
           return;
         }
@@ -601,6 +608,10 @@ export async function startFakeMcpOAuth(options: Options = {}) {
   }
   port = address.port;
   origin = `http://127.0.0.1:${port}`;
+  if (script.some(step => step.fault === "cross-origin-redirect") && crossOriginRedirect?.origin === origin) {
+    server.close();
+    throw new Error("Cross-origin redirect must point to a different listener");
+  }
 
   return {
     origin, resource, endpoint, metadata, clientId, redirectUri: redirectUri(), apiKey,
