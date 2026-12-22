@@ -230,11 +230,11 @@ export function createPlatformLifecycleRecorder(
 
 export async function recordPlatformLifecycleEvent(db: AppDatabase, event: PlatformLifecycleEvent): Promise<void> {
   const { version: _version, ...input } = event;
-  const conversation = input.domain === "commerce" && input.code?.startsWith("conversation.");
+  const conversation = input.code?.startsWith("conversation.");
   const traceId = conversation && input.sourceType === "inbox_event" && input.sourceId
     ? currentInboxExecutionTrace(input.tenantId, input.sourceId) ?? input.traceId : input.traceId;
   const normalized = lifecycleEvent({ ...input, traceId });
-  // The Commerce caller's event key includes the raw provider event ID.
+  // Use the internal inbox ID so the caller's key cannot expose a provider event ID.
   const eventKey = conversation && normalized.sourceType === "inbox_event"
     ? `inbox:${normalized.sourceId}:${normalized.code}`
     : normalized.eventKey ?? deterministicLifecycleEventKey(normalized);
