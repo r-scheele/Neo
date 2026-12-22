@@ -13,8 +13,8 @@ import { runOperationsConvergenceScan } from "../src/shared/operations/convergen
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { type AppDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
 import {
-  claimNextOutboxCommand, closeDurableOutboxReconciliationUnknown, closeErasedDurableOutboxReconciliation,
-  enqueueOutboxCommand, getOutboxCommand,
+  claimNextOutboxCommand, closeDurableOutboxReconciliationUnknown, closeErasedDurableOutboxReconciliation, DURABLE_DISPATCH_COMMAND_TYPES, durableProviderOutcome,
+  enqueueOutboxCommand, previewDurableOutboxClose, getOutboxCommand,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReference, renewDurableOutboxClaim,
   replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
   TransientProviderError,
@@ -69,6 +69,10 @@ function observeDatabase(db: AppDatabase, hooks: {
           const result = await obj.transaction((tx) => action(wrap(tx, pending)), options);
           for (const sql of pending) hooks.committed?.(sql);
           return result;
+        };
+        if (key === "tryWithAdvisoryLock") return <T>(name: string, action: () => Promise<T> | T) => {
+          hooks.advisory?.(name);
+          return obj.tryWithAdvisoryLock!(name, action);
         };
         if (key === "withAdvisoryLock") return <T>(name: string, action: () => Promise<T> | T) => {
           hooks.advisory?.(name);
@@ -694,6 +698,9 @@ async function checkHeartbeat(t: TestContext, db: AppDatabase, round: number) {
 
 test("Homes erasure clears provider data and preserves a redacted uncertain attempt", async () => {
   const db = openTestDatabase();
+  const testDispatchType = "synthetic_second_dispatch_type";
+  const dispatchTypes = DURABLE_DISPATCH_COMMAND_TYPES as string[];
+  dispatchTypes.push(testDispatchType);
   try {
     await runMigrations(db);
     const tenantId = "neo-homes";
@@ -723,6 +730,7 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     assert.equal(sent?.id, items[0].id);
     assert.equal(sent?.providerReference, "synthetic-private-reference");
     assert.equal(calls, 1);
+    await db.execute("UPDATE outbox_commands SET command_type = $1, aggregate_type = $1 WHERE id = $2", [testDispatchType, items[0].id]);
     assert.ok(await db.queryOne("SELECT id FROM platform_lifecycle_events WHERE source_id = $1", [items[0].id]));
     assert.equal(await db.queryOne(
       "SELECT id FROM platform_lifecycle_events WHERE source_id = $1 AND provider IS NOT NULL", [items[0].id],
@@ -779,8 +787,9 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
       { actorType: "user", actorId: ops.id }, note, expiresAt), /admin/i);
     await assert.rejects(() => closeErasedDurableOutboxReconciliation(db, items[0].id,
       { actorType: "admin", actorId: buyer.id }, note, expiresAt), /admin/i);
+    const preview = await previewDurableOutboxClose(db, items[0].id, true);
     const closed = await closeErasedDurableOutboxReconciliation(db, items[0].id,
-      { actorType: "admin", actorId: ops.id }, note, expiresAt);
+      { actorType: "admin", actorId: ops.id }, note, expiresAt, preview.revision);
     assert.deepEqual(closed, { id: items[0].id, providerOutcome: "unknown", resolution: "closed_by_operator" });
     const closedRow = await getOutboxCommand(db, items[0].id);
     assert.equal(closedRow.status, "dead_letter");
@@ -795,6 +804,7 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     assert.equal((await runDurableWorkerOnce(db, worker, { now: expiresAt })).outbox, undefined);
     assert.equal(calls, 1);
   } finally {
+    dispatchTypes.pop();
     await db.close();
   }
 });
@@ -805,6 +815,11 @@ test("registered evidence rejects every wrong receipt field and requires final p
     await runMigrations(db);
     let time = start;
     let lookups = 0;
+    let advanceObservation = false;
+    const observe = () => {
+      if (advanceObservation) time = new Date(Date.parse(time) + 1_000).toISOString();
+      return time;
+    };
     let override: Partial<{
       targetId: string; connectionGeneration: number; revision: string; idempotencyKey: string; observedAt: string;
     }> = {};
@@ -818,13 +833,13 @@ test("registered evidence rejects every wrong receipt field and requires final p
       clock: () => new Date(time),
       verifyReceipt: async (intent, reference) => ({
         outcome: "succeeded", reference, targetId: intent.targetId, connectionGeneration: intent.connectionGeneration,
-        revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: time, ...override,
+        revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: observe(), ...override,
       }),
       nonReceipt: { maximumArrivalDelayMs: 10_000, lookup: async (intent) => {
         lookups++;
         return {
           final: true, targetId: intent.targetId, connectionGeneration: intent.connectionGeneration,
-          revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: time, ...override,
+          revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: observe(), ...override,
         };
       } },
     });
@@ -882,8 +897,10 @@ test("registered evidence rejects every wrong receipt field and requires final p
     override = { observedAt: deadline };
     await assert.rejects(() => capability.verifyNotReceived(id), "provider proof must be observed after the final arrival bound");
     override = {};
+    advanceObservation = true;
     assert.ok("verified" in await capability.verifyReceipt(id, "provider-reference", "succeeded"));
     const proof = await capability.verifyNotReceived(id);
+    advanceObservation = false;
     assert.ok("verified" in proof);
     await assert.rejects(() => resolveOutboxReconciliation(db, id, {
       outcome: "not_received", now: time, note: "Unregistered evidence beyond the final arrival bound", actor,
@@ -1088,16 +1105,19 @@ test("Homes erasure and marked provider dispatch settle in either order", async 
         await withHomesCapabilityDispatchGate(db, tenantId, [actor.id], async () => {
           worker = independentWorker();
           await waitForMilestone(gateRequested.promise, "Worker did not reach the transport gate");
+          const waiting = await getOutboxCommand(db, queued.commandId);
+          assert.equal(waiting.response, undefined, "Waiting for admission must not write a dispatch marker");
+          await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: binding.dispatch }, { now: start, workerId: "other-worker" });
           await erase(db);
           transportMayFinish.resolve();
         });
         await worker;
-        assert.equal(calls, 0, "Erasure committed after the dispatch marker but before transport");
+        assert.equal(calls, 0, "Erasure committed before dispatch admission");
       }
       const erased = await getOutboxCommand(db, queued.commandId);
       assert.ok(erased.privacyErasedAt);
       assert.equal(erased.providerReference, undefined);
-      assert.deepEqual(erased.response, { dispatchState: "started", outcome: "unknown" });
+      assert.deepEqual(erased.response, dispatchFirst ? { dispatchState: "started", outcome: "unknown" } : undefined);
     }
   } finally {
     await db.close();
@@ -1143,7 +1163,12 @@ test("expired local dispatch preparation rolls back without marking or invoking 
     const suspended = milestone();
     let signal: AbortSignal | undefined;
     const timed = markDurableOutboxDispatchStarted(db, claim!, start, deadline, {
-      prepare: async (_tx, _current, checking) => { signal = checking; await suspended.promise; },
+      prepare: async (tx, _current, checking) => {
+        assert.notEqual((await tx.queryOne("SHOW statement_timeout"))?.statement_timeout, "0");
+        assert.notEqual((await tx.queryOne("SHOW lock_timeout"))?.lock_timeout, "0");
+        signal = checking;
+        await suspended.promise;
+      },
     });
     try {
       assert.equal(await waitForMilestone(timed, "Hung preparation held the transaction past its deadline"), false);
@@ -1203,16 +1228,41 @@ test("operator closes unknown, late references are retained and promote reconcil
     assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox?.status, "reconciling");
     const unknownClaim = original;
     const dependent = await enqueue("dependent");
-    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
     const actor = { actorType: "admin", actorId: ops.id } as const;
+
+    const pendingPreview = await previewDurableOutboxClose(db, dependent, false);
+    await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, dependent, actor, "Pending", time, pendingPreview.revision), /unavailable/);
+    const wrongKindPreview = await previewDurableOutboxClose(db, id, true);
+    await assert.rejects(() => closeErasedDurableOutboxReconciliation(db, id, actor, "Wrong kind", time, wrongKindPreview.revision), /unavailable/);
+    await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id, actor, "No preview", time), /preview/);
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
+
     await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id,
       { actorType: "admin", actorId: buyer.id }, "Reviewed", time), /admin/i);
     await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id, actor, "", time), /note/i);
+    for (const identity of ["suspended", "erased"]) {
+      await db.execute("UPDATE users SET identity_state = $1 WHERE id = $2", [identity, ops.id]);
+      await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id, actor, "Inactive", time), /admin/i);
+    }
+    await db.execute("UPDATE users SET identity_state = 'active' WHERE id = $1", [ops.id]);
+    const preview = await previewDurableOutboxClose(db, id, false);
+    assert.equal(preview.providerOutcome, "unknown");
+    assert.equal(await recordDurableOutboxDispatchReference(db, unknownClaim, "already-seen"), "recorded");
+    await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id, actor, "Stale preview", time, preview.revision), /changed/);
+    const currentPreview = await previewDurableOutboxClose(db, id, false);
+    assert.equal(currentPreview.providerReference, "already-seen");
     const note = "Reviewed provider history, outcome could not be determined";
-    assert.deepEqual(await closeDurableOutboxReconciliationUnknown(db, id, actor, note, time),
+    assert.deepEqual(await closeDurableOutboxReconciliationUnknown(db, id, actor, note, time, currentPreview.revision),
       { id, providerOutcome: "unknown", resolution: "closed_by_operator" });
     const closed = await getOutboxCommand(db, id);
     assert.equal(closed.errorType, "ProviderOutcomeClosedUnknown");
+    assert.equal(durableProviderOutcome(closed), "closed_as_unknown");
+    assert.equal(closed.reconciliationStatus, "none");
+    await runOperationsConvergenceScan(db, {
+      idempotencyKey: "closed-unknown-aged", ownerAdminId: ops.id, now: "2027-01-01T00:00:00.000Z",
+      thresholds: { agedCommandMs: 1_000 },
+    });
+    assert.equal(await db.queryOne("SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND detector = 'aged_command' AND status = 'open'", [id]), undefined);
     const audit = await db.queryOne<{ after_snapshot: string }>(
       "SELECT after_snapshot FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.unknown_outcome_closed'", [id],
     );
@@ -1244,7 +1294,7 @@ test("operator closes unknown, late references are retained and promote reconcil
     assert.equal(reopened.providerReference, "original-reference");
     assert.deepEqual((reopened.response as { conflictingReferences: string[] }).conflictingReferences,
       ["success-late", "open-additional"]);
-    assert.equal((await getOutboxCommand(db, id)).providerReference, "manual-late");
+    assert.equal((await getOutboxCommand(db, id)).providerReference, "already-seen");
 
     await runOperationsConvergenceScan(db, {
       idempotencyKey: "immediate-reference-conflict", ownerAdminId: ops.id, now: new Date().toISOString(),
@@ -1323,6 +1373,93 @@ test("reference persistence retries only the database and stops on a refused or 
         assert.equal(settled?.providerReference, mode === "conflict" ? "prior" : undefined);
       }
     }
+  } finally {
+    await db.close();
+  }
+});
+
+test("a late Homes reference survives release of the dispatch gate connection", async (t) => {
+  const db = openTestDatabase();
+  const entered = milestone();
+  const finished = milestone();
+  const referenceSaved = milestone();
+  try {
+    await runMigrations(db);
+    const tenantId = "neo-homes";
+    const subject = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: "+2348010499070", now: start });
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.late_reference", ownerDomain: "homes" });
+    const observed = observeDatabase(db, {
+      committed: (sql) => { if (sql.includes("SET provider_reference = $1 WHERE id = $2")) referenceSaved.resolve(); },
+    });
+    let time = start;
+    const binding = bindProviderCapability(observed, contract, {
+      contract, owner: "homes", providerState: "test", targetId: "sandbox", adapterVersion: "sandbox-v1",
+      connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => {
+        entered.resolve();
+        await finished.promise;
+        return { status: "dispatched", reference: "late-homes-receipt" };
+      },
+    }, async () => "allowed", { clock: () => new Date(time) });
+    const request = { ...sampleRequest, tenantId, actorId: subject.id, subjectId: subject.id };
+    const review = await binding.review(request, { summary: "Synthetic Homes late receipt", expiresAt });
+    assert.equal(review.status, "review");
+    const queued = await binding.execute(request, { approval: { ...review, eventId: "late-homes" } });
+    assert.equal(queued.status, "queued");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const worker = runDurableWorkerOnce(db, { inbox: () => undefined, outbox: binding.dispatch }, { now: start, clock: () => time });
+    try {
+      await Promise.race([entered.promise, worker.then(() => assert.fail("The transport did not start"))]);
+      time = "2026-12-22T09:00:46.000Z";
+      t.mock.timers.tick(45_000);
+      await worker;
+      assert.equal((await getOutboxCommand(db, queued.commandId)).providerReference, undefined);
+    } finally {
+      finished.resolve();
+      await worker;
+    }
+    await waitForMilestone(referenceSaved.promise, "Late reference must commit on a separate live connection");
+    assert.equal((await getOutboxCommand(db, queued.commandId)).providerReference, "late-homes-receipt");
+  } finally {
+    t.mock.timers.reset();
+    await db.close();
+  }
+});
+
+test("an opted-in handler report without a marker is uncertain and retains its reference", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { command } = await enqueueOutboxCommand(db, {
+      tenantId: "sandbox", domain: "neo-workspace", commandType: NEO_PROVIDER_CAPABILITY,
+      aggregateType: "item", aggregateId: "item", idempotencyKey: "unmarked-report", orderingSequence: 0,
+      provider: "sandbox", payload: { connectionGeneration: 1 }, now: start,
+    });
+    let sends = 0;
+    const worker = { inbox: () => undefined, outbox: async () => {
+      sends++;
+      return { providerReference: "reported-without-marker", response: { status: "sent" } };
+    } };
+    const settled = (await runDurableWorkerOnce(db, worker, { now: start })).outbox!;
+    assert.equal(settled.id, command.id);
+    assert.equal(settled.status, "reconciling");
+    assert.equal(durableProviderOutcome(settled), "unknown");
+    assert.equal(settled.providerReference, "reported-without-marker");
+    await runDurableWorkerOnce(db, worker, { now: expiresAt });
+    assert.equal(sends, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("PostgreSQL settlement retains the original commit error when rollback also fails", async () => {
+  const db = openTestDatabase();
+  try {
+    await db.execute("CREATE TABLE rollback_fixture (value INT UNIQUE DEFERRABLE INITIALLY DEFERRED)");
+    await assert.rejects(() => db.transaction(async (tx) => {
+      await tx.execute("INSERT INTO rollback_fixture VALUES (1), (1)");
+    }), { code: "23505" });
+    assert.deepEqual(await db.query("SELECT value FROM rollback_fixture"), []);
   } finally {
     await db.close();
   }

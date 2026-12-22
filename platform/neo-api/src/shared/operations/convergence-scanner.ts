@@ -1,3 +1,4 @@
+import { DURABLE_DISPATCH_COMMAND_TYPES, usesDurableOutboxDispatch } from "../durable-queue";
 import { randomUUID } from "node:crypto";
 
 import { getUser } from "../../commerce/commerce";
@@ -394,11 +395,11 @@ async function detectFindings(
        status = 'processing' AND updated_at <= $2 AND (lease_expires_at IS NULL OR lease_expires_at <= $3)
      ) OR (
        status = 'dead_letter' AND updated_at <= $1
-     )) AND (command_type <> 'neo_provider_capability' OR
+     )) AND (NOT (command_type = ANY($4::text[])) OR
        (privacy_erased_at IS NULL AND error_type IS DISTINCT FROM 'ProviderOutcomeClosedUnknown'))
      ORDER BY updated_at, id
      LIMIT 500`,
-    [agedCommandCutoff, agedCommandCutoff, now],
+    [agedCommandCutoff, agedCommandCutoff, now, DURABLE_DISPATCH_COMMAND_TYPES],
   );
   for (const row of agedCommands) {
     const dependency = commandDependency(row.command_type, row.aggregate_type, row.aggregate_id);
@@ -406,7 +407,7 @@ async function detectFindings(
       detector: "aged_command",
       sourceType: "outbox_command",
       sourceId: row.id,
-      provider: row.command_type === "neo_provider_capability" ? undefined : row.provider,
+      provider: usesDurableOutboxDispatch({ commandType: row.command_type }) ? undefined : row.provider,
       severity: dependency ? "critical" : "warning",
       summary: `Provider command ${row.id} is aged in ${row.status}.`,
       evidence: {
@@ -428,18 +429,18 @@ async function detectFindings(
     `SELECT id, command_type, aggregate_type, aggregate_id, provider, status, reconciliation_status, updated_at
      FROM outbox_commands
      WHERE status = 'reconciling'
-       AND (updated_at <= $1 OR (command_type = 'neo_provider_capability' AND error_type = 'LateProviderReferenceConflict'))
-       AND (command_type <> 'neo_provider_capability' OR privacy_erased_at IS NULL)
+       AND (updated_at <= $1 OR (command_type = ANY($2::text[]) AND error_type = 'LateProviderReferenceConflict'))
+       AND (NOT (command_type = ANY($2::text[])) OR privacy_erased_at IS NULL)
      ORDER BY updated_at, id
      LIMIT 500`,
-    [callbackCutoff],
+    [callbackCutoff, DURABLE_DISPATCH_COMMAND_TYPES],
   );
   for (const row of reconcilingCommands) {
     findings.push({
       detector: "missing_callback",
       sourceType: "outbox_command",
       sourceId: row.id,
-      provider: row.command_type === "neo_provider_capability" ? undefined : row.provider,
+      provider: usesDurableOutboxDispatch({ commandType: row.command_type }) ? undefined : row.provider,
       severity: "critical",
       summary: `Provider command ${row.id} has not converged from reconciliation.`,
       evidence: {

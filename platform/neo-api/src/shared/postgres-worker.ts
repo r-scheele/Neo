@@ -14,6 +14,7 @@ type Request = {
   key?: string;
   lockId?: string;
   dropSchemaOnClose?: boolean;
+  tryLock?: boolean;
   requestId: string;
 };
 
@@ -80,7 +81,18 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const client = held?.client ?? await activePool.connect();
     const lockId = randomUUID();
     const key = required(request.key, "Advisory lock key");
-    try { await client.query(request.transactionId ? "SELECT pg_advisory_xact_lock(hashtext($1))" : "SELECT pg_advisory_lock(hashtext($1))", [key]); locks.set(lockId, { client, key, owned: !held, transactional: Boolean(request.transactionId) }); return { lockId }; }
+    try {
+      const fn = request.tryLock
+        ? request.transactionId ? "pg_try_advisory_xact_lock" : "pg_try_advisory_lock"
+        : request.transactionId ? "pg_advisory_xact_lock" : "pg_advisory_lock";
+      const result = await client.query<{ acquired: boolean }>(`SELECT ${fn}(hashtext($1)) AS acquired`, [key]);
+      if (request.tryLock && !result.rows[0]?.acquired) {
+        if (!held) client.release();
+        return {};
+      }
+      locks.set(lockId, { client, key, owned: !held, transactional: Boolean(request.transactionId) });
+      return { lockId };
+    }
     catch (error) { if (!held) client.release(); throw error; }
   }
   if (request.operation === "unlock") {

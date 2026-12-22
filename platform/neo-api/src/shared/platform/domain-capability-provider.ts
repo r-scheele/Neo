@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AppDatabase } from "../db";
 import {
   AmbiguousProviderError, assertOutsideDurableDispatchPreparation, createDurableOutboxEvidenceVerifier,
-  DurableOutboxPreDispatchError, enqueueOutboxCommand, getOutboxCommand,
+  DurableOutboxPreDispatchError, enqueueOutboxCommand, getOutboxCommand, isRetryableDurablePreDispatchDatabaseError,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY,
   recordDurableOutboxDispatchReference, type OutboxCommand,
 } from "../durable-queue";
@@ -22,7 +22,7 @@ import {
 import type { ProviderState } from "./domain-provider";
 import { defineDomainPolicyRegistration, evaluateDomainPolicy } from "./domain-policy";
 import { isVersionedContractId, type VersionedContractId } from "./domain-tools";
-import { withHomesCapabilityDispatchGate } from "./homes-capability-dispatch";
+import { HomesCapabilityDispatchGateTimeout, withHomesCapabilityDispatchGate } from "./homes-capability-dispatch";
 
 export type CapabilityScope = {
   tenantId: string;
@@ -212,18 +212,24 @@ export function bindProviderCapability<TInput, TOutput>(
     if (intent.quote) assertFreshCapabilityQuote(intent.quote, time);
   }
 
-  async function lockHomesParticipants(tx: AppDatabase, scope: CapabilityScope): Promise<string[]> {
+  async function readHomesParticipants(tx: AppDatabase, scope: CapabilityScope) {
     if (owner !== "homes") return [];
     const actorKey = scope.actorId.startsWith("participant:") ? scope.actorId.slice("participant:".length) : scope.actorId;
     const participants = await tx.query<{ id: string; canonical_phone: string; erased_at: string | null }>(
       `SELECT id, canonical_phone, erased_at FROM homes_participants WHERE tenant_id = $1
          AND (id IN ($2, $3) OR user_id = $3 OR canonical_phone IN ($3, '+' || $3))
-       ORDER BY canonical_phone, id`, [scope.tenantId, scope.subjectId, actorKey],
+       ORDER BY id`, [scope.tenantId, scope.subjectId, actorKey],
     );
     if (!participants.some(({ id }) => id === scope.subjectId)
         || scope.actorId.startsWith("participant:") && !participants.some(({ id }) => id === actorKey)) {
       throw new DurableOutboxPreDispatchError("policy_denied");
     }
+    return participants;
+  }
+
+  async function lockHomesParticipants(tx: AppDatabase, scope: CapabilityScope): Promise<string[]> {
+    const participants = await readHomesParticipants(tx, scope);
+    // Introduction delivery also locks participant rows in ID order.
     for (const participant of participants) {
       if (participant.erased_at || participant.canonical_phone.startsWith("deleted:")) throw new DurableOutboxPreDispatchError("policy_denied");
       await withCanonicalParticipantLock(tx, participant.canonical_phone, async (locked) => {
@@ -426,44 +432,12 @@ export function bindProviderCapability<TInput, TOutput>(
 
   async function dispatch(command: CapabilityCommand) {
     const startedAt = now();
+    const dispatchStarted = performance.now();
     const deadline = new Date(Date.parse(startedAt) + dispatchTimeoutMs).toISOString();
-    let intent: CapabilityIntent<TInput> | undefined;
-    let leaseExpiresAt: string | undefined;
-    let homesParticipants: string[] = [];
-    try {
-      const marked = await markDurableOutboxDispatchStarted(db, command, startedAt, deadline, {
-        clock: now,
-        lockScope: async (tx) => {
-          if (owner === "homes") {
-            const saved = await loadAttempt(tx, await getOutboxCommand(tx, command.id));
-            homesParticipants = await lockHomesParticipants(tx, saved.payload);
-          }
-        },
-        prepare: async (tx, current) => {
-          const saved = await loadAttempt(tx, current);
-          const decision = await checkPolicy(tx, saved.payload);
-          if (decision !== "allowed") {
-            throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
-          }
-          const time = now();
-          if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
-            throw new CapabilityValidationError("stale");
-          }
-          checkQuote(saved.payload, time);
-          intent = saved.payload;
-          leaseExpiresAt = current.leaseExpiresAt;
-        },
-      });
-      if (!marked || !intent) throw new CapabilityValidationError("stale");
-    } catch (error) {
-      if (error instanceof PlatformDomainConfirmationError) throw new DurableOutboxPreDispatchError("policy_denied");
-      if (error instanceof CapabilityValidationError) throw new DurableOutboxPreDispatchError(error.code);
-      throw error;
-    }
-    const approved = intent;
-    const startTransport = AsyncLocalStorage.bind(async () => {
-      const remaining = Date.parse(deadline) - Date.parse(now());
-      if (remaining <= 0 || !leaseExpiresAt || now() >= leaseExpiresAt || now() >= approved.approvalExpiresAt!) {
+    const startTransport = AsyncLocalStorage.bind(async (approved: CapabilityIntent<TInput>, leaseExpiresAt: string) => {
+      const time = now();
+      const remaining = Math.min(Date.parse(deadline) - Date.parse(time), dispatchTimeoutMs - (performance.now() - dispatchStarted));
+      if (remaining <= 0 || time >= leaseExpiresAt || time >= approved.approvalExpiresAt!) {
         return capabilityOutboxResult(uncertain(approved, "unknown"));
       }
       let attemptedReference: string | undefined;
@@ -492,18 +466,53 @@ export function bindProviderCapability<TInput, TOutput>(
         clearTimeout(timeout);
       }
     });
-    if (owner !== "homes") return startTransport();
-    return withHomesCapabilityDispatchGate(db, command.tenantId, homesParticipants, async () => {
-      const current = await getOutboxCommand(db, command.id);
-      const active = await db.query<{ id: string }>(
-        `SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = ANY($2::text[])
-           AND erased_at IS NULL AND canonical_phone NOT LIKE 'deleted:%'`,
-        [command.tenantId, homesParticipants],
-      );
-      if (current.privacyErasedAt || current.status !== "processing" || current.leaseOwner !== command.leaseOwner
-          || active.length !== homesParticipants.length) return capabilityOutboxResult(uncertain(approved, "unknown"));
-      return startTransport();
-    });
+
+    const prepareAndDispatch = async (homesParticipants?: string[]) => {
+      let intent: CapabilityIntent<TInput> | undefined;
+      let leaseExpiresAt: string | undefined;
+      const marked = await markDurableOutboxDispatchStarted(db, command, now(), deadline, {
+        clock: now,
+        lockScope: async (tx) => {
+          if (owner === "homes") {
+            const saved = await loadAttempt(tx, await getOutboxCommand(tx, command.id));
+            const locked = await lockHomesParticipants(tx, saved.payload);
+            if (!isDeepStrictEqual(locked, homesParticipants)) throw new CapabilityValidationError("stale");
+          }
+        },
+        prepare: async (tx, current) => {
+          const saved = await loadAttempt(tx, current);
+          const decision = await checkPolicy(tx, saved.payload);
+          if (decision !== "allowed") {
+            throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
+          }
+          const time = now();
+          if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
+            throw new CapabilityValidationError("stale");
+          }
+          checkQuote(saved.payload, time);
+          intent = saved.payload;
+          leaseExpiresAt = current.leaseExpiresAt;
+        },
+      });
+      if (!marked || !intent || !leaseExpiresAt) throw new CapabilityValidationError("stale");
+      return startTransport(intent, leaseExpiresAt);
+    };
+
+    try {
+      if (owner !== "homes") return await prepareAndDispatch();
+      const saved = await loadAttempt(db, await getOutboxCommand(db, command.id));
+      const people = (await readHomesParticipants(db, saved.payload)).map(({ id }) => id);
+      const admissionDeadline = Math.min(Date.parse(deadline), Date.parse(command.leaseExpiresAt ?? ""), Date.parse(saved.expiresAt));
+      const originalBudget = admissionDeadline - Date.parse(startedAt);
+      return await withHomesCapabilityDispatchGate(db, command.tenantId, people, () => prepareAndDispatch(people),
+        () => Math.min(admissionDeadline - Date.parse(now()), originalBudget - (performance.now() - dispatchStarted)));
+    } catch (error) {
+      if (error instanceof HomesCapabilityDispatchGateTimeout) throw new DurableOutboxPreDispatchError("stale");
+      if (error instanceof PlatformDomainConfirmationError) throw new DurableOutboxPreDispatchError("policy_denied");
+      if (error instanceof CapabilityValidationError) throw new DurableOutboxPreDispatchError(error.code);
+      if (isRetryableDurablePreDispatchDatabaseError(error)) throw new DurableOutboxPreDispatchError("retryable_pre_dispatch", true);
+      throw error;
+    }
   }
 
   const verifyEvidence = createDurableOutboxEvidenceVerifier(async (command, marker, outcome, reference) => {
@@ -526,11 +535,11 @@ export function bindProviderCapability<TInput, TOutput>(
   });
 
   function verifyReceipt(commandId: string, reference: string, outcome: ReceiptOutcome) {
-    return verifyEvidence(db, commandId, outcome, now(), reference);
+    return verifyEvidence(db, commandId, outcome, now, reference);
   }
 
   function verifyNotReceived(commandId: string) {
-    return verifyEvidence(db, commandId, "not_received", now());
+    return verifyEvidence(db, commandId, "not_received", now);
   }
 
   return { reference, bindingKey, review, execute, dispatch, verifyReceipt, verifyNotReceived };

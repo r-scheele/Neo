@@ -5,6 +5,7 @@ import {
   PARTICIPANT_ERASURE_TEXT_PLACEHOLDER, type ParticipantErasureColumns,
 } from "../neo-core/data-classification";
 import { insertAuditLogAsync } from "../shared/audit";
+import { DURABLE_DISPATCH_COMMAND_TYPES } from "../shared/durable-queue";
 import type { AppDatabase } from "../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
 import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
@@ -528,7 +529,7 @@ async function revokeHomesAccess(
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
-     WHERE domain = 'homes' AND tenant_id = $2 AND command_type <> 'neo_provider_capability' AND privacy_erased_at IS NULL AND (
+     WHERE domain = 'homes' AND tenant_id = $2 AND NOT (command_type = ANY($7::text[])) AND privacy_erased_at IS NULL AND (
        aggregate_id = ANY($3::text[])
        OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
          SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5))
@@ -546,7 +547,7 @@ async function revokeHomesAccess(
            AND EXISTS (SELECT 1 FROM homes_introductions introduction WHERE introduction.tenant_id = $2
              AND $6 IN (introduction.seeker_participant_id, introduction.lister_participant_id)
              AND strpos(canonical_payload_json, '"introductionId":"' || introduction.id || '"') > 0)))))`,
-    [now, tenantId, keys, pattern, key, participantId],
+    [now, tenantId, keys, pattern, key, participantId, DURABLE_DISPATCH_COMMAND_TYPES],
   );
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
   counts.inboxEvents = await count(
@@ -574,38 +575,38 @@ async function revokeHomesAccess(
   const capabilityApprovalIds = capabilityApprovals.map(({ id }) => id);
   if (capabilityApprovals.length > 0) {
     const commands = await db.query<{ id: string }>(
-      `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND domain = 'homes' AND command_type = 'neo_provider_capability'
+      `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND domain = 'homes' AND command_type = ANY($3::text[])
         AND action_id = ANY($2::text[]) AND privacy_erased_at IS NULL ORDER BY id FOR UPDATE`,
-      [tenantId, capabilityApprovalIds],
+      [tenantId, capabilityApprovalIds, DURABLE_DISPATCH_COMMAND_TYPES],
     );
     const commandIds = commands.map(({ id }) => id);
     counts.outboxCommands += await count(
       `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}',
          response_json = CASE
-           WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+           WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
              THEN '{"dispatchState":"started","outcome":"unknown"}'
            WHEN status = 'completed' THEN '{"dispatchState":"started","outcome":"settled"}'
            ELSE NULL END,
-         status = CASE WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+         status = CASE WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
              THEN 'reconciling' WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
          reconciliation_status = CASE
-           WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+           WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
              THEN 'pending' ELSE reconciliation_status END,
-         error_type = CASE WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+         error_type = CASE WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
            THEN 'ErasedDispatchNeedsReview' ELSE error_type END,
          provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
          lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
          idempotency_key = 'erased:' || id, updated_at = $1
-       WHERE tenant_id = $2 AND domain = 'homes' AND command_type = 'neo_provider_capability'
+       WHERE tenant_id = $2 AND domain = 'homes' AND command_type = ANY($4::text[])
          AND id = ANY($3::text[]) AND privacy_erased_at IS NULL`,
-      [now, tenantId, commandIds],
+      [now, tenantId, commandIds, DURABLE_DISPATCH_COMMAND_TYPES],
     );
     await db.execute(
       `DELETE FROM outbox_aggregate_sequences sequence
-       WHERE sequence.aggregate_type = 'neo_provider_capability' AND sequence.aggregate_id = ANY($1::text[])
+       WHERE sequence.aggregate_type = ANY($2::text[]) AND sequence.aggregate_id = ANY($1::text[])
          AND NOT EXISTS (SELECT 1 FROM outbox_commands command WHERE command.aggregate_type = sequence.aggregate_type
            AND command.aggregate_id = sequence.aggregate_id AND command.privacy_erased_at IS NULL)`,
-      [capabilityApprovals.map(({ subject_id }) => subject_id)],
+      [capabilityApprovals.map(({ subject_id }) => subject_id), DURABLE_DISPATCH_COMMAND_TYPES],
     );
   }
   counts.confirmations = await count(

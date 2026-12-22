@@ -18,6 +18,7 @@ export interface AppDatabase {
   execute(sql: string, params?: unknown[]): Promise<ExecuteResult>;
   transaction<T>(action: (db: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }): Promise<T>;
   withAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<T>;
+  tryWithAdvisoryLock?<T>(key: string, action: () => Promise<T> | T): Promise<{ value: T } | undefined>;
   close(): Promise<void>;
 }
 
@@ -195,7 +196,7 @@ class PostgresDatabase implements AppDatabase {
           await this.#async({ operation: "commit", transactionId });
           return result;
         } catch (error) {
-          await this.#async({ operation: "rollback", transactionId });
+          await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);
           throw error;
         }
       });
@@ -209,6 +210,19 @@ class PostgresDatabase implements AppDatabase {
     try {
       return current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action);
     } finally { await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId })); }
+  }
+
+  async tryWithAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<{ value: T } | undefined> {
+    await this.#ready;
+    const current = this.#advisory.getStore();
+    const { lockId } = await this.#withConnectionOperation(() =>
+      this.#async({ operation: "lock", key, tryLock: true, transactionId: this.#activeTransactionId(), lockId: current?.lockId }));
+    if (!lockId) return undefined;
+    try {
+      return { value: current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action) };
+    } finally {
+      await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId }));
+    }
   }
 
   async close(): Promise<void> {
@@ -244,6 +258,7 @@ type WorkerRequest = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
   dropSchemaOnClose?: boolean;
+  tryLock?: boolean;
 };
 type WorkerResponse = {
   ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
