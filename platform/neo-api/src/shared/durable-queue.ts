@@ -1037,13 +1037,14 @@ function matchesDurableEvidence(
 
 export type DurableProviderOutcome = DurableResolutionOutcome | "unknown" | "closed_as_unknown";
 
+/** An unsent command has no provider outcome. */
 export function durableProviderOutcome(command: OutboxCommand<unknown, string>): DurableProviderOutcome | undefined {
   if (!usesDurableOutboxDispatch(command)) return undefined;
   if (command.errorType === "ProviderOutcomeClosedUnknown" || command.errorType === "ErasedAttemptClosedUnknown") return "closed_as_unknown";
   if (command.status === "completed") return "succeeded";
   if (command.errorType === "ProviderAttemptNotReceived") return "not_received";
   if (command.errorType === "ReconciliationFailed") return "failed";
-  return "unknown";
+  if (command.status === "reconciling" || durableOutboxDispatchStarted(command)) return "unknown";
 }
 
 export async function previewDurableOutboxClose(db: AppDatabase, id: string, erased: boolean) {

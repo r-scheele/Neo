@@ -1118,6 +1118,7 @@ test("Homes erasure and marked provider dispatch settle in either order", async 
       assert.ok(erased.privacyErasedAt);
       assert.equal(erased.providerReference, undefined);
       assert.deepEqual(erased.response, dispatchFirst ? { dispatchState: "started", outcome: "unknown" } : undefined);
+      assert.equal(durableProviderOutcome(erased), dispatchFirst ? "unknown" : undefined);
     }
   } finally {
     await db.close();
