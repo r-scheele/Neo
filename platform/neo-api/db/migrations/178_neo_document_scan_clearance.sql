@@ -27,6 +27,17 @@ ALTER TABLE neo_document_review_events
     reviewer_user_id IS NOT NULL OR decision = 'replacement_requested'
   );
 
+ALTER TABLE neo_public_access_tokens
+  ADD COLUMN correction_form_grant_id TEXT REFERENCES neo_public_access_tokens(id) ON DELETE CASCADE,
+  ADD COLUMN correction_submitted_at TEXT,
+  ADD CONSTRAINT neo_public_correction_scope CHECK (
+    (correction_form_grant_id IS NULL AND correction_submitted_at IS NULL)
+    OR (correction_form_grant_id IS NOT NULL AND correction_submitted_at IS NOT NULL AND scope_type = 'submission')
+  );
+
+CREATE INDEX idx_neo_public_correction_form_grant
+  ON neo_public_access_tokens (correction_form_grant_id) WHERE correction_form_grant_id IS NOT NULL;
+
 CREATE INDEX idx_neo_document_legacy_scan
   ON neo_document_revisions (workspace_id, legacy_scan_retry_at NULLS FIRST, id)
   WHERE scan_state IS NULL AND (legacy_scan_reason IS NULL OR legacy_scan_reason IN ('missing', 'changed'))

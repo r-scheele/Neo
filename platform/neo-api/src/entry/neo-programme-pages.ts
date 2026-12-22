@@ -1,6 +1,6 @@
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
-import { exportNeoDocumentChecklist, getNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError, neoRequiredDocumentBlockers } from "../neo-core/document-collection";
+import { exportNeoDocumentChecklist, getNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
 import { NeoFormDraftError, readNeoRecoveredFormResubmission, resubmitNeoRecoveredForm } from "../neo-core/form-drafts";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError } from "../neo-core/programme-runtime";
@@ -205,7 +205,8 @@ async function applicantDocumentsResponse(
       return `<tr><td class="applicant-reference">${escapeHtml(submissionId)}</td><td>${t(status === "complete" ? "Complete" : "Incomplete")}</td>
       <td><a href="${applicantPath}">${t("Export checklist")}</a>
       ${canResubmitRecoveredForm && canConfirm ? `<a href="${applicantPath}/resubmit">${t("Resubmit application")}</a>` : ""}
-      ${documentBlockers?.map(({ label, message }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}</p>`).join("") ?? ""}</td></tr>`;
+      ${documentBlockers?.map(({ label, message, applicantMayOmit }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}
+         ${applicantMayOmit ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("") ?? ""}</td></tr>`;
     }).join("");
     const query = new URLSearchParams();
     if (completion) query.set("completion", completion);
@@ -245,13 +246,13 @@ async function recoveredFormResponse(
   const listPath = "/" + parts.slice(0, 6).map(encodeURIComponent).join("/");
   const proof = neoProgrammeFormProof(request.secret, ["neo-recovered-form", scope.workspaceId, scope.instanceId, scope.submissionId, sessionId]);
   try {
-    const { checklist } = await getNeoDocumentChecklist(db, actor.actorUserId, scope);
+    const { blockers = [] } = await getNeoDocumentChecklist(db, actor.actorUserId, scope, { forResubmission: true });
     const { revision, canResubmit, recovered } = await readNeoRecoveredFormResubmission(db, actor.actorUserId, scope);
     const copy = await loadNeoWorkspaceWebCopy(db, scope.workspaceId, copyConfig);
     const t = webText(copy);
-    const blockers = neoRequiredDocumentBlockers(checklist);
     if (!canResubmit || blockers.length) {
-      const details = blockers.map(({ label, message }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}</p>`).join("");
+      const details = blockers.map(({ label, message, applicantMayOmit }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}
+        ${applicantMayOmit ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("");
       return programmeHtmlResponse(method === "GET" ? 200 : 409, `<h1>${t("Application documents")}</h1>
         ${details || `<p>${t("There are still documents to replace.")}</p>`}
         <a href="${listPath}">${t("Back to applicant documents")}</a>`, copy.localized("web.Application documents", "Application documents"), copy);

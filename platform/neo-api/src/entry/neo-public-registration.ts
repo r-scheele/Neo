@@ -6,7 +6,7 @@ import {
   createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationForm, readNeoPublicRegistrationStatus,
   recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
-import { getNeoRegistrationDocuments, NeoDocumentCollectionError, neoRequiredDocumentBlockers, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { getNeoRegistrationDocuments, NeoDocumentCollectionError, neoDocumentResubmissionBlockers, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { LEGACY_DOCUMENT_SCAN_REASON, NeoDocumentClearanceError } from "../neo-core/document-clearance";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
@@ -262,7 +262,7 @@ export async function neoPublicRegistrationResponse(
       const optional = optionalDocumentChoices(copy, draft, documents);
       if (draft.replacement) {
         const recovered = draft.replacement.recovered && draft.replacement.canResubmit;
-        const blockers = neoRequiredDocumentBlockers(documents?.items ?? []);
+        const blockers = neoDocumentResubmissionBlockers(documents?.items ?? []);
         const recoveredNotice = recovered
           ? `<p>${escapeHtml(copy.web("The original document was found and passed its file check."))}</p>` : "";
         const submitLabel = recovered ? escapeHtml(copy.web("Resubmit application")) : t("submitReplacement");
@@ -454,7 +454,7 @@ function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents
       const item = documents.items.find(({ fieldKey, currentRevisionId }) => fieldKey === field.key && currentRevisionId === id);
       if (!item || item.scan || (item.status !== "awaiting_review" && item.status !== "accepted")) {
         const message = item?.status === "rejected" ? "Submit without {label}. Staff rejected this file."
-          : item?.scan?.state === "check_pending" ? "Submit without {label}. The file check is still running." : "Submit without {label}. This file is unavailable.";
+          : item?.scan?.state === "check_pending" ? "Submit without {label}. The file is waiting for a check." : "Submit without {label}. This file is unavailable.";
         const text = copy.web(message, { label: item?.label ?? field.label });
         choices.push(`<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
       }

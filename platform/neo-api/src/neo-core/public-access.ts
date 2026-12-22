@@ -46,6 +46,7 @@ type TokenRow = {
   capabilities_json: string; label: string | null; status: NeoPublicAccessStatus; expires_at: string;
   max_uses: number | null; used_count: number; created_by_user_id: string; revoked_by_user_id: string | null;
   revoked_at: string | null; created_at: string; updated_at: string;
+  correction_form_grant_id: string | null; correction_submitted_at: string | null;
 };
 
 export type NeoPublicAccessErrorCode = NeoTenantIsolationErrorCode | "invalid_token" | "rate_limited";
@@ -248,9 +249,10 @@ export async function resolveNeoRegistrationFormAccess(db: AppDatabase, input: R
 async function readReplacementAccess(db: AppDatabase, input: RegistrationFormAccess, row: TokenRow) {
   if (row.max_uses === null || row.used_count < row.max_uses) return undefined;
   // The original form grant can re-open only a staff-reopened registration with a document correction.
-  const corrections = await readNeoDocumentCorrections(db, input, row.id);
+  const corrections = await readNeoDocumentCorrections(db, input, row.correction_form_grant_id ?? row.id);
   if (!corrections) throw invalidToken();
-  return corrections;
+  const { canResubmit, recovered, recovery } = corrections;
+  return { canResubmit, recovered, recovery };
 }
 
 export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
@@ -435,6 +437,63 @@ export async function readNeoWhatsAppRegistrationAccess(db: AppDatabase, input: 
   return { submissionId: row.submission_id, statusToken, formToken: usableFormToken };
 }
 
+export async function readNeoWhatsAppCorrectionAccess(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string; operationKey: string; secret: string; submissionId?: string;
+  handoff?: { commandId: string; expiresAt: string; issue: boolean };
+}) {
+  return await db.transaction(async (tx) => {
+    const now = new Date().toISOString();
+    const original = await tx.queryOne<{ submission_id: string; form_grant_id: string; created_by_user_id: string }>(
+      `SELECT start.submission_id, start.form_grant_id, form.created_by_user_id
+       FROM neo_public_registration_starts start
+       JOIN neo_workspaces workspace ON workspace.id = start.workspace_id AND workspace.status = 'active'
+       JOIN neo_public_access_tokens form ON form.id = start.form_grant_id AND form.workspace_id = start.workspace_id
+       JOIN neo_public_access_tokens status ON status.id = start.status_grant_id AND status.workspace_id = start.workspace_id
+       JOIN neo_public_access_tokens programme ON programme.id = start.programme_grant_id AND programme.workspace_id = start.workspace_id
+       WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.operation_digest = $3
+         AND ($4::text IS NULL OR start.submission_id = $4) AND start.whatsapp_origin_event_id IS NOT NULL
+         AND form.status <> 'revoked' AND status.status <> 'revoked' AND programme.status <> 'revoked'
+         AND form.used_count = 1 AND status.capabilities_json::jsonb ? 'document.upload'
+         AND (status.max_uses IS NULL OR status.used_count < status.max_uses)
+         AND (form.status = 'expired' OR status.status = 'expired' OR form.expires_at <= $5 OR status.expires_at <= $5)
+       FOR SHARE OF form, status, programme`,
+      [input.workspaceId, input.instanceId, hashToken(input.operationKey), input.submissionId ?? null, now],
+    );
+    if (!original) return undefined;
+    const submissionId = original.submission_id;
+    const corrections = await readNeoDocumentCorrections(tx, { ...input, submissionId }, original.form_grant_id);
+    if (!corrections || (corrections.canResubmit && !corrections.replacementUploaded)) return undefined;
+    if (!input.handoff) return { submissionId, statusToken: null, formToken: null };
+    const { commandId, expiresAt, issue } = input.handoff;
+    if (expiresAt <= now) return undefined;
+    const pair = (role: string) => createHmac("sha256", input.secret)
+      .update(JSON.stringify(["neo-registration-correction-v1", input.workspaceId, input.instanceId, submissionId, commandId, role])).digest("base64url");
+    const formToken = pair("form");
+    const statusToken = pair("status");
+    if (issue) {
+      // An exhausted form grant always goes through the registration correction checks.
+      for (const [token, capabilities, maxUses, usedCount] of [
+        [formToken, ["form.submit"], 1, 1],
+        [statusToken, ["status.read_own", "document.upload"], null, 0],
+      ] as const) {
+        const inserted = await tx.queryOne<{ id: string }>(
+          `INSERT INTO neo_public_access_tokens (id, workspace_id, token_hash, scope_type, scope_ref, capabilities_json,
+             status, expires_at, max_uses, used_count, created_by_user_id, created_at, updated_at, correction_form_grant_id, correction_submitted_at)
+           VALUES ($1,$2,$3,'submission',$4,$5,'active',$6,$7,$8,$9,$10,$10,$11,$12)
+           ON CONFLICT (token_hash) DO NOTHING RETURNING id`,
+          [randomUUID(), input.workspaceId, hashToken(token), submissionId, JSON.stringify(capabilities), expiresAt, maxUses,
+            usedCount, original.created_by_user_id, now, original.form_grant_id, corrections.submittedAt],
+        );
+        if (inserted && token === formToken) await recordNeoWorkspaceAuditEvent(tx, {
+          workspaceId: input.workspaceId, actor: { type: "public_token" }, action: "neo.public_registration.correction_access_issued",
+          subjectType: "neo_programme_submission", subjectId: submissionId, now, metadata: { instanceId: input.instanceId, expiresAt },
+        });
+      }
+    }
+    return { submissionId, statusToken, formToken };
+  });
+}
+
 function publicTokenHash(value: unknown): string {
   const token = typeof value === "string" ? value.trim() : "";
   if (token.length < 20 || token.length > 200) throw invalidToken();
@@ -457,6 +516,25 @@ async function readPublicToken(
   );
   if (!row) throw invalidToken();
   if (input.requiredCapability !== undefined && !parseCapabilities(row.capabilities_json).includes(input.requiredCapability)) throw invalidToken();
+  if (row.correction_form_grant_id) {
+    const binding = await db.queryOne(
+      `SELECT 1 FROM neo_public_registration_starts start
+       JOIN neo_programme_submissions submission ON submission.workspace_id = start.workspace_id
+         AND submission.instance_id = start.instance_id AND submission.id = start.submission_id
+       JOIN neo_public_access_tokens form ON form.id = start.form_grant_id AND form.workspace_id = start.workspace_id
+       JOIN neo_public_access_tokens status ON status.id = start.status_grant_id AND status.workspace_id = start.workspace_id
+       JOIN neo_public_access_tokens programme ON programme.id = start.programme_grant_id AND programme.workspace_id = start.workspace_id
+       WHERE start.workspace_id = $1 AND start.submission_id = $2 AND start.form_grant_id = $3
+         AND form.status <> 'revoked' AND status.status <> 'revoked' AND programme.status <> 'revoked'
+         AND (status.max_uses IS NULL OR status.used_count < status.max_uses)
+         AND ((submission.status = 'changes_requested' AND submission.submitted_at = $4)
+           OR (submission.status = 'submitted' AND $5::boolean))
+       ${lock ? "FOR SHARE OF form, status, programme" : ""}`,
+      [row.workspace_id, row.scope_ref, row.correction_form_grant_id, row.correction_submitted_at,
+        input.requiredCapability === "status.read_own" || input.requiredCapability === "form.submit"],
+    );
+    if (!binding) throw invalidToken();
+  }
   return row;
 }
 

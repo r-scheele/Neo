@@ -166,13 +166,15 @@ async function ensureDocumentRequest(
   return { id: existing.id, view };
 }
 
-export async function getNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef) {
+export async function getNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef, options?: { forResubmission: true }) {
   return await db.transaction(async (tx) => {
     const facts = await loadSubmissionFacts(tx, input, false);
     await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, facts.definition_id, "document.read");
     await requireDocumentRequest(tx, input);
     const requirements = await readRequirements(tx, input.workspaceId, facts);
-    return { versionId: facts.version_id, checklist: await checklist(tx, input, requirements, new Date().toISOString()) };
+    const fields = await checklist(tx, input, requirements, new Date().toISOString());
+    return { versionId: facts.version_id, checklist: fields,
+      ...(options?.forResubmission && { blockers: neoDocumentResubmissionBlockers(fields, JSON.parse(facts.answers_json)) }) };
   });
 }
 
@@ -260,15 +262,24 @@ export async function listNeoDocumentsForReview(
 
 type DocumentCompletion = "complete" | "incomplete";
 type ApplicantCompletion = { requestId: string; submissionId: string; completion: DocumentCompletion; canResubmitRecoveredForm?: true;
-  documentBlockers?: ReturnType<typeof neoRequiredDocumentBlockers> };
+  documentBlockers?: ReturnType<typeof neoDocumentResubmissionBlockers> };
 
-export function neoRequiredDocumentBlockers(fields: readonly {
+export function neoDocumentResubmissionBlockers(fields: readonly {
   fieldKey: string; label: string; required: boolean; expiredRecovery?: true; scan?: { state: string };
-}[]) {
-  return fields.flatMap(({ fieldKey, label, required, expiredRecovery, scan }) => {
-    if (expiredRecovery) return [{ fieldKey, label, message: "The recovered file expired. A new copy is needed." }];
-    if (required && scan?.state === "check_pending") return [{ fieldKey, label, message: "The file check is still running." }];
-    if (required && scan?.state === "check_unresolved") return [{ fieldKey, label, message: "The file is unavailable while its check is reviewed." }];
+  documentId?: string; status: string;
+}[], savedAnswers?: Record<string, unknown>): { fieldKey: string; label: string; message: string; applicantMayOmit?: boolean }[] {
+  return fields.flatMap(({ fieldKey, label, required, expiredRecovery, scan, documentId, status }) => {
+    const included = typeof savedAnswers?.[fieldKey] === "string";
+    const staff = savedAnswers !== undefined;
+    if (expiredRecovery) return [{ fieldKey, label, message: "The file expired. A new copy is needed." }];
+    if (required || (staff && included)) {
+      const message = scan?.state === "check_pending" ? "The file is waiting for a check."
+        : scan?.state === "check_unresolved" ? "The file is unavailable while its check is reviewed."
+          : status === "rejected" ? "Staff rejected this file."
+            : staff && (!documentId || savedAnswers[fieldKey] !== documentId
+              || (status !== "accepted" && status !== "awaiting_review")) ? "A checked copy is needed." : undefined;
+      if (message) return [{ fieldKey, label, message, applicantMayOmit: !required && included }];
+    }
     return [];
   });
 }
@@ -346,7 +357,7 @@ export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: st
         if (submission.submission_status === "changes_requested" && submission.form_key && instance.programme_status === "open") {
           const corrections = await readNeoDocumentCorrections(tx, request);
           if (corrections?.recovery) {
-            const blockers = neoRequiredDocumentBlockers(fields);
+            const blockers = neoDocumentResubmissionBlockers(fields, JSON.parse(submission.answers_json));
             if (blockers.length) item.documentBlockers = blockers;
             if (canManage === undefined) {
               try {
@@ -529,11 +540,10 @@ async function reserveInitiallyMissingDocuments(
 
 async function reserveDocumentReminder(
   db: AppDatabase, input: RequestRef, fieldKey: string, purpose: "missing" | "expires_soon" | "replacement_requested",
-  dueAt: string, revisionId?: string, reviewSequence?: number, recoveryExpiry = false,
+  dueAt: string, revisionId?: string, reviewSequence?: number,
 ) {
   const id = createHash("sha256").update(JSON.stringify([
     input.workspaceId, input.requestId, fieldKey, purpose, revisionId ?? null, reviewSequence ?? null,
-    ...(recoveryExpiry ? ["recovery_expiry"] : []),
   ])).digest("hex");
   await db.execute(
     `INSERT INTO neo_document_reminders (id, workspace_id, request_id, field_key, revision_id, review_sequence, purpose, due_at, created_at)
@@ -683,6 +693,7 @@ async function uploadDocument(
       const prior = await confirmCurrentDocument(tx, input, facts);
       const now = new Date().toISOString();
       if (current.valid_until <= now) throw unavailable();
+      const correctionAt = prior?.replacement_requested && input.formToken !== undefined ? facts.submitted_at : null;
       if (prior) {
         await tx.execute(
           "UPDATE neo_document_revisions SET replaced_at = $1 WHERE workspace_id = $2 AND request_id = $3 AND id = $4",
@@ -690,10 +701,11 @@ async function uploadDocument(
         );
       }
       const finalized = await tx.queryOne<DocumentRevision>(
-        `UPDATE neo_document_revisions SET status = 'awaiting_review', finalized_at = $5, scan_state = 'accepted', scan_digest = $6
+        `UPDATE neo_document_revisions SET status = 'awaiting_review', finalized_at = $5, scan_state = 'accepted', scan_digest = $6,
+           legacy_copy_satisfied_at = $8
          WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND uploaded_by_token_id = $4
            AND status = 'staging' AND scan_state = 'pending' AND storage_key = $7 AND content_hash = $6 RETURNING *`,
-        [input.workspaceId, input.requestId, staged.id, access.id, now, hash, key],
+        [input.workspaceId, input.requestId, staged.id, access.id, now, hash, key, correctionAt],
       );
       if (!finalized) throw unavailable();
       await bindToDraft?.(tx, finalized.id);
@@ -701,7 +713,7 @@ async function uploadDocument(
         const dueAt = new Date(Date.parse(finalized.valid_until) - requirement.remindBeforeDays * DAY_MS).toISOString();
         await reserveDocumentReminder(tx, input, input.fieldKey, "expires_soon", dueAt, finalized.id);
       }
-      if (requirement.required) {
+      if (requirement.required || correctionAt) {
         await reserveDocumentReminder(tx, input, input.fieldKey, "missing", finalized.valid_until, finalized.id);
       }
       await auditDocument(tx, input.workspaceId, { type: "public_token" }, "neo.document.uploaded", finalized.id, {
@@ -863,6 +875,10 @@ export async function reviewNeoDocument(
       [randomUUID(), input.workspaceId, input.requestId, input.documentId, actor.actorUserId, input.decision, reviewed.review_sequence, now],
     );
     if (input.decision === "replacement_requested") {
+      if (expiredRecovery && revision.valid_until <= now) await tx.execute(
+        `DELETE FROM neo_document_reminders WHERE workspace_id = $1 AND request_id = $2 AND revision_id = $3 AND purpose = 'missing'`,
+        [input.workspaceId, input.requestId, revision.id],
+      );
       await reserveDocumentReminder(tx, input, revision.field_key, "replacement_requested", now, revision.id, reviewed.review_sequence);
     }
     await auditDocument(tx, input.workspaceId, { type: "user", userId: actor.actorUserId }, "neo.document.reviewed", reviewed.id, {
@@ -1101,8 +1117,9 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
   const requirements = await readRequirements(db, input.workspaceId, facts);
   const field = (await checklist(db, scope, requirements, input.now)).find(({ fieldKey }) => fieldKey === reminder.field_key);
   if (!field) return undefined;
+  const expiredCorrection = reminder.purpose === "missing" && field.expiredRecovery && field.currentRevisionId === reminder.revision_id;
   if (reminder.purpose === "missing") {
-    if (!field.required || field.status !== "missing") return undefined;
+    if (!expiredCorrection && (!field.required || field.status !== "missing")) return undefined;
     const latestFile = await db.queryOne<{ id: string }>(
       `SELECT id FROM neo_document_revisions WHERE workspace_id = $1 AND request_id = $2 AND field_key = $3
          AND finalized_at IS NOT NULL ORDER BY finalized_at DESC, id DESC LIMIT 1`, [input.workspaceId, scope.requestId, reminder.field_key],
@@ -1113,19 +1130,12 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
     if (FINAL_SUBMISSION_STATUSES.includes(facts.submission_status)) return undefined;
     if (field.status !== "replacement_requested" || !field.currentRevisionId || field.currentRevisionId !== reminder.revision_id) return undefined;
     const revision = await loadDocumentRevision(db, scope, field.currentRevisionId);
-    if (revision.review_sequence !== reminder.review_sequence) {
-      if (!field.expiredRecovery) return undefined;
-      const newerRequest = await db.queryOne(
-        `SELECT 1 FROM neo_document_review_events WHERE workspace_id = $1 AND request_id = $2 AND revision_id = $3
-         AND review_sequence = $4 AND decision = 'replacement_requested'`,
-        [scope.workspaceId, scope.requestId, field.currentRevisionId, revision.review_sequence],
-      );
-      if (newerRequest) return undefined;
-    }
+    if (revision.review_sequence !== reminder.review_sequence) return undefined;
   }
   if (reminder.purpose === "expires_soon"
     && (field.documentId !== reminder.revision_id || !["awaiting_review", "accepted"].includes(field.status))) return undefined;
-  return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key, purpose: reminder.purpose, dueAt: reminder.due_at };
+  return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key,
+    purpose: expiredCorrection ? "replacement_requested" as const : reminder.purpose, dueAt: reminder.due_at };
 }
 
 type EligibleDocumentReminder = NonNullable<Awaited<ReturnType<typeof getEligibleNeoDocumentReminder>>>;
@@ -1338,8 +1348,7 @@ export async function rescanLegacyNeoDocuments(
             [input.workspaceId, claimed.request_id, id, current.review_sequence],
           );
           if (facts?.submitted_at) {
-            // Keep the reminder tied to the existing review event, with a new delivery identity for expiry.
-            await reserveDocumentReminder(tx, scope, current.field_key, "replacement_requested", current.valid_until, id, current.review_sequence, true);
+            await reserveDocumentReminder(tx, scope, current.field_key, "missing", current.valid_until, id);
           }
         }
         if (revision && (accepted || reason)) {

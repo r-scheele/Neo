@@ -7,19 +7,28 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import {
+  createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN,
+} from "../../../whatsapp/neo-registration/src/registration";
 import { createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { configuredDocumentScanner } from "../src/entry/neo-document-scanner";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
+import { approveNeoMessageTemplate, bindNeoMessageRecipient, configureNeoMessageChannel, dispatchNeoApplicationMessage,
+  inviteNeoMessageRecipient, listNeoInAppMessages, setNeoMessagePreference } from "../src/neo-core/application-messaging";
 import { getEligibleNeoDocumentReminder, getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
 import { readNeoDocumentCorrections } from "../src/neo-core/document-review-state";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
+import { isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../src/neo-core/programme-message-sources";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { openDatabase, runMigrations } from "../src/shared/db";
+import { claimNextOutboxCommand, completeOutboxCommand, receiveInboxEvent } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
+import { CHANNEL_ROUTE_SCHEMA_VERSION, type ChannelRoute } from "../src/shared/platform/channel-routing";
 import { createUploadStorageFromEnv } from "../src/shared/uploads";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import {
   documentDatabase, documentOrigin, secret, seedPublicDocumentRegistration, startSyntheticDocumentServer, syntheticPdf, syntheticReplacement,
 } from "./neo-core-public-document-fixture";
@@ -74,7 +83,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     return { now, key: prior.storage_key };
   }
   await runMigrations(db);
-  const { actor, programme, join: registrationLink } = await seedPublicDocumentRegistration(db);
+  const { actor, programme, join: registrationLink, versionId } = await seedPublicDocumentRegistration(db);
   const scanner = resolve("test/neo-core-public-document-scanner.sh");
   const resetRegistrationWindow = () => db.execute(
     `UPDATE rate_limit_buckets SET reset_at = $1
@@ -93,6 +102,9 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     const start = await request(startPath, startCookie);
     const started = await request(startPath, startCookie, new URLSearchParams({ csrf: hidden(await start.text(), "csrf") }));
     assert.equal(started.status, 303);
+    return saveApplicant(index, started, operationKey);
+  }
+  async function saveApplicant(index: number, started: Response, operationKey = "") {
     const path = started.headers.get("location")!;
     const cookie = cookieFrom(started);
     const [formToken, statusToken] = cookie.slice(cookie.indexOf("=") + 1).split(".") as [string, string];
@@ -533,8 +545,51 @@ test("normal API startup serves registration uploads and a scoped post-submissio
       await createMerchant(db, { ownerUserId: reader.id, businessName: "Separate desk", category: "Services", whatsappNumber: readerPhone });
       const readerSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, readerPhone)).token);
       const readerCookie = sellerSessionCookie(readerSession, secret).split(";")[0]!;
+      const phone = "+2348014700513";
+      const route: ChannelRoute = { schemaVersion: CHANNEL_ROUTE_SCHEMA_VERSION, routeId: "test-academy-registration",
+        accountId: "test-account", addressId: "test-number", channel: "whatsapp", provider: "mock", tenantId: actor.workspaceId,
+        enabled: true, environment: "test", domain: NEO_REGISTRATION_DOMAIN, eventContractVersion: NEO_REGISTRATION_EVENTS,
+        turnContractVersion: NEO_REGISTRATION_TURN, operationalProfile: { displayAddress: "+2348014700199", credentialProfileId: "test", credentialVersion: "test",
+          featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" } };
+      const grant = new URL(await registrationLink(true), documentOrigin).searchParams.get("token")!;
+      let reply = "";
+      const queue = createNeoRegistrationQueue({ origin: documentOrigin, secret, routes: new Map([[route.routeId, route]]),
+        programmes: [{ routeId: route.routeId, programmeKey: "academy", instanceId: programme.instanceId,
+          pageKey: "enrolment", formKey: "student_registration", programmeToken: grant }],
+        providers: new Map([[route.routeId, { ...mockWhatsAppProvider, sendMessage(message) {
+          reply = message.body ?? "";
+          return { providerMessageId: randomUUID(), rawPayload: {} };
+        } }]]) });
+      async function claimCommand(matches: (id: string, key: string) => boolean) {
+        for (let n = 0; n < 30; n++) {
+          const command = await claimNextOutboxCommand(db, "scanner-correction-test");
+          if (!command) break;
+          if (matches(command.id, command.idempotencyKey)) return command;
+        }
+        assert.fail("The correction command was not queued");
+      }
+      async function chat(body: string, fromPhoneNumber = phone) {
+        const id = randomUUID();
+        const { event } = await receiveInboxEvent(db, { tenantId: actor.workspaceId, domain: route.domain, provider: route.provider,
+          eventContractVersion: NEO_REGISTRATION_EVENTS, eventType: "whatsapp_message", providerEventId: id,
+          conversationKey: `${route.routeId}:${fromPhoneNumber}`,
+          payload: { eventId: id, providerMessageId: id, fromPhoneNumber, messageType: "text", body, rawPayload: null, channelRoute: route,
+            channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } } });
+        await queue.inbox.whatsapp_message!(db, event);
+        const command = await claimCommand((_id, key) => key.endsWith(event.id));
+        reply = "";
+        const result = await queue.outbox.whatsapp_send!(db, command);
+        await completeOutboxCommand(db, command.id, result as { providerReference?: string });
+        return { reply, commandId: command.id };
+      }
+      const replyLink = (message: string) => {
+        const url = new URL(message.split("\n").at(-1)!);
+        return url.pathname + url.search;
+      };
       for (const [number, finish] of [[6, "applicant"], [7, "staff"], [8, "expired"]] as const) {
-        const guest = await applicant(number, true, randomUUID());
+        const guest = finish === "expired"
+          ? await saveApplicant(number, await request(replyLink((await chat("register academy")).reply)))
+          : await applicant(number, true, randomUUID());
         assert.equal((await upload(guest, uploadForm(await guest.view()))).status, 303);
         if (finish !== "applicant") {
           assert.equal((await upload(guest, uploadForm(await guest.view(), syntheticPdf, "supporting_letter"))).status, 303);
@@ -581,7 +636,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
             expectedReviewSequence: 0, decision: "replacement_requested" });
           assert.equal((await upload(guest, uploadForm(await guest.view(), syntheticReplacement, "supporting_letter"))).status, 303);
           const reminder = await db.queryOne<{ id: string }>(
-            "SELECT id FROM neo_document_reminders WHERE revision_id = $1 AND purpose = 'replacement_requested'", [original.id],
+            "SELECT id FROM neo_document_reminders WHERE revision_id = $1 AND purpose = 'missing'", [original.id],
           );
           assert.ok(reminder, "Recovery schedules a reminder if the original expires before resubmission");
           assert.equal(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now: new Date().toISOString() }), undefined);
@@ -594,25 +649,101 @@ test("normal API startup serves registration uploads and a scoped post-submissio
           const staff = await request(resubmitPath, staffCookie);
           assert.equal(staff.status, 200);
           const staffPage = await staff.text();
-          assert.match(staffPage, /School letter<\/strong> The recovered file expired/);
+          assert.match(staffPage, /School letter<\/strong> The file expired/);
           assert.doesNotMatch(staffPage, /Confirm resubmission/);
           await purgeExpiredNeoDocuments(db, localStorage, { workspaceId: actor.workspaceId, now });
           assert.deepEqual(await db.queryOne("SELECT status FROM neo_document_revisions WHERE id = $1", [original.id]), { status: "purged" });
           assert.ok(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now }));
-          const grant = await readNeoWhatsAppRegistrationAccess(db, { ...guest, secret });
-          assert.ok(grant?.formToken, "A reminder can still recover form access after the expired original is purged");
-          const reopened = await resume(guest, grant.formToken, grant.statusToken);
-          assert.equal(cookieFrom(reopened), guest.cookie);
-          const expiredPage = await guest.view();
-          assert.match(expiredPage, /School letter<\/strong> The recovered file expired/);
+          await db.execute(`UPDATE neo_public_access_tokens token SET expires_at = $2, status = 'expired'
+            FROM neo_public_registration_starts start WHERE start.submission_id = $1
+              AND token.workspace_id = start.workspace_id AND token.id IN (start.form_grant_id, start.status_grant_id)`, [guest.submissionId, past]);
+          assert.equal((await request(guest.path, guest.cookie)).status, 404);
+          assert.equal((await resume(guest)).status, 404);
+          const recipient = await createUser(db, { phoneNumber: phone, name: "Synthetic applicant", roles: ["buyer"] });
+          await inviteNeoMessageRecipient(db, { ...programme, submissionId: guest.submissionId, recipientUserId: recipient.id });
+          const recipientScope = { workspaceId: actor.workspaceId, actorUserId: recipient.id };
+          await bindNeoMessageRecipient(db, { ...guest, ...recipientScope });
+          const purpose = "document_replacement_requested";
+          const inApp = "synthetic_corrections";
+          await configureNeoMessageChannel(db, { ...actor, channel: "in_app", routeKey: inApp, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
+            new Map([[inApp, { workspaceId: actor.workspaceId, channel: "in_app" }]]));
+          await approveNeoMessageTemplate(db, { ...actor, versionId, channel: "in_app", purpose, capabilityKey: "notifications",
+            body: "Please replace the requested document for {{programme_name}}." });
+          await setNeoMessagePreference(db, { ...recipientScope, channel: "in_app", purpose, consented: true });
+          assert.equal(await sweepNeoDocumentMessages(db, { now }), 1);
+          const delivery = await db.queryOne<{ outbox_id: string }>(
+            "SELECT outbox_id FROM neo_application_messages WHERE submission_id = $1 AND source_id = $2", [guest.submissionId, reminder.id],
+          );
+          assert.ok(delivery);
+          const command = await claimCommand((id) => id === delivery.outbox_id);
+          await dispatchNeoApplicationMessage(db, command, undefined, undefined, isNeoProgrammeMessageSourceEligible);
+          const messages = await listNeoInAppMessages(db, recipientScope);
+          const resumeCommand = messages[0]?.rendered_body.match(/RESUME [a-z0-9_-]+/)?.[0];
+          assert.equal(resumeCommand, "RESUME academy");
+          assert.doesNotMatch((await chat(resumeCommand, "+2348014700514")).reply, /https?:\/\//);
+          const first = await chat(resumeCommand);
+          const freshPath = replyLink(first.reply);
+          assert.equal(freshPath.split("/whatsapp")[0], guest.path);
+          const reopened = await request(freshPath);
+          assert.equal(reopened.status, 303, await reopened.clone().text());
+          const freshCookie = cookieFrom(reopened);
+          const correction = { ...guest, cookie: freshCookie, view: () => request(guest.path, freshCookie).then((response) => response.text()) };
+          const expiredPage = await correction.view();
+          assert.match(expiredPage, /School letter<\/strong> The file expired/);
           assert.doesNotMatch(expiredPage, /<button>Resubmit application|<button>Submit replacement/);
           assert.equal(expiredPage.match(/enctype="multipart\/form-data"/g)?.length, 1);
-          assert.equal((await upload(guest, uploadForm(expiredPage, syntheticReplacement))).status, 303);
-          const uploaded = await guest.view();
-          const submitted = await request(guest.path, guest.cookie, postForm(uploaded, "submit"));
+          assert.equal((await upload(correction, uploadForm(expiredPage, syntheticReplacement))).status, 303);
+          const firstReplacement = JSON.parse((await application())!.answers_json).school_letter as string;
+          assert.notEqual(firstReplacement, original.id);
+          await db.execute("UPDATE neo_document_revisions SET valid_until = $2, retain_until = $2 WHERE id = $1", [firstReplacement, past]);
+          await db.execute("UPDATE neo_document_reminders SET due_at = $2 WHERE revision_id = $1 AND purpose = 'missing'", [firstReplacement, past]);
+          const nextReminder = await db.queryOne<{ id: string }>(
+            "SELECT id FROM neo_document_reminders WHERE revision_id = $1 AND purpose = 'missing'", [firstReplacement],
+          );
+          assert.ok(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: nextReminder!.id, now }));
+          await purgeExpiredNeoDocuments(db, localStorage, { workspaceId: actor.workspaceId, now });
+          await db.execute("UPDATE outbox_commands SET created_at = $2 WHERE id = $1",
+            [first.commandId, new Date(Date.now() - 11 * 60_000).toISOString()]);
+          await db.execute("UPDATE neo_public_access_tokens SET expires_at = $2 WHERE scope_ref = $1 AND correction_form_grant_id IS NOT NULL",
+            [guest.submissionId, past]);
+          assert.equal((await request(freshPath)).status, 404);
+          assert.equal((await request(guest.path, freshCookie)).status, 404);
+          const secondPath = replyLink((await chat(resumeCommand)).reply);
+          const second = await request(secondPath);
+          assert.equal(second.status, 303);
+          const secondCookie = cookieFrom(second);
+          const originalGrants = await db.queryOne<{ status_grant_id: string }>(
+            "SELECT status_grant_id FROM neo_public_registration_starts WHERE submission_id = $1", [guest.submissionId],
+          );
+          assert.ok(originalGrants);
+          await revokeNeoPublicAccessToken(db, { ...actor, tokenId: originalGrants.status_grant_id });
+          assert.equal((await request(guest.path, secondCookie)).status, 404);
+          assert.equal((await request(secondPath)).status, 404);
+          assert.doesNotMatch((await chat(resumeCommand)).reply, /https?:\/\//);
+          // Restore the synthetic original grant to exercise completion on the same fixture.
+          await db.execute("UPDATE neo_public_access_tokens SET status = 'expired', revoked_at = NULL, revoked_by_user_id = NULL WHERE id = $1",
+            [originalGrants.status_grant_id]);
+          const secondPage = await (await request(guest.path, secondCookie)).text();
+          assert.match(secondPage, /School letter<\/strong> The file expired/);
+          assert.equal((await upload(guest, uploadForm(secondPage, syntheticPdf), secondCookie)).status, 303);
+          const saved = JSON.parse((await application())!.answers_json);
+          assert.notEqual(saved.school_letter, firstReplacement);
+          await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [saved.supporting_letter]);
+          const awaitingStaff = await (await request(resubmitPath, staffCookie)).text();
+          assert.match(awaitingStaff, /Supporting letter<\/strong> The file is waiting for a check.[\s\S]*The applicant can leave it out/);
+          assert.doesNotMatch(awaitingStaff, /Confirm resubmission/);
+          const uploaded = await (await request(guest.path, secondCookie)).text();
+          const choice = postForm(uploaded, "submit", { omitDocument: saved.supporting_letter });
+          const submitted = await request(guest.path, secondCookie, choice);
           assert.equal(submitted.status, 303, await submitted.text());
+          assert.equal((await request(guest.path, secondCookie, choice)).status, 303);
           assert.equal((await application())?.status, "submitted");
-          assert.notEqual(JSON.parse((await application())!.answers_json).school_letter, original.id);
+          assert.equal(JSON.parse((await application())!.answers_json).supporting_letter, undefined);
+          assert.deepEqual(await db.queryOne(`SELECT COUNT(*) AS count FROM neo_public_registration_starts
+            WHERE workspace_id = $1 AND instance_id = $2 AND programme_grant_id = (
+              SELECT programme_grant_id FROM neo_public_registration_starts WHERE submission_id = $3
+            )`, [guest.workspaceId, guest.instanceId, guest.submissionId]), { count: 1 });
+          assert.doesNotMatch((await chat(resumeCommand)).reply, /https?:\/\//);
           continue;
         }
         if (finish === "applicant") {
@@ -655,10 +786,10 @@ test("normal API startup serves registration uploads and a scoped post-submissio
           await db.execute(`UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL
             WHERE request_id = $1 AND field_key = 'school_letter'`, [original.request_id]);
           const waiting = await guest.view();
-          assert.match(waiting, /School letter<\/strong> The file check is still running/);
+          assert.match(waiting, /School letter<\/strong> The file is waiting for a check/);
           assert.doesNotMatch(waiting, /<button>Resubmit application/);
           const staffWaiting = await (await request(resubmitPath, staffCookie)).text();
-          assert.match(staffWaiting, /School letter<\/strong> The file check is still running/);
+          assert.match(staffWaiting, /School letter<\/strong> The file is waiting for a check/);
           assert.doesNotMatch(staffWaiting, /Confirm resubmission/);
           assert.ok((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor)).cleared >= 1);
           const submitted = await request(resubmitPath, staffCookie, payload);

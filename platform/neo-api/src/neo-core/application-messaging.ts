@@ -519,7 +519,7 @@ type MessageRow = {
 
 export type NeoMessageSourceEligibility = (
   db: AppDatabase, source: Submission & { kind: ReminderSource["kind"]; id: string; now: string },
-) => Promise<boolean>;
+) => Promise<boolean | { instruction: string }>;
 
 async function campaignRecipientBounced(db: AppDatabase, workspaceId: string, channel: Channel, recipientId: string) {
   const row = await db.queryOne<{ bounced: boolean }>(
@@ -639,7 +639,7 @@ export async function dispatchNeoApplicationMessage(
       "SELECT body FROM neo_application_message_templates WHERE workspace_id = $1 AND id = $2 AND version_id = $3",
       [message.workspace_id, message.template_id, programme?.version_id ?? null],
     );
-    const body = programme && template ? renderMessage(template.body, programme) : undefined;
+    const rendered = programme && template ? renderMessage(template.body, programme) : undefined;
     const now = clock().toISOString();
     const campaign = message.source_kind === "campaign" && await tx.queryOne<{
       next_send_at: string; interval_seconds: number; unit_ceiling: number; ends_at: string;
@@ -662,6 +662,8 @@ export async function dispatchNeoApplicationMessage(
       workspaceId: message.workspace_id, instanceId: message.instance_id, submissionId: message.submission_id,
       kind: message.source_kind, id: message.source_id, now,
     }));
+    const body = rendered && currentSource && typeof currentSource === "object" && "instruction" in currentSource
+      ? `${rendered}\n\n${currentSource.instruction}` : rendered;
     const adapter = message.source_kind === "campaign"
       ? getNeoCampaignMockAdapter(campaignAdapters, command.provider, message.workspace_id, message.channel)
       : adapters.get(command.provider);
