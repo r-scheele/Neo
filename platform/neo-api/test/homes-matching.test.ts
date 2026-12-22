@@ -6,11 +6,12 @@ import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
 import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesIntroductionNotifications, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
 import { readHomesConnectionContact } from "../src/homes/mobile-connections/projections";
+import { updateHomesPrivacySettings } from "../src/homes/mobile-privacy-notifications/privacy";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
   stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, withdrawHomesListing, type HomesListing, type HomesListingFee,
@@ -680,6 +681,70 @@ function heldProvider() {
   return { provider, sent, release, started: async () => { while (sent.length === 0) await new Promise((resolve) => setImmediate(resolve)); } };
 }
 const pause = async (ms: number) => { const start = performance.now(); while (performance.now() - start < ms) await new Promise((resolve) => setTimeout(resolve, 20)); };
+
+test("WhatsApp and mobile honor contact visibility changed after introduction enqueue", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const tenantId = "neo-homes";
+    const listerPhone = "+2348000000081";
+    const seekerPhone = "+2348000000082";
+    const seekerScope = { tenantId, participantId: pair.seeker, conversationIdentity: `whatsapp:${seekerPhone}`, displayName: null };
+    const listerScope = { ...seekerScope, participantId: pair.lister, conversationIdentity: `whatsapp:${listerPhone}` };
+    assert.equal((await readHomesConnectionContact(db, seekerScope, pair.lister)).canonicalPhone, listerPhone);
+
+    // The first read sees the default. Inserting a privacy row must wait for the send's participant lock.
+    const [toSeeker] = pair.ids;
+    const held = heldProvider();
+    const command = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, toSeeker!);
+    const inFlight = deliverHomesDomainNotification(db, command, held.provider);
+    await held.started();
+    let settingsWritten = false;
+    const hide = updateHomesPrivacySettings(db, { tenantId, participantId: pair.lister, contactVisibleAfterIntroduction: false })
+      .then(() => { settingsWritten = true; });
+    try {
+      await pause(250);
+      assert.equal(settingsWritten, false);
+      assert.ok(held.sent[0]?.body?.includes(listerPhone));
+    } finally {
+      held.release();
+      await Promise.all([inFlight, hide]);
+    }
+    await updateHomesPrivacySettings(db, { tenantId, participantId: pair.seeker, contactVisibleAfterIntroduction: true });
+    assert.equal((await readHomesConnectionContact(db, seekerScope, pair.lister)).canonicalPhone, null);
+    assert.equal((await readHomesConnectionContact(db, listerScope, pair.seeker)).canonicalPhone, seekerPhone);
+
+    const sent: WhatsAppOutboundMessage[] = [];
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        sent.push(message);
+        return { providerMessageId: `synthetic-visibility-${sent.length}`, rawPayload: { body: message.body } };
+      },
+    };
+    for (let index = 0; index < 3; index++) {
+      await runDurableWorkerOnce(db, {
+        inbox: async () => undefined,
+        outbox: async (queued) => pair.ids.includes(queued.id)
+          ? await deliverHomesDomainNotification(db, queued as OutboxCommand<HomesDomainNotificationCommandPayload>, provider)
+          : { providerReference: "fixture-alert" },
+      }, { workerId: "contact-visibility-worker" });
+    }
+    assert.equal(sent.length, 2);
+    const hidden = sent.find((message) => message.toPhoneNumber === seekerPhone);
+    assert.match(hidden?.body ?? "", /introduction is complete.*number private/);
+    assert.ok(!JSON.stringify(hidden).includes(listerPhone));
+    assert.ok(sent.find((message) => message.toPhoneNumber === listerPhone)?.body?.includes(seekerPhone));
+    const settled = await db.queryOne<{ status: string; canonical_payload_json: string; response_json: string | null }>(
+      "SELECT status, canonical_payload_json, response_json FROM outbox_commands WHERE id = $1", [toSeeker],
+    );
+    assert.equal(settled?.status, "completed");
+    assert.ok(!JSON.stringify(settled).includes(listerPhone));
+    assert.equal(settled?.response_json, null);
+  } finally { await db.close(); }
+});
 
 test("an erasure waits for an in-flight introduction send, later sends are suppressed and the contact is withdrawn", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
