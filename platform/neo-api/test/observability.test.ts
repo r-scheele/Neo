@@ -424,11 +424,17 @@ test("split workers write independent checkpoints and only operations can read q
       try {
         await lock.query("BEGIN");
         await lock.query("LOCK TABLE inbox_events IN ACCESS EXCLUSIVE MODE");
-        const boundedRead = await fetch(url, { headers: { cookie }, signal: AbortSignal.timeout(1_800) });
-        assert.equal(boundedRead.status, 500);
-        assert.deepEqual(await boundedRead.json(), { ok: false, error: "Request failed." });
+        let unlocking: Promise<unknown> | undefined;
+        const unlockLater = setTimeout(() => { unlocking = lock.query("ROLLBACK"); }, 1_000);
+        try {
+          const boundedRead = await fetch(url, { headers: { cookie } });
+          assert.equal(boundedRead.status, 500);
+          assert.deepEqual(await boundedRead.json(), { ok: false, error: "Request failed." });
+        } finally {
+          clearTimeout(unlockLater);
+          await (unlocking ?? lock.query("ROLLBACK"));
+        }
       } finally {
-        await lock.query("ROLLBACK");
         lock.release();
         await pool.end();
       }
