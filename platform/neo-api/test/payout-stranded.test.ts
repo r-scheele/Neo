@@ -1,0 +1,960 @@
+import assert from "node:assert/strict";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { after, afterEach, before } from "node:test";
+
+import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
+import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
+import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
+import { createMerchant, createStore, createUser, getMerchant, getUser } from "../src/commerce/commerce";
+import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/commerce/creators";
+import { createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
+import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
+import { creatorPayoutForOrder, getPayout, merchantPayoutReadSnapshot, payoutLedgerForMerchant } from "../src/commerce/payouts";
+import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
+import { getSellerPayoutsPage, renderSellerPayoutsPage, webResponseForRequest } from "../src/entry/web";
+import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
+import { PAYOUT_STATUSES } from "../src/shared/domain";
+import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import type { RuntimeEnv } from "../src/shared/env";
+import { platformClearingBalance, recipientSettlementBalance, releaseSettlementReserve, settlementNegativeBalance } from "../src/shared/finance/ledger";
+import { operationsConvergenceCases, runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
+import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/shared/payments";
+import { payoutTransferAttemptsForPayout, queuePayoutTransfer } from "../src/shared/payout-execution";
+import { createMockPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
+import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, reopenPayoutTransfer, resolvePayoutTransferManually } from "../src/shared/payout-reconciliation";
+import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
+import { createRuntimeWorkerHandlers, receivePayoutCallback } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+
+// ENG-PLAN-0798. Two real connections share one schema, so the locks between them are PostgreSQL's own.
+const SECRET = "payout-stranded-test-secret";
+const postgresUrl = testPostgresDatabaseUrl();
+const schema = `neo_payout_stranded_${crypto.randomUUID().replaceAll("-", "")}`;
+const migrations = resolve(import.meta.dirname, "../db/migrations");
+const MIGRATION_184 = "184_correct_stranded_payouts.sql";
+let db: AppDatabase;
+let other: AppDatabase;
+
+before(async () => {
+  db = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
+  await runMigrations(db);
+  other = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+});
+after(async () => {
+  await other?.close();
+  await db?.close();
+});
+// A failed test must not leave a command that the next test's worker would run.
+afterEach(async () => {
+  await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE status IN ('pending', 'retry')");
+});
+
+// First, because a refund needs platform cash and the lost chargebacks below use it up.
+test("an approved refund holds a queued payout the same way", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await db.execute("UPDATE orders SET status = 'refund_requested', updated_at = $1 WHERE id = $2", [now(), payout.orderId]);
+  await queuePaymentRefund(db, { actor: admin(payout), paymentId: payout.paymentId, provider: mockPaymentProvider, reason: "Approved refund", refundsEnabled: true });
+  await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+});
+
+// ---- A chargeback at each point, won and lost ----
+
+for (const result of ["won", "lost"] as const) {
+  test(`chargeback opened before the worker claims, then ${result}`, async () => {
+    const payout = await executablePayout();
+    await queue(payout);
+    await chargeback(payout, "opened");
+    await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+    assert.equal((await deliver(payout)).outbox, undefined);
+    await finishNeverSent(payout, result);
+  });
+
+  test(`chargeback opened after the worker claims and before delivery, then ${result}`, async () => {
+    const payout = await executablePayout();
+    await queue(payout);
+    await deliver(payout, { afterClaim: async () => { await chargeback(payout, "opened", { on: other }); } });
+    await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+    await finishNeverSent(payout, result);
+  });
+
+  test(`chargeback opened during a provider call that succeeds, then ${result}`, async () => {
+    const payout = await executablePayout();
+    await queue(payout);
+    let opened: Promise<unknown> | undefined;
+    let waited = false;
+    await deliver(payout, { call: async (send) => {
+      opened = chargeback(payout, "opened", { on: other });
+      waited = await isWaitingForPayment(payout);
+      return await send();
+    } });
+    await opened;
+    assert.equal(waited, true, "the chargeback must wait for the delivery");
+    await assertMoney(payout, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+    await chargeback(payout, result);
+    await finishSentOnce(payout, result);
+  });
+
+  for (const arrives of ["before", "after"] as const) {
+    test(`chargeback opened after a call that timed out, success arrives ${arrives} the case is ${result}`, async () => {
+      const payout = await uncertainPayout();
+      await chargeback(payout, "opened");
+      await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
+      await assertNoSecondAttempt(payout);
+      if (arrives === "after") await chargeback(payout, result);
+      await assertNoSecondAttempt(payout);
+      await providerCallback(payout, "succeeded");
+      await assertMoney(payout, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+      if (arrives === "before") await chargeback(payout, result);
+      await finishSentOnce(payout, result);
+    });
+  }
+
+  test(`chargeback opened after a call that timed out, the transfer fails and the case is ${result}`, async () => {
+    const payout = await uncertainPayout();
+    await chargeback(payout, "opened");
+    await providerCallback(payout, "failed");
+    await chargeback(payout, result);
+    await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 1, owed: result === "won" ? payout.amount : 0 });
+    await assertNoSecondAttempt(payout);
+  });
+}
+
+test("a partial chargeback lost after a late success recovers only its own share", async () => {
+  const payout = await executablePayout();
+  const uncertain = await uncertainPayout(payout);
+  const amount = 2_000_00;
+  await chargeback(uncertain, "opened", { amount });
+  const reserved = Number((await db.queryOne<{ total: number }>("SELECT SUM(reserved_from_available) AS total FROM settlement_reserve_lots WHERE payment_id = $1", [payout.paymentId]))?.total);
+  assert.ok(reserved > 0 && reserved < payout.amount);
+  await providerCallback(uncertain, "succeeded");
+  await chargeback(uncertain, "lost", { amount });
+  await assertMoney(payout, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1, recovery: reserved });
+});
+
+test("money owed after a late success is recovered from the next sale", async () => {
+  const payout = await uncertainPayout();
+  await chargeback(payout, "opened");
+  await chargeback(payout, "lost");
+  await providerCallback(payout, "succeeded");
+  assert.equal(await owedBack(payout), payout.amount);
+  const next = await payForOrder(payout.sale);
+  assert.equal(await owedBack(payout), 0);
+  const allocation = await db.queryOne<{ negative_source_payment_id: string; amount: number }>("SELECT negative_source_payment_id, amount FROM settlement_recovery_allocations WHERE recovery_payment_id = $1", [next.paymentId]);
+  assert.deepEqual({ ...allocation }, { negative_source_payment_id: payout.paymentId, amount: payout.amount });
+  await assertPagesLoad(payout);
+});
+
+test("cancelling writes the attempt, event, command, payout, reserve and audit together, or nothing", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await assert.rejects(chargeback(payout, "opened", { on: failOn(other, /INSERT INTO payout_transfer_events/) }), /forced failure/);
+  await assertMoney(payout, { payout: "processing", attempts: ["queued"], commands: ["pending"], sent: 0, order: "completed" });
+  assert.equal(await count("SELECT COUNT(*) AS count FROM settlement_reserve_lots WHERE payment_id = $1", payout.paymentId), 0);
+
+  await chargeback(payout, "opened");
+  const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+  const event = await db.queryOne<{ actor_type: string; actor_id: string; reason: string }>("SELECT actor_type, actor_id, reason FROM payout_transfer_events WHERE payout_transfer_attempt_id = $1 AND status = 'cancelled'", [attempt!.id]);
+  assert.deepEqual({ ...event }, { actor_type: "provider", actor_id: "mock", reason: "Provider chargeback opened; settlement is reserved." });
+  assert.equal(await count("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_id = $1 AND action = 'payout.transfer_cancelled_for_hold'", attempt!.id), 1);
+  assert.equal((await getPayout(db, payout.id)).reason, "Provider chargeback opened; settlement is reserved.");
+});
+
+// ---- What a won chargeback may and may not restore ----
+
+test("a won chargeback restores the order only when nothing else holds it", async (t) => {
+  await t.test("another chargeback is open", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened", { caseId: "a", amount: 1_000_00 });
+    await chargeback(payout, "opened", { caseId: "b", amount: 1_000_00 });
+    await chargeback(payout, "won", { caseId: "a", amount: 1_000_00 });
+    assert.equal((await getOrder(db, payout.orderId)).status, "disputed");
+    assert.equal(await readStatus(payout), "held");
+    await chargeback(payout, "won", { caseId: "b", amount: 1_000_00 });
+    assert.equal((await getOrder(db, payout.orderId)).status, "completed");
+    assert.equal(await readStatus(payout), "eligible");
+  });
+
+  await t.test("one of two chargebacks was lost", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened", { caseId: "a", amount: 1_000_00 });
+    await chargeback(payout, "opened", { caseId: "b", amount: 1_000_00 });
+    await chargeback(payout, "lost", { caseId: "a", amount: 1_000_00 });
+    await chargeback(payout, "won", { caseId: "b", amount: 1_000_00 });
+    assert.equal((await getOrder(db, payout.orderId)).status, "disputed");
+    await assert.rejects(queue(payout), /current status is held/);
+  });
+
+  await t.test("a return case exists", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened");
+    await db.execute(
+      `INSERT INTO return_cases (${(await columns("return_cases")).join(", ")}) SELECT ${(await columns("return_cases")).map((name) => returnCaseValue(name)).join(", ")} FROM orders WHERE id = $1`,
+      [payout.orderId],
+    );
+    await chargeback(payout, "won");
+    assert.equal((await getOrder(db, payout.orderId)).status, "disputed");
+    assert.equal(await readStatus(payout), "held");
+  });
+
+  await t.test("the buyer had already asked for a refund", async () => {
+    const payout = await executablePayout();
+    await db.execute("UPDATE orders SET status = 'refund_requested', updated_at = $1 WHERE id = $2", [now(), payout.orderId]);
+    await chargeback(payout, "opened");
+    await chargeback(payout, "won");
+    assert.equal((await getOrder(db, payout.orderId)).status, "refund_requested");
+    assert.equal(await readStatus(payout), "held");
+  });
+
+  await t.test("the order moved again after the chargeback opened", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened");
+    await transitionOrderStatus(db, payout.orderId, "refund_requested", { actorType: "admin", actorId: payout.adminId });
+    await db.execute("UPDATE orders SET status = 'disputed' WHERE id = $1", [payout.orderId]);
+    await chargeback(payout, "won");
+    assert.equal((await getOrder(db, payout.orderId)).status, "disputed");
+  });
+});
+
+test("after a win the payout meets the recipient, risk and approval checks again", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await chargeback(payout, "opened");
+  await chargeback(payout, "won");
+  assert.equal(await readStatus(payout), "eligible");
+  await assert.rejects(queue(payout, { actor: { actorType: "user", actorId: payout.buyerId } }), /Only the payout owner/);
+  await assert.rejects(queue(payout, { transfersEnabled: false }), /kill switch/);
+  await reviewPayoutVerification(db, { actor: admin(payout), attemptId: payout.verificationAttemptId, decision: "revoke", notes: "Recipient changed during the chargeback.", ownerId: payout.ownerId, ownerType: "merchant" });
+  await assert.rejects(queue(payout), /not eligible for transfer/);
+  await assertMoney(payout, { payout: "eligible", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+});
+
+// ---- An attempt that may have reached the provider never gets another ----
+
+test("a worker that dies between the marker and the call leaves an uncertain attempt", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  const worker = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  await new Promise<void>((entered, missed) => {
+    void deliver(payout, { on: worker, call: () => { entered(); return new Promise(() => undefined); }, count: false }).then(() => missed(new Error("The worker never called the provider.")), missed);
+  });
+  await worker.close();
+  const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+  assert.equal(attempt!.status, "processing");
+  assert.ok(attempt!.startedAt, "the marker is committed before the call");
+  assert.equal(payout.calls.length, 0);
+
+  await chargeback(payout, "opened");
+  await assertMoney(payout, { payout: "processing", attempts: ["processing"], commands: ["processing"], sent: 0 });
+  await chargeback(payout, "won");
+  await resolvePayoutTransferManually(db, { attemptId: attempt!.id, actor: admin(payout), outcome: "failed", note: "Closed by staff." });
+  await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 0, owed: payout.amount });
+  await assertNoSecondAttempt(payout);
+});
+
+test("a worker that dies before the marker leaves the attempt to be sent once", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  const worker = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  await new Promise<void>((reached, missed) => {
+    void deliver(payout, { on: beforeExecute(worker, /SET status = 'processing', started_at/, () => { reached(); return new Promise(() => undefined); }) }).then(() => missed(new Error("The worker never reached the marker.")), missed);
+  });
+  await worker.close();
+  await assertMoney(payout, { payout: "processing", attempts: ["queued"], commands: ["processing"], sent: 0 });
+  await deliver(payout, { at: new Date(Date.now() + 60_000).toISOString() });
+  await assertMoney(payout, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+});
+
+test("the provider is not called when the marker cannot be written", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await deliver(payout, { on: failOn(db, /SET status = 'processing', started_at/) });
+  await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 0 });
+  assert.equal((await payoutTransferAttemptsForPayout(db, payout.id))[0]!.neverSent, true);
+});
+
+test("a provider rejection and a not-found poll after a call never allow another attempt", async () => {
+  const rejected = await executablePayout();
+  await queue(rejected);
+  await deliver(rejected, { call: async () => { throw new PayoutTransferRejectedError("Provider rejected the recipient."); } });
+  await assertMoney(rejected, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 1 });
+  await assertNoSecondAttempt(rejected);
+
+  const missing = await uncertainPayout();
+  const [attempt] = await payoutTransferAttemptsForPayout(db, missing.id);
+  await pollPayoutTransferAttempt(db, { actor: admin(missing), attemptId: attempt!.id, provider: createMockPayoutProvider(), note: "Provider has no record." });
+  await resolvePayoutTransferManually(db, { attemptId: attempt!.id, actor: admin(missing), outcome: "failed", note: "Provider has no record." });
+  await assertMoney(missing, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 1 });
+  await assertNoSecondAttempt(missing);
+});
+
+test("a redelivery stopped by the kill switch stays uncertain", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await deliver(payout, { call: async () => { throw new Error("ECONNRESET while sending the transfer"); } });
+  await assertMoney(payout, { payout: "processing", attempts: ["processing"], commands: ["retry"], sent: 1 });
+  await deliver(payout, { transfersEnabled: false, at: new Date(Date.now() + 60 * 60_000).toISOString() });
+  await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
+  await assertNoSecondAttempt(payout);
+});
+
+test("each kind of stored doubt closes a stopped payout to a new attempt", async (t) => {
+  const evidence = (type: string, status: string, reference: string | null) => async (attemptId: string) => {
+    await db.execute(
+      `INSERT INTO payout_reconciliation_evidence (id, payout_transfer_attempt_id, provider, evidence_type, provider_status, provider_reference, outcome, note, details_json, actor_type, actor_id, occurred_at, created_at)
+       VALUES ($1, $2, 'mock-hosted', $3, $4, $5, 'observed', 'test', '{}', 'provider', 'mock-hosted', $6, $6)`,
+      [crypto.randomUUID(), attemptId, type, status, reference, now()],
+    );
+  };
+  const event = (status: string, actorType: string, reference: string | null) => async (attemptId: string) => {
+    await db.execute("INSERT INTO payout_transfer_events (id, payout_transfer_attempt_id, status, actor_type, actor_id, reason, provider_reference, created_at) VALUES ($1, $2, $3, $4, 'test', 'test', $5, $6)", [crypto.randomUUID(), attemptId, status, actorType, reference, now()]);
+  };
+  const doubts: Record<string, (attemptId: string, commandId: string) => Promise<unknown>> = {
+    "started marker": (id) => db.execute("UPDATE payout_transfer_attempts SET started_at = $1 WHERE id = $2", [now(), id]),
+    "provider reference on the attempt": (id) => db.execute("UPDATE payout_transfer_attempts SET provider_reference = 'TRF_x' WHERE id = $1", [id]),
+    "processing event": event("processing", "system", null),
+    "reconciling event": event("reconciling", "system", null),
+    "failure reported by the provider": event("failed", "provider", null),
+    "event with a provider reference": event("failed", "admin", "TRF_x"),
+    "success callback": evidence("callback", "succeeded", null),
+    "pending poll": evidence("poll", "pending", null),
+    "unknown poll": evidence("poll", "unknown", null),
+    "failed callback": evidence("callback", "failed", null),
+    "staff failure that names a provider reference": evidence("manual", "failed", "TRF_x"),
+    "provider reference on the command": (_id, command) => db.execute("UPDATE outbox_commands SET provider_reference = 'TRF_x' WHERE id = $1", [command]),
+    "provider response on the command": (_id, command) => db.execute("UPDATE outbox_commands SET response_json = '{}' WHERE id = $1", [command]),
+  };
+  for (const [name, doubt] of Object.entries(doubts)) {
+    await t.test(name, async () => {
+      const payout = await stoppedPayout();
+      const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+      assert.equal(attempt!.neverSent, true);
+      await doubt(attempt!.id, attempt!.outboxCommandId!);
+      await assertNoSecondAttempt(payout);
+      assert.equal((await payoutReconciliationOperationsPage(db)).stopped.find((item) => item.payout.id === payout.id)?.canReopen, false);
+    });
+  }
+  await t.test("a not-found poll and a plain staff failure are not doubt", async () => {
+    const payout = await stoppedPayout();
+    const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+    await evidence("poll", "not_found", null)(attempt!.id);
+    await evidence("manual", "failed", null)(attempt!.id);
+    assert.equal((await payoutTransferAttemptsForPayout(db, payout.id))[0]!.neverSent, true);
+  });
+});
+
+test("provider evidence for a cancelled or replaced attempt stops the new one before the provider", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await chargeback(payout, "opened");
+  await chargeback(payout, "won");
+  await readStatus(payout);
+  await queue(payout);
+  const [first, second] = await payoutTransferAttemptsForPayout(db, payout.id);
+  assert.deepEqual([first!.idempotencyKey, second!.idempotencyKey], [`payout:${payout.id}:transfer:v1`, `payout:${payout.id}:transfer:v2`]);
+  await providerCallback(payout, "succeeded", { key: first!.idempotencyKey, runOutbox: false });
+  assert.equal(await count("SELECT COUNT(*) AS count FROM payout_reconciliation_evidence WHERE payout_transfer_attempt_id = $1 AND outcome = 'conflict'", first!.id), 1);
+  await deliver(payout);
+  await assertMoney(payout, { payout: "failed", attempts: ["cancelled", "failed"], commands: ["cancelled", "dead_letter"], sent: 0 });
+  await assertNoSecondAttempt(payout);
+});
+
+test("staff cannot record an old attempt as paid while a newer one is active", async () => {
+  const payout = await stoppedPayout();
+  await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "Stopped by the pause." });
+  assert.equal(await readStatus(payout), "eligible");
+  await queue(payout);
+  const [first] = await payoutTransferAttemptsForPayout(db, payout.id);
+  await assert.rejects(resolvePayoutTransferManually(db, { attemptId: first!.id, actor: admin(payout), outcome: "paid", providerReference: "TRF_outside", note: "Paid outside." }), /active or paid/);
+  await deliver(payout);
+  await assertMoney(payout, { payout: "paid", attempts: ["failed", "paid"], commands: ["cancelled", "completed"], sent: 1 });
+});
+
+// ---- Pause, staff review and the new attempt ----
+
+for (const owner of ["merchant", "creator"] as const) {
+  test(`a ${owner} payout stopped by the pause is reopened by staff and sent once`, async () => {
+    const payout = await stoppedPayout(owner);
+    await assert.rejects(queue(payout), /current status is failed/);
+    const reopen = (actor: Parameters<typeof reopenPayoutTransfer>[1]["actor"], note = "Transfers were paused.") => reopenPayoutTransfer(db, { payoutId: payout.id, actor, note });
+    await assert.rejects(reopen(ownerOf(payout)), /Ops admin access/);
+    await assert.rejects(reopen({ actorType: "admin", actorId: payout.buyerId }), /Ops admin access/);
+    await assert.rejects(reopen(admin(payout), "  "), /note is required/);
+    await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 0 });
+
+    assert.equal((await reopen(admin(payout))).status, "held");
+    await assertMoney(payout, { payout: "eligible", attempts: ["failed"], commands: ["cancelled"], sent: 0 });
+    const audit = await db.queryOne<{ actor_id: string; after_snapshot: string }>("SELECT actor_id, after_snapshot FROM audit_logs WHERE entity_id = $1 AND action = 'payout.transfer_reopened'", [payout.id]);
+    assert.equal(audit?.actor_id, payout.adminId);
+    assert.equal(JSON.parse(audit!.after_snapshot).note, "Transfers were paused.");
+    await assert.rejects(reopen(admin(payout)), /not waiting for operations/);
+    assert.equal((await deliver(payout)).outbox, undefined, "reopening sends nothing");
+
+    assert.equal(await readStatus(payout), "eligible");
+    await queue(payout);
+    await deliver(payout);
+    await assertMoney(payout, { payout: "paid", attempts: ["failed", "paid"], commands: ["cancelled", "completed"], sent: 1 });
+    assert.deepEqual(payout.calls, [`payout:${payout.id}:transfer:v2`]);
+    await assertNoSecondAttempt(payout);
+  });
+}
+
+test("checks that stop delivery before the call leave proof", async (t) => {
+  const stops: Record<string, (payout: Payout) => Promise<Parameters<typeof deliver>[1]>> = {
+    "recipient revoked": async (payout) => {
+      await reviewPayoutVerification(db, { actor: admin(payout), attemptId: payout.verificationAttemptId, decision: "revoke", notes: "Replaced.", ownerId: payout.ownerId, ownerType: "merchant" });
+      return {};
+    },
+    "recipient cannot be decrypted": async () => ({ secret: "a-different-secret" }),
+    "another provider configured": async () => ({ providerName: "another-provider" }),
+  };
+  for (const [name, arrange] of Object.entries(stops)) {
+    await t.test(name, async () => {
+      const payout = await executablePayout();
+      await queue(payout);
+      await deliver(payout, await arrange(payout));
+      await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 0 });
+      assert.equal((await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "Checked." })).status, "held");
+    });
+  }
+});
+
+test("staff reopen a payout whose chargeback was won before this release", async () => {
+  const payout = await executablePayout();
+  await chargeback(payout, "opened");
+  // The previous release released the reserve and recorded the win, but left the order disputed.
+  const payment = await getPayment(db, payout.paymentId);
+  await releaseSettlementReserve(db, { providerCaseReference: caseReference(payout), occurredAt: now() });
+  await db.execute(
+    `INSERT INTO payment_adjustment_evidence (id, payment_id, provider, provider_event_id, provider_case_reference, adjustment_type, provider_status, amount, currency, owner_allocation_json, outcome, note, actor_type, actor_id, occurred_at, created_at)
+     VALUES ($1, $2, 'mock', $1, $3, 'chargeback', 'won', $4, 'NGN', '{}', 'applied', 'old release', 'provider', 'mock', $5, $5)`,
+    [crypto.randomUUID(), payout.paymentId, caseReference(payout), payment.amount, now()],
+  );
+  await db.execute("UPDATE payouts SET status = 'dispute_held' WHERE id = $1", [payout.id]);
+  assert.equal(await readStatus(payout), "held");
+  assert.equal((await payoutReconciliationOperationsPage(db)).stopped.find((item) => item.payout.id === payout.id)?.canReopen, true);
+  await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "Chargeback was won in May." });
+  assert.equal((await getOrder(db, payout.orderId)).status, "completed");
+  assert.equal(await readStatus(payout), "eligible");
+});
+
+test("staff cannot reopen a payout that is held for a live reason", async () => {
+  const payout = await executablePayout();
+  await chargeback(payout, "opened");
+  await assert.rejects(reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "Try." }), /not waiting for operations/);
+  assert.equal((await getOrder(db, payout.orderId)).status, "disputed");
+});
+
+test("a command the old release left dead-lettered blocks neither a new attempt nor a buyer refund", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  await chargeback(payout, "opened");
+  await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE aggregate_id = $1", [payout.id]);
+  const refund = await requestOrderRefundByBuyer(db, { orderId: payout.orderId, buyerId: payout.buyerId, expectedOrderStatus: "disputed", expectedPaymentId: payout.paymentId, expectedPaymentStatus: "confirmed", reason: "Item never arrived" });
+  assert.equal(refund.order.status, "refund_requested");
+
+  const next = await executablePayout();
+  await queue(next);
+  await chargeback(next, "opened");
+  await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE aggregate_id = $1", [next.id]);
+  await chargeback(next, "won");
+  await readStatus(next);
+  await queue(next);
+  await deliver(next);
+  await assertMoney(next, { payout: "paid", attempts: ["cancelled", "paid"], commands: ["cancelled", "completed"], sent: 1 });
+});
+
+test("staff and sellers use the existing pages, roles and CSRF checks", async () => {
+  const payout = await stoppedPayout();
+  const env = webEnv();
+  const staff = async (phoneNumber: string) => adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phoneNumber)).token), SECRET);
+  const cookie = await staff((await getUser(db, payout.adminId)).phoneNumber);
+  const request = (method: string, path: string, body: Record<string, string> | undefined, session: string) =>
+    webResponseForRequest(db, env, method, path, body && new URLSearchParams(body).toString(), { cookie: session, payoutProvider: createMockPayoutProvider() });
+  const token = (body: unknown, name = "csrfToken") => new RegExp(`name="${name}" value="([^"]+)"`).exec(String(body))![1]!;
+
+  const page = await request("GET", "/admin/payout-execution", undefined, cookie);
+  assert.match(String(page?.body), new RegExp(`name="payoutId" value="${payout.id}"[\\s\\S]*?Allow a new attempt`));
+  const action = { action: "reopen", payoutId: payout.id, note: "Transfers were paused." };
+  assert.equal((await request("POST", "/admin/payout-execution", action, cookie))?.status, 403);
+  const support = await createUser(db, { phoneNumber: uniquePhone("87"), roles: ["support_admin"] });
+  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body) }, await staff(support.phoneNumber)))?.status, 403);
+  assert.equal((await getPayout(db, payout.id)).status, "failed");
+  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body) }, cookie))?.status, 303);
+
+  const seller = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, (await getUser(db, payout.userId)).phoneNumber)).token), SECRET);
+  const sellerPage = await request("GET", "/seller/payouts", undefined, seller);
+  assert.match(String(sellerPage?.body), /Request payout/);
+  const csrfToken = token(sellerPage?.body);
+  assert.equal((await request("POST", "/seller/payouts", { csrfToken, intent: "confirm_payout", payoutId: payout.id }, seller))?.status, 400);
+  const review = await request("POST", "/seller/payouts", { csrfToken, intent: "review_payout", payoutId: payout.id }, seller);
+  const confirmed = await request("POST", "/seller/payouts", { csrfToken, intent: "confirm_payout", payoutId: payout.id, payoutConfirmationToken: token(review?.body, "payoutConfirmationToken") }, seller);
+  assert.equal(confirmed?.status, 303);
+  await deliver(payout);
+  await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'whatsapp_send' AND status = 'pending'");
+  assert.equal(payout.calls.length, 1);
+});
+
+// ---- Forced races ----
+
+test("a chargeback waits for a transfer being queued, then cancels it", async () => {
+  const payout = await executablePayout();
+  let opened: Promise<unknown> | undefined;
+  await queue(payout, { on: beforeExecute(db, /INSERT INTO payout_transfer_attempts/, async () => {
+    opened = chargeback(payout, "opened", { on: other });
+    assert.equal(await isWaitingForPayment(payout), true);
+  }) });
+  await opened;
+  await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+});
+
+test("a transfer request waits for a chargeback being recorded, then is refused", async () => {
+  const payout = await executablePayout();
+  let request: ReturnType<typeof settle> | undefined;
+  await chargeback(payout, "opened", { on: beforeExecute(other, /UPDATE payouts SET status = 'held'/, async () => {
+    request = settle(queue(payout));
+    assert.equal(await isWaitingForPayment(payout), true);
+  }) });
+  assert.match(String((await request)?.error), /current status is held/);
+  await assertMoney(payout, { payout: "held", attempts: [], commands: [], sent: 0 });
+});
+
+test("a chargeback that arrives as the marker is written waits for the call", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  let opened: Promise<unknown> | undefined;
+  await deliver(payout, { on: beforeExecute(db, /SET status = 'processing', started_at/, async () => {
+    opened = chargeback(payout, "opened", { on: other });
+    assert.equal(await isWaitingForPayment(payout), true);
+  }) });
+  await opened;
+  await assertMoney(payout, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+});
+
+test("a late success and a chargeback never spend the same money twice, in either order", async () => {
+  const successFirst = await uncertainPayout();
+  let opened: Promise<unknown> | undefined;
+  await providerCallback(successFirst, "succeeded", { on: beforeExecute(db, /UPDATE payouts SET status = 'paid'/, async () => {
+    opened = chargeback(successFirst, "opened", { on: other });
+    assert.equal(await isWaitingForPayment(successFirst), true);
+  }) });
+  await opened;
+  await chargeback(successFirst, "lost");
+  await finishSentOnce(successFirst, "lost");
+
+  const chargebackFirst = await uncertainPayout();
+  let confirmed: Promise<unknown> | undefined;
+  await chargeback(chargebackFirst, "opened", { on: beforeExecute(other, /UPDATE payouts SET status = 'held'/, async () => {
+    confirmed = providerCallback(chargebackFirst, "succeeded");
+    assert.equal(await isWaitingForPayment(chargebackFirst), true);
+  }) });
+  await confirmed;
+  await chargeback(chargebackFirst, "won");
+  await finishSentOnce(chargebackFirst, "won");
+});
+
+test("a page read cannot reset a payout whose transfer was queued meanwhile", async () => {
+  const payout = await executablePayout();
+  await db.execute("UPDATE payouts SET reason = 'older wording' WHERE id = $1", [payout.id]);
+  const ledger = await payoutLedgerForMerchant(beforeExecute(db, /UPDATE payouts\s+SET payment_id/, async () => { await queue(payout, { on: other }); }), payout.ownerId);
+  assert.equal(ledger.items[0]!.payout.status, "processing");
+  await assertMoney(payout, { payout: "processing", attempts: ["queued"], commands: ["pending"], sent: 0 });
+  await deliver(payout);
+});
+
+test("every path that locks the payment and payout can run together without a deadlock", async () => {
+  const payouts = [await executablePayout(), await stoppedPayout(), await uncertainPayout(), await executablePayout()];
+  await queue(payouts[3]!);
+  const paths = payouts.flatMap((payout): Array<() => Promise<unknown>> => [
+    () => chargeback(payout, "opened", { on: other }),
+    () => queue(payout),
+    () => queue(payout, { on: other }),
+    () => reopenPayoutTransfer(other, { payoutId: payout.id, actor: admin(payout), note: "Concurrent." }),
+    () => requestOrderRefundByBuyer(db, { orderId: payout.orderId, buyerId: payout.buyerId, expectedOrderStatus: "disputed", expectedPaymentId: payout.paymentId, expectedPaymentStatus: "confirmed", reason: "Concurrent" }),
+    () => readStatus(payout),
+    () => chargeback(payout, "won", { on: db }),
+  ]);
+  for (const order of [paths, [...paths].reverse()]) {
+    const results = await Promise.all(order.map(async (path) => await settle(path())));
+    for (const { error } of results) assert.doesNotMatch(String(error), /deadlock|timed out|cannot be negative|does not reconcile/i);
+  }
+  for (const payout of payouts) {
+    await assertPagesLoad(payout);
+    assert.ok(payout.calls.length <= 1);
+    await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE aggregate_id = $1 AND status = 'pending'", [payout.id]);
+  }
+});
+
+// ---- Operations scan ----
+
+test("the scan reports a processing payout with no active attempt until staff reopen it", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  // What the previous release leaves after a chargeback: the attempt is cancelled and the payout is not.
+  await db.execute("UPDATE payout_transfer_attempts SET status = 'cancelled' WHERE payout_id = $1", [payout.id]);
+  await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE aggregate_id = $1", [payout.id]);
+  const live = await uncertainPayout();
+  const scan = async () => {
+    await runOperationsConvergenceScan(db, { idempotencyKey: crypto.randomUUID(), ownerAdminId: payout.adminId, mode: "blocking" });
+    return (await operationsConvergenceCases(db)).filter((item) => item.sourceType === "payout");
+  };
+  const [found, ...rest] = (await scan()).filter((item) => [payout.id, live.id].includes(item.sourceId));
+  assert.equal(rest.length, 0);
+  assert.deepEqual([found?.sourceId, found?.severity, found?.status, found?.scopeId], [payout.id, "critical", "open", payout.id]);
+
+  await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "Cancelled before the call." });
+  assert.equal(await readStatus(payout), "eligible");
+  await assert.rejects(queue(payout), /temporarily blocked by unresolved operations/);
+  assert.equal((await scan()).find((item) => item.sourceId === payout.id)?.status, "resolved");
+  await queue(payout);
+  await deliver(payout);
+  await assertMoney(payout, { payout: "paid", attempts: ["cancelled", "paid"], commands: ["cancelled", "completed"], sent: 1 });
+});
+
+// ---- Upgrade ----
+
+test("migration 184 corrects populated rows, can run twice and leaves everything uncertain alone", async () => {
+  const upgradeSchema = `neo_payout_upgrade_${crypto.randomUUID().replaceAll("-", "")}`;
+  const directory = mkdtempSync(join(tmpdir(), "neo-payout-upgrade-"));
+  const old = openDatabase(postgresUrl, { schema: upgradeSchema, dropSchemaOnClose: true });
+  try {
+    for (const file of readdirSync(migrations).filter((name) => name.endsWith(".sql") && name < "184")) copyFileSync(join(migrations, file), join(directory, file));
+    await runMigrations(old, directory);
+    const reason = "Provider chargeback opened; settlement is reserved.";
+    const make = async (...changes: string[]) => {
+      const payout = await executablePayout("merchant", old);
+      if (changes.some((sql) => sql.includes("payout_transfer_attempts"))) await queue(payout);
+      for (const sql of changes) await old.execute(sql, [payout.id]);
+      return payout;
+    };
+    const cancelAttempt = "UPDATE payout_transfer_attempts SET status = 'cancelled' WHERE payout_id = $1";
+    const rows = {
+      disputeHeld: await make("UPDATE orders SET status = 'disputed' WHERE id = (SELECT order_id FROM payouts WHERE id = $1)", `UPDATE payouts SET status = 'dispute_held', amount = 0, reason = '${reason}' WHERE id = $1`),
+      stranded: await make(cancelAttempt),
+      strandedAfterMarker: await make(cancelAttempt, "UPDATE payout_transfer_attempts SET started_at = '2026-01-01T00:00:00.000Z' WHERE payout_id = $1"),
+      uncertain: await make("UPDATE payout_transfer_attempts SET status = 'reconciling' WHERE payout_id = $1"),
+      queued: await make("UPDATE payout_transfer_attempts SET status = 'queued' WHERE payout_id = $1"),
+      failed: await make("UPDATE payout_transfer_attempts SET status = 'failed' WHERE payout_id = $1", "UPDATE payouts SET status = 'failed' WHERE id = $1"),
+      eligible: await make(),
+    };
+    // Readers cope before the migration has run.
+    await assertPagesLoad(rows.disputeHeld);
+    assert.equal((await getPayout(old, rows.disputeHeld.id)).status, "held");
+    await old.execute(`UPDATE payouts SET status = 'dispute_held', amount = 0, reason = '${reason}' WHERE id = $1`, [rows.disputeHeld.id]);
+
+    const stored = async () => Object.fromEntries(await Promise.all(Object.entries(rows).map(async ([name, payout]) => {
+      const row = await old.queryOne<{ status: string; amount: number; updated_at: string }>("SELECT status, amount, reason, updated_at FROM payouts WHERE id = $1", [payout.id]);
+      return [name, { ...row! }];
+    })));
+    const before = await stored();
+    await runMigrations(old);
+    const corrected = await stored();
+    assert.deepEqual([corrected.disputeHeld!.status, corrected.disputeHeld!.amount, (corrected.disputeHeld as { reason?: string }).reason], ["held", 0, reason]);
+    assert.deepEqual([corrected.stranded!.status, corrected.stranded!.amount], ["held", 0]);
+    assert.match(corrected.stranded!.updated_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    for (const name of ["strandedAfterMarker", "uncertain", "queued", "failed", "eligible"]) assert.deepEqual(corrected[name], before[name], name);
+    const audits = async () => Number((await old.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM audit_logs WHERE actor_id = 'migration-184' AND action = 'payout.status_corrected'"))!.count);
+    assert.equal(await audits(), 2);
+
+    const again = readFileSync(join(migrations, MIGRATION_184), "utf8");
+    await old.execute(again);
+    assert.deepEqual(await stored(), corrected);
+    assert.equal(await audits(), 2);
+
+    // The previous release writes the old value again during the rollout.
+    await old.execute("UPDATE payouts SET status = 'dispute_held' WHERE id = $1", [rows.disputeHeld.id]);
+    await assertPagesLoad(rows.disputeHeld);
+    await old.execute("UPDATE payouts SET status = 'dispute_held' WHERE id = $1", [rows.disputeHeld.id]);
+    await old.execute(again);
+    assert.equal((await stored()).disputeHeld!.status, "held");
+
+    // A corrected payout can be sent once through the normal checks.
+    assert.equal(await readStatus(rows.stranded), "eligible");
+    await old.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'payout_transfer'");
+    await queue(rows.stranded);
+    await deliver(rows.stranded);
+    assert.equal(rows.stranded.calls.length, 1);
+    await assertNoSecondAttempt(rows.strandedAfterMarker);
+  } finally {
+    await old.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---- Shared steps and checks ----
+
+type Payout = Awaited<ReturnType<typeof executablePayout>>;
+
+async function finishNeverSent(payout: Payout, result: "won" | "lost") {
+  await chargeback(payout, result);
+  if (result === "lost") {
+    await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0, order: "refunded" });
+    await assertNoSecondAttempt(payout, /current status is held/, /not waiting for operations/);
+    return;
+  }
+  assert.equal((await deliver(payout)).outbox, undefined, "winning sends nothing");
+  assert.equal(await readStatus(payout), "eligible");
+  await assertMoney(payout, { payout: "eligible", attempts: ["cancelled"], commands: ["cancelled"], sent: 0, order: "completed" });
+  await queue(payout);
+  assert.equal((await queue(payout)).duplicate, true);
+  await deliver(payout);
+  assert.deepEqual(payout.calls, [`payout:${payout.id}:transfer:v2`]);
+  await assertMoney(payout, { payout: "paid", attempts: ["cancelled", "paid"], commands: ["cancelled", "completed"], sent: 1, order: "completed" });
+  await assertNoSecondAttempt(payout);
+}
+
+async function finishSentOnce(payout: Payout, result: "won" | "lost") {
+  await assertMoney(payout, {
+    payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1,
+    order: result === "won" ? "completed" : "refunded", recovery: result === "lost" ? payout.amount : 0,
+  });
+  await assertNoSecondAttempt(payout);
+}
+
+/** Checks every stored state, the money and both seller pages. `owed` is what the ledger still owes the owner. */
+async function assertMoney(payout: Payout, expected: { payout: string; attempts: string[]; commands: string[]; sent: number; order?: string; owed?: number; recovery?: number }) {
+  await assertPagesLoad(payout);
+  const attempts = await payoutTransferAttemptsForPayout(payout.db, payout.id);
+  const stored = await payout.db.queryOne<{ status: string }>("SELECT status FROM payouts WHERE id = $1", [payout.id]);
+  assert.deepEqual({
+    payout: stored!.status,
+    attempts: attempts.map((attempt) => attempt.status),
+    commands: await Promise.all(attempts.map(async (attempt) => (await getOutboxCommand(payout.db, attempt.outboxCommandId!)).status)),
+    sent: payout.calls.length,
+  }, { payout: expected.payout, attempts: expected.attempts, commands: expected.commands, sent: expected.sent });
+  assert.ok((PAYOUT_STATUSES as readonly string[]).includes(stored!.status));
+  if (expected.order) assert.equal((await getOrder(payout.db, payout.orderId)).status, expected.order);
+
+  const paid = expected.payout === "paid";
+  const lost = (await getPayment(payout.db, payout.paymentId)).status === "refunded";
+  const balance = await recipientSettlementBalance(payout.db, { paymentId: payout.paymentId, recipientType: payout.ownerType, recipientId: payout.ownerId, currency: "NGN" });
+  if ((await getPayment(payout.db, payout.paymentId)).status !== "partially_refunded") {
+    assert.equal(balance.total, expected.owed ?? (paid || lost ? 0 : payout.amount), "money still owed to the owner");
+    assert.equal(await owedBack(payout), expected.recovery ?? (paid && lost ? payout.amount : 0), "money to recover from the owner");
+  } else {
+    assert.equal(balance.total, 0);
+    assert.equal(await owedBack(payout), expected.recovery);
+  }
+  assert.deepEqual((await payout.db.query<{ amount: number }>("SELECT debit_total AS amount FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer' AND source_id = $1", [payout.paymentId])).map((row) => row.amount), paid ? [payout.amount] : [], "one payout journal per paid payout");
+  const unbalanced = await payout.db.query(
+    `SELECT t.id FROM financial_journal_transactions t LEFT JOIN financial_journal_entries e ON e.journal_transaction_id = t.id
+     GROUP BY t.id, t.debit_total, t.credit_total
+     HAVING COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'debit'), 0) <> COALESCE(SUM(e.amount) FILTER (WHERE e.direction = 'credit'), 0) OR t.debit_total <> t.credit_total`,
+  );
+  assert.deepEqual(unbalanced, [], "every journal balances");
+  assert.ok(Number.isSafeInteger(await platformClearingBalance(payout.db, "NGN")));
+}
+
+/** The seller's summary and page both load, and no stored status is unknown to the application. */
+async function assertPagesLoad(payout: Payout) {
+  if (payout.ownerType !== "merchant") {
+    await creatorPayoutForOrder(payout.db, payout.orderId);
+    return;
+  }
+  const snapshot = await merchantPayoutReadSnapshot(payout.db, payout.ownerId);
+  assert.ok(snapshot.itemCount >= 1);
+  const page = await getSellerPayoutsPage(payout.db, { merchant: await getMerchant(payout.db, payout.ownerId), user: await getUser(payout.db, payout.userId) }, { transfersEnabled: true });
+  assert.match(renderSellerPayoutsPage(page), /Payout ledger/);
+}
+
+/** Neither the owner nor staff can start another transfer, and trying changes nothing. */
+async function assertNoSecondAttempt(payout: Payout, queueError = /may have reached the provider|already been paid/, reopenError = /may have reached the provider|active transfer attempt|not waiting for operations/) {
+  const before = { calls: payout.calls.length, attempts: (await payoutTransferAttemptsForPayout(payout.db, payout.id)).map((attempt) => [attempt.id, attempt.status]) };
+  const queued = await settle(queue(payout));
+  if (queued.value) assert.equal(queued.value.duplicate, true);
+  else assert.match(String(queued.error), queueError);
+  await assert.rejects(reopenPayoutTransfer(payout.db, { payoutId: payout.id, actor: admin(payout), note: "Send it again." }), reopenError);
+  assert.deepEqual({ calls: payout.calls.length, attempts: (await payoutTransferAttemptsForPayout(payout.db, payout.id)).map((attempt) => [attempt.id, attempt.status]) }, before);
+}
+
+async function queue(payout: Payout, options: { on?: AppDatabase; actor?: { actorType: "user" | "admin"; actorId: string }; transfersEnabled?: boolean } = {}) {
+  return await queuePayoutTransfer(options.on ?? payout.db, { actor: options.actor ?? ownerOf(payout), payoutId: payout.id, provider: createMockPayoutProvider(), transfersEnabled: options.transfersEnabled ?? true });
+}
+
+type Send = () => Promise<{ providerReference: string; status: "pending" | "succeeded" }>;
+
+/** Runs one worker turn. `payout.calls` records every provider call, including one that throws. */
+async function deliver(payout: Payout, options: { on?: AppDatabase; at?: string; call?: (send: Send) => ReturnType<Send>; count?: boolean; afterClaim?: () => Promise<void>; transfersEnabled?: boolean; secret?: string; providerName?: string } = {}) {
+  const on = options.on ?? payout.db;
+  const base = createMockPayoutProvider();
+  const runtime = createRuntimeWorkerHandlers(on, {
+    whatsappProvider: mockWhatsAppProvider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", paymentRefundsEnabled: false, logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true,
+    payoutTransfersEnabled: options.transfersEnabled ?? true, payoutEncryptionSecret: options.secret ?? SECRET,
+    payoutProvider: { ...base, name: options.providerName ?? base.name, async createTransfer(input) {
+      if (options.count !== false) payout.calls.push(input.idempotencyKey);
+      const send: Send = async () => ({ providerReference: reference(input.idempotencyKey), status: "succeeded" });
+      return options.call ? await options.call(send) : await send();
+    } },
+  });
+  const turn = await runDurableWorkerOnce(on, { ...runtime, async outbox(command) {
+    await options.afterClaim?.();
+    return await runtime.outbox(command);
+  } }, { workerId: `payout-${crypto.randomUUID()}`, now: options.at });
+  if (turn.outbox) assert.equal(turn.outbox.aggregateId, payout.id, "the worker must have run this payout's command");
+  return turn;
+}
+
+/** A transfer whose provider call timed out. */
+async function uncertainPayout(ready?: Payout): Promise<Payout> {
+  const payout = ready ?? await executablePayout();
+  await queue(payout);
+  await deliver(payout, { call: async () => { throw new AmbiguousProviderError("Provider timed out after the request was sent."); } });
+  return payout;
+}
+
+/** A transfer the kill switch stopped before the provider. */
+async function stoppedPayout(owner: "merchant" | "creator" = "merchant"): Promise<Payout> {
+  const payout = await executablePayout(owner);
+  await queue(payout);
+  await deliver(payout, { transfersEnabled: false });
+  await assertMoney(payout, { payout: "failed", attempts: ["failed"], commands: ["dead_letter"], sent: 0 });
+  return payout;
+}
+
+async function providerCallback(payout: Payout, status: "succeeded" | "failed", options: { on?: AppDatabase; key?: string; runOutbox?: boolean } = {}) {
+  const on = options.on ?? payout.db;
+  const provider = createMockPayoutProvider();
+  const idempotencyKey = options.key ?? (await payoutTransferAttemptsForPayout(payout.db, payout.id)).at(-1)!.idempotencyKey;
+  const rawBody = JSON.stringify({ eventId: crypto.randomUUID(), status, idempotencyKey, providerReference: reference(idempotencyKey), amount: payout.amount, currency: "NGN", occurredAt: now() });
+  await receivePayoutCallback(on, { provider, rawBody, signature: provider.callbackSignature(rawBody) });
+  if (options.runOutbox === false) await payout.db.execute("UPDATE outbox_commands SET next_attempt_at = '2999-01-01T00:00:00.000Z' WHERE aggregate_id = $1 AND status = 'pending'", [payout.id]);
+  const turn = await deliver(payout, { on });
+  assert.equal(turn.inbox?.status, "completed", turn.inbox?.errorMessage ?? "inbox event did not complete");
+  if (options.runOutbox === false) await payout.db.execute("UPDATE outbox_commands SET next_attempt_at = created_at WHERE aggregate_id = $1 AND status = 'pending'", [payout.id]);
+}
+
+async function chargeback(payout: Payout, status: "opened" | "won" | "lost", options: { on?: AppDatabase; caseId?: string; amount?: number } = {}) {
+  const payment = await getPayment(payout.db, payout.paymentId);
+  const result = await processPaymentAdjustmentEvent(options.on ?? payout.db, { provider: "mock", event: {
+    kind: "adjustment", eventId: `${status}-${crypto.randomUUID()}`, providerReference: payment.providerReference!, providerCaseReference: caseReference(payout, options.caseId),
+    adjustmentType: "chargeback", status, amount: options.amount ?? payment.amount, currency: "NGN", occurredAt: now(), rawPayload: { synthetic: true },
+  } });
+  assert.equal(result.outcome, status === "opened" ? "observed" : "applied");
+  return result;
+}
+
+function caseReference(payout: Payout, caseId = "case"): string { return `${caseId}-${payout.paymentId}`; }
+function reference(idempotencyKey: string): string { return `TRF_${idempotencyKey}`; }
+function now(): string { return new Date().toISOString(); }
+function admin(payout: Payout) { return { actorType: "admin" as const, actorId: payout.adminId }; }
+function ownerOf(payout: Payout) { return { actorType: "user" as const, actorId: payout.userId }; }
+async function owedBack(payout: Payout): Promise<number> {
+  return (await settlementNegativeBalance(payout.db, { ownerType: payout.ownerType, ownerId: payout.ownerId, currency: "NGN" })).amount;
+}
+async function count(sql: string, value: string): Promise<number> { return Number((await db.queryOne<{ count: number }>(sql, [value]))!.count); }
+async function settle<T>(work: Promise<T>): Promise<{ value?: T; error?: unknown }> {
+  return await work.then((value) => ({ value }), (error: unknown) => ({ error }));
+}
+
+/** Reads the payout the way its owner's page does, which applies the normal eligibility rules. */
+async function readStatus(payout: Payout): Promise<string> {
+  if (payout.ownerType === "merchant") await payoutLedgerForMerchant(payout.db, payout.ownerId);
+  else await creatorPayoutForOrder(payout.db, payout.orderId);
+  return (await getPayout(payout.db, payout.id)).status;
+}
+
+function intercept(target: AppDatabase, statement: RegExp, action: () => Promise<unknown>): AppDatabase {
+  let pending = true;
+  const wrapped: AppDatabase = {
+    dialect: target.dialect,
+    query: (sql, params) => target.query(sql, params),
+    queryOne: (sql, params) => target.queryOne(sql, params),
+    async execute(sql, params) {
+      if (pending && statement.test(sql)) {
+        pending = false;
+        await action();
+      }
+      return await target.execute(sql, params);
+    },
+    transaction: (work, options) => target.transaction(() => work(wrapped), options),
+    withAdvisoryLock: (key, work) => target.withAdvisoryLock(key, work),
+    close: () => target.close(),
+  };
+  return wrapped;
+}
+function beforeExecute(target: AppDatabase, statement: RegExp, action: () => Promise<unknown>): AppDatabase { return intercept(target, statement, action); }
+function failOn(target: AppDatabase, statement: RegExp): AppDatabase { return intercept(target, statement, async () => { throw new Error("forced failure"); }); }
+
+async function isWaitingForPayment(payout: Payout): Promise<boolean> {
+  const watcher = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  try {
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline;) {
+      if (await watcher.queryOne("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = (hashtext($1)::bigint & 4294967295)::oid", [`payment-adjustment:${payout.paymentId}`])) return true;
+      await new Promise((done) => setTimeout(done, 10));
+    }
+    return false;
+  } finally {
+    await watcher.close();
+  }
+}
+
+async function columns(table: string): Promise<string[]> {
+  return (await db.query<{ column_name: string }>("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND is_nullable = 'NO' ORDER BY ordinal_position", [schema, table])).map((row) => row.column_name);
+}
+function returnCaseValue(column: string): string {
+  return ({ id: `'${crypto.randomUUID()}'`, order_id: "id", buyer_id: "buyer_id", merchant_id: "merchant_id", type: "'damaged'", status: "'opened'", evidence_urls_json: "'[]'" } as Record<string, string>)[column]
+    ?? (column.endsWith("_at") ? "updated_at" : "'test'");
+}
+
+function webEnv(): RuntimeEnv {
+  return {
+    APP_ENV: "test", APP_URL: "http://127.0.0.1:3000", DATABASE_URL: postgresUrl, RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+    MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, AUTH_SESSION_SECRET: SECRET, PAYOUT_TRANSFERS_ENABLED: true,
+  };
+}
+
+function uniquePhone(prefix: string): string {
+  return `+234${prefix}${crypto.randomUUID().replace(/\D/g, "").padEnd(8, "0").slice(0, 8)}`;
+}
+
+type Sale = { db: AppDatabase; buyerId: string; merchantId: string; storeId: string; variantId: string; linkId?: string };
+
+async function payForOrder(sale: Sale): Promise<{ orderId: string; paymentId: string }> {
+  const actor = { actorType: "user" as const, actorId: sale.buyerId };
+  const order = await createOrderFromVariant(sale.db, { buyerId: sale.buyerId, merchantId: sale.merchantId, storeId: sale.storeId, productVariantId: sale.variantId, quantity: 1, actor });
+  if (sale.linkId) await attributeOrderToAffiliateLink(sale.db, { actor, affiliateLinkId: sale.linkId, orderId: order.id, buyerId: sale.buyerId });
+  const initiated = await initiatePayment(sale.db, { orderId: order.id, actor });
+  const confirmed = await processPaymentWebhook(sale.db, { payload: { eventId: `paid-${order.id}`, providerReference: initiated.providerReference, status: "confirmed", confirmedAt: now() } });
+  for (const status of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit", "delivered", "completed"] as const) {
+    await transitionOrderStatus(sale.db, order.id, status, { actorType: "system", actorId: "payout-stranded-test" });
+  }
+  return { orderId: order.id, paymentId: confirmed.payment.id };
+}
+
+/** A completed order whose merchant or creator payout is eligible, with an approved recipient. */
+async function executablePayout(ownerType: "merchant" | "creator" = "merchant", on: AppDatabase = db) {
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const buyer = await createUser(on, { phoneNumber: uniquePhone("80"), roles: ["buyer"] });
+  const seller = await createUser(on, { phoneNumber: uniquePhone("81"), roles: ["merchant_owner"] });
+  const staff = await createUser(on, { phoneNumber: uniquePhone("82"), roles: ["ops_admin"] });
+  const merchant = await createMerchant(on, { ownerUserId: seller.id, businessName: `Payout Store ${suffix}`, category: "home", whatsappNumber: seller.phoneNumber, status: "active", verificationStatus: "verified" });
+  const store = await createStore(on, { merchantId: merchant.id, name: `Payout Store ${suffix}`, slug: `payout-${suffix}` });
+  const product = await createProduct(on, { storeId: store.id, title: "Payout Kettle", category: "home", basePrice: 10_000_00 });
+  const variant = await createProductVariant(on, { productId: product.id, sku: `PAY-${suffix}`, name: "Default", price: 10_000_00, initialStock: 3 });
+  await publishProduct(on, product.id);
+  const sale: Sale = { db: on, buyerId: buyer.id, merchantId: merchant.id, storeId: store.id, variantId: variant.id };
+  let owner = { id: merchant.id, userId: seller.id };
+  if (ownerType === "creator") {
+    const user = await createUser(on, { phoneNumber: uniquePhone("83"), roles: ["buyer"] });
+    const creator = await createCreatorProfile(on, { actor: { actorType: "user", actorId: user.id }, displayName: "Payout Creator", handle: `payout-${suffix}`, userId: user.id });
+    await updateCreatorVerificationStatus(on, { actor: { actorType: "admin", actorId: staff.id }, creatorId: creator.id, status: "verified" });
+    const actor = { actorType: "user" as const, actorId: seller.id };
+    const campaign = await createAffiliateCampaign(on, { actor, merchantId: merchant.id, title: "Payout campaign", productIds: [product.id], commissionType: "fixed", commissionValue: 1_000_00 });
+    sale.linkId = (await createAffiliateLink(on, { actor, campaignId: campaign.id, creatorId: creator.id, code: `payout-${suffix}` })).id;
+    owner = { id: creator.id, userId: user.id };
+  }
+  const { orderId, paymentId } = await payForOrder(sale);
+  const payout = ownerType === "merchant" ? (await payoutLedgerForMerchant(on, merchant.id)).items[0]!.payout : (await creatorPayoutForOrder(on, orderId))!;
+  assert.equal(payout.status, "eligible");
+  const provider = createMockPayoutProvider();
+  const verification = { actor: { actorType: "user" as const, actorId: owner.userId }, encryptionSecret: SECRET, ownerId: owner.id, ownerType, provider };
+  const { attempt } = await startPayoutVerification(on, { ...verification, callbackUrl: "https://app.example.test/payout-verification", consent: true, source: "web" });
+  await refreshPayoutVerification(on, { ...verification, attemptId: attempt.id });
+  await reviewPayoutVerification(on, { actor: { actorType: "admin", actorId: staff.id }, attemptId: attempt.id, decision: "approve", notes: "Recipient approved.", ownerId: owner.id, ownerType });
+  return { db: on, sale, id: payout.id, amount: payout.amount, ownerType, ownerId: owner.id, userId: owner.userId, buyerId: buyer.id, adminId: staff.id, orderId, paymentId, verificationAttemptId: attempt.id, calls: [] as string[] };
+}

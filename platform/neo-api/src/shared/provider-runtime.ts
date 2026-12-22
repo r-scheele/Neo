@@ -26,7 +26,7 @@ import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, Tr
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
-import { deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
+import { closeCancelledPayoutCommand, deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
 import { processPayoutCallbackEvent } from "./payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
 import { deliverShipmentBookingCommand, deliverShipmentQuoteCommand, processTrackingWebhookEvent, recoverShipmentBookingCommand, type LogisticsBookCommandPayload, type LogisticsProvider, type LogisticsQuoteCommandPayload, type LogisticsShipmentBooking, type LogisticsTrackingWebhookEvent } from "./shipments";
@@ -918,6 +918,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       return await dispatchDomainOutbox(db, queueDirectory, command) as { providerReference?: string; response?: unknown } | void;
     },
     async afterOutboxFailure(command: OutboxCommand, error: unknown) {
+      if (command.commandType === "payout_transfer") await closeCancelledPayoutCommand(db, command.id);
       if (command.commandType === "whatsapp_send") {
         await enqueueWhatsAppFlowFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);
       }

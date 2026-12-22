@@ -267,6 +267,10 @@ Every journal balances. Corrections use reversals or compensating entries rather
 
 Refunds, reversals, and chargebacks trace back to the original allocation. Neo can place holds, create reserves, freeze payouts, record negative balances, and offset future settlements without rewriting old journals.
 
+Opening a refund or chargeback holds the payout and cancels a transfer that has not started, in one transaction. A transfer that may have reached the provider keeps its state until the provider's result is known. If it was paid after all, the amount no longer covered becomes a negative balance for the seller.
+
+Winning a chargeback returns the order to its earlier status only when no other chargeback, refund, or return holds it. The payout then goes through the normal checks again. Neo sends nothing until the owner asks for it again.
+
 ### Payouts
 
 A payout requires:
@@ -278,6 +282,10 @@ A payout requires:
 - exact policy and provider bounds;
 - enabled kill switch and certified target;
 - terminal provider evidence before the ledger records completion.
+
+Neo commits a marker immediately before it calls the provider. A new attempt is allowed only when every earlier one has no marker and no stored sign of a provider call. A crash between the marker and the call counts as uncertain, so Neo never sends that payout again.
+
+When a check or the kill switch stops a transfer before the marker, an operations admin can allow a new attempt on the payout operations page, with a note. That sends nothing: the payout is checked again and its owner must confirm it again. The operations scan reports any payout that is processing without an active attempt.
 
 An implemented adapter does not mean payouts are enabled or certified.
 

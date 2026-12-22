@@ -371,6 +371,23 @@ export async function settlementRecoveryAllocatedForPayment(
   return row?.amount ?? 0;
 }
 
+/** What one payment owes its owner, ignoring what confirmed payouts already took out. */
+export async function recipientSettlementBeforePayouts(
+  db: AppDatabase,
+  input: { paymentId: string; recipientType: PayoutRecipientType; recipientId: string; currency: Currency },
+): Promise<number> {
+  const row = await db.queryOne<{ amount: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END), 0) AS amount
+     FROM financial_journal_entries e
+     INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+     INNER JOIN financial_accounts a ON a.id = e.account_id
+     WHERE t.transaction_type <> 'payout_transfer' AND t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2
+       AND a.owner_type = $3 AND a.owner_id = $4 AND a.account_code IN ($5, $6)`,
+    [input.paymentId, input.currency, input.recipientType, input.recipientId, `${input.recipientType}_payable_available`, `${input.recipientType}_payable_held`],
+  );
+  return Number(row?.amount ?? 0);
+}
+
 export async function settlementNegativeBalance(
   db: AppDatabase,
   input: { ownerType: PayoutRecipientType; ownerId: string; currency: Currency },
@@ -497,22 +514,15 @@ export async function postPaymentAdjustmentLedger(
   const amount = Object.values(input.owners).reduce((sum, value) => sum + value, 0);
   assertPositiveMinorUnits(amount, "Payment adjustment amount");
   const entries: EntryInput[] = [];
-  const shortages: Array<{ ownerType: PayoutRecipientType; ownerId: string; amount: number }> = [];
+  const shortages: OwnerShortage[] = [];
   for (const ownerType of (["merchant", "creator"] as const)) {
     const ownerAmount = input.owners[ownerType];
     if (ownerAmount === 0) continue;
     const ownerId = ownerType === "merchant" ? input.order.merchantId : input.creatorId;
     if (!ownerId) throw new Error("Creator adjustment requires the original creator owner.");
-    const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency: input.currency });
-    const held = Math.min(ownerAmount, balance.held);
-    const available = Math.min(ownerAmount - held, balance.available);
-    const shortage = ownerAmount - held - available;
-    entries.push(entry(recipientAccount(ownerType, ownerId, "held", input.currency), "debit", held, `Reverse held ${ownerType} ownership.`));
-    entries.push(entry(recipientAccount(ownerType, ownerId, "available", input.currency), "debit", available, `Reverse available ${ownerType} ownership.`));
-    if (shortage > 0) {
-      entries.push(entry(recoveryAccount(ownerType, ownerId, input.currency), "debit", shortage, `Record paid ${ownerType} loss for future recovery.`));
-      shortages.push({ ownerType, ownerId, amount: shortage });
-    }
+    const debit = await debitOwnerSettlement(db, { paymentId: input.paymentId, ownerType, ownerId, amount: ownerAmount, currency: input.currency, takeFirst: "held" });
+    entries.push(...debit.entries);
+    if (debit.shortage > 0) shortages.push({ ownerType, ownerId, amount: debit.shortage });
   }
   entries.push(entry(platformAccount("courier_payable", "liability", "credit", input.currency), "debit", input.owners.courier, "Reverse original courier allocation."));
   entries.push(entry(platformAccount("neo_service_revenue", "revenue", "credit", input.currency), "debit", input.owners.neo, "Reverse original Neo allocation."));
@@ -530,14 +540,7 @@ export async function postPaymentAdjustmentLedger(
     entries,
   });
   const now = new Date().toISOString();
-  for (const shortage of shortages) {
-    await db.execute(
-      `INSERT INTO settlement_negative_balances (owner_type, owner_id, currency, amount, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (owner_type, owner_id, currency) DO UPDATE SET amount = settlement_negative_balances.amount + excluded.amount, updated_at = excluded.updated_at`,
-      [shortage.ownerType, shortage.ownerId, input.currency, shortage.amount, now, now],
-    );
-  }
+  for (const shortage of shortages) await recordOwnerShortage(db, shortage, input.currency, now);
   await db.execute("UPDATE settlement_reserve_lots SET status = 'consumed', consumed_at = $1, updated_at = $2 WHERE provider_case_reference = $3 AND status = 'active'", [input.occurredAt, now, input.providerCaseReference]);
   return {
     transaction,
@@ -545,6 +548,7 @@ export async function postPaymentAdjustmentLedger(
   };
 }
 
+/** Posts a confirmed payout. A chargeback may have reserved or taken the money before the confirmation arrived. */
 export async function postPayoutTransferJournal(
   db: AppDatabase,
   input: {
@@ -557,7 +561,9 @@ export async function postPayoutTransferJournal(
     occurredAt: string;
   },
 ): Promise<FinancialJournalTransaction> {
-  return await postJournalTransaction(db, {
+  const owner = { ownerType: input.recipientType, ownerId: input.recipientId };
+  const debit = await debitOwnerSettlement(db, { ...owner, paymentId: input.paymentId, amount: input.amount, currency: input.currency, takeFirst: "available" });
+  const journal = await postJournalTransaction(db, {
     transactionType: "payout_transfer",
     sourceType: "payment",
     sourceId: input.paymentId,
@@ -568,10 +574,62 @@ export async function postPayoutTransferJournal(
     description: `Confirmed ${input.recipientType} payout transfer ${input.attemptId}.`,
     occurredAt: input.occurredAt,
     entries: [
-      entry(recipientAccount(input.recipientType, input.recipientId, "available", input.currency), "debit", input.amount, "Consume funded recipient payout balance."),
+      ...debit.entries,
       entry(platformAccount("psp_clearing", "asset", "debit", input.currency), "credit", input.amount, "Record provider payout from clearing balance."),
     ],
   });
+  if (debit.held > 0) await drawDownSettlementReserve(db, { ...owner, paymentId: input.paymentId, amount: debit.held, now: input.occurredAt });
+  if (debit.shortage > 0) await recordOwnerShortage(db, { ...owner, amount: debit.shortage }, input.currency, input.occurredAt);
+  return journal;
+}
+
+type OwnerShortage = { ownerType: PayoutRecipientType; ownerId: string; amount: number };
+
+/** Takes an amount from what one payment still owes its owner. Whatever is missing becomes money to recover. */
+async function debitOwnerSettlement(
+  db: AppDatabase,
+  input: OwnerShortage & { paymentId: string; currency: Currency; takeFirst: "held" | "available" },
+): Promise<{ entries: EntryInput[]; held: number; shortage: number }> {
+  const { ownerType, ownerId, amount, currency } = input;
+  const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency });
+  const first = Math.min(amount, balance[input.takeFirst]);
+  const second = Math.min(amount - first, balance[input.takeFirst === "held" ? "available" : "held"]);
+  const [held, available] = input.takeFirst === "held" ? [first, second] : [second, first];
+  const shortage = amount - held - available;
+  return {
+    held,
+    shortage,
+    entries: [
+      entry(recipientAccount(ownerType, ownerId, "held", currency), "debit", held, `Take held ${ownerType} ownership.`),
+      entry(recipientAccount(ownerType, ownerId, "available", currency), "debit", available, `Take available ${ownerType} ownership.`),
+      entry(recoveryAccount(ownerType, ownerId, currency), "debit", shortage, `Record paid ${ownerType} loss for future recovery.`),
+    ],
+  };
+}
+
+async function recordOwnerShortage(db: AppDatabase, shortage: OwnerShortage, currency: Currency, now: string): Promise<void> {
+  await db.execute(
+    `INSERT INTO settlement_negative_balances (owner_type, owner_id, currency, amount, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (owner_type, owner_id, currency) DO UPDATE SET amount = settlement_negative_balances.amount + excluded.amount, updated_at = excluded.updated_at`,
+    [shortage.ownerType, shortage.ownerId, currency, shortage.amount, now, now],
+  );
+}
+
+/** A paid-out reserve must not be released later, or the owner would be credited for money already sent. */
+async function drawDownSettlementReserve(db: AppDatabase, input: OwnerShortage & { paymentId: string; now: string }): Promise<void> {
+  let remaining = input.amount;
+  const lots = await db.query<{ id: string; reserved_from_available: number }>(
+    `SELECT id, reserved_from_available FROM settlement_reserve_lots
+     WHERE payment_id = $1 AND owner_type = $2 AND owner_id = $3 AND status = 'active' ORDER BY created_at, id`,
+    [input.paymentId, input.ownerType, input.ownerId],
+  );
+  for (const lot of lots) {
+    const used = Math.min(remaining, lot.reserved_from_available);
+    if (used === 0) continue;
+    await db.execute("UPDATE settlement_reserve_lots SET reserved_from_available = reserved_from_available - $1, updated_at = $2 WHERE id = $3", [used, input.now, lot.id]);
+    remaining -= used;
+  }
 }
 
 export async function backfillConfirmedPaymentLedger(db: AppDatabase): Promise<{ processed: number; posted: number }> {
@@ -715,7 +773,7 @@ async function applyOutstandingSettlementRecovery(
          FROM financial_journal_transactions t
          INNER JOIN financial_journal_entries e ON e.journal_transaction_id = t.id
          INNER JOIN financial_accounts a ON a.id = e.account_id
-         WHERE t.transaction_type IN ('payment_refund', 'payment_reversal', 'payment_chargeback')
+         WHERE t.transaction_type IN ('payment_refund', 'payment_reversal', 'payment_chargeback', 'payout_transfer')
            AND a.owner_type = $1 AND a.owner_id = $2 AND a.account_code = $3 AND e.direction = 'debit'
          ORDER BY t.occurred_at ASC, t.id ASC LIMIT 1`,
         [ownerType, ownerId, `${ownerType}_recovery_receivable`],

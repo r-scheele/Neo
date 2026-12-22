@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "../shared/audit";
 import { getMerchant, getUser } from "./commerce";
+import { latestReturnCaseForOrder } from "./disputes";
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
 import type { Currency, PaymentProviderName } from "../shared/domain";
@@ -15,6 +16,7 @@ import {
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord } from "./orders";
 import { executeOperationalEffect } from "../shared/operations/convergence-scanner";
+import { cancelQueuedPayoutTransfers, withOrderPayoutLocks } from "../shared/payout-execution";
 import {
   getPayment,
   type PaymentAdjustmentWebhookEvent,
@@ -107,7 +109,7 @@ export async function queuePaymentRefund(
     throw new Error("Refund balance is insufficient; no provider command was queued and operations was alerted.");
   }
 
-  return await db.withAdvisoryLock(`payment-adjustment:${payment.id}`, async () => await db.transaction(async (transaction) => {
+  return await withOrderPayoutLocks(db, payment.id, order.id, async () => await db.transaction(async (transaction) => {
     const active = await transaction.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payment.id]);
     if (active) throw new Error("Another payment adjustment is already active.");
     const attemptId = randomUUID();
@@ -134,7 +136,7 @@ export async function queuePaymentRefund(
       maxAttempts: 5,
     });
     await transaction.execute("UPDATE payment_adjustment_attempts SET outbox_command_id = $1 WHERE id = $2", [queued.command.id, attemptId]);
-    await freezeOrderPayouts(transaction, order.id, "Refund request is awaiting provider resolution.", now);
+    await freezeOrderPayouts(transaction, order.id, input.actor, "Refund request is awaiting provider resolution.", now);
     await postSettlementReserve(transaction, {
       paymentId: payment.id, orderId: order.id, providerCaseReference: `refund-attempt:${attemptId}`, currency: payment.currency,
       merchantId: order.merchantId, creatorId: allocation.creatorId, owners, reason, occurredAt: now,
@@ -239,7 +241,7 @@ export async function processPaymentAdjustmentEvent(
     const payment = await getPayment(db, existing.payment_id);
     return { outcome: "duplicate", payment, order: await getOrder(db, payment.orderId) };
   }
-  const paymentRow = await db.queryOne<{ id: string }>("SELECT id FROM payments WHERE provider = $1 AND provider_reference = $2", [input.provider, input.event.providerReference]);
+  const paymentRow = await db.queryOne<{ id: string; order_id: string }>("SELECT id, order_id FROM payments WHERE provider = $1 AND provider_reference = $2", [input.provider, input.event.providerReference]);
   if (!paymentRow) {
     const now = new Date().toISOString();
     await db.execute(
@@ -256,7 +258,7 @@ export async function processPaymentAdjustmentEvent(
       severity: "critical", message: "A signed refund, reversal, or chargeback did not match a local payment.", details: { provider: input.provider, providerReference: input.event.providerReference, providerCaseReference: input.event.providerCaseReference } });
     return { outcome: "unmatched" };
   }
-  return await db.withAdvisoryLock(`payment-adjustment:${paymentRow.id}`, async () => await db.transaction(async (transaction) => {
+  return await withOrderPayoutLocks(db, paymentRow.id, paymentRow.order_id, async () => await db.transaction(async (transaction) => {
     const lockedDuplicate = await transaction.queryOne<{ payment_id: string }>(
       "SELECT payment_id FROM payment_adjustment_evidence WHERE provider = $1 AND provider_event_id = $2",
       [input.provider, input.event.eventId],
@@ -296,7 +298,7 @@ export async function processPaymentAdjustmentEvent(
       await postSettlementReserve(transaction, { paymentId: payment.id, orderId: order.id, providerCaseReference: input.event.providerCaseReference,
         currency: payment.currency, merchantId: order.merchantId, creatorId: allocation.creatorId, owners, reason: "Provider chargeback opened.", occurredAt: input.event.occurredAt });
       await markOrderDisputed(transaction, order, actor, input.event.providerCaseReference);
-      await freezeOrderPayouts(transaction, order.id, "Provider chargeback opened; settlement is reserved.", input.event.occurredAt);
+      await freezeOrderPayouts(transaction, order.id, actor, "Provider chargeback opened; settlement is reserved.", input.event.occurredAt);
       await createOperationsAlert(transaction, { type: "provider_chargeback_opened", entityType: "payment", entityId: payment.id, severity: "warning",
         message: "A provider chargeback opened and the affected settlement was reserved.", details: { provider: input.provider, providerCaseReference: input.event.providerCaseReference, amount: input.event.amount, currency: input.event.currency } });
       if (input.notificationProvider) await queueChargebackOpenedNotification(transaction, { order, payment, event: input.event, provider: input.notificationProvider, traceId: `payment-adjustment:${input.event.eventId}` });
@@ -305,8 +307,9 @@ export async function processPaymentAdjustmentEvent(
     }
     if (input.event.status === "won") {
       await releaseSettlementReserve(transaction, { providerCaseReference: input.event.providerCaseReference, occurredAt: input.event.occurredAt });
-      await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", "Chargeback was won and its reserve was released; payout remains under operations review.");
-      return { outcome: "applied", payment, order };
+      await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", "Chargeback was won and its reserve was released; the payout goes through the normal checks again.");
+      await restoreOrderAfterWonChargeback(transaction, payment.id, actor);
+      return { outcome: "applied", payment, order: await getOrder(transaction, order.id) };
     }
 
     const appliedBefore = await appliedOwners(transaction, payment.id);
@@ -322,7 +325,7 @@ export async function processPaymentAdjustmentEvent(
     const nextPaymentStatus = cumulative === payment.amount ? "refunded" : "partially_refunded";
     await transaction.execute("UPDATE payments SET status = $1, updated_at = $2 WHERE id = $3 AND status IN ('confirmed', 'partially_refunded')", [nextPaymentStatus, input.event.occurredAt, payment.id]);
     if (cumulative === payment.amount) await transaction.execute("UPDATE orders SET status = 'refunded', updated_at = $1 WHERE id = $2 AND status IN ('paid', 'completed', 'delivered', 'disputed', 'refund_requested')", [input.event.occurredAt, order.id]);
-    await freezeOrderPayouts(transaction, order.id, `Payment ${input.event.adjustmentType} reduced the funded settlement.`, input.event.occurredAt);
+    await freezeOrderPayouts(transaction, order.id, actor, `Payment ${input.event.adjustmentType} reduced the funded settlement.`, input.event.occurredAt);
     if (attempt) {
       await transaction.execute("UPDATE payment_adjustment_attempts SET status = 'succeeded', provider_reference = COALESCE(provider_reference, $1), provider_case_reference = $2, failure_reason = NULL, completed_at = $3, updated_at = $4 WHERE id = $5 AND status IN ('queued', 'processing', 'reconciling')", [input.event.providerCaseReference, input.event.providerCaseReference, input.event.occurredAt, new Date().toISOString(), attempt.id]);
     }
@@ -438,23 +441,52 @@ async function recordConflict(db: AppDatabase, input: { provider: PaymentProvide
   return { outcome: "conflict" as const, payment, order };
 }
 
+const CHARGEBACK_ORDER_STATUSES = ["paid", "delivered", "completed", "refund_requested"];
+
 async function markOrderDisputed(db: AppDatabase, order: OrderRecord, actor: AuditActor, providerCaseReference: string) {
   if (order.status === "disputed") return;
-  if (!["paid", "delivered", "completed", "refund_requested"].includes(order.status)) throw new Error(`Order in ${order.status} cannot enter provider dispute state.`);
+  if (!CHARGEBACK_ORDER_STATUSES.includes(order.status)) throw new Error(`Order in ${order.status} cannot enter provider dispute state.`);
   await db.execute("UPDATE orders SET status = 'disputed', updated_at = $1 WHERE id = $2", [new Date().toISOString(), order.id]);
   await insertAuditLogAsync(db, { actor, action: "order.provider_chargeback_opened", entityType: "order", entityId: order.id, before: order, after: { order: await getOrder(db, order.id), providerCaseReference } });
 }
 
-async function freezeOrderPayouts(db: AppDatabase, orderId: string, reason: string, now: string) {
-  await db.execute("UPDATE payouts SET status = 'dispute_held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held')", [reason, now, orderId]);
-  const queued = await db.query<{ id: string; outbox_command_id: string | null }>(
-    `SELECT id, outbox_command_id FROM payout_transfer_attempts WHERE payout_id IN (SELECT id FROM payouts WHERE order_id = $1) AND status = 'queued'`,
-    [orderId],
+/**
+ * Returns a disputed order to the status it had before the chargeback, once every chargeback has ended with a win.
+ * This moves no money. The payout's normal eligibility checks read the order again. Call it under the payment lock.
+ */
+export async function restoreOrderAfterWonChargeback(db: AppDatabase, paymentId: string, actor: AuditActor): Promise<boolean> {
+  const payment = await getPayment(db, paymentId);
+  const order = await getOrder(db, payment.orderId);
+  if (payment.status !== "confirmed" || order.status !== "disputed" || await latestReturnCaseForOrder(db, order.id)) return false;
+  const cases = await db.queryOne<{ won: number; open: number; refunds: number }>(
+    `SELECT
+       (SELECT COUNT(*) FROM payment_adjustment_evidence WHERE payment_id = $1 AND provider_status = 'won' AND outcome = 'applied') AS won,
+       (SELECT COUNT(*) FROM payment_adjustment_evidence opened WHERE opened.payment_id = $1 AND opened.provider_status = 'opened'
+          AND NOT EXISTS (SELECT 1 FROM payment_adjustment_evidence ended WHERE ended.payment_id = $1 AND ended.outcome = 'applied'
+            AND ended.provider_status IN ('won', 'lost') AND ended.provider_case_reference = opened.provider_case_reference)) AS open,
+       (SELECT COUNT(*) FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling')) AS refunds`,
+    [paymentId],
   );
-  for (const attempt of queued) {
-    await db.execute("UPDATE payout_transfer_attempts SET status = 'cancelled', failure_reason = $1, completed_at = $2, updated_at = $3 WHERE id = $4 AND status = 'queued'", [reason, now, now, attempt.id]);
-    if (attempt.outbox_command_id) await db.execute("UPDATE outbox_commands SET status = 'cancelled', error_type = 'SettlementHeld', error_message = $1, updated_at = $2 WHERE id = $3 AND status IN ('pending', 'retry')", [reason, now, attempt.outbox_command_id]);
-  }
+  if (!cases || Number(cases.won) === 0 || Number(cases.open) > 0 || Number(cases.refunds) > 0) return false;
+  // Only the chargeback's own change is undone. If the order changed again for another reason, it stays disputed.
+  const lastChange = await db.queryOne<{ action: string; before_snapshot: string | null }>(
+    `SELECT action, before_snapshot FROM audit_logs WHERE entity_type = 'order' AND entity_id = $1
+       AND action IN ('order.provider_chargeback_opened', 'order.provider_chargeback_won', 'order.status_changed', 'order.refund_requested_by_buyer')
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [order.id],
+  );
+  if (lastChange?.action !== "order.provider_chargeback_opened" || !lastChange.before_snapshot) return false;
+  const { status } = JSON.parse(lastChange.before_snapshot) as { status?: string };
+  if (!status || !CHARGEBACK_ORDER_STATUSES.includes(status)) return false;
+  await db.execute("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3 AND status = 'disputed'", [status, new Date().toISOString(), order.id]);
+  await insertAuditLogAsync(db, { actor, action: "order.provider_chargeback_won", entityType: "order", entityId: order.id, before: order, after: { order: await getOrder(db, order.id) } });
+  return true;
+}
+
+/** Call inside a transaction that holds the payment and payout locks, so attempt, command and payout change together. */
+async function freezeOrderPayouts(db: AppDatabase, orderId: string, actor: AuditActor, reason: string, now: string) {
+  await db.execute("UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held', 'dispute_held')", [reason, now, orderId]);
+  await cancelQueuedPayoutTransfers(db, { orderId, actor, reason, now });
 }
 
 async function moveAttemptToProcessing(db: AppDatabase, id: string) {
