@@ -237,10 +237,10 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
 
   async function run(command: OutboxCommand<unknown, string>) {
     const id = commandId(command);
-    const recovery: { save?: () => Promise<boolean> } = {};
-    const saveResult = async (...args: Parameters<typeof finish>) => {
-      recovery.save = () => finish(...args);
-      await recovery.save();
+    const recovery: { save?: () => Promise<unknown> } = {};
+    const save = async (write: () => Promise<unknown>) => {
+      recovery.save = write;
+      await write();
       recovery.save = undefined;
     };
     const runLocked = () => db.withAdvisoryLock(`neo-firecrawl-read:${id}`, async () => {
@@ -298,9 +298,14 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
         const isJob = row.operation === "crawl" || row.operation === "batch";
         if (starting && isJob) {
           if (json.success !== true || !validReference(json.id)) throw new ReadError("malformed");
-          await db.execute("UPDATE neo_firecrawl_reads SET state='polling', provider_job_id=$1 WHERE id=$2 AND state='starting'",
-            [json.id, row.id]);
-          defer(250, row);
+          const jobId = json.id;
+          await save(async () => {
+            const stored = await db.execute(`UPDATE neo_firecrawl_reads SET state='polling', provider_job_id=$1
+              WHERE id=$2 AND used_credits IS NULL AND NOT source_erased
+                AND (state='starting' OR (state='polling' AND provider_job_id=$1))`, [jobId, row.id]);
+            if (stored.changes) defer(250, row);
+          });
+          return;
         }
         if (isJob && json.status === "scraping" && row.cursor === null) defer(500, row);
 
@@ -377,9 +382,9 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
           }
         }
 
-        await saveResult(db, row, reason ? "partial" : "complete", reason, cost, {
+        await save(() => finish(db, row, reason ? "partial" : "complete", reason, cost, {
           evidence, pages: saved, reference, fetchedAt: row.fetched_at ?? stamp(now()),
-        });
+        }));
       } catch (error) {
         if (error instanceof DeferredCommandError) throw error;
         if (!(error instanceof ReadError)) throw error;
@@ -390,7 +395,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
         if (starting && (error.notSent || error.refusal?.preflight)) cost = waived;
         else if (starting && error.refusal?.status === 408 && error.refusal.empty &&
           (row.operation === "scrape" || row.operation === "extract")) cost = { credits: 0, basis: "estimated" };
-        await saveResult(db, row, cost ? "failed" : "unknown", error.code, cost, undefined, error.refusal?.jobId ?? errorReference);
+        await save(() => finish(db, row, cost ? "failed" : "unknown", error.code, cost, undefined, error.refusal?.jobId ?? errorReference));
       }
     });
 

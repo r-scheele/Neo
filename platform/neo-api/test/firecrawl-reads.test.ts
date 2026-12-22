@@ -324,6 +324,74 @@ test("crawl resumes after a fresh database connection, honors Retry-After and re
   assert.equal(calls[0]!.body.maxDiscoveryDepth, 1);
 });
 
+for (const [input, route] of [
+  [{ operation: "crawl", url: SOURCE, limit: 1, depth: 1 }, "/v2/crawl"],
+  [{ operation: "batch", urls: [SOURCE] }, "/v2/batch/scrape"],
+] satisfies [ReadRequest, string][]) {
+  for (const ackLost of [false, true]) {
+    test(`${input.operation} job ID survives ${ackLost ? "a lost acknowledgement" : "a rejected write"}`, async (t) => {
+      const jobId = "accepted-job";
+      const calls = await fake(t, ({ method, path }, res) => {
+        if (method === "POST") return reply(res, { success: true, id: jobId });
+        if (path.endsWith("/errors")) return reply(res, { errors: [], robotsBlocked: [] });
+        reply(res, { status: "completed", total: 1, completed: 1, creditsUsed: 1, data: [page()] });
+      });
+      const instance = service();
+      const read = await instance.submit(workspace, "recover-job", input);
+      const execute = db.execute.bind(db);
+      let writes = 0;
+      t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+        if (!sql.includes("SET state='polling', provider_job_id=") || ++writes !== 1) return execute(sql, params);
+        if (ackLost) await execute(sql, params);
+        throw Object.assign(new Error("Synthetic job-ID save interruption."), { code: ackLost ? "ECONNRESET" : "40001" });
+      });
+      const start = (await work(instance)).outbox;
+      assert.equal(start?.status, "pending");
+      assert.equal(writes, 2);
+      assert.deepEqual(await db.queryOne(
+        "SELECT state,provider_job_id,used_credits FROM neo_firecrawl_reads WHERE id=$1", [read.id]),
+      { state: "polling", provider_job_id: jobId, used_credits: null });
+      assert.deepEqual(calls.map(({ method, path }) => [method, path]), [["POST", route]]);
+
+      const peer = await peerDatabase(t);
+      clock = Date.parse(start.nextAttemptAt) + 1;
+      const resumed = service(policy, { database: peer });
+      assert.equal((await work(resumed, peer)).outbox?.status, "completed");
+      assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+        ["POST", route], ["GET", `${route}/${jobId}`],
+        ...(input.operation === "crawl" ? [["GET", `${route}/${jobId}/errors`]] : []),
+      ]);
+      const result = await resumed.get(workspace, read.id);
+      assert.equal(result?.state, "complete");
+      assert.equal(result.providerReference, jobId);
+      assert.equal(result.credits, 1);
+    });
+  }
+}
+
+test("recovering an accepted job ID does not restart polling after participant erasure", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, id: "accepted-before-erasure" }));
+  const participant = await createUser(db, { phoneNumber: "+2348050000647" });
+  const peer = await peerDatabase(t);
+  const instance = service(policy, { participantUserId: participant.id });
+  const read = await instance.submit(workspace, "erase-before-job-save", crawlOne);
+  const execute = db.execute.bind(db);
+  let writes = 0;
+  t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+    if (!sql.includes("SET state='polling', provider_job_id=") || ++writes !== 1) return execute(sql, params);
+    await peer.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [participant.id]);
+    throw Object.assign(new Error("Synthetic job-ID save interruption."), { code: "40001" });
+  });
+  assert.equal((await work(instance)).outbox?.status, "completed");
+  assert.equal(writes, 2);
+  assert.deepEqual(await db.queryOne(
+    "SELECT state,provider_job_id,used_credits,request_json FROM neo_firecrawl_reads WHERE id=$1", [read.id]),
+  { state: "unknown", provider_job_id: null, used_credits: null, request_json: null });
+  clock += 1000;
+  assert.equal((await work(instance)).outbox, undefined);
+  assert.deepEqual(calls.map(({ method }) => method), ["POST"]);
+});
+
 test("partial batch preserves only validated evidence and a foreign job cursor is refused", async (t) => {
   let badCursor = false;
   await fake(t, ({ method, path }, res) => {
