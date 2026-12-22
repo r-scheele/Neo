@@ -146,11 +146,11 @@ Commits, licences and attribution duties for every project are in the
 |---|---|
 | Durable tasks and schedules (#496, #497, #522) | Keep Neo's inbox/outbox; add no scheduler. Adapt ideas from pg-boss and DBOS |
 | Outbound requests (#278, #500) | Build one shared guard first; port the one in the MCP TypeScript SDK |
-| MCP client (#278) | Adopt the official client, pinned, with redirects and automatic retries off |
+| MCP client (#278) | Adopt the official client, pinned, behind a guard that refuses every redirect; no resend after a 401 or 403 on consequential calls |
 | Provider manifest (#500) | Write Neo's own; take ideas from Activepieces and no code from Nango |
 | OpenAPI import (#536) | Adopt `@seriousme/openapi-schema-validator`, given parsed objects only |
 | Mapping (#537) | Write a small closed set of operations; add no expression language |
-| Public web reads (#632, #693) | Use the MIT Firecrawl SDK behind an adapter; do not self-host the AGPL server |
+| Public web reads (#632, #693) | Conditional: no live call until #694 confirms commercial use of the hosted service. Then use the MIT SDK behind an adapter. Do not self-host the AGPL server |
 | Browser execution (#171) | Playwright, isolated from the API. Avoid Skyvern; do not adopt Browser Use or Steel now |
 | Malware scanning (#643, #512) | ClamAV daemon as a separate service, if about 4 GiB of memory is available |
 | OCR and extraction (#642) | Tesseract as the local baseline; add nothing heavier until fixtures show a need |
@@ -169,21 +169,25 @@ These came up while comparing code. None is fixed here.
 2. **The same file's private-address check allows what it does not recognise**
    (101-113), including NAT64, carrier NAT, multicast and most of `fe80::/10`. A host
    allowlist (42) limits the exposure. Do not reuse this check for #278 or #500.
-3. **A new outbox command type is not protected by its lease unless it is added in two
-   places** in `platform/neo-api/src/shared/durable-queue.ts`: `usesFencedOutboxClaim`
-   (623-626) and the claim SQL (282-283). Otherwise a stale worker can settle a newer
-   worker's claim, which breaks #522.
-4. **A dead-lettered command blocks later commands on the same aggregate**
-   (`durable-queue.ts:268-276`). Choose the task aggregate deliberately and test it.
+3. **On the generic outbox path, a new command type is not protected by its lease unless
+   it is added in two places** in `platform/neo-api/src/shared/durable-queue.ts`:
+   `usesFencedOutboxClaim` (623-626) and the claim SQL (282-283). Otherwise a stale worker
+   can settle a newer worker's claim. Scheduled actions (`neo_scheduled_action`) do not
+   have this problem: they use a separate path that renews the claim before and after the
+   work (659-704). #522 should first choose which path its commands use.
+4. **A dead-lettered command can block later commands on the same aggregate**
+   (`durable-queue.ts:268-276`). There are two exceptions: a dead letter whose
+   `reconciliation_status` is `failed` blocks nothing, and no dead letter blocks a later
+   `whatsapp_send`. Other later commands wait until the dead letter is reconciled as failed.
 
 ### 1. Durable tasks and schedules
 
 | Project | Take | Leave |
 |---|---|---|
-| pg-boss | Move the schedule cursor and create the job in one compare-and-set (`src/plans.ts:3796-3906`); settle only while the claim's attempt number still matches (`3318-3348`) | The library: it duplicates Neo's queue |
-| DBOS | Check the ownership token inside the write that records a step (`src/system_database.ts:6981-7003`); store the step name and stop if it differs on resume (`src/error.ts:115-126`) | The runtime and its own schema |
+| pg-boss | Move the schedule cursor and create the job in one compare-and-set (`src/plans.ts:3796-3906`); settle only while the claim's attempt number still matches (`3318-3348`). A caller that omits the attempt number is matched by ID alone, so Neo must always require its claim token | The library: it duplicates Neo's queue |
+| DBOS | Check the ownership token inside the write that records a step (`src/system_database.ts:6981-7003`); store the step name and stop if it differs on resume (`src/system_database.ts:7134-7138`, raising the error in `src/error.ts:115-126`) | The runtime and its own schema |
 | Graphile Worker | Edit a job only while it is unlocked (`sql/000020.sql:167-189`) | UTC-only cron; completion without an owner check |
-| Hatchet | Rank work per tenant before `LIMIT` so one tenant cannot fill the queue (`pkg/repository/sqlcv1/concurrency.sql:601`) | The service; its cron sends have no repeat-safe key |
+| Hatchet | The ranking technique only: it ranks slots by concurrency key inside one tenant and strategy (`pkg/repository/sqlcv1/concurrency.sql:597-607`). It does not show fairness between tenants | The service; its cron sends have no repeat-safe key |
 | Trigger.dev | Nothing | Its schedule engine needs Redis |
 
 Rules for Neo:
@@ -193,6 +197,8 @@ Rules for Neo:
 - Check the lease owner and the task revision in the same statement or transaction as
   the write. This protects the database only: record an effect intent before any
   provider call and reconcile unknown results.
+- **Neo proposal, not an upstream finding:** rank due work per tenant before `LIMIT`, so one
+  tenant cannot fill the queue. Test it with two tenants, one with a large backlog.
 - After downtime, send one wake for the latest missed time and report how many were
   missed. Never replay them all.
 - When clocks go forward past a scheduled time, fire at the first valid moment after
@@ -203,21 +209,47 @@ Rules for Neo:
 ### 2. Provider registry, MCP and OpenAPI
 
 **Outbound guard.** The MCP client contains no private-address check that we found, and
-it can fetch a URL named by the remote server (`packages/client/src/client/auth.ts:1596,
-1660-1672`). The same repository's server package has a good guard
+it can fetch a URL named by the remote server. `packages/client/src/client/auth.ts:1660-1672`
+reads the URL and `1688-1696, 1728-1732` fetch it. The same repository's server package has a good guard
 (`packages/server/src/ext/events/specialAddresses.ts:61-105`, `node.ts:66-157`). It
 resolves all addresses, refuses if any is special, pins the connection and caps size and
-time. Composio's guard also blocks 6to4, Teredo and Azure's `168.63.129.16`
-(`ts/packages/core/src/utils/ssrfGuard.node.ts:163-293`). Neo should allow HTTPS to
+time, but returns redirect responses instead of refusing them. Composio's guard adds Azure's
+`168.63.129.16`, which looks public, and the old site-local range `fec0::/10`
+(`ts/packages/core/src/utils/ssrfGuard.node.ts:168, 273`). Neo should allow HTTPS to
 exact approved hosts only and follow no redirects.
 
-**MCP client.** Version 2.6.0 brings eight direct dependencies. Neo must:
+**MCP client.** Version 2.6.0 brings eight direct dependencies. The two sets of
+requirements below apply to the Streamable HTTP client at the pinned commit. Paths are
+under `packages/client/src/client/`.
 
-- pass its guarded `fetch` for both transport and OAuth;
-- set `requestInit.redirect` to `"error"`, because same-origin redirects are followed by default;
-- turn off re-authorise-and-resend for consequential calls. After a 401 the client can
-  send the same message again (`streamableHttp.ts:1080-1104`);
-- set stream reconnects to zero for those calls (default two, `streamableHttp.ts:52-57`);
+*Redirects.* `requestInit.redirect: "error"` is not enough. It covers only the POST, GET and
+DELETE requests to the MCP server; under the default policy OAuth requests ignore it
+(`streamableHttp.ts:198-201`). For those, the SDK asks the supplied `fetch` for a manual
+redirect and then follows same-origin redirects itself. A guard that merely returns the
+3xx response would therefore still be redirected.
+
+| ID | Requirement for #278 and #758 | Test |
+|---|---|---|
+| MCP-R1 | The guarded `fetch` ignores the caller's `redirect` value and **throws** on 301, 302, 303, 307 and 308. It never returns the response | Call it with `redirect` unset, `"follow"` and `"manual"`: each throws and the target gets no request |
+| MCP-R2 | Pass the guard as the transport's `fetch`, and set `requestInit.redirect: "error"` as a second barrier. Never set `redirectPolicy: "follow"` | Redirect the server POST, GET stream and DELETE, to the same and another origin: the target gets no request |
+| MCP-R3 | OAuth metadata, client registration, token and refresh requests use the same guard (`auth.ts:1729, 2288, 2620`) | Redirect each, to the same and another origin: the target gets no request and no credential |
+| MCP-R4 | Any request an auth provider makes with its own `fetch` also uses the guard. The SDK's redirect option does not reach these (`streamableHttp.ts:213-214`) | For each provider Neo ships, redirect its own request: refused. Use of the global `fetch` fails the test |
+
+*Resending.* The client can send the same message again after a 401
+(`streamableHttp.ts:1080-1104`) and, separately, after a 403 with `insufficient_scope`
+(`1120-1131`, on by default at `409`). Both must be closed for consequential calls.
+
+| ID | Requirement for #278 | Test |
+|---|---|---|
+| MCP-S1 | Supply only a token callback, with no `onUnauthorized`. Do not pass an `OAuthClientProvider`, which the transport adapts into one that can retry | Server answers 401: **exactly one POST** reaches the MCP endpoint and the call fails closed |
+| MCP-S2 | Set `onInsufficientScope: "throw"` | Server answers 403 `insufficient_scope`: **exactly one POST** reaches the MCP endpoint, no authorisation starts and the call fails closed |
+| MCP-S3 | Refresh or widen authorisation outside the call. A new attempt needs Neo's normal idempotency and confirmation checks | After either failure, no POST is sent until Neo starts a new attempt |
+
+Stream reconnection is a separate setting (default two retries, `streamableHttp.ts:52-57`).
+Set it to zero for consequential calls, but do not count it as covering either case above.
+
+Neo must also:
+
 - always store the credential issuer and refuse plain-HTTP token endpoints in production;
 - treat tool annotations as untrusted, and disable a tool whose definition changes until reviewed;
 - never import the `stdio` entry point.
@@ -259,9 +291,16 @@ hold money as integer minor units, and validate the result against its schema.
   (5.d.1) and grant a broad licence over content posted to the service (8.d).
   **#694 should obtain written confirmation covering Neo's commercial use before any
   live call.** Send no customer data.
-- Set `maxRetries: 1`. The SDK defaults to three attempts and resends a POST after a 502
-  (`src/v2/utils/httpClient.ts:46, 91-137`), which could create a second paid job. Only
-  batch scraping was seen to accept an idempotency key.
+- The SDK has **two separate** ways to repeat a POST. Turn off both:
+  - `maxRetries: 1` on the client. The default of three attempts resends after a 502
+    (`src/v2/utils/httpClient.ts:46, 91-137`), which could create a second paid job.
+  - `autoResume: false` on each scrape. By default the SDK sends the scrape again when the
+    service says processing continues, up to five times or 20 minutes
+    (`src/v2/methods/scrape.ts:62-75, 119-150`). Upstream says this attaches to the job
+    already running.
+
+  Test that one scrape sends exactly one POST after a 502 and after a "processing
+  continues" response. Only batch scraping was seen to accept an idempotency key.
 - Set `maxAge` and `storeInCache` explicitly and store the observation time, so an old
   cached price is never shown as current. Vendor documentation says zero data retention
   is an Enterprise option.
@@ -282,7 +321,8 @@ SDK. The SDK adds `axios`, `zod`, `zod-to-json-schema` and a nested `firecrawl` 
 | Skyvern | AGPL-3.0, Python, telemetry on by default (`README.md:588-590`) | Avoid |
 | Stagehand | Assessed on 2026-12-15 | Still conditional; not re-read |
 
-Run the browser outside the API process, as a non-root user with the sandbox on. Give it
+Run the browser outside the API process, as a non-root user, and set `chromiumSandbox: true`
+(it is off by default, `docs/src/api/params.md`). Give it
 no database access or provider secrets. Enforce allowed hosts **at the network**, because
 page scripts, frames and images also make requests. Keep submission behind Neo's
 confirmation, and never replay a submit automatically.
@@ -300,9 +340,15 @@ do not link `libclamav` into Neo. Have the arrangement reviewed if Neo ever dist
   per file with a 10-second limit (`platform/neo-api/src/entry/dev-server.ts:1041-1055`),
   and `clamscan` loads its whole database each time. Use a tiny client that streams to
   the daemon with `INSTREAM` and prints `accepted` or `rejected`.
-- **The defaults can call an unscanned file clean.** `AlertExceedsMax` and
-  `AlertEncrypted` are both off (`etc/clamd.conf.sample:393-396, 751-755`). Turn both on,
-  so oversized and encrypted files are not accepted.
+- **The defaults can call a file clean when it was not fully scanned.** `AlertExceedsMax`
+  and `AlertEncrypted` are off (`etc/clamd.conf.sample:393-396, 751-755`). Turn both on and
+  keep `HeuristicAlerts` on (355-360).
+- **Those settings do not catch everything.** `AlertExceedsMax` is documented for
+  `MaxFileSize`, `MaxScanSize` and `MaxRecursion` only, not for `MaxFiles` or `MaxScanTime`.
+  `AlertEncrypted` is documented for ZIP, 7-Zip, RAR and PDF only. Neo must therefore
+  accept only file types on its own list, and treat unsupported, encrypted in another way
+  or incompletely inspected files as **unresolved**: the file stays closed. An `OK` from
+  the daemon alone is not proof of a full inspection.
 - Neo accepts files up to 50 MB. Keep the daemon's stream limit above that.
 - Any error, timeout or stale signature set must leave the file closed. Record the
   engine and signature versions with the result.
@@ -349,13 +395,19 @@ None changes a current decision.
 
 These are proposals; no issue was edited.
 
-- **New bug:** fix the pinned lookup and address check in `buyer-checkout-flow-image.ts`,
-  with a test that makes a real pinned connection on Node 24.
-- **New task, before #278 and #500:** one shared outbound request guard.
+- **#758** (opened since this research): one guarded outbound client and the checkout image
+  repair. Add MCP-R1, and say that the guard throws on a redirect.
 - **#497:** record the missed-run and clock-change rules above.
-- **#522:** require new command types to be lease-fenced, and test a dead-lettered wake.
-- **#278:** forbid resend after a 401 on consequential calls; review changed tool definitions.
+- **#522:** state whether task commands use the generic outbox path or the scheduled-action
+  path. On the generic path, require both fencing changes and test that a stale worker
+  cannot settle. Test ordering in three cases: an unresolved dead letter blocks the next
+  non-message command on that aggregate; one reconciled as `failed` does not; and a later
+  `whatsapp_send` is not blocked by either. Waits that must not block each other need
+  different aggregates.
+- **#278:** add MCP-R2 to MCP-R4 and MCP-S1 to MCP-S3 as acceptance criteria; review
+  changed tool definitions.
 - **#536:** pass the validator parsed objects only; test that import touches no file or network.
-- **#632:** set SDK retries to one attempt. **#694:** settle Firecrawl's commercial-use terms first.
-- **#643:** decide on memory first; require the two ClamAV alert settings.
+- **#632:** set `maxRetries: 1` and `autoResume: false`, and test for one POST. **#694:** settle Firecrawl's commercial-use terms first.
+- **#643:** decide on memory first; require the three ClamAV settings and treat incomplete
+  inspection as unresolved.
 - **#642:** start with Tesseract, and check model licences separately from code licences.

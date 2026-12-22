@@ -7,6 +7,9 @@ production dependency because of this research, and no code or tests have been c
 one. "Adopt" and "Adapt" are recommendations for the named issue. Neo already used
 Playwright for tests before this research.
 
+The tables give one line per project. [Component records](#component-records) hold the
+operational detail for everything recommended.
+
 The reasons are in [Open-source research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). Projects
 assessed on 2026-12-15 stay in that document's source table; none of them has been
 adopted either.
@@ -20,11 +23,21 @@ adopted either.
 
 ## Before changing a status to "In use"
 
-1. Record the exact released version and compare its contents with the commit read here.
-2. Check the licences of its transitive dependencies, and of any models or data.
-3. For copied code or tests, keep the copyright and licence notice in the file and add the
-   notice to the repository. For Apache-2.0, mark changes and carry any NOTICE text.
-4. Update the row with the Neo pull request and file paths.
+Every item must be complete in the component's record below. A pending or unassigned field
+blocks the change.
+
+1. Exact released version, compared with the commit read here.
+2. Licences of transitive dependencies, and of any models or data.
+3. For copied code or tests: the file-level licence, the notice kept in the file and
+   repository, and for Apache-2.0 a statement of changes and any NOTICE text.
+4. Actual modifications, or "none" once that has been checked.
+5. Security review result and a named maintenance owner.
+6. Runtime and operational needs, confirmed by measurement where the record asks for it.
+7. Exit plan, confirmed against the integration as built.
+8. Integration-test evidence: test file, command, result and commit.
+9. Neo pull request and file paths.
+
+A conditional project with no record below needs one first.
 
 "Attribution needed" below assumes code is copied or shipped. Ideas alone need none, but
 name the source in the pull request.
@@ -36,16 +49,16 @@ name the source in the pull request.
 | pg-boss | [timgit/pg-boss](https://github.com/timgit/pg-boss) | `6d6e49e54470d79cdcad552fc68b75478821dd02` | MIT; Pro is separate and paid | Adapt | Schedule compare-and-set, claim fence, edge-case tests | MIT notice if tests or SQL are ported | #497, #522 |
 | DBOS Transact | [dbos-inc/dbos-transact-ts](https://github.com/dbos-inc/dbos-transact-ts) | `3784f4994a0fc0e4b704c31df5248fd86ce33f92` | MIT; enterprise package proprietary | Adapt | Ownership check inside the write; step-name check | MIT notice if ported | #496, #522 |
 | Graphile Worker | [graphile/worker](https://github.com/graphile/worker) | `14b31469629e40d0071f1fa125a887cdb000af8c` | MIT | Adapt | Edit only unlocked jobs | MIT notice if ported | #497 |
-| Hatchet | [hatchet-dev/hatchet](https://github.com/hatchet-dev/hatchet) | `c36912bf003e990f4c50c6f8cfee2e4bdb7ffc30` | MIT | Avoid service; adapt idea | Per-tenant ranking | MIT notice if ported | #522 |
+| Hatchet | [hatchet-dev/hatchet](https://github.com/hatchet-dev/hatchet) | `c36912bf003e990f4c50c6f8cfee2e4bdb7ffc30` | MIT | Avoid service; adapt idea | Ranking technique within one tenant; fairness between tenants is a Neo proposal | MIT notice if ported | #522 |
 | Trigger.dev | [triggerdotdev/trigger.dev](https://github.com/triggerdotdev/trigger.dev) | `33ff850594f22d5bb0303c45cc9a5be500c6e039` | Apache-2.0 at root | Avoid | Nothing | None | #497 |
 
 ## Provider registry, MCP and OpenAPI
 
 | Project | Repository | Commit | Licence | Decision | What we take | Attribution needed | Neo issues |
 |---|---|---|---|---|---|---|---|
-| MCP TypeScript SDK | [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) | `be37b5cdb5842d3ba256162956489f1fdc06ab3a` | Moving from MIT to Apache-2.0; docs CC-BY-4.0 | Adopt client; adapt guard | `@modelcontextprotocol/client`; server-side address guard | Yes: keep notices and mark changes in ported code | #278, #500 |
+| MCP TypeScript SDK | [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) | `be37b5cdb5842d3ba256162956489f1fdc06ab3a` | Moving from MIT to Apache-2.0; docs CC-BY-4.0 | Adopt client; adapt guard | `@modelcontextprotocol/client`; server-side address guard | Yes: keep notices and mark changes in ported code | #278, #500, #758 |
 | Activepieces | [activepieces/activepieces](https://github.com/activepieces/activepieces) | `43b27a25514b15824832a30e2bdfcc732c93470c` | MIT, except `packages/ee` and `packages/server/api/src/app/ee` | Adapt | Action classes and manifest fields | MIT notice if ported; never from `ee` | #500 |
-| Composio | [ComposioHQ/composio](https://github.com/ComposioHQ/composio) | `6f333e3d67e715e1a7d30db18c7d914a78818aa8` | MIT | Avoid service; adapt idea | Extra blocked address ranges | MIT notice if ported | #278, #500 |
+| Composio | [ComposioHQ/composio](https://github.com/ComposioHQ/composio) | `6f333e3d67e715e1a7d30db18c7d914a78818aa8` | MIT | Avoid service; adapt idea | Extra blocked address ranges | MIT notice if ported | #278, #500, #758 |
 | Nango | [NangoHQ/nango](https://github.com/NangoHQ/nango) | `b3469ee1a278e177f683e6d5c4ff83adc4f211da` | Elastic License 2.0 | Avoid | No code or catalogue data | Do not copy | #500 |
 | openapi-schema-validator | [seriousme/openapi-schema-validator](https://github.com/seriousme/openapi-schema-validator) | `c5b58e8074486452ba7315725973fa7c88411e7f` | MIT | Adopt | OpenAPI 3.0-3.2 validation of parsed objects | Keep MIT notice | #536 |
 | Scalar | [scalar/scalar](https://github.com/scalar/scalar) | `63c27efece3ddccbd467c90f7f662644d36d02f7` | MIT | Conditional | Fallback validator | Keep MIT notice | #536 |
@@ -90,3 +103,125 @@ No Neo issue is assigned unless one is shown.
 | Mastra | [mastra-ai/mastra](https://github.com/mastra-ai/mastra) | `d98a50b2dce824e493670a088481b4d5e53dae66` | Apache-2.0, except `ee` folders | Avoid | Nothing | None | None |
 | OpenAI Agents SDK | [openai/openai-agents-js](https://github.com/openai/openai-agents-js) | `441e7e54e82995e2ec7142159fb285172c55f5f3` | MIT | Avoid | Nothing | None | None |
 | Pydantic AI | [pydantic/pydantic-ai](https://github.com/pydantic/pydantic-ai) | `cf3159ce4aec736bfa221e19906d423f40a94b50` | MIT | Avoid | Nothing | None | None |
+
+## Component records
+
+These cover everything recommended for adoption, conditional external services, and ideas
+to adapt. **Every record is a recommendation.** No component has been modified, integrated
+or tested in Neo. "Unassigned" means no person has accepted ownership.
+
+### MCP TypeScript client
+
+- **Decision and issue:** adopt for #278.
+- **Why:** it is the official implementation of a protocol that is still changing.
+- **Alternatives:** hand-written client (more protocol and OAuth risk); Composio (sends customer credentials to another service).
+- **Version:** 2.6.0 declared at the commit read. Exact release to pin: pending.
+- **Runtime and operations:** Node 20 or later; eight direct dependencies; no extra service.
+- **Security notes:** requirements MCP-R1 to R4 and MCP-S1 to S3 in the [research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). No private-address check found. No `stdio`.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; #278 must name one. Re-run redirect and resend tests on every upgrade.
+- **Exit plan:** keep it behind a Neo interface that exposes no SDK types, so it can be replaced without changing tools or stored records.
+- **Integration-test evidence:** pending.
+
+### MCP outbound address guard (ported code)
+
+- **Decision and issue:** adapt for #758; used by #278 and #500.
+- **Why:** it checks every resolved address and pins the connection, and is small enough to own.
+- **Alternatives:** Composio's guard (MIT, useful for extra ranges); Nango's (cannot be copied); Neo's current check (has gaps).
+- **Source:** `packages/server/src/ext/events/specialAddresses.ts` and `node.ts`.
+- **File-level licence:** neither file has a licence header. Both were first added on 2026-12-15 in commit `abf757e99`, after the repository's 2026-01-13 rule that new code is Apache-2.0. Treat both as **Apache-2.0**. Recheck if porting from another commit or file.
+- **Runtime and operations:** Node built-ins only. It uses its own DNS resolver, not the operating system's lookup, so hosts-file names will not resolve.
+- **Security notes:** the source only sends webhook POSTs, skips its checks and allows HTTP for origins marked trusted, accepts address literals, and returns redirect responses. Neo needs HTTPS only, no literals, approved hosts, and an error on every redirect.
+- **Actual modifications:** pending. Expected: the changes above with no trusted-origin bypass, two extra blocked ranges, response streaming and a `fetch` interface.
+- **Maintenance owner:** unassigned; #758 must name one. Watch upstream and IANA range changes.
+- **Exit plan:** Neo owns the copy, so there is no package to remove. Keep one module so it can be replaced in one place.
+- **Integration-test evidence:** pending; must include a real pinned TLS connection on Node 24.
+
+### @seriousme/openapi-schema-validator
+
+- **Decision and issue:** adopt for #536.
+- **Why:** supports OpenAPI 3.0, 3.1 and 3.2, and resolves references only inside the document.
+- **Alternatives:** Scalar (pre-1.0, fallback); swagger-parser (no 3.2, fetches external references); `oas` (more dependencies).
+- **Version:** 2.12.0 at the commit read. Exact release to pin: pending.
+- **Runtime and operations:** in-process; adds `ajv`, `ajv-draft-04`, `ajv-formats` and `yaml`. Needs input size and depth limits.
+- **Security notes:** a one-line string is read as a file path. Pass only a copy of a parsed object.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; #536 must name one.
+- **Exit plan:** hide it behind one validate function; swap to Scalar and re-run the same fixtures.
+- **Integration-test evidence:** pending; must prove import touches no file or network.
+
+### Playwright (browser worker)
+
+- **Decision and issue:** adopt for #171. Current use in Neo is for tests only.
+- **Why:** Neo already uses it in tests, and it is a driver rather than an agent.
+- **Alternatives:** Stagehand (conditional); Browser Use (runs model-written Python); Steel (unauthenticated API); Skyvern (AGPL).
+- **Version:** the commit read is an unreleased 1.67.0-next. Released version for the worker: pending.
+- **Runtime and operations:** separate worker and image with browser binaries. Memory per session: not measured.
+- **Security notes:** set `chromiumSandbox: true`; run as non-root with a seccomp profile; enforce hosts at the network; no database or provider secrets.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; #171 must name one. Browser security updates need a schedule.
+- **Exit plan:** keep it behind the existing browser runtime interface; stop the worker and hand tasks to a person.
+- **Integration-test evidence:** pending. Existing Playwright tests do not count.
+
+### Tesseract
+
+- **Decision and issue:** adopt as the local baseline for #642, if fixtures support it.
+- **Why:** native program, no model service, and data stays on Neo's server.
+- **Alternatives:** Docling and PaddleOCR (heavier, separate model licences); Tika and Unstructured (avoided); managed OCR (data leaves Neo).
+- **Version:** 5.5.6 at the commit read. Package and language data to pin: pending.
+- **Runtime and operations:** own image with Leptonica, language data and a PDF-to-image tool. Choosing that tool needs its own licence check. Memory and speed: not measured.
+- **Security notes:** scanned files only; separate process, no network, read-only file system, limits on time, memory, pages and pixels.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; #642 must name one.
+- **Exit plan:** keep a neutral result (text, page, position, confidence) so the engine can change; fall back to asking the customer.
+- **Integration-test evidence:** pending; needs the labelled fixtures in #642.
+
+### Firecrawl hosted service and JavaScript SDK
+
+- **Decision and issue:** conditional for #632 and #693. **Blocked by #694** until commercial use is confirmed in writing.
+- **Why:** reads varied public pages without Neo running browsers for them.
+- **Alternatives:** official feeds first; a small direct adapter through Neo's guard; Tavily or Apify under #693; self-hosting (AGPL and heavy).
+- **Version:** SDK 4.61.0 at the commit read. Exact release to pin: pending.
+- **Runtime and operations:** paid external service; needs an API key, credit limits and monitoring. Cost: not measured.
+- **Security notes:** public URLs only; no customer data; `maxRetries: 1` and `autoResume: false`; treat page content as untrusted.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; #632 must name one.
+- **Exit plan:** neutral read contract with stored source and time; disable the provider and fall back to feeds or "unavailable".
+- **Integration-test evidence:** pending; use a fake service until #694 is settled.
+
+### ClamAV daemon
+
+- **Decision and issue:** conditional for #643 and #512, on memory and an operator.
+- **Why:** files stay on Neo's server, and it fits the existing inspection step through a small client.
+- **Alternatives:** managed object-storage scanning, already listed in #643; keeping uploads closed.
+- **Version:** release to pin: pending. Signature updates are separate from the engine.
+- **Runtime and operations:** separate service; vendor guidance is 3 GiB minimum and 4 GiB preferred; daily signature updates; monitoring for stale signatures.
+- **Security notes:** private socket; `HeuristicAlerts`, `AlertExceedsMax` and `AlertEncrypted` on. These do not cover every case, so unsupported or incomplete inspection stays unresolved.
+- **Actual modifications:** pending; none planned. Do not link or copy its code.
+- **Maintenance owner:** unassigned; #643 must name an operator.
+- **Exit plan:** keep the accepted/rejected inspection interface and replace the service behind it. Files stay closed during the change.
+- **Integration-test evidence:** pending; must cover clean, rejected, encrypted, oversized, stale, timeout and outage cases.
+
+### Schedule and lease ideas
+
+- **Decision and issue:** adapt ideas from pg-boss, DBOS Transact and Graphile Worker for #496, #497 and #522. Hatchet supplies a ranking technique only; fairness between tenants is Neo's own proposal.
+- **Why:** Neo keeps one queue and gains proven rules.
+- **Alternatives:** adding any of them as a runtime (duplicates the queue).
+- **Runtime and operations:** no new package or service.
+- **Security notes:** always require the claim token; pg-boss's own fence allows a caller to omit it.
+- **Actual modifications:** pending; no code copied. If SQL or tests are ported, record the files and MIT notice here.
+- **Maintenance owner:** unassigned; the owner of Neo's queue should take it.
+- **Exit plan:** not needed for ideas; schema changes follow Neo's additive migration rules.
+- **Integration-test evidence:** pending; needs PostgreSQL tests with two workers.
+
+### Provider manifest ideas
+
+- **Decision and issue:** adapt ideas from Activepieces for #500, and Composio's extra address ranges for #758.
+- **Why:** both show useful fields and gaps without needing their platforms.
+- **Alternatives:** Nango's catalogue (cannot be copied); adopting either platform (moves credentials and execution outside Neo).
+- **Runtime and operations:** no new package or service.
+- **Security notes:** no scripts, templates or expressions; an action without a declared effect cannot be published.
+- **Actual modifications:** pending; no code copied. Never take code from Activepieces' `ee` folders.
+- **Maintenance owner:** unassigned; #500 must name one.
+- **Exit plan:** not needed for ideas; the manifest format is Neo's own.
+- **Integration-test evidence:** pending.
