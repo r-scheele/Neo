@@ -2,7 +2,7 @@ import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 
@@ -109,6 +109,7 @@ function acceptsGzip(header?: string): boolean {
 }
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
+const MAX_PROVIDER_CALLBACK_BYTES = 512 * 1024;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const NEO_UPLOAD_RATE_LIMIT = { max: 45, name: "neo-document-upload", windowMs: 60_000 };
@@ -199,7 +200,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const legacyProxyHops = env.TRUSTED_PROXY_CIDRS === undefined ? env.TRUSTED_PROXY_HOPS ?? 0 : 0;
   if (isRemoteDeployedEnv(env) && env.TRUSTED_PROXY_CIDRS === undefined) {
     observability.log({ event: "rate_limit.proxy_config", level: "warn",
-      message: "Set TRUSTED_PROXY_CIDRS to verify client addresses behind the proxy. Anonymous clients may share a proxy limit.",
+      message: "Set TRUSTED_PROXY_CIDRS to verify client addresses behind the proxy. Anonymous clients may share a proxy limit. Legacy hops only apply to private proxy peers.",
       legacyNeoCoreProxyHops: legacyProxyHops > 0 });
   }
   let warnedProxyFallback = false;
@@ -575,7 +576,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         recordingInvalidSignature = false;
       }
     };
-    const readCallbackBody = (maxBytes = MAX_REQUEST_BODY_BYTES) => readWebhookBody(request, clientBucket, maxBytes);
+    const callbackAddress = clientIp === peer || (isRemoteDeployedEnv(env) && !env.TRUSTED_PROXY_CIDRS) ? undefined : clientBucket;
+    const maxCallbackBytes = url.pathname === "/webhooks/whatsapp" ? MAX_REQUEST_BODY_BYTES : MAX_PROVIDER_CALLBACK_BYTES;
+    const readCallbackBody = (maxBytes = maxCallbackBytes) => readWebhookBody(request, callbackAddress, maxBytes);
 
     try {
       const rateLimit = await checkRateLimit(db, request, url, neoOperation, {
@@ -777,16 +780,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
           });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
             : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           if (result) queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -853,14 +857,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           ?? headerValue(request.headers["x-neo-payout-signature"]);
         try {
           const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -904,6 +909,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const eventType = paystackEventType(rawBody);
           if (eventType.startsWith("transfer.")) {
             const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
+            checkCallbackReplay(result, rawBody);
             observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
             send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
             queueMicrotask(() => void runWorker());
@@ -916,14 +922,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           }
 
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody, traceId: requestId });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -937,14 +944,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new WebhookReceiptError(400, "Flutterwave webhook requires the Flutterwave payment provider.");
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody, traceId: requestId });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -956,14 +964,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -975,14 +984,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
+          checkCallbackReplay(result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 503;
-          if (status === 401 && await rejectInvalidSignature()) return;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
+          const failure = webhookReceiptFailure(error);
+          if (failure.status === 401 && await rejectInvalidSignature()) return;
+          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status: failure.status, error: failure.message });
+          send(failure.status, "application/json", JSON.stringify({ ok: false, error: failure.message }));
         }
         return;
       }
@@ -1282,6 +1292,18 @@ function rateLimitRule(method: string | undefined, pathname: string, neoOperatio
 
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
+}
+
+function checkCallbackReplay(result: { duplicate: boolean; event: { payloadHash: string } } | undefined, rawBody: string): void {
+  if (result?.duplicate && result.event.payloadHash !== createHash("sha256").update(rawBody).digest("hex")) {
+    throw new WebhookReceiptError(409, "Callback event ID was reused with different details.");
+  }
+}
+
+function webhookReceiptFailure(error: unknown): WebhookReceiptError {
+  if (error instanceof WebhookReceiptError) return error;
+  if (error instanceof SyntaxError) return new WebhookReceiptError(400, "Malformed signed callback.");
+  return new WebhookReceiptError(503, "Callback could not be recorded.");
 }
 
 function paystackEventType(rawBody: string): string {

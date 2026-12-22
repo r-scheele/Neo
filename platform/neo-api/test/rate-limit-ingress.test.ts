@@ -4,7 +4,7 @@ import { constants, createCipheriv, createDecipheriv, createHmac, generateKeyPai
 import { once } from "node:events";
 import { IncomingMessage, request } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 import { createAppServer } from "../src/entry/dev-server";
@@ -13,7 +13,8 @@ import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { createPaystackPaymentProvider } from "../src/shared/payments";
 import { proxyRanges, resolveClientIp } from "../src/shared/rate-limit";
-import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
+import { createWebhookBodyReader } from "../src/shared/webhook-body";
 
 const fixedTime = "2026-12-22T09:00:00.000Z";
 const env: RuntimeEnv = {
@@ -87,7 +88,7 @@ async function exhaustInvalid(origin: string, path: string, body: string, header
   assert.equal(denied.retryAfter, "60", path);
 }
 
-test("WhatsApp, Flow and Paystack accept valid callbacks after same-address invalid signatures", async () => {
+test("WhatsApp, Flow and Paystack accept valid callbacks alongside same-address invalid signatures", async () => {
   const db = openTestDatabase();
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const metaSecret = "synthetic-flow-signature-key";
@@ -103,14 +104,22 @@ test("WhatsApp, Flow and Paystack accept valid callbacks after same-address inva
     const origin = await listen(server);
     const whatsapp = whatsappCallback("synthetic-wa-receipt");
     await exhaustInvalid(origin, "/webhooks/whatsapp", whatsapp.raw, "x-neo-whatsapp-signature", 401);
-    assert.equal((await post(origin, "/webhooks/whatsapp", whatsapp.raw, { "x-neo-whatsapp-signature": whatsapp.signature })).status, 200);
+    const wa = await Promise.all([
+      post(origin, "/webhooks/whatsapp", whatsapp.raw, { "x-neo-whatsapp-signature": whatsapp.signature }),
+      post(origin, "/webhooks/whatsapp", whatsapp.raw, { "x-neo-whatsapp-signature": "invalid" }),
+    ]);
+    assert.deepEqual(wa.map(({ status }) => status), [200, 429]);
 
     const paystack = JSON.stringify({ event: "charge.success", data: {
       id: 91001, reference: "synthetic-pstack", status: "success", amount: 1000, currency: "NGN", paid_at: fixedTime,
       metadata: { orderId: "synthetic-order", orderNumber: "SYNTHETIC-1" },
     } });
     await exhaustInvalid(origin, "/webhooks/paystack", paystack, "x-paystack-signature", 401);
-    assert.equal((await post(origin, "/webhooks/paystack", paystack, { "x-paystack-signature": createHmac("sha512", paystackSecret).update(paystack).digest("hex") })).status, 200);
+    const pay = await Promise.all([
+      post(origin, "/webhooks/paystack", paystack, { "x-paystack-signature": createHmac("sha512", paystackSecret).update(paystack).digest("hex") }),
+      post(origin, "/webhooks/paystack", paystack, { "x-paystack-signature": "invalid" }),
+    ]);
+    assert.deepEqual(pay.map(({ status }) => status), [200, 429]);
 
     const aes = randomBytes(16);
     const vector = randomBytes(16);
@@ -121,8 +130,12 @@ test("WhatsApp, Flow and Paystack accept valid callbacks after same-address inva
       encrypted_flow_data: encrypted.toString("base64"), initial_vector: vector.toString("base64"),
     });
     await exhaustInvalid(origin, "/webhooks/whatsapp/flows", flow, "x-hub-signature-256", 432);
-    const answered = await post(origin, "/webhooks/whatsapp/flows", flow, { "x-hub-signature-256": `sha256=${createHmac("sha256", metaSecret).update(flow).digest("hex")}` });
+    const [answered, refused] = await Promise.all([
+      post(origin, "/webhooks/whatsapp/flows", flow, { "x-hub-signature-256": `sha256=${createHmac("sha256", metaSecret).update(flow).digest("hex")}` }),
+      post(origin, "/webhooks/whatsapp/flows", flow, { "x-hub-signature-256": "invalid" }),
+    ]);
     assert.equal(answered.status, 200);
+    assert.equal(refused.status, 429);
     const ciphertext = Buffer.from(answered.body, "base64");
     const decipher = createDecipheriv("aes-128-gcm", aes, Buffer.from(vector.map((byte) => byte ^ 0xff)));
     decipher.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
@@ -147,11 +160,11 @@ test("slow callback reads leave room for other clients and release their slots",
     const origin = await listen(server);
     const path = "/webhooks/whatsapp";
     const slowClient = "192.0.2.34";
-    const slow = Array.from({ length: 4 }, () => {
+    const slow = Array.from({ length: 16 }, () => {
       const req = request(origin + path, { method: "POST", headers: { "Content-Length": "100", "X-Forwarded-For": slowClient } });
       pending.push(req);
       req.write("{");
-      return once(req, "response");
+      return once(req, "response", { signal: AbortSignal.timeout(9000) });
     });
     await delay(100);
     const callback = whatsappCallback("synthetic-wa-during-slow-reads");
@@ -162,7 +175,7 @@ test("slow callback reads leave room for other clients and release their slots",
       response.resume();
     }
     assert.equal((await post(origin, path, callback.raw, { "x-forwarded-for": slowClient, "x-neo-whatsapp-signature": callback.signature })).status, 200);
-    const oversized = request(origin + path, { method: "POST", headers: { "Content-Length": "6000001" } });
+    const oversized = request(origin + "/webhooks/paystack", { method: "POST", headers: { "Content-Length": "524289" } });
     const rejected = once(oversized, "response");
     oversized.flushHeaders();
     const [response] = await rejected;
@@ -171,6 +184,145 @@ test("slow callback reads leave room for other clients and release their slots",
     oversized.destroy();
   } finally {
     for (const req of pending) req.destroy();
+    await close(server);
+    await db.close();
+  }
+});
+
+test("deployed unresolved proxy accepts twenty signed callbacks alongside four slow bodies", async () => {
+  const db = openTestDatabase();
+  const server = createAppServer({ db, env: { ...env, APP_ENV: "production", TRUSTED_PROXY_CIDRS: undefined },
+    observability: createObservability({ enabled: false }) });
+  const pending: ReturnType<typeof request>[] = [];
+  try {
+    await runMigrations(db);
+    const origin = await listen(server);
+    const path = "/webhooks/whatsapp";
+    async function startSlowReads(count: number) {
+      let seen = 0;
+      const ready = new Promise<void>((resolve) => {
+        const opened = () => {
+          if (++seen !== count) return;
+          server.off("request", opened);
+          resolve();
+        };
+        server.on("request", opened);
+      });
+      for (let index = 0; index < count; index++) {
+        const slow = request(origin + path, { method: "POST", headers: { "Content-Length": "100" } });
+        pending.push(slow);
+        slow.on("error", () => undefined);
+        slow.write("{");
+      }
+      await ready;
+    }
+    await startSlowReads(4);
+    const receipts = await Promise.all(Array.from({ length: 20 }, (_, index) => {
+      const callback = whatsappCallback(`synthetic-wa-burst-${index}`);
+      return post(origin, path, callback.raw, { "x-neo-whatsapp-signature": callback.signature });
+    }));
+    assert.ok(receipts.every(({ status }) => status === 200), JSON.stringify(receipts.map(({ status }) => status)));
+    await startSlowReads(12);
+    const next = whatsappCallback("synthetic-wa-after-sixteen-slow");
+    assert.equal((await post(origin, path, next.raw, { "x-neo-whatsapp-signature": next.signature })).status, 200);
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 21);
+  } finally {
+    for (const req of pending) req.destroy();
+    await close(server);
+    await db.close();
+  }
+});
+
+test("callback buffer budget is released on success, timeout, disconnect and oversize", async () => {
+  const reader = createWebhookBodyReader(120, 8);
+  const body = (address?: string, maxBytes = 8) => {
+    const req = incoming("127.0.0.1");
+    const result = reader(req, address, maxBytes);
+    return { req, result };
+  };
+  for (const finish of ["success", "timeout", "disconnect", "oversize"]) {
+    const first = body();
+    first.req.push(Buffer.from("12345678"));
+    await tick();
+    const overBudget = body();
+    const denied = assert.rejects(overBudget.result, { status: 503 });
+    overBudget.req.push(Buffer.from("x"));
+    overBudget.req.push(null);
+    await denied;
+    if (finish === "success") {
+      first.req.push(null);
+      assert.equal(await first.result, "12345678");
+    } else {
+      const failed = assert.rejects(first.result, { status: finish === "oversize" ? 413 : 408 });
+      if (finish === "disconnect") first.req.destroy();
+      if (finish === "oversize") first.req.push(Buffer.from("x"));
+      if (finish === "timeout") {
+        const completed = await Promise.race([failed.then(() => true), delay(1000, false, { ref: false })]);
+        assert.ok(completed, "the timed body should release its bytes within the configured deadline");
+      } else {
+        await failed;
+      }
+    }
+    const next = body();
+    next.req.push(Buffer.from("abcdefgh"));
+    next.req.push(null);
+    assert.equal(await next.result, "abcdefgh", finish);
+  }
+});
+
+test("callback process cap rejects an additional unresolved read and releases completed reads", async () => {
+  const reader = createWebhookBodyReader(2500);
+  const requests = Array.from({ length: 128 }, () => incoming("127.0.0.1"));
+  const reads = requests.map((req) => reader(req, undefined, 512));
+  try {
+    await assert.rejects(reader(incoming("127.0.0.1"), undefined, 512), { status: 503 });
+  } finally {
+    for (const req of requests) req.push(null);
+    await Promise.all(reads);
+  }
+  const req = incoming("127.0.0.1");
+  const next = reader(req, undefined, 512);
+  req.push(null);
+  assert.equal(await next, "");
+});
+
+test("signed malformed or unknown WhatsApp events return 400, changed replay 409, and receipt outage 503", async () => {
+  const db = openTestDatabase();
+  const appSecret = "synthetic-meta-callback-errors";
+  const provider = createMetaWhatsAppProvider({ appSecret, accessToken: "synthetic-offline-token", phoneNumberId: "synthetic-meta-phone" });
+  const server = createAppServer({ db, whatsappProvider: provider,
+    env: { ...env, WHATSAPP_NUMBER_ROUTES: JSON.stringify([{
+      routeId: "synthetic-commerce-route", businessAccountId: "synthetic-meta-account", phoneNumberId: "synthetic-meta-phone",
+      tenantId: "neo", domain: "commerce", environment: "test", eventContractVersion: "neo-commerce-provider-events-v1",
+      turnContractVersion: "neo-commerce-whatsapp-turn-v1", enabled: true, displayPhoneNumber: "+2348000000079",
+      credentialProfileId: "synthetic-credentials", credentialVersion: "synthetic-1",
+      featureProfileId: "synthetic-features", templateProfileId: "synthetic-templates",
+      flowProfileId: "synthetic-flows", evidenceProfileId: "synthetic-evidence",
+    }]) }, observability: createObservability({ enabled: false }) });
+  try {
+    await runMigrations(db);
+    const origin = await listen(server);
+    const send = (body: string) => post(origin, "/webhooks/whatsapp", body, {
+      "x-hub-signature-256": `sha256=${createHmac("sha256", appSecret).update(body).digest("hex")}`,
+    });
+    const envelope = (phone: string, message?: string) => JSON.stringify({ object: "whatsapp_business_account",
+      entry: [{ id: "synthetic-meta-account", changes: [{ field: "messages", value: {
+        messaging_product: "whatsapp", metadata: { phone_number_id: phone },
+        ...(message ? { messages: [{ from: "2348000000042", id: "wamid.synthetic-replay", timestamp: "1797930000",
+          type: "text", text: { body: message } }] } : {}),
+      } }] }],
+    });
+    assert.equal((await send("{")).status, 400);
+    assert.equal((await send(envelope("synthetic-unknown-phone"))).status, 400);
+    const original = envelope("synthetic-meta-phone", "Synthetic original");
+    const first = await send(original);
+    assert.equal(first.status, 200, first.body);
+    assert.equal(JSON.parse((await send(original)).body).duplicate, true);
+    assert.equal((await send(envelope("synthetic-meta-phone", "Synthetic changed"))).status, 409);
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 1);
+    await db.execute("ALTER TABLE inbox_events RENAME TO synthetic_receipts_unavailable");
+    assert.equal((await send(original)).status, 503);
+  } finally {
     await close(server);
     await db.close();
   }

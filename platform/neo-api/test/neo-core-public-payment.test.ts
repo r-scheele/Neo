@@ -132,7 +132,10 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     assert.ok(Number(throttled.headers.get("retry-after")) > 0);
     await throttled.arrayBuffer();
     assert.match(await (await request(placed.path, placedCookie)).text(), /NGN 150,000\.00/);
-    assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: false });
+    const [accepted, invalidDuringReceipt] = await Promise.all([postCapture(capture.signature), postCapture("invalid")]);
+    assert.deepEqual(await accepted.json(), { ok: true, duplicate: false });
+    assert.equal(invalidDuringReceipt.status, 429);
+    await invalidDuringReceipt.arrayBuffer();
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: true });
     const paid = await (await request(placed.path, placedCookie)).text();
     const deadline = performance.now() + 8_000;
@@ -142,10 +145,12 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     }
     const spans = events.filter(({ event }) => event === "neo_core.operation");
     const paymentSpans = spans.filter(({ operation }) => operation === "payment_callback");
-    assert.deepEqual(paymentSpans.map(({ status, outcome }) => [status, outcome]), [
-      ...Array.from({ length: 20 }, () => [401, "blocked"]), [429, "blocked"], [200, "completed"], [200, "completed"],
+    assert.deepEqual(paymentSpans.filter(({ status }) => status !== 200).map(({ status, outcome }) => [status, outcome]), [
+      ...Array.from({ length: 20 }, () => [401, "blocked"]), [429, "blocked"], [429, "blocked"],
     ]);
-    const [captured, replayed] = paymentSpans.slice(-2);
+    const completedPayments = paymentSpans.filter(({ status }) => status === 200);
+    assert.deepEqual(completedPayments.map(({ outcome }) => outcome), ["completed", "completed"]);
+    const [captured, replayed] = completedPayments;
     const [rejected] = paymentSpans;
     assert.notEqual(rejected?.traceId, captured?.traceId);
     assert.equal(captured?.traceId, replayed?.traceId);

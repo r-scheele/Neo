@@ -6,19 +6,20 @@ export class WebhookBodyError extends Error {
   }
 }
 
-export function createWebhookBodyReader(timeoutMs = 5000) {
+export function createWebhookBodyReader(timeoutMs = 5000, byteBudget = 64 * 1024 * 1024) {
   const perAddress = new Map<string, number>();
   let running = 0;
-  return async (request: IncomingMessage, address: string, maxBytes: number): Promise<string> => {
-    const active = perAddress.get(address) ?? 0;
-    if (running >= 32 || active >= 4) throw new WebhookBodyError(503);
+  let buffered = 0;
+  return async (request: IncomingMessage, address: string | undefined, maxBytes: number): Promise<string> => {
+    const active = address === undefined ? 0 : perAddress.get(address) ?? 0;
+    if (running >= 128 || active >= 16) throw new WebhookBodyError(503);
     if (Number(request.headers["content-length"]) > maxBytes) throw new WebhookBodyError(413);
-    perAddress.set(address, active + 1);
+    if (address !== undefined) perAddress.set(address, active + 1);
     running++;
+    let bytes = 0;
     try {
       return await new Promise<string>((resolve, reject) => {
         const chunks: Buffer[] = [];
-        let bytes = 0;
         const finish = (error?: Error) => {
           clearTimeout(timer);
           request.off("data", data).off("end", end).off("close", close).off("error", errorEvent);
@@ -30,9 +31,11 @@ export function createWebhookBodyReader(timeoutMs = 5000) {
           }
         };
         const data = (chunk: Buffer) => {
+          if (bytes + chunk.length > maxBytes) return finish(new WebhookBodyError(413));
+          if (buffered + chunk.length > byteBudget) return finish(new WebhookBodyError(503));
           bytes += chunk.length;
-          if (bytes > maxBytes) finish(new WebhookBodyError(413));
-          else chunks.push(chunk);
+          buffered += chunk.length;
+          chunks.push(chunk);
         };
         const end = () => finish();
         const close = () => finish(new WebhookBodyError(408));
@@ -42,9 +45,12 @@ export function createWebhookBodyReader(timeoutMs = 5000) {
       });
     } finally {
       running--;
-      const remaining = perAddress.get(address)! - 1;
-      if (remaining) perAddress.set(address, remaining);
-      else perAddress.delete(address);
+      buffered -= bytes;
+      if (address !== undefined) {
+        const remaining = perAddress.get(address)! - 1;
+        if (remaining) perAddress.set(address, remaining);
+        else perAddress.delete(address);
+      }
     }
   };
 }

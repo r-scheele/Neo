@@ -142,7 +142,10 @@ observed forwarding addresses. Set the ranges first, then verify that two
 different client addresses behind Coolify get separate limit buckets. With no
 explicit ranges, only loopback is trusted and startup logs warn about shared limits.
 An explicit CIDR setting takes precedence over Neo Core's legacy
-`TRUSTED_PROXY_HOPS`. Keep the same `AUTH_SESSION_SECRET` across processes.
+`TRUSTED_PROXY_HOPS`. Legacy hops apply only to private proxy peers. A public
+proxy peer uses the socket address until its CIDR is configured. Without a resolved
+address, callbacks share the process-wide intake limits and can receive a retryable
+503 when those limits are full. Keep the same `AUTH_SESSION_SECRET` across processes.
 
 When the canonical buyer-checkout asset changes after its configured Meta Flow is already published, run `npm run meta:buyer-checkout:replace -- --confirm-live=production-lagos-1` only from the protected production runtime, replacing the environment with the exact deployed `PROVIDER_CERTIFICATION_ENVIRONMENT`. This explicitly approved Flow-management operation is separate from WhatsApp message-send certification; all runtime sends remain certification or closed-beta-policy gated. It creates or resumes one draft named with the local asset SHA-256 prefix, uploads and validates that exact asset, publishes it, waits for `PUBLISHED` and `AVAILABLE`, and reports the replacement Flow ID plus full asset digest. Update only `META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID` to that returned ID, redeploy the same exact commit, and verify `/ready`, `/health`, and `/health/providers`. The command never edits the existing published Flow and must not be used to activate broader access, Homes, payments, logistics, or public promotion.
 

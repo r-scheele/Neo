@@ -95,7 +95,11 @@ for (const mockPayments of [true, false]) test(mockPayments
     assert.equal(throttled.headers.get("retry-after"), "60");
     await throttled.arrayBuffer();
     const signature=createHmac("sha512",key).update(raw).digest("hex");
-    assert.equal((await callback(signature)).status,200);
+    const [accepted, invalidDuringReceipt] = await Promise.all([callback(signature), callback("invalid")]);
+    assert.equal(accepted.status, 200);
+    assert.equal(invalidDuringReceipt.status, 429);
+    await accepted.arrayBuffer();
+    await invalidDuringReceipt.arrayBuffer();
     assert.equal((await request(`/api/homes/mover-rewards/status?rewardId=${rewardId}`,undefined,seeker)).data.seekerState,"secure_payment_pending");
     workerEnabled=true;
     let state="";

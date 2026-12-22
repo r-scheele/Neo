@@ -323,8 +323,10 @@ test("signed staging callbacks reach durable receipt when invalid signatures are
         assert.deepEqual(await counts(), { ...before, buckets: before.buckets + 1 });
         assert.deepEqual(await businessRows(db), originalBusinessRows, fixture.path);
         const signature = createHmac(fixture.algorithm, fixture.key).update(body).digest(fixture.encoding);
-        const accepted = await send(signature);
+        const [accepted, invalidDuringReceipt] = await Promise.all([send(signature), send("incorrect")]);
         assert.equal(accepted.status, 200, `${fixture.path}: ${await accepted.text()}`);
+        assert.equal(invalidDuringReceipt.status, 429, fixture.path);
+        await invalidDuringReceipt.arrayBuffer();
         assert.deepEqual(await counts(), { buckets: before.buckets + 1, inbox: before.inbox + 1 }, fixture.path);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));

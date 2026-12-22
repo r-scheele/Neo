@@ -657,9 +657,11 @@ test("the signed Homes access callback records payment during invalid-signature 
     assert.equal(throttled.status, 429);
     assert.equal(throttled.headers.get("retry-after"), "60");
     await throttled.arrayBuffer();
-    const valid = await post(true);
+    const [valid, invalidDuringReceipt] = await Promise.all([post(true), post(false)]);
     assert.equal(valid.status, 200);
     assert.deepEqual(await valid.json(), { ok: true, duplicate: false, status: "paid" });
+    assert.equal(invalidDuringReceipt.status, 429);
+    await invalidDuringReceipt.arrayBuffer();
     assert.equal((await getHomesAccessCheckout(db, { tenantId: TENANT, participantId: participant.id, checkoutId: checkout.id }))?.status, "paid");
   } finally {
     if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
