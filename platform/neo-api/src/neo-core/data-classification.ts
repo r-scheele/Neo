@@ -90,6 +90,38 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_tasks", category: "workspace_metadata",
+    privacySensitiveFields: ["id", "participant_id", "workspace_id", "owner_key", "parent_id", "goal_id", "purpose", "evidence_ref", "actor_id", "event_key", "request_fingerprint"],
+    nonSensitiveFields: ["ordinal", "definition_version", "min_successful_children", "state", "state_version", "paused_from", "wait_reason", "deadline_at", "changed_at", "operation"],
+    retention: { kind: "while_active", note: "Keep the task and its terminal outcome for owner history until erasure or workspace deletion." },
+    deletion: { method: "participant_erase", note: "Stop personal tasks at erasure. Remove the graph and owned data unless the task inventory is under an active hold." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_dependencies", category: "workspace_metadata",
+    privacySensitiveFields: ["owner_key", "parent_id", "task_id", "prerequisite_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep with the owning task graph." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_events", category: "audit",
+    privacySensitiveFields: ["task_id", "owner_key", "actor_id", "event_key", "request_fingerprint"],
+    nonSensitiveFields: ["state_version", "operation", "from_state", "to_state", "occurred_at"],
+    retention: { kind: "while_active", note: "Keep with the owning task. History contains no task text or provider payload." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_erased_participants", category: "identity",
+    privacySensitiveFields: ["participant_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep the execution revocation while the canonical identity row remains." },
+    deletion: { method: "revoke_and_expire", note: "Keep only the opaque ID during erasure and remove it if that identity is physically deleted." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_profile_memory", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
     retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },
