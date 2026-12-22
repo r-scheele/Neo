@@ -5,6 +5,9 @@ ALTER TABLE neo_document_revisions
   ADD COLUMN legacy_scan_retry_at TEXT,
   ADD COLUMN legacy_scan_reason TEXT CHECK (legacy_scan_reason IN ('infected', 'unsupported', 'missing', 'changed')),
   ADD COLUMN legacy_copy_prior_status TEXT CHECK (legacy_copy_prior_status IN ('awaiting_review', 'accepted')),
+  ADD COLUMN legacy_copy_satisfied_at TEXT,
+  ADD COLUMN legacy_loss_confirmed_at TEXT,
+  ADD COLUMN legacy_recovery_attempted BOOLEAN NOT NULL DEFAULT FALSE,
   ADD CONSTRAINT neo_document_published_scan_state CHECK (
     status NOT IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')
     OR scan_state IS NULL OR scan_state = 'accepted'
@@ -39,6 +42,9 @@ BEGIN
     NEW.scan_digest := NULL;
     NEW.legacy_scan_retry_at := NULL;
     NEW.legacy_copy_prior_status := NULL;
+    NEW.legacy_copy_satisfied_at := NULL;
+    NEW.legacy_loss_confirmed_at := NULL;
+    NEW.legacy_recovery_attempted := FALSE;
   END IF;
   RETURN NEW;
 END;

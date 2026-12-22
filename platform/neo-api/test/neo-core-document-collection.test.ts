@@ -20,7 +20,7 @@ import {
   inviteNeoMessageRecipient, listNeoInAppMessages, receiveNeoMessageDeliveryEvent, setNeoMessagePreference,
 } from "../src/neo-core/application-messaging";
 import {
-  exportNeoDocumentChecklist, getEligibleNeoDocumentReminder, getNeoDocumentChecklist, getPublicNeoDocumentChecklist,
+  checkLegacyNeoDocumentStorage, exportNeoDocumentChecklist, getEligibleNeoDocumentReminder, getNeoDocumentChecklist, getPublicNeoDocumentChecklist,
   handoffNeoDocumentReminder, listDueNeoDocumentReminders, listNeoDocumentsForReview, lookupNeoFormDocuments,
   openNeoDocumentRequest, purgeExpiredNeoDocuments, readNeoDocumentForReviewer, readPublicNeoDocument, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument,
   sealNeoDocumentPolicy, uploadPublicNeoDocument,
@@ -749,13 +749,13 @@ test("legacy rescans separate storage verification, results, and operator reques
   const clock = Date.now();
   const at = (minutes: number) => new Date(clock + minutes * 60_000).toISOString();
   const objects = new Map<string, Buffer>();
-  async function seed(revision: string, field: string, state: "accepted" | null = null) {
+  async function seed(revision: string, field: string, state: "accepted" | null = null, finalized = at(0)) {
     await db.execute(
       `INSERT INTO neo_document_revisions
        (id, workspace_id, request_id, field_key, operation_key, content_hash, status, storage_key,
         display_name, content_type, size_bytes, created_at, finalized_at, valid_until, retain_until, scan_state, scan_digest)
        VALUES ($1,$2,$3,$4,$1,$5,'accepted',$6,'synthetic.pdf','application/pdf',$7,$8,$8,$9,$9,$10,$11)`,
-      [revision, actor.workspaceId, requestId, field, digest, key(revision), syntheticPdf.length, at(0), at(1440), state, state ? digest : null],
+      [revision, actor.workspaceId, requestId, field, digest, key(revision), syntheticPdf.length, finalized, at(1440), state, state ? digest : null],
     );
     objects.set(key(revision), syntheticPdf);
   }
@@ -772,7 +772,8 @@ test("legacy rescans separate storage verification, results, and operator reques
   const empty = { status: "accepted", scan_state: null, scan_attempts: 0, legacy_scan_reason: null, legacy_scan_retry_at: null };
   const reset = () => db.execute(
     `UPDATE neo_document_revisions SET status = 'accepted', scan_state = NULL, scan_digest = NULL, scan_attempts = 0,
-     legacy_scan_reason = NULL, legacy_scan_retry_at = NULL, replaced_at = NULL WHERE id = $1`, [id],
+     legacy_scan_reason = NULL, legacy_scan_retry_at = NULL, replaced_at = NULL, legacy_copy_prior_status = NULL,
+     legacy_copy_satisfied_at = NULL, legacy_loss_confirmed_at = NULL, legacy_recovery_attempted = FALSE WHERE id = $1`, [id],
   );
   const recordedEvents = () => db.query("SELECT decision FROM neo_document_review_events WHERE revision_id = $1", [id]);
   const recordReminder = () => db.query("SELECT purpose FROM neo_document_reminders WHERE revision_id = $1", [id]);
@@ -791,6 +792,10 @@ test("legacy rescans separate storage verification, results, and operator reques
     assert.deepEqual(await recordReminder(), []);
     await assert.rejects(requestLegacyNeoDocumentCopies(db, storage, actor), /1 missing/);
     const confirmedLoss = { documentIds: [id], operator: actor.actorUserId, reason: "Synthetic loss confirmed by the operator" };
+    const wrongOperator = await createUser(db, { phoneNumber: "+2348014700512", name: "Outside Reviewer", roles: ["merchant_owner"] });
+    await assert.rejects(checkLegacyNeoDocumentStorage(db, storage, actor.workspaceId, {
+      confirmedLoss: { ...confirmedLoss, operator: wrongOperator.id },
+    }), { code: "forbidden" });
     const preview = await requestLegacyNeoDocumentCopies(db, storage, { ...actor, confirmedLoss });
     assert.equal(preview.reasons.missing, 1);
     assert.deepEqual(preview.confirmedLoss, confirmedLoss);
@@ -808,6 +813,12 @@ test("legacy rescans separate storage verification, results, and operator reques
     );
     assert.equal(lossAudit?.actor_user_id, actor.actorUserId);
     assert.equal(JSON.parse(lossAudit!.metadata_json).confirmedLoss, confirmedLoss.reason);
+    const confirmationAudit = await db.queryOne<{ actor_user_id: string; metadata_json: string }>(
+      `SELECT actor_user_id, metadata_json FROM neo_workspace_audit_events
+       WHERE workspace_id = $1 AND subject_id = $2 AND action = 'neo.document.legacy_loss_confirmed'`, [actor.workspaceId, id],
+    );
+    assert.equal(confirmationAudit?.actor_user_id, actor.actorUserId);
+    assert.equal(JSON.parse(confirmationAudit!.metadata_json).reason, confirmedLoss.reason);
     objects.set(key(id), syntheticPdf);
     assert.equal((await apply()).requested, 0);
     assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(6) })).cleared, 1);
@@ -873,6 +884,43 @@ test("legacy rescans separate storage verification, results, and operator reques
     assert.equal(exhausted.stopped, null);
     assert.equal((await status())?.scan_attempts, 3);
     assert.equal((await status())?.scan_state, null);
+    await reset();
+  });
+
+  await t.test("a recovered original gets one extra attempt after exhaustion", async () => {
+    const observe = async () => db.queryOne("SELECT scan_state, scan_attempts, legacy_recovery_attempted FROM neo_document_revisions WHERE id = $1", [id]);
+    const exhausted = () => db.execute("UPDATE neo_document_revisions SET scan_attempts = 3, legacy_scan_reason = 'missing' WHERE id = $1", [id]);
+    await exhausted();
+    objects.delete(key(id));
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(0) })).reasons.missing, 1);
+    assert.deepEqual(await observe(), { scan_state: null, scan_attempts: 3, legacy_recovery_attempted: false });
+    objects.set(key(id), syntheticPdf);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: async () => "pending" }, { ...actor, now: at(6) })).pending, 1);
+    assert.deepEqual(await observe(), { scan_state: null, scan_attempts: 3, legacy_recovery_attempted: true });
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(12) })).cleared, 0);
+    const resetOne = await db.execute(
+      `UPDATE neo_document_revisions SET scan_attempts = 0, legacy_scan_retry_at = NULL, legacy_recovery_attempted = FALSE
+       WHERE workspace_id = $1 AND id = $2 AND scan_state IS NULL AND scan_attempts = 3
+         AND (legacy_scan_reason IS NULL OR legacy_scan_reason IN ('missing', 'changed'))
+         AND status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')
+         AND valid_until > $3 AND retain_until > $3`,
+      [actor.workspaceId, id, at(12)],
+    );
+    assert.equal(Number(resetOne.changes), 1);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(12) })).cleared, 1);
+    await reset();
+    await exhausted();
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(18) })).cleared, 1);
+    assert.deepEqual(await observe(), { scan_state: "accepted", scan_attempts: 3, legacy_recovery_attempted: true });
+    await reset();
+    await db.execute("UPDATE neo_document_revisions SET status = 'rejected', scan_attempts = 3 WHERE id = $1", [id]);
+    objects.delete(key(id));
+    const confirmedLoss = { documentIds: [id], operator: actor.actorUserId, reason: "Synthetic confirmed loss after exhaustion" };
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, { ...actor, confirmedLoss, apply: true })).requested, 0);
+    assert.equal((await status())?.legacy_scan_reason, null);
+    objects.set(key(id), syntheticPdf);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, now: at(24) })).cleared, 1);
+    assert.equal((await status())?.status, "rejected");
     await reset();
   });
 
@@ -977,7 +1025,7 @@ test("legacy rescans separate storage verification, results, and operator reques
         if (!pid) await delay(25);
       }
       assert.ok(pid, "The synthetic scanner started");
-      assert.equal(child.kill("SIGINT"), true);
+      assert.equal(child.kill("SIGHUP"), true);
       assert.deepEqual(await Promise.race([exited, delay(3_000, "operator did not exit")]), [1, null]);
       const scannerState = async () => {
         try {
@@ -1017,6 +1065,120 @@ test("legacy rescans separate storage verification, results, and operator reques
       "SELECT status, scan_digest, scan_attempts, scan_state, storage_key, display_name FROM neo_document_revisions WHERE id = $1", [anchor],
     ), { status: "purged", scan_digest: null, scan_attempts: 0, scan_state: null, storage_key: null, display_name: null });
     await assert.rejects(db.execute("UPDATE neo_document_revisions SET scan_state = 'accepted' WHERE id = $1", [anchor]), { code: "23514" });
+  });
+
+  await t.test("request application rechecks a final decision inside the write transaction", async () => {
+    await reset();
+    await db.execute("UPDATE neo_document_revisions SET legacy_scan_reason = 'infected' WHERE id = $1", [id]);
+    let reads = 0;
+    const deciding = { async get(blobKey: string) {
+      if (blobKey === key(id) && ++reads === 3) {
+        await db.execute("UPDATE neo_programme_submissions SET status = 'approved', submitted_at = $2, decided_at = $2 WHERE id = $1",
+          [submission.id, at(0)]);
+      }
+      return storage.get(blobKey);
+    } };
+    const events = await recordedEvents();
+    const result = await apply(deciding);
+    assert.equal(reads, 3);
+    assert.equal(result.reasons.infected, 1);
+    assert.equal(result.requested, 0);
+    assert.deepEqual(result.skipped, [{ documentId: id, reason: "revision_changed" }]);
+    assert.deepEqual(await recordedEvents(), events);
+    assert.deepEqual(await recordReminder(), []);
+    await db.execute("UPDATE neo_programme_submissions SET status = 'draft', submitted_at = NULL, decided_at = NULL WHERE id = $1", [submission.id]);
+  });
+
+  await t.test("a staff decision racing recovery takes precedence over the system request", async () => {
+    await reset();
+    const expected = await db.queryOne<{ review_sequence: number }>("SELECT review_sequence FROM neo_document_revisions WHERE id = $1", [id]);
+    const confirmedLoss = { documentIds: [id], operator: actor.actorUserId, reason: "Synthetic original absent" };
+    objects.delete(key(id));
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, { ...actor, confirmedLoss, apply: true })).requested, 1);
+    const systemSequence = expected!.review_sequence + 1;
+    const decision = { ...programme, submissionId: submission.id, requestId, documentId: id, expectedStatus: "replacement_requested" as const,
+      expectedReviewSequence: systemSequence, decision: "replacement_requested" as const };
+    objects.set(key(id), syntheticPdf);
+    let markerAfterReview: { legacy_copy_prior_status: string | null } | undefined;
+    const result = await rescanLegacyNeoDocuments(db, { storage, inspect: async () => {
+      assert.equal((await reviewNeoDocument(db, actor.actorUserId, decision)).reviewSequence, systemSequence + 1);
+      markerAfterReview = await db.queryOne("SELECT legacy_copy_prior_status FROM neo_document_revisions WHERE id = $1", [id]);
+      return "accepted";
+    } }, actor);
+    assert.equal(result.cleared, 1);
+    assert.deepEqual(markerAfterReview, { legacy_copy_prior_status: null });
+    assert.deepEqual(await db.queryOne(
+      "SELECT status, legacy_copy_prior_status, legacy_copy_satisfied_at, review_sequence FROM neo_document_revisions WHERE id = $1", [id],
+    ), { status: "replacement_requested", legacy_copy_prior_status: null, legacy_copy_satisfied_at: null, review_sequence: systemSequence + 1 });
+    assert.deepEqual(await db.queryOne(
+      "SELECT reviewer_user_id FROM neo_document_review_events WHERE revision_id = $1 ORDER BY review_sequence DESC LIMIT 1", [id],
+    ), { reviewer_user_id: actor.actorUserId });
+    // A stale prior-status marker alone does not make a later staff request system-owned.
+    await db.execute(
+      `UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL, legacy_scan_reason = 'missing',
+         legacy_copy_prior_status = 'accepted' WHERE id = $1`, [id],
+    );
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, actor)).cleared, 1);
+    assert.deepEqual(await db.queryOne("SELECT status, review_sequence FROM neo_document_revisions WHERE id = $1", [id]),
+      { status: "replacement_requested", review_sequence: systemSequence + 1 });
+  });
+
+  await t.test("recovery cannot withdraw a system request for an already replaced revision", async () => {
+    await reset();
+    const confirmedLoss = { documentIds: [id], operator: actor.actorUserId, reason: "Synthetic original absent" };
+    objects.delete(key(id));
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, { ...actor, confirmedLoss, apply: true })).requested, 1);
+    await db.execute("UPDATE neo_document_revisions SET replaced_at = $2 WHERE id = $1", [id, at(0)]);
+    const replacement = randomUUID();
+    await seed(replacement, "school_letter", "accepted", at(1));
+    objects.set(key(id), syntheticPdf);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, actor)).cleared, 1);
+    assert.deepEqual(await db.queryOne(
+      "SELECT status, scan_state, replaced_at, legacy_copy_satisfied_at FROM neo_document_revisions WHERE id = $1", [id],
+    ), { status: "replacement_requested", scan_state: "accepted", replaced_at: at(0), legacy_copy_satisfied_at: null });
+    assert.deepEqual(await db.queryOne(
+      "SELECT id FROM neo_document_revisions WHERE request_id = $1 AND field_key = 'school_letter' AND replaced_at IS NULL", [requestId],
+    ), { id: replacement });
+  });
+
+  await t.test("the strict storage check independently samples the newest and lowest IDs", async () => {
+    const byId = "00000000-0000-4000-8000-000000000001";
+    const newest = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    await seed(byId, "sample_old", null, at(-1));
+    await seed(newest, "sample_new", null, at(10));
+    const confirm = { operator: actor.actorUserId, reason: "Synthetic loss confirmation", documentIds: [newest] };
+    await assert.rejects(checkLegacyNeoDocumentStorage(db, storage, actor.workspaceId, { confirmedLoss: confirm }), /Could not confirm loss/);
+    for (const revision of [byId, newest]) {
+      objects.delete(key(revision));
+      await assert.rejects(requestLegacyNeoDocumentCopies(db, storage, actor), new RegExp(`1 missing.*${revision}`));
+      objects.set(key(revision), syntheticPdf);
+    }
+  });
+
+  await t.test("recorded losses can be handled across batches without naming them again", async () => {
+    const lost = Array.from({ length: 11 }, (_, index) => `00000000-0000-4000-9000-${String(index + 1).padStart(12, "0")}`);
+    for (const [index, revision] of lost.entries()) await seed(revision, `loss_${index}`, null, at(30 + index));
+    const confirm = { operator: actor.actorUserId, reason: "Synthetic bulk loss confirmation" };
+    for (const revision of lost) objects.delete(key(revision));
+    await assert.rejects(requestLegacyNeoDocumentCopies(db, storage, {
+      ...actor, confirmedLoss: { ...confirm, documentIds: lost.slice(0, 10) }, apply: true,
+    }), /Recorded 10 confirmed storage losses.*1 missing.*No copies were requested/);
+    assert.deepEqual(await db.queryOne(
+      `SELECT COUNT(*) AS count FROM neo_document_revisions WHERE id = ANY($1::text[]) AND status = 'replacement_requested'`, [lost],
+    ), { count: 0 });
+    const last = lost[10]!;
+    await db.execute("UPDATE neo_document_revisions SET legacy_scan_retry_at = $2 WHERE id = ANY($1::text[])", [lost.slice(0, 10), at(5)]);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, limit: 10, now: at(0) })).reasons.missing, 1);
+    await assert.rejects(requestLegacyNeoDocumentCopies(db, storage, actor), new RegExp(`1 missing.*${last}`));
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, {
+      ...actor, confirmedLoss: { ...confirm, documentIds: [last] }, apply: true,
+    })).requested, 5);
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, { ...actor, apply: true })).requested, 5);
+    assert.equal((await requestLegacyNeoDocumentCopies(db, storage, { ...actor, apply: true })).requested, 1);
+    const requested = await db.queryOne<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM neo_document_revisions WHERE id = ANY($1::text[]) AND status = 'replacement_requested'", [lost],
+    );
+    assert.equal(requested?.count, 11);
   });
 
 });

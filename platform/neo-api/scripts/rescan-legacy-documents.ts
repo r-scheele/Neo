@@ -28,6 +28,7 @@ const interrupt = () => controller.abort();
 if (action === "scan") {
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
+  process.on("SIGHUP", interrupt);
 }
 try {
   const storage = createReadOnlyUploadStorageFromEnv(env);
@@ -46,5 +47,6 @@ try {
 } finally {
   process.off("SIGINT", interrupt);
   process.off("SIGTERM", interrupt);
+  process.off("SIGHUP", interrupt);
   await db.close();
 }

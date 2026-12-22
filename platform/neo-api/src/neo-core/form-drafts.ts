@@ -6,6 +6,7 @@ import {
   lookupNeoFormDocuments, openPublicRegistrationDocumentRequest, refreshNeoMissingDocumentReminders, uploadNeoRegistrationDocument,
   type NeoDocumentInspection, type PublicNeoDocumentUpload,
 } from "./document-collection";
+import { readNeoDocumentCorrections } from "./document-review-state";
 import type { UploadStorage } from "../shared/uploads";
 import { NeoFormValidationError, numberedNeoFormFields, projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
@@ -259,13 +260,32 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
 type DraftSubmission = DraftRef & { expectedRevision: number; omitUncheckedDocuments?: readonly string[] };
 
 export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftSubmission, lookupUploads?: NeoFormUploadLookup) {
+  return await submitStaffFormDraft(db, actorUserId, input, false, lookupUploads);
+}
+
+export async function readNeoRecoveredFormResubmission(db: AppDatabase, actorUserId: string, input: DraftRef) {
+  await resolveNeoProgrammeTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" },
+    { instanceId: input.instanceId });
+  const corrections = await readNeoDocumentCorrections(db, input);
+  if (!corrections?.recovered || !corrections.canResubmit) throw unavailable();
+  return { revision: (await readBoundDraft(db, input)).revision };
+}
+
+export async function resubmitNeoRecoveredForm(db: AppDatabase, actorUserId: string, input: DraftSubmission) {
+  return await submitStaffFormDraft(db, actorUserId, input, true);
+}
+
+async function submitStaffFormDraft(
+  db: AppDatabase, actorUserId: string, input: DraftSubmission, recovered: boolean, lookupUploads?: NeoFormUploadLookup,
+) {
   return await db.transaction(async (tx) => {
     const context = await resolveNeoProgrammeTenantContext(tx, {
       actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
     }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
-    if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
+    if (recovered) await readNeoRecoveredFormResubmission(tx, context.actorUserId, input);
+    else if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
     const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
     return await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,

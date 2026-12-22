@@ -4,7 +4,7 @@ import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
-import { neoDocumentReplacementRequested } from "./document-review-state";
+import { readNeoDocumentCorrections } from "./document-review-state";
 import type { NeoWorkspacePermission } from "./membership";
 import {
   NeoTenantIsolationError,
@@ -248,20 +248,9 @@ export async function resolveNeoRegistrationFormAccess(db: AppDatabase, input: R
 async function readReplacementAccess(db: AppDatabase, input: RegistrationFormAccess, row: TokenRow) {
   if (row.max_uses === null || row.used_count < row.max_uses) return undefined;
   // The original form grant can re-open only a staff-reopened registration with a document correction.
-  const revisions = await db.query<{ pending: boolean }>(
-    `SELECT (revision.replaced_at IS NULL) AS pending FROM neo_public_registration_starts start
-     JOIN neo_programme_submissions submission ON submission.workspace_id = start.workspace_id
-       AND submission.instance_id = start.instance_id AND submission.id = start.submission_id
-     JOIN neo_document_requests request ON request.workspace_id = start.workspace_id
-       AND request.instance_id = start.instance_id AND request.submission_id = start.submission_id
-     JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
-     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = $3 AND start.form_grant_id = $4
-       AND submission.status = 'changes_requested' AND submission.submitted_at IS NOT NULL
-       AND ${neoDocumentReplacementRequested} AND (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)`,
-    [input.workspaceId, input.instanceId, input.submissionId, row.id],
-  );
-  if (!revisions.length) throw invalidToken();
-  return { canResubmit: revisions.some(({ pending }) => !pending) && !revisions.some(({ pending }) => pending) };
+  const corrections = await readNeoDocumentCorrections(db, input, row.id);
+  if (!corrections) throw invalidToken();
+  return corrections;
 }
 
 export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
@@ -282,7 +271,7 @@ export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
     );
     if (receipt) return { submissionId: input.submissionId, status: "submitted" as const, submittedAt: receipt.submitted_at };
     const replacement = await readReplacementAccess(transaction, input, row);
-    if (replacement && (!input.allowReplacement || !replacement.canResubmit)) throw invalidToken();
+    if (replacement && (!replacement.canResubmit || (!input.allowReplacement && !replacement.recovered))) throw invalidToken();
     const submittedAt = await submit(transaction);
     if (!replacement) await consumePublicTokenUse(transaction, row, submittedAt);
     await transaction.execute(

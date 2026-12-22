@@ -15,6 +15,7 @@ import {
 } from "./tenant-isolation";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import { hasCurrentReviewedNeoDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
+import { readNeoDocumentCorrections } from "./document-review-state";
 import { parseProgrammeIsoInstant } from "./programme-iso-instant";
 import { netPaymentForSlot, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
@@ -702,14 +703,20 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
     if (publicAccess && replacement && !(await resolveNeoRegistrationFormAccess(transaction, input))?.canResubmit) {
       throw new NeoProgrammeRuntimeError("invalid_transition", "Replace the requested documents before submitting.");
     }
-    const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string; status: NeoProgrammeSubmissionStatus }>(
+    const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string | null; status: NeoProgrammeSubmissionStatus }>(
       `SELECT f.ready_to_submit, s.created_by_user_id, s.status FROM neo_form_drafts f
        JOIN neo_programme_submissions s ON s.workspace_id = f.workspace_id AND s.instance_id = f.instance_id AND s.id = f.submission_id
        WHERE f.workspace_id = $1 AND f.instance_id = $2 AND f.submission_id = $3 AND s.kind = 'application'`,
       [workspaceId, input.instanceId, input.submissionId],
     );
-    if (!application || (member && application.created_by_user_id !== member.actorUserId)) {
+    if (!application) {
       throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+    }
+    if (member && application.created_by_user_id !== member.actorUserId) {
+      const corrections = await readNeoDocumentCorrections(transaction, input);
+      if (!corrections?.recovered || !corrections.canResubmit) {
+        throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
+      }
     }
     const context: ProgrammeSubmissionActor = publicAccess
       ? { workspaceId, publicFormSubmissionId: input.submissionId }

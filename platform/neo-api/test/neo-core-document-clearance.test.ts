@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inspectDocument, type DocumentScanState } from "../src/neo-core/document-clearance";
+import { inspectDocument, type DocumentScanState, type NeoDocumentInspection } from "../src/neo-core/document-clearance";
 
 test("a late synthetic scanner result stays timed out", async () => {
   const data = Buffer.from("%PDF-1.7\nSynthetic document");
@@ -35,15 +35,17 @@ test("the executable scanner reports launch failure and kills a stubborn process
     abort: "abort escalates past ignored SIGTERM",
     timeout: "timeout kills the wrapper and its child",
     reported: "a reported timeout also kills the scanner's child",
+    normal: "a normal scanner exit still kills its child",
   };
-  for (const mode of ["abort", "timeout", "reported"] as const) {
+  for (const mode of ["abort", "timeout", "reported", "normal"] as const) {
     await t.test(cases[mode], async () => {
       const executable = join(dir, mode);
       const pidFile = executable + ".pid";
       const release = executable + ".release";
       const wrapper = mode !== "abort";
-      const done = mode === "reported"
-        ? `while [ ! -f '${release}' ]; do /bin/sleep 0.01; done\nprintf 'timed_out\n'\n`
+      const verdict = mode === "normal" ? "accepted" : "timed_out";
+      const done = mode === "reported" || mode === "normal"
+        ? `while [ ! -f '${release}' ]; do /bin/sleep 0.01; done\nprintf '${verdict}\n'\n`
         : "wait\n";
       const run = wrapper
         ? `/bin/sleep 30 >/dev/null 2>&1 &\nprintf '%s %s' "$$" "$!" > '${pidFile}'\n${done}`
@@ -52,7 +54,7 @@ test("the executable scanner reports launch failure and kills a stubborn process
       const controller = new AbortController();
       const scanner = configuredDocumentScanner(executable)!;
       const start = Date.now();
-      const scanning = mode === "timeout" ? inspectDocument(file, scanner, 500) : scanner(file, controller.signal);
+      const scanning = scanner(file, controller.signal);
       let pids: string[] = [];
       const running = (pid: string) => {
         try {
@@ -61,20 +63,33 @@ test("the executable scanner reports launch failure and kills a stubborn process
         } catch { return false; }
       };
       try {
-        while (!pids.length && Date.now() - start < 1_000) {
+        while (!pids.length && Date.now() - start < 15_000) {
           const recorded = await readFile(pidFile, "utf8").catch(() => "");
-          if (recorded) pids = recorded.split(" ");
-          else await delay(10);
+          const ready = recorded.match(/^\d+(?: \d+)?$/)?.[0].split(" ");
+          if (ready?.length === (wrapper ? 2 : 1)) pids = ready;
+          else await delay(20);
         }
         assert.equal(pids.length, wrapper ? 2 : 1);
         assert.ok(pids.every(running), "The synthetic processes were running");
         const cancellation = Date.now();
         if (mode === "abort") controller.abort();
-        if (mode === "reported") await writeFile(release, "");
-        assert.equal(await Promise.race([scanning, delay(2_000, "scanner survived")]), "timed_out");
-        if (mode === "timeout") assert.ok(Date.now() - start >= 575, "Timeout waits for the hard kill");
+        if (mode === "reported" || mode === "normal") await writeFile(release, "");
+        let inspection = scanning;
+        const timeout = 500;
+        if (mode === "timeout") {
+          // Arm the timeout only after the actual scanner has read stdin and reported both PIDs.
+          const runningScanner: NeoDocumentInspection = (_file, signal) => {
+            signal.addEventListener("abort", () => controller.abort(), { once: true });
+            return scanning;
+          };
+          runningScanner.waitsForAbortCleanup = scanner.waitsForAbortCleanup;
+          inspection = inspectDocument(file, runningScanner, timeout);
+        }
+        assert.equal(await Promise.race([inspection, delay(5_000, "scanner survived", { ref: false })]), verdict);
+        if (mode === "timeout") assert.ok(Date.now() - cancellation >= timeout + 75, "Timeout waits for the hard kill");
         if (mode === "reported") assert.ok(Date.now() - cancellation >= 75, "Reported timeout also waits for the hard kill");
-        while (pids.some(running) && Date.now() - start < 2_500) await delay(10);
+        const stopped = Date.now();
+        while (pids.some(running) && Date.now() - stopped < 3_000) await delay(20);
         assert.ok(pids.every((pid) => !running(pid)), "The entire scanner process group stopped");
       } finally {
         controller.abort();

@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { createMerchant } from "../src/commerce/commerce";
+import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { configuredDocumentScanner } from "../src/entry/neo-document-scanner";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
 import { getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
@@ -510,6 +512,77 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   }
   const stopDraftScanner = await startSyntheticDocumentServer(schema, storage, scanner);
   try {
+    await t.test("a recovered original lets either the applicant or staff resubmit over HTTP", async () => {
+      const staffPhone = "+2348014700148";
+      await createMerchant(db, { ownerUserId: actor.actorUserId, businessName: "Admissions Desk", category: "Services", whatsappNumber: staffPhone });
+      const staffSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, staffPhone)).token);
+      const staffCookie = sellerSessionCookie(staffSession, secret).split(";")[0]!;
+      const listPath = `/seller/programmes/${actor.workspaceId}/${programme.instanceId}/document-checklists/applicants`;
+      for (const [number, finish] of [[6, "applicant"], [7, "staff"]] as const) {
+        const guest = await applicant(number, true, randomUUID());
+        assert.equal((await upload(guest, uploadForm(await guest.view()))).status, 303);
+        const originalForm = await guest.view();
+        assert.equal((await request(guest.path, guest.cookie, postForm(originalForm, "submit"))).status, 303);
+        const original = await db.queryOne<{ id: string; storage_key: string; request_id: string }>(
+          `SELECT revision.id, revision.storage_key, revision.request_id FROM neo_document_revisions revision
+           JOIN neo_document_requests request ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
+           WHERE request.submission_id = $1 AND revision.field_key = 'school_letter'`, [guest.submissionId],
+        );
+        assert.ok(original);
+        const doc = { ...guest, requestId: original.request_id, documentId: original.id };
+        const resubmitPath = `${listPath}/${guest.submissionId}/${original.request_id}/resubmit`;
+        await reviewNeoDocument(db, actor.actorUserId, { ...doc, expectedStatus: "awaiting_review", expectedReviewSequence: 0, decision: "accepted" });
+        await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [original.id]);
+        await localStorage.remove(original.storage_key);
+        const confirmedLoss = { documentIds: [original.id], operator: actor.actorUserId, reason: "Synthetic missing original" };
+        assert.equal((await requestLegacyNeoDocumentCopies(db, localStorage, { ...actor, confirmedLoss, apply: true })).requested, 1);
+        await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: guest.submissionId, to: "changes_requested" });
+        assert.match(await guest.view(), /New copy needed/);
+        assert.equal((await request(resubmitPath, staffCookie)).status, 404);
+        await localStorage.put(original.storage_key, { data: syntheticPdf, contentType: "application/pdf" });
+        assert.ok((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor)).cleared >= 1);
+        const application = async () => db.queryOne<{ status: string; answers_json: string }>(
+          "SELECT status, answers_json FROM neo_programme_submissions WHERE id = $1", [guest.submissionId],
+        );
+        assert.equal((await application())?.status, "changes_requested");
+        if (finish === "applicant") {
+          await db.execute(
+            `UPDATE neo_public_access_tokens token SET max_uses = 1, used_count = 1
+             FROM neo_public_registration_starts start WHERE start.submission_id = $1
+               AND token.workspace_id = start.workspace_id AND token.id = start.status_grant_id`, [guest.submissionId],
+          );
+          await transitionProgrammeInstanceStatus(db, { ...programme, to: "paused" });
+          assert.doesNotMatch(await guest.view(), /Resubmit application/);
+          assert.equal((await request(resubmitPath, staffCookie)).status, 404);
+          await transitionProgrammeInstanceStatus(db, { ...programme, to: "open" });
+        }
+        const applicantPage = await guest.view();
+        assert.match(applicantPage, /original document was found[\s\S]*Resubmit application/);
+        assert.doesNotMatch(applicantPage, uploadControls);
+        assert.notEqual(hidden(applicantPage, "revision"), hidden(originalForm, "revision"));
+        const list = await request(`${listPath}?completion=complete&limit=100`, staffCookie);
+        assert.equal(list.status, 200);
+        const listHtml = await list.text();
+        assert.ok(listHtml.includes(resubmitPath), "Staff see the recovered application in the complete list");
+        if (finish === "applicant") {
+          const submitted = await request(guest.path, guest.cookie, postForm(applicantPage, "submit"));
+          assert.equal(submitted.status, 303, await submitted.text());
+        } else {
+          assert.equal((await request(resubmitPath)).status, 401);
+          const confirmation = await request(resubmitPath, staffCookie);
+          assert.equal(confirmation.status, 200);
+          const html = await confirmation.text();
+          const payload = new URLSearchParams({ csrf: hidden(html, "csrf"), revision: hidden(html, "revision") });
+          assert.equal((await request(resubmitPath, staffCookie, new URLSearchParams({ revision: payload.get("revision")! }))).status, 403);
+          const submitted = await request(resubmitPath, staffCookie, payload);
+          assert.equal(submitted.status, 303, await submitted.text());
+        }
+        assert.equal((await application())?.status, "submitted");
+        assert.equal(JSON.parse((await application())!.answers_json).school_letter, original.id);
+        assert.equal((await request(resubmitPath, staffCookie)).status, 404);
+      }
+    });
+
     await t.test("a legacy draft saves both files and can choose whether to omit the pending optional file", async () => {
       const draftGuest = second;
       const supportingUpload = uploadForm(await draftGuest.view(), syntheticPdf, "supporting_letter");
@@ -548,6 +621,16 @@ test("normal API startup serves registration uploads and a scoped post-submissio
       assert.match(await withoutChoice.text(), /Provide a verified upload/);
       const choice = postForm(ready, "submit");
       choice.append("omitDocument", String(originalSupporting));
+      await db.execute("UPDATE neo_document_revisions SET scan_state = 'accepted', scan_digest = content_hash WHERE id = $1", [originalSupporting]);
+      const stale = await request(draftGuest.path, draftGuest.cookie, choice);
+      assert.equal(stale.status, 400);
+      assert.equal((await draftAnswers()).supporting_letter, originalSupporting);
+      const cleanOptional = await draftGuest.view();
+      assert.doesNotMatch(cleanOptional, /Submit without Supporting letter/);
+      const forged = postForm(cleanOptional, "submit");
+      forged.append("omitDocument", String(originalSupporting));
+      assert.equal((await request(draftGuest.path, draftGuest.cookie, forged)).status, 400);
+      await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [originalSupporting]);
       const submitted = await request(draftGuest.path, draftGuest.cookie, choice);
       assert.equal(submitted.status, 303, await submitted.text());
       const stored = await db.queryOne<{ answers_json: string }>("SELECT answers_json FROM neo_programme_submissions WHERE id = $1", [draftGuest.submissionId]);

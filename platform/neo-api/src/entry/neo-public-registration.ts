@@ -261,9 +261,13 @@ export async function neoPublicRegistrationResponse(
       const documentSection = renderDocuments(copy, data, documents, upload, Boolean(documents?.canUpload && !upload));
       const optional = optionalDocumentChoices(copy, draft, documents);
       if (draft.replacement) {
-        const submit = draft.replacement.canResubmit && documents?.canUpload
-          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${t("submitReplacement")}</button></form>` : "";
-        return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit + paymentSection);
+        const recovered = draft.replacement.recovered && draft.replacement.canResubmit;
+        const recoveredNotice = recovered
+          ? `<p>${escapeHtml(copy.web("The original document was found and passed its file check."))}</p>` : "";
+        const submitLabel = recovered ? escapeHtml(copy.web("Resubmit application")) : t("submitReplacement");
+        const submit = draft.replacement.canResubmit && (documents?.canUpload || recovered)
+          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${submitLabel}</button></form>` : "";
+        return renderPage(200, copy.ui(recovered ? "registration" : "replaceDocuments"), recoveredNotice + documentSection + submit + paymentSection);
       }
       const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
       const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
