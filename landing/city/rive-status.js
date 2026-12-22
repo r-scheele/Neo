@@ -1,4 +1,4 @@
-// Neo city landing: Rive status indicator adapter.
+// Neo landing page: Rive status indicator adapter.
 //
 // A plain browser ES module (no build step, no bare imports). It lazy-loads the
 // vendored Rive canvas-lite runtime, plays rive/neo-status.riv on one canvas and
@@ -8,11 +8,11 @@
 //     number  state          0 idle, 1 listening, 2 processing, 3 waiting, 4 completed, 5 error
 //     boolean reducedMotion  true snaps every state to a still pose
 //
-// Any failure rejects, so the caller can keep its CSS indicator:
+// Any failure rejects, so the caller can keep the Neo mark:
 //
 //   const status = mountRiveStatus(canvas);   // a promise
 //   status.setState("listening");             // allowed before it resolves; remembered
-//   try { (await status).setState("processing"); } catch { /* keep the CSS fallback */ }
+//   try { (await status).setState("processing"); } catch { /* keep the Neo mark */ }
 
 const STATES = Object.freeze({
   idle: 0,

@@ -1,12 +1,14 @@
-// Neo conversation preview: one WhatsApp-style panel shared by the hero, the city,
-// the district navigation and the lightweight map.
+// Neo conversation preview: one WhatsApp-style dialog, opened from anywhere on the page.
 //
 // Rendering only ever uses textContent and a bounded registry of message types. No
 // visitor text leaves the page; typed requests are routed by intent.js locally.
 
-import { CAPABILITIES, DEFAULT_ENTRY, EXAMPLES, MENU, STATUS, districtById, onWhatsApp, whatsappEntry, whatsappHref } from "./config.js";
+import { CAPABILITIES, EVENTS, EXAMPLES, MENU, STATUS, onWhatsApp, whatsappEntry, whatsappHref } from "./config.js";
 import { MAX_INPUT, normalise, routeIntent } from "./intent.js";
 import { SCENARIOS, fill, startStep } from "./scenarios.js";
+
+const UNAVAILABLE_CHAT = "WhatsApp chat isn't open in this environment.";
+const MAX_LOG = 120;
 
 const SVG = "http://www.w3.org/2000/svg";
 const ICONS = {
@@ -49,9 +51,11 @@ const MESSAGE_GAP = 160;
 
 const naira = (value) => `₦${Number(value).toLocaleString("en-NG")}`;
 
-export function statusBadge(capabilityId) {
-  const status = STATUS[CAPABILITIES[capabilityId]?.status] ?? STATUS.preview;
-  return el("span", { class: `badge badge-${CAPABILITIES[capabilityId]?.status ?? "preview"}`, title: status.note, text: status.label });
+export function statusBadge(capabilityId, { short = false } = {}) {
+  const capability = capabilityId && Object.hasOwn(CAPABILITIES, capabilityId) ? CAPABILITIES[capabilityId] : undefined;
+  const statusKey = capability?.status ?? "preview";
+  const status = STATUS[statusKey] ?? STATUS.preview;
+  return el("span", { class: `badge badge-${statusKey}`, title: status.note, text: short ? status.short : status.label });
 }
 
 /**
@@ -99,7 +103,7 @@ export const RENDERERS = {
     el("ol", {}, (message.blocks ?? []).map((block, index) => el("li", {},
       el("strong", { text: ctx.fill(block.label) }), el("span", { text: ctx.fill(block.detail) }))))),
   dashboard: (message, ctx) => el("div", { class: "msg-card msg-dashboard" },
-    el("p", { class: "card-title", text: ctx.fill(message.title) }),
+    message.title ? el("p", { class: "card-title", text: ctx.fill(message.title) }) : null,
     message.stats?.length ? el("div", { class: "stats" }, message.stats.map((stat) => el("div", {}, el("strong", { text: ctx.fill(stat.value) }), el("span", { text: stat.label })))) : null,
     el("ul", { role: "list" }, (message.rows ?? []).map((row) => el("li", {}, el("span", { text: row.label }), el("span", { text: row.value }))))),
   payment: (message, ctx) => {
@@ -137,7 +141,7 @@ export function matchChoice(text, choices) {
   return hits.length === 1 ? hits[0] : undefined;
 }
 
-export function createConversation({ store, root, whatsappNumber, track = () => {}, reducedMotion = () => false, onOpen = () => {} }) {
+export function createConversation({ store, root, whatsappNumber, track = () => {}, reducedMotion = () => false }) {
   const log = root.querySelector("[data-chat-log]");
   const choicesBox = root.querySelector("[data-chat-choices]");
   const title = root.querySelector("[data-chat-title]");
@@ -146,6 +150,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
   const form = root.querySelector("[data-chat-form]");
   const input = root.querySelector("[data-chat-input]");
   let token = 0;
+  let nextEntryId = 0;
   // True while Neo is posting a step, so a second click cannot post twice.
   let busy = false;
 
@@ -165,7 +170,8 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   function push(id, entry) {
     const current = thread(id) ?? { log: [] };
-    writeThread(id, { log: [...current.log, entry] });
+    const nextLog = [...current.log, { _id: ++nextEntryId, ...entry }];
+    writeThread(id, { log: nextLog.length > MAX_LOG ? nextLog.slice(-MAX_LOG) : nextLog });
   }
 
   /**
@@ -184,8 +190,6 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     busy = true;
     store.set({ status: "processing" });
     render();
-    const district = CAPABILITIES[scenario.capability]?.district;
-    if (step.city && from === 0) store.set({ pulse: { district, event: step.city, at: performance.now() } });
     for (let index = from; index < step.neo.length; index += 1) {
       const message = step.neo[index];
       await delay(MESSAGE_GAP);
@@ -200,7 +204,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       writeThread(id, { done: true });
       store.set({ status: "completed" });
       push(id, { from: "neo", message: { type: "done" } });
-      track("demo_completed", { capability: scenario.capability });
+      track(EVENTS.demoCompleted, { capability: scenario.capability });
     } else {
       store.set({ status: "waiting" });
     }
@@ -226,23 +230,18 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   /** Open (or resume) the conversation for a capability. */
   function open(capabilityId, { source = "navigation", slots = {}, entry, typed } = {}) {
-    const scenario = SCENARIOS[capabilityId];
+    const scenario = capabilityId && Object.hasOwn(SCENARIOS, capabilityId) ? SCENARIOS[capabilityId] : undefined;
     if (!scenario) return;
     const existing = thread(capabilityId);
     const state = store.get();
-    // Re-opening the conversation that is already on screen (a double click, a second
-    // district tap) must not interrupt Neo mid-reply.
+    // Re-opening the conversation that is already on screen (a double click) must not
+    // interrupt Neo mid-reply.
     const lastUser = [...(existing?.log ?? [])].reverse().find((item) => item.from === "user")?.text;
     const repeated = typed && !existing?.done && lastUser === String(typed).slice(0, MAX_INPUT);
-    if (existing && (!typed || repeated) && state.active === capabilityId && state.panelOpen) {
-      onOpen(source);
-      return;
-    }
+    if (existing && (!typed || repeated) && state.active === capabilityId && state.panelOpen) return;
     token += 1;
     busy = false;
-    const district = CAPABILITIES[capabilityId].district;
-    store.set({ active: capabilityId, panelOpen: true, focus: district });
-    onOpen(source);
+    store.set({ active: capabilityId, panelOpen: true });
     if (existing && !typed) {
       // The visitor left while Neo was answering or a simulated payment was processing.
       if (existing.pendingNext) {
@@ -259,7 +258,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     }
     const first = startStep(capabilityId, entry);
     const step = scenario.steps[first];
-    if (!existing) track("demo_started", { capability: capabilityId, source });
+    if (!existing) track(EVENTS.demoStarted, { capability: capabilityId, source });
     writeThread(capabilityId, { log: existing?.log ?? [], slots: { ...(existing?.slots ?? {}), ...slots }, data: existing?.data ?? {}, done: false });
     const opener = typed ? String(typed).slice(0, MAX_INPUT) : step.user ? ctxFor(capabilityId).fill(step.user) : CAPABILITIES[capabilityId].title;
     push(capabilityId, { from: "user", text: opener });
@@ -268,17 +267,16 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     playStep(capabilityId, first);
   }
 
-  function openMenu(source = "navigation") {
+  function openMenu() {
     token += 1;
     busy = false;
-    store.set({ active: "menu", panelOpen: true, focus: null, status: "waiting" });
-    onOpen(source);
+    store.set({ active: "menu", panelOpen: true, status: "waiting" });
     if (!thread("menu")) {
       writeThread("menu", {
         log: [
-          { from: "user", text: "Hi" },
-          { from: "neo", message: { type: "text", text: "Hi, I'm Neo. What do you need today?" } },
-          { from: "neo", message: { type: "menu" } },
+          { _id: ++nextEntryId, from: "user", text: "Hi" },
+          { _id: ++nextEntryId, from: "neo", message: { type: "text", text: "Hi, I'm Neo. What do you need today?" } },
+          { _id: ++nextEntryId, from: "neo", message: { type: "menu" } },
         ],
       });
     }
@@ -310,9 +308,9 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       if (choice) return void choose(id, choice);
     }
     const result = routeIntent(text);
-    track("intent_submitted", { kind: result.kind, capability: result.capability ?? null, source: "chat" });
+    track(EVENTS.intent, { kind: result.kind, capability: result.capability ?? null, source: "chat" });
     const target = id === "activities" ? "menu" : id;
-    if (target === "menu" && !thread("menu")) openMenu("chat");
+    if (target === "menu" && !thread("menu")) openMenu();
     if (result.kind === "match" && result.capability !== id) {
       open(result.capability, { source: "chat", slots: result.slots, entry: result.entry, typed: text });
       return;
@@ -320,15 +318,15 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     push(target, { from: "user", text });
     store.set({ active: target });
     if (result.kind === "match") {
-      say(target, "We're already doing that. Pick an option below to carry on.");
+      say(target, "We're on that already. Pick an option below.");
     } else if (result.kind === "ambiguous") {
       say(target, result.prompt ?? "Which of these did you mean?", result.options.map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else if (result.kind === "greeting") {
-      say(target, "Hi. Pick something below, or tell me what you need.", MENU.filter((item) => CAPABILITIES[item.id]).slice(0, 3).map((item) => ({ label: item.label, capability: item.id })));
+      say(target, "Hi. What do you need?", MENU.filter((item) => CAPABILITIES[item.id]).slice(0, 3).map((item) => ({ label: item.label, capability: item.id })));
     } else if (result.kind === "unsupported") {
       say(target, `This preview doesn't cover ${result.topic}. Here's what I can show you instead.`, ["shop", "homes", "payments"].map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else {
-      say(target, "I can't help with that in this preview. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
+      say(target, "I can't do that here. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
     }
   }
 
@@ -364,7 +362,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   function renderActivities() {
     const entries = Object.entries(threads()).filter(([id]) => SCENARIOS[id] && thread(id).log.length > 0);
-    const intro = el("p", { class: "msg-text", text: entries.length ? "Here's everything you've started in this preview. Pick one to carry on where you left off." : "Nothing started yet. Pick something from the menu and it will appear here." });
+    const intro = el("p", { class: "msg-text", text: entries.length ? "Pick one to carry on." : "Nothing started yet." });
     const list = el("ul", { role: "list" }, entries.map(([id, item]) => {
       const steps = Object.keys(SCENARIOS[id].steps);
       const position = Math.max(1, steps.indexOf(item.stepId) + 1);
@@ -387,28 +385,28 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       el("p", { class: "card-title" }, "That's how it works", statusBadge(id)),
       el("p", { class: "fine", text: live ? STATUS[capability.status].note : `${STATUS[capability.status].note} You can still message Neo to see what's ready today.` }),
       href
-        ? el("a", { class: "button button-wa", href, target: "_blank", rel: "noopener", "data-wa": id, onclick: () => track("whatsapp_cta_selected", { capability: id, placement: "chat_done" }) }, live ? "Do this on WhatsApp" : "Message Neo on WhatsApp")
-        : el("p", { class: "fine", text: "WhatsApp chat isn't open in this environment." }),
-      el("button", { type: "button", class: "ghost-button", onclick: () => openMenu("chat") }, "Try something else"));
+        ? el("a", { class: "button button-wa", href, target: "_blank", rel: "noopener", "data-wa": id, onclick: () => track(EVENTS.whatsapp, { capability: id, placement: "chat_done" }) }, live ? "Do this on WhatsApp" : "Message Neo on WhatsApp")
+        : el("p", { class: "fine", text: UNAVAILABLE_CHAT }),
+      el("button", { type: "button", class: "ghost-button", onclick: openMenu }, "Try something else"));
   }
 
   function render() {
     const state = store.get();
-    root.toggleAttribute("data-open", state.panelOpen);
-    root.setAttribute("aria-hidden", String(!state.panelOpen));
-    root.inert = !state.panelOpen;
+    // A modal <dialog>: the browser holds focus in it and keeps the page behind out of reach.
+    if (state.panelOpen && !root.open) root.showModal();
+    else if (!state.panelOpen && root.open) root.close();
     const id = state.active;
-    const capability = CAPABILITIES[id];
+    const capability = id && Object.hasOwn(CAPABILITIES, id) ? CAPABILITIES[id] : undefined;
     title.textContent = capability ? capability.title : id === "activities" ? "Things you've started" : "Neo";
     badge.replaceChildren(capability ? statusBadge(id) : el("span", { class: "badge", text: "Preview" }));
-    const live = capability && onWhatsApp(id);
-    const ctaKey = `${id}:${Boolean(live)}`;
+    const live = Boolean(capability && onWhatsApp(id));
+    const ctaKey = `${id}:${live}`;
     if (cta.dataset.key !== ctaKey) {
       cta.dataset.key = ctaKey;
-      const href = whatsappHref(whatsappNumber, live ? capability.entry : DEFAULT_ENTRY);
+      const href = whatsappHref(whatsappNumber, whatsappEntry(id));
       cta.replaceChildren(href
-        ? el("a", { href, target: "_blank", rel: "noopener", class: "wa-link", "data-wa": id ?? "menu", onclick: () => track("whatsapp_cta_selected", { capability: id ?? "menu", placement: "chat_footer" }) }, live ? "Do this on WhatsApp instead" : "Message Neo on WhatsApp")
-        : el("span", { class: "fine", text: "WhatsApp chat isn't open in this environment." }));
+        ? el("a", { href, target: "_blank", rel: "noopener", class: "wa-link", "data-wa": id ?? "menu", onclick: () => track(EVENTS.whatsapp, { capability: id ?? "menu", placement: "chat_footer" }) }, live ? "Do this on WhatsApp instead" : "Message Neo on WhatsApp")
+        : el("span", { class: "fine", text: UNAVAILABLE_CHAT }));
     }
 
     const previousFocus = root.contains(document.activeElement) ? document.activeElement : null;
@@ -437,20 +435,33 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     const step = SCENARIOS[id]?.steps[current.stepId];
     const liveChoices = !busy && !current.done ? step?.choices ?? [] : [];
     const ctx = { ...ctxFor(id), choices: step?.choices, onChoice: (choice) => choose(id, choice), onRow: (row) => open(row.goto, { source: "chat" }) };
+    let lastUserIndex = -1;
+    for (let index = current.log.length - 1; index >= 0; index -= 1) {
+      if (current.log[index].from === "user") {
+        lastUserIndex = index;
+        break;
+      }
+    }
     const items = current.log.map((entry, index) => {
-      if (entry.from === "user") return { key: `${index}:user`, build: () => bubble("user", el("p", { class: "msg-text", text: entry.text })) };
-      if (entry.message.type === "menu") return { key: `${index}:menu`, build: () => bubble("neo", renderMenu()) };
-      if (entry.message.type === "done") return { key: `${index}:done`, build: () => bubble("neo", renderDone(id)) };
-      const isLast = index === current.log.length - 1 || current.log.slice(index + 1).every((later) => later.from === "neo");
-      const live = isLast && liveChoices.length > 0;
-      return { key: `${index}:${entry.message.type}:${live ? "live" : "still"}`, build: () => bubble("neo", renderMessage(entry.message, { ...ctx, live })) };
+      const entryKey = entry._id ?? index;
+      if (entry.from === "user") return { key: `${entryKey}:user`, build: () => bubble("user", el("p", { class: "msg-text", text: entry.text })) };
+      if (entry.message.type === "menu") return { key: `${entryKey}:menu`, build: () => bubble("neo", renderMenu()) };
+      if (entry.message.type === "done") return { key: `${entryKey}:done`, build: () => bubble("neo", renderDone(id)) };
+      const hasInteractiveCards = entry.message.type === "products" || entry.message.type === "listings";
+      const live = hasInteractiveCards && index > lastUserIndex && liveChoices.length > 0;
+      return { key: `${entryKey}:${entry.message.type}:${live ? "live" : "still"}`, build: () => bubble("neo", renderMessage(entry.message, { ...ctx, live })) };
     });
     const grew = syncLog(id, items);
     const choiceKey = JSON.stringify([id, current.stepId, current.done, busy, (current.aside ?? []).map((item) => item.label), liveChoices.map((choice) => choice.label)]);
     if (choicesBox.dataset.key !== choiceKey) {
       choicesBox.dataset.key = choiceKey;
       choicesRebuilt = true;
-      const asideChoices = (current.aside ?? []).map((item) => el("button", { type: "button", class: "choice", onclick: () => runAside(item) }, item.label));
+      const asideChoices = (current.aside ?? []).map((item) => {
+        const hasCap = item.capability && Object.hasOwn(CAPABILITIES, item.capability);
+        return hasCap
+          ? el("button", { type: "button", class: "choice choice-option", onclick: () => runAside(item) }, el("span", { text: item.label }), statusBadge(item.capability, { short: true }))
+          : el("button", { type: "button", class: "choice", onclick: () => runAside(item) }, item.label);
+      });
       choicesBox.replaceChildren(...asideChoices, ...liveChoices.map((choice) => el("button", { type: "button", class: "choice", onclick: () => choose(id, choice) }, ctxFor(id).fill(choice.label))));
     }
     restoreFocus();
@@ -459,7 +470,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
 
   /**
    * Bring the log in line with `items` ({ key, build }) without rebuilding what is already
-   * there: kept bubbles keep focus, and the live region only announces new messages.
+   * there: unchanged bubbles keep focus and are not reinserted into the live region.
    * Returns true when anything changed.
    */
   function syncLog(threadId, items) {
@@ -469,6 +480,15 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       choicesBox.dataset.key = "";
     }
     let changed = false;
+    // When the history drops its oldest messages, keep the retained bubbles in place.
+    const firstKey = items[0]?.key;
+    if (firstKey && log.firstElementChild?.dataset.key !== firstKey) {
+      const firstRetained = [...log.children].findIndex((node) => node.dataset.key === firstKey);
+      for (let index = 0; index < firstRetained; index += 1) {
+        log.firstElementChild.remove();
+        changed = true;
+      }
+    }
     items.forEach((item, index) => {
       const existing = log.children[index];
       if (existing?.dataset.key === item.key) return;
@@ -492,8 +512,15 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     handleText(value);
   });
   root.querySelector("[data-chat-close]")?.addEventListener("click", close);
-  root.querySelector("[data-chat-menu]")?.addEventListener("click", () => openMenu("chat"));
+  // Escape and the Android back gesture go through the store; a browser may also close the dialog outright.
+  root.addEventListener("cancel", (event) => { event.preventDefault(); close(); });
+  // The close event arrives late, so the visitor may have opened the conversation again by then.
+  root.addEventListener("close", () => { if (!root.open && store.get().panelOpen) close(); });
+  // Pressing the dimmed page closes it; a text selection that merely ends there does not.
+  let pressedOutside = false;
+  root.addEventListener("pointerdown", (event) => { pressedOutside = event.target === root; });
+  root.addEventListener("click", (event) => { if (pressedOutside && event.target === root) close(); });
   root.querySelector("[data-chat-activities]")?.addEventListener("click", openActivities);
 
-  return { open, openMenu, openActivities, handleText, close, render, district: (id) => districtById(CAPABILITIES[id]?.district) };
+  return { open, openMenu, render };
 }

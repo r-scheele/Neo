@@ -2,8 +2,7 @@
 //
 // Each scenario is a small state machine. A step holds what Neo says (a bounded set
 // of WhatsApp-style message types rendered by chat.js) and the choices the visitor
-// can make. No step executes code, sends data or charges money; `city` names the
-// scene event the 3D city plays when the step is shown.
+// can make. No step executes code, sends data or charges money.
 //
 // Message types (the component registry): text, buttons, list, products, listings,
 // form, builder, dashboard, payment, timeline, link, status, done.
@@ -29,9 +28,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "discover",
-        neo: [{ type: "text", text: "Happy to help you shop. What size do you wear?" }],
-        user: "I need a pair of white sneakers under {budget|₦40,000}.",
+        neo: [{ type: "text", text: "What size?" }],
+        user: "White sneakers under {budget|₦40,000}.",
         choices: [
           { label: "Size 42", next: "options", set: { size: 42 } },
           { label: "Size 43", next: "options", set: { size: 43 } },
@@ -39,9 +37,8 @@ export const SCENARIOS = {
         ],
       },
       options: {
-        city: "discover",
         neo: [
-          { type: "text", text: "Three sample pairs in size {size|43}. On WhatsApp you'd see what sellers actually have in stock at your budget." },
+          { type: "text", text: "Three samples in size {size|43}:" },
           {
             type: "products",
             items: [
@@ -58,7 +55,6 @@ export const SCENARIOS = {
         ],
       },
       checkout: {
-        city: "order",
         neo: [
           { type: "text", text: "{product|Court Classic}, size {size|43}. Delivery to Yaba is ₦2,500." },
           { type: "payment", label: "Order total", amountKey: "price", extra: 2500 },
@@ -66,9 +62,8 @@ export const SCENARIOS = {
         choices: [{ label: "Pay (sample)", next: "merchant", pay: true }],
       },
       merchant: {
-        city: "payment",
         neo: [
-          { type: "status", state: "completed", text: "Payment checked. Your order is with the shop." },
+          { type: "status", state: "completed", text: "Paid. The shop has your order." },
           {
             type: "timeline",
             title: "Your order",
@@ -79,7 +74,7 @@ export const SCENARIOS = {
               { label: "Out for delivery", state: "todo" },
             ],
           },
-          { type: "text", text: "The shop got the order in its own Neo chat at the same time." },
+          { type: "text", text: "You'll get each delivery update here." },
         ],
         done: true,
       },
@@ -92,9 +87,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "discover",
         neo: [
-          { type: "text", text: "Let's set up your shop. What do you sell?" },
+          { type: "text", text: "What kind?" },
         ],
         user: "I want to sell clothes.",
         choices: [
@@ -104,9 +98,8 @@ export const SCENARIOS = {
         ],
       },
       add: {
-        city: "storefront",
         neo: [
-          { type: "text", text: "Send a photo and a price and I'll turn it into a product. Here's one from a sample shop:" },
+          { type: "text", text: "Send a photo and a price. Here's a sample:" },
           {
             type: "form",
             title: "New product",
@@ -121,9 +114,8 @@ export const SCENARIOS = {
         choices: [{ label: "Publish it", next: "orders" }],
       },
       orders: {
-        city: "order",
         neo: [
-          { type: "text", text: "It's in your shop. Here's today so far:" },
+          { type: "text", text: "It's in your shop. Today so far:" },
           {
             type: "dashboard",
             title: "Today",
@@ -142,9 +134,8 @@ export const SCENARIOS = {
         choices: [{ label: "Mark #1042 as packed", next: "done" }],
       },
       done: {
-        city: "delivery",
         neo: [
-          { type: "status", state: "completed", text: "Marked as packed. The buyer has been told and a rider is booked." },
+          { type: "status", state: "completed", text: "Packed. The buyer has been told and a rider is booked." },
           { type: "text", text: "Stock updated: 11 left." },
         ],
         done: true,
@@ -158,11 +149,10 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "discover",
         neo: [
-          { type: "text", text: "Furnished or unfurnished? I'll show you what's available in {place|Gwarinpa} for {budget|₦4 million} a year or less." },
+          { type: "text", text: "Furnished or unfurnished?" },
         ],
-        user: "I'm looking for a two-bedroom flat in {place|Gwarinpa}. My budget is {budget|₦4 million}.",
+        user: "A two-bedroom in {place|Gwarinpa}, up to {budget|₦4 million}.",
         choices: [
           { label: "Furnished", next: "listings", set: { furnishing: "Furnished" } },
           { label: "Unfurnished", next: "listings", set: { furnishing: "Unfurnished" } },
@@ -170,9 +160,8 @@ export const SCENARIOS = {
         ],
       },
       listings: {
-        city: "discover",
         neo: [
-          { type: "text", text: "These three are samples. On WhatsApp you'd see real listings that fit your budget and rooms." },
+          { type: "text", text: "Three samples in {place|Gwarinpa}:" },
           {
             type: "listings",
             items: [
@@ -181,7 +170,7 @@ export const SCENARIOS = {
               { title: "2-bed terrace", area: "{place|Gwarinpa} Estate", price: "₦3.2m/yr", detail: "Unfurnished · borehole · BQ", tone: "#f1ebe3" },
             ],
           },
-          { type: "text", text: "The exact address and the agent's number stay private until you both agree to meet." },
+          { type: "text", text: "The address and the agent's number stay private until you both agree to meet." },
         ],
         choices: [
           { label: "Inspect 2-bed flat", next: "slot", set: { listing: "2-bed flat, 3rd Avenue" } },
@@ -190,7 +179,6 @@ export const SCENARIOS = {
         ],
       },
       slot: {
-        city: "inspection",
         neo: [{ type: "text", text: "When can you view the {listing|2-bed flat}?" }],
         choices: [
           { label: "Sat 10:00", next: "booked", set: { time: "Saturday at 10:00" } },
@@ -199,17 +187,15 @@ export const SCENARIOS = {
         ],
       },
       booked: {
-        city: "inspection",
         neo: [
           { type: "status", state: "completed", text: "Inspection requested for {time|Saturday at 10:00}." },
-          { type: "text", text: "The agent confirms in their own chat. I'll remind you the evening before, and send directions once you've both agreed." },
+          { type: "text", text: "I've asked the agent. I'll remind you the evening before." },
         ],
         done: true,
       },
       list: {
-        city: "storefront",
         neo: [
-          { type: "text", text: "Let's list your property. The exact address stays private until you and a renter both agree to meet." },
+          { type: "text", text: "A sample listing. The address stays private until you and a renter both agree to meet." },
           {
             type: "form",
             title: "Listing draft",
@@ -225,8 +211,7 @@ export const SCENARIOS = {
         choices: [{ label: "Submit for review", next: "listed" }],
       },
       listed: {
-        city: "inspection",
-        neo: [{ type: "status", state: "completed", text: "Submitted. You'll see enquiries and inspection requests here." }],
+        neo: [{ type: "status", state: "completed", text: "Submitted. Enquiries will come here." }],
         done: true,
       },
     },
@@ -238,11 +223,10 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "discover",
         neo: [
           {
             type: "list",
-            text: "Tell me who should register and I'll prepare the form, payments and approvals.",
+            text: "Who should register?",
             button: "Choose a template",
             rows: [
               { label: "Football competition", description: "Teams, players, fees", goto: "competition" },
@@ -264,29 +248,27 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "Got it: {teams|32} teams, {players|18} players each, {budget|₦100,000} per team. Here's the registration I've prepared:" },
+          { type: "text", text: "A sample setup for {teams|32} teams, {players|18} players each, {budget|₦100,000} per team:" },
           {
             type: "builder",
             title: "Lagos Community Cup · registration",
             blocks: [
               { label: "Team information", detail: "Team name, colours, home ground, captain" },
-              { label: "Players × {players|18}", detail: "Repeatable: name, date of birth, position, photo" },
+              { label: "Players × {players|18}", detail: "Name, date of birth, position, photo" },
               { label: "Documents", detail: "Player ID and parent consent for under-18s" },
               { label: "Payment", detail: "{budget|₦100,000} per team, verified before approval" },
-              { label: "Approval", detail: "Organiser reviews each team before it is confirmed" },
-              { label: "Share link", detail: "One link for all {teams|32} teams, closes when full" },
+              { label: "Approval", detail: "You approve each team" },
+              { label: "Share link", detail: "One link, closes at {teams|32} teams" },
             ],
           },
         ],
-        user: "I want to organise a football competition for {teams|32} teams. Each team should register {players|18} players and pay {budget|₦100,000}.",
+        user: "A football competition: {teams|32} teams, {players|18} players each, {budget|₦100,000} per team.",
         choices: [{ label: "See a team register", next: "team" }],
       },
       team: {
-        city: "register",
         neo: [
-          { type: "text", text: "This is what a team manager sees after opening your link:" },
+          { type: "text", text: "What a team manager sees:" },
           {
             type: "form",
             title: "Surulere Strikers FC",
@@ -301,15 +283,13 @@ export const SCENARIOS = {
         choices: [{ label: "Pay the team fee (sample)", next: "verified", pay: true }],
       },
       verified: {
-        city: "payment",
         neo: [
           { type: "status", state: "completed", text: "Payment checked for Surulere Strikers FC." },
-          { type: "text", text: "Here's the organiser's view. One team is waiting for your approval." },
+          { type: "text", text: "One team needs your approval:" },
         ],
         choices: [{ label: "Approve the team", next: "dashboard" }],
       },
       dashboard: {
-        city: "approved",
         neo: [
           {
             type: "dashboard",
@@ -325,7 +305,7 @@ export const SCENARIOS = {
               { label: "Yaba Warriors", value: "Reminder scheduled" },
             ],
           },
-          { type: "status", state: "completed", text: "The captain got a confirmation. Teams with missing documents get a reminder." },
+          { type: "status", state: "completed", text: "The captain has been told." },
         ],
         done: true,
       },
@@ -338,9 +318,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "Here's a setup for {students|200} students paying {budget|₦150,000} in three instalments:" },
+          { type: "text", text: "A sample setup for {students|200} students, {budget|₦150,000} each in three instalments:" },
           {
             type: "builder",
             title: "Bright Minds Academy · admissions",
@@ -349,15 +328,14 @@ export const SCENARIOS = {
               { label: "Documents", detail: "Birth certificate, passport photo, last report card" },
               { label: "Tuition plan", detail: "3 instalments of ₦50,000: Jan, Apr, Sep" },
               { label: "Parent updates", detail: "Attendance, receipts and reminders on WhatsApp" },
-              { label: "Certificates", detail: "Issued when all fees and attendance are complete" },
+              { label: "Certificates", detail: "After fees and attendance are complete" },
             ],
           },
         ],
-        user: "I'm starting a training academy for {students|200} students. Each student will pay {budget|₦150,000} in three instalments.",
+        user: "{students|200} students, {budget|₦150,000} each in three instalments.",
         choices: [{ label: "Show the payment schedule", next: "schedule" }],
       },
       schedule: {
-        city: "payment",
         neo: [
           {
             type: "timeline",
@@ -372,7 +350,6 @@ export const SCENARIOS = {
         choices: [{ label: "Open the school dashboard", next: "dashboard" }],
       },
       dashboard: {
-        city: "approved",
         neo: [
           {
             type: "dashboard",
@@ -392,10 +369,9 @@ export const SCENARIOS = {
         choices: [{ label: "Remind parents who owe", next: "reminded" }],
       },
       reminded: {
-        city: "approved",
         neo: [
           { type: "text", text: "36 parents still owe the second instalment of ₦50,000, due 15 April." },
-          { type: "status", state: "completed", text: "Each parent got their balance and a payment link. Receipts go out as payments arrive." },
+          { type: "status", state: "completed", text: "Each parent got their balance and a payment link." },
         ],
         done: true,
       },
@@ -408,9 +384,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "A trip to {place|Zanzibar} for {people|40} people. Here's the traveller registration:" },
+          { type: "text", text: "A sample trip to {place|Zanzibar} for {people|40} people:" },
           {
             type: "builder",
             title: "{place|Zanzibar} Easter trip · travellers",
@@ -418,16 +393,15 @@ export const SCENARIOS = {
               { label: "Traveller details", detail: "Name as on passport, date of birth, emergency contact" },
               { label: "Documents", detail: "Passport data page and yellow fever card" },
               { label: "Instalments", detail: "Deposit now, two more before departure" },
-              { label: "Itinerary", detail: "Flights, hotel and day trips shared with every traveller" },
+              { label: "Itinerary", detail: "Flights, hotel and day trips" },
               { label: "Reminders", detail: "Payments due, documents missing, departure day" },
             ],
           },
         ],
-        user: "I'm organising a group trip to {place|Zanzibar} for {people|40} people. I want everyone to upload their documents and pay in instalments.",
+        user: "A trip to {place|Zanzibar} for {people|40} people, paid in instalments.",
         choices: [{ label: "Show the traveller list", next: "list" }],
       },
       list: {
-        city: "register",
         neo: [
           {
             type: "dashboard",
@@ -447,9 +421,8 @@ export const SCENARIOS = {
         choices: [{ label: "Who hasn't sent a passport?", next: "missing" }],
       },
       missing: {
-        city: "register",
         neo: [
-          { type: "text", text: "7 of the 31 travellers who have signed up haven't sent their passport data page yet:" },
+          { type: "text", text: "7 of 31 travellers haven't sent a passport page:" },
           {
             type: "dashboard",
             title: "No passport yet",
@@ -464,8 +437,7 @@ export const SCENARIOS = {
         choices: [{ label: "Remind all 7", next: "sent" }],
       },
       sent: {
-        city: "approved",
-        neo: [{ type: "status", state: "completed", text: "Reminder sent to 7 travellers. Each one sees only their own documents and payments." }],
+        neo: [{ type: "status", state: "completed", text: "Reminder sent to 7 travellers." }],
         done: true,
       },
     },
@@ -477,9 +449,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "What are you collecting for? I'll set up the request and track who has paid." },
+          { type: "text", text: "What are you collecting for?" },
         ],
         user: "I want to collect payments.",
         choices: [
@@ -489,7 +460,6 @@ export const SCENARIOS = {
         ],
       },
       request: {
-        city: "payment",
         neo: [
           {
             type: "form",
@@ -506,7 +476,6 @@ export const SCENARIOS = {
         choices: [{ label: "Show who has paid", next: "reminders" }],
       },
       reminders: {
-        city: "payment",
         neo: [
           {
             type: "dashboard",
@@ -527,8 +496,7 @@ export const SCENARIOS = {
         choices: [{ label: "Send polite reminders", next: "done" }],
       },
       done: {
-        city: "approved",
-        neo: [{ type: "status", state: "completed", text: "7 reminders scheduled. A payment counts only after Neo has checked it." }],
+        neo: [{ type: "status", state: "completed", text: "7 reminders scheduled." }],
         done: true,
       },
     },
@@ -540,9 +508,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "Here's the onboarding process I'd set up:" },
+          { type: "text", text: "A sample setup for new clients:" },
           {
             type: "builder",
             title: "New client onboarding",
@@ -554,11 +521,10 @@ export const SCENARIOS = {
             ],
           },
         ],
-        user: "I want every new client to complete an onboarding form, submit their documents and receive a confirmation after my team approves them.",
+        user: "New clients should fill a form and send documents for my team to approve.",
         choices: [{ label: "Review a submission", next: "review" }],
       },
       review: {
-        city: "register",
         neo: [
           {
             type: "form",
@@ -574,8 +540,7 @@ export const SCENARIOS = {
         choices: [{ label: "Approve client", next: "approved" }],
       },
       approved: {
-        city: "approved",
-        neo: [{ type: "status", state: "completed", text: "Approved. The client received a confirmation and your team has a new record." }],
+        neo: [{ type: "status", state: "completed", text: "Approved. The client has been told." }],
         done: true,
       },
     },
@@ -587,9 +552,8 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "assemble",
         neo: [
-          { type: "text", text: "Let's set up tickets. Which kinds do you need?" },
+          { type: "text", text: "What kind of tickets?" },
         ],
         user: "I want to sell tickets.",
         choices: [
@@ -599,7 +563,6 @@ export const SCENARIOS = {
         ],
       },
       tickets: {
-        city: "storefront",
         neo: [
           {
             type: "products",
@@ -612,9 +575,8 @@ export const SCENARIOS = {
         choices: [{ label: "Buy a Regular ticket (sample)", next: "ticket", pay: true }],
       },
       ticket: {
-        city: "payment",
         neo: [
-          { type: "status", state: "completed", text: "Payment checked. Ticket #HEC-2481 is in the guest's chat with a check-in code." },
+          { type: "status", state: "completed", text: "Paid. Ticket #HEC-2481 is in the guest's chat." },
           {
             type: "dashboard",
             title: "Afrobeats Live",
@@ -637,7 +599,6 @@ export const SCENARIOS = {
     start: "intro",
     steps: {
       intro: {
-        city: "delivery",
         neo: [
           { type: "text", text: "Here's your latest order:" },
           {
@@ -655,8 +616,7 @@ export const SCENARIOS = {
         choices: [{ label: "Notify me on arrival", next: "arrived" }],
       },
       arrived: {
-        city: "approved",
-        neo: [{ type: "status", state: "completed", text: "Delivered. You, the shop and the rider all got the same update." }],
+        neo: [{ type: "status", state: "completed", text: "Delivered. The shop has been told." }],
         done: true,
       },
     },
