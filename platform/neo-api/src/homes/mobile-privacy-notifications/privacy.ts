@@ -31,6 +31,15 @@ type PrivacyRequestRow = {
   updated_at: string; completed_at: string | null; confirmation_token: string | null;
 };
 
+export function homesContactVisible(input: {
+  owner?: boolean;
+  staff?: boolean;
+  introduced: boolean;
+  contactVisibleAfterIntroduction: boolean;
+}): boolean {
+  return input.owner === true || input.staff === true || (input.introduced && input.contactVisibleAfterIntroduction);
+}
+
 export async function readHomesPrivacySettings(
   db: AppDatabase,
   input: { tenantId: string; participantId: string },
@@ -57,18 +66,26 @@ export async function updateHomesPrivacySettings(
     now?: string;
   },
 ): Promise<HomesPrivacySettings> {
-  const now = input.now ?? new Date().toISOString();
-  const current = await readHomesPrivacySettings(db, input);
-  const exactLocationVisible = input.exactLocationVisible ?? current.exactLocationVisible;
-  const contactVisibleAfterIntroduction = input.contactVisibleAfterIntroduction ?? current.contactVisibleAfterIntroduction;
-  await db.execute(
-    `INSERT INTO homes_mobile_privacy_settings (tenant_id, participant_id, exact_location_visible, contact_visible_after_introduction, updated_at)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (tenant_id, participant_id) DO UPDATE SET exact_location_visible = EXCLUDED.exact_location_visible,
-       contact_visible_after_introduction = EXCLUDED.contact_visible_after_introduction, updated_at = EXCLUDED.updated_at`,
-    [input.tenantId, input.participantId, exactLocationVisible, contactVisibleAfterIntroduction, now],
-  );
-  return { exactLocationVisible, contactVisibleAfterIntroduction, updatedAt: now };
+  return await db.transaction(async (transaction) => {
+    // A disclosure and a privacy change serialize even before a settings row exists.
+    const participant = await transaction.queryOne(
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND erased_at IS NULL FOR NO KEY UPDATE",
+      [input.tenantId, input.participantId],
+    );
+    if (!participant) throw new Error("Homes participant is unavailable.");
+    const now = input.now ?? new Date().toISOString();
+    const current = await readHomesPrivacySettings(transaction, input);
+    const exactLocationVisible = input.exactLocationVisible ?? current.exactLocationVisible;
+    const contactVisibleAfterIntroduction = input.contactVisibleAfterIntroduction ?? current.contactVisibleAfterIntroduction;
+    await transaction.execute(
+      `INSERT INTO homes_mobile_privacy_settings (tenant_id, participant_id, exact_location_visible, contact_visible_after_introduction, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (tenant_id, participant_id) DO UPDATE SET exact_location_visible = EXCLUDED.exact_location_visible,
+         contact_visible_after_introduction = EXCLUDED.contact_visible_after_introduction, updated_at = EXCLUDED.updated_at`,
+      [input.tenantId, input.participantId, exactLocationVisible, contactVisibleAfterIntroduction, now],
+    );
+    return { exactLocationVisible, contactVisibleAfterIntroduction, updatedAt: now };
+  });
 }
 
 /**
@@ -108,7 +125,7 @@ export async function readHomesListingView(
   const introduced = await hasCompletedIntroduction(db, { tenantId: input.tenantId, listingId: listing.id, participantId: input.participantId });
   const ownerSettings = await readHomesPrivacySettings(db, { tenantId: input.tenantId, participantId: listing.owner_participant_id });
   const exactVisible = owner || staff || (introduced && ownerSettings.exactLocationVisible);
-  const contactVisible = owner || staff || (introduced && ownerSettings.contactVisibleAfterIntroduction);
+  const contactVisible = homesContactVisible({ owner, staff, introduced, contactVisibleAfterIntroduction: ownerSettings.contactVisibleAfterIntroduction });
   const contact = contactVisible
     ? await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [listing.owner_participant_id, input.tenantId])
     : undefined;
