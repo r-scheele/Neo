@@ -15,6 +15,11 @@ Part of #577. Builds on DESIGN-SPEC-0577 and programme base `94dac651`.
    removes queue telemetry, anonymises other linked evidence, and orders old
    lifecycle writers against erasure on the source row. It recognises Commerce
    `deleted:%` conversation and idempotency keys from the previous release.
+   The funnel report excludes these per-row anonymous records from journey
+   counts, completion, abandonment, recovery and release thresholds. It reports
+   anonymous stage totals separately and returns no erased trace or source ID.
+   Verify the same behavior after upgrading prior-release erased rows and after
+   running live erasure, with an unaffected completed journey as a control.
 3. Provider adapters classify their own returns and use the queue's retry and
    ambiguity rules. Queue, worker and provider health use separate bounded reads
    and a five-second cache. Existing maintenance prunes seven-day-old records.
