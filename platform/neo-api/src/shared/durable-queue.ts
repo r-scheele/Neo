@@ -1088,6 +1088,7 @@ async function closeDurableOutboxUnknown(
         || Boolean(row.privacy_erased_at) !== erased || row.status !== "reconciling") {
       throw new Error("Dispatch case is unavailable.");
     }
+    if (!revision) throw new Error("A preview revision is required.");
     if (revision !== sha256(canonicalJson({ erased, command: mapOutbox(row) }))) {
       throw new Error("Dispatch case changed. Preview it again before applying.");
     }

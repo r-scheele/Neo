@@ -910,6 +910,7 @@ test("registered evidence rejects every wrong receipt field and requires final p
     assert.equal(await recordDurableOutboxDispatchReference(db, { ...claim!, leaseOwner: "other-attempt" }, "other"), "refused");
     const closed = await resolveOutboxReconciliation(db, id, { outcome: "not_received", now: time, note: "Provider final lookup", actor, evidence: proof });
     assert.equal(closed.status, "dead_letter");
+    assert.equal(durableProviderOutcome(closed), "not_received");
     const logged = await db.queryOne<{ after_snapshot: string }>(
       "SELECT after_snapshot FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.reconciliation_not_received'", [id],
     );
@@ -1274,6 +1275,7 @@ test("operator closes unknown, late references are retained and promote reconcil
     const succeeded = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
     assert.equal(succeeded?.id, dependent);
     assert.equal(succeeded?.status, "completed");
+    assert.equal(durableProviderOutcome(succeeded!), "succeeded");
     const successClaim = original;
     result = "uncertain";
     const failedId = await enqueue("verified-failure");
@@ -1286,6 +1288,7 @@ test("operator closes unknown, late references are retained and promote reconcil
       outcome: "failed", actor, providerReference: "failure-receipt", evidence: failureProof, note: "Provider returned failure",
     });
     assert.equal(failed.status, "dead_letter");
+    assert.equal(durableProviderOutcome(failed), "failed");
     assert.equal(await recordDurableOutboxDispatchReference(db, failedClaim, "failure-late"), "conflict");
     assert.equal((await getOutboxCommand(db, failedId)).providerReference, "failure-receipt");
     assert.equal(await recordDurableOutboxDispatchReference(db, unknownClaim, "manual-late"), "conflict");
