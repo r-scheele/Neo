@@ -15,7 +15,7 @@
 | WhatsApp document intake and forwarding | Existing inbound documents are used for payment receipts and dispute evidence. #512 preserves those contracts. General forwarded content, its receipt and customer messaging belong to #513. That intake must use the shared inspection contract before a document reaches a reader. |
 | Homes and Commerce media, including inspection evidence | Homes listing and inspection media and Commerce product photos are media-specific paths with their own supported formats and authority. They do not read programme document storage. |
 | Extraction, model context and vault | No current caller extracts, forwards or passes collected files to a model. #516 and #519 must consume an authorised, digest-verified buffer at use. #104 governs how extracted data enters a model. |
-| Replay and cleanup | Operation replay returns metadata only and can never publish an uncleared stage. Cleanup removes private bytes and scan metadata. An opt-in operator batch handles older revisions through the same scoped object lock. Existing queue and worker ownership stays in place. |
+| Replay and cleanup | Operation replay returns metadata only and can never publish an uncleared stage. Cleanup removes private bytes and scan metadata. An opt-in rescan records results under the scoped object lock. A separate operator command can request copies. Existing queue and worker ownership stays in place. |
 
 ## Clearance and rollout
 
@@ -36,12 +36,16 @@ Retry transient results under the existing revision lock, up to three scan attem
 
 The earlier upload path already required the inspection adapter to return `accepted` before publication. It did not record that verdict. The programme decision is to recheck the stored bytes on the server. Earlier revisions wait in **Check pending** and cannot be downloaded until the same digest is verified and the scan is clean. Staff keep the actual review status, document ID and review sequence. A clean scan needs no applicant action.
 
-An infected or unsupported result, a missing object, or changed bytes show **New copy needed** with a short reason. For a current document in an undecided application, the system records a replacement request and reminder. The existing staff reopening and applicant correction flow controls when a replacement can be uploaded. Finally decided applications keep their decisions. Their downloads still require clearance.
+Applicants with a draft can upload a fresh copy while the earlier file is being checked. Once the new file clears, they can submit through the usual flow.
 
-The rescan batch is off by default and has a workspace and a size limit. Claims and retries are saved in PostgreSQL. A scanner outage leaves the file pending with delayed, bounded retries. The file stays closed after the retry limit. #643 owns scanner selection and qualification. A later infected result for a revision that already has recorded clearance is outside this transition. No owning issue for that lifecycle was identified.
+The operator configures the scanner, verifies storage, runs the bounded rescan, and reviews the result counts before requesting copies. Each command that processes revisions first checks a bounded sample of retained objects against their saved digests. The maintenance storage connection is read-only and never creates a bucket. Access, configuration and network failures stop work. A missing object stays unconfirmed until the separate copy command checks it again. A rescan against the correct storage can recover an earlier missing or changed result.
+
+The rescan records results and never requests copies or sends reminders. The copy command defaults to a dry run with counts by reason and needs an explicit apply action. It can create an event and reminder only for a current revision in an undecided application. Staff rejections and already decided applications are preserved. Reminder delivery rechecks the application decision. The existing reopening and correction flow gives submitted applicants access to the replacement form.
+
+The opt-in batch saves retry timing in PostgreSQL. Scanner unavailability stops the batch without spending attempts. Per-file failures are bounded. A scanner timeout stops its process group, first with SIGTERM and then SIGKILL after a short grace period. The timeout result is recorded after the hard kill is confirmed. #643 owns scanner selection and qualification. A later infected result for a revision already cleared is outside this transition. No owning issue for that lifecycle was identified.
 
 ## Build and acceptance
 
 1. Inventory review checks every row above against actual callers, including raw storage reads. Keep shared entry and durable queue ownership.
-2. PostgreSQL tests check pending and terminal denials, exact bytes, concurrent replay and rescan, revoked authority, approval denial for an unscanned accepted revision, and repeated cleanup.
-3. HTTP registration tests check visible reasons and post-submission replacement after a system scan refusal, using a synthetic scanner. WhatsApp Lab receipt scenarios belong to #513, since this branch has no general WhatsApp document intake to exercise.
+2. PostgreSQL tests check storage verification and recovery, exact bytes before and after scanning, outage and attempt limits, current-revision checks, approval denial for an unscanned accepted revision, and final application decisions.
+3. HTTP registration tests check optional draft replacement while pending and the separate request and correction flow for a submitted application. Synthetic executable tests check aborting stubborn scanners and their children. WhatsApp Lab receipt scenarios belong to #513, since this branch has no general WhatsApp document intake to exercise.
