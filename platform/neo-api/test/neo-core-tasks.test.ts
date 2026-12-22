@@ -1129,7 +1129,8 @@ test("a held erased success cannot satisfy a new prerequisite, readiness or comp
     const secondRunning = await change(db, secondRoot, { operation: "start" });
     const visibleRunning = await change(db, visibleChild, { operation: "start" });
     await change(db, visibleRunning, { operation: "complete", evidence: await fact(db, visibleChild.id, "completion") });
-    await fact(db, retainedEffect.id, "effect_unknown");
+    const effectRunning = await change(db, retainedEffect, { operation: "start" });
+    await change(db, effectRunning, { operation: "reconcile", evidence: await fact(db, retainedEffect.id, "effect_unknown") });
     assert.equal((await getNeoTask(db, owner, secondRoot.id)).hasUnresolvedEffect, true);
     const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
     const admin = await createUser(db, { phoneNumber: "+2348019600005", roles: ["ops_admin"] });
