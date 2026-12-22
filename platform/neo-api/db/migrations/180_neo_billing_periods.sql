@@ -170,20 +170,23 @@ CREATE TRIGGER neo_billing_subscription_projection BEFORE INSERT OR UPDATE ON ne
 FOR EACH ROW EXECUTE FUNCTION protect_neo_billing_subscription_projection();
 
 CREATE INDEX idx_neo_billing_review_period ON neo_billing_subscription_events ((state->>'periodId'))
-  WHERE kind = 'payment_review' AND state->>'blocksPayment' = 'true';
+  WHERE kind = 'payment_review' AND state->>'receivedPayment' = 'true';
 CREATE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_events ((state->>'reviewOperationId'))
   WHERE kind = 'payment_review_resolved';
 
-CREATE VIEW neo_open_billing_payment_reviews AS
+CREATE VIEW neo_billing_received_payment_reviews AS
 SELECT e.workspace_id, e.personal_owner_id, e.operation_key, e.state->>'periodId' AS period_id,
-       e.state->>'invoiceId' AS invoice_id
+       e.state->>'invoiceId' AS invoice_id, e.state->>'blocksPayment' = 'true' AS blocks_payment,
+       NOT EXISTS (
+         SELECT 1 FROM neo_billing_subscription_events r
+         WHERE r.kind = 'payment_review_resolved' AND r.state->>'reviewOperationId' = e.operation_key
+           AND (r.workspace_id, r.personal_owner_id) IS NOT DISTINCT FROM (e.workspace_id, e.personal_owner_id)
+       ) AS open
 FROM neo_billing_subscription_events e
-WHERE e.kind = 'payment_review' AND e.state->>'blocksPayment' = 'true'
-  AND NOT EXISTS (
-    SELECT 1 FROM neo_billing_subscription_events r
-    WHERE r.kind = 'payment_review_resolved' AND r.state->>'reviewOperationId' = e.operation_key
-      AND (r.workspace_id, r.personal_owner_id) IS NOT DISTINCT FROM (e.workspace_id, e.personal_owner_id)
-  );
+WHERE e.kind = 'payment_review' AND e.state->>'receivedPayment' = 'true';
+
+CREATE VIEW neo_open_billing_payment_reviews AS
+SELECT * FROM neo_billing_received_payment_reviews WHERE open AND blocks_payment;
 
 CREATE FUNCTION protect_neo_billing_period_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

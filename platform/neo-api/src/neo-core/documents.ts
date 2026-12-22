@@ -111,12 +111,14 @@ async function staffAccess(db: AppDatabase, actor: Actor, kind: NeoDocumentKind,
 async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: string): Promise<NeoDocumentLine[]> {
   const invoice = await db.queryOne<{
     amount: number; currency: string; starts: Date | string | null; ends: Date | string | null; plan: string; paid: boolean;
-    term: { count: number; unit: string } | null; review: boolean; rule: string | null; validUntil: Date | string | null;
+    term: { count: number; unit: string } | null; review: boolean; received: boolean; rule: string | null; validUntil: Date | string | null;
   }>(
     `SELECT i.amount_minor_units AS amount, i.currency, i.period_starts_at AS starts, i.period_ends_at AS ends,
        p.display_name AS plan, p.lifecycle_terms->'duration' AS term, i.start_rule AS rule, i.valid_until AS "validUntil", EXISTS (
-         SELECT 1 FROM neo_open_billing_payment_reviews r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
-       ) AS review, (EXISTS (
+         SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id AND r.open
+       ) AS review, EXISTS (
+         SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
+       ) AS received, (EXISTS (
          SELECT 1 FROM neo_billing_service_periods b WHERE b.workspace_id = i.workspace_id AND b.accepted_invoice_id = i.id
        ) OR EXISTS (
          SELECT 1 FROM neo_billing_invoice_receipts r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
@@ -138,7 +140,8 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
     lines.push(["Renewal after expiry", "After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."]);
   }
   if (invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
-  const status = invoice.paid ? "Paid" : invoice.review ? "Payment received. Service has not started. We’re reviewing it." : "Unpaid";
+  const status = invoice.paid ? "Paid" : invoice.review ? "Payment received. This invoice is under review."
+    : invoice.received ? "Payment received. Review closed for this invoice." : "Unpaid";
   return [...lines, ["Invoice amount", money(invoice.amount, invoice.currency)], ["Payment status at generation", status]];
 }
 

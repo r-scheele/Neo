@@ -257,7 +257,7 @@ test("lifecycle billing verifies full terms, renewal timing, pause, isolation, r
       { outcome: "reconcile", reason: "collection_outside_validity" });
     assert.equal((await billing.read(other)).payment, "received_under_review");
     assert.equal((await billing.checkFunding(other, "monitor")).allowed, false);
-    await assert.rejects(billing.preview(other, "replace-expired-reviewed-invoice", { kind: "renew" }), { code: "conflict" });
+    assert.equal((await billing.preview(other, "replace-expired-reviewed-invoice", { kind: "renew" })).effectiveAt, null);
     await erasePersonalServiceBilling(db, second.id, now.toISOString());
     assert.equal((await db.queryOne("SELECT task_ref FROM neo_billing_service_periods WHERE id = $1", [oneOff.periodId]))?.task_ref, null);
   } finally {
@@ -289,6 +289,7 @@ test("review regressions keep every verified charge traceable, and isolate payme
     for (const [id, amount, plan] of [
       ["weekly", 123, terms],
       ["trial", 0, { ...terms, kind: "trial", renewal: "none", duration: { unit: "day", count: 1 } }],
+      ["long-grace", 123, { ...terms, kind: "prepaid", graceHours: 96, duration: { unit: "day", count: 1 } }],
     ] as const) {
       await db.execute(
         `INSERT INTO neo_billing_plan_versions (id,plan_key,version,display_name,limits,amount_minor_units,currency,lifecycle_terms)
@@ -339,6 +340,17 @@ test("review regressions keep every verified charge traceable, and isolate payme
     const order = await confirm(team, "purchase", { kind: "buy", planId: "weekly" });
     await assert.rejects(billing.read({ ...team, actorUserId: nonManager.id }), { code: "unavailable" });
 
+    assert.deepEqual(await submit(order.invoiceId!, "wrong-account-only", { account: "elsewhere" }),
+      { outcome: "reconcile", reason: "payment_binding_mismatch" });
+    assert.equal((await billing.read(team)).payment, "pending");
+    assert.equal(await db.queryOne("SELECT 1 FROM neo_open_billing_payment_reviews WHERE invoice_id = $1", [order.invoiceId]), undefined);
+    evidence.set("workspace-environment", {
+      ...binding, environment: "local", workspaceId: workspace.id, personalOwnerId: null, invoiceId: order.invoiceId!,
+      chargeId: "workspace-environment", amountMinorUnits: 123, currency: "NGN", collectedAt: now.toISOString(),
+    });
+    assert.deepEqual(await createNeoServiceBilling(peer, { ...options, paymentBinding: { ...binding, environment: "local" } })
+      .applyVerifiedServicePeriod("workspace-environment"), { outcome: "reconcile", reason: "environment_mismatch" });
+
     // F3/F6: every otherwise valid receipt below differs in one binding or money field.
     const refusals = [
       ["amount", { amountMinorUnits: 124 }, "amount_mismatch"],
@@ -361,6 +373,24 @@ test("review regressions keep every verified charge traceable, and isolate payme
       assert.equal(review?.reference, ref);
     }
     await assert.rejects(billing.preview(team, "duplicate-during-review", { kind: "buy", planId: "weekly" }), { code: "conflict" });
+    const invoiceSource = { kind: "invoice", invoiceId: order.invoiceId! } as const;
+    const underReviewDoc = await generateNeoDocument(db, team, { source: invoiceSource, operationKey: "reviewed-invoice" });
+    assert.match((await db.queryOne<{ html: string }>("SELECT html FROM neo_generated_document_versions WHERE id = $1", [underReviewDoc.versionId]))!.html,
+      /Payment received\. This invoice is under review\./);
+    await db.execute(
+      `INSERT INTO neo_billing_subscription_events
+       (workspace_id,operation_key,kind,command_digest,plan_version_id,state,recorded_at)
+       SELECT e.workspace_id, 'resolve-' || e.operation_key, 'payment_review_resolved', e.command_digest,
+         e.plan_version_id, jsonb_build_object('reviewOperationId', e.operation_key), $2
+       FROM neo_billing_subscription_events e JOIN neo_open_billing_payment_reviews r ON r.operation_key = e.operation_key
+         AND r.workspace_id = e.workspace_id WHERE r.invoice_id = $1 AND e.kind = 'payment_review'`,
+      [order.invoiceId, now],
+    );
+    assert.equal((await billing.read(team)).payment, "received_review_closed");
+    assert.equal((await billing.preview(team, "replacement-after-resolution", { kind: "buy", planId: "weekly" })).planId, "weekly");
+    const resolvedDoc = await generateNeoDocument(db, team, { source: invoiceSource, operationKey: "resolved-invoice", regenerateFrom: 1 });
+    assert.match((await db.queryOne<{ html: string }>("SELECT html FROM neo_generated_document_versions WHERE id = $1", [resolvedDoc.versionId]))!.html,
+      /Payment received\. Review closed for this invoice\./);
     assert.equal((await submit(order.invoiceId!, "team-charge", {
       collectedAt: new Date(now.getTime() - 5_000).toISOString(),
     })).outcome, "activated");
@@ -369,7 +399,7 @@ test("review regressions keep every verified charge traceable, and isolate payme
     assert.deepEqual(await submit(order.invoiceId!, "extra-charge"), { outcome: "reconcile", reason: "charge_already_allocated" });
     assert.equal((await billing.read(team)).access, "active");
     assert.equal((await createNeoWorkspaceBilling(db, { clock: options.clock }).readStatement(workspace.id, teamUser.id))?.invoice?.paid, true);
-    const doc = await generateNeoDocument(db, team, { source: { kind: "invoice", invoiceId: order.invoiceId! }, operationKey: "paid-invoice" });
+    const doc = await generateNeoDocument(db, team, { source: invoiceSource, operationKey: "paid-invoice", regenerateFrom: 2 });
     const html = await db.queryOne<{ html: string }>("SELECT html FROM neo_generated_document_versions WHERE id = $1", [doc.versionId]);
     assert.match(html!.html, /<dt>Payment status at generation<\/dt><dd>Paid<\/dd>/);
     const renewal = await billing.confirm(team, next);
@@ -391,9 +421,12 @@ test("review regressions keep every verified charge traceable, and isolate payme
     assert.deepEqual(await deliverPrepaidBillingReminder(db, payload, now,
       async () => ({ userId: teamUser.id, binding: "changed-route" }), async () => assert.fail("New bindings require a new consent check")),
     { outcome: "suppressed" });
+    await assert.rejects(db.transaction((tx) => deliverPrepaidBillingReminder(tx, payload, now, recipient,
+      async () => assert.fail("A nested transaction must not dispatch"))), /requires a committed transaction/);
     assert.deepEqual(await deliverPrepaidBillingReminder(db, payload, now, recipient, async (_target, _key, timeoutMs) => {
       assert.equal(timeoutMs, 10_000);
       return await peer!.transaction(async (tx) => {
+        assert.ok(await tx.queryOne("SELECT 1 FROM neo_billing_subscription_events WHERE kind = 'renewal_reminder_dispatch' AND state->>'periodId' = $1", [payload.periodId]));
         await tx.execute("SET LOCAL lock_timeout = '500ms'");
         await tx.execute("UPDATE users SET updated_at = updated_at WHERE id = $1", [teamUser.id]);
         return "mock-sent";
@@ -439,9 +472,9 @@ test("review regressions keep every verified charge traceable, and isolate payme
     // A paid renewal already past its entire quoted window starts now for a full term.
     const delayed = await confirm(other, "delayed-renewal", { kind: "renew" });
     const collection = now.toISOString();
-    now = at(25);
+    now = at(23);
     assert.deepEqual(await submit(delayed.invoiceId!, "delayed-funding", { collectedAt: collection }),
-      { outcome: "activated", periodId: delayed.periodId, startsAt: now.toISOString(), endsAt: at(32).toISOString() });
+      { outcome: "activated", periodId: delayed.periodId, startsAt: now.toISOString(), endsAt: at(30).toISOString() });
 
     // Pause the predecessor without revoking the pending invoice to isolate the predecessor fence.
     const pendingRenewal = await confirm(other, "isolated-renewal", { kind: "renew" });
@@ -476,6 +509,111 @@ test("review regressions keep every verified charge traceable, and isolate payme
       });
       assert.deepEqual(await racingPayment, { outcome: "reconcile", reason: "fenced" });
     }
+
+    for (const kind of ["pause", "cancel"] as const) {
+      const owner = await person();
+      const initial = await confirm(owner, "purchase", { kind: "buy", planId: "weekly" });
+      assert.equal((await submit(initial.invoiceId!, `G1-${kind}-start`)).outcome, "activated");
+      const stale = await billing.preview(owner, "upgrade-before-stop", { kind: "upgrade", planId: "weekly" });
+      await confirm(owner, "stop-at-end", { kind, when: "period_end" });
+      const denied = /Your current service is scheduled to stop/;
+      await assert.rejects(billing.confirm(owner, stale), denied);
+      await assert.rejects(billing.preview(owner, "upgrade-after-stop", { kind: "upgrade", planId: "weekly" }), denied);
+      assert.equal(await db.queryOne(
+        "SELECT 1 FROM neo_billing_service_periods WHERE predecessor_id = $1 AND purpose = 'upgrade'", [initial.periodId],
+      ), undefined);
+    }
+
+    for (const action of [{ kind: "renew" }, { kind: "downgrade", planId: "weekly" }, { kind: "upgrade", planId: "weekly" }] as const) {
+      const owner = await person();
+      const initial = await confirm(owner, "purchase", { kind: "buy", planId: "weekly" });
+      assert.equal((await submit(initial.invoiceId!, `G4-${action.kind}-start`)).outcome, "activated");
+      const upgrade = await confirm(owner, "unpaid-upgrade", { kind: "upgrade", planId: "weekly" });
+      const replacement = await confirm(owner, "replacement", action);
+      assert.ok(replacement.invoiceId);
+      assert.deepEqual(await submit(upgrade.invoiceId!, `G4-${action.kind}-old-charge`), { outcome: "reconcile", reason: "fenced" });
+    }
+
+    const lateOwner = await person();
+    const lateOrder = await confirm(lateOwner, "late-order", { kind: "buy", planId: "weekly" });
+    now = at(53);
+    assert.deepEqual(await submit(lateOrder.invoiceId!, "checkout-end", { collectedAt: now.toISOString() }),
+      { outcome: "reconcile", reason: "collection_outside_validity" });
+    evidence.set("checkout-end", { ...evidence.get("checkout-end")!, collectedAt: new Date(now.getTime() - 1).toISOString() });
+    assert.deepEqual(await worker.applyVerifiedServicePeriod("checkout-end"), { outcome: "reconcile", reason: "collection_outside_validity" });
+    assert.equal((await billing.read(lateOwner)).paymentInvoiceId, lateOrder.invoiceId);
+    assert.equal((await billing.read(lateOwner)).canWithdrawPayment, true);
+    // The expired order doesn't prevent even the same plan from being quoted again.
+    assert.equal((await billing.preview(lateOwner, "after-expiry", { kind: "buy", planId: "weekly" })).planId, "weekly");
+    await confirm(lateOwner, "withdraw-expired", { kind: "withdraw", invoiceId: lateOrder.invoiceId! });
+    const newOrder = await confirm(lateOwner, "new-order", { kind: "buy", planId: "weekly" });
+    assert.equal((await submit(newOrder.invoiceId!, "new-charge-after-late")).outcome, "activated");
+    const live = await billing.read(lateOwner);
+    assert.equal(live.access, "active");
+    assert.equal(live.paymentInvoiceId, lateOrder.invoiceId);
+    assert.equal(live.paymentMessage, "Payment received. This invoice is under review.");
+
+    const withdrawnOwner = await person();
+    const withdrawn = await confirm(withdrawnOwner, "first-order", { kind: "buy", planId: "weekly" });
+    await confirm(withdrawnOwner, "withdraw-before-validity", { kind: "withdraw", invoiceId: withdrawn.invoiceId! });
+    assert.deepEqual(await submit(withdrawn.invoiceId!, "paid-withdrawn-order"), { outcome: "reconcile", reason: "fenced" });
+    assert.ok((await confirm(withdrawnOwner, "another-order", { kind: "buy", planId: "weekly" })).invoiceId);
+
+    const supersededOwner = await person();
+    const active = await confirm(supersededOwner, "purchase", { kind: "buy", planId: "weekly" });
+    assert.equal((await submit(active.invoiceId!, "before-superseded-renewal")).outcome, "activated");
+    const superseded = await confirm(supersededOwner, "first-renewal", { kind: "renew" });
+    await confirm(supersededOwner, "replacement-renewal", { kind: "downgrade", planId: "weekly" });
+    assert.deepEqual(await submit(superseded.invoiceId!, "paid-superseded-renewal"), { outcome: "reconcile", reason: "fenced" });
+    assert.equal((await billing.read(supersededOwner)).paymentInvoiceId, superseded.invoiceId);
+    assert.ok((await confirm(supersededOwner, "later-renewal", { kind: "downgrade", planId: "weekly" })).invoiceId);
+
+    const noBindingOwner = await person();
+    const noBindingOrder = await confirm(noBindingOwner, "unconfigured", { kind: "buy", planId: "weekly" });
+    const noBindingEvidence = (await db.queryOne<{ personal_owner_id: string }>(
+      "SELECT personal_owner_id FROM neo_billing_invoices WHERE id = $1", [noBindingOrder.invoiceId],
+    ))!;
+    evidence.set("no-sandbox-binding", { ...binding, invoiceId: noBindingOrder.invoiceId!, workspaceId: null,
+      personalOwnerId: noBindingEvidence.personal_owner_id, chargeId: "no-sandbox-binding", amountMinorUnits: 123, currency: "NGN", collectedAt: now.toISOString() });
+    const withoutBinding = createNeoServiceBilling(db, { ...options, paymentBinding: undefined });
+    assert.deepEqual(await withoutBinding.applyVerifiedServicePeriod("no-sandbox-binding"), { outcome: "reconcile", reason: "payment_binding_unconfigured" });
+    assert.equal((await billing.read(noBindingOwner)).payment, "received_under_review");
+
+    const longGraceOwner = await person();
+    const shortTerm = await confirm(longGraceOwner, "short-term", { kind: "buy", planId: "long-grace" });
+    assert.equal((await submit(shortTerm.invoiceId!, "short-term-paid")).outcome, "activated");
+    now = at(56);
+    const graceOffer = await billing.preview(longGraceOwner, "new-term-in-grace", { kind: "renew" });
+    assert.equal(graceOffer.effectiveAt, null);
+    const graceOrder = await billing.confirm(longGraceOwner, graceOffer);
+    assert.deepEqual(await db.queryOne("SELECT start_rule, period_starts_at, period_ends_at FROM neo_billing_invoices WHERE id = $1", [graceOrder.invoiceId]),
+      { start_rule: "activation", period_starts_at: null, period_ends_at: null });
+
+    const skewOwner = await person();
+    const paid = await confirm(skewOwner, "paid", { kind: "buy", planId: "weekly" });
+    assert.equal((await submit(paid.invoiceId!, "paid-before-skew")).outcome, "activated");
+    const skewRenewal = await confirm(skewOwner, "skew-renewal", { kind: "renew" });
+    const skewOwnerId = (await db.queryOne<{ personal_owner_id: string }>(
+      "SELECT personal_owner_id FROM neo_billing_invoices WHERE id = $1", [skewRenewal.invoiceId],
+    ))!.personal_owner_id;
+    const nextBoundary = at(63);
+    now = new Date(nextBoundary.getTime() - 2_000);
+    evidence.set("skew-at-boundary", { ...binding, invoiceId: skewRenewal.invoiceId!, workspaceId: null,
+      personalOwnerId: skewOwnerId, chargeId: "skew-at-boundary", amountMinorUnits: 123, currency: "NGN",
+      collectedAt: new Date(nextBoundary.getTime() + 2_000).toISOString() });
+    await db.transaction(async (tx) => {
+      assert.deepEqual(await createNeoServiceBilling(tx, options).applyVerifiedServicePeriod("skew-at-boundary"), {
+        outcome: "activated", periodId: skewRenewal.periodId, startsAt: nextBoundary.toISOString(), endsAt: at(70).toISOString(),
+      });
+      const providerScope = JSON.stringify([binding.environment, binding.provider, binding.account]);
+      assert.equal(await peer!.transaction(async (probe) => (await probe.queryOne<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired",
+        [JSON.stringify(["neo-billing-charge", providerScope, "skew-at-boundary"])],
+      ))!.acquired), false);
+    });
+    await erasePersonalServiceBilling(db, skewOwner.userId, now.toISOString());
+    assert.ok(await db.queryOne("SELECT 1 FROM neo_billing_subscription_events WHERE kind = 'paid_period_stopped' AND state->>'periodId' = $1",
+      [skewRenewal.periodId]));
   } finally {
     await peer?.close();
     await db.close();
