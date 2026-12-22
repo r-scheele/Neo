@@ -95,19 +95,51 @@ const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|d
 const clauseJoin = /\b(?:but|and|abeg|please|pls)\b/i;
 const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "i");
 
-const suspendedSpending = new RegExp(String.raw`\b(?:think|believe|expect|suppose|reckon|can|could|will|fit|cannot|${spending})\s*$`, "i");
-const spendingContinuation = new RegExp(String.raw`^\s*(?:(?:(?:i|we)\s+)?(?:can|could|will|fit|cannot)\s+)?${spending}\b|^\s*(?:more than|less than|above|over|beyond|under|below|at least|at most)\b`, "i");
+const belief = String.raw`(?:think|believe|expect|suppose|reckon)`;
+const spendingStatement = String.raw`(?:(?:(?:i|we)\s+)?(?:can(?:not|['’]?t)?|could(?:n['’]?t)?|will|won['’]?t|fit)\s+)?${spending}`;
+const suspendedSpending = new RegExp(String.raw`\b(?:${belief}(?:\s+that)?|can|could|will|fit|cannot|${spending})\s*$`, "i");
+const spendingContinuation = new RegExp(String.raw`^\s*(?:that\s+)?${spendingStatement}\b|^\s*(?:more than|less than|above|over|beyond|under|below|at least|at most)\b`, "i");
+const standaloneSpending = new RegExp(String.raw`^\s*(?:(?:(?:i|we)\s+)?(?:do not|don['’]?t)\s+${belief}\s+(?:that\s+)?)?${spendingStatement}\s*$`, "i");
+
+const rangeJoin = /^(?:[-–—]|to|reach)$/i;
+
+function standalonePriceClause(text: string): boolean {
+  const [first, second, extra] = localMoneyTokens(text);
+  if (!first || extra) return false;
+  const last = second ?? first;
+  if (text.slice(last.index + last[0].length).trim()) return false;
+  const opening = text.slice(0, first.index);
+  const lead = moneyLead.exec(opening);
+  const subject = lead ? opening.slice(0, lead.index) : opening;
+  const explicitLead = !!lead && (/^\s*(?:(?:(?:my|our|the)\s+)?(?:budget|limit|price)(?:\s+(?:is|na))?\s+)?(?:(?:no|not|nothing|never)\s+)?$/i.test(subject)
+    || standaloneSpending.test(subject));
+  if (!second) return explicitLead;
+  const gap = text.slice(first.index + first[0].length, second.index).trim();
+  if (rangeJoin.test(gap)) return explicitLead || !opening.trim();
+  if (/^and$/i.test(gap) && /^\s*(?:between|btwn?|within)\s*$/i.test(opening)) return true;
+  const secondLead = moneyLead.exec(gap);
+  return explicitLead && !!secondLead && /^(?:and|but|,)?\s*$/i.test(gap.slice(0, secondLead.index));
+}
 
 function searchMoneyScope(value: string): string {
   const blank = (start: number, end: number) => {
     value = value.slice(0, start) + " ".repeat(end - start) + value.slice(end);
   };
-  // Balanced parentheses are side context. Keep offsets for the original price span.
+  // A standalone price can be a separate clause. Side context inside a spending clause cannot add a bound.
   let opening = 0, depth = 0;
   for (const mark of value.matchAll(/[()]/g)) {
     if (mark[0] === "(") {
       if (depth++ === 0) opening = mark.index;
-    } else if (depth && --depth === 0) blank(opening, mark.index + 1);
+    } else if (depth && --depth === 0) {
+      const continues = suspendedSpending.test(value.slice(0, opening));
+      const after = value.slice(mark.index + 1);
+      if ((continues && spendingContinuation.test(after)) || !standalonePriceClause(value.slice(opening + 1, mark.index))) {
+        blank(opening, mark.index + 1);
+      } else {
+        const boundary = continues ? " " : ";";
+        value = value.slice(0, opening) + boundary + value.slice(opening + 1, mark.index) + boundary + after;
+      }
+    }
   }
   if (depth) blank(opening, value.length);
 
@@ -168,7 +200,7 @@ function readLead(before: string, after = "", search = false) {
     } else qualifier = "unclear";
   } else if (over) {
     const willing = new RegExp(String.raw`\b(?:can|could|will|fit|mind|(?:ready|willing|able|want|like|love|happy|prepared) to)\s+${spending}\b`, "i");
-    qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || /\bif\b/i.test(clause) || /^\s*(?:is|na|be|are)\b/i.test(after)
+    qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || (search ? /\b(?:if|whether)\b/i : /\bif\b/i).test(clause) || /^\s*(?:is|na|be|are)\b/i.test(after)
       || (spendingVerb.test(clause) && !willing.test(clause)) ? "unclear" : "floor";
   }
   if (qualifier === "floor" && amountUncertainty.test(clause)) qualifier = "unclear";
@@ -214,7 +246,7 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
     if (/\w-$/.test(text.slice(Math.max(0, first.at - 2), first.at))) continue;
     const gap = next ? text.slice(first.end, next.at).trim() : "";
     const between = /\b(?:between|btwn?|within)(?:\s+(?:like|about|around|approximately))?\s*$/i.exec(text.slice(Math.max(0, first.at - 34), first.at));
-    const ranged = next && (/^(?:[-–—]|to|reach)$/i.test(gap) ||
+    const ranged = next && (rangeJoin.test(gap) ||
       (/^and$/i.test(gap) && (between || (first.explicit && next.explicit && (first.qualifier === "approximate" || (search && !first.lead))))));
     if (ranged && (first.evidence || next.evidence || (first.grouped && next.grouped))) {
       values.push({ ...first, start: between ? first.at - between[0].length : first.start, end: next.end, range: true,

@@ -396,6 +396,7 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     await publishProduct(db, product.id);
   }
   const cheap = ["Canvas Shoes 18k", "Canvas Shoes 8k"], dear = ["Canvas Shoes 30k", "Canvas Shoes 65k"];
+  const unfiltered = ["Canvas Shoes 18k", "Canvas Shoes 30k", "Canvas Shoes 8k"];
   for (const [index, [body, expected]] of ([
     ["shoes, i am not ready to spend more than 20k", cheap], ["shoes, i'm not going to pay more than 20k", cheap], ["shoes, i no go spend more than 20k", cheap],
     ["shoes, not willing to pay more than 20k", cheap], ["shoes, i won't be able to pay more than 20k", cheap], ["shoes, i dont plan to spend more than 20k", cheap],
@@ -406,11 +407,23 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["Shoes, I don’t think, given what I have and what I owe, I can pay more than 21k", cheap],
     ["Shoes, I don’t think (given what I have and what I owe) I can pay more than 21k", cheap],
     ["Shoes, I don’t think, with only 20k left, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think, with only 20k left, that I can pay more than 21k", cheap],
+    ["Shoes, I don’t think that, with only 20k left, I can pay more than 21k", cheap],
     ["Shoes, I don’t think (with only 20k left and debt (including rent)) I can pay more than 21k", cheap],
+    ["Shoes, I don’t think (under 10k is easy) that I can pay more than 21k", cheap],
     ["Shoes, I can pay, given I still have 20k set aside, more than 21k", dear],
     ["Shoes, I don’t think, given what I have and what I owe, but I can pay more than 21k", dear],
     ["Shoes, I can pay more than 21k", dear],
     ["Shoes, under twenty-one thousand naira", cheap],
+    ["Shoes (under 21k)", cheap],
+    ["Shoes (my budget is under 21k)", cheap],
+    ["Shoes (no more than 21k)", cheap],
+    ["Shoes (I can’t pay more than 21k)", cheap],
+    ["Shoes (above 21k)", dear],
+    ["Shoes (at least 21k and under 40k)", ["Canvas Shoes 30k"]],
+    ["Shoes (between twenty-one thousand naira and forty thousand naira)", ["Canvas Shoes 30k"]],
+    ["Shoes (with 20k left)", unfiltered],
+    ["Shoes, I am considering whether I can pay more than 21k", unfiltered],
     ["Shoes, at least 21k and under 40k", ["Canvas Shoes 30k"]],
   ] as const).entries()) {
     const id = `limit-${index}`;
