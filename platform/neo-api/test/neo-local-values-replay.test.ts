@@ -39,13 +39,13 @@ test("delayed Homes turns keep their source-local date and leave ambiguous dates
         event: { eventId: key, providerMessageId: key, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {}, occurredAt },
       });
     }
-    const listingDates = [["Friday", "2027-01-01"], ["tomorrow", "2027-01-01"], ["next Friday", null]] as const;
+    const listingDates = [["Friday", "2027-01-01"], ["tomorrow", "2027-01-01"], ["next Friday", null], ["next Friday", null]] as const;
     for (const [index, [phrase, expected]] of listingDates.entries()) {
       const listing = await turn(`Studio flat in Wuse, rent ₦2m annual, available from ${phrase}`, `+234801555012${index}`, `listing-replay-${index}`);
       assert.deepEqual(await db.queryOne("SELECT availability_date FROM homes_listings WHERE id = $1", [listing.listingId]), { availability_date: expected });
       if (!expected) {
         assert.match(listing.message.body ?? "", /2027-01-01 or 2027-01-08/);
-        await turn("2027-01-08", `+234801555012${index}`, `listing-clarification-${index}`);
+        await turn(index === 2 ? "08/01/2027" : "8th January", `+234801555012${index}`, `listing-clarification-${index}`);
         assert.deepEqual(await db.queryOne("SELECT availability_date FROM homes_listings WHERE id = $1", [listing.listingId]), { availability_date: "2027-01-08" });
       }
     }
@@ -64,7 +64,7 @@ test("delayed Homes turns keep their source-local date and leave ambiguous dates
     const phone = "+2348015550190";
     const started = await turn("I need a studio in Wuse", phone, "approx-start");
     const approximate = await turn("around 2.5m yearly", phone, "approx-budget");
-    assert.match(approximate.message.body ?? "", /what exact annual Naira limit.*₦2,500,000/i);
+    assert.match(approximate.message.body ?? "", /exact limit with its period.*2.5m yearly/i);
     const yes = await turn("yes", phone, "approx-yes");
     assert.match(yes.message.body ?? "", /what is your budget/i);
     assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units FROM homes_search_subscriptions WHERE id = $1", [started.listingId]), { max_rent_minor_units: null });

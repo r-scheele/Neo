@@ -10,12 +10,10 @@ export type NigerianPriceConstraint = {
 
 export function parseNigerianPriceConstraint(input: string): NigerianPriceConstraint | undefined {
   let first: NigerianPriceConstraint | undefined;
-  for (const amount of scanLocalValues(input).amounts) {
-    const { start, end, range, token, prefix, quantity, digits } = amount;
-    if (quantity || range?.quantity || (!prefix && !range)) continue;
+  for (const { start, end, range, token, prefix, declared } of scanLocalValues(input, "search").amounts) {
+    if (!prefix && !range) continue;
     const matchedText = input.slice(start, end);
-    const declaredCurrency = !!prefix && !/^i\s/i.test(prefix) && Number(digits.replaceAll(",", "")) >= (range ? 1000 : 100);
-    const parsed = parseLocalMoney(range ? `${token} to ${range.token}` : `${prefix} ${token}`, { declaredCurrency });
+    const parsed = parseLocalMoney(range ? `${token} to ${range.token}` : `${prefix} ${token}`, { declaredCurrency: declared || range?.declared });
     if (!parsed.ok) {
       if (range && parsed.reason !== "missing_unit") return undefined;
       continue;

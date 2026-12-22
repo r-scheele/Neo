@@ -16,7 +16,7 @@ export const nigeria = {
   currency: "NGN",
   currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|\s+naira$/gi,
   minorScale: 100n,
-  shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, million: 1_000_000n },
+  shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, mil: 1_000_000n, mill: 1_000_000n, million: 1_000_000n },
   dateOrder: "day-first",
   timeZone: "Africa/Lagos",
   phone: nigerianMobileRules,
@@ -60,42 +60,50 @@ function writtenGroup(input: string): string {
     ? String(hundreds * 100 + tensIndex * 10 + onesIndex) : input;
 }
 
-const amountToken = /(?<![\w.#])(?:₦\s*|NGN\s*|N\s*|#)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)/gi;
+const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|mill?|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)/gi;
+const months = "january february march april may june july august september october november december".split(" ");
+const monthYear = new RegExp(String.raw`\b(?:${months.join("|")})\s+\d{4}\b`, "gi");
 const dateToken = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
-const moneyPrefix = /^(?:(?<approx>around|about|like|approximately)|(?<floor>above|over|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?budget(?: (?:of|is|na))?|i (?:get|have)))\b\s*[:=–—-]?\s*/i;
-const moneyLead = new RegExp(moneyPrefix.source.slice(1) + "$", "i");
+const moneyPrefix = /^(?:(?<approx>around|about|like|approximately)|(?<field>rent|total(?: package)?|upfront)|(?<floor>above|over|more than|exceeding|(?:not|no) below|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>(?:not|nothing|no) (?:above|over|exceeding)|under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?(?:budget|price)(?: (?:of|is|na))?|i (?:get|have)))(?=\b|\d)\s*[:=–—-]?\s*/i;
+const moneyLead = new RegExp("(?<!\\w)" + moneyPrefix.source.slice(1).replace("(?=\\b|\\d)", "") + "$", "i");
 
-export function scanLocalValues(source: string) {
+export function scanLocalValues(source: string, mode?: "search" | "reply") {
   const mask = (text: string) => " ".repeat(text.length);
   const searchable = source.replace(/(?:https?:\/\/|www\.)\S+/gi, mask)
-    .replace(/\+?\d(?:[ .-]?\d){9,12}(?!\d)/g, text => isNigerianPhoneDigits(text.replace(/\D/g, "")) ? mask(text) : text);
+    .replace(/(?<!\d)(?:\+?234[ .-]?|0)(?:70|71|72|80|81|90|91)(?:[ .-]?\d){8}(?!\d)/g, mask);
   const dates = [...searchable.matchAll(dateToken)];
-  const text = searchable.replace(dateToken, mask).replace(/(\b(?:annual(?:ly)?|yearly|monthly)\s+from\s+)(?:19|20)\d{2}\b/gi, (_match, cue) => cue + "    ");
-  const amounts = [...text.matchAll(amountToken)].map(match => {
+  const text = searchable.replace(dateToken, mask).replace(monthYear, mask);
+  const amounts = [...text.matchAll(amountToken)].flatMap(match => {
     const token = match[0], start = match.index, end = start + token.length;
-    const lead = moneyLead.exec(text.slice(Math.max(0, start - 60), start));
+    const before = text.slice(Math.max(0, start - 60), start), after = text.slice(end);
+    const lead = moneyLead.exec(before);
+    if (!lead && /[\w.#]$/.test(before)) return [];
     const { labelled, multiplier, digits } = moneyParts(token, nigeria);
-    const period = /^(?:\s*\/\s*|\s+(?:(?:per|a)\s+)?)(month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i.exec(text.slice(end))?.[1];
-    return {
-      token, start, end, leadLength: lead?.[0].length ?? 0, prefix: lead?.[0].replace(/[:=–—-]\s*$/, "").trim(),
-      qualifier: lead?.groups?.approx ? "approximate" : lead?.groups?.floor ? "floor" : lead?.groups?.cap ? "cap" : "exact",
-      period: period ? /^month/i.test(period) ? "month" : "year" : undefined,
-      labelled, label: (token.match(/^(?:₦|NGN|N|#)|naira$/i)?.[0])?.toLowerCase(), suffixed: !!multiplier, grouped: digits.includes(","), digits,
-      quantity: !labelled && !multiplier && /^\s*-?\s*(?:beds?|bedrooms?|years?|months?|periods?|people|persons?|pieces?|yards?|inches|kg|phones?|kids)\b/i.test(text.slice(end)),
-    } as const;
+    if (isNigerianPhoneDigits(digits)) return [];
+    const period = /^(?:\s*\/\s*|\s+(?:(?:per|a)\s+)?)(month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i.exec(after)?.[1];
+    const grouped = digits.includes(","), size = Number(digits.replaceAll(",", ""));
+    const marked = labelled || !!multiplier || (!!period && size >= 1000);
+    const bound = !!lead && (/\b(?:rent|budget|price|total|upfront)\b/i.test(lead[0]) || (size >= 100 && (mode === "search" || !lead.groups?.floor) && !/^i\s/i.test(lead[0]) && (mode === "search" || /^\s*(?:[.,;!?/–—-]|$)/.test(after))));
+    const answer = mode === "reply" && (grouped || /^\s*(?:[-–—]\s*)?$/.test(text.slice(0, start))) && /^\s*[.!?]?\s*$/.test(after);
+    if (token.startsWith("#") && !bound && !answer && mode !== "search" && !!before.trim()) return [];
+    return [{ token, start, end, prefix: lead?.[0].replace(/[:=–—-]\s*$/, "").trim(),
+      leadLength: lead?.[0].length ?? 0, marked, evidence: marked || bound || answer, grouped,
+      declared: grouped || (size >= (mode === "search" ? 100 : 1000) && (bound || answer || !!period)),
+      qualifier: lead?.groups?.approx ? "approximate" : lead?.groups?.floor ? "floor" : lead?.groups?.cap ? "cap" : "exact" } as const];
   });
   const values = [];
   for (let i = 0; i < amounts.length; i++) {
     const first = amounts[i]!, next = amounts[i + 1];
+    if (/\w-$/.test(text.slice(Math.max(0, first.start - 2), first.start))) continue;
     const gap = next ? text.slice(first.end, next.start).trim() : "";
-    const between = /\bbetween\s*$/i.exec(text.slice(Math.max(0, first.start - 12), first.start));
-    const ranged = next && (/^(?:[-–—]|to|reach)$/i.test(gap) || (/^and$/i.test(gap) && (between || /naira$/i.test(next.token))));
+    const between = /\b(?:between|btwn?|within)\s*$/i.exec(text.slice(Math.max(0, first.start - 14), first.start));
+    const ranged = next && (/^(?:[-–—]|to|reach)$/i.test(gap) ||
+      (/^and$/i.test(gap) && (between || (mode === "search" && first.marked && next.marked && !first.prefix))));
     const start = between ? first.start - between[0].length : first.start - first.leadLength;
-    if (/(?<=\w)-$/.test(text.slice(Math.max(first.start - 2, 0), first.start))) continue;
-    if (ranged) {
+    if (ranged && (first.evidence || next.evidence || (first.grouped && next.grouped))) {
       values.push({ ...first, start, end: next.end, range: next, between: !!between });
       i++;
-    } else values.push({ ...first, start, range: undefined, between: false });
+    } else if (first.evidence) values.push({ ...first, start, range: undefined, between: false });
   }
   return { dates: dates.map(match => match[0]), amounts: values };
 }
@@ -235,6 +243,14 @@ export function parseLocalDate(
     if (numeric) {
       const [day, month] = market.dateOrder === "day-first" ? [numeric[1]!, numeric[3]!] : [numeric[3]!, numeric[1]!];
       date = `${numeric[4]}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+    } else {
+      const named = /^(\d{1,2})(?:st|nd|rd|th)? ([a-z]+)(?: (\d{4}))?$/.exec(base);
+      const month = months.indexOf(named?.[2] ?? "") + 1;
+      if (named && month) {
+        const day = `${String(month).padStart(2, "0")}-${named[1]!.padStart(2, "0")}`;
+        const year = named[3] ?? String(Number(today.slice(0, 4)) + Number(day < today.slice(5)));
+        date = `${year}-${day}`;
+      }
     }
   }
   const checked = new Date(`${date}T00:00:00Z`);

@@ -107,16 +107,17 @@ function extractHomesDemandCriteria(
 }
 
 function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnits: number } | string | undefined {
-  const candidates = scanLocalValues(clause).amounts.filter(amount => !amount.quantity &&
-    (amount.prefix || amount.between || amount.labelled || (amount.suffixed && /\b(?:rent|budget|upfront|total)\b/i.test(clause)) || (allowBareBudget && (amount.suffixed || Number(amount.digits.replaceAll(",", "")) >= 1000))) &&
-    (amount.label !== "#" || amount.prefix || (allowBareBudget && !clause.slice(0, amount.start).trim()) || /\b(?:rent|budget|upfront|total package)\s*[-:–—]?\s*$/i.test(clause.slice(0, amount.start))));
-  const first = candidates[0];
-  if (!first) return allowBareBudget && /^\s*\d+(?:\.\d+)?\s*$/.test(clause) ? "clarify" : undefined;
-  const parsed = parseLocalMoney(`${first.prefix ?? ""} ${first.token}`, { declaredCurrency: allowBareBudget && Number(first.digits.replaceAll(",", "")) >= 1000 });
-  if (first.range) return `Which is your exact limit, ${first.token} or ${first.range.token}?`;
+  const [first, ...others] = scanLocalValues(clause, allowBareBudget ? "reply" : undefined).amounts;
+  if (!first) return undefined;
+  if (first.range) {
+    const range = parseLocalMoney(`${first.token} to ${first.range.token}`, { declaredCurrency: first.declared || first.range.declared });
+    if (range.ok && range.value.qualifier === "range") return `Which is your exact limit, ${formatNaira(range.value.minimumMinorUnits)} or ${formatNaira(range.value.maximumMinorUnits)}?`;
+    return "clarify";
+  }
+  const parsed = parseLocalMoney(`${first.prefix ?? ""} ${first.token}`, { declaredCurrency: first.declared });
   if (!parsed.ok || parsed.value.qualifier === "range" || parsed.value.qualifier === "floor" || parsed.value.minorUnits === 0) return "clarify";
-  if (candidates.length > 1) return `Which is your exact limit, ${candidates.map(({ token }) => token).join(" or ")}?`;
-  if (parsed.value.qualifier === "approximate") return `What exact ${parseRentPeriod(clause) ?? ""} Naira limit should I use? You mentioned about ${formatNaira(parsed.value.minorUnits)}.`.replace("  ", " ");
+  if (others.length) return `Which is your exact limit, ${[first, ...others].map(({ token }) => token).join(" or ")}?`;
+  if (parsed.value.qualifier === "approximate") return `Please send the exact limit with its period or Total package, like: ${first.token} ${parseRentPeriod(clause) === "monthly" ? "monthly" : parseRentPeriod(clause) === "annual" ? "yearly" : "total package"}.`;
   return { minorUnits: parsed.value.minorUnits };
 }
 
@@ -128,7 +129,7 @@ function parseRentPeriod(value: string): "monthly" | "annual" | undefined {
 
 function formatNairaBudget(minorUnits: number): string {
   if (minorUnits % 100_000_000 === 0) return `₦${minorUnits / 100_000_000}m`;
-  if (minorUnits % 100_000 === 0) return `₦${minorUnits / 100_000}k`;
+  if (minorUnits < 100_000_000 && minorUnits % 100_000 === 0) return `₦${minorUnits / 100_000}k`;
   return formatNaira(minorUnits);
 }
 

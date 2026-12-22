@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseNigerianPriceConstraint } from "../src/commerce/commerce-language";
+import { scanLocalValues } from "../src/shared/local-values";
 import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
 
 // Baseline literals captured from programme/neo-core at 6f107a58.
@@ -66,7 +67,7 @@ const homes: Comparison[] = [
   ["monthly rent under 150k", [15000000, null, null, null, null]],
   ["annual rent ₦2,500,000.", [250000000, null, null, null, null]],
   ["annual rent ₦2,500,000, Wuse", [250000000, null, null, null, null]],
-  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "What exact annual Naira limit should I use? You mentioned about ₦2,500,000.", null], "Confirm approximate amount first"]],
+  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "Please send the exact limit with its period or Total package, like: ₦2.5m yearly.", null], "Confirm approximate amount first"]],
   ["Today I saw a flat in Wuse, I need one like it", [null, null, null, null, null]],
   ["today", [null, null, null, null, null], [[null, null, "2026-12-31", null, null], "Explicit move-in answer"]],
   ["tomorrow", [null, null, null, null, null], [[null, null, "2027-01-01", null, null], "Relative move-in answer"]],
@@ -165,21 +166,21 @@ test("round two review phrases preserve their full price, rent or date", () => {
   }
 });
 
-test("810 deterministic combinations keep a clear amount and ignore unlabelled small quantities", () => {
+test("2700 deterministic combinations keep a clear amount and ignore unlabelled small quantities", () => {
   const labels = ["₦", "NGN", "N", "#", ""];
-  const spellings = ["2m", "2 million", "2,000,000"];
+  const spellings = [["2m", 200000000], ["1.5 million", 150000000], ["3,200,000", 320000000], ["750k", 75000000], ["2.5mil", 250000000], ["650 thousand", 65000000]] as const;
   const separators = [" ", " - ", ": "];
   const periods = ["yearly", "annual rent"];
-  const neighbours = ["", ", call 07112345678", ", available from 2027-01-15", " for 2 people", " for 3 bedrooms"];
+  const neighbours = ["", ", call 07112345678", ", available from 2027-01-15", " for 2 people", " for 3 bedrooms", ", at least 2 bathrooms", ", near 3 parks", ", January 2027"];
   let checked = 0;
-  for (const label of labels) for (const spelling of spellings) for (const separator of separators)
+  for (const label of labels) for (const [spelling, expected] of spellings) for (const separator of separators)
     for (const period of periods) for (const nearby of neighbours) {
       const amount = label ? label + spelling : spelling + " naira";
       const budget = `budget${separator}${amount} ${period}`;
       const before = nearby.replace(/^(?:,\s*| for )/, "");
       for (const message of before ? [`${budget}${nearby}.`, `${before}, ${budget}.`] : [`${budget}.`]) {
         const capture = extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z", { allowBareBudget: true });
-        assert.equal(capture.criteria.maxRentMinorUnits, 200_000_000, message);
+        assert.equal(capture.criteria.maxRentMinorUnits, expected, message);
         assert.equal(capture.budgetNeedsClarification, undefined, message);
         assert.equal(parseNigerianPriceConstraint(`rice under 2${nearby}`), undefined, nearby);
         assert.equal(extractHomesFollowUpDemandCriteria(`budget 2 ${period}${nearby}`, "2026-12-31T22:30:00Z",
@@ -187,5 +188,56 @@ test("810 deterministic combinations keep a clear amount and ignore unlabelled s
         checked++;
       }
     }
-  assert.equal(checked, 810);
+  assert.equal(checked, 2700);
+});
+
+test("round three review messages have positive money evidence and preserve intentional ambiguity", () => {
+  const home = [
+    ["3 bedroom flat in Yaba, at least 2 bathrooms, budget 4m yearly", 400000000],
+    ["I have 2 children, need a flat in Yaba, budget 2m yearly, next month", 200000000],
+    ["not more than 30 minutes from Ikeja, budget 2m yearly", 200000000],
+    ["i work from 9 to 5, budget 2m yearly", 200000000],
+    ["3 bedroom flat in Yaba with at least 2 bathrooms", undefined],
+    ["2m yearly, February 2027", 200000000],
+    ["2m yearly, move in January 2027", 200000000],
+    ["2m yearly from January 2027", 200000000],
+    ["2mil yearly", 200000000], ["2 mil per year", 200000000],
+    ["2.5 mil a year", 250000000], ["budget 3 mil yearly", 300000000], ["budget3m yearly", 300000000],
+    ["08031234567 2m yearly", 200000000], ["2000000 08031234567 yearly", 200000000],
+    ["nothing above ₦2m yearly", 200000000], ["not above 2m yearly", 200000000],
+    ["rent not above ₦3m yearly", 300000000], ["not over 2m yearly", 200000000],
+    ["not exceeding 2m yearly", 200000000], ["not more than 2m yearly", 200000000],
+    ["no more than 2m yearly", 200000000],
+  ] as const;
+  const capture = (message: string) => extractHomesFollowUpDemandCriteria(message, "2026-12-20T12:00:00Z", { allowBareBudget: true });
+  for (const [message, amount] of home) {
+    const result = capture(message);
+    assert.equal(result.criteria.maxRentMinorUnits, amount, message);
+    assert.equal(result.budgetNeedsClarification, undefined, message);
+  }
+  for (const [message, low, high] of [
+    ["1.5-2m yearly", "₦1,500,000", "₦2,000,000"], ["1 to 2m yearly", "₦1,000,000", "₦2,000,000"],
+    ["500-600k yearly", "₦500,000", "₦600,000"], ["1.5m to 2m yearly", "₦1,500,000", "₦2,000,000"],
+  ]) {
+    const result = capture(message!);
+    assert.equal(result.criteria.maxRentMinorUnits, undefined, message);
+    assert.ok(String(result.budgetNeedsClarification).includes(`${low} or ${high}`), message);
+  }
+  for (const message of ["above 1m yearly", "not below 1m yearly", "no less than 1m yearly", "more than 1m yearly"]) {
+    assert.equal(capture(message).criteria.maxRentMinorUnits, undefined, message);
+    assert.equal(capture(message).budgetNeedsClarification, true, message);
+  }
+  assert.equal(capture("200000").criteria.unresolvedBudgetMinorUnits, 20000000);
+  assert.equal(capture("annual rent ₦3m and ₦4m total upfront").criteria.maxUpfrontMinorUnits, 400000000);
+  assert.equal(scanLocalValues("annual rent ₦3m and ₦4m total upfront").amounts.some(amount => amount.range), false);
+  for (const [message, min, max] of [
+    ["not above 20k", null, 20000], ["not more than 20k", null, 20000], ["no more than 20k", null, 20000],
+    ["above 20k", 20000, null], ["not less than 20k", 20000, null], ["more than 20k", 20000, null],
+    ["btw 5k and 10k", 5000, 10000], ["btwn 5k and 10k", 5000, 10000], ["within 15k and 20k", 15000, 20000],
+    ["5k and 10k perfume", 5000, 10000], ["shoes under20k", null, 20000], ["max20k bag", null, 20000],
+    ["budget20k phone", null, 20000], ["under 500 rice", null, 500], ["budget 72000-85000", 72000, 85000],
+  ] as const) {
+    const price = parseNigerianPriceConstraint(message);
+    assert.deepEqual([price?.minimumPriceNaira ?? null, price?.maximumPriceNaira ?? null], [min, max], message);
+  }
 });

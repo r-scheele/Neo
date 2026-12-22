@@ -1,4 +1,5 @@
-import { scanLocalValues, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
+import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
+import { scanLocalValues, parseLocalDate, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -179,9 +180,9 @@ export async function processHomesSupplyConversation(
     return result("homes_listing_details_saved", description.dateQuestion ? text(description.dateQuestion) : relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
   }
   if (captured) {
-    const availabilityDate = !listing.availabilityDate && input.event.messageType === "text" ? parseDate(body) : undefined;
-    if (availabilityDate) {
-      listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, availabilityDate, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+    const availabilityDate = !listing.availabilityDate && input.event.messageType === "text" ? parseLocalDate(body.replace(/\.$/, ""), { clock: () => new Date(input.event.occurredAt ?? now) }) : undefined;
+    if (availabilityDate?.ok) {
+      listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, availabilityDate: availabilityDate.value.date, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
       const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId });
       return result("homes_listing_details_saved", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
     }
@@ -526,12 +527,16 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
 }
 
 function parseListingAmount(value: string): number | undefined {
-  const [amount, extra] = scanLocalValues(value).amounts.filter(item => !item.quantity &&
-    (item.labelled || item.suffixed || Number(item.digits.replaceAll(",", "")) >= 1000));
+  const [amount, extra] = scanLocalValues(value, "reply").amounts;
   const other = amount?.range ?? extra;
-  if (amount && other) throw new Error(`Which listing amount do you mean, ${amount.token} or ${other.token}?`);
+  if (amount && other) {
+    const range = amount.range && parseLocalMoney(`${amount.token} to ${other.token}`, { declaredCurrency: amount.declared || other.declared });
+    const choices = range && range.ok && range.value.qualifier === "range"
+      ? [range.value.minimumMinorUnits, range.value.maximumMinorUnits].map(formatNaira) : [amount.token, other.token];
+    throw new Error(`Which listing amount do you mean, ${choices.join(" or ")}?`);
+  }
   if (!amount || amount.qualifier !== "exact") return undefined;
-  const parsed = parseLocalMoney(amount.token, { declaredCurrency: true });
+  const parsed = parseLocalMoney(amount.token, { declaredCurrency: amount.declared });
   return parsed.ok && parsed.value.qualifier === "exact" && parsed.value.minorUnits > 0
     ? parsed.value.minorUnits : undefined;
 }
