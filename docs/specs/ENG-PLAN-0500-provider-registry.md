@@ -4,33 +4,44 @@
 
 ## Build
 
-1. Add migration 176 for definitions, targets and revisions. Backfill distinct provider and target identities from migration 144 data. Keep draft generation and canonical digest on the target. Block revision update, delete and truncate with PostgreSQL triggers. Classify each new table and keep personal actor identifiers in the existing privacy-managed audit table.
-2. Validate strict JSON at every intake using the same manifest parser. Resolve exact qualified capability versions against trusted registrations. Check scope membership, policy, tariff, auth reference and both DNS families. Reuse Neo's canonical JSON serialization for digests.
-3. Add the staff-only JSON route under `/admin/provider-registry`. Reuse admin step-up, CSRF and the current role. Storage uses a transaction for draft updates, publication and redacted audit. Recheck actor authority at the write boundary. Require the expected generation and reviewed digest at publication.
-4. Read published candidates by runtime environment, region, currency and enabled versioned capability. Link existing connections using their workspace, provider and target keys. Dispatch and activation remain with #501.
+1. Migration 176 backfills platform provider identities and adds targets, revisions and the nullable connection foreign key. It copies no workspace account key. Provider keys and target provider, key and environment are immutable. Targets are unique by provider, environment and target key. Restrict deletes of referenced rows and block revision update, delete and truncate.
+2. The strict manifest parser uses the #499 contract directory through one injected resolver for qualified `{ id, version }` ([#736](https://github.com/r-scheele/Neo/pull/736), [#748](https://github.com/r-scheele/Neo/pull/748)). Production validation fails closed until the live directory is wired. A tool registry version is outside this contract. Test with an injected directory.
+3. Reuse the existing admin cookie, CSRF and publish step-up window. All operator reads and writes use server `APP_ENV`. Save and publish compare the expected generation, and publication also compares the reviewed redacted digest. Keep reason code, changed fields and prior ID in the revision. Audit publication by revision ID and keep staff identity in the platform audit log.
+4. Link connects and reauthorizations through a trusted server target ID matched to provider and workspace environment. Keep #164 scope, grants and callback rules. Discovery compares server runtime environment and reads the latest publication per target. Pin by revision ID. #501 owns runtime enforcement.
+
+## Manifest v1
+
+| Field | Bound and meaning |
+| --- | --- |
+| `schemaVersion`, `sourceVersion` | Fixed schema identifier and one to three numeric source version components, at most 24 characters. |
+| `providerKey`, `targetKey`, `environment` | Stable keys up to 128 characters and the deployment environment. A registry target key identifies shared configuration. |
+| `adapter` | Native with a reviewed versioned ID, declarative, or MCP. |
+| `regions`, `currencies` | Up to 32 known region and currency codes each. |
+| `auth` | None, bearer or OAuth2, with up to 32 scopes. A credential reference is `operator-secret/{environment}/{provider}/{target}/v{n}`, with matching segments and a one- to nine-digit positive version. Environment variable names and raw values are forbidden. |
+| `endpoints` | One to eight keyed HTTPS origins. Both DNS families must resolve only to public addresses. |
+| `operations` | One to 32 named operations with an exact capability reference, policy version, endpoint key, up to 32 declared scopes, explicit enablement and up to 16 literal field renames. |
+| `tariff`, `limits` | Unknown or a nonnegative integer minor-unit amount and supported currency. Rate and timeout are bounded integers from 1 to 60,000 requests per minute and milliseconds respectively. |
 
 ## Operator API
 
-Use the existing stepped-up admin cookie. All paths below are under `/admin/provider-registry`.
+Use the existing admin cookie under `/admin/provider-registry`. POST requests use JSON and include `csrfToken`. Change reasons are `configuration`, `correction`, `migration`, `compatibility` or `credential_rotation`.
 
 | Request | Result |
 | --- | --- |
-| `GET /` | Target IDs for this deployment and the session CSRF token. |
-| `POST /validate` | Checks `manifest` with `source` set to `direct`, `import` or `ai`. Returns the redacted result without saving it. |
-| `POST /draft` | Saves the validated manifest with its source, reason and expected generation. Use generation zero for a new target. |
-| `GET /{targetId}` | Current draft, published history and redacted audit. |
-| `POST /{targetId}/publish` | Requires the reviewed `expectedGeneration`, `expectedDigest` and reason. A stale request returns 409. |
-| `GET /{targetId}/export` | Redacted draft. Add `?revision={revisionId}` to export a published revision. Send the returned object as the next import's `manifest`. |
-
-POST requests use JSON and include the session token in `csrfToken`. Reasons are `configuration`, `correction`, `migration`, `compatibility` or `credential_rotation`. The response digest covers the redacted manifest. The generation binds the complete reviewed draft, including the credential reference.
+| `GET /` | Deployment target IDs and session CSRF token. |
+| `POST /validate` | Validates `manifest` from `direct`, `import` or `ai` without saving. |
+| `POST /draft` | Saves a validated manifest with source, reason and expected generation. New targets start at zero. |
+| `GET /{targetId}` | Draft, added or changed origins relative to the last publication, revisions and redacted audit. |
+| `POST /{targetId}/publish` | Takes the reviewed `expectedGeneration`, `expectedDigest` and reason. Stale requests return 409. |
+| `GET /{targetId}/export` | Redacted draft or historical revision selected by `?revision={revisionId}`. Returns the manifest object accepted by import. |
 
 ## Verification
 
-| Gate | Check |
+| Check | Test |
 | --- | --- |
-| Strict intake and egress | `test/provider-manifest.test.ts` exercises bad nested fields, invalid references and public, mixed and unavailable DNS results. |
-| Permissions and digest-bound publication | `test/provider-registry.test.ts` tests the web entry point, stale drafts, conflict, publication race and PostgreSQL immutability. |
-| Redaction and replay | Inspect the redacted export and reimport, check audit contents, and run the existing #164 connection suite for callback replay. |
-| Runtime and legacy mapping | Verify the migrated link, tenant denial, environment, region, currency and contract filters on PostgreSQL 17. |
+| Strict intake | `provider-manifest.test.ts` and `provider-registry.test.ts` cover inert JavaScript, SQL and shell fixtures through all three intakes, accepted renames, fields and public-only DNS. |
+| Publication | The registry test covers two declarative providers with one injected contract, independence from `registryVersion`, retirement by disabling operations, and pinned history. It checks competing publication, missing contracts, immutable identity, fresh step-up, origin changes and audit rollback on draft and publish. |
+| Legacy grants | The registry test covers a callback replay on a pre-176 connection, two workspaces on one target, wrong tenant, revoked grant and workspace deletion. |
+| Redaction and erasure | The registry test scans exports, persisted audit, logs and error output. It verifies staff erasure preserves reason and field diff. The #164 ratchet permits one exact-path `provider-registry.ts` join that projects stable IDs only. `docs/PROVIDER_CERTIFICATION.md` maps the test paths. |
 
-Run `npm run typecheck`, `npm run docs:check`, the focused tests with the dedicated `neo_test_500` database on port 5549, and `git diff --check`. Use synthetic fixtures and DNS results. Retain the forward-only migration if reverting code.
+Run `npm run typecheck`, `npm run docs:check`, and focused tests against `neo_test_500` on port 5549. Keep the forward-only migration and historical revisions if application code is rolled back.
