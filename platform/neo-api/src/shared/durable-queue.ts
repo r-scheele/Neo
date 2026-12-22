@@ -285,7 +285,11 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                AND earlier.ordering_sequence < command.ordering_sequence
                AND earlier.status NOT IN ('completed', 'cancelled')
                AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
-               AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
+               AND NOT (earlier.status = 'dead_letter' AND (
+                 earlier.reconciliation_status = 'failed' OR (
+                   earlier.command_type = ANY($9::text[])
+                   AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
+                 )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
            )
            ORDER BY command.priority, command.created_at, command.ordering_sequence
@@ -435,8 +439,10 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
 
 export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand, error: unknown, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   const durable = usesDurableOutboxDispatch(command);
-  if (durable && (durableOutboxDispatchStarted(command) || !(error instanceof DurableOutboxPreDispatchError))) {
-    const reference = error instanceof AmbiguousProviderError && isDispatchReference(error.providerReference)
+  const marked = durableOutboxDispatchStarted(command);
+  if (durable && (marked || !(error instanceof DurableOutboxPreDispatchError))) {
+    const reference = (!marked || dispatchMarker(command)?.attempt === command.leaseOwner)
+      && error instanceof AmbiguousProviderError && isDispatchReference(error.providerReference)
       ? error.providerReference : undefined;
     error = new AmbiguousProviderError("Provider outcome requires verification.", command.providerReference ?? reference, command.response);
   }

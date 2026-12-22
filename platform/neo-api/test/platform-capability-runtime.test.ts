@@ -1370,7 +1370,8 @@ test("reference persistence retries only the database and stops on a refused or 
         if (mode === "exhausted") assert.equal(writes, 3);
         assert.equal(verifies, 0);
         assert.equal(settled?.status, "reconciling");
-        assert.equal(settled?.providerReference, mode === "conflict" ? "prior" : undefined);
+        const expectedReference = mode === "conflict" ? "prior" : mode === "exhausted" ? "acknowledged" : undefined;
+        assert.equal(settled?.providerReference, expectedReference);
       }
     }
   } finally {
