@@ -12,7 +12,7 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl 
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { createPaystackPaymentProvider } from "../src/shared/payments";
-import { legacyProxyClientIp, proxyRanges, resolveClientIp } from "../src/shared/rate-limit";
+import { addressBucket, legacyProxyClientIp, proxyRanges, rateLimitDigest, resolveClientIp } from "../src/shared/rate-limit";
 import { createMetaWhatsAppProvider, createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 import { createWebhookBodyReader } from "../src/shared/webhook-body";
 
@@ -212,6 +212,67 @@ test("signed WhatsApp and Paystack receipts displace unfinished reads at each in
       }
     }
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 10);
+  } finally { await db.close(); }
+});
+
+test("signed callbacks reach the server with the default intake limits occupied by finite reader fixtures", async (t) => {
+  const db = openTestDatabase();
+  const paystackSecret = "sk_test_synthetic_default_intake";
+  try {
+    await runMigrations(db);
+    for (const configured of [false, true]) {
+      for (const budget of ["slots", "bytes"]) {
+        await t.test(`${budget}, ${configured ? "configured" : "unresolved"} proxy`, async (subtest) => {
+          const reader = createWebhookBodyReader();
+          const server = createAppServer({ db, webhookBodyReader: reader,
+            env: { ...env, APP_ENV: "production", TRUSTED_PROXY_CIDRS: configured ? env.TRUSTED_PROXY_CIDRS : undefined },
+            paymentProvider: createPaystackPaymentProvider({ secretKey: paystackSecret }),
+            observability: createObservability({ enabled: false }) });
+          const fixtures: IncomingMessage[] = [];
+          const results: Promise<number>[] = [];
+          try {
+            const origin = await listen(server);
+            const size = budget === "slots" ? 1 : 1024 * 1024;
+            for (let index = 0; index < (budget === "slots" ? 128 : 64); index++) {
+              const address = `192.0.2.${1 + Math.floor(index / 8)}`;
+              const key = configured ? rateLimitDigest(env.AUTH_SESSION_SECRET!, "webhook-body", addressBucket(address)) : undefined;
+              const stream = incoming(address);
+              fixtures.push(stream);
+              results.push(reader(stream, key, size + 1).then(() => 200, (error) => error.status));
+              stream.push(Buffer.alloc(size, 32));
+            }
+            await tick();
+
+            const tag = `default-intake-${configured}-${budget}`;
+            const whatsapp = whatsappCallback(`synthetic-wa-${tag}`);
+            const payment = JSON.stringify({ event: "charge.success", data: {
+              id: `synthetic-pay-${tag}`, reference: tag, status: "success", amount: 1000,
+              currency: "NGN", paid_at: fixedTime, metadata: { orderId: tag, orderNumber: tag },
+            } });
+            const forwarded = { "x-forwarded-for": "192.0.2.100" };
+            const sends = [
+              ["/webhooks/whatsapp", whatsapp.raw, { ...forwarded, "x-neo-whatsapp-signature": whatsapp.signature }],
+              ["/webhooks/paystack", payment, { ...forwarded, "x-paystack-signature": createHmac("sha512", paystackSecret).update(payment).digest("hex") }],
+            ] as const;
+            for (const [path, body, headers] of sends) {
+              const started = performance.now();
+              const reply = await post(origin, path, body, headers);
+              const elapsed = Math.round(performance.now() - started);
+              subtest.diagnostic(`${path} acknowledged in ${elapsed} ms`);
+              assert.equal(reply.status, 200, reply.body);
+              assert.ok(elapsed <= 2000);
+            }
+            assert.equal(await results[0], 503);
+          } finally {
+            for (const fixture of fixtures) fixture.destroy();
+            const settled = await Promise.all(results);
+            assert.ok(settled.every((status) => status === 408 || status === 503));
+            await close(server);
+          }
+        });
+      }
+    }
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 8);
   } finally { await db.close(); }
 });
 

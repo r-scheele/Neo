@@ -29,6 +29,8 @@ All enabled callback paths keep their existing authority and idempotency. A veri
 
 Keep GET WhatsApp setup verification under its own address limit. Identity browser returns and OAuth returns, including #283's future return, use their own state checks and throttling. Signed webhook treatment applies only to explicit callback POST routes.
 
+Aim to acknowledge signed WhatsApp and Paystack callbacks within two seconds while the intake limits are occupied. Check both configured and unresolved proxy modes with finite local fixtures. A sustained connection flood can displace a genuine body before signature verification. The application returns a 503 for displaced reads so the provider can retry. Protect the callback paths against larger floods at the network edge.
+
 ## B. Endpoint and actor limits
 
 - Add 10/minute per address and operation for creator and order claim and verify. Standardize on fixed route groups so order references and URL variants cannot mint buckets.
@@ -38,7 +40,7 @@ Keep GET WhatsApp setup verification under its own address limit. Identity brows
 
 ## Storage and failure
 
-Use the existing atomic PostgreSQL `rate_limit_buckets` upsert, shared across web and workers. Use the same existing `AUTH_SESSION_SECRET` on every replica and a namespace in the digest. Multi-process local runs also set a shared secret. Sweep expired rows in small indexed batches. Migration 179 adds two nullable quota decision flags to existing inbox events. No new table or dependency.
+Use the existing atomic PostgreSQL `rate_limit_buckets` upsert, shared across web and workers. Use the same existing `AUTH_SESSION_SECRET` on every replica and a namespace in the digest. Multi-process local runs also set a shared secret. Sweep expired rows in small indexed batches. Phase B migration 179 adds two nullable quota decision flags to existing inbox events. The sweep clears decisions 24 hours after completion. Retryable and manually replayable events keep their decisions until completion or erasure. Erasure clears the decisions and unlinks cooldown records. Cooldown aggregate and sequence keys use the opaque participant ID. No new table or dependency.
 
 | Group | If the counter is unavailable |
 | --- | --- |
