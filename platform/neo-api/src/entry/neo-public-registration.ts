@@ -413,12 +413,15 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
       const max = Math.min(item.maxFileSizeBytes, MAX_BROWSER_DOCUMENT_BYTES);
       const formats = item.allowedMimeTypes.map((type) => DOCUMENT_FORMAT[type as keyof typeof DOCUMENT_FORMAT] ?? type);
       const status = item.scan?.state ?? item.status;
-      const label = status === "check_pending" ? "File check pending. No new copy is needed right now."
-        : status === "new_copy_needed" ? "New copy needed" : DOCUMENT_STATUS[status];
+      const pendingLabel = upload && !upload.replacementOnly
+        ? "File check pending. You can upload a fresh copy to continue." : "File check pending.";
+      const label = status === "check_pending" ? pendingLabel
+        : status === "check_unresolved" ? "File unavailable while we review the check."
+          : status === "new_copy_needed" ? "New copy needed" : DOCUMENT_STATUS[status];
       const reason = item.scan?.state === "new_copy_needed" ? copy.web(LEGACY_DOCUMENT_SCAN_REASON[item.scan.reason]) : undefined;
       return `<fieldset><legend>${escapeHtml(rawLabel)}</legend><p>${escapeHtml(copy.text(`status.document.${status}`, label))}${item.required ? ` · ${t("required")}` : ""}</p>
         ${reason ? `<p>${escapeHtml(reason)}</p>` : ""}
-        ${upload && status !== "check_pending" && (!upload.replacementOnly || item.status === "replacement_requested") ? `<form method="post" action="${upload.path}" enctype="multipart/form-data">
+        ${upload && (!upload.replacementOnly || item.status === "replacement_requested") ? `<form method="post" action="${upload.path}" enctype="multipart/form-data">
           ${upload.guard}${hidden("field", item.fieldKey)}${hidden("uploadOperation", randomUUID())}
           ${item.currentRevisionId ? hidden("currentDocument", item.currentRevisionId) : ""}
           <label for="document-${index}">${t("fileFor", { label: rawLabel })}</label>

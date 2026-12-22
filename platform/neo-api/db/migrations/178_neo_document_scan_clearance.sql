@@ -24,6 +24,6 @@ ALTER TABLE neo_document_review_events
   );
 
 CREATE INDEX idx_neo_document_legacy_scan
-  ON neo_document_revisions (legacy_scan_retry_at NULLS FIRST, id)
-  WHERE scan_state IS NULL AND legacy_scan_reason IS NULL
+  ON neo_document_revisions (workspace_id, legacy_scan_retry_at NULLS FIRST, id)
+  WHERE scan_state IS NULL AND (legacy_scan_reason IS NULL OR legacy_scan_reason IN ('missing', 'changed'))
     AND status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested');

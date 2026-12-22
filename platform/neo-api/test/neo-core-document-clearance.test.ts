@@ -19,7 +19,8 @@ test("a late synthetic scanner result stays timed out", async () => {
   assert.match(data.toString(), /Synthetic document/);
 });
 
-test("the executable scanner reports launch failure and stops when its scan is aborted", async (t) => {
+test("the executable scanner reports launch failure and kills a stubborn process group", async (t) => {
+  const { execFileSync } = await import("node:child_process");
   const { mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -29,30 +30,58 @@ test("the executable scanner reports launch failure and stops when its scan is a
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = { contentType: "application/pdf", fileName: "synthetic.pdf", data: Buffer.from("%PDF-1.7\nSynthetic file") };
   assert.equal(await inspectDocument(file, configuredDocumentScanner(join(dir, "missing"))!), "unavailable");
-  const executable = join(dir, "synthetic-scanner");
-  const pidFile = join(dir, "pid");
-  await writeFile(executable, `#!/bin/sh\n/bin/cat >/dev/null\nprintf '%s' "$$" > '${pidFile}'\nexec /bin/sleep 30\n`, { mode: 0o700 });
-  const controller = new AbortController();
-  const scanning = configuredDocumentScanner(executable)!(file, controller.signal);
-  let pid = 0;
-  try {
-    const deadline = Date.now() + 2_000;
-    while (!pid && Date.now() < deadline) {
-      pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
-      if (!pid) await delay(10);
-    }
-    assert.ok(pid, "The synthetic scanner started");
-  } finally {
-    controller.abort();
-  }
-  assert.equal(await scanning, "timed_out");
-  const deadline = Date.now() + 2_000;
-  while (true) {
-    try { process.kill(pid, 0); } catch (error) {
-      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
-      break;
-    }
-    assert.ok(Date.now() < deadline, "The aborted scanner process exited");
-    await delay(10);
+
+  const cases = {
+    abort: "abort escalates past ignored SIGTERM",
+    timeout: "timeout kills the wrapper and its child",
+    reported: "a reported timeout also kills the scanner's child",
+  };
+  for (const mode of ["abort", "timeout", "reported"] as const) {
+    await t.test(cases[mode], async () => {
+      const executable = join(dir, mode);
+      const pidFile = executable + ".pid";
+      const release = executable + ".release";
+      const wrapper = mode !== "abort";
+      const done = mode === "reported"
+        ? `while [ ! -f '${release}' ]; do /bin/sleep 0.01; done\nprintf 'timed_out\n'\n`
+        : "wait\n";
+      const run = wrapper
+        ? `/bin/sleep 30 >/dev/null 2>&1 &\nprintf '%s %s' "$$" "$!" > '${pidFile}'\n${done}`
+        : `printf '%s' "$$" > '${pidFile}'\nexec /bin/sleep 30\n`;
+      await writeFile(executable, `#!/bin/sh\ntrap '' TERM\n/bin/cat >/dev/null\n${run}`, { mode: 0o700 });
+      const controller = new AbortController();
+      const scanner = configuredDocumentScanner(executable)!;
+      const start = Date.now();
+      const scanning = mode === "timeout" ? inspectDocument(file, scanner, 500) : scanner(file, controller.signal);
+      let pids: string[] = [];
+      const running = (pid: string) => {
+        try {
+          return !execFileSync("/bin/ps", ["-o", "stat=", "-p", pid], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+            .trim().startsWith("Z");
+        } catch { return false; }
+      };
+      try {
+        while (!pids.length && Date.now() - start < 1_000) {
+          const recorded = await readFile(pidFile, "utf8").catch(() => "");
+          if (recorded) pids = recorded.split(" ");
+          else await delay(10);
+        }
+        assert.equal(pids.length, wrapper ? 2 : 1);
+        assert.ok(pids.every(running), "The synthetic processes were running");
+        const cancellation = Date.now();
+        if (mode === "abort") controller.abort();
+        if (mode === "reported") await writeFile(release, "");
+        assert.equal(await Promise.race([scanning, delay(2_000, "scanner survived")]), "timed_out");
+        if (mode === "timeout") assert.ok(Date.now() - start >= 575, "Timeout waits for the hard kill");
+        if (mode === "reported") assert.ok(Date.now() - cancellation >= 75, "Reported timeout also waits for the hard kill");
+        while (pids.some(running) && Date.now() - start < 2_500) await delay(10);
+        assert.ok(pids.every((pid) => !running(pid)), "The entire scanner process group stopped");
+      } finally {
+        controller.abort();
+        if (pids[0] && pids.some(running)) {
+          try { process.kill(-Number(pids[0]), "SIGKILL"); } catch { /* Already gone. */ }
+        }
+      }
+    });
   }
 });

@@ -9,7 +9,7 @@ import test from "node:test";
 
 import { configuredDocumentScanner } from "../src/entry/neo-document-scanner";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
-import { getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
+import { getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
@@ -207,7 +207,8 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     await reviewNeoDocument(db, actor.actorUserId, { ...review, decision: "accepted" });
     await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0 WHERE id = $1", [review.documentId]);
     const pendingScanPage = await first.view();
-    assert.match(pendingScanPage, /File check pending. No new copy is needed right now/);
+    assert.match(pendingScanPage, /File check pending/);
+    assert.doesNotMatch(pendingScanPage, /You can upload a fresh copy to continue/);
     assert.doesNotMatch(pendingScanPage, uploadControls);
     assert.equal((await registerAccess())?.formToken, null);
     const staffView = (await getNeoDocumentChecklist(db, actor.actorUserId, review)).checklist[0];
@@ -217,10 +218,13 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.deepEqual(staffView?.scan, { state: "check_pending" });
     const applicantList = await listNeoDocumentApplicants(db, actor.actorUserId, first);
     assert.equal(applicantList.items.find(({ submissionId }) => submissionId === first.submissionId)?.completion, "incomplete");
-    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: async () => "unsupported" }, actor),
-      { cleared: 0, newCopyNeeded: 1, pending: 0 });
-    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor),
-      { cleared: 0, newCopyNeeded: 0, pending: 0 });
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: async () => "unsupported" }, actor)).reasons.unsupported, 1);
+    assert.doesNotMatch(await first.view(), /New copy needed/);
+    assert.deepEqual(await requestLegacyNeoDocumentCopies(db, localStorage, actor),
+      { reasons: { unsupported: 1, infected: 0, missing: 0, changed: 0 }, requested: 0 });
+    assert.equal((await getNeoDocumentChecklist(db, actor.actorUserId, review)).checklist[0]?.status, "accepted");
+    assert.equal((await requestLegacyNeoDocumentCopies(db, localStorage, { ...actor, apply: true })).requested, 1);
+    assert.equal((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor)).cleared, 0);
     const replacementEvent = await db.queryOne(
       "SELECT reviewer_user_id, decision, review_sequence FROM neo_document_review_events WHERE revision_id = $1 AND review_sequence = 2",
       [review.documentId],
@@ -490,6 +494,8 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     await stop();
   }
 
+  // This is a later registration visit. Expire only the loopback registration budget in this test schema.
+  await db.execute("UPDATE rate_limit_buckets SET reset_at = $1 WHERE bucket_key LIKE 'registration:%'", [new Date(0).toISOString()]);
   const stopWithoutScanner = await startSyntheticDocumentServer(schema, storage);
   try {
     const html = await second.view();
@@ -500,5 +506,25 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     t.diagnostic("Normal entry without scanner returned 503 and put no additional blob.");
   } finally {
     await stopWithoutScanner();
+  }
+  const stopDraftScanner = await startSyntheticDocumentServer(schema, storage, scanner);
+  try {
+    await t.test("a pending legacy draft can upload a fresh copy and submit", async () => {
+      const draftGuest = second;
+      await db.execute(
+        `UPDATE neo_document_revisions revision SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0
+         FROM neo_document_requests request
+         WHERE request.workspace_id = revision.workspace_id AND request.id = revision.request_id AND request.submission_id = $1`,
+        [draftGuest.submissionId],
+      );
+      const legacyPage = await draftGuest.view();
+      assert.match(legacyPage, /File check pending. You can upload a fresh copy to continue/);
+      assert.match(legacyPage, uploadControls);
+      assert.equal((await upload(draftGuest, uploadForm(legacyPage, syntheticReplacement))).status, 303);
+      const submitted = await request(draftGuest.path, draftGuest.cookie, postForm(await draftGuest.view(), "submit"));
+      assert.equal(submitted.status, 303, await submitted.text());
+    });
+  } finally {
+    await stopDraftScanner();
   }
 });

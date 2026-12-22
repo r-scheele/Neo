@@ -58,8 +58,12 @@ type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & RecordedCleara
 const FINAL_SUBMISSION_STATUSES = ["approved", "rejected", "withdrawn"];
 type LegacyScanFields = Pick<RecordedClearance, "scan_state" | "legacy_scan_reason">;
 function legacyScanStatus(row: LegacyScanFields & { status: FileStatus }) {
-  if (row.legacy_scan_reason) return { state: "new_copy_needed" as const, reason: row.legacy_scan_reason };
-  if (row.scan_state === null && row.status !== "replacement_requested") return { state: "check_pending" as const };
+  if (row.legacy_scan_reason && row.status === "replacement_requested") {
+    return { state: "new_copy_needed" as const, reason: row.legacy_scan_reason };
+  }
+  if (row.scan_state === null && row.status !== "replacement_requested" && row.status !== "rejected") {
+    return row.legacy_scan_reason ? { state: "check_unresolved" as const } : { state: "check_pending" as const };
+  }
   return undefined;
 }
 
@@ -1055,6 +1059,7 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
     if ((latestFile?.id ?? null) !== reminder.revision_id) return undefined;
   }
   if (reminder.purpose === "replacement_requested") {
+    if (FINAL_SUBMISSION_STATUSES.includes(facts.submission_status)) return undefined;
     if (field.status !== "replacement_requested" || !field.currentRevisionId || field.currentRevisionId !== reminder.revision_id) return undefined;
     const revision = await loadDocumentRevision(db, scope, field.currentRevisionId);
     if (revision.review_sequence !== reminder.review_sequence) return undefined;
@@ -1090,35 +1095,64 @@ export async function handoffNeoDocumentReminder(
 }
 
 const LEGACY_SCAN_RETRY_MS = 5 * 60_000;
+const LEGACY_PUBLISHED = "revision.status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')";
+type LegacyStorage = Pick<UploadStorage, "get">;
+type LegacyBatch = { workspaceId: string; limit?: number; now?: string };
+type LegacyCandidate = DocumentRevision & {
+  instance_id: string; submission_id: string; request_id: string; legacy_scan_retry_at: string | null;
+};
 
-export async function rescanLegacyNeoDocuments(
-  db: AppDatabase, services: { storage: UploadStorage; inspect: NeoDocumentInspection },
-  input: { workspaceId: string; limit?: number; now?: string },
-) {
-  const now = new Date(input.now ?? Date.now()).toISOString();
+function legacyBatch(input: LegacyBatch) {
   const limit = input.limit ?? 5;
   if (!input.workspaceId || !Number.isInteger(limit) || limit < 1 || limit > 10) {
-    throw new NeoDocumentCollectionError("conflict", "Supply a workspace and a scan batch size from 1 to 10.");
+    throw new NeoDocumentCollectionError("conflict", "Supply a workspace and a batch size from 1 to 10.");
   }
-  const eligible = `revision.scan_state IS NULL AND revision.legacy_scan_reason IS NULL
+  return { now: new Date(input.now ?? Date.now()).toISOString(), limit };
+}
+
+export async function checkLegacyNeoDocumentStorage(
+  db: AppDatabase, storage: LegacyStorage, workspaceId: string, now = new Date().toISOString(),
+) {
+  const sample = await db.query<{ storage_key: string; content_hash: string }>(
+    `SELECT revision.storage_key, revision.content_hash FROM neo_document_revisions revision
+     JOIN neo_workspaces workspace ON workspace.id = revision.workspace_id AND workspace.status = 'active'
+     WHERE revision.workspace_id = $1 AND ${LEGACY_PUBLISHED} AND revision.retain_until > $2
+     ORDER BY (revision.legacy_scan_reason IS NOT NULL), (revision.scan_state IS DISTINCT FROM 'accepted'), revision.id LIMIT 5`,
+    [workspaceId, now],
+  );
+  for (const { storage_key, content_hash } of sample) {
+    const key = assertNeoCoreTenantStorageKey({ tenantId: workspaceId }, storage_key);
+    const object = await readLegacyObject(storage, key);
+    if (object === "unavailable") break;
+    if (Buffer.isBuffer(object) && documentDigest(object) === content_hash) return;
+  }
+  throw new NeoDocumentCollectionError("unavailable", "Could not verify this workspace's document storage. No files were updated.");
+}
+
+export async function rescanLegacyNeoDocuments(
+  db: AppDatabase, services: { storage: LegacyStorage; inspect: NeoDocumentInspection }, input: LegacyBatch,
+) {
+  const { now, limit } = legacyBatch(input);
+  const eligible = `revision.scan_state IS NULL AND (revision.legacy_scan_reason IS NULL OR revision.legacy_scan_reason IN ('missing', 'changed'))
     AND revision.scan_attempts < $3 AND revision.valid_until > $2 AND revision.retain_until > $2
-    AND (revision.legacy_scan_retry_at IS NULL OR revision.legacy_scan_retry_at <= $2)
-    AND revision.status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')`;
+    AND (revision.legacy_scan_retry_at IS NULL OR revision.legacy_scan_retry_at <= $2) AND ${LEGACY_PUBLISHED}`;
+  await checkLegacyNeoDocumentStorage(db, services.storage, input.workspaceId, now);
   const base = [input.workspaceId, now, MAX_DOCUMENT_SCAN_ATTEMPTS];
   const candidates = await db.query<{ id: string }>(
     `SELECT revision.id FROM neo_document_revisions revision
-     JOIN neo_workspaces workspace ON workspace.id = revision.workspace_id AND workspace.status = 'active'
      WHERE revision.workspace_id = $1 AND ${eligible}
      ORDER BY revision.legacy_scan_retry_at NULLS FIRST, revision.id LIMIT $4`, [...base, limit],
   );
-  const counts = { cleared: 0, newCopyNeeded: 0, pending: 0 };
+  const counts = {
+    cleared: 0, pending: 0, reasons: { infected: 0, unsupported: 0, missing: 0, changed: 0 },
+    stopped: null as "scanner_unavailable" | "storage_unavailable" | null,
+  };
   const retryAt = new Date(Date.parse(now) + LEGACY_SCAN_RETRY_MS).toISOString();
   for (const { id } of candidates) {
     await db.withAdvisoryLock(`neo-document-blob:${id}`, async () => {
-      // Save the attempt before external I/O so a crashed worker cannot retry indefinitely.
-      const claimed = await db.queryOne<DocumentRevision & { instance_id: string; submission_id: string; request_id: string }>(
-        `UPDATE neo_document_revisions revision
-         SET scan_attempts = scan_attempts + 1, legacy_scan_retry_at = $5
+      // Save a retry window before inspection, without charging an attempt for a crash or scanner outage.
+      const claimed = await db.queryOne<LegacyCandidate>(
+        `UPDATE neo_document_revisions revision SET legacy_scan_retry_at = $5
          FROM neo_document_requests request, neo_workspaces workspace
          WHERE revision.workspace_id = $1 AND revision.id = $4 AND ${eligible}
            AND request.workspace_id = revision.workspace_id AND request.id = revision.request_id
@@ -1127,68 +1161,144 @@ export async function rescanLegacyNeoDocuments(
       );
       if (!claimed?.storage_key || !claimed.content_hash) return;
       const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, claimed.storage_key);
-      const inspect = await inspectLegacyDocument(services, key, claimed);
-      if (inspect === "pending") {
+      const result = await inspectLegacyDocument(services, key, claimed);
+      if (result === "scanner_unavailable" || result === "storage_unavailable") {
+        counts.stopped = result;
         counts.pending++;
         return;
       }
-      const scope = {
-        workspaceId: input.workspaceId, requestId: claimed.request_id, instanceId: claimed.instance_id, submissionId: claimed.submission_id,
-      };
+      const accepted = result === "accepted";
+      const reason = result === "infected" || result === "unsupported" || result === "missing" || result === "changed" ? result : null;
+      const attempt = result !== "pending" && result !== "missing" && result !== "changed" ? 1 : 0;
+      const finishedAt = input.now ? now : new Date().toISOString();
       const saved = await db.transaction(async (tx) => {
-        const facts = await loadSubmissionFacts(tx, scope, true);
-        const current = await loadDocumentRevision(tx, scope, id, true);
-        const finishedAt = input.now ? now : new Date().toISOString();
-        if (current.scan_state !== null || current.legacy_scan_reason || current.storage_key !== key
-          || current.content_hash !== claimed.content_hash || current.valid_until <= finishedAt
-          || ["staging", "purge_pending", "purged"].includes(current.status)) return false;
-        const accepted = inspect === "accepted";
-        const requestCopy = !accepted && !current.replaced_at && !FINAL_SUBMISSION_STATUSES.includes(facts.submission_status)
-          && current.status !== "replacement_requested";
-        await tx.execute(
-          `UPDATE neo_document_revisions SET scan_state = $4, scan_digest = $5, legacy_scan_reason = $6, legacy_scan_retry_at = NULL,
-             status = CASE WHEN $7 THEN 'replacement_requested' ELSE status END,
-             review_sequence = review_sequence + CASE WHEN $7 THEN 1 ELSE 0 END
-           WHERE workspace_id = $1 AND request_id = $2 AND id = $3`,
-          [scope.workspaceId, scope.requestId, id, accepted ? "accepted" : null, accepted ? claimed.content_hash : null,
-            accepted ? null : inspect, requestCopy],
+        const revision = await tx.queryOne<{ id: string }>(
+          `UPDATE neo_document_revisions revision SET scan_state = $4, scan_digest = $5,
+             legacy_scan_reason = $6, legacy_scan_retry_at = $7, scan_attempts = scan_attempts + $8
+           WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND scan_state IS NULL
+             AND legacy_scan_retry_at = $9 AND storage_key = $10 AND content_hash = $11
+             AND valid_until > $12 AND ${LEGACY_PUBLISHED} RETURNING id`,
+          [input.workspaceId, claimed.request_id, id, accepted ? "accepted" : null, accepted ? claimed.content_hash : null,
+            reason, accepted || reason === "infected" || reason === "unsupported" ? null : retryAt, attempt, retryAt, key, claimed.content_hash, finishedAt],
         );
-        if (requestCopy) {
-          const sequence = current.review_sequence + 1;
-          await tx.execute(
-            `INSERT INTO neo_document_review_events (id, workspace_id, request_id, revision_id, decision, review_sequence, recorded_at)
-             VALUES ($1, $2, $3, $4, 'replacement_requested', $5, $6)`,
-            [randomUUID(), scope.workspaceId, scope.requestId, id, sequence, finishedAt],
-          );
-          await reserveDocumentReminder(tx, scope, current.field_key, "replacement_requested", finishedAt, id, sequence);
+        if (revision && (accepted || reason)) {
+          await auditDocument(tx, input.workspaceId, { type: "system" }, "neo.document.legacy_scan_resolved", id,
+            { requestId: claimed.request_id, result });
         }
-        await auditDocument(tx, scope.workspaceId, { type: "system" }, "neo.document.legacy_scan_resolved", id,
-          { requestId: scope.requestId, result: inspect, replacementRequested: requestCopy });
-        return true;
+        return revision;
       });
-      if (saved) counts[inspect === "accepted" ? "cleared" : "newCopyNeeded"]++;
+      if (saved) {
+        if (reason) counts.reasons[reason]++;
+        else if (accepted) counts.cleared++;
+        else counts.pending++;
+      }
     });
+    if (counts.stopped) break;
   }
   return counts;
 }
 
-async function inspectLegacyDocument(
-  services: { storage: UploadStorage; inspect: NeoDocumentInspection }, key: string, revision: DocumentRevision,
-): Promise<"accepted" | "pending" | LegacyDocumentScanReason> {
+export async function requestLegacyNeoDocumentCopies(
+  db: AppDatabase, storage: LegacyStorage, input: LegacyBatch & { apply?: boolean },
+) {
+  const { now, limit } = legacyBatch(input);
+  await checkLegacyNeoDocumentStorage(db, storage, input.workspaceId, now);
+  const candidates = await db.query<LegacyCandidate>(
+    `SELECT revision.*, request.instance_id, request.submission_id FROM neo_document_revisions revision
+     JOIN neo_document_requests request ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
+     JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id AND submission.id = request.submission_id
+     WHERE revision.workspace_id = $1 AND revision.scan_state IS NULL AND revision.legacy_scan_reason IS NOT NULL
+       AND revision.replaced_at IS NULL AND revision.status IN ('awaiting_review', 'accepted')
+       AND submission.status <> ALL($4::text[]) AND revision.valid_until > $2
+     ORDER BY revision.id LIMIT $3`, [input.workspaceId, now, limit, FINAL_SUBMISSION_STATUSES],
+  );
+
+  const reasons = { infected: 0, unsupported: 0, missing: 0, changed: 0 };
+  // Validate the whole bounded selection before writing. An outage cannot become "missing".
+  const verified = [];
+  for (const candidate of candidates) {
+    if (!candidate.storage_key || !candidate.legacy_scan_reason) continue;
+    const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, candidate.storage_key);
+    const object = await readLegacyObject(storage, key);
+    if (object === "unavailable") throw new NeoDocumentCollectionError("unavailable", "Document storage is unavailable. No copies were requested.");
+    const reason = candidate.legacy_scan_reason;
+    if (!matchesLegacyReason(object, reason, candidate.content_hash)) continue;
+    reasons[reason]++;
+    verified.push({ candidate, reason, key });
+  }
+  let requested = 0;
+  if (!input.apply) return { reasons, requested };
+  for (const { candidate, reason, key } of verified) {
+    const scope = {
+      workspaceId: input.workspaceId, requestId: candidate.request_id,
+      instanceId: candidate.instance_id, submissionId: candidate.submission_id, documentId: candidate.id,
+    };
+    const saved = await db.withAdvisoryLock(`neo-document-blob:${candidate.id}`, async () => {
+      const object = await readLegacyObject(storage, key);
+      if (object === "unavailable") throw new NeoDocumentCollectionError("unavailable", "Document storage became unavailable. No further copies were requested.");
+      if (!matchesLegacyReason(object, reason, candidate.content_hash)) return false;
+      return db.transaction(async (tx) => {
+        const facts = await loadSubmissionFacts(tx, scope, true);
+        if (FINAL_SUBMISSION_STATUSES.includes(facts.submission_status)) return false;
+        const current = await loadDocumentRevision(tx, scope, scope.documentId, true);
+        const finishedAt = input.now ? now : new Date().toISOString();
+        if (current.scan_state !== null || current.legacy_scan_reason !== reason || current.replaced_at
+          || (current.status !== "awaiting_review" && current.status !== "accepted") || current.valid_until <= finishedAt
+          || current.storage_key !== candidate.storage_key || current.content_hash !== candidate.content_hash) return false;
+        const sequence = current.review_sequence + 1;
+        await tx.execute(
+          `UPDATE neo_document_revisions SET status = 'replacement_requested', review_sequence = $4, legacy_scan_retry_at = NULL
+           WHERE workspace_id = $1 AND request_id = $2 AND id = $3`,
+          [scope.workspaceId, scope.requestId, current.id, sequence],
+        );
+        await tx.execute(
+          `INSERT INTO neo_document_review_events (id, workspace_id, request_id, revision_id, decision, review_sequence, recorded_at)
+           VALUES ($1, $2, $3, $4, 'replacement_requested', $5, $6)`,
+          [randomUUID(), scope.workspaceId, scope.requestId, current.id, sequence, finishedAt],
+        );
+        await reserveDocumentReminder(tx, scope, current.field_key, "replacement_requested", finishedAt, current.id, sequence);
+        await auditDocument(tx, scope.workspaceId, { type: "system" }, "neo.document.legacy_copy_requested", current.id,
+          { requestId: scope.requestId, reason });
+        return true;
+      });
+    });
+    if (saved) requested++;
+  }
+  return { reasons, requested };
+}
+
+function matchesLegacyReason(object: Buffer | "missing", reason: LegacyDocumentScanReason, expectedDigest: string | null) {
+  if (reason === "missing") return object === "missing";
+  if (!Buffer.isBuffer(object)) return false;
+  const digest = documentDigest(object);
+  return reason === "changed" ? digest !== expectedDigest : digest === expectedDigest;
+}
+
+async function readLegacyObject(storage: LegacyStorage, key: string): Promise<Buffer | "missing" | "unavailable"> {
   try {
-    const data = Buffer.from(await services.storage.get(key));
-    if (documentDigest(data) !== revision.content_hash) return "changed";
-    if (!data.length || data.length > MAX_DOCUMENT_BYTES || !revision.content_type || !revision.display_name
-      || !looksLikeContentType(data, revision.content_type)) return "unsupported";
-    const result = await inspectDocument({ data, contentType: revision.content_type, fileName: revision.display_name }, services.inspect);
-    if (result === "accepted") {
-      return documentDigest(await services.storage.get(key)) === revision.content_hash ? "accepted" : "changed";
-    }
-    if (result === "rejected" || result === "infected") return "infected";
-    return result === "unsupported" ? "unsupported" : "pending";
+    return Buffer.from(await storage.get(key));
   } catch (error) {
     const details = error as { code?: string; name?: string };
-    if (details.code === "ENOENT" || details.name === "NoSuchKey" || details.name === "NotFound") return "missing";
-    return "pending";
+    return details.code === "ENOENT" || details.name === "NoSuchKey" ? "missing" : "unavailable";
   }
+}
+
+async function inspectLegacyDocument(
+  services: { storage: LegacyStorage; inspect: NeoDocumentInspection }, key: string, revision: DocumentRevision,
+) {
+  const data = await readLegacyObject(services.storage, key);
+  if (data === "unavailable") return "storage_unavailable";
+  if (data === "missing") return "missing";
+  if (documentDigest(data) !== revision.content_hash) return "changed";
+  if (!data.length || data.length > MAX_DOCUMENT_BYTES || !revision.content_type || !revision.display_name
+    || !looksLikeContentType(data, revision.content_type)) return "unsupported";
+  const result = await inspectDocument({ data, contentType: revision.content_type, fileName: revision.display_name }, services.inspect);
+  if (result === "accepted") {
+    const checked = await readLegacyObject(services.storage, key);
+    if (checked === "unavailable") return "storage_unavailable";
+    if (checked === "missing") return "missing";
+    return documentDigest(checked) === revision.content_hash ? "accepted" : "changed";
+  }
+  if (result === "unavailable") return "scanner_unavailable";
+  return result === "rejected" ? "infected" : result;
 }
