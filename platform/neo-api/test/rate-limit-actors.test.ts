@@ -126,8 +126,8 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
       "/api/homes/searches", "/api/homes/search-agent",
       "/api/homes/connections/session", "/api/homes/interests", "/api/homes/introductions",
       "/api/homes/notifications", "/api/homes/privacy", "/api/homes/staff-operations",
-      "/api/homes/me", "/api/homes/auth/session", "/api/homes/areas",
-      "/api/homes/rental-costs", "/api/homes/inspection-trust/requests", "/api/homes/workplace",
+      "/api/homes/me", "/api/homes/auth/session", "/api/homes/maps-details/areas",
+      "/api/homes/rental-costs/fee-types", "/api/homes/inspection-trust/requests", "/api/homes/workplace",
     ];
     const write = (token: string) => app.send("/api/homes/me/profile", { method: "PATCH", headers: mobileHeaders(token), body: "{}" });
     assert.equal((await read(first.token)).status, 200);
