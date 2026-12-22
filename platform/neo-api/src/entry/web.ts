@@ -1,3 +1,4 @@
+import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
@@ -537,6 +538,15 @@ export async function webResponseForRequest(
 
   if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
 
+
+  if (parts[0] === "admin" && parts[1] === "provider-registry") {
+    return neoProviderRegistryResponse(db, env, {
+      method, parts: parts.slice(2), search: url.searchParams, rawBody: textBody,
+      contentType: request?.contentType, cookie: request?.cookie,
+      csrfToken: (id) => csrfTokenForSession(id, env.AUTH_SESSION_SECRET),
+      validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),
+    });
+  }
 
   if (parts[0] === "admin") {
     return adminWebResponse(db, env, method, parts, url, textBody, request);

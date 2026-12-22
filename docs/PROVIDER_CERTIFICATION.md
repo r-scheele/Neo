@@ -119,6 +119,17 @@ Encoded fragments, such as base64 of part of a credential, are not matched.
 | Workspace snapshot and report CSV | `workspace snapshot`, `report CSV` | The snapshot uses workspace, membership and audit metadata. The CSV uses scoped report rows. |
 | Programme insights planner input | `selector input` | The test captures fact IDs, kinds, confidence and counts passed to the selector. The connection framework has no registered planner consumer. |
 
+### Provider registry credential coverage
+
+The [registry test](../platform/neo-api/test/provider-registry.test.ts) creates a real connection with synthetic credentials before migration 176. It scans for the raw credential markers, the stored envelope and the registry's operator secret reference.
+
+| Sink | Paths scanned | Credential boundary checked by the test |
+| --- | --- | --- |
+| Registry HTTP | `operator JSON responses`, `refusal and failure responses` | Drafts, history, exports and errors redact credentials and credential references. |
+| Registry history | `persisted audit rows` | Audit records store actor, reason and changed field names. |
+| Registry discovery and legacy link | `published candidate`, `tenant-scoped connection link` | Discovery returns the redacted manifest. The legacy join returns stable IDs for the authorized workspace. |
+| Registry logs | `observability writer` | Request logs and a database failure are scanned for the same markers. |
+
 ## Evidence-only provider canary runner
 
 The non-default canary runner supports `whatsapp`, `meta_catalogue`, `payment`, `refund`, `logistics`, and `object_storage`. It writes a mode-0600 evidence file, hashes provider references and object keys, redacts secret-bearing fields, never opens the Neo database, never records certification, and never enables a capability. Before any provider call it requires an explicit non-local `PROVIDER_CERTIFICATION_ENVIRONMENT` and the capability's explicit non-secret `*_CREDENTIAL_VERSION`; implicit `local`, test/development labels, missing versions, and `unversioned` targets are rejected. Meta, payment, and courier probes use safe account/list reads, an invalid-credential probe, a bounded timeout probe, and a recovery read. MinIO validates the existing bucket with current/invalid/current credentials but leaves timeout evidence for operator review because the SDK bucket-read contract is not cancellable.

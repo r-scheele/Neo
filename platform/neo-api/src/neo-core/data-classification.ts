@@ -90,6 +90,30 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_provider_definitions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["id", "provider_key", "adapter_kind"],
+    retention: { kind: "while_active", note: "Platform catalogue identifiers are retained for historical provider bindings." },
+    deletion: { method: "operator_managed", note: "No participant records. Retain identifiers while referenced by a target." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_provider_targets", category: "workspace_metadata",
+    privacySensitiveFields: ["draft_manifest"],
+    nonSensitiveFields: ["id", "provider_id", "target_key", "environment", "generation", "draft_digest", "draft_source"],
+    retention: { kind: "while_active", note: "Replace drafts in place. Retain target identifiers for historical revisions." },
+    deletion: { method: "operator_managed", note: "No participant records. Drafts may contain an operator secret reference only." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_provider_revisions", category: "workspace_metadata",
+    privacySensitiveFields: ["manifest"],
+    nonSensitiveFields: ["id", "target_id", "revision", "source", "schema_version", "digest", "published_at"],
+    retention: { kind: "while_active", note: "Retain immutable releases for compatibility and reconciliation." },
+    deletion: { method: "immutable_audit_minimize", note: "No participant records. Erasure of publication actor identifiers uses the existing platform audit log." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_profile_memory", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
     retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },
