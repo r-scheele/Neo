@@ -7,9 +7,10 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 import tls from "node:tls";
 import { after, before, beforeEach, test, type TestContext } from "node:test";
+import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { createUser } from "../src/commerce/commerce";
-import { type ReadOperation, type ReadPolicy, type ReadRequest } from "../src/neo-core/firecrawl-http";
-import { createFirecrawlReadService, registerFirecrawlQueue } from "../src/neo-core/firecrawl-reads";
+import { prepareRead, readEvidence, type ReadOperation, type ReadPolicy, type ReadRequest } from "../src/neo-core/firecrawl-http";
+import { createFirecrawlReadService, createFirecrawlSettlement, registerFirecrawlQueue } from "../src/neo-core/firecrawl-reads";
 import type { ProviderManifest } from "../src/neo-core/provider-manifest";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
@@ -26,11 +27,11 @@ const cert = readFileSync(new URL("./fixtures/guarded-https/synthetic-cert.pem",
 const key = readFileSync(new URL("./fixtures/guarded-https/synthetic-key.pem", import.meta.url));
 const operations: ReadOperation[] = ["search", "map", "scrape", "extract", "crawl", "batch"];
 const policy: ReadPolicy = {
-  revision: "synthetic-policy-v1", sources: [{ host: "public.example", path: "/approved" }],
-  prices: { search: 2, map: 1, scrape: 1, extract: 2, crawl: 1, batch: 1 },
+  revision: "synthetic-policy-v1", sources: [{ host: "public.example", path: "/approved", standardRate: true }],
+  prices: { search: 2, map: 1, scrape: 1, extract: 5, crawl: 1, batch: 1 },
   limits: {
-    pages: 4, depth: 2, results: 5, bytes: 4096, timeoutMs: 700, durationMs: 15_000, polls: 8,
-    concurrency: 4, taskPages: 30, taskCredits: 100, workspaceCredits: 100, providerCredits: 100,
+    pages: 4, depth: 2, results: 5, bytes: 4096, timeoutMs: 1000, durationMs: 15_000, polls: 8,
+    concurrency: 4, taskPages: 30, taskCredits: 100, workspaceCredits: 100, providerCredits: 100, workspaceCacheHits: 5,
     operationCredits: { search: 25, map: 25, scrape: 25, extract: 25, crawl: 25, batch: 25 },
   },
 };
@@ -58,7 +59,7 @@ before(async () => {
       key: operation, capability: { id: "web.read", version: "web-read-v1" }, endpoint: "api", scopes: [],
       policyRef: policy.revision as "synthetic-policy-v1", enabled: true, rename: [],
     })),
-    tariff: "unknown", limits: { requestsPerMinute: 60, timeoutMs: 700 },
+    tariff: "unknown", limits: { requestsPerMinute: 60, timeoutMs: 1000 },
   };
   await db.execute("INSERT INTO neo_provider_definitions(id,provider_key) VALUES ('fc-def','firecrawl')");
   await db.execute("INSERT INTO neo_provider_targets(id,provider_id,target_key,environment) VALUES ('fc-target','fc-def','synthetic','test')");
@@ -69,10 +70,25 @@ before(async () => {
     id,target_id,revision,source,schema_version,digest,manifest,reason,changed_fields,previous_revision_id
   ) VALUES ('fc-v2','fc-target',2,'direct','neo-provider-manifest-v1',$1,$2::jsonb,'credential_rotation','[]','fc-v1')`,
   ["b".repeat(64), JSON.stringify({ ...manifest, auth: { profile: "bearer", scopes: [], credentialRef: "synthetic-key-ref" } })]);
+  for (const [id, env, origin, enabled, policyRef] of [
+    ["fc-live", "test", "https://provider.example", true, policy.revision],
+    ["fc-production", "production", ORIGIN, true, policy.revision],
+    ["fc-staging", "staging", ORIGIN, true, policy.revision],
+    ["fc-off", "test", ORIGIN, false, policy.revision],
+    ["fc-unpinned", "test", ORIGIN, true, "synthetic-other-v1"],
+  ] as const) {
+    await db.execute("INSERT INTO neo_provider_targets(id,provider_id,target_key,environment) VALUES ($1,'fc-def',$1,$2)", [id, env]);
+    await db.execute(`INSERT INTO neo_provider_revisions
+      (id,target_id,revision,source,schema_version,digest,manifest,reason,changed_fields)
+      VALUES ($1,$1,1,'direct','neo-provider-manifest-v1',$2,$3::jsonb,'configuration','[]')`,
+    [id, "c".repeat(64), JSON.stringify({ ...manifest, environment: env, endpoints: [{ key: "api", origin }],
+      operations: manifest.operations.map((operation) => ({ ...operation, enabled, policyRef })) })]);
+  }
 });
 beforeEach(async () => {
   await db.execute("DELETE FROM outbox_commands WHERE domain='neo-firecrawl'");
   await db.execute("DELETE FROM neo_firecrawl_reads");
+  await db.execute("DELETE FROM neo_firecrawl_credit_buckets");
   clock = Date.now();
 });
 after(async () => { await db?.close(); });
@@ -105,12 +121,19 @@ function reply(res: ServerResponse, data: object) {
 function page(url = SOURCE, value = PAGE) {
   return { markdown: value, metadata: { sourceURL: url, url, statusCode: 200 } };
 }
-function service(settings = policy, opts: { database?: AppDatabase; credential?: string; requiresKey?: boolean; allowed?: () => boolean } = {}) {
+function service(settings = policy, opts: { database?: AppDatabase; credential?: string; requiresKey?: boolean; allowed?: () => boolean; revision?: string;
+  environment?: "production" | "staging" | "test"; participantUserId?: string; resolverFails?: () => boolean;
+  currentPolicy?: () => ReadPolicy } = {}) {
   return createFirecrawlReadService(opts.database ?? db, {
-    environment: "test", now: () => clock,
-    resolveCredential: async (reference) => reference === "synthetic-key-ref" ? opts.credential : undefined,
+    environment: opts.environment ?? "test", now: () => clock,
+    resolveCredential: async (reference) => {
+      if (opts.resolverFails?.()) throw new Error("Synthetic secret provider unavailable.");
+      return reference === "synthetic-key-ref" ? opts.credential : undefined;
+    },
     authorize: async () => opts.allowed?.() === false ? undefined : {
-      policy: settings, revisionId: opts.credential || opts.requiresKey ? "fc-v2" : "fc-v1",
+      policy: opts.currentPolicy?.() ?? settings,
+      revisionId: opts.revision ?? (opts.credential || opts.requiresKey ? "fc-v2" : "fc-v1"),
+      participantUserId: opts.participantUserId,
     },
   });
 }
@@ -128,8 +151,8 @@ test("search, map, scrape and structured scrape produce scoped provenance with m
   const calls = await fake(t, ({ path, body }, res) => {
     if (path === "/v2/search") reply(res, { success: true, id: "search-id", creditsUsed: 2,
       data: { web: [{ url: SOURCE, markdown: "Candidate snippets must never be returned" }] } });
-    else if (path === "/v2/map") reply(res, { success: true, creditsUsed: 1, links: [{ url: SOURCE }] });
-    else reply(res, { success: true, creditsUsed: 1, data: { ...page(), json: Array.isArray(body.formats) && body.formats.length === 2
+    else if (path === "/v2/map") reply(res, { success: true, links: [{ url: SOURCE }] });
+    else reply(res, { success: true, data: { ...page(), json: Array.isArray(body.formats) && body.formats.length === 2
       ? { amount: 12 } : undefined } });
   });
   const instance = service();
@@ -146,6 +169,8 @@ test("search, map, scrape and structured scrape produce scoped provenance with m
     const result = await instance.get(workspace, submitted.id);
     assert.equal(result?.state, "complete");
     assert.equal(result.retrieval, "fresh");
+    assert.equal(result.costBasis, input.operation === "search" ? "measured" : "estimated");
+    assert.equal(result.credits, input.operation === "extract" ? 5 : input.operation === "search" ? 2 : 1);
     assert.equal(result.evidence[0]?.url, SOURCE);
     assert.equal(result.evidence[0]?.trust, "untrusted");
     assert.equal(result.evidence[0]?.observedAt, instant());
@@ -161,6 +186,10 @@ test("search, map, scrape and structured scrape produce scoped provenance with m
   assert.deepEqual(calls.map(({ path }) => path), ["/v2/search", "/v2/map", "/v2/scrape", "/v2/scrape"]);
   assert.ok(calls.every((call) => call.authorization === undefined && call.method === "POST"));
   assert.equal(calls[0]!.body.scrapeOptions, undefined);
+  assert.deepEqual(calls[0]!.body.includeDomains, ["public.example"]);
+  assert.equal(calls[1]!.body.ignoreCache, true);
+  assert.equal(calls[2]!.body.maxAge, 0);
+  assert.equal(calls[2]!.body.timeout, 1000);
   assert.equal(calls[2]!.body.proxy, "basic");
   assert.equal(calls[2]!.body.storeInCache, false);
   assert.equal(calls[2]!.body.skipTlsVerification, false);
@@ -207,8 +236,8 @@ test("FC-1 refuses HTTP redirects and unusual POST outcomes without resending or
     const id = `attempt-${mode}`;
     const submitted = await instance.submit(workspace, id, request);
     const completed = await work(instance);
-    const result = await instance.get(workspace, submitted.id);
-    assert.equal(result?.state, mode === 5 ? "failed" : "unknown");
+    const result = await instance.get(workspace, submitted.id, request);
+    assert.equal(result?.state, mode === 6 ? "failed" : "unknown");
     if (mode === 0 || mode === 1) assert.equal(result?.reason, "redirect");
     assert.equal((await instance.submit(workspace, id, request)).id, submitted.id);
     assert.equal((await work(instance)).outbox, undefined);
@@ -229,26 +258,26 @@ test("oversize, slow, malformed, schema-invalid, unknown-cost and redirected sou
     if (mode === 0) return void res.end("x".repeat(8200));
     if (mode === 1) {
       const timer = setTimeout(() => reply(res, { success: true, creditsUsed: 1,
-        data: { ...page(), json: { amount: 12 } } }), 450);
+        data: { ...page(), json: { amount: 12 } } }), 2100);
       res.once("close", () => clearTimeout(timer));
       return;
     }
     if (mode === 2) return void res.end("{broken");
     if (mode === 3) return reply(res, { success: true, creditsUsed: 1, data: { ...page(), json: { amount: "12" } } });
-    if (mode === 4) return reply(res, { success: true, data: page() });
+    if (mode === 4) return reply(res, { success: true, creditsUsed: 6, data: page() });
     if (mode === 5) return reply(res, { success: true, creditsUsed: 1, data: {
       ...page(), metadata: { sourceURL: SOURCE, url: `${SOURCE}/redirected`, statusCode: 200 },
     } });
     reply(res, { success: true, creditsUsed: 1, data: { ...page(), json: { amount: 999 } } });
   });
-  const instance = service({ ...policy, limits: { ...policy.limits, concurrency: 10, timeoutMs: 150 } });
+  const instance = service({ ...policy, limits: { ...policy.limits, concurrency: 10, timeoutMs: 1000, operationCredits: { ...policy.limits.operationCredits, extract: 100 } } });
   const request = { operation: "extract", url: SOURCE, schemaRevision: "amount-v1", fields: { amount: "number" } } as const;
   const reasons = ["bytes", "timeout", "malformed", "schema", "cost", "redirect", "schema"];
   for (const [i, reason] of reasons.entries()) {
     mode = i;
     const submitted = await instance.submit(workspace, `response-${i}`, request);
     await work(instance);
-    const result = await instance.get(workspace, submitted.id);
+    const result = await instance.get(workspace, submitted.id, request);
     assert.equal(result?.reason, reason);
     assert.deepEqual(result?.evidence, []);
     assert.equal(calls.length, i + 1);
@@ -259,6 +288,7 @@ test("crawl resumes after a fresh database connection, honors Retry-After and re
   let polls = 0;
   const calls = await fake(t, ({ method, path }, res) => {
     if (method === "POST") return reply(res, { success: true, id: "synthetic-crawl" });
+    if (path.endsWith("/errors")) return reply(res, { errors: [], robotsBlocked: [] });
     polls++;
     if (polls === 1) return void res.writeHead(429, { "retry-after": "2" }).end();
     if (polls === 2) return reply(res, { status: "completed", creditsUsed: 2, total: 2, completed: 2,
@@ -288,7 +318,7 @@ test("crawl resumes after a fresh database connection, honors Retry-After and re
   assert.equal(result?.state, "complete");
   assert.equal(result.credits, 2);
   assert.deepEqual(result.evidence.map(({ url }) => url), [SOURCE, `${SOURCE}/second`]);
-  assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET", "GET", "GET"]);
+  assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET", "GET", "GET", "GET"]);
   assert.equal(calls[0]!.body.ignoreRobotsTxt, false);
   assert.equal(calls[0]!.body.allowExternalLinks, false);
   assert.equal(calls[0]!.body.maxDiscoveryDepth, 1);
@@ -301,7 +331,7 @@ test("partial batch preserves only validated evidence and a foreign job cursor i
     if (badCursor) return reply(res, { status: "completed", creditsUsed: 2, total: 2, completed: 2, data: [page()],
       next: `${ORIGIN}/v2/crawl/other-id?skip=1` });
     assert.equal(path, "/v2/batch/scrape/batch-id");
-    reply(res, { status: "completed", creditsUsed: 2, total: 2, completed: 1, data: [
+    reply(res, { status: "completed", creditsUsed: 2, total: 2, completed: 2, data: [
       page(), { metadata: { sourceURL: `${SOURCE}/second`, url: `${SOURCE}/second`, statusCode: 403 } },
     ] });
   });
@@ -341,7 +371,7 @@ test("tenant and policy isolate cache, hits preserve observation time and expire
   const other = { ...workspace, workspaceId: "synthetic-b" };
   assert.equal(await instance.get(other, original.id), undefined);
   assert.equal((await instance.submit(other, "cache-origin", input)).cacheHit, false);
-  const changed = service({ ...policy, sources: [...policy.sources, { host: "second.example", path: "/" }] });
+  const changed = service({ ...policy, sources: [...policy.sources, { host: "second.example", path: "/", standardRate: true }] });
   assert.equal((await changed.submit(workspace, "changed", input)).cacheHit, false);
   assert.equal(calls.length, 1);
   allowed = false;
@@ -371,6 +401,7 @@ test("database races respect credit, page and concurrency caps", async (t) => {
   for (const { limit, reason } of cases) {
     await db.execute("DELETE FROM outbox_commands WHERE domain='neo-firecrawl'");
     await db.execute("DELETE FROM neo_firecrawl_reads");
+    await db.execute("DELETE FROM neo_firecrawl_credit_buckets");
     const settings = { ...policy, limits: { ...policy.limits, ...limit } };
     const result = await Promise.allSettled([service(settings).submit(workspace, "one", input),
       service(settings, { database: peer }).submit(workspace, "two", input)]);
@@ -394,7 +425,7 @@ test("duplicate simultaneous enqueues and a reclaimed starting marker never crea
   await db.execute("UPDATE neo_firecrawl_reads SET state='starting' WHERE id=$1", [first.id]);
   const command = (await work(instance)).outbox!;
   assert.equal((await getOutboxCommand(db, command.id)).status, "completed");
-  assert.equal((await instance.get(workspace, first.id))?.state, "unknown");
+  assert.equal((await instance.get(workspace, first.id, input))?.state, "unknown");
   assert.equal((await instance.submit(workspace, "same", input)).state, "unknown");
   assert.equal(calls.length, 0);
 });
@@ -432,7 +463,8 @@ test("429 status retries stop at the poll cap and preserve the original reservat
     else res.writeHead(429, { "retry-after": "1" }).end();
   });
   const instance = service({ ...policy, limits: { ...policy.limits, polls: 2 } });
-  const job = await instance.submit(workspace, "throttled", { operation: "crawl", url: SOURCE, limit: 1, depth: 1 });
+  const input = { operation: "crawl", url: SOURCE, limit: 1, depth: 1 } as const;
+  const job = await instance.submit(workspace, "throttled", input);
   await work(instance);
   clock += 300;
   await work(instance);
@@ -440,7 +472,301 @@ test("429 status retries stop at the poll cap and preserve the original reservat
   await work(instance);
   clock += 1000;
   assert.equal((await work(instance)).outbox, undefined);
-  assert.equal((await instance.get(workspace, job.id))?.reason, "retry_after");
-  assert.equal((await instance.get(workspace, job.id))?.credits, null);
+  assert.equal((await instance.get(workspace, job.id, input))?.reason, "retry_after");
+  assert.equal((await instance.get(workspace, job.id, input))?.credits, null);
   assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET", "GET"]);
+});
+
+const scrape = { operation: "scrape", url: SOURCE } as const;
+const crawlOne = { operation: "crawl", url: SOURCE, limit: 1, depth: 1 } as const;
+
+test("live gate rejects staging, production and live origins, and requires an enabled pinned operation", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, {}));
+  for (const [revision, environment] of [
+    ["fc-production", "production"], ["fc-staging", "staging"], ["fc-live", "test"],
+    ["fc-off", "test"], ["fc-unpinned", "test"],
+  ] as const) {
+    await assert.rejects(service(policy, { revision, environment }).submit(workspace, revision, scrape), { code: "disabled" });
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await db.query("SELECT id FROM neo_firecrawl_reads")).length, 0);
+});
+
+test("run and get recheck the pinned source policy, and a changed request cannot reuse a request ID", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  let settings = policy;
+  const instance = service(policy, { currentPolicy: () => settings });
+  const ready = await instance.submit(workspace, "policy-before-get", scrape);
+  await work(instance);
+  await assert.rejects(instance.submit(workspace, "policy-before-get", { ...scrape, url: `${SOURCE}/different` }), { code: "conflict" });
+  const pending = await instance.submit(workspace, "policy-before-run", { ...scrape, url: `${SOURCE}/second` });
+  settings = { ...policy, sources: [...policy.sources, { host: "other.example", path: "/", standardRate: true }] };
+  await assert.rejects(instance.get(workspace, ready.id), { code: "denied" });
+  await work(instance);
+  assert.equal((await db.queryOne("SELECT reason FROM neo_firecrawl_reads WHERE id=$1", [pending.id]))?.reason, "denied");
+  assert.equal(calls.length, 1);
+});
+
+test("a secret resolver error releases a queued hold before the start marker", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, {}));
+  const instance = service(policy, { requiresKey: true, resolverFails: () => true });
+  const job = await instance.submit(workspace, "resolver-error", scrape);
+  await work(instance);
+  const result = await instance.get(workspace, job.id);
+  assert.equal(result?.costBasis, "waived");
+  assert.equal(result.credits, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("a write fault before the start marker retries the queue without a provider request", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const instance = service();
+  const job = await instance.submit(workspace, "marker-fault", scrape);
+  const execute = db.execute.bind(db);
+  let failed = false;
+  t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+    if (!failed && sql.includes("SET state='starting'")) {
+      failed = true;
+      throw new Error("Synthetic database write interruption.");
+    }
+    return execute(sql, params);
+  });
+  const attempt = await work(instance);
+  assert.equal(attempt.outbox?.status, "retry");
+  assert.equal(calls.length, 0);
+  clock = Date.parse(attempt.outbox.nextAttemptAt) + 1;
+  await work(instance);
+  assert.equal((await instance.get(workspace, job.id))?.state, "complete");
+  assert.equal(calls.length, 1);
+});
+
+test("documented refusal releases the hold, while an ambiguous result holds across a UTC month boundary", async (t) => {
+  let response = 402;
+  const calls = await fake(t, (_call, res) => res.writeHead(response).end());
+  const settings = { ...policy, limits: { ...policy.limits, taskCredits: 1 } };
+  const instance = service(settings);
+  clock = Date.UTC(2026, 11, 31, 23, 59, 55);
+  const refused = await instance.submit(workspace, "waived", crawlOne);
+  await work(instance);
+  assert.equal((await instance.get(workspace, refused.id))?.credits, 0);
+  response = 502;
+  const unknown = await instance.submit(workspace, "retain-hold", crawlOne);
+  await work(instance);
+  clock = Date.UTC(2027, 0, 1, 0, 0, 20);
+  await assert.rejects(instance.submit(workspace, "new-month", crawlOne), { code: "budget" });
+  const entry = await db.queryOne("SELECT state, request_json, source_addresses FROM neo_firecrawl_reads WHERE id=$1", [unknown.id]);
+  assert.deepEqual(entry, { state: "unknown", request_json: null, source_addresses: [SOURCE] });
+  assert.equal(calls.length, 2);
+});
+
+test("settled acquisition detail is pruned without removing the booked provider total", async (t) => {
+  await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const instance = service();
+  const job = await instance.submit(workspace, "prune-booked", scrape);
+  await work(instance);
+  const month = instant().slice(0, 7) + "-01";
+  await db.execute(`UPDATE neo_firecrawl_reads SET booked_at=now()-interval '31 days',expires_at=now()-interval '31 days'
+    WHERE id=$1`, [job.id]);
+  clock += 31 * 24 * 60 * 60_000;
+  await work();
+  await work();
+  assert.equal(await db.queryOne("SELECT id FROM neo_firecrawl_reads WHERE id=$1", [job.id]), undefined);
+  assert.equal((await db.queryOne(`SELECT credits::int FROM neo_firecrawl_credit_buckets
+    WHERE workspace_id IS NULL AND month=$1`, [month]))?.credits, 1);
+});
+
+test("booked credit resets by UTC month, and cache hits are capped and expire from serving", async (t) => {
+  await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const settings = { ...policy, limits: { ...policy.limits, taskCredits: 1, workspaceCacheHits: 1 } };
+  const instance = service(settings);
+  clock = Date.UTC(2026, 11, 31, 23, 30);
+  const initial = await instance.submit(workspace, "booked", scrape);
+  await work(instance);
+  assert.equal((await instance.submit(workspace, "cache-one", scrape)).cacheHit, true);
+  await assert.rejects(instance.submit(workspace, "cache-two", scrape), { code: "budget" });
+  assert.equal((await instance.get(workspace, initial.id))?.credits, 1);
+  clock += 16 * 60_000;
+  assert.equal(await instance.get(workspace, initial.id), undefined);
+  await assert.rejects(instance.submit(workspace, "expired-cache", scrape), { code: "budget" });
+  clock = Date.UTC(2027, 0, 1);
+  assert.equal((await instance.submit(workspace, "new-month", scrape)).state, "queued");
+});
+
+test("an expired cache source cannot satisfy a new request with remaining allowance", async (t) => {
+  await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const instance = service();
+  const first = await instance.submit(workspace, "before-expiry", scrape);
+  await work(instance);
+  clock = Date.parse(first.expiresAt) + 1;
+  const next = await instance.submit(workspace, "after-expiry", scrape);
+  assert.equal(next.cacheHit, false);
+  assert.equal(next.state, "queued");
+});
+
+test("serialized workers cannot poll the same claimed job concurrently", async (t) => {
+  let count = 0;
+  let release!: () => void;
+  let started!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const began = new Promise<void>((resolve) => { started = resolve; });
+  const calls = await fake(t, ({ method }, res) => {
+    if (method === "POST") return reply(res, { success: true, id: "batch-lock" });
+    count++;
+    started();
+    void pending.then(() => reply(res, { status: "completed", total: 1, completed: 1, creditsUsed: 1, data: [page()] }));
+  });
+  const instance = service();
+  const job = await instance.submit(workspace, "worker-lock", { operation: "batch", urls: [SOURCE] });
+  const command = (await work(instance)).outbox!;
+  clock += 300;
+  const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  t.after(() => peer.close());
+  await peer.query("SELECT 1");
+  const left = instance.run(command);
+  await began;
+  const right = service(policy, { database: peer }).run(command);
+  try {
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    assert.equal(count, 1);
+  } finally {
+    release();
+    await Promise.all([left, right]);
+  }
+  assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET"]);
+  assert.equal((await instance.get(workspace, job.id))?.state, "complete");
+});
+
+test("whole token evidence handles formatted numbers and refuses booleans", () => {
+  const input = { operation: "extract", url: SOURCE, schemaRevision: "amount-v1", fields: { amount: "number" } } as const;
+  for (const [value, text] of [[12, "cost 12."], [1200.5, "cost 1,200.50."], [0, "cost 0"], [-12, "cost -12"], [0.5, "cost .50"]] as const) {
+    assert.deepEqual(readEvidence(input, policy, { ...page(SOURCE, text), json: { amount: value } }, instant()).data,
+      { amount: value });
+  }
+  for (const [value, text] of [[1, "cost 12"], [2, "cost 12"], [200, "cost 1,200.50"], [12, "cost 12.30"], [12, "cost -12"],
+    [50, "cost .50"], [2026, "2026-12-22"]] as const) {
+    assert.throws(() => readEvidence(input, policy, { ...page(SOURCE, text), json: { amount: value } }, instant()), { code: "schema" });
+  }
+  assert.throws(() => prepareRead({ ...input, fields: { available: "boolean" } } as unknown as ReadRequest, policy), { code: "policy" });
+});
+
+test("pending crawl pages do not spend reply bytes repeatedly and failed error inspection leaves no cache", async (t) => {
+  let polls = 0;
+  const calls = await fake(t, ({ method, path }, res) => {
+    if (method === "POST") return reply(res, { success: true, id: "errors-crawl" });
+    if (path.endsWith("/errors")) return void res.writeHead(502).end();
+    polls++;
+    reply(res, { status: polls < 3 ? "scraping" : "completed", total: 1, completed: 1, creditsUsed: 1,
+      data: [page(SOURCE, "Synthetic page ".repeat(48))] });
+  });
+  const instance = service({ ...policy, limits: { ...policy.limits, bytes: 1024 } });
+  const job = await instance.submit(workspace, "pending-crawl", crawlOne);
+  await work(instance);
+  for (let i = 0; i < 3; i++) {
+    clock += 600;
+    await work(instance);
+  }
+  const result = await instance.get(workspace, job.id);
+  assert.equal(result?.reason, "completeness_unknown");
+  assert.equal(result.state, "partial");
+  assert.equal(result.evidence.length, 1);
+  assert.equal(calls.filter(({ path }) => path.endsWith("/errors")).length, 1);
+  assert.equal((await instance.submit(workspace, "new-crawl", crawlOne)).cacheHit, false);
+});
+
+test("crawl rejects non-progressing cursors and disallowed pages; batch rejects unrelated, failed and empty pages", async (t) => {
+  let mode = "cursor";
+  const calls = await fake(t, ({ method, path }, res) => {
+    if (method === "POST") return reply(res, { success: true, id: "synthetic-job" });
+    if (path.endsWith("/errors")) return reply(res, { errors: [{ url: `${SOURCE}/failed` }], robotsBlocked: [] });
+    if (mode === "cursor") return reply(res, { total: 2, completed: 2, status: "completed", creditsUsed: 2, data: [page()],
+      next: `${ORIGIN}/v2/crawl/synthetic-job?skip=0` });
+    if (mode === "crawl") return reply(res, { total: 3, completed: 3, status: "completed", creditsUsed: 3,
+      data: [page(), page("https://public.example/private"), page("https://child.public.example/approved")] });
+    if (mode === "batch") return reply(res, { total: 3, completed: 3, status: "completed", creditsUsed: 3,
+      data: [page(), page(`${SOURCE}/unrequested`), { ...page(`${SOURCE}/requested`),
+        metadata: { ...page(`${SOURCE}/requested`).metadata, statusCode: 404 } }] });
+    reply(res, { total: 0, completed: 0, status: "completed", creditsUsed: 0, data: [] });
+  });
+  const instance = service({ ...policy, sources: [
+    ...policy.sources, { host: "child.public.example", path: "/approved", standardRate: true },
+  ] });
+  const variants = [
+    ["cursor", { ...crawlOne, limit: 2 }, 0, "malformed"],
+    ["crawl", { ...crawlOne, limit: 3 }, 1, "partial"],
+    ["batch", { operation: "batch", urls: [SOURCE, `${SOURCE}/requested`, `${SOURCE}/third`] }, 1, "partial"],
+    ["empty", { operation: "batch", urls: [SOURCE] }, 0, "partial"],
+  ] as const;
+  for (const [type, raw, kept, reason] of variants) {
+    mode = type;
+    const input: ReadRequest = raw.operation === "batch" ? { ...raw, urls: [...raw.urls] } : raw;
+    const job = await instance.submit(workspace, type, input);
+    await work(instance);
+    clock += 300;
+    await work(instance);
+    const result = await instance.get(workspace, job.id, input);
+    assert.equal(result?.reason, reason);
+    assert.equal(result.evidence.length, kept);
+    assert.equal(result.retrieval, kept ? "fresh" : "unavailable");
+  }
+  assert.equal(calls.filter(({ path }) => path.endsWith("/errors")).length, 1);
+  assert.equal(calls.find(({ path }) => path === "/v2/crawl")?.body.allowSubdomains, false);
+  assert.deepEqual(calls.find(({ path }) => path === "/v2/crawl")?.body.includePaths, ["^/approved(?:/|$)"]);
+});
+
+test("target 4xx and 5xx documents consume estimated credits without becoming evidence", async (t) => {
+  let statusCode = 404;
+  await fake(t, (_call, res) => reply(res, {
+    success: true, data: { ...page(), metadata: { ...page().metadata, statusCode } },
+  }));
+  const instance = service();
+  for (statusCode of [404, 503]) {
+    const job = await instance.submit(workspace, `target-${statusCode}`, scrape);
+    await work(instance);
+    const result = await instance.get(workspace, job.id);
+    assert.equal(result?.reason, "denied");
+    assert.equal(result.credits, 1);
+    assert.equal(result.costBasis, "estimated");
+    assert.deepEqual(result.evidence, []);
+  }
+});
+
+test("operator settles unknown reads, erasure requires full cost, and workspace deletion keeps anonymous provider holds", async (t) => {
+  await fake(t, (_call, res) => res.writeHead(502).end());
+  const owner = await createUser(db, { phoneNumber: "+2348050000632", roles: ["super_admin"] });
+  const participant = await createUser(db, { phoneNumber: "+2348050000633" });
+  const session = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, owner.phoneNumber)).token);
+  const secret = "synthetic-firecrawl-admin-session-secret";
+  const operator = { cookie: adminSessionCookie(session, secret).split(";")[0], secret };
+  const settlement = createFirecrawlSettlement(db);
+  const instance = service(policy, { participantUserId: participant.id });
+  const noCharge = await instance.submit(workspace, "operator-no-charge", crawlOne);
+  await work(instance);
+  await assert.rejects(settlement.settle({}, noCharge.id, { used: false }), { code: "denied" });
+  assert.deepEqual((await settlement.inspect(operator, noCharge.id))?.source_addresses, [SOURCE]);
+  assert.deepEqual(await settlement.settle(operator, noCharge.id, { used: false }), { credits: 0, basis: "operator" });
+  await assert.rejects(settlement.settle(operator, noCharge.id, { used: true, credits: 1 }), { code: "conflict" });
+
+  const erased = await instance.submit(workspace, "operator-erased", crawlOne);
+  await work(instance);
+  await db.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [participant.id]);
+  const info = await settlement.inspect(operator, erased.id);
+  assert.equal(info?.source_addresses, null);
+  assert.equal(info?.source_erased, true);
+  await assert.rejects(settlement.settle(operator, erased.id, { used: false }), { code: "cost" });
+  assert.deepEqual(await settlement.settle(operator, erased.id, { used: true, credits: 1 }), { credits: 1, basis: "operator" });
+
+  const other = { ...workspace, workspaceId: "synthetic-b" };
+  const detached = await service().submit(other, "detached", crawlOne);
+  await work(service());
+  await db.execute("DELETE FROM neo_workspaces WHERE id=$1", [other.workspaceId]);
+  assert.equal(await settlement.inspect(operator, detached.id), undefined);
+  const totals = await db.queryOne("SELECT credits::int,detached_credits::int FROM neo_firecrawl_credit_buckets WHERE workspace_id IS NULL AND month=DATE '0001-01-01'");
+  assert.deepEqual(totals, { credits: 1, detached_credits: 1 });
+  await assert.rejects(service({ ...policy, limits: { ...policy.limits, providerCredits: 2 } })
+    .submit(workspace, "count-detached", crawlOne), { code: "budget" });
+  await settlement.bookDetached(operator, "fc-def", 1);
+  const logs = await db.query("SELECT before_snapshot,after_snapshot FROM audit_logs WHERE action IN ('firecrawl.read.settled','firecrawl.detached.booked')");
+  assert.equal(logs.length, 3);
+  assert.doesNotMatch(JSON.stringify(logs), /public\.example|operator-erased|synthetic-b/);
 });
