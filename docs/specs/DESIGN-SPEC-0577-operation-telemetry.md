@@ -1,46 +1,39 @@
 # Trace queued Neo operations
 
-Part of #577. Use the existing queue trace and append-only Platform Core
-lifecycle evidence. Generate an opaque execution ID at receipt or enqueue.
-A request acknowledgement has its own ID, and a duplicate keeps its first
-execution ID. Child commands inherit the trace only in the same tenant.
-After verified provider evidence is matched to a command, read the result
-under that command's trace. Never join on a request header, customer or
-transaction identifier supplied as a trace.
+Part of #577. The server creates an opaque execution trace at receipt or
+enqueue. An acknowledgement has its own request ID, and a duplicate keeps
+the first trace. A same-tenant child inherits from the claimed durable parent.
+An upgrade keeps the stored trace of already-queued work. A row with an empty
+trace has a fixed fallback based on its server-generated queue ID.
 
-## Signal dictionary
+## Signals
 
 | Signal | Source | Fields |
 | --- | --- | --- |
-| Execution timeline | Durable inbox/outbox lifecycle and verified delivery receipts | Trace ID, timestamp, stage, queue kind, attempt, status, outcome, elapsed milliseconds, failure class |
-| Queue pressure | Current queue rows | Counts by fixed state, oldest unfinished age, due depth, expired lease count, oldest reconciliation age |
-| Worker progress | Last completed worker-loop checkpoints in PostgreSQL | Ready and stale counts, last checkpoint for each process role |
-| Provider results | Recent durable outbox settlements | Counts, latest result time and elapsed milliseconds by fixed capability and outcome. Environment comes from the deployment. |
+| Execution | Inbox and outbox rows | Trace, queue kind, current state, attempt count, created and updated times |
+| Verified result | Existing workspace-scoped message delivery evidence | Result class and time |
+| Queue pressure | Existing queue aggregation | Counts by state, oldest age, expired leases and reconciliation age |
+| Worker progress | PostgreSQL process checkpoints | Ready and stale counts and last checkpoint by role |
+| Provider calls | PostgreSQL minute totals | Fixed capability, classified outcome and elapsed milliseconds per deployment environment |
 
-Only these fields cross the trace read boundary. Structured request and
-provider logs use fixed classes, methods and routes. Unknown values collapse
-into a fixed bucket. No payload, raw error, route ID, URL, actor, participant,
-workspace, provider reference or idempotency key is a dimension. Trace IDs
-are lookup keys. Use the existing lifecycle history and retention boundary.
-Workspace trace reads require workspace-wide audit permission. Platform
-queue health and platform traces use the existing operations admin session.
-The public queue probe reports availability only.
+The queue projection reports the state on disk. It does not reconstruct a
+provider result or claim history from the number of attempts. Only a provider
+call contributes provider latency. A skipped, cancelled or suppressed job
+contributes queue state only.
+
+There is no new queue lifecycle event stream. Durable work must never wait
+for a telemetry write. Checkpoints and aggregate provider observations use a
+bounded, independent connection. Failed or excess writes are counted and
+dropped. The health probe checks availability. The operations role can inspect
+the server's supported tenant directory, and a workspace operator needs
+workspace-wide audit permission to see their own trace. Erased work is excluded
+and its queue trace association is removed. The new telemetry sink never
+stores participant, source row, provider reference or notification keys.
 
 ## Build plan
 
-1. Make queue lifecycle events safe at the writer and reader. Link verified
-   programme message receipts using the existing workspace and outbox join.
-   Keep result matching and retry rules in the owning services. Other
-   callback lanes adopt the same join after verification.
-2. Add a small additive migration, 181, for the latest checkpoint per
-   worker instance. Queue leases cannot distinguish an idle worker from one
-   that stopped. Keep at most seven days of checkpoints and publish only
-   bounded role aggregates. No participant data, new dependency, exporter or
-   deployment setting. A sink failure cannot change the operation.
-
-Verify on PostgreSQL 17 with synthetic data. Reopen the worker connection
-between retry and success. Check deduplication, late verified delivery,
-workspace denial, stale workers, erasure, private fixture values, bounded
-labels, and a throwing log sink. Remove each relevant guard in turn and
-confirm its test fails. #95 owns execution policy and #98 owns model routing
-and cost.
+Implement the queue read projection and move checkpoints and provider
+measurements outside the worker settlement path. The separate engineering
+plan covers migration 181, retention, indexes, upgrade, rollback and evidence.
+Keep execution and callback verification rules in their owning services.
+#95 owns execution policy and #98 owns model routing and cost.
