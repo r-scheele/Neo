@@ -968,16 +968,16 @@ test("Homes approval and erasure serialize in both orders", async () => {
         activeCheck = async () => { started(); await hold; };
         const approving = first === "review" ? capability.review(request, display) : execute();
         await Promise.race([ready, approving.then(() => assert.fail("Approval did not take the participant lock"))]);
-        let deleting: ReturnType<typeof erase>;
+        let deleting: ReturnType<typeof erase> | undefined;
         try {
           await assertParticipantLocked(db, approvingActor.id);
-        } finally {
           deleting = erase(db);
+        } finally {
           release();
+          await Promise.all([approving, deleting]);
+          activeCheck = undefined;
         }
         const approved = await approving;
-        await deleting;
-        activeCheck = undefined;
         if (first === "execute") {
           assert.equal(approved.status, "queued");
           const erased = await getOutboxCommand(db, approved.commandId);
