@@ -34,12 +34,12 @@ export type McpServerRegistration = McpTargetScope & Readonly<{
 }>;
 
 export type McpErrorCode = GuardedHttpsError["code"] | "registration" | "version" | "capability"
-  | "session" | "status" | "content_type" | "reply" | "rpc" | "result_type" | "connection" | "tool_policy";
+  | "session" | "status" | "content_type" | "reply" | "rpc" | "result_type" | "connection" | "tool_policy" | "intent_unknown";
 type SendState = GuardedHttpsError["sendState"];
 
 export class McpError extends Error {
   constructor(readonly code: McpErrorCode, readonly sendState: SendState = "not_sent") {
-    super(`MCP request refused (${code}).`);
+    super(code === "intent_unknown" ? "An earlier attempt for this subject and scope is still in progress or its outcome is unknown." : `MCP request refused (${code}).`);
     this.name = "McpError";
   }
 }
@@ -125,7 +125,11 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
 const maxDepth = 48;
 const maxTools = 100;
 const maxToolBytes = 16_384;
-const ignoredNotifications = new Set(["notifications/progress", "notifications/message", "notifications/tools/list_changed"]);
+const maxNotifications = 100;
+const schemaMaps = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
+const schemaArrays = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+const schemaValues = new Set(["items", "additionalItems", "additionalProperties", "contains", "propertyNames", "not",
+  "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema"]);
 
 export function boundedJson(value: unknown): boolean {
   const pending = [{ value, depth: 0 }];
@@ -161,11 +165,16 @@ export function mcpHeaderAnnotations(schema: unknown): "none" | "present" | "inv
         || typeof object.type !== "string" || !["string", "integer", "boolean"].includes(object.type) || headers.has(header.toLowerCase())) return "invalid";
       headers.add(header.toLowerCase());
     }
-    for (const [key, child] of Object.entries(value)) {
-      const properties = reachable && key === "properties" ? mcpObject(child) : undefined;
-      if (properties) {
-        for (const definition of Object.values(properties)) pending.push({ value: definition, property: true, reachable: true });
-      } else {
+    if (!object) continue;
+    for (const [key, child] of Object.entries(object)) {
+      const map = schemaMaps.has(key) ? mcpObject(child) : undefined;
+      if (map) {
+        for (const definition of Object.values(map)) {
+          pending.push({ value: definition, property: key === "properties", reachable: reachable && key === "properties" });
+        }
+      } else if ((schemaArrays.has(key) || key === "items") && Array.isArray(child)) {
+        for (const definition of child) pending.push({ value: definition, property: false, reachable: false });
+      } else if (schemaValues.has(key)) {
         pending.push({ value: child, property: false, reachable: false });
       }
     }
@@ -175,11 +184,16 @@ export function mcpHeaderAnnotations(schema: unknown): "none" | "present" | "inv
 
 async function readReply(response: Response, maxBytes: number, contentType: string, id: string): Promise<Reply> {
   let reply: Reply | undefined;
+  let notifications = 0;
   function parse(text: string, stream: boolean): void {
     const message = mcpObject(JSON.parse(text));
     if (message?.jsonrpc !== "2.0" || !boundedJson(message)) invalid("reply");
-    if (stream && typeof message.method === "string" && ignoredNotifications.has(message.method)
-      && !Object.hasOwn(message, "id") && !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
+    if (stream && typeof message.method === "string" && message.method.length > 0
+      && !Object.hasOwn(message, "id") && !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")
+      && (!Object.hasOwn(message, "params") || mcpObject(message.params) || Array.isArray(message.params))) {
+      if (++notifications > maxNotifications) invalid("reply");
+      return;
+    }
     if (reply || message.id !== id || Object.hasOwn(message, "method")) invalid("reply");
     const result = mcpObject(message.result);
     const error = mcpObject(message.error);
@@ -265,6 +279,7 @@ export function createMcpWire(
       if (record.profile === "modern") {
         params = { ...params, _meta: {
           "io.modelcontextprotocol/protocolVersion": revision, "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": { name: "Neo", version: "1" },
         } };
         headers["Mcp-Method"] = method;
         if (method === "tools/call") headers["Mcp-Name"] = String(params.name);
@@ -340,10 +355,12 @@ export function createMcpWire(
       const result = await exchange("tools/list", cursor === undefined ? {} : { cursor }, signal, bearer);
       if (!result) invalid("reply");
       const tools = result.tools as unknown[];
-      if (tools.length > maxTools || tools.some((tool) => Buffer.byteLength(JSON.stringify(tool), "utf8") > maxToolBytes)) {
-        invalid("response_size");
-      }
-      return { tools: tools.filter((tool) => mcpHeaderAnnotations(mcpObject(tool)?.inputSchema) !== "invalid"), nextCursor: result.nextCursor as string | undefined };
+      if (tools.length > maxTools) invalid("response_size");
+      return {
+        tools: tools.filter((tool) => Buffer.byteLength(JSON.stringify(tool), "utf8") <= maxToolBytes
+          && mcpHeaderAnnotations(mcpObject(tool)?.inputSchema) === "none"),
+        nextCursor: result.nextCursor as string | undefined,
+      };
     },
     async call(name: string, args: Data, bearer?: string, signal?: AbortSignal) {
       return await exchange("tools/call", { name, arguments: args }, signal, bearer) ?? invalid("reply");

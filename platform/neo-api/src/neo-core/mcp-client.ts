@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { Observability } from "../shared/observability";
 import { canonicalJsonString } from "./application-definition";
-import { pruneNeoExternalReceiptKey } from "./external-connections";
+import { markExpiredNeoExternalDispatches, neoExternalIntentBlocked, pruneNeoExternalReceiptKey, type NeoExternalDispatchOutcome } from "./external-connections";
 import { boundedJson, createMcpWire, mcpHeaderAnnotations, validateMcpBearer, McpError, mcpObject, type McpRevision, type McpServerRegistration, type McpTargetScope } from "./mcp-transport";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
@@ -154,8 +154,13 @@ export function createNeoMcpClient(db: AppDatabase, options: {
       const row = await connection(tx, record, binding);
       requireNegotiation(row, record);
       const command = await tx.queryOne<Command>(
-        `SELECT scope, subject_id, status FROM neo_external_commands
-         WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 FOR UPDATE`,
+        `SELECT command.scope, command.subject_id, command.status FROM neo_external_commands command
+         WHERE command.workspace_id = $1 AND command.connection_id = $2 AND command.generation = $3 AND command.id = $4
+           AND NOT EXISTS (
+             SELECT 1 FROM neo_external_commands earlier
+             WHERE earlier.workspace_id = $1 AND earlier.connection_id = $2
+               AND earlier.idempotency_digest = command.idempotency_digest AND earlier.generation < $3
+           ) FOR UPDATE`,
         [workspaceId, connectionId, generation, commandId],
       );
       if (!command || !JSON.parse(row.scopes_json).includes(command.scope)) throw new McpError("tool_policy");
@@ -172,52 +177,96 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     if (signal?.aborted) throw new McpError("cancelled");
     const bearer = await bearerFor(record, binding);
     validateMcpBearer(bearer);
-    const state = await db.transaction(async (tx) => {
+    const claim = await db.transaction(async (tx) => {
       const current = await getCommand(tx);
-      if (current.status !== "queued") return current.status;
-      if (current.scope !== command.scope || current.subject_id !== command.subject_id) throw new McpError("tool_policy");
       const now = new Date().toISOString();
-      await tx.execute("UPDATE neo_external_commands SET status = 'awaiting_receipt', updated_at = $2 WHERE id = $1", [commandId, now]);
+      await markExpiredNeoExternalDispatches(tx, workspaceId, connectionId, now);
+      if (current.status !== "queued") return { state: current.status } as const;
+      if (current.scope !== command.scope || current.subject_id !== command.subject_id) throw new McpError("tool_policy");
+      if (await neoExternalIntentBlocked(tx, workspaceId, connectionId, current.scope, current.subject_id, commandId)) {
+        return { state: "intent_unknown" } as const;
+      }
+      if (signal?.aborted) return { state: "cancelled_before_claim" } as const;
+      const deadline = Date.now() + record.timeoutMs;
+      await tx.execute(
+        `UPDATE neo_external_commands SET status = 'awaiting_receipt', updated_at = $2, dispatch_outcome = NULL,
+           dispatch_deadline_at = $3::timestamptz WHERE id = $1`,
+        [commandId, now, new Date(deadline).toISOString()],
+      );
       await recordNeoWorkspaceAuditEvent(tx, {
         workspaceId, actor: { type: "system" }, action: "neo.external.mcp_dispatch_started",
         subjectType: "neo_external_connection", subjectId: connectionId, correlationId: commandId, metadata: { generation },
       });
-      return "claimed" as const;
+      return { state: "claimed", deadline } as const;
     }, { requireTopLevel: true });
 
-    if (state !== "claimed") return { state, dispatched: false as const };
-    try {
-      const result = await wire.call(name, args, bearer, signal);
-      return { state: "awaiting_receipt" as const, dispatched: true as const, result };
-    } catch (error) {
-      const failure = error instanceof McpError ? error : new McpError("transport", "may_have_been_sent");
-      if (failure.sendState === "may_have_been_sent") {
-        await clearRejectedNegotiation(failure, record, binding);
-        return { state: "unknown" as const, dispatched: true as const, code: failure.code };
-      }
-      await db.transaction(async (tx) => {
+    if (claim.state === "intent_unknown") throw new McpError("intent_unknown");
+    if (claim.state === "cancelled_before_claim") throw new McpError("cancelled");
+    if (claim.state !== "claimed") return { state: claim.state, dispatched: false as const };
+
+    async function settle(outcome: NeoExternalDispatchOutcome, code?: string) {
+      return db.transaction(async (tx) => {
         const workspace = await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
         if (!workspace) return;
-        const row = await tx.queryOne(
-          "SELECT id FROM neo_external_connections WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        const row = await tx.queryOne<{ status: string; generation: number }>(
+          "SELECT status, generation FROM neo_external_connections WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
           [workspaceId, connectionId],
         );
         if (!row) return;
-        const changed = await tx.execute(
-          `UPDATE neo_external_commands SET status = 'queued', updated_at = $5
-           WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 AND status = 'awaiting_receipt'`,
-          [workspaceId, connectionId, generation, commandId, new Date().toISOString()],
+        const current = await tx.queryOne<{ status: CommandState; dispatch_outcome: NeoExternalDispatchOutcome | null }>(
+          "SELECT status, dispatch_outcome FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 FOR UPDATE",
+          [workspaceId, connectionId, generation, commandId],
         );
-        if (!changed.changes) return;
-        await pruneNeoExternalReceiptKey(tx, workspaceId, connectionId, generation);
-        await recordNeoWorkspaceAuditEvent(tx, {
-          workspaceId, actor: { type: "system" }, action: "neo.external.mcp_dispatch_not_sent",
-          subjectType: "neo_external_connection", subjectId: connectionId, correlationId: commandId,
-          metadata: { generation, code: failure.code },
-        });
+        if (!current || current.status !== "awaiting_receipt" || current.dispatch_outcome !== null) {
+          return current;
+        }
+        const status = outcome === "not_sent"
+          ? (row.status === "active" && row.generation === generation ? "queued" : "cancelled")
+          : "awaiting_receipt";
+        await tx.execute(
+          `UPDATE neo_external_commands SET status = $5, dispatch_outcome = $6, updated_at = $7
+           WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4`,
+          [workspaceId, connectionId, generation, commandId, status, outcome, new Date().toISOString()],
+        );
+        if (outcome === "not_sent") await pruneNeoExternalReceiptKey(tx, workspaceId, connectionId, generation);
+        if (outcome !== "answered") {
+          await recordNeoWorkspaceAuditEvent(tx, {
+            workspaceId, actor: { type: "system" },
+            action: outcome === "unknown" ? "neo.external.command_outcome_unknown" : "neo.external.mcp_dispatch_not_sent",
+            subjectType: "neo_external_connection", subjectId: connectionId, correlationId: commandId,
+            metadata: { generation, code: code ?? "transport" },
+          });
+        }
+        return { status, dispatch_outcome: outcome };
       });
-      return { state: "not_sent" as const, dispatched: false as const, code: failure.code };
     }
+
+    let result: Record<string, unknown>;
+    try {
+      const remaining = claim.deadline - Date.now();
+      if (remaining <= 0) throw new McpError("total_timeout");
+      const deadline = AbortSignal.timeout(remaining);
+      const dispatchSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      result = await wire.call(name, args, bearer, dispatchSignal);
+    } catch (error) {
+      const failure = error instanceof McpError ? error : new McpError("transport", "may_have_been_sent");
+      if (failure.sendState === "may_have_been_sent") {
+        const settled = await settle("unknown", failure.code);
+        await clearRejectedNegotiation(failure, record, binding);
+        const state = settled?.status === "succeeded" || settled?.status === "failed" ? settled.status : "unknown" as const;
+        return { state, dispatched: true as const, code: failure.code };
+      }
+      const settled = await settle("not_sent", failure.code);
+      const state = settled?.dispatch_outcome === "not_sent"
+        ? settled.status === "cancelled" ? "cancelled" : "not_sent"
+        : "unknown";
+      return { state, dispatched: false as const, code: failure.code };
+    }
+    const settled = await settle("answered");
+    if (!settled || (settled.status === "awaiting_receipt" && settled.dispatch_outcome === "unknown")) {
+      return { state: "unknown" as const, dispatched: true as const };
+    }
+    return { state: settled.status, dispatched: true as const, result };
   }
 
   return { negotiate, negotiatedRevision, toolsPage, dispatch };

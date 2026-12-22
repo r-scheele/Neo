@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
 import { once } from "node:events";
@@ -11,7 +12,10 @@ import test, { type TestContext } from "node:test";
 import tls from "node:tls";
 import { gzipSync } from "node:zlib";
 
-import { createMcpWire } from "../src/neo-core/mcp-transport";
+import { createNeoMcpClient } from "../src/neo-core/mcp-client";
+import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-core/external-connections";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { createMcpServerResolver, createMcpWire } from "../src/neo-core/mcp-transport";
 import { createGuardedFetch, GuardedHttpsError } from "../src/shared/guarded-https";
 import { buyerCheckoutFlowImage } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow-image";
 import { createBuyerCheckoutFlowSession, processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
@@ -531,4 +535,122 @@ test("outbound address resolution and classification have one source owner", () 
     }
   }
   assert.deepEqual(owners, ["shared/guarded-https.ts"]);
+});
+
+test("guarded MCP dispatch records send certainty and applies the repeat matrix over real TLS", async (t) => {
+  let dnsAddress = PUBLIC_V4;
+  stubDns(t, () => [{ address: dnsAddress, family: 4 }]);
+  let sends = 0;
+  let drop = true;
+  const local = await localServer(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (message.method === "tools/call") {
+      sends++;
+      if (drop) return void res.destroy();
+    }
+    const result = message.method === "server/discover"
+      ? { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } }
+      : { resultType: "complete", content: [] };
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+  });
+  localDial(t, local.port);
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const user = await createUser(db, { phoneNumber: "+2348027800007", name: "Synthetic TLS Owner", roles: ["merchant_owner"] });
+  const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name: "Synthetic TLS", environment: "test" });
+  const actor = { actorUserId: user.id, workspaceId: workspace.id };
+  const token = "synthetic-tls-account-credential-value";
+  const firstSecret = "74".repeat(32);
+  const secondSecret = "75".repeat(32);
+  const cfg = { provider: "synthetic", targetRef: "synthetic", scopes: ["synthetic.action"], workspaceId: workspace.id,
+    credentialDigest: createHash("sha256").update(token).digest("hex"), outcome: "awaiting_receipt" } as const;
+  const external = createNeoExternalConnections(db, { encryptionKey: Buffer.alloc(32, 7), fixtures: [cfg] });
+  const connected = await external.connect(actor, { ...cfg, consented: true, credentials: { token, webhookSecret: firstSecret } });
+  let binding = { workspaceId: workspace.id, connectionId: connected.id, generation: connected.generation };
+  const scope = { deployment: "synthetic", environment: "test", mode: "sandbox" } as const;
+  const client = createNeoMcpClient(db, {
+    scope, resolve: createMcpServerResolver([{
+      ...scope, key: "synthetic", revision: 1, provider: cfg.provider, targetRef: cfg.targetRef,
+      endpoint: URL_BASE + "/mcp", resource: URL_BASE + "/mcp", metadataOrigins: [URL_BASE], issuerOrigins: [URL_BASE],
+      clientId: "synthetic", profile: "modern", allowedRevisions: ["2026-07-28"],
+      toolPolicyRef: "synthetic", timeoutMs: 2_000, maxBytes: 4096, enabled: true,
+    }]), authorizeCall: async () => ({ inputSchema: { type: "object" } }),
+  });
+  const subjectId = randomUUID();
+  const enqueue = (key: string, subject = subjectId) => external.enqueue(actor, {
+    connectionId: connected.id, scope: cfg.scopes[0], subjectId: subject, idempotencyKey: key,
+  });
+  const dispatch = (id: string) => client.dispatch("synthetic", binding, id, { name: "test_action", arguments: {} });
+  const receipt = (id: string, generation: number, webhookSecret: string, eventId: string) => {
+    const timestamp = String(Date.now());
+    const rawBody = Buffer.from(JSON.stringify({
+      contract: NEO_EXTERNAL_CONTRACT, provider: cfg.provider, targetRef: cfg.targetRef, connectionId: connected.id,
+      generation, commandId: id, eventId, status: "succeeded",
+    }));
+    const signature = createHmac("sha256", Buffer.from(webhookSecret, "hex")).update(timestamp + ".").update(rawBody).digest("hex");
+    return external.receiveWebhook({ connectionId: connected.id, timestamp, signature, rawBody });
+  };
+  await client.negotiate("synthetic", binding);
+  const first = await enqueue("unknown");
+  dnsAddress = "127.0.0.1";
+  assert.deepEqual(await dispatch(first.id), { state: "not_sent", dispatched: false, code: "dns" });
+  assert.equal(sends, 0);
+  assert.deepEqual(await db.queryOne("SELECT status, dispatch_outcome FROM neo_external_commands WHERE id = $1", [first.id]),
+    { status: "queued", dispatch_outcome: "not_sent" });
+  dnsAddress = PUBLIC_V4;
+  assert.deepEqual(await dispatch(first.id), { state: "unknown", dispatched: true, code: "transport" });
+  assert.equal(sends, 1);
+  assert.equal((await enqueue("unknown")).id, first.id);
+  assert.equal((await dispatch(first.id)).dispatched, false);
+  await assert.rejects(enqueue("new-while-unknown"), /outcome is unknown/u);
+  assert.equal(sends, 1);
+  assert.deepEqual(await receipt(first.id, 1, firstSecret, "first-settled"), { outcome: "accepted" });
+  assert.equal((await enqueue("unknown")).id, first.id);
+  assert.equal((await dispatch(first.id)).dispatched, false);
+  assert.equal(sends, 1);
+
+  drop = false;
+  const answered = await enqueue("answered");
+  assert.equal((await dispatch(answered.id)).state, "awaiting_receipt");
+  assert.equal((await enqueue("answered")).id, answered.id);
+  assert.equal((await dispatch(answered.id)).dispatched, false);
+  assert.equal(sends, 2);
+  const sameGeneration = await enqueue("follow-up");
+  assert.equal((await dispatch(sameGeneration.id)).dispatched, true);
+  assert.equal(sends, 3);
+  const rotated = await external.connect(actor, { ...cfg, consented: true, credentials: { token, webhookSecret: secondSecret },
+    reauthorizeConnectionId: connected.id });
+  binding = { ...binding, generation: rotated.generation };
+  await client.negotiate("synthetic", binding);
+  assert.equal((await enqueue("answered")).id, answered.id);
+  // Match only the old idempotency key: swapping the subject must not create a new command.
+  assert.equal((await enqueue("unknown", randomUUID())).id, first.id);
+  assert.equal(sends, 3);
+  const afterReconnect = await enqueue("follow-up-after-reconnect");
+  assert.equal((await dispatch(afterReconnect.id)).dispatched, true);
+  assert.equal(sends, 4);
+  assert.deepEqual(await receipt(answered.id, 1, firstSecret, "answered-settled"), { outcome: "accepted" });
+
+  const orphanSubject = randomUUID();
+  const orphaned = await enqueue("orphaned", orphanSubject);
+  await db.execute(
+    "UPDATE neo_external_commands SET status = 'awaiting_receipt', dispatch_deadline_at = now() - interval '1 second' WHERE id = $1",
+    [orphaned.id],
+  );
+  await assert.rejects(enqueue("new-for-expired-claim", orphanSubject), /outcome is unknown/u);
+  const pending = (await external.listPendingReceipts(actor, connected.id)).find((item) => item.id === orphaned.id);
+  assert.equal(pending?.outcome, "unknown");
+  assert((await db.queryOne("SELECT id FROM neo_workspace_audit_events WHERE action = 'neo.external.command_outcome_unknown' AND correlation_id = $1", [orphaned.id]))?.id);
+  await db.execute("UPDATE neo_external_connections SET credential_ciphertext = 'unreadable' WHERE id = $1", [connected.id]);
+  await external.revoke(actor, connected.id);
+  assert.equal((await external.inspect(actor, connected.id)).status, "revoked");
+  const unverifiable = (await external.listPendingReceipts(actor, connected.id)).find((item) => item.id === orphaned.id);
+  assert.equal(unverifiable?.outcome, "unknown");
+  assert.equal(unverifiable?.unverifiable, true);
+  assert((await db.queryOne("SELECT id FROM neo_workspace_audit_events WHERE action = 'neo.external.command_receipt_unverifiable' AND correlation_id = $1", [orphaned.id]))?.id);
+  assert.equal(sends, 4);
+  await local.assertClosed();
 });

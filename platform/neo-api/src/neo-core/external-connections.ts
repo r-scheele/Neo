@@ -9,6 +9,7 @@ export const NEO_EXTERNAL_CONTRACT = "neo-external-v1";
 type Actor = { actorUserId: string; workspaceId: string };
 type ConnectionStatus = "active" | "reauth_required" | "revoked";
 type FinalStatus = "succeeded" | "failed";
+export type NeoExternalDispatchOutcome = "not_sent" | "answered" | "unknown";
 type CommandStatus = "queued" | "awaiting_receipt" | FinalStatus | "cancelled";
 type Credentials = { token: string; webhookSecret: string };
 
@@ -57,7 +58,7 @@ type CommandRow = {
   status: CommandStatus;
 };
 
-class NeoExternalError extends Error {
+export class NeoExternalError extends Error {
   constructor(readonly code: "invalid_input" | "forbidden" | "not_found" | "blocked" | "conflict", message: string) {
     super(message);
     this.name = "NeoExternalError";
@@ -231,25 +232,68 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
     );
     if (!pending || row.status !== "active") return;
     const secret = unseal(row)?.webhookSecret;
-    if (!secret) throw new NeoExternalError("blocked", "An outstanding command needs its receipt key before changing this connection.");
-    const result = await tx.execute(
-      `UPDATE neo_external_webhook_keys SET receipt_generation = $4, receipt_secret_ciphertext = $5
-       WHERE workspace_id = $1 AND connection_id = $2 AND webhook_key_digest = $3`,
-      [row.workspace_id, row.id, digest(secret), row.generation, encrypt(receiptAad(row, row.generation), secret)],
+    if (typeof secret === "string" && /^[0-9a-f]{64}$/.test(secret)) {
+      const result = await tx.execute(
+        `UPDATE neo_external_webhook_keys SET receipt_generation = $4, receipt_secret_ciphertext = $5
+         WHERE workspace_id = $1 AND connection_id = $2 AND webhook_key_digest = $3`,
+        [row.workspace_id, row.id, digest(secret), row.generation, encrypt(receiptAad(row, row.generation), secret)],
+      );
+      if (result.changes === 1) return;
+    }
+    const unverifiable = await tx.query<{ id: string }>(
+      `UPDATE neo_external_commands SET receipt_unverifiable = TRUE
+       WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND status = 'awaiting_receipt'
+         AND NOT receipt_unverifiable RETURNING id`,
+      [row.workspace_id, row.id, row.generation],
     );
-    if (result.changes !== 1) throw new NeoExternalError("blocked", "The receipt key for an outstanding command is unavailable.");
+    for (const command of unverifiable) {
+      await audit(tx, row, "command_receipt_unverifiable", command.id, { generation: row.generation });
+    }
   }
 
   async function listPendingReceipts(actor: Actor, connectionId: string) {
     return db.transaction(async (tx) => {
       const workspaceId = await requireWorkspace(tx, actor, false);
       await getConnection(tx, workspaceId, connectionId);
-      return tx.query<{ id: string; generation: number; status: "awaiting_receipt" }>(
-        `SELECT id, generation, status FROM neo_external_commands
-         WHERE workspace_id = $1 AND connection_id = $2 AND status = 'awaiting_receipt' ORDER BY created_at, id`,
+      const timestamp = now().toISOString();
+      await markExpiredNeoExternalDispatches(tx, workspaceId, connectionId, timestamp);
+      const rows = await tx.query<{
+        id: string; generation: number; scope: string; subject_id: string; status: "awaiting_receipt";
+        dispatch_outcome: NeoExternalDispatchOutcome | null; created_at: string; receipt_unverifiable: boolean;
+      }>(
+        `SELECT id, generation, scope, subject_id, status, dispatch_outcome, created_at, receipt_unverifiable
+         FROM neo_external_commands
+         WHERE workspace_id = $1 AND connection_id = $2 AND status = 'awaiting_receipt' AND unknown_closed_at IS NULL
+         ORDER BY created_at, id`,
         [workspaceId, connectionId],
       );
+      return rows.map((row) => ({
+        id: row.id, generation: row.generation, scope: row.scope, subjectId: row.subject_id, status: row.status,
+        outcome: row.dispatch_outcome ?? "started", ageMs: Math.max(0, Date.parse(timestamp) - Date.parse(row.created_at)),
+        unverifiable: row.receipt_unverifiable,
+      }));
     });
+  }
+
+  async function closeUnknown(actor: Actor, input: { connectionId: string; commandId: string }) {
+    const closed = await db.transaction(async (tx) => {
+      const workspaceId = await requireWorkspace(tx, actor, true);
+      const row = await getConnection(tx, workspaceId, input.connectionId);
+      const timestamp = now().toISOString();
+      await markExpiredNeoExternalDispatches(tx, workspaceId, row.id, timestamp);
+      const command = await tx.queryOne<{ generation: number }>(
+        `UPDATE neo_external_commands SET unknown_closed_at = $4::text::timestamptz, updated_at = $4
+         WHERE workspace_id = $1 AND connection_id = $2 AND id = $3 AND status = 'awaiting_receipt'
+           AND dispatch_outcome = 'unknown' AND unknown_closed_at IS NULL RETURNING generation`,
+        [workspaceId, row.id, input.commandId, timestamp],
+      );
+      if (!command) return;
+      const resolution = "outcome unknown, resolved by a person";
+      await audit(tx, row, "command_unknown_closed", input.commandId, { generation: command.generation, resolution }, actor.actorUserId);
+      return { id: input.commandId, resolution };
+    });
+    if (!closed) throw new NeoExternalError("blocked", "Only an open unknown outcome can be closed.");
+    return closed;
   }
 
   async function connect(actor: Actor, input: Binding & {
@@ -371,34 +415,25 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
       || typeof input.idempotencyKey !== "string" || !KEY.test(input.idempotencyKey)) {
       throw new NeoExternalError("invalid_input", "A subject ID and idempotency key are required.");
     }
-    return await db.transaction(async (tx) => {
+    const enqueued = await db.transaction(async (tx) => {
       const workspaceId = await requireWorkspace(tx, actor, true);
       const row = await getConnection(tx, workspaceId, input.connectionId);
+      const timestamp = now().toISOString();
+      await markExpiredNeoExternalDispatches(tx, workspaceId, row.id, timestamp);
+      const intentKey = digest(input.idempotencyKey);
+      const prior = await tx.queryOne<CommandRow>(
+        `SELECT id, status FROM neo_external_commands
+         WHERE workspace_id = $1 AND connection_id = $2 AND idempotency_digest = $3
+         ORDER BY generation, created_at, id LIMIT 1`,
+        [workspaceId, row.id, intentKey],
+      );
+      if (prior) return { id: prior.id, status: prior.status, duplicate: true };
       const fixture = activeFixture(row);
       if (!fixture?.scopes.includes(input.scope) || !grantedScopes(row).includes(input.scope)) {
         throw new NeoExternalError("blocked", "The connection has not authorized this scope.");
       }
-      const intentKey = digest(input.idempotencyKey);
-      const unresolved = await tx.queryOne(
-        `SELECT id FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2
-         AND generation < $3 AND status = 'awaiting_receipt'
-         AND (idempotency_digest = $4 OR (scope = $5 AND subject_id = $6)) LIMIT 1`,
-        [workspaceId, row.id, row.generation, intentKey, input.scope, input.subjectId],
-      );
-      if (unresolved) throw new NeoExternalError("blocked", "An earlier attempt for this intent is still awaiting a verified receipt.");
-      const prior = await tx.queryOne<CommandRow>(
-        `SELECT id, scope, subject_id, status FROM neo_external_commands
-         WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND idempotency_digest = $4`,
-        [workspaceId, row.id, row.generation, intentKey],
-      );
-      if (prior) {
-        if (prior.scope !== input.scope || prior.subject_id !== input.subjectId) {
-          throw new NeoExternalError("conflict", "Idempotency key already belongs to a different command.");
-        }
-        return { id: prior.id, status: prior.status, duplicate: true };
-      }
+      if (await neoExternalIntentBlocked(tx, workspaceId, row.id, input.scope, input.subjectId)) return;
       const id = randomUUID();
-      const timestamp = now().toISOString();
       await tx.execute(
         `INSERT INTO neo_external_commands
            (id, workspace_id, connection_id, generation, idempotency_digest, scope, subject_id, status, created_at, updated_at)
@@ -408,16 +443,24 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
       await audit(tx, row, "command_queued", id, { generation: row.generation }, actor.actorUserId);
       return { id, status: "queued" as const, duplicate: false };
     });
+    if (!enqueued) throw new NeoExternalError("blocked", "An earlier attempt for this subject and scope is still in progress or its outcome is unknown.");
+    return enqueued;
   }
 
   async function dispatch(actor: Actor, input: { connectionId: string; commandId: string }) {
-    return await db.transaction(async (tx) => {
+    const dispatched = await db.transaction(async (tx) => {
       const workspaceId = await requireWorkspace(tx, actor, true);
       const row = await getConnection(tx, workspaceId, input.connectionId);
       const command = await tx.queryOne<CommandRow>(
-        "SELECT id, generation, scope, subject_id, status FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2 AND id = $3",
+        `SELECT command.id, command.generation, command.scope, command.subject_id, command.status FROM neo_external_commands command
+         WHERE command.workspace_id = $1 AND command.connection_id = $2 AND command.id = $3
+           AND NOT EXISTS (
+             SELECT 1 FROM neo_external_commands earlier WHERE earlier.workspace_id = $1 AND earlier.connection_id = $2
+               AND earlier.idempotency_digest = command.idempotency_digest AND earlier.generation < command.generation
+           )`,
         [workspaceId, row.id, input.commandId],
       );
+      await markExpiredNeoExternalDispatches(tx, workspaceId, row.id, now().toISOString());
       if (!command) throw new NeoExternalError("not_found", "Command not found.");
       if (command.status !== "queued") return { id: command.id, status: command.status };
       const fixture = activeFixture(row);
@@ -425,6 +468,7 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         || !grantedScopes(row).includes(command.scope)) {
         throw new NeoExternalError("blocked", "Sandbox dispatch is unavailable.");
       }
+      if (await neoExternalIntentBlocked(tx, workspaceId, row.id, command.scope, command.subject_id, command.id)) return;
       const credentials = unseal(row);
       const request: NeoExternalCommand = {
         contract: NEO_EXTERNAL_CONTRACT, id: command.id, generation: command.generation,
@@ -435,10 +479,15 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         await disable(tx, row, "reauth_required", actor.actorUserId);
         return { id: command.id, status: "cancelled" as const };
       }
-      await updateCommand(tx, row, command.id, status, now().toISOString());
+      await tx.execute(
+        "UPDATE neo_external_commands SET status = $4, updated_at = $5, dispatch_outcome = 'answered' WHERE workspace_id = $1 AND connection_id = $2 AND id = $3",
+        [workspaceId, row.id, command.id, status, now().toISOString()],
+      );
       await audit(tx, row, "command_dispatched", command.id, { status }, actor.actorUserId);
       return { id: command.id, status };
     });
+    if (!dispatched) throw new NeoExternalError("blocked", "An earlier attempt for this subject and scope is still in progress or its outcome is unknown.");
+    return dispatched;
   }
 
   async function receiveWebhook(input: { connectionId: string; timestamp: string; signature: string; rawBody: Buffer }) {
@@ -492,6 +541,7 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [row.workspace_id, row.id, event.generation, command.id, receiptKey, bodyDigest, event.status, receivedAt],
       );
+      await markExpiredNeoExternalDispatches(tx, row.workspace_id, row.id, receivedAt);
       await updateCommand(tx, row, command.id, event.status, receivedAt);
       await pruneNeoExternalReceiptKey(tx, row.workspace_id, row.id, event.generation);
       await audit(tx, row, "command_reconciled", command.id, { status: event.status, generation: event.generation });
@@ -499,7 +549,7 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
     });
   }
 
-  return { connect, inspect, list, listPendingReceipts, revoke, enqueue, dispatch, receiveWebhook };
+  return { connect, inspect, list, listPendingReceipts, closeUnknown, revoke, enqueue, dispatch, receiveWebhook };
 }
 
 function dispatchFixture(fixture: NeoExternalFixture, command: NeoExternalCommand, token: string) {
@@ -509,7 +559,8 @@ function dispatchFixture(fixture: NeoExternalFixture, command: NeoExternalComman
 
 async function updateCommand(db: AppDatabase, row: ConnectionRow, commandId: string, status: CommandStatus, now: string) {
   await db.execute(
-    "UPDATE neo_external_commands SET status = $4, updated_at = $5 WHERE workspace_id = $1 AND connection_id = $2 AND id = $3",
+    `UPDATE neo_external_commands SET status = $4, updated_at = $5, dispatch_outcome = COALESCE(dispatch_outcome, 'answered')
+     WHERE workspace_id = $1 AND connection_id = $2 AND id = $3`,
     [row.workspace_id, row.id, commandId, status, now],
   );
 }
@@ -522,5 +573,35 @@ export async function pruneNeoExternalReceiptKey(tx: AppDatabase, workspaceId: s
        SELECT 1 FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2
        AND generation = $3 AND status = 'awaiting_receipt'
      )`, [workspaceId, connectionId, generation],
+  );
+}
+
+/** Call under the scope's connection lock. No command data goes into the audit event. */
+export async function markExpiredNeoExternalDispatches(tx: AppDatabase, workspaceId: string, connectionId: string, now: string) {
+  const expired = await tx.query<{ id: string; generation: number }>(
+    `UPDATE neo_external_commands SET dispatch_outcome = 'unknown', updated_at = $3
+     WHERE workspace_id = $1 AND connection_id = $2 AND status = 'awaiting_receipt'
+       AND dispatch_outcome IS NULL AND dispatch_deadline_at <= $3::timestamptz RETURNING id, generation`,
+    [workspaceId, connectionId, now],
+  );
+  for (const command of expired) {
+    await recordNeoWorkspaceAuditEvent(tx, {
+      workspaceId, actor: { type: "system" }, action: "neo.external.command_outcome_unknown",
+      subjectType, subjectId: connectionId, correlationId: command.id,
+      metadata: { generation: command.generation, code: "deadline" },
+    });
+  }
+}
+
+export async function neoExternalIntentBlocked(
+  tx: AppDatabase, workspaceId: string, connectionId: string, scope: string, subjectId: string, commandId?: string,
+) {
+  return await tx.queryOne(
+    `SELECT 1 FROM neo_external_commands
+     WHERE workspace_id = $1 AND connection_id = $2 AND scope = $3 AND subject_id = $4
+       AND status = 'awaiting_receipt' AND unknown_closed_at IS NULL
+       AND (dispatch_outcome IS NULL OR dispatch_outcome = 'unknown')
+       AND ($5::text IS NULL OR id <> $5) LIMIT 1`,
+    [workspaceId, connectionId, scope, subjectId, commandId ?? null],
   );
 }

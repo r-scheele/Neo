@@ -181,13 +181,13 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_external_webhook_keys", category: "workspace_metadata", privacySensitiveFields: ["webhook_key_digest", "receipt_secret_ciphertext"],
-    retention: { kind: "while_active", note: "Keep signing key digests for the connection lifetime. An encrypted receipt-only key remains through revocation only while its generation has pending commands." },
+    retention: { kind: "while_active", note: "Keep signing key digests for the connection lifetime. An encrypted receipt-only key remains while its generation can still accept a receipt, including after a person closes an unknown outcome." },
     deletion: { method: "cascade_on_workspace_delete", note: "Signing key digests cascade with their workspace connection." },
     legalHold: "not_applicable",
   },
   {
     table: "neo_external_commands", category: "workspace_metadata", privacySensitiveFields: ["subject_id", "idempotency_digest"],
-    retention: { kind: "while_active", note: "Command history records reconciliation and prevents repeat dispatch within each connection generation." },
+    retention: { kind: "while_active", note: "Command history records outcomes and prevents repeat dispatch across connection generations. An authorised close does not replace a later verified receipt." },
     deletion: { method: "cascade_on_workspace_delete", note: "Command state cascades with its workspace connection." },
     legalHold: "not_applicable",
   },

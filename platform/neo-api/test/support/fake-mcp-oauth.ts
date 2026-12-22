@@ -17,7 +17,7 @@ type Fault = "delay" | "401" | "403" | "429" | "timeout" | "redirect" | "sse" | 
   | "missing-tools" | "deny-consent" | "wrong-issuer" | "missing-s256"
   | "delay-after-effect" | "hang-after-effect" | "cross-origin-redirect" | "no-common-version"
   | "duplicate-reply" | "unsolicited-request" | "notification-before-result" | "wrong-content-type"
-  | "priming-event" | "log-event" | "list-changed-event" | "open-after-reply" | "trailing-comment"
+  | "priming-event" | "log-event" | "list-changed-event" | "open-after-reply" | "trailing-comment" | "custom-event" | "notification-limit" | "bad-notification"
   | "no-result-type" | "unterminated-event" | "both-result-and-error" | "header-mismatch" | "dpop-challenge"
   | "session-on-list" | "version-on-call" | "echo-bearer" | "nonempty-ack" | "required-headers" | "too-many-tools" | "large-tool" | "deep-tool"
   | "endless-stream" | "input-required" | "unknown-result-type" | "missing-iss" | "wrong-resource"
@@ -546,11 +546,13 @@ export async function startFakeMcpOAuth(options: Options = {}) {
         result.tools = [
           { name: "valid", inputSchema: { type: "object", properties: { region: { type: "string", "x-mcp-header": "Region" } } } },
           { name: "invalid", inputSchema: { type: "object", properties: { region: { type: "array", "x-mcp-header": "Region" } } } },
-          { name: "plain", inputSchema: { type: "object" } },
+          { name: "plain", inputSchema: { type: "object", properties: {
+            "x-mcp-header": { type: "string" }, data: { type: "object", default: { "x-mcp-header": "ordinary data" } },
+          } } },
         ];
       }
       if (apply("too-many-tools")) result.tools = Array.from({ length: 101 }, () => ({ name: "t", inputSchema: { type: "object" } }));
-      if (apply("large-tool")) result.tools = [{ name: "t", description: "a".repeat(17_000), inputSchema: {} }];
+      if (apply("large-tool")) result.tools = [{ name: "t", description: "a".repeat(17_000), inputSchema: {} }, { name: "keep", inputSchema: { type: "object" } }];
       if (apply("deep-tool")) result.tools = [{ name: "t", inputSchema: Array.from({ length: 60 }).reduce((child) => ({ child }), {}) }];
       const reply = { ...header, id: apply("wrong-id") ? `${id}-wrong` : id, result };
       if (committed && apply("drop-after-effect")) {
@@ -590,9 +592,13 @@ export async function startFakeMcpOAuth(options: Options = {}) {
       }
       if (apply("session-on-list")) return json(res, 200, reply, { "Mcp-Session-Id": "synthetic-session" });
       if (apply("both-result-and-error")) return json(res, 200, { ...reply, error: { code: -32603, message: "synthetic" } });
-      if (apply("priming-event", "log-event", "list-changed-event", "open-after-reply", "trailing-comment", "unterminated-event")) {
+      if (apply("priming-event", "log-event", "list-changed-event", "open-after-reply", "trailing-comment", "unterminated-event", "custom-event", "notification-limit", "bad-notification")) {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        const before = fault === "priming-event" ? "id: fixture\r\ndata:\r\n\r\n"
+        const notification = (method: string, params?: unknown) => `data: ${JSON.stringify({ jsonrpc: "2.0", method, params })}\n\n`;
+        const before = fault === "custom-event" ? notification("example/new-notification", { message: "synthetic" })
+          : fault === "notification-limit" ? notification("example/new-notification").repeat(101)
+          : fault === "bad-notification" ? notification("example/new-notification", "invalid primitive")
+          : fault === "priming-event" ? "id: fixture\r\ndata:\r\n\r\n"
           : fault === "log-event" || fault === "list-changed-event"
             ? `data: ${JSON.stringify({ jsonrpc: "2.0", method: fault === "log-event" ? "notifications/message" : "notifications/tools/list_changed" })}\n\n`
             : "";
