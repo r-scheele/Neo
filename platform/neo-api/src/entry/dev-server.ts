@@ -477,7 +477,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
           const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
-          const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run) : await run();
+          const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
             telemetryWriter?.readAfterCommit(`SELECT action.workspace_id, action.submission_id, action.due_at

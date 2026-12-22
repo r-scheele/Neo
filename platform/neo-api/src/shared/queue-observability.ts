@@ -259,7 +259,7 @@ export function createQueueTelemetryWriter(db: AppDatabase, log: Observability["
       startDrain();
     },
     readAfterCommit: write,
-    async observePass<T>(environment: string, run: () => Promise<T>): Promise<T> {
+    async observePass<T>(environment: string, run: () => Promise<T>, settledOutbox?: (result: T) => { id: string; status: string } | undefined): Promise<T> {
       const attempts: ProviderAttempt[] = [];
       const events: TelemetryWrite[] = [];
       const hasRoom = () => attempts.length + events.length < 16;
@@ -272,7 +272,15 @@ export function createQueueTelemetryWriter(db: AppDatabase, log: Observability["
           else drop();
         }, run));
         for (const event of events) write(event.sql, event.params);
-        for (const attempt of attempts) provider(environment, attempt);
+        const outbox = settledOutbox?.(result);
+        for (const attempt of attempts) {
+          if (outbox && attempt.failureOutboxId === outbox.id) {
+            if (outbox.status === "retry") attempt.outcome = "retryable_failure";
+            if (outbox.status === "dead_letter") attempt.outcome = "final_failure";
+            if (outbox.status === "reconciling") attempt.outcome = "unknown";
+          }
+          provider(environment, attempt);
+        }
         return result;
       } catch (error) {
         for (const _attempt of attempts) drop();

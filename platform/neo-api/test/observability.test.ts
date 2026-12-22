@@ -33,6 +33,7 @@ import { createAppServer } from "../src/entry/dev-server";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, measureProviderCall, withProviderObserver, type ProviderAttempt, type ProviderHealthRecord, type StructuredLogEvent } from "../src/shared/observability";
 import { createMetaWhatsAppProvider, createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 
 test("provider health records webhook failures and structured logs", async () => {
   await withObservabilityDb(async (db) => {
@@ -803,12 +804,55 @@ test("adapter transport reports acceptance, delivered results, and failures with
     assert.equal(calls.length, 9);
     assert.deepEqual(attempts.map(({ capability, outcome }) => [capability, outcome]), [
       ["messaging", "accepted_pending"], ["payment", "accepted_pending"], ["logistics", "succeeded"], ["payout", "accepted_pending"],
-      ["messaging", "retryable_failure"], ["payment", "retryable_failure"], ["logistics", "retryable_failure"], ["payout", "retryable_failure"],
+      ["messaging", "retryable_failure"], ["payment", "final_failure"], ["logistics", "final_failure"], ["payout", "final_failure"],
       ["messaging", "final_failure"], ["messaging", "not_sent"], ["messaging", "unknown"],
     ]);
   } finally {
     await close(fake);
   }
+});
+
+test("Meta HTTP 500 telemetry follows the saved retry and final outbox dispositions", async () => {
+  await withObservabilityDb(async (db) => {
+    let calls = 0;
+    const fake = createServer((_request, response) => {
+      calls++;
+      response.writeHead(500, { "content-type": "application/json" })
+        .end(JSON.stringify({ error: { message: "Temporarily unavailable" } }));
+    });
+    const writer = createQueueTelemetryWriter(db, () => undefined);
+    try {
+      const provider = observeWhatsAppProvider(createMetaWhatsAppProvider({
+        appSecret: "synthetic", accessToken: "synthetic", phoneNumberId: "synthetic", graphApiBaseUrl: await listen(fake),
+      }));
+      const now = new Date().toISOString();
+      const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+        commandType: "whatsapp_send", aggregateType: "synthetic", aggregateId: "meta-500", provider: provider.name,
+        payload: { message: { toPhoneNumber: "+2348012340577", body: "Synthetic", messageType: "text" } },
+        idempotencyKey: "meta-500", orderingSequence: 0, maxAttempts: 2, now,
+      });
+      const run = (time: string) => writer.observePass("test", () => runDurableWorkerOnce(db, {
+        inbox: () => undefined,
+        outbox: (claimed) => deliverWhatsAppOutboxCommand(db, claimed as typeof command, provider),
+      }, { now: time }), (pass) => pass.outbox);
+      const first = await run(now);
+      assert.equal(first.outbox?.status, "retry");
+      const second = await run(first.outbox!.nextAttemptAt);
+      assert.equal(second.outbox?.status, "dead_letter");
+      assert.equal(calls, 2);
+      const deadline = performance.now() + 6_000;
+      const samples = () => db.query("SELECT outcome, SUM(attempts)::int AS count FROM neo_provider_attempt_minutes GROUP BY outcome ORDER BY outcome");
+      let rows = await samples();
+      while (rows.reduce((sum, row) => sum + Number(row.count), 0) < 2 && performance.now() < deadline) {
+        await delay(30);
+        rows = await samples();
+      }
+      assert.deepEqual(rows, [{ outcome: "final_failure", count: 1 }, { outcome: "retryable_failure", count: 1 }]);
+    } finally {
+      await writer.close();
+      await close(fake);
+    }
+  });
 });
 
 test("health cache reuses a recent result and dropped samples survive worker restart", async () => {

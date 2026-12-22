@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
@@ -17,7 +19,9 @@ import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook
 import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/shared/payout-execution";
 import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer } from "../src/shared/payout-reconciliation";
-import { createMockPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
+import { createMockPayoutProvider, createPaystackPayoutProvider, PayoutTransferRejectedError, type PayoutProvider } from "../src/shared/payout-provider";
+import { observePayoutProvider } from "../src/shared/provider-operations";
+import { createQueueTelemetryWriter } from "../src/shared/queue-observability";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
 import { creatorPayoutForOrder, getPayout, payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { createRuntimeWorkerHandlers, receivePayoutCallback, reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
@@ -339,6 +343,47 @@ test("fails closed for the kill switch, missing fee evidence, recipient replacem
   });
 });
 
+test("Paystack payout HTTP 429 is final in saved telemetry when the payout owner rejects replay", async () => {
+  await withExecutablePayout(async (db, fixture) => {
+    const paths: Array<string | undefined> = [];
+    const fake = createServer((request, response) => {
+      paths.push(request.url);
+      response.writeHead(429, { "content-type": "application/json" })
+        .end(JSON.stringify({ status: false, message: "Rate limit" }));
+    });
+    await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
+    const writer = createQueueTelemetryWriter(db, () => undefined);
+    try {
+      const address = fake.address();
+      assert.ok(address && typeof address !== "string");
+      const transport = createPaystackPayoutProvider({ baseUrl: `http://127.0.0.1:${address.port}`, secretKey: "synthetic" });
+      const provider = observePayoutProvider({ ...fixture.provider, createTransfer: transport.createTransfer });
+      const queued = await queuePayoutTransfer(db, {
+        actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider, transfersEnabled: true,
+      });
+      const run = (now?: string) => writer.observePass("test",
+        () => runDurableWorkerOnce(db, handlers(db, provider), { now }), (pass) => pass.outbox);
+      const first = await run();
+      assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, "failed");
+      assert.equal((await getPayout(db, fixture.payoutId)).status, "failed");
+      assert.equal(first.outbox?.status, "retry");
+      assert.equal((await run(first.outbox.nextAttemptAt)).outbox?.status, "dead_letter");
+      assert.deepEqual(paths, ["/transfer"], "the payout owner rejects re-delivery before transport");
+      const deadline = performance.now() + 6_000;
+      const samples = () => db.query("SELECT outcome, attempts FROM neo_provider_attempt_minutes");
+      let rows = await samples();
+      while (rows.length === 0 && performance.now() < deadline) {
+        await delay(30);
+        rows = await samples();
+      }
+      assert.deepEqual(rows, [{ outcome: "final_failure", attempts: 1 }]);
+    } finally {
+      await writer.close();
+      await new Promise<void>((resolve, reject) => fake.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+});
+
 test("executes a funded creator commission and queues a creator-specific owner notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-creator-payout-execution-"));
   const db = openTestDatabase();
@@ -508,7 +553,7 @@ test("Postgres serializes buyer refund confirmation against payout delivery", as
   }
 });
 
-function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutProvider>) {
+function handlers(db: AppDatabase, provider: PayoutProvider) {
   return createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
     paymentProvider: mockPaymentProvider,

@@ -33,6 +33,11 @@ export function currentInboxExecutionTrace(tenantId: string, id: string) {
   return source?.kind === "inbox" && source.tenantId === tenantId && source.id === id ? source.traceId : undefined;
 }
 
+export function currentOutboxExecutionId() {
+  const source = executionTrace.getStore();
+  return source?.kind === "outbox" ? source.id : undefined;
+}
+
 export function storedExecutionTraceId(traceId: string, rowId: string): string {
   return traceId || `trace_${rowId}`;
 }

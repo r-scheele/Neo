@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { isAmbiguousProviderFailure, isTransientProviderFailure, ProviderResponseError } from "./durable-queue";
+import { isAmbiguousProviderFailure, isTransientProviderFailure } from "./durable-queue";
+import { currentOutboxExecutionId } from "./request-correlation";
 
 export type StructuredLogEvent = {
   event: string;
@@ -166,15 +167,21 @@ export type ProviderAttempt = {
   capability: "messaging" | "payment" | "logistics" | "payout";
   outcome: "succeeded" | "accepted_pending" | "not_sent" | "retryable_failure" | "final_failure" | "unknown";
   durationMs: number;
+  failureOutboxId?: string;
 };
 
 const providerObserver = new AsyncLocalStorage<(attempt: ProviderAttempt) => void>();
+const providerFailureDisposition = new AsyncLocalStorage<(error: unknown) => ProviderOutcome>();
 
 export function withProviderObserver<T>(observer: (attempt: ProviderAttempt) => void, run: () => T): T {
   return providerObserver.run(observer, run);
 }
 
 type ProviderOutcome = ProviderAttempt["outcome"];
+
+export function withProviderFailureDisposition<T>(classify: (error: unknown) => ProviderOutcome, run: () => T): T {
+  return providerFailureDisposition.run(classify, run);
+}
 
 export function providerStatusOutcome(status: string): ProviderOutcome {
   switch (status) {
@@ -211,22 +218,24 @@ export async function measureProviderCall<T>(
   if (!observe) return await call();
   const startedAt = performance.now();
   let outcome: ProviderOutcome = "unknown";
+  let failureOutboxId: string | undefined;
   try {
     const result = await call();
     try { outcome = classify(result); } catch { /* A measurement cannot change the result. */ }
     return result;
   } catch (error) {
-    const status = error instanceof ProviderResponseError ? error.status
-      : error instanceof Error && "status" in error ? error.status : undefined;
-    if (typeof status === "number" && status >= 400) {
-      outcome = [429, 502, 503, 504].includes(status) ? "retryable_failure" : "final_failure";
-    } else {
-      outcome = isAmbiguousProviderFailure(error) ? "unknown"
+    try {
+      const classifyFailure = providerFailureDisposition.getStore();
+      failureOutboxId = classifyFailure ? undefined : currentOutboxExecutionId();
+      outcome = classifyFailure ? classifyFailure(error) : isAmbiguousProviderFailure(error) ? "unknown"
         : isTransientProviderFailure(error) ? "retryable_failure" : "final_failure";
-    }
+    } catch { /* Keep the provider's original error. */ }
     throw error;
   } finally {
-    try { observe({ at: new Date().toISOString(), capability, outcome, durationMs: Math.round(performance.now() - startedAt) }); }
+    try {
+      observe({ at: new Date().toISOString(), capability, outcome, durationMs: Math.round(performance.now() - startedAt),
+        ...(failureOutboxId && { failureOutboxId }) });
+    }
     catch { /* An observer cannot decide a provider outcome. */ }
   }
 }
