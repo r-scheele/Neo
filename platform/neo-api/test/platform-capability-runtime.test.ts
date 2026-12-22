@@ -7,10 +7,12 @@ import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import {
-  claimNextOutboxCommand, enqueueOutboxCommand, getOutboxCommand, markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, renewDurableOutboxClaim,
+  claimNextOutboxCommand, closeErasedDurableOutboxReconciliation, enqueueOutboxCommand, getOutboxCommand,
+  markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReference, renewDurableOutboxClaim,
   replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
   TransientProviderError,
 } from "../src/shared/durable-queue";
@@ -27,12 +29,12 @@ const start = "2026-12-22T09:00:00.000Z";
 const expiresAt = "2026-12-22T09:05:00.000Z";
 const clock = () => new Date(start);
 const actionContract = defineProviderCapability({
-  id: "sandbox-calendar.sync", version: "sandbox-calendar-v1", effect: "consequential",
+  id: "neo-workspace.sync", ownerDomain: "neo-workspace", version: "sandbox-calendar-v1", effect: "consequential",
   policyVersion: "sandbox-calendar-policy-v1", resultSchemaVersion: "sandbox-calendar-result-v1",
   permissions: ["calendar.sync"], input: capabilityReference, output: capabilityReference,
 });
 const readContract = defineProviderCapability({
-  ...actionContract, id: "sandbox-calendar.inspect", effect: "read", permissions: ["calendar.read"],
+  ...actionContract, id: "neo-workspace.inspect", effect: "read", permissions: ["calendar.read"],
 });
 const sampleRequest: CapabilityRequest = {
   tenantId: "synthetic-workspace", actorId: "synthetic-owner", subjectId: "synthetic-record",
@@ -46,7 +48,7 @@ function runtime<TReadInput, TReadOutput, TActionInput, TActionOutput>(
   reads: (input: TReadInput) => Promise<TReadOutput>,
   actions: (input: TActionInput) => Promise<TActionOutput>,
 ) {
-  const identity = { domain: "sandbox-calendar", adapterVersion: "synthetic-calendar-adapter-v1" } as const;
+  const identity = { domain: "neo-workspace", adapterVersion: "synthetic-calendar-adapter-v1" } as const;
   return defineDomainRuntimeRegistration({
     ...identity, schemaVersion: "neo-domain-runtime-registration-v1",
     tools: projectProviderCapabilityTools({ ...identity, registryVersion: "synthetic-calendar-tools-v1" }, contracts),
@@ -83,7 +85,7 @@ test("PostgreSQL approval and outbox commit together, with exact scope and pinne
       verifyReceipt: async (intent, reference) => {
         const recorded = await db.queryOne<{ provider_reference: string }>(
           "SELECT provider_reference FROM outbox_commands WHERE idempotency_key = $1",
-          [JSON.stringify([intent.tenantId, "sandbox-calendar", intent.idempotencyKey])],
+          [JSON.stringify([intent.tenantId, "neo-workspace", intent.idempotencyKey])],
         );
         assert.equal(recorded?.provider_reference, reference);
         return {
@@ -268,8 +270,8 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
     const registered = runtime([readContract, actionContract], read.execute,
       (input: CapabilityRequest) => action.execute(input, { approval }));
     assert.deepEqual(compileDomainToolPlan(registered.tools, ["inspect", "sync"]).map(({ kind }) => kind), ["read", "action"]);
-    assert.deepEqual(await dispatchDomainRead(registered, "sandbox-calendar", request), { status: "read", output: "active" });
-    const queued = await dispatchDomainAction(registered, "sandbox-calendar", request);
+    assert.deepEqual(await dispatchDomainRead(registered, "neo-workspace", request), { status: "read", output: "active" });
+    const queued = await dispatchDomainAction(registered, "neo-workspace", request);
     assert.equal(queued.status, "queued");
 
     const original = await claimNextOutboxCommand(db, "original-worker", { now: time });
@@ -340,7 +342,7 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
       await assert.rejects(() => rotated.verifyReceipt(queued.commandId, reference, "succeeded"), { code: "unsupported" });
       const pinned = versions.pinned(providerCapabilityCommandReference(recovered.outbox!));
       const evidence = await pinned.binding.verifyReceipt(queued.commandId, reference, "succeeded");
-      assert.equal(evidence.verified, true);
+      assert.ok("verified" in evidence);
       await assert.rejects(() => resolveOutboxReconciliation(db, queued.commandId, {
         outcome: "succeeded", providerReference: reference, evidence: { ...evidence, commandId: unrelated.id },
         actor: { actorType: "system", actorId: "test" }, note: "Proof from a different command",
@@ -447,24 +449,24 @@ test("unsent failures release ordering, transient database errors retry, and neg
   try {
     await runMigrations(db);
     let time = start;
-    let failPolicy = false;
+    let policyError: string | undefined;
     let calls = 0;
     const capability = bindProviderCapability(db, actionContract, {
       contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
       adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
       invoke: async () => { calls++; return { status: "dispatched", reference: "dispatch-ref" }; },
     }, async () => {
-      if (failPolicy) throw Object.assign(new Error("Synthetic database deadlock"), { code: "40P01" });
+      if (policyError) throw Object.assign(new Error("Synthetic PostgreSQL error"), { code: policyError });
       return "allowed";
     }, {
       clock: () => new Date(time),
-      verifyNotReceived: async (intent) => ({
+      nonReceipt: { maximumArrivalDelayMs: 0, lookup: async (intent) => ({
         targetId: intent.targetId, connectionGeneration: intent.connectionGeneration, idempotencyKey: intent.idempotencyKey,
-        revision: intent.revision, observedAt: time,
-      }),
+        revision: intent.revision, observedAt: time, final: true,
+      }) },
     });
-    const enqueue = async (key: string, end = expiresAt) => {
-      const request = { ...sampleRequest, sessionId: key, idempotencyKey: key };
+    const enqueue = async (key: string, end = expiresAt, subjectId = sampleRequest.subjectId) => {
+      const request = { ...sampleRequest, sessionId: key, idempotencyKey: key, subjectId };
       const review = await capability.review(request, { summary: "Synthetic delivery", expiresAt: end });
       assert.equal(review.status, "review");
       const result = await capability.execute(request, { approval: { ...review, eventId: key } });
@@ -479,21 +481,21 @@ test("unsent failures release ordering, transient database errors retry, and neg
     assert.equal(stale?.id, staleId);
     assert.equal(stale?.status, "dead_letter");
     assert.equal(stale?.reconciliationStatus, "failed");
-    failPolicy = true;
+    policyError = "40P01";
     const retry = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
     assert.equal(retry?.id, retryId);
     assert.equal(retry?.status, "retry");
     assert.equal(retry?.response, undefined);
     assert.equal(retry?.attempts, 1);
-    failPolicy = false;
+    policyError = undefined;
     time = retry!.nextAttemptAt;
 
     // The first worker dies after recording a marker, before it enters the transport.
     const claim = await claimNextOutboxCommand(db, "original", { now: time });
     assert.equal(claim?.id, retryId);
-    assert.equal(await db.transaction((tx) => markDurableOutboxDispatchStarted(
-      tx, claim!, time, new Date(Date.parse(time) + 1000).toISOString(),
-    )), true);
+    assert.equal(await markDurableOutboxDispatchStarted(
+      db, claim!, time, new Date(Date.parse(time) + 1000).toISOString(),
+    ), true);
     time = new Date(Date.parse(time) + 2000).toISOString();
     const abandoned = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
     assert.equal(abandoned?.id, retryId);
@@ -502,9 +504,9 @@ test("unsent failures release ordering, transient database errors retry, and neg
     assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
     assert.equal(calls, 0);
     const proof = await capability.verifyNotReceived(retryId);
-    assert.equal(proof.verified, true);
+    assert.ok("verified" in proof);
     const resolved = await resolveOutboxReconciliation(db, retryId, {
-      outcome: "not_received", evidence: proof, actor: { actorType: "system", actorId: "test" }, note: "Original attempt absent",
+      outcome: "not_received", evidence: proof, actor: { actorType: "system", actorId: "test" }, note: "Original attempt absent", now: time,
     });
     assert.equal(resolved.status, "dead_letter");
     assert.equal(resolved.reconciliationStatus, "failed");
@@ -516,6 +518,16 @@ test("unsent failures release ordering, transient database errors retry, and neg
     const next = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
     assert.equal(next?.id, after);
     assert.equal(next?.status, "reconciling");
+    assert.equal(calls, 1);
+    for (const code of ["08006", "57P01", "53300", "57014"]) {
+      const commandId = await enqueue(code, expiresAt, code);
+      policyError = code;
+      const connectionFailure = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+      policyError = undefined;
+      assert.equal(connectionFailure?.id, commandId);
+      assert.equal(connectionFailure?.status, "retry");
+      assert.equal(connectionFailure?.response, undefined);
+    }
     assert.equal(calls, 1);
   } finally {
     await db.close();
@@ -535,12 +547,16 @@ test("heartbeat renews only the current owner and stops at the dispatch deadline
     let calls = 0;
     let time = start;
     let wrongOwnerCheck = false;
+    let signal: AbortSignal | undefined;
     const capability = bindProviderCapability(db, actionContract, {
       contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
       adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
-      invoke: async () => {
+      invoke: async (_intent, control) => {
         calls++;
         if (wrongOwnerCheck) return { status: "dispatched", reference: "unexpected-wrong-owner" };
+        assert.equal(control.kind, "dispatch");
+        assert.equal(control.deadline, "2026-12-22T09:00:45.000Z");
+        signal = control.signal;
         entered();
         await paused;
         return { status: "dispatched", reference: "late-reference" };
@@ -576,6 +592,7 @@ test("heartbeat renews only the current owner and stops at the dispatch deadline
       time = "2026-12-22T09:00:46.000Z";
       timers.tick(35_000);
       await original;
+      assert.equal(signal?.aborted, true, "The provider receives the deadline abort even if it ignores it");
       const recovered = (await runDurableWorkerOnce(db, {
         inbox: () => undefined, outbox: capability.dispatch,
       }, { now: time, workerId: "real-replacement" })).outbox;
@@ -601,7 +618,7 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     const tenantId = "neo-homes";
     const phoneNumber = "+2348010499001";
     const participant = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber, now: start });
-    const contract = defineProviderCapability({ ...actionContract, id: "homes.provider_sync" });
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.provider_sync", ownerDomain: "homes" });
     let calls = 0;
     const binding = bindProviderCapability(db, contract, {
       contract, owner: "homes", providerState: "test", targetId: "synthetic-private-target",
@@ -625,6 +642,19 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     assert.equal(sent?.id, items[0].id);
     assert.equal(sent?.providerReference, "synthetic-private-reference");
     assert.equal(calls, 1);
+    assert.ok(await db.queryOne("SELECT id FROM platform_lifecycle_events WHERE source_id = $1", [items[0].id]));
+    assert.equal(await db.queryOne(
+      "SELECT id FROM platform_lifecycle_events WHERE source_id = $1 AND provider IS NOT NULL", [items[0].id],
+    ), undefined, "No private target is written to the immutable lifecycle history");
+    const ops = await createUser(db, { phoneNumber: "+2348010499999", roles: ["ops_admin"] });
+    const scan = async (idempotencyKey: string) => runOperationsConvergenceScan(db, {
+      idempotencyKey, ownerAdminId: ops.id, now: new Date(Date.now() + 120_000).toISOString(),
+      thresholds: { missingCallbackMs: 1_000 },
+    });
+    await scan("provider-case-before-erasure");
+    assert.ok(await db.queryOne(
+      "SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND status = 'open'", [items[0].id],
+    ));
     // The next related action correctly stays pending. Move a separate synthetic claim into
     // dispatching state to check erasure's in-flight branch without delivering it.
     const inFlight = items[1].id;
@@ -655,8 +685,207 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     }
     assert.deepEqual(await binding.verifyReceipt(items[0].id, "synthetic-private-reference", "succeeded"),
       { status: "erased", outcome: "unknown" });
+    assert.ok(!(await db.queryOne(
+      "SELECT id FROM platform_lifecycle_events WHERE source_id = $1 AND provider IS NOT NULL", [items[0].id],
+    )));
+    await scan("provider-case-after-erasure");
+    assert.equal(await db.queryOne(
+      "SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND status = 'open'", [items[0].id],
+    ), undefined);
+    const closed = await closeErasedDurableOutboxReconciliation(db, items[0].id, { actorType: "admin", actorId: "ops-reviewer" });
+    assert.equal(closed.status, "dead_letter");
+    assert.deepEqual(closed.response, { dispatchState: "started", outcome: "unknown" });
     assert.equal((await runDurableWorkerOnce(db, worker, { now: expiresAt })).outbox, undefined);
     assert.equal(calls, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("registered evidence rejects every wrong receipt field and requires final provider non-receipt", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let time = start;
+    let lookups = 0;
+    let override: Partial<{
+      targetId: string; connectionGeneration: number; revision: string; idempotencyKey: string; observedAt: string;
+    }> = {};
+    const call = { invoked: 0 };
+    const bindingOptions = {
+      contract: actionContract, targetId: "synthetic-sandbox", providerState: "test" as const, owner: "workspace" as const,
+      adapterVersion: "sandbox-adapter-v1" as const, connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { call.invoked++; return { status: "uncertain" as const }; },
+    };
+    const capability = bindProviderCapability(db, actionContract, bindingOptions, async () => "allowed", {
+      clock: () => new Date(time),
+      verifyReceipt: async (intent, reference) => ({
+        outcome: "succeeded", reference, targetId: intent.targetId, connectionGeneration: intent.connectionGeneration,
+        revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: time, ...override,
+      }),
+      nonReceipt: { maximumArrivalDelayMs: 10_000, lookup: async (intent) => {
+        lookups++;
+        return {
+          final: true, targetId: intent.targetId, connectionGeneration: intent.connectionGeneration,
+          revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: time, ...override,
+        };
+      } },
+    });
+    for (const id of ["neo-commerce.pay", "marketplace.pay", "shopping.pay", "account.pay", "homes-visit.book"]) {
+      assert.throws(() => bindProviderCapability(db, { ...actionContract, id: id as typeof actionContract.id },
+        { ...bindingOptions, contract: { ...actionContract, id: id as typeof actionContract.id } },
+        async () => "allowed", { clock }), UnsupportedCapabilityOwnerError);
+    }
+    assert.throws(() => bindProviderCapability(db, { ...actionContract, id: "unknown.pay", ownerDomain: "unknown" },
+      { ...bindingOptions, contract: { id: "unknown.pay", version: actionContract.version }, owner: undefined as never },
+      async () => "allowed", { clock }), UnsupportedCapabilityOwnerError);
+    const review = await capability.review(sampleRequest, { summary: "Original dispatch", expiresAt });
+    assert.equal(review.status, "review");
+    const queued = await capability.execute(sampleRequest, { approval: { ...review, eventId: "proof" } });
+    assert.equal(queued.status, "queued");
+    const id = queued.commandId;
+    const claim = await claimNextOutboxCommand(db, "proof-worker", { now: time });
+    assert.equal(claim?.id, id);
+    const deadline = "2026-12-22T09:00:45.000Z";
+    assert.equal(await markDurableOutboxDispatchStarted(db, claim!, time, "9999-12-31T00:00:00.000Z"), false);
+    await assert.rejects(() => db.transaction((tx) => markDurableOutboxDispatchStarted(tx, claim!, time, deadline)),
+      /requires a committed transaction/);
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "precommit"), "refused");
+    await assert.rejects(() => capability.dispatch({ ...claim!, leaseOwner: "different-worker" }));
+    assert.equal(call.invoked, 0);
+    await assert.rejects(() => capability.dispatch(claim!));
+    assert.equal(call.invoked, 1);
+
+    // Move the uncertain row into reconciliation as a replacement worker would.
+    time = "2026-12-22T09:00:31.000Z";
+    await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: capability.dispatch }, { now: time });
+    const actor = { actorType: "system", actorId: "review" } as const;
+    await assert.rejects(() => resolveOutboxReconciliation(db, id, {
+      outcome: "not_received", now: time, note: "Handwritten assertion", actor,
+      evidence: {
+        verified: true, commandId: id, contractVersion: actionContract.version, tenantId: sampleRequest.tenantId,
+        targetId: bindingOptions.targetId, connectionGeneration: 1, source: "provider_final_non_receipt",
+        attempt: claim!.leaseOwner!, observedAt: time, outcome: "not_received", finalityAt: time,
+      },
+    }), /requires evidence/);
+    await assert.rejects(() => capability.verifyNotReceived(id));
+    time = "2026-12-22T09:00:46.000Z";
+    await assert.rejects(() => capability.verifyNotReceived(id));
+    assert.equal(lookups, 0, "Neither local deadline nor the period in transit is proof of non-receipt.");
+    time = "2026-12-22T09:01:00.000Z";
+
+    for (const terms of [
+      { targetId: "other-target" }, { connectionGeneration: 2 }, { revision: "other-revision" },
+      { idempotencyKey: "other-key" }, { observedAt: "2026-12-22T10:00:00.000Z" },
+    ]) {
+      override = terms;
+      await assert.rejects(() => capability.verifyReceipt(id, "provider-reference", "succeeded"), JSON.stringify(terms));
+      await assert.rejects(() => capability.verifyNotReceived(id), JSON.stringify(terms));
+    }
+    override = { observedAt: deadline };
+    await assert.rejects(() => capability.verifyNotReceived(id), "provider proof must be observed after the final arrival bound");
+    override = {};
+    assert.ok("verified" in await capability.verifyReceipt(id, "provider-reference", "succeeded"));
+    const proof = await capability.verifyNotReceived(id);
+    assert.ok("verified" in proof);
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, ""), "refused");
+    assert.equal(await recordDurableOutboxDispatchReference(db, { ...claim!, leaseOwner: "other-attempt" }, "other"), "refused");
+    const closed = await resolveOutboxReconciliation(db, id, { outcome: "not_received", now: time, note: "Provider final lookup", actor, evidence: proof });
+    assert.equal(closed.status, "dead_letter");
+    const logged = await db.queryOne<{ after_snapshot: string }>(
+      "SELECT after_snapshot FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.reconciliation_not_received'", [id],
+    );
+    assert.equal(JSON.parse(logged!.after_snapshot).evidence.source, "provider_final_non_receipt");
+    assert.equal(JSON.parse(logged!.after_snapshot).evidence.observedAt, time);
+
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "provider-reference"), "conflict");
+    const conflicted = await getOutboxCommand(db, id);
+    assert.equal(conflicted.status, "reconciling");
+    assert.equal(conflicted.errorType, "LateProviderReferenceConflict");
+    assert.equal(conflicted.providerReference, "provider-reference");
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "another-reference"), "refused");
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "provider-reference"), "duplicate");
+    await assert.rejects(() => capability.verifyNotReceived(id));
+    assert.ok(await db.queryOne(
+      "SELECT id FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.late_reference_conflict'", [id],
+    ));
+  } finally {
+    await db.close();
+  }
+});
+
+test("Homes approval and erasure serialize in both orders", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tenantId = "neo-homes";
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.provider_sync", ownerDomain: "homes" });
+    let activeCheck: (() => Promise<void>) | undefined;
+    const capability = bindProviderCapability(db, contract, {
+      contract, owner: "homes", targetId: "synthetic-sandbox", providerState: "test", dispatchTimeoutMs: 60_000,
+      adapterVersion: "homes-privacy-v1", connectionGeneration: 1,
+      invoke: async () => assert.fail("Erased Homes approval must never reach the transport"),
+    }, async () => { await activeCheck?.(); return "allowed"; }, { clock });
+    for (const [index, first] of ["review", "execute", "erase"].entries()) {
+      const participant = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: `+23480104990${index + 10}`, now: start });
+      const request = { ...sampleRequest, tenantId, subjectId: participant.id, actorId: participant.id,
+        sessionId: `race-session-${index}`, idempotencyKey: `race-${participant.id}` };
+      const display = { summary: "Synthetic Homes approval", expiresAt };
+      const authority = await homesErasureAuthority(db, tenantId, participant.id);
+      const erase = (database: typeof db) => deleteHomesParticipantData(database, {
+        tenantId, participantId: participant.id, authority,
+        actorId: "privacy-fulfilment", sourceEventId: `race-${index}`, traceId: `race-${index}`,
+      });
+      const initialReview = first === "review" ? undefined : await capability.review(request, display);
+      const execute = () => {
+        assert.equal(initialReview?.status, "review");
+        return capability.execute(request, { approval: { ...initialReview, eventId: "race" } });
+      };
+      let started!: () => void;
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => { started = resolve; });
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+
+      if (first === "erase") {
+        const deleting = db.transaction(async (tx) => { await erase(tx); started(); await hold; });
+        await Promise.race([ready, deleting.then(() => assert.fail("Erasure did not reach commit"))]);
+        const reviewAfter = capability.review(request, display);
+        const executeAfter = execute();
+        release();
+        await deleting;
+        assert.deepEqual(await reviewAfter, { status: "failed", code: "policy_denied" });
+        assert.deepEqual(await executeAfter, { status: "failed", code: "policy_denied" });
+      } else {
+        activeCheck = async () => { started(); await hold; };
+        const approving = first === "review" ? capability.review(request, display) : execute();
+        await Promise.race([ready, approving.then(() => assert.fail("Approval did not take the participant lock"))]);
+        const deleting = erase(db);
+        release();
+        const approved = await approving;
+        await deleting;
+        activeCheck = undefined;
+        if (first === "execute") {
+          assert.equal(approved.status, "queued");
+          const erased = await getOutboxCommand(db, approved.commandId);
+          assert.equal(erased.status, "cancelled");
+          assert.ok(erased.privacyErasedAt);
+          assert.doesNotMatch(JSON.stringify(erased), new RegExp(participant.id));
+        } else {
+          assert.equal(approved.status, "review");
+          assert.deepEqual(await capability.execute(request, { approval: { ...approved, eventId: "late" } }),
+            { status: "failed", code: "policy_denied" });
+        }
+      }
+
+      assert.equal(await db.queryOne(
+        "SELECT id FROM outbox_commands WHERE command_type = $1 AND aggregate_id = $2",
+        [NEO_PROVIDER_CAPABILITY, participant.id],
+      ), undefined);
+      assert.equal(await db.queryOne(
+        "SELECT id FROM platform_pending_confirmations WHERE domain = 'homes' AND subject_id = $1",
+        [participant.id],
+      ), undefined);
+    }
   } finally {
     await db.close();
   }

@@ -404,7 +404,7 @@ async function detectFindings(
       detector: "aged_command",
       sourceType: "outbox_command",
       sourceId: row.id,
-      provider: row.provider,
+      provider: row.command_type === "neo_provider_capability" ? undefined : row.provider,
       severity: dependency ? "critical" : "warning",
       summary: `Provider command ${row.id} is aged in ${row.status}.`,
       evidence: {
@@ -425,7 +425,9 @@ async function detectFindings(
   }>(
     `SELECT id, command_type, aggregate_type, aggregate_id, provider, status, reconciliation_status, updated_at
      FROM outbox_commands
-     WHERE status = 'reconciling' AND updated_at <= $1
+     WHERE status = 'reconciling'
+       AND (updated_at <= $1 OR (command_type = 'neo_provider_capability' AND error_type = 'LateProviderReferenceConflict'))
+       AND (command_type <> 'neo_provider_capability' OR privacy_erased_at IS NULL)
      ORDER BY updated_at, id
      LIMIT 500`,
     [callbackCutoff],
@@ -435,7 +437,7 @@ async function detectFindings(
       detector: "missing_callback",
       sourceType: "outbox_command",
       sourceId: row.id,
-      provider: row.provider,
+      provider: row.command_type === "neo_provider_capability" ? undefined : row.provider,
       severity: "critical",
       summary: `Provider command ${row.id} has not converged from reconciliation.`,
       evidence: {

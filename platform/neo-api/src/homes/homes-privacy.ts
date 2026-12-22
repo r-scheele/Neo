@@ -563,11 +563,18 @@ async function revokeHomesAccess(
        AND subject_type = 'homes_provider_capability' AND actor_id NOT LIKE 'deleted:%'
        AND (actor_id IN ($3, $4, 'participant:' || $4) OR actor_id ~ $2 OR session_id ~ $2
          OR subject_id = ANY($5::text[]) OR subject_id = $4 OR canonical_payload_json ~ $2
-         OR displayed_summary ~ $2 OR COALESCE(result_json, '') ~ $2)`,
+         OR displayed_summary ~ $2 OR COALESCE(result_json, '') ~ $2)
+       ORDER BY id FOR UPDATE`,
     [tenantId, pattern, phone, participantId, subjects],
   );
   const capabilityApprovalIds = capabilityApprovals.map(({ id }) => id);
   if (capabilityApprovals.length > 0) {
+    const commands = await db.query<{ id: string }>(
+      `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND domain = 'homes' AND command_type = 'neo_provider_capability'
+        AND action_id = ANY($2::text[]) AND privacy_erased_at IS NULL ORDER BY id FOR UPDATE`,
+      [tenantId, capabilityApprovalIds],
+    );
+    const commandIds = commands.map(({ id }) => id);
     counts.outboxCommands += await count(
       `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}',
          response_json = CASE
@@ -580,12 +587,14 @@ async function revokeHomesAccess(
          reconciliation_status = CASE
            WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
              THEN 'pending' ELSE reconciliation_status END,
+         error_type = CASE WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+           THEN 'ErasedDispatchNeedsReview' ELSE error_type END,
          provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
          lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
          idempotency_key = 'erased:' || id, updated_at = $1
        WHERE tenant_id = $2 AND domain = 'homes' AND command_type = 'neo_provider_capability'
-         AND action_id = ANY($3::text[]) AND privacy_erased_at IS NULL`,
-      [now, tenantId, capabilityApprovalIds],
+         AND id = ANY($3::text[]) AND privacy_erased_at IS NULL`,
+      [now, tenantId, commandIds],
     );
     await db.execute(
       `DELETE FROM outbox_aggregate_sequences sequence

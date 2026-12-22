@@ -35,6 +35,7 @@ export type CapabilityBindingKey = CapabilityReference & {
 };
 
 export type ProviderCapabilityContract<TInput, TOutput> = Readonly<CapabilityReference & {
+  ownerDomain: string;
   effect: CapabilityEffect;
   permissions: readonly string[];
   policyVersion: VersionedContractId;

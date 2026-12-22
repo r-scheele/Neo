@@ -19,13 +19,13 @@ import { compileDomainToolPlan, resolveDomainToolAlias } from "../src/shared/pla
 const start = "2026-12-22T09:00:00.000Z";
 const expiry = "2026-12-22T09:05:00.000Z";
 const quoteContract = defineProviderCapability({
-  id: "synthetic-delivery.quote", version: "synthetic-delivery-v1", resultSchemaVersion: "delivery-quote-v1",
+  id: "neo-workspace.quote", ownerDomain: "neo-workspace", version: "synthetic-delivery-v1", resultSchemaVersion: "delivery-quote-v1",
   effect: "read", permissions: ["delivery.quote"], policyVersion: "synthetic-delivery-policy-v1",
   input: capabilityReference, output: decodeCapabilityQuote,
 });
 // Approval tokens use the existing domain grammar, including a hyphen in the domain.
 const pay = defineProviderCapability({
-  ...quoteContract, id: "synthetic-delivery.book", effect: "financial", permissions: ["delivery.book"], output: decodeCapabilityMoney,
+  ...quoteContract, id: "neo-workspace.book", effect: "financial", permissions: ["delivery.book"], output: decodeCapabilityMoney,
 });
 
 test("canonical values reject malformed currency, dates and time zones, and preserve unavailable facts", () => {
@@ -48,25 +48,25 @@ test("qualified aliases compile with both versions and duplicate contract versio
     ...quoteContract, version: "synthetic-delivery-v2", resultSchemaVersion: "delivery-quote-v2", output: decodeCapabilityMoney,
   });
   const registration = {
-    domain: "synthetic-delivery", adapterVersion: "delivery-adapter-v1", registryVersion: "delivery-tools-v1",
-    aliases: { "synthetic-delivery.price": "quote" },
+    domain: "neo-workspace", adapterVersion: "delivery-adapter-v1", registryVersion: "delivery-tools-v1",
+    aliases: { "neo-workspace.price": "quote" },
   } as const;
   const oldTools = projectProviderCapabilityTools(registration, [quoteContract, pay]);
   const newTools = projectProviderCapabilityTools(registration, [next, pay]);
   const directory = createProviderCapabilityDirectory([quoteContract, next]);
   for (const tools of [oldTools, newTools]) {
-    assert.equal(resolveDomainToolAlias(tools, "synthetic-delivery.quote", { allowLegacyUnqualified: false }), "quote");
-    const alias = resolveDomainToolAlias(tools, "synthetic-delivery.price", { allowLegacyUnqualified: false });
+    assert.equal(resolveDomainToolAlias(tools, "neo-workspace.quote", { allowLegacyUnqualified: false }), "quote");
+    const alias = resolveDomainToolAlias(tools, "neo-workspace.price", { allowLegacyUnqualified: false });
     assert.equal(compileDomainToolPlan(tools, [alias])[0].kind, "read");
     assert.equal(compileDomainToolPlan(tools, ["book"])[0].confirmation, "exact_action_digest");
-    assert.equal(directory.resolve(tools, { id: "synthetic-delivery.price", version: quoteContract.version }), quoteContract);
+    assert.equal(directory.resolve(tools, { id: "neo-workspace.price", version: quoteContract.version }), quoteContract);
     assert.equal(directory.resolve(tools, next), next);
   }
   assert.throws(() => createProviderCapabilityDirectory([quoteContract, { ...quoteContract, output: decodeCapabilityMoney }]));
   assert.throws(() => directory.resolve(newTools, { id: next.id, version: "synthetic-delivery-v99" }), { code: "unsupported" });
   assert.throws(() => directory.pinned({ id: next.id, version: "synthetic-delivery-v99" }), CapabilityContractNotFoundError);
-  assert.throws(() => directory.pinned({ id: "synthetic-delivery.price", version: next.version }), CapabilityContractNotFoundError);
-  assert.throws(() => projectProviderCapabilityTools({ ...registration, aliases: { "synthetic-delivery.quote": "book" } }, [next, pay]));
+  assert.throws(() => directory.pinned({ id: "neo-workspace.price", version: next.version }), CapabilityContractNotFoundError);
+  assert.throws(() => projectProviderCapabilityTools({ ...registration, aliases: { "neo-workspace.quote": "book" } }, [next, pay]));
 });
 
 const syntheticAdapters = [

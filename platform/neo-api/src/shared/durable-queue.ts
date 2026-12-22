@@ -470,7 +470,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     });
   }
   const preDispatch = error instanceof DurableOutboxPreDispatchError ? error : undefined;
-  const retryable = durable ? preDispatch?.retryable === true || isRetryablePostgresError(error) : isTransient(error);
+  const retryable = durable ? preDispatch?.retryable === true || isRetryableDurablePreDispatchDatabaseError(error) : isTransient(error);
   const terminal = command.attempts >= command.maxAttempts || !retryable;
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = durable
@@ -672,28 +672,76 @@ function durableOutboxDispatchStarted(command: OutboxCommand<unknown, string>): 
     && command.response !== null && "dispatchState" in command.response && command.response.dispatchState === "started";
 }
 
-export async function markDurableOutboxDispatchStarted(tx: AppDatabase, command: OutboxCommand<unknown, string>, now: string, deadline: string): Promise<boolean> {
-  if (!usesDurableOutboxDispatch(command) || !Number.isFinite(Date.parse(deadline))
-      || new Date(deadline).toISOString() !== deadline || deadline <= now) return false;
-  const expiry = await lockMessageClaim(tx, command);
-  if (!expiry || expiry <= now) return false;
-  const marked = await tx.execute(
-    `UPDATE outbox_commands SET response_json = $1, updated_at = $2, lease_expires_at = LEAST(lease_expires_at, $4)
-     WHERE id = $3 AND response_json IS NULL AND privacy_erased_at IS NULL`,
-    [canonicalJson({ dispatchState: "started", startedAt: now, deadline, attempt: command.leaseOwner }), now, command.id, deadline],
-  );
-  return Number(marked.changes) === 1;
+type DispatchMarker = { attempt: string; deadline: string };
+const MAX_DURABLE_DISPATCH_MS = 300_000;
+
+function dispatchMarker(command: OutboxCommand<unknown, string>): DispatchMarker | undefined {
+  const marker = command.response as Partial<DispatchMarker> | undefined;
+  if (!durableOutboxDispatchStarted(command) || typeof marker?.attempt !== "string"
+      || typeof marker.deadline !== "string") return undefined;
+  return { attempt: marker.attempt, deadline: marker.deadline };
 }
 
-export async function recordDurableOutboxDispatchReference(db: AppDatabase, command: OutboxCommand<unknown, string>, reference: string) {
-  if (!usesDurableOutboxDispatch(command) || !command.leaseOwner) return;
-  await db.execute(
-    `UPDATE outbox_commands SET provider_reference = $1
-     WHERE id = $2 AND tenant_id = $3 AND domain = $4 AND command_type = $5 AND provider = $6
-       AND status IN ('processing', 'reconciling') AND privacy_erased_at IS NULL AND provider_reference IS NULL
-       AND response_json::jsonb ->> 'attempt' = $7 AND response_json::jsonb ->> 'dispatchState' = 'started'`,
-    [reference, command.id, command.tenantId, command.domain, command.commandType, command.provider, command.leaseOwner],
-  );
+/** Await this top-level transaction before calling the transport. Prepare is for local checks only. */
+export async function markDurableOutboxDispatchStarted(
+  db: AppDatabase, command: OutboxCommand<unknown, string>, now: string, deadline: string,
+  checks?: {
+    lockScope?: (tx: AppDatabase) => Promise<void>;
+    prepare: (tx: AppDatabase, current: OutboxCommand) => Promise<void>;
+  },
+): Promise<boolean> {
+  if (!usesDurableOutboxDispatch(command) || !isCanonicalQueueInstant(now) || !isCanonicalQueueInstant(deadline)
+      || deadline <= now || Date.parse(deadline) - Date.parse(now) > MAX_DURABLE_DISPATCH_MS) return false;
+  return await db.transaction(async (tx) => {
+    await checks?.lockScope?.(tx);
+    const expiry = await lockMessageClaim(tx, command);
+    if (!expiry || expiry <= now) return false;
+    if (checks) await checks.prepare(tx, await getOutboxCommand(tx, command.id));
+    const marked = await tx.execute(
+      `UPDATE outbox_commands SET response_json = $1, updated_at = $2, lease_expires_at = LEAST(lease_expires_at, $4)
+       WHERE id = $3 AND response_json IS NULL AND privacy_erased_at IS NULL`,
+      [canonicalJson({ dispatchState: "started", startedAt: now, deadline, attempt: command.leaseOwner }), now, command.id, deadline],
+    );
+    return Number(marked.changes) === 1;
+  }, { requireTopLevel: true });
+}
+
+function isCanonicalQueueInstant(value: string): boolean {
+  return Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
+export async function recordDurableOutboxDispatchReference(
+  db: AppDatabase, command: OutboxCommand<unknown, string>, reference: string,
+): Promise<"recorded" | "duplicate" | "conflict" | "refused"> {
+  if (!usesDurableOutboxDispatch(command) || !command.leaseOwner || typeof reference !== "string"
+      || !reference.trim() || reference.trim() !== reference || reference.length > 256) return "refused";
+  return db.transaction(async (tx) => {
+    const row = await tx.queryOne<OutboxRow>(
+      "SELECT * FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND domain = $3 AND command_type = $4 AND provider = $5 FOR UPDATE",
+      [command.id, command.tenantId, command.domain, command.commandType, command.provider],
+    );
+    if (!row || row.privacy_erased_at) return "refused";
+    const current = mapOutbox(row);
+    if (dispatchMarker(current)?.attempt !== command.leaseOwner) return "refused";
+    if (current.providerReference) return current.providerReference === reference ? "duplicate" : "refused";
+    if (current.status === "dead_letter" && current.errorType === "ProviderAttemptNotReceived") {
+      await tx.execute(
+        `UPDATE outbox_commands SET provider_reference = $1, status = 'reconciling', reconciliation_status = 'pending',
+           error_type = 'LateProviderReferenceConflict', error_message = 'Provider reference arrived after non-receipt resolution.',
+           updated_at = $2 WHERE id = $3`,
+        [reference, new Date().toISOString(), command.id],
+      );
+      await insertAuditLogAsync(tx, {
+        actor: { actorType: "system", actorId: "durable-dispatch" }, entityType: "outbox_command", entityId: command.id,
+        action: "outbox.late_reference_conflict", before: { status: current.status, outcome: "not_received" },
+        after: { status: "reconciling", reconciliationStatus: "pending", referenceRecorded: true },
+      });
+      return "conflict";
+    }
+    if (current.status !== "processing" && current.status !== "reconciling") return "refused";
+    await tx.execute("UPDATE outbox_commands SET provider_reference = $1 WHERE id = $2", [reference, command.id]);
+    return "recorded";
+  }, { requireTopLevel: true });
 }
 
 export async function renewDurableOutboxClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now = new Date().toISOString()) {
@@ -839,13 +887,96 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
   });
 }
 
+type DurableResolutionOutcome = "succeeded" | "failed" | "not_received";
+type VerifiedDurableOutboxObservation = {
+  observedAt: string;
+  connectionGeneration: number;
+  providerReference?: string;
+  finalityAt?: string;
+};
+type DurableOutboxEvidence = Readonly<VerifiedDurableOutboxObservation & {
+  verified: true;
+  commandId: string;
+  contractVersion: string;
+  tenantId: string;
+  targetId: string;
+  attempt: string;
+  outcome: DurableResolutionOutcome;
+  source: "provider_receipt" | "provider_final_non_receipt";
+}>;
+const verifiedDurableOutboxEvidence = new WeakSet<DurableOutboxEvidence>();
+
+/** Compose with a registered provider's read-only evidence lookup, never request data. */
+export function createDurableOutboxEvidenceVerifier(
+  lookup: (command: OutboxCommand, marker: Readonly<DispatchMarker>, outcome: DurableResolutionOutcome, reference?: string) =>
+    Promise<VerifiedDurableOutboxObservation | undefined>,
+) {
+  return async (db: AppDatabase, id: string, outcome: DurableResolutionOutcome, now: string, reference?: string) => {
+    const command = await getOutboxCommand(db, id);
+    const marker = dispatchMarker(command);
+    if (command.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
+    if (!marker || command.status !== "reconciling" || !isCanonicalQueueInstant(now)) {
+      throw new Error("Durable dispatch is not available for evidence lookup.");
+    }
+    const observed = await lookup(command, Object.freeze(marker), outcome, reference);
+    if (!observed || !isCanonicalQueueInstant(observed.observedAt) || observed.observedAt > now) {
+      throw new Error("Provider lookup did not verify the original attempt.");
+    }
+    const evidence: DurableOutboxEvidence = Object.freeze({
+      ...observed, verified: true, commandId: command.id, contractVersion: command.commandContractVersion,
+      tenantId: command.tenantId, targetId: command.provider, attempt: marker.attempt, outcome,
+      source: outcome === "not_received" ? "provider_final_non_receipt" : "provider_receipt",
+    });
+    if (!matchesDurableEvidence(command, evidence, outcome, reference, now)) {
+      throw new Error("Provider lookup did not verify the original attempt.");
+    }
+    verifiedDurableOutboxEvidence.add(evidence);
+    return evidence;
+  };
+}
+
+function matchesDurableEvidence(
+  command: OutboxCommand, evidence: DurableOutboxEvidence, outcome: DurableResolutionOutcome, reference: string | undefined, now: string,
+): boolean {
+  const marker = dispatchMarker(command);
+  const binding = command.payload as { connectionGeneration?: number } | undefined;
+  if (!marker || command.privacyErasedAt || evidence.commandId !== command.id || evidence.tenantId !== command.tenantId
+      || evidence.attempt !== marker.attempt || evidence.targetId !== command.provider
+      || evidence.contractVersion !== command.commandContractVersion || evidence.connectionGeneration !== binding?.connectionGeneration
+      || evidence.outcome !== outcome || evidence.observedAt > now || evidence.providerReference !== reference) return false;
+  if (outcome === "not_received") {
+    return command.providerReference === undefined && reference === undefined && !!evidence.finalityAt
+      && isCanonicalQueueInstant(evidence.finalityAt) && evidence.finalityAt >= marker.deadline
+      && evidence.observedAt >= evidence.finalityAt && now >= marker.deadline;
+  }
+  return !!reference && (!command.providerReference || command.providerReference === reference);
+}
+
+export async function closeErasedDurableOutboxReconciliation(db: AppDatabase, id: string, actor: AuditActor, now = new Date().toISOString()) {
+  if (actor.actorType !== "admin") throw new Error("Only an operator can close an erased dispatch case.");
+  return db.transaction(async (tx) => {
+    const row = await tx.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
+    if (!row || !usesDurableOutboxDispatch({ commandType: row.command_type }) || !row.privacy_erased_at
+        || row.status !== "reconciling") throw new Error("Erased dispatch case is unavailable.");
+    await tx.execute(
+      `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed',
+         error_type = 'ErasedAttemptClosedUnknown', updated_at = $1 WHERE id = $2`, [now, id],
+    );
+    await insertAuditLogAsync(tx, {
+      actor, action: "outbox.erased_case_closed", entityType: "outbox_command", entityId: id,
+      before: { status: "reconciling" }, after: { status: "dead_letter", providerOutcome: "unknown" },
+    });
+    return getOutboxCommand(tx, id);
+  });
+}
+
 export async function resolveOutboxReconciliation(
   db: AppDatabase,
   id: string,
   input: {
     outcome: "succeeded" | "failed" | "not_received";
     providerReference?: string;
-    evidence?: { verified: true; contractVersion: string; providerReference?: string; commandId?: string; outcome?: "succeeded" | "failed" | "not_received" };
+    evidence?: DurableOutboxEvidence | { verified: true; contractVersion: string; providerReference: string };
     actor: AuditActor;
     note: string;
     now?: string;
@@ -861,13 +992,11 @@ export async function resolveOutboxReconciliation(
   const now = input.now ?? new Date().toISOString();
   let providerReference: string | undefined;
   if (input.outcome === "not_received" && !durable) throw new Error("This outbox command does not support absent-attempt evidence.");
+  const durableEvidence = durable ? input.evidence as DurableOutboxEvidence | undefined : undefined;
   if (durable) {
     const reference = input.providerReference ?? before.providerReference;
-    const referenceMatches = input.outcome === "not_received" ? reference === undefined
-      : !!reference && (!before.providerReference || reference === before.providerReference);
-    if (before.privacyErasedAt || !referenceMatches || !input.evidence?.verified || input.evidence.commandId !== before.id
-        || input.evidence.outcome !== input.outcome || input.evidence.contractVersion !== before.commandContractVersion
-        || input.evidence.providerReference !== reference) {
+    if (!durableEvidence || !verifiedDurableOutboxEvidence.has(durableEvidence)
+        || !matchesDurableEvidence(before, durableEvidence, input.outcome, reference, now)) {
       throw new Error("Durable dispatch reconciliation requires evidence for the original attempt.");
     }
     providerReference = reference;
@@ -892,6 +1021,13 @@ export async function resolveOutboxReconciliation(
     )) throw new Error("Programme message failure requires a verified delivery receipt.");
   }
   return await db.transaction(async (transaction) => {
+    if (durableEvidence) {
+      const row = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
+      if (!row || row.status !== "reconciling"
+          || !matchesDurableEvidence(mapOutbox(row), durableEvidence, input.outcome, providerReference, now)) {
+        throw new Error("Durable dispatch reconciliation evidence no longer matches the original attempt.");
+      }
+    }
     const changed = input.outcome === "succeeded"
       ? await transaction.execute(
         `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded',
@@ -902,12 +1038,12 @@ export async function resolveOutboxReconciliation(
         [providerReference, note, now, now, id, lateMessageDelivery, durable],
       )
       : await transaction.execute(
-        `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed', error_type = 'ReconciliationFailed',
+        `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed', error_type = $6,
          error_message = $1, updated_at = $2, provider_reference = CASE
            WHEN privacy_erased_at IS NULL THEN COALESCE($4, provider_reference) ELSE provider_reference END
          WHERE id = $3 AND status = 'reconciling'
            AND (NOT $5 OR (privacy_erased_at IS NULL AND (provider_reference IS NULL OR provider_reference = $4)))`,
-        [note, now, id, providerReference ?? null, durable],
+        [note, now, id, providerReference ?? null, durable, input.outcome === "not_received" ? "ProviderAttemptNotReceived" : "ReconciliationFailed"],
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);
@@ -916,7 +1052,14 @@ export async function resolveOutboxReconciliation(
       : command;
     await insertAuditLogAsync(transaction, {
       actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id,
-      before: snapshot(before), after: snapshot(after),
+      before: snapshot(before), after: durableEvidence ? {
+        status: after.status, reconciliationStatus: after.reconciliationStatus,
+        evidence: {
+          commandId: durableEvidence.commandId, outcome: durableEvidence.outcome, observedAt: durableEvidence.observedAt,
+          source: durableEvidence.source, connectionGeneration: durableEvidence.connectionGeneration,
+          contractVersion: durableEvidence.contractVersion, finalityAt: durableEvidence.finalityAt,
+        },
+      } : snapshot(after),
     });
     await recordOutboxQueueLifecycle(transaction, after, {
       code: input.outcome === "succeeded" ? "queue.reconciled" : "queue.dead_letter",
@@ -934,7 +1077,8 @@ export async function queueSnapshot(db: AppDatabase): Promise<{ inbox: Record<st
     db.query<{ status: string; count: number }>("SELECT status, COUNT(*) AS count FROM inbox_events GROUP BY status"),
     db.query<{ status: string; count: number }>("SELECT status, COUNT(*) AS count FROM outbox_commands GROUP BY status"),
     db.queryOne<{ value: string | null }>("SELECT MIN(created_at) AS value FROM inbox_events WHERE status NOT IN ('completed', 'dead_letter')"),
-    db.queryOne<{ value: string | null }>("SELECT MIN(created_at) AS value FROM outbox_commands WHERE status NOT IN ('completed', 'dead_letter', 'cancelled')"),
+    db.queryOne<{ value: string | null }>(`SELECT MIN(created_at) AS value FROM outbox_commands WHERE status NOT IN ('completed', 'dead_letter', 'cancelled')
+       AND (command_type <> '${NEO_PROVIDER_CAPABILITY}' OR privacy_erased_at IS NULL)`),
   ]);
   const inbox = Object.fromEntries(inboxRows.map((row) => [row.status, row.count]));
   const outbox = Object.fromEntries(outboxRows.map((row) => [row.status, row.count]));
@@ -1021,7 +1165,7 @@ async function recordOutboxQueueLifecycle(db: AppDatabase, command: OutboxComman
     domain: command.domain,
     sourceType: "outbox_command",
     sourceId: command.id,
-    provider: command.provider,
+    provider: usesDurableOutboxDispatch(command) ? undefined : command.provider,
   });
   await recorder.record({
     eventKey: queueLifecycleEventKey("outbox", command.id, input.code, command.attempts, input.occurredAt),
@@ -1077,6 +1221,11 @@ function sha256(value: string): string { return createHash("sha256").update(valu
 export function isRetryablePostgresError(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   return code === "40001" || code === "40P01" || code === "55P03";
+}
+
+function isRetryableDurablePreDispatchDatabaseError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  return isRetryablePostgresError(error) || code === "08006" || code === "57P01" || code === "53300" || code === "57014";
 }
 
 function isTransient(error: unknown): boolean {

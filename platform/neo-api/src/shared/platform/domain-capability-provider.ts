@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AppDatabase } from "../db";
 import {
-  AmbiguousProviderError, DurableOutboxPreDispatchError, enqueueOutboxCommand, getOutboxCommand, lockMessageClaim,
+  AmbiguousProviderError, createDurableOutboxEvidenceVerifier, DurableOutboxPreDispatchError, enqueueOutboxCommand,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY,
   recordDurableOutboxDispatchReference, type OutboxCommand,
 } from "../durable-queue";
+import { withCanonicalParticipantLock } from "../identity";
 import {
   claimDomainConfirmation, completeDomainConfirmation, createDomainConfirmation,
   defineDomainConfirmationRegistration, domainConfirmationToken, getDomainConfirmation,
@@ -63,7 +64,7 @@ export type ProviderCapabilityBinding<TInput> = Readonly<{
   providerState: ProviderState;
   owner: "homes" | "workspace" | "commerce" | "personal";
   dispatchTimeoutMs: number;
-  invoke(intent: Readonly<CapabilityIntent<TInput>>): Promise<ProviderCapabilityReply>;
+  invoke(intent: Readonly<CapabilityIntent<TInput>>, control: ProviderCallControl): Promise<ProviderCapabilityReply>;
 }>;
 
 export type CapabilityResult<T> =
@@ -79,10 +80,12 @@ export type CapabilityAuthority<TInput> = (
   db: AppDatabase, intent: Readonly<CapabilityIntent<TInput>>,
 ) => Promise<"allowed" | "policy_denied" | "not_eligible" | "stale" | "rate_limited" | "retryable_pre_dispatch">;
 
+type ProviderCallControl = { kind: "read" } | { kind: "dispatch"; deadline: string; signal: AbortSignal };
 type Approval = { id: string; token: string; eventId: string };
 type Queued = { status: "queued"; commandId: string };
 type ReceiptOutcome = "succeeded" | "failed";
-type AbsentReceipt = Omit<Receipt, "reference">;
+type AbsentReceipt = Omit<Receipt, "reference"> & { final: true };
+const supportedOwners = new Map<string, "homes" | "workspace">([["homes", "homes"], ["neo-workspace", "workspace"]]);
 export class UnsupportedCapabilityOwnerError extends CapabilityValidationError {
   constructor(readonly owner: ProviderCapabilityBinding<unknown>["owner"]) {
     super("unsupported");
@@ -134,15 +137,18 @@ export function bindProviderCapability<TInput, TOutput>(
   authorize: CapabilityAuthority<NoInfer<TInput>>,
   options: {
     clock?: () => Date; verifyReceipt?: VerifyReceipt<NoInfer<TInput>>;
-    verifyNotReceived?: (intent: Readonly<CapabilityIntent<NoInfer<TInput>>>) => Promise<AbsentReceipt | undefined>;
+    nonReceipt?: {
+      maximumArrivalDelayMs: number;
+      lookup: (intent: Readonly<CapabilityIntent<NoInfer<TInput>>>, deadline: string) => Promise<AbsentReceipt | undefined>;
+    };
   } = {},
 ) {
   const contract = defineProviderCapability(definition);
   const reference = Object.freeze({ id: contract.id, version: contract.version });
   const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs } = adapter;
   const [domain, tool] = contract.id.split(".");
-  if (["commerce", "personal"].some((blocked) => domain === blocked || domain.startsWith(`${blocked}-`))
-      || (domain === "homes" ? owner !== "homes" : owner !== "workspace")) {
+  const registeredOwner = supportedOwners.get(contract.ownerDomain);
+  if (!registeredOwner || contract.ownerDomain !== domain || registeredOwner !== owner) {
     throw new UnsupportedCapabilityOwnerError(owner);
   }
   const bindingKey = Object.freeze({ ...reference, targetId, adapterVersion, connectionGeneration });
@@ -174,6 +180,10 @@ export function bindProviderCapability<TInput, TOutput>(
   });
   const clock = options.clock ?? (() => new Date());
   const verify = options.verifyReceipt;
+  const nonReceipt = options.nonReceipt && { ...options.nonReceipt };
+  if (nonReceipt && (!Number.isSafeInteger(nonReceipt.maximumArrivalDelayMs) || nonReceipt.maximumArrivalDelayMs < 0)) {
+    throw new CapabilityValidationError();
+  }
   const now = () => clock().toISOString();
 
   function makeIntent(request: CapabilityRequest, approvalExpiresAt: string | null = null): CapabilityIntent<TInput> {
@@ -199,11 +209,27 @@ export function bindProviderCapability<TInput, TOutput>(
     if (intent.quote) assertFreshCapabilityQuote(intent.quote, time);
   }
 
+  async function lockHomesSubject(tx: AppDatabase, tenantId: string, subjectId: string): Promise<void> {
+    if (owner !== "homes") return;
+    const participant = await tx.queryOne<{ canonical_phone: string }>(
+      `SELECT canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = $2
+         AND erased_at IS NULL AND canonical_phone NOT LIKE 'deleted:%'`, [tenantId, subjectId],
+    );
+    if (!participant) throw new DurableOutboxPreDispatchError("policy_denied");
+    await withCanonicalParticipantLock(tx, participant.canonical_phone, async (locked) => {
+      const active = await locked.queryOne(
+        `SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND erased_at IS NULL
+           AND canonical_phone = $3 FOR UPDATE`, [tenantId, subjectId, participant.canonical_phone],
+      );
+      if (!active) throw new DurableOutboxPreDispatchError("policy_denied");
+    });
+  }
+
   function checkPolicy(database: AppDatabase, intent: CapabilityIntent<TInput>) {
     return evaluateDomainPolicy(policy, domain, "authorize", { db: database, intent: structuredClone(intent) });
   }
 
-  function matchesAttempt(receipt: AbsentReceipt, intent: CapabilityIntent<TInput>): boolean {
+  function matchesAttempt(receipt: Omit<Receipt, "reference">, intent: CapabilityIntent<TInput>): boolean {
     return receipt.targetId === targetId
       && receipt.connectionGeneration === connectionGeneration && receipt.revision === intent.revision
       && receipt.idempotencyKey === intent.idempotencyKey && capabilityInstant(receipt.observedAt) <= now();
@@ -217,11 +243,12 @@ export function bindProviderCapability<TInput, TOutput>(
   }
 
   async function callProvider(
-    intent: CapabilityIntent<TInput>, rememberReference?: (reference: string) => Promise<void>,
+    intent: CapabilityIntent<TInput>, control: ProviderCallControl = { kind: "read" },
+    rememberReference?: (reference: string) => Promise<void>,
   ): Promise<CapabilityResult<TOutput>> {
     let reply: ProviderCapabilityReply;
     try {
-      reply = await invoke(structuredClone(intent));
+      reply = await invoke(structuredClone(intent), control);
     } catch {
       return action ? uncertain(intent, "unknown") : failed("partial");
     }
@@ -274,19 +301,27 @@ export function bindProviderCapability<TInput, TOutput>(
     } catch (error) {
       return failedValidation(error);
     }
-    const decision = await checkPolicy(db, intent);
-    if (decision !== "allowed") return failed(decision);
-    const approvalExpiresAt = intent.quote ? [
-        expiresAt, intent.quote.expiresAt,
-        new Date(Math.min(Date.parse(intent.quote.evidence.observedAt) + intent.quote.freshnessMs,
-          Date.parse(expiresAt))).toISOString(),
-      ].sort()[0] : expiresAt;
-    const { confirmation: saved, token } = await createDomainConfirmation(db, confirmation, {
-      ...intent, actionType: tool, payload: { ...intent, approvalExpiresAt }, displayedSummary: summary,
-      subjectType: owner === "homes" ? "homes_provider_capability" : undefined,
-      expiresAt: approvalExpiresAt, now: time,
-    });
-    return { status: "review" as const, id: saved.id, token };
+    try {
+      return await db.transaction(async (tx) => {
+        await lockHomesSubject(tx, intent.tenantId, intent.subjectId);
+        const decision = await checkPolicy(tx, intent);
+        if (decision !== "allowed") return failed(decision);
+        const approvalExpiresAt = intent.quote ? [
+          expiresAt, intent.quote.expiresAt,
+          new Date(Math.min(Date.parse(intent.quote.evidence.observedAt) + intent.quote.freshnessMs,
+            Date.parse(expiresAt))).toISOString(),
+        ].sort()[0] : expiresAt;
+        const { confirmation: saved, token } = await createDomainConfirmation(tx, confirmation, {
+          ...intent, actionType: tool, payload: { ...intent, approvalExpiresAt }, displayedSummary: summary,
+          subjectType: owner === "homes" ? "homes_provider_capability" : undefined,
+          expiresAt: approvalExpiresAt, now: time,
+        });
+        return { status: "review" as const, id: saved.id, token };
+      });
+    } catch (error) {
+      if (error instanceof DurableOutboxPreDispatchError) return failed("policy_denied");
+      throw error;
+    }
   }
 
   async function execute(
@@ -314,6 +349,7 @@ export function bindProviderCapability<TInput, TOutput>(
 
     try {
       return await db.transaction(async (tx) => {
+        await lockHomesSubject(tx, intent.tenantId, intent.subjectId);
         // Serialize repeat events for this approval before loading the approved terms.
         await tx.queryOne(
           "SELECT id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = $3 FOR UPDATE",
@@ -346,6 +382,7 @@ export function bindProviderCapability<TInput, TOutput>(
         return result;
       });
     } catch (error) {
+      if (error instanceof DurableOutboxPreDispatchError) return failed("policy_denied");
       if (error instanceof PlatformDomainConfirmationError) return failed(error.code === "expired" ? "stale" : "policy_denied");
       if (error instanceof CapabilityValidationError) return failed(error.code === "stale" ? "stale" : "policy_denied");
       throw error;
@@ -375,81 +412,90 @@ export function bindProviderCapability<TInput, TOutput>(
   }
 
   async function dispatch(command: CapabilityCommand) {
-    const prepared = await db.transaction(async (tx) => {
-      const expiry = await lockMessageClaim(tx, command);
-      if (!expiry || expiry <= now()) return failed("stale");
-      const claimed = await getOutboxCommand(tx, command.id);
-      try {
-        const saved = await loadAttempt(tx, claimed);
-        const decision = await checkPolicy(tx, saved.payload);
-        if (decision !== "allowed") return failed(decision);
-        const time = now();
-        if (time >= saved.expiresAt) return failed("stale");
-        checkQuote(saved.payload, time);
-        const deadline = new Date(Date.parse(time) + dispatchTimeoutMs).toISOString();
-        if (!await markDurableOutboxDispatchStarted(tx, claimed, time, deadline)) return failed("stale");
-        return { saved, expiry, deadline };
-      } catch (error) {
-        if (error instanceof PlatformDomainConfirmationError) return failed("policy_denied");
-        if (error instanceof CapabilityValidationError) return failedValidation(error);
-        throw error;
-      }
-    }, { requireTopLevel: true });
-    if ("status" in prepared) {
-      throw new DurableOutboxPreDispatchError(prepared.code, prepared.code === "rate_limited" || prepared.code === "retryable_pre_dispatch");
+    const startedAt = now();
+    const deadline = new Date(Date.parse(startedAt) + dispatchTimeoutMs).toISOString();
+    let intent: CapabilityIntent<TInput> | undefined;
+    let leaseExpiresAt: string | undefined;
+    try {
+      const marked = await markDurableOutboxDispatchStarted(db, command, startedAt, deadline, {
+        lockScope: (tx) => lockHomesSubject(tx, command.tenantId, command.aggregateId),
+        prepare: async (tx, current) => {
+          const saved = await loadAttempt(tx, current);
+          const decision = await checkPolicy(tx, saved.payload);
+          if (decision !== "allowed") {
+            throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
+          }
+          const time = now();
+          if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
+            throw new CapabilityValidationError("stale");
+          }
+          checkQuote(saved.payload, time);
+          intent = saved.payload;
+          leaseExpiresAt = current.leaseExpiresAt;
+        },
+      });
+      if (!marked || !intent) throw new CapabilityValidationError("stale");
+    } catch (error) {
+      if (error instanceof PlatformDomainConfirmationError) throw new DurableOutboxPreDispatchError("policy_denied");
+      if (error instanceof CapabilityValidationError) throw new DurableOutboxPreDispatchError(error.code);
+      throw error;
     }
-    const { saved, expiry, deadline } = prepared;
-    const time = now();
-    if (time >= expiry || time >= deadline || time >= saved.expiresAt) return capabilityOutboxResult(uncertain(saved.payload, "unknown"));
+    const remaining = Date.parse(deadline) - Date.parse(now());
+    const approved = intent;
+    if (remaining <= 0 || !leaseExpiresAt || now() >= leaseExpiresAt || now() >= approved.approvalExpiresAt!) {
+      return capabilityOutboxResult(uncertain(approved, "unknown"));
+    }
 
-    const remember = (reference: string) => recordDurableOutboxDispatchReference(db, command, reference);
-    const delivery = callProvider(saved.payload, remember).then(async (result) => {
+    const remember = async (reference: string) => {
+      const recorded = await recordDurableOutboxDispatchReference(db, command, reference);
+      if (recorded === "refused" || recorded === "conflict") throw new AmbiguousProviderError("Provider reference requires review.");
+    };
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadlineReached = new Promise<CapabilityResult<TOutput>>((resolve) => {
+      timeout = setTimeout(() => {
+        resolve(uncertain(approved, "unknown"));
+        controller.abort();
+      }, remaining);
+    });
+    const delivery = callProvider(approved, { kind: "dispatch", deadline, signal: controller.signal }, remember).then(async (result) => {
       const providerReference = result.status === "confirmed" ? result.receipt.reference
         : result.status === "uncertain_outcome" ? result.reference : undefined;
       if (providerReference) await remember(providerReference);
       return result;
     });
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const deadlineReached = new Promise<CapabilityResult<TOutput>>((resolve) => {
-        timeout = setTimeout(() => resolve(uncertain(saved.payload, "unknown")), Date.parse(deadline) - Date.parse(time));
-      });
-      // Keep the late reference write alive, but release the worker at the deadline.
       return capabilityOutboxResult(await Promise.race([delivery, deadlineReached]));
     } finally {
       clearTimeout(timeout);
     }
   }
 
-  async function verifyReceipt(
-    commandId: string,
-    candidateReference: string,
-    outcome: ReceiptOutcome,
-  ) {
-    const command = await getOutboxCommand(db, commandId);
-    if (command.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
-    const reference = capabilityReference(candidateReference);
-    if (command.status !== "reconciling" || (command.providerReference && command.providerReference !== reference)) {
-      throw new CapabilityValidationError();
-    }
+  const verifyEvidence = createDurableOutboxEvidenceVerifier(async (command, marker, outcome, reference) => {
     const { payload: intent } = await loadAttempt(db, command);
-    const receipt = await verify?.(structuredClone(intent), reference);
-    if (!receipt || receipt.outcome !== outcome || receipt.reference !== reference || !matchesAttempt(receipt, intent)) {
-      throw new CapabilityValidationError();
+    if (outcome === "not_received") {
+      if (!nonReceipt || command.providerReference || reference !== undefined) return undefined;
+      const finalityAtMs = Date.parse(marker.deadline) + nonReceipt.maximumArrivalDelayMs;
+      if (!Number.isFinite(finalityAtMs) || Date.parse(now()) < finalityAtMs) return undefined;
+      const proof = await nonReceipt.lookup(structuredClone(intent), marker.deadline);
+      return proof?.final && matchesAttempt(proof, intent)
+        ? { observedAt: proof.observedAt, connectionGeneration, finalityAt: new Date(finalityAtMs).toISOString() }
+        : undefined;
     }
-    return { verified: true as const, commandId, contractVersion: contract.version, providerReference: reference, outcome };
+    if (reference === undefined || (command.providerReference && command.providerReference !== reference)) return undefined;
+    capabilityReference(reference);
+    const receipt = await verify?.(structuredClone(intent), reference);
+    return receipt?.outcome === outcome && receipt.reference === reference && matchesAttempt(receipt, intent)
+      ? { observedAt: receipt.observedAt, providerReference: reference, connectionGeneration }
+      : undefined;
+  });
+
+  function verifyReceipt(commandId: string, reference: string, outcome: ReceiptOutcome) {
+    return verifyEvidence(db, commandId, outcome, now(), reference);
   }
 
-  async function verifyNotReceived(commandId: string) {
-    const command = await getOutboxCommand(db, commandId);
-    if (command.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
-    if (command.status !== "reconciling" || command.providerReference) throw new CapabilityValidationError();
-    const { payload: intent } = await loadAttempt(db, command);
-    const marker = command.response as { deadline?: string } | undefined;
-    const deadline = capabilityInstant(marker?.deadline);
-    const evidence = await options.verifyNotReceived?.(structuredClone(intent));
-    if (!evidence || !matchesAttempt(evidence, intent) || evidence.observedAt < deadline) throw new CapabilityValidationError();
-    return { verified: true as const, commandId, contractVersion: contract.version, outcome: "not_received" as const };
+  function verifyNotReceived(commandId: string) {
+    return verifyEvidence(db, commandId, "not_received", now());
   }
 
   return { reference, bindingKey, review, execute, dispatch, verifyReceipt, verifyNotReceived };
