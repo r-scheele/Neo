@@ -5,7 +5,7 @@ import {
   AmbiguousProviderError, assertOutsideDurableDispatchPreparation, createDurableOutboxEvidenceVerifier,
   DurableOutboxPreDispatchError, enqueueOutboxCommand, getOutboxCommand, isRetryableDurablePreDispatchDatabaseError,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY,
-  recordDurableOutboxDispatchReference, type OutboxCommand,
+  recordDurableOutboxDispatchReference, type DurableOutboxEvidence, type OutboxCommand,
 } from "../durable-queue";
 import { withCanonicalParticipantLock } from "../identity";
 import {
@@ -78,6 +78,9 @@ export type CapabilityResult<T> =
     status: "uncertain_outcome"; dispatch: "sent" | "unknown";
     targetId: string; idempotencyKey: string; reference?: string;
   };
+
+type ProviderCallResult<T> = Exclude<CapabilityResult<T>, { status: "confirmed" }>
+  | (Extract<CapabilityResult<T>, { status: "confirmed" }> & { evidence: DurableOutboxEvidence });
 
 export type CapabilityAuthority<TInput> = (
   db: AppDatabase, intent: Readonly<CapabilityIntent<TInput>>,
@@ -253,7 +256,9 @@ export function bindProviderCapability<TInput, TOutput>(
       && receipt.idempotencyKey === intent.idempotencyKey && capabilityInstant(receipt.observedAt) <= now();
   }
 
-  function uncertain(intent: CapabilityIntent<TInput>, dispatch: "sent" | "unknown", reference?: string): CapabilityResult<TOutput> {
+  function uncertain(
+    intent: CapabilityIntent<TInput>, dispatch: "sent" | "unknown", reference?: string,
+  ): Extract<CapabilityResult<TOutput>, { status: "uncertain_outcome" }> {
     return {
       status: "uncertain_outcome", dispatch, targetId, idempotencyKey: intent.idempotencyKey,
       ...(reference === undefined ? {} : { reference }),
@@ -262,8 +267,8 @@ export function bindProviderCapability<TInput, TOutput>(
 
   async function callProvider(
     intent: CapabilityIntent<TInput>, control: ProviderCallControl = { kind: "read" },
-    rememberReference?: (reference: string) => Promise<void>,
-  ): Promise<CapabilityResult<TOutput>> {
+    confirmDispatch?: (reference: string) => Promise<DurableOutboxEvidence>,
+  ): Promise<ProviderCallResult<TOutput>> {
     let reply: ProviderCapabilityReply;
     try {
       assertOutsideDurableDispatchPreparation();
@@ -289,10 +294,9 @@ export function bindProviderCapability<TInput, TOutput>(
         };
         if (matchesAttempt(receipt, intent)) {
           try {
-            await rememberReference?.(receipt.reference);
-            const verified = await verify?.(structuredClone(intent), receipt.reference);
-            if (verified?.outcome === "succeeded" && verified.reference === receipt.reference && matchesAttempt(verified, intent)) {
-              return { status: "confirmed", dispatch: "sent", receipt, output: capabilityJson(contract.output(reply.output)) };
+            const verified = await confirmDispatch?.(receipt.reference);
+            if (verified) {
+              return { status: "confirmed", dispatch: "sent", receipt, output: capabilityJson(contract.output(reply.output)), evidence: verified };
             }
           } catch {
             return uncertain(intent, "sent", receipt.reference);
@@ -448,13 +452,19 @@ export function bindProviderCapability<TInput, TOutput>(
       };
       const controller = new AbortController();
       let timeout: ReturnType<typeof setTimeout> | undefined;
-      const deadlineReached = new Promise<CapabilityResult<TOutput>>((resolve) => {
+      const deadlineReached = new Promise<ProviderCallResult<TOutput>>((resolve) => {
         timeout = setTimeout(() => {
           resolve(uncertain(approved, "unknown"));
           controller.abort();
         }, remaining);
       });
-      const delivery = callProvider(approved, { kind: "dispatch", deadline, signal: controller.signal }, remember).then(async (result) => {
+      const confirmDispatch = async (reference: string) => {
+        await remember(reference);
+        const evidence = await verifyEvidence(db, command.id, "succeeded", now, reference, command.leaseOwner);
+        if (!("verified" in evidence)) throw new AmbiguousProviderError("Provider outcome requires verification.");
+        return evidence;
+      };
+      const delivery = callProvider(approved, { kind: "dispatch", deadline, signal: controller.signal }, confirmDispatch).then(async (result) => {
         if (result.status === "uncertain_outcome" && result.reference && result.reference !== attemptedReference) {
           await remember(result.reference);
         }
@@ -545,10 +555,13 @@ export function bindProviderCapability<TInput, TOutput>(
   return { reference, bindingKey, review, execute, dispatch, verifyReceipt, verifyNotReceived };
 }
 
-function capabilityOutboxResult<T>(result: CapabilityResult<T>) {
+function capabilityOutboxResult<T>(result: ProviderCallResult<T>) {
   if (result.status === "uncertain_outcome") {
     throw new AmbiguousProviderError("Provider outcome requires verification.", result.reference, result);
   }
-  if (result.status === "confirmed") return { providerReference: result.receipt.reference, response: result };
+  if (result.status === "confirmed") {
+    const { evidence, ...response } = result;
+    return { providerReference: response.receipt.reference, response, evidence };
+  }
   throw new AmbiguousProviderError("Provider outcome requires verification after dispatch started.");
 }

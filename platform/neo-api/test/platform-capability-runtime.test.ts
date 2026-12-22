@@ -14,7 +14,7 @@ import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { type AppDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
 import {
   claimNextOutboxCommand, closeDurableOutboxReconciliationUnknown, closeErasedDurableOutboxReconciliation, DURABLE_DISPATCH_COMMAND_TYPES, durableProviderOutcome,
-  enqueueOutboxCommand, previewDurableOutboxClose, getOutboxCommand,
+  completeOutboxCommand, enqueueOutboxCommand, previewDurableOutboxClose, getOutboxCommand,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReference, renewDurableOutboxClaim,
   replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
   TransientProviderError,
@@ -1431,27 +1431,124 @@ test("a late Homes reference survives release of the dispatch gate connection", 
   }
 });
 
-test("an opted-in handler report without a marker is uncertain and retains its reference", async () => {
+test("opted-in acknowledgements remain uncertain with or without a dispatch marker", async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    const { command } = await enqueueOutboxCommand(db, {
-      tenantId: "sandbox", domain: "neo-workspace", commandType: NEO_PROVIDER_CAPABILITY,
-      aggregateType: "item", aggregateId: "item", idempotencyKey: "unmarked-report", orderingSequence: 0,
-      provider: "sandbox", payload: { connectionGeneration: 1 }, now: start,
+    for (const mark of [false, true]) {
+      const enqueue = (key: string) => enqueueOutboxCommand(db, {
+        tenantId: "sandbox", domain: "neo-workspace", commandType: NEO_PROVIDER_CAPABILITY,
+        aggregateType: "item", aggregateId: `ack-scope-${mark}`, idempotencyKey: `ack-${mark}-${key}`, orderingSequence: 0,
+        provider: "sandbox", payload: { connectionGeneration: 1 }, now: start,
+      });
+      const { command } = await enqueue("first");
+      const next = (await enqueue("next")).command;
+      let sends = 0;
+      const reference = "synthetic-acknowledgement";
+      const worker = { inbox: () => undefined, outbox: async (claimed: NonNullable<Awaited<ReturnType<typeof claimNextOutboxCommand>>>) => {
+        sends++;
+        assert.equal(claimed.id, command.id);
+        if (mark) {
+          assert.equal(await markDurableOutboxDispatchStarted(db, claimed, start, expiresAt), true);
+          assert.equal(await recordDurableOutboxDispatchReference(db, claimed, reference), "recorded");
+          await assert.rejects(() => completeOutboxCommand(db, claimed.id, { providerReference: reference, now: start }), /claimable/);
+        }
+        return { providerReference: reference, response: { status: "sent" } };
+      } };
+      const settled = (await runDurableWorkerOnce(db, worker, { now: start })).outbox!;
+      assert.equal(settled.id, command.id);
+      assert.equal(settled.status, "reconciling");
+      assert.equal(durableProviderOutcome(settled), "unknown");
+      assert.equal(settled.providerReference, reference);
+      assert.equal((await runDurableWorkerOnce(db, worker, { now: expiresAt })).outbox, undefined);
+      assert.equal((await getOutboxCommand(db, next.id)).status, "pending");
+      assert.equal(sends, 1);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("a Homes receipt lookup returns erased and unknown if erasure commits while it waits", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tenantId = "neo-homes";
+    const participant = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: "+2348010499071", now: start });
+    const entered = milestone();
+    const release = milestone();
+    const reference = "synthetic-consent-receipt";
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.erasure_lookup", ownerDomain: "homes" });
+    const binding = bindProviderCapability(db, contract, {
+      contract, owner: "homes", providerState: "test", targetId: "sandbox", adapterVersion: "sandbox-v1",
+      connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => ({ status: "dispatched", reference }),
+    }, async () => "allowed", {
+      clock,
+      verifyReceipt: async (intent) => {
+        entered.resolve();
+        await release.promise;
+        return { outcome: "succeeded", reference, targetId: intent.targetId, revision: intent.revision,
+          connectionGeneration: intent.connectionGeneration, idempotencyKey: intent.idempotencyKey, observedAt: start };
+      },
     });
-    let sends = 0;
-    const worker = { inbox: () => undefined, outbox: async () => {
-      sends++;
-      return { providerReference: "reported-without-marker", response: { status: "sent" } };
-    } };
-    const settled = (await runDurableWorkerOnce(db, worker, { now: start })).outbox!;
-    assert.equal(settled.id, command.id);
-    assert.equal(settled.status, "reconciling");
-    assert.equal(durableProviderOutcome(settled), "unknown");
-    assert.equal(settled.providerReference, "reported-without-marker");
-    await runDurableWorkerOnce(db, worker, { now: expiresAt });
-    assert.equal(sends, 1);
+    const request = { ...sampleRequest, tenantId, actorId: participant.id, subjectId: participant.id };
+    const approval = await binding.review(request, { summary: "Synthetic Homes receipt", expiresAt });
+    assert.equal(approval.status, "review");
+    const queued = await binding.execute(request, { approval: { ...approval, eventId: "lookup-erasures" } });
+    assert.equal(queued.status, "queued");
+    const sent = await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: binding.dispatch }, { now: start });
+    assert.equal(sent.outbox?.status, "reconciling");
+
+    const pending = binding.verifyReceipt(queued.commandId, reference, "succeeded");
+    try {
+      await Promise.race([entered.promise, pending.then(() => assert.fail("Lookup must wait for the mock provider"))]);
+      await deleteHomesParticipantData(db, {
+        tenantId, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: "synthetic-lookup-erasure",
+        traceId: "synthetic-lookup-erasure", authority: await homesErasureAuthority(db, tenantId, participant.id),
+      });
+      const erased = await getOutboxCommand(db, queued.commandId);
+      assert.ok(erased.privacyErasedAt);
+      assert.equal(erased.providerReference, undefined);
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    assert.deepEqual(await pending, { status: "erased", outcome: "unknown" });
+  } finally {
+    await db.close();
+  }
+});
+
+test("replacement workers preserve the attempt cap for unmarked and marked claims", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    for (const mark of [false, true]) {
+      const { command } = await enqueueOutboxCommand(db, {
+        tenantId: "sandbox", domain: "neo-workspace", commandType: NEO_PROVIDER_CAPABILITY,
+        aggregateType: "item", aggregateId: `cap-${mark}`, idempotencyKey: `cap-${mark}`, orderingSequence: 0,
+        provider: "sandbox", payload: { connectionGeneration: 1 }, now: start, maxAttempts: 1,
+      });
+      const original = await claimNextOutboxCommand(db, "original-at-cap", { now: start });
+      assert.equal(original?.id, command.id);
+      assert.equal(original.attempts, 1);
+      if (mark) {
+        assert.equal(await markDurableOutboxDispatchStarted(db, original, start, expiresAt), true);
+        assert.equal(await recordDurableOutboxDispatchReference(db, original, "synthetic-original-reference"), "recorded");
+      }
+      let sends = 0;
+      const recovered = (await runDurableWorkerOnce(db, {
+        inbox: () => undefined,
+        outbox: () => { sends++; return { providerReference: "synthetic-replacement-reference" }; },
+      }, { now: expiresAt, workerId: "replacement-at-cap" })).outbox!;
+      assert.equal(recovered.id, command.id);
+      assert.equal(recovered.attempts, 1);
+      assert.equal(recovered.status, mark ? "reconciling" : "dead_letter");
+      assert.equal(durableProviderOutcome(recovered), mark ? "unknown" : undefined);
+      assert.equal(recovered.providerReference, mark ? "synthetic-original-reference" : undefined);
+      assert.equal(sends, 0);
+    }
   } finally {
     await db.close();
   }
