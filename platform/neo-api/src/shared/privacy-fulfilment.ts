@@ -1,3 +1,4 @@
+import { erasePersonalServiceBilling } from "../neo-core/service-billing-periods";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
@@ -757,6 +758,7 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
   // sessions, proofs and queued work keyed by the number) while the number and the queue keys
   // are still intact, and a legal hold on a category never keeps that access alive.
   if (input.executionEnabled) {
+    await erasePersonalServiceBilling(db, input.subject.userId, input.now);
     const homes = await eraseLinkedHomesParticipant(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
     // An open Homes safety report and its evidence stay with the safety team until it is closed,
     // at most HOMES_ERASURE_HOLD_DAYS. Recorded for the request's history; counts only.

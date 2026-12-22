@@ -133,6 +133,9 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.ok(completed.fulfilmentAssessment?.categoryResults.every((result) => result.outcome === "fulfilled"));
     const anonymised = await getUser(db, buyer.id);
     assert.match(anonymised.phoneNumber, /^deleted:/);
+    assert.ok((await db.queryOne(
+      "SELECT personal_billing_erased_at FROM users WHERE id = $1", [buyer.id],
+    ))?.personal_billing_erased_at);
     assert.equal(anonymised.email, null);
     assert.equal(anonymised.name, null);
     assert.equal(anonymised.defaultLocation, undefined);

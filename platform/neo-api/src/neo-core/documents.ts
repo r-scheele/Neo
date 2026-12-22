@@ -110,10 +110,14 @@ async function staffAccess(db: AppDatabase, actor: Actor, kind: NeoDocumentKind,
 
 async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: string): Promise<NeoDocumentLine[]> {
   const invoice = await db.queryOne<{
-    amount: number; currency: string; starts: Date | string; ends: Date | string; plan: string; paid: boolean;
+    amount: number; currency: string; starts: Date | string | null; ends: Date | string | null; plan: string; paid: boolean;
+    term: { count: number; unit: string } | null; review: boolean; rule: string | null; validUntil: Date | string | null;
   }>(
     `SELECT i.amount_minor_units AS amount, i.currency, i.period_starts_at AS starts, i.period_ends_at AS ends,
-       p.display_name AS plan, EXISTS (
+       p.display_name AS plan, p.lifecycle_terms->'duration' AS term, i.start_rule AS rule, i.valid_until AS "validUntil", EXISTS (
+         SELECT 1 FROM neo_billing_subscription_events e WHERE e.workspace_id = i.workspace_id
+           AND e.kind = 'payment_review' AND e.state->>'invoiceId' = i.id
+       ) AS review, EXISTS (
          SELECT 1 FROM neo_billing_invoice_receipts r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
            AND r.disposition = 'matched' AND r.amount_minor_units = i.amount_minor_units AND r.currency = i.currency
        ) AS paid
@@ -122,11 +126,19 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
     [workspaceId, invoiceId],
   );
   if (!invoice) unavailable();
-  return [
-    ["Invoice reference", invoiceId], ["Plan", invoice.plan], ["Period starts", new Date(invoice.starts).toISOString()],
-    ["Period ends", new Date(invoice.ends).toISOString()], ["Invoice amount", money(invoice.amount, invoice.currency)],
-    ["Payment status at generation", invoice.paid ? "Paid" : "Unpaid"],
-  ];
+  const lines: NeoDocumentLine[] = [["Invoice reference", invoiceId], ["Plan", invoice.plan]];
+  if (invoice.starts && invoice.ends) {
+    lines.push(["Period starts", new Date(invoice.starts).toISOString()], ["Period ends", new Date(invoice.ends).toISOString()]);
+  } else if (invoice.term) {
+    const { count, unit } = invoice.term;
+    lines.push(["Service", `Starts when payment is confirmed, lasts ${count} ${unit}${count === 1 ? "" : "s"}`]);
+  }
+  if (invoice.rule === "renewal") {
+    lines.push(["Renewal after expiry", "After expiry outside grace, a full period starts when payment is confirmed."]);
+  }
+  if (invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
+  const status = invoice.review ? "Payment received. Service has not started. We’re reviewing it." : invoice.paid ? "Paid" : "Unpaid";
+  return [...lines, ["Invoice amount", money(invoice.amount, invoice.currency)], ["Payment status at generation", status]];
 }
 
 async function receiptLines(db: AppDatabase, workspaceId: string, source: Extract<DocumentSource, { kind: "receipt" }>): Promise<NeoDocumentLine[]> {
