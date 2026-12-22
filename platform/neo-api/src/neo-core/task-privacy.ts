@@ -36,10 +36,16 @@ async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: s
 }
 
 export async function hasTaskErasureStarted(db: AppDatabase, participantId: string, requestId: string): Promise<boolean> {
+  // A previous release could record planning under the same lifecycle key as execution.
+  // The completed hold event still proves execution after a release resets the task.
   return Boolean(await db.queryOne(
     `SELECT 1 AS started FROM neo_task_erased_participants WHERE participant_id = $1 AND privacy_request_id = $2
      UNION ALL
-     SELECT 1 FROM privacy_fulfilment_tasks WHERE privacy_request_id = $2 AND attempt_count > 0
+     SELECT 1 FROM privacy_fulfilment_tasks task WHERE task.privacy_request_id = $2 AND (task.attempt_count > 0 OR EXISTS (
+       SELECT 1 FROM privacy_fulfilment_task_events event WHERE event.privacy_fulfilment_task_id = task.id
+         AND event.privacy_request_id = $2 AND event.event_type = 'completed'
+         AND event.evidence_json::jsonb @> '{"reasonCode":"legal_hold_applied"}'
+     ))
      UNION ALL
      SELECT 1 FROM platform_lifecycle_events
      WHERE tenant_id = 'neo' AND domain = 'commerce' AND source_type = 'privacy_request' AND source_id = $2

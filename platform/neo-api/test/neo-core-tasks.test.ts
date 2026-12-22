@@ -750,6 +750,32 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
       eventKey: `${heldRequest.id}:previous-execution`, stage: "action", outcome: "started",
       code: "privacy.fulfilment.requested", occurredAt: now, metadata: { executionEnabled: true },
     });
+    const plannedOwner = (await resolveCanonicalParticipant(db, participant("+2348019600007").context))!;
+    const { request: releasedRequest } = await createPrivacyDeletionRequest(db, {
+      userId: plannedOwner.userId, phoneNumber: plannedOwner.canonicalPhone,
+    });
+    await db.execute("UPDATE privacy_requests SET status = 'fulfilment_blocked' WHERE id = $1", [releasedRequest.id]);
+    await createPlatformLifecycleRecorder(db, {
+      traceId: `privacy:${releasedRequest.id}`, tenantId: "neo", domain: "commerce",
+      sourceType: "privacy_request", sourceId: releasedRequest.id, actorId: plannedOwner.userId, executionId: releasedRequest.id,
+    }).record({
+      eventKey: `${releasedRequest.id}:fulfilment:previous:requested`, stage: "action", outcome: "started",
+      code: "privacy.fulfilment.requested", occurredAt: now, metadata: { executionEnabled: false },
+    });
+    // On the previous release, planning could occupy the idempotent start event key.
+    // Releasing a hold reset the task to pending, but its completed event survived.
+    await db.execute(
+      `INSERT INTO privacy_fulfilment_tasks (id, privacy_request_id, plan_version, category, handler_version, operation,
+        subject_reference, idempotency_key, status, attempt_count, next_attempt_at, created_at, updated_at)
+       VALUES ('previous-held-task', $1, 'previous', 'conversation_records', 'previous', 'delete',
+         'synthetic-subject', 'previous-held-task', 'pending', 0, $2, $2, $2)`, [releasedRequest.id, now],
+    );
+    await db.execute(
+      `INSERT INTO privacy_fulfilment_task_events (id, privacy_fulfilment_task_id, privacy_request_id,
+        event_type, actor_type, actor_id, evidence_json, created_at)
+       VALUES ('previous-hold-applied', 'previous-held-task', $1, 'completed', 'system', 'privacy-fulfilment',
+         '{"reasonCode":"legal_hold_applied"}', $2)`, [releasedRequest.id, now],
+    );
     await runMigrations(db);
     assert.equal(await db.queryOne("SELECT 1 FROM neo_task_erased_participants WHERE participant_id = $1", [canonical.userId]), undefined);
     await assert.rejects(reviewPrivacyRequest(db, {
@@ -759,6 +785,10 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
       actor: { actorType: "admin", actorId: admin.id }, requestId: heldRequest.id, status: "rejected",
       notes: "Synthetic rejection after legacy execution with held categories", now,
     }), /Erasure has already started/);
+    await assert.rejects(reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id }, requestId: releasedRequest.id, status: "rejected",
+      notes: "Synthetic rejection after a previous hold was released", now,
+    }), /Erasure has already started/, "a previous hold must prevent rejection after release");
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM privacy_requests WHERE id = $1", [request.id]))?.status, "fulfilment_blocked");
     await createNeoTask(db, participant("+2348019600006"), { ...leaf, requestId: "rollback-private-content" }, now);
     await db.transaction(async (tx) => {
