@@ -4,24 +4,28 @@
 
 ## Decision
 
-Neo staff use the existing stepped-up admin session. Only current super admins can validate, save or publish; this temporary rule maps to scoped roles when #508 supplies them. Workspace membership grants no registry authority. Platform configuration uses the existing platform audit log, whose actor references are covered by participant erasure.
+Neo staff use the existing admin session. Only current super admins can operate the registry. Publishing also requires step-up within the existing 15-minute window. #508 will supply scoped roles. Workspace membership grants no registry authority.
 
-Migration 176 adds provider identities, environment-specific targets and immutable published revisions. It maps existing #164 provider and target keys using the owning workspace environment. Those legacy targets have no draft or publication until an operator supplies one. Connections keep their own grants, credentials, generations and callback receipts.
+Migration 176 adds platform provider identities, environment-specific targets and immutable published revisions. It backfills provider identities only. The unique target key is provider, environment and target key. PostgreSQL freezes these identity fields and restricts deletion of referenced rows.
+
+A #164 connection keeps its own workspace account key, grants, credentials, generations and receipts. Its nullable registry target link is set from trusted server configuration on an owner-authorized connect or reauthorization. Legacy grants stay unlinked until reauthorized. Two workspaces can link their grants to the same target, and deleting a workspace deletes its grants and account keys. The link reader only returns active connections and cannot confer authority. #501 must require reauthorization when the destination origin, auth profile or required scopes change. #164 continues to enforce current consent and generation.
 
 ## Manifest and publication
 
-- A single versioned schema accepts direct entry, import and attached AI drafts. Name and version identify a capability in the existing Platform Core contract format. Operations declare scopes, reviewed policy, explicit enablement, and optional field renames. Mapping values are literal field identifiers.
-- Endpoints are approved HTTPS origins. Validation checks both DNS address families and requires all returned addresses to be public. Before dispatch, the caller must resolve again, check all results, pin the connection to a checked address while preserving HTTPS hostname verification, and reject redirects unless the next destination is independently approved and pinned. [OWASP SSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
-- Auth accepts a target-scoped operator secret reference. Published manifests never contain provider secrets. Exports, errors and audit omit the reference and raw input. Audit keeps a staff actor, time, reason code and changed field names.
-- Saving a draft has zero provider effects. Publication checks the reviewed digest and draft generation under a target row lock, advances the generation, and inserts a revision PostgreSQL protects from modification and deletion. Export reimport preserves an identical draft. A redacted copy for a new target or changed auth must be bound before publication.
+- The same bounded schema validates direct entry, import and attached AI drafts. Literal field renames are declarative data. Each capability binding stores #499's qualified `{ id, version }` and resolves it through that contract directory only. A missing contract or directory blocks validation and publication. #94 owns customer-turn tool discovery. Platform `CapabilityId` remains deployment truth.
+- Each revision declares `native`, `declarative` or `mcp`. A native target names a reviewed registered adapter. #537 supplies generic declarative REST execution and #554 supplies MCP registration. #500 makes published configuration discoverable to trusted runtimes.
+- Endpoints are HTTPS origins. The draft review shows added, changed and removed origins. Publishing the reviewed digest approves those origins. A changed origin needs fresh #501 certification before dispatch. Callers must resolve both address families again, check every result, pin the connection to a checked address with HTTPS hostname verification, and reject redirects unless separately approved and pinned. [OWASP SSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+- Auth accepts only a target-scoped operator secret reference. Exports, errors and audit omit that reference and raw input. The immutable revision keeps a fixed reason code, changed field names and prior revision ID. The existing platform audit retains the actor and is covered by staff erasure.
+- Saving a draft has zero provider effects. Publication requires the reviewed redacted digest and full draft generation under a target lock. It advances the generation and inserts a revision protected from modification and deletion. Reimporting an identical export preserves the draft. A redacted import that changes the draft must be rebound before publication.
 
 ## Acceptance
 
-1. The same parser rejects invalid auth, scopes, currency, endpoint, capability version and executable fields from each intake, and accepts a plain field rename.
-2. Competing publications yield one winner. Old revisions and redacted audit remain readable.
-3. Export and reimport preserve stable identity without creating a grant or activating a provider.
-4. Discovery returns published candidates for an exact runtime environment, region, currency and enabled capability version. A legacy grant links only after workspace authorization and exact key matching.
+1. Every intake rejects executable fields and invalid auth, scope, currency, endpoint and capability versions, and accepts a literal rename.
+2. Two declarative providers for the same capability version publish and appear in discovery through configuration alone.
+3. Competing publications yield one winner. Older revisions, their reason codes and their changed fields remain readable after staff erasure.
+4. Active grants can link to one shared target through their own account keys. Unlinked, revoked or foreign connections confer no authority. Callback replay on a pre-migration grant continues to work.
+5. Discovery returns enabled operations on the latest revision matching the runtime environment, region, currency and exact capability. Older revisions load by exact ID for pinned work.
 
 ## Release and rollback
 
-Publishing provides a candidate for #501. #501 owns credential readiness, certification, activation, revocation and dispatch fences. #499 supplies provider-specific capability contracts, #554 and #536 supply importers, and #537 owns REST execution. Reverting the application removes the operator route and discovery reader. Keep the additive tables and historical revisions.
+Until #501, withdraw a candidate from discovery by publishing a revision with its operations disabled. #501 activation and dispatch fences override discovery and pins. Certification and pins bind the immutable revision ID. The stored digest includes credential references and the visible review digest excludes them. Adapter versions come from the reviewed native registration or the generic executor, the credential version is the reference suffix, and callback URLs come from the reviewed deployment binding. A new manifest schema is added alongside existing readable revisions. Application rollback removes the route and discovery reader while retaining additive tables and revisions.
