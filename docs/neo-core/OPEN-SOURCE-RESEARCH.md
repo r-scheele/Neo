@@ -410,10 +410,15 @@ repeats a form POST. Playwright's `page.route` handler sees only the first addre
   | Response | What Neo does |
   |---|---|
   | Not a redirect | Pass it to the page with `route.fulfill` |
-  | 303 | Resolve `Location` and check it against the approved result pages. If it matches, abort the route and open that address with a new GET. If not, treat it as unclear |
+  | 303 | Resolve `Location` and check it against the approved result pages. Abort the route either way. If it matches, open that address with a new GET, under the rule below. If it is missing, invalid or not approved, open nothing; the result is unclear and a person checks it |
   | 307, 308 or any other redirect | Abort the route. Do not pass the redirect to the page. The result is unclear; a person checks it |
   | Error or dropped connection | Abort the route. The result is unclear; a person checks it |
 
+- The new GET must not follow redirects either: an approved page could redirect to one that
+  is not approved. Intercept that GET too and send it with `route.fetch`, using
+  `maxRedirects: 0` and `maxRetries: 0`. Pass a non-redirect response to the page with
+  `route.fulfill`. On any redirect, abort the route and open nothing more; the result is
+  unclear and a person checks it.
 - Set `serviceWorkers: "block"`, because service workers can bypass interception
   (`class-page.md:3803`).
 - Do not use Playwright's separate request API for submits; it also follows redirects.
@@ -421,6 +426,9 @@ repeats a form POST. Playwright's `page.route` handler sees only the first addre
   - a normal 303: one GET reaches the approved result page, and the browser shows its
     expected content;
   - a 303 to an address that is not approved: no request reaches it;
+  - a 303 to an approved page that redirects again to an unapproved page on the same host:
+    one GET reaches the approved page, no request reaches the unapproved page, and the
+    result is unclear;
   - a same-origin 307 and a cross-origin 308: no request reaches either target;
   - a Basic 401, and a connection dropped after the server has accepted the POST.
 
