@@ -14,13 +14,15 @@ Checked at `94dac651`.
 - A won chargeback releases the reserve but leaves the order `disputed`, so the payout stays held for good.
 - The attempt is marked started before the last checks. A stop by the kill switch or a check looks like a transfer that may have been sent, and any finished attempt blocks a new one.
 - A late success after a chargeback reserved the money makes the available balance negative. Every later read, and the loss itself, then throws.
-- The seller page also throws after any paid payout, because it still expects the paid money in the payable accounts.
+- The seller page throws after a paid payout because it still expects the paid money in the payable accounts. The seller and creator pages also filter out the paid record when the original payment is refunded.
 
 ## 2. Decisions
 
 ### 2.1 Proof that the provider was never called
 
-`started_at` becomes the marker. It is committed in its own top-level transaction immediately before `createTransfer`, by an update that must change one row; otherwise the call is not made. The checks, the recipient decryption and the operations block all run before it.
+`started_at` is a one-time marker. After eligibility checks, recipient decryption and the operations block, the worker commits it in a top-level transaction. The update must change exactly one queued attempt with no existing marker. Only the worker that commits that fresh marker can call `createTransfer`.
+
+A restart, transport reset or expired lease after the marker sends the attempt to reconciliation with the existing transfer key and any stored provider reference. Neo never sends a marked transfer again with the same key. A provider lookup that returns `not_found`, including one contradicted by newer evidence, cannot reopen dispatch. An unknown outcome stays in reconciliation. A signed callback, a terminal provider lookup or audited operations resolution can settle the original attempt.
 
 An attempt is **never sent** only when all of these hold. One SQL expression in `payout-execution.ts` decides it for every caller.
 
@@ -34,7 +36,7 @@ An attempt is **never sent** only when all of these hold. One SQL expression in 
 | Before the marker commits | No `started_at` | Allowed after the steps below |
 | Between the marker and the call | `started_at` set | Never. This is uncertain, not proof |
 | During or after the call, or a provider rejection | `started_at` set | Never |
-| Redelivery of a started attempt stopped by a check | `reconciling` | Never |
+| Retry or reclaim after the marker | `reconciling`, without another provider call | Never |
 
 The old release sets `started_at` before its checks, so an attempt it stopped during those checks stays closed to a new one. That is the safe reading.
 
@@ -47,9 +49,9 @@ The old release sets `started_at` before its checks, so an attempt it stopped du
 | Worker already claimed the cancelled attempt's command | The queue needs the claim to settle, so the worker stops without a call and the failure hook closes the command as `cancelled`. Queuing a new attempt closes any left behind. |
 | Chargeback won | Reserve released. The order returns to the status recorded when the chargeback opened, only if the payment is confirmed and no other chargeback, refund or return case is open. |
 | Late success after the money was reserved or lost | The journal uses available money, then the reserve, then the existing recovery balance. |
-| Kill switch or a check stops delivery | Attempt and payout `failed`, never sent. |
+| Kill switch or a check stops delivery before the marker | Attempt and payout `failed`, never sent. |
 
-After a win nothing is sent. The next read runs the normal eligibility rules, and the owner must confirm the recipient and amount again.
+After a win nothing is sent. The next read runs the normal eligibility rules, and the owner must confirm the recipient and amount again. After a loss or refund, the seller and creator still see a stored confirmed transfer in Paid history, with its original amount and no new payout action.
 
 ### 2.3 New attempt
 
@@ -100,7 +102,7 @@ Each change writes an audit row. Other stranded rows are left for the scan and s
 - **Both releases running:** the old release can write `dispute_held` again after the migration. New readers treat it as `held` permanently, and the next write corrects it. There is no `CHECK` constraint, because it would make the old release fail to record a chargeback.
 - **Rollback:** redeploy the previous build. It reads `held`, and it refuses any second attempt because of the first. No down migration is needed.
 
-New attempts should start only once every worker runs the new release, because the old one does not check earlier attempts at delivery. Transfers are off, so this needs no step now.
+Keep transfer delivery off until every worker runs the new release. Older workers can resend a marked command and do not check earlier attempts at delivery. Transfers are off, so this needs no step now.
 
 ## 5. Tests
 
@@ -109,8 +111,8 @@ New file `platform/neo-api/test/payout-stranded.test.ts`, on PostgreSQL with two
 | Rule | Test |
 | --- | --- |
 | One transfer at most, ledger balances | Chargeback opened before the claim, after the claim and during the call, each won and lost. Also a call that times out, with success arriving before and after the result. |
-| Pages load | Summary and seller page read after every step of those cases, and for an old `dispute_held` row. |
-| Uncertain attempt never repeats | Crash between marker and call, timeout, provider rejection, provider evidence, failed after `not_found`. |
+| Pages load | Summary and seller page read after each step and for an old `dispute_held` row. Verify the stored Paid transfer on both authenticated owner pages after a chargeback loss. |
+| Uncertain attempt never repeats | Crash between marker and call, transport reset, enabled-worker reclaim, and newer signed pending evidence after a `not_found` poll. Check that the old replay form cannot reopen dispatch and terminal evidence still settles the attempt. |
 | Stop, reopen, send once | Kill switch, for a seller and a creator. |
 | Order of races | Chargeback against queue, claim, marker, provider call and callback, forced each way. |
 | Staff | Role, note, CSRF, audit, and refusal when anything is uncertain. |
