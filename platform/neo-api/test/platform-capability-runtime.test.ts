@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { clearTimeout as clearRealTimeout, setTimeout as setRealTimeout } from "node:timers";
 
 import { createUser } from "../src/commerce/commerce";
 import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-core/external-connections";
@@ -9,9 +11,10 @@ import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
-import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { type AppDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
 import {
-  claimNextOutboxCommand, closeErasedDurableOutboxReconciliation, enqueueOutboxCommand, getOutboxCommand,
+  claimNextOutboxCommand, closeDurableOutboxReconciliationUnknown, closeErasedDurableOutboxReconciliation,
+  enqueueOutboxCommand, getOutboxCommand,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReference, renewDurableOutboxClaim,
   replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
   TransientProviderError,
@@ -24,6 +27,60 @@ import {
 } from "../src/shared/platform/domain-capability-provider";
 import { defineDomainRuntimeRegistration, dispatchDomainAction, dispatchDomainRead } from "../src/shared/platform/domain-runtime";
 import { compileDomainToolPlan } from "../src/shared/platform/domain-tools";
+import { withHomesCapabilityDispatchGate } from "../src/shared/platform/homes-capability-dispatch";
+
+function milestone() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function waitForMilestone<T>(milestone: Promise<T>, message: string): Promise<T> {
+  let timeout: ReturnType<typeof setRealTimeout> | undefined;
+  try {
+    return await Promise.race([milestone, new Promise<never>((_, reject) => {
+      timeout = setRealTimeout(() => reject(new Error(message)), 5_000);
+    })]);
+  } finally {
+    clearRealTimeout(timeout);
+  }
+}
+
+function observeDatabase(db: AppDatabase, hooks: {
+  execute?: (sql: string) => void;
+  executed?: (sql: string, changes: number) => void;
+  committed?: (sql: string) => void;
+  advisory?: (key: string) => void;
+}): AppDatabase {
+  function wrap(target: AppDatabase, writes?: string[]): AppDatabase {
+    return new Proxy(target, {
+      get(obj, key) {
+        if (key === "execute") return async (sql: string, params?: unknown[]) => {
+          hooks.execute?.(sql);
+          const result = await obj.execute(sql, params);
+          if (Number(result.changes)) writes?.push(sql);
+          hooks.executed?.(sql, Number(result.changes));
+          return result;
+        };
+        if (key === "transaction") return async <T>(
+          action: (tx: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean },
+        ) => {
+          const pending: string[] = [];
+          const result = await obj.transaction((tx) => action(wrap(tx, pending)), options);
+          for (const sql of pending) hooks.committed?.(sql);
+          return result;
+        };
+        if (key === "withAdvisoryLock") return <T>(name: string, action: () => Promise<T> | T) => {
+          hooks.advisory?.(name);
+          return obj.withAdvisoryLock(name, action);
+        };
+        const value = Reflect.get(obj, key);
+        return typeof value === "function" ? value.bind(obj) : value;
+      },
+    });
+  }
+  return wrap(db);
+}
 
 const start = "2026-12-22T09:00:00.000Z";
 const expiresAt = "2026-12-22T09:05:00.000Z";
@@ -42,6 +99,11 @@ const sampleRequest: CapabilityRequest = {
   input: "record-1",
 };
 const runtimeCapability = { version: "synthetic-runtime-v1" as const, contract: {} };
+
+async function assertParticipantLocked(db: AppDatabase, participantId: string) {
+  await assert.rejects(() => db.queryOne("SELECT id FROM homes_participants WHERE id = $1 FOR UPDATE NOWAIT", [participantId]),
+    { code: "55P03" });
+}
 
 function runtime<TReadInput, TReadOutput, TActionInput, TActionOutput>(
   contracts: ProviderCapabilityContract<unknown, unknown>[],
@@ -536,19 +598,41 @@ test("unsent failures release ordering, transient database errors retry, and neg
 
 test("heartbeat renews only the current owner and stops at the dispatch deadline", async (t) => {
   const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const rounds = Number(process.env.NEO_TEST_HEARTBEAT_ROUNDS ?? 1);
+    for (let round = 0; round < rounds; round++) {
+      await t.test(`round ${round + 1}`, (cycle) => checkHeartbeat(cycle, db, round));
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+async function checkHeartbeat(t: TestContext, db: AppDatabase, round: number) {
   const timers = t.mock.timers;
   timers.enable({ apis: ["setInterval", "setTimeout"] });
   let release!: () => void;
   const paused = new Promise<void>((resolve) => { release = resolve; });
   try {
-    await runMigrations(db);
+    const renewed = milestone();
+    const lateCommitted = milestone();
+    const observedDb = observeDatabase(db, {
+      executed: (sql, changes) => {
+        if (changes && sql.includes("SET lease_expires_at = LEAST($1")) renewed.resolve();
+      },
+      committed: (sql) => {
+        if (sql.includes("SET provider_reference = $1 WHERE id = $2")) lateCommitted.resolve();
+      },
+    });
+    const request = { ...sampleRequest, subjectId: `heartbeat-${round}`, idempotencyKey: `heartbeat-${round}` };
     let entered!: () => void;
     const dispatched = new Promise<void>((resolve) => { entered = resolve; });
     let calls = 0;
     let time = start;
     let wrongOwnerCheck = false;
     let signal: AbortSignal | undefined;
-    const capability = bindProviderCapability(db, actionContract, {
+    const capability = bindProviderCapability(observedDb, actionContract, {
       contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
       adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
       invoke: async (_intent, control) => {
@@ -562,9 +646,9 @@ test("heartbeat renews only the current owner and stops at the dispatch deadline
         return { status: "dispatched", reference: "late-reference" };
       },
     }, async () => "allowed", { clock: () => new Date(time) });
-    const review = await capability.review(sampleRequest, { summary: "Synthetic deadline", expiresAt });
+    const review = await capability.review(request, { summary: "Synthetic deadline", expiresAt });
     assert.equal(review.status, "review");
-    const record = await capability.execute(sampleRequest, { approval: { ...review, eventId: "deadline" } });
+    const record = await capability.execute(request, { approval: { ...review, eventId: "deadline" } });
     assert.equal(record.status, "queued");
     const worker = {
       inbox: () => undefined,
@@ -579,15 +663,13 @@ test("heartbeat renews only the current owner and stops at the dispatch deadline
         return capability.dispatch(command);
       },
     };
-    const original = runDurableWorkerOnce(db, worker, { now: start, clock: () => time, workerId: "real-original" });
+    const original = runDurableWorkerOnce(observedDb, worker, { now: start, clock: () => time, workerId: "real-original" });
     try {
       await Promise.race([dispatched, original.then(() => assert.fail("Expected call within the live lease"))]);
       time = "2026-12-22T09:00:20.000Z";
       timers.tick(10_000);
-      let observed = await getOutboxCommand(db, record.commandId);
-      for (let count = 0; count < 12 && observed.leaseExpiresAt === "2026-12-22T09:00:30.000Z"; count++) {
-        observed = await getOutboxCommand(db, record.commandId);
-      }
+      await waitForMilestone(renewed.promise, "Heartbeat did not renew the lease");
+      const observed = await getOutboxCommand(db, record.commandId);
       assert.equal(observed.leaseExpiresAt, "2026-12-22T09:00:45.000Z", "Heartbeat must extend the lease only through the deadline");
       time = "2026-12-22T09:00:46.000Z";
       timers.tick(35_000);
@@ -602,14 +684,13 @@ test("heartbeat renews only the current owner and stops at the dispatch deadline
       release();
       await original;
     }
-    let late = await getOutboxCommand(db, record.commandId);
-    for (let count = 0; count < 12 && !late.providerReference; count++) late = await getOutboxCommand(db, record.commandId);
+    await waitForMilestone(lateCommitted.promise, "The late reference did not commit");
+    const late = await getOutboxCommand(db, record.commandId);
     assert.equal(late.providerReference, "late-reference");
   } finally {
     timers.reset();
-    await db.close();
   }
-});
+}
 
 test("Homes erasure clears provider data and preserves a redacted uncertain attempt", async () => {
   const db = openTestDatabase();
@@ -625,7 +706,7 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
       adapterVersion: "homes-sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
       invoke: async () => { calls++; return { status: "dispatched", reference: "synthetic-private-reference" }; },
     }, async () => "allowed", { clock });
-    const items = [];
+    const items: { status: "sent" | "in-flight" | "pending"; id: string; reviewId: string }[] = [];
     for (const status of ["sent", "in-flight", "pending"] as const) {
       const request = {
         ...sampleRequest, tenantId, actorId: participant.id, subjectId: participant.id, sessionId: status,
@@ -692,9 +773,25 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     assert.equal(await db.queryOne(
       "SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND status = 'open'", [items[0].id],
     ), undefined);
-    const closed = await closeErasedDurableOutboxReconciliation(db, items[0].id, { actorType: "admin", actorId: "ops-reviewer" });
-    assert.equal(closed.status, "dead_letter");
-    assert.deepEqual(closed.response, { dispatchState: "started", outcome: "unknown" });
+    const buyer = await createUser(db, { phoneNumber: "+2348010499998", roles: ["buyer"] });
+    const note = "Privacy request fulfilled";
+    await assert.rejects(() => closeErasedDurableOutboxReconciliation(db, items[0].id,
+      { actorType: "user", actorId: ops.id }, note, expiresAt), /admin/i);
+    await assert.rejects(() => closeErasedDurableOutboxReconciliation(db, items[0].id,
+      { actorType: "admin", actorId: buyer.id }, note, expiresAt), /admin/i);
+    const closed = await closeErasedDurableOutboxReconciliation(db, items[0].id,
+      { actorType: "admin", actorId: ops.id }, note, expiresAt);
+    assert.deepEqual(closed, { id: items[0].id, providerOutcome: "unknown", resolution: "closed_by_operator" });
+    const closedRow = await getOutboxCommand(db, items[0].id);
+    assert.equal(closedRow.status, "dead_letter");
+    assert.deepEqual(closedRow.response, { dispatchState: "started", outcome: "unknown" });
+    await runOperationsConvergenceScan(db, {
+      idempotencyKey: "closed-erased-provider-case", ownerAdminId: ops.id, now: "2027-01-01T00:00:00.000Z",
+      thresholds: { agedCommandMs: 1_000, missingCallbackMs: 1_000 },
+    });
+    assert.equal(await db.queryOne(
+      "SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND status = 'open'", [items[0].id],
+    ), undefined);
     assert.equal((await runDurableWorkerOnce(db, worker, { now: expiresAt })).outbox, undefined);
     assert.equal(calls, 1);
   } finally {
@@ -788,6 +885,10 @@ test("registered evidence rejects every wrong receipt field and requires final p
     assert.ok("verified" in await capability.verifyReceipt(id, "provider-reference", "succeeded"));
     const proof = await capability.verifyNotReceived(id);
     assert.ok("verified" in proof);
+    await assert.rejects(() => resolveOutboxReconciliation(db, id, {
+      outcome: "not_received", now: time, note: "Unregistered evidence beyond the final arrival bound", actor,
+      evidence: { ...proof },
+    }), /requires evidence/);
     assert.equal(await recordDurableOutboxDispatchReference(db, claim!, ""), "refused");
     assert.equal(await recordDurableOutboxDispatchReference(db, { ...claim!, leaseOwner: "other-attempt" }, "other"), "refused");
     const closed = await resolveOutboxReconciliation(db, id, { outcome: "not_received", now: time, note: "Provider final lookup", actor, evidence: proof });
@@ -803,8 +904,13 @@ test("registered evidence rejects every wrong receipt field and requires final p
     assert.equal(conflicted.status, "reconciling");
     assert.equal(conflicted.errorType, "LateProviderReferenceConflict");
     assert.equal(conflicted.providerReference, "provider-reference");
-    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "another-reference"), "refused");
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "another-reference"), "conflict");
+    assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "another-reference"), "conflict");
     assert.equal(await recordDurableOutboxDispatchReference(db, claim!, "provider-reference"), "duplicate");
+    const additional = await getOutboxCommand(db, id);
+    assert.equal(additional.providerReference, "provider-reference");
+    assert.deepEqual((additional.response as { conflictingReferences: string[] }).conflictingReferences,
+      ["provider-reference", "another-reference"]);
     await assert.rejects(() => capability.verifyNotReceived(id));
     assert.ok(await db.queryOne(
       "SELECT id FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.late_reference_conflict'", [id],
@@ -828,12 +934,15 @@ test("Homes approval and erasure serialize in both orders", async () => {
     }, async () => { await activeCheck?.(); return "allowed"; }, { clock });
     for (const [index, first] of ["review", "execute", "erase"].entries()) {
       const participant = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: `+23480104990${index + 10}`, now: start });
-      const request = { ...sampleRequest, tenantId, subjectId: participant.id, actorId: participant.id,
+      const approvingActor = await getOrCreateHomesParticipant(db, {
+        tenantId, phoneNumber: `+23480104990${index + 20}`, now: start,
+      });
+      const request = { ...sampleRequest, tenantId, subjectId: participant.id, actorId: `participant:${approvingActor.id}`,
         sessionId: `race-session-${index}`, idempotencyKey: `race-${participant.id}` };
       const display = { summary: "Synthetic Homes approval", expiresAt };
-      const authority = await homesErasureAuthority(db, tenantId, participant.id);
+      const authority = await homesErasureAuthority(db, tenantId, approvingActor.id);
       const erase = (database: typeof db) => deleteHomesParticipantData(database, {
-        tenantId, participantId: participant.id, authority,
+        tenantId, participantId: approvingActor.id, authority,
         actorId: "privacy-fulfilment", sourceEventId: `race-${index}`, traceId: `race-${index}`,
       });
       const initialReview = first === "review" ? undefined : await capability.review(request, display);
@@ -859,8 +968,13 @@ test("Homes approval and erasure serialize in both orders", async () => {
         activeCheck = async () => { started(); await hold; };
         const approving = first === "review" ? capability.review(request, display) : execute();
         await Promise.race([ready, approving.then(() => assert.fail("Approval did not take the participant lock"))]);
-        const deleting = erase(db);
-        release();
+        let deleting: ReturnType<typeof erase>;
+        try {
+          await assertParticipantLocked(db, approvingActor.id);
+        } finally {
+          deleting = erase(db);
+          release();
+        }
         const approved = await approving;
         await deleting;
         activeCheck = undefined;
@@ -885,6 +999,325 @@ test("Homes approval and erasure serialize in both orders", async () => {
         "SELECT id FROM platform_pending_confirmations WHERE domain = 'homes' AND subject_id = $1",
         [participant.id],
       ), undefined);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("Homes erasure and marked provider dispatch settle in either order", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tenantId = "neo-homes";
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.provider_sync", ownerDomain: "homes" });
+    for (const [index, dispatchFirst] of [true, false].entries()) {
+      const subject = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: `+234801049903${index}`, now: start });
+      const actor = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber: `+234801049904${index}`, now: start });
+      const authority = await homesErasureAuthority(db, tenantId, actor.id);
+      const policyEntered = milestone();
+      const policyMayContinue = milestone();
+      const transportEntered = milestone();
+      const transportMayFinish = milestone();
+      const referenceCommitted = milestone();
+      const gateRequested = milestone();
+      const eraseRequested = milestone();
+      const gate = `homes-capability-dispatch:${tenantId}:${actor.id}`;
+      const runtimeDb = observeDatabase(db, {
+        advisory: (key) => { if (key === gate) gateRequested.resolve(); },
+        committed: (sql) => { if (sql.includes("SET provider_reference = $1 WHERE id = $2")) referenceCommitted.resolve(); },
+      });
+      const erasureDb = observeDatabase(db, { advisory: (key) => { if (key === gate) eraseRequested.resolve(); } });
+      const erase = (database: AppDatabase) => deleteHomesParticipantData(database, {
+        tenantId, participantId: actor.id, actorId: "privacy-fulfilment", authority,
+        sourceEventId: `dispatch-race-${index}`, traceId: `dispatch-race-${index}`,
+      });
+      let checkLocks = false;
+      let calls = 0;
+      const binding = bindProviderCapability(runtimeDb, contract, {
+        contract, owner: "homes", providerState: "test", targetId: "race-sandbox",
+        adapterVersion: "homes-race-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+        invoke: async () => {
+          calls++;
+          transportEntered.resolve();
+          await transportMayFinish.promise;
+          return { status: "dispatched", reference: "original-reference" };
+        },
+      }, async () => {
+        if (checkLocks) {
+          policyEntered.resolve();
+          await policyMayContinue.promise;
+        }
+        return "allowed";
+      }, { clock });
+      const request = { ...sampleRequest, tenantId, actorId: `participant:${actor.id}`, subjectId: subject.id,
+        idempotencyKey: `dispatch-race-${index}` };
+      const reviewed = await binding.review(request, { summary: "Review Homes dispatch race", expiresAt });
+      assert.equal(reviewed.status, "review");
+      const queued = await binding.execute(request, { approval: { ...reviewed, eventId: "dispatch-race" } });
+      assert.equal(queued.status, "queued");
+      const startWorker = () => runDurableWorkerOnce(db, { inbox: () => undefined, outbox: binding.dispatch }, { now: start });
+
+      if (dispatchFirst) {
+        checkLocks = true;
+        const worker = startWorker();
+        let deleting: ReturnType<typeof erase> | undefined;
+        try {
+          await waitForMilestone(policyEntered.promise, "Marked dispatch never reached its policy check");
+          await assertParticipantLocked(db, actor.id);
+          await assertParticipantLocked(db, subject.id);
+          policyMayContinue.resolve();
+          await waitForMilestone(transportEntered.promise, "Provider transport never started");
+
+          deleting = erase(erasureDb);
+          await waitForMilestone(eraseRequested.promise, "Erasure never requested the dispatch gate");
+          assert.equal((await getOutboxCommand(db, queued.commandId)).privacyErasedAt, undefined);
+          assert.ok(await db.queryOne("SELECT id FROM homes_participants WHERE id = $1 FOR UPDATE NOWAIT", [actor.id]),
+            "Erasure must wait without preventing a provider reference from settling");
+          transportMayFinish.resolve();
+          await waitForMilestone(referenceCommitted.promise, "The original provider reference could not settle");
+        } finally {
+          policyMayContinue.resolve();
+          transportMayFinish.resolve();
+          await Promise.all([worker, deleting]);
+        }
+        assert.equal(calls, 1);
+      } else {
+        let worker: ReturnType<typeof startWorker> | undefined;
+        const independentWorker = AsyncLocalStorage.bind(startWorker);
+        await withHomesCapabilityDispatchGate(db, tenantId, [actor.id], async () => {
+          worker = independentWorker();
+          await waitForMilestone(gateRequested.promise, "Worker did not reach the transport gate");
+          await erase(db);
+          transportMayFinish.resolve();
+        });
+        await worker;
+        assert.equal(calls, 0, "Erasure committed after the dispatch marker but before transport");
+      }
+      const erased = await getOutboxCommand(db, queued.commandId);
+      assert.ok(erased.privacyErasedAt);
+      assert.equal(erased.providerReference, undefined);
+      assert.deepEqual(erased.response, { dispatchState: "started", outcome: "unknown" });
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("expired local dispatch preparation rolls back without marking or invoking the provider", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let time = start;
+    let calls = 0;
+    const read = bindProviderCapability(db, readContract, {
+      contract: readContract, owner: "workspace", providerState: "test", targetId: "sandbox",
+      adapterVersion: "sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { calls++; return { status: "read", output: "record" }; },
+    }, async () => "allowed", { clock });
+    const binding = bindProviderCapability(db, actionContract, {
+      contract: actionContract, owner: "workspace", providerState: "test", targetId: "sandbox",
+      adapterVersion: "sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => assert.fail("Expired local checks cannot reach transport"),
+    }, async () => "allowed", { clock });
+    const reviewed = await binding.review(sampleRequest, { summary: "Marker deadline", expiresAt });
+    assert.equal(reviewed.status, "review");
+    const queued = await binding.execute(sampleRequest, { approval: { ...reviewed, eventId: "marker" } });
+    assert.equal(queued.status, "queued");
+    const claim = await claimNextOutboxCommand(db, "marker-worker", { now: start });
+    assert.equal(claim?.id, queued.commandId);
+    const deadline = "2026-12-22T09:00:00.500Z";
+    let nested: unknown;
+    const observed = observeDatabase(db, {
+      executed: (sql) => { if (sql.includes("SET response_json = $1, updated_at")) time = deadline; },
+    });
+    assert.equal(await markDurableOutboxDispatchStarted(observed, claim!, start, deadline, {
+      clock: () => time,
+      prepare: async () => { nested = await read.execute(sampleRequest); },
+    }), false);
+    assert.deepEqual(nested, { status: "failed", code: "partial" });
+    assert.equal(calls, 0);
+    assert.equal((await getOutboxCommand(db, queued.commandId)).response, undefined);
+
+    time = start;
+    const suspended = milestone();
+    let signal: AbortSignal | undefined;
+    const timed = markDurableOutboxDispatchStarted(db, claim!, start, deadline, {
+      prepare: async (_tx, _current, checking) => { signal = checking; await suspended.promise; },
+    });
+    try {
+      assert.equal(await waitForMilestone(timed, "Hung preparation held the transaction past its deadline"), false);
+      assert.equal(signal?.aborted, true);
+      assert.equal((await getOutboxCommand(db, queued.commandId)).response, undefined);
+      assert.ok(await db.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE NOWAIT", [queued.commandId]));
+    } finally {
+      suspended.resolve();
+      await timed;
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("operator closes unknown, late references are retained and promote reconciliation", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const ops = await createUser(db, { phoneNumber: "+2348010499051", roles: ["ops_admin"] });
+    const buyer = await createUser(db, { phoneNumber: "+2348010499052", roles: ["buyer"] });
+    let time = start;
+    let calls = 0;
+    let result: "confirmed" | "uncertain" = "uncertain";
+    const binding = bindProviderCapability(db, actionContract, {
+      contract: actionContract, owner: "workspace", providerState: "test", targetId: "sandbox",
+      adapterVersion: "sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async (intent) => {
+        calls++;
+        if (result === "uncertain") return { status: "uncertain" };
+        return { status: "confirmed", output: "record", receipt: {
+          reference: "original-reference", targetId: "sandbox", connectionGeneration: 1, revision: intent.revision,
+          idempotencyKey: intent.idempotencyKey, observedAt: time,
+        } };
+      },
+    }, async () => "allowed", {
+      clock: () => new Date(time),
+      verifyReceipt: async (intent, reference) => ({
+        outcome: reference === "failure-receipt" ? "failed" : "succeeded",
+        reference, targetId: "sandbox", connectionGeneration: 1, revision: intent.revision,
+        idempotencyKey: intent.idempotencyKey, observedAt: time,
+      }),
+    });
+    const enqueue = async (key: string) => {
+      const request = { ...sampleRequest, idempotencyKey: key };
+      const reviewed = await binding.review(request, { summary: "Synthetic operator resolution", expiresAt });
+      assert.equal(reviewed.status, "review");
+      const queued = await binding.execute(request, { approval: { ...reviewed, eventId: key } });
+      assert.equal(queued.status, "queued");
+      return queued.commandId;
+    };
+    let original!: NonNullable<Awaited<ReturnType<typeof claimNextOutboxCommand>>>;
+    const worker = {
+      inbox: () => undefined, outbox: (command: typeof original) => { original = command; return binding.dispatch(command); },
+    };
+    const id = await enqueue("unknown");
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox?.status, "reconciling");
+    const unknownClaim = original;
+    const dependent = await enqueue("dependent");
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
+    const actor = { actorType: "admin", actorId: ops.id } as const;
+    await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id,
+      { actorType: "admin", actorId: buyer.id }, "Reviewed", time), /admin/i);
+    await assert.rejects(() => closeDurableOutboxReconciliationUnknown(db, id, actor, "", time), /note/i);
+    const note = "Reviewed provider history, outcome could not be determined";
+    assert.deepEqual(await closeDurableOutboxReconciliationUnknown(db, id, actor, note, time),
+      { id, providerOutcome: "unknown", resolution: "closed_by_operator" });
+    const closed = await getOutboxCommand(db, id);
+    assert.equal(closed.errorType, "ProviderOutcomeClosedUnknown");
+    const audit = await db.queryOne<{ after_snapshot: string }>(
+      "SELECT after_snapshot FROM audit_logs WHERE entity_id = $1 AND action = 'outbox.unknown_outcome_closed'", [id],
+    );
+    assert.deepEqual(JSON.parse(audit!.after_snapshot), { providerOutcome: "unknown", resolution: "closed_by_operator", note });
+
+    time = "2026-12-22T09:00:05.000Z";
+    result = "confirmed";
+    const succeeded = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(succeeded?.id, dependent);
+    assert.equal(succeeded?.status, "completed");
+    const successClaim = original;
+    result = "uncertain";
+    const failedId = await enqueue("verified-failure");
+    const failedAttempt = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(failedAttempt?.id, failedId);
+    const failedClaim = original;
+    const failureProof = await binding.verifyReceipt(failedId, "failure-receipt", "failed");
+    const failed = await resolveOutboxReconciliation(db, failedId, {
+      outcome: "failed", actor, providerReference: "failure-receipt", evidence: failureProof, note: "Provider returned failure",
+    });
+    assert.equal(failed.status, "dead_letter");
+    assert.equal(await recordDurableOutboxDispatchReference(db, failedClaim, "failure-late"), "conflict");
+    assert.equal((await getOutboxCommand(db, failedId)).providerReference, "failure-receipt");
+    assert.equal(await recordDurableOutboxDispatchReference(db, unknownClaim, "manual-late"), "conflict");
+    assert.equal(await recordDurableOutboxDispatchReference(db, successClaim, "success-late"), "conflict");
+    assert.equal(await recordDurableOutboxDispatchReference(db, successClaim, "open-additional"), "conflict");
+    const reopened = await getOutboxCommand(db, dependent);
+    assert.equal(reopened.providerReference, "original-reference");
+    assert.deepEqual((reopened.response as { conflictingReferences: string[] }).conflictingReferences,
+      ["success-late", "open-additional"]);
+    assert.equal((await getOutboxCommand(db, id)).providerReference, "manual-late");
+
+    await runOperationsConvergenceScan(db, {
+      idempotencyKey: "immediate-reference-conflict", ownerAdminId: ops.id, now: new Date().toISOString(),
+      thresholds: { missingCallbackMs: 60 * 60 * 1000 },
+    });
+    for (const sourceId of [id, dependent, failedId]) {
+      assert.ok(await db.queryOne(
+        "SELECT id FROM operations_convergence_cases WHERE source_id = $1 AND detector = 'missing_callback' AND status = 'open'",
+        [sourceId],
+      ));
+    }
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
+    assert.equal(calls, 3);
+  } finally {
+    await db.close();
+  }
+});
+
+test("reference persistence retries only the database and stops on a refused or conflicting reference", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const write = "SET provider_reference = $1 WHERE id = $2";
+    for (const mode of ["retry", "refused", "conflict"]) {
+      let writes = 0;
+      let sends = 0;
+      let verifies = 0;
+      let claim!: NonNullable<Awaited<ReturnType<typeof claimNextOutboxCommand>>>;
+      const instrumented = observeDatabase(db, { execute: (sql) => {
+        if (sql.includes(write) && ++writes === 1 && mode === "retry") {
+          throw Object.assign(new Error("Synthetic database disconnect"), { code: "57P01" });
+        }
+      } });
+      const binding = bindProviderCapability(instrumented, actionContract, {
+        contract: actionContract, owner: "workspace", providerState: "test", targetId: "sandbox",
+        adapterVersion: "sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+        invoke: async (intent) => {
+          sends++;
+          if (mode === "conflict") assert.equal(await recordDurableOutboxDispatchReference(db, claim, "prior"), "recorded");
+          if (mode === "refused") {
+            await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2",
+              [JSON.stringify({ dispatchState: "started", attempt: "different-attempt", deadline: expiresAt }), claim.id]);
+          }
+          return { status: "confirmed", output: "record", receipt: {
+            targetId: "sandbox", reference: "acknowledged", connectionGeneration: 1, observedAt: start,
+            revision: intent.revision, idempotencyKey: intent.idempotencyKey,
+          } };
+        },
+      }, async () => "allowed", {
+        clock,
+        verifyReceipt: async (intent, reference) => {
+          verifies++;
+          return { outcome: "succeeded", reference, observedAt: start, ...intent };
+        },
+      });
+      const request = { ...sampleRequest, subjectId: mode, idempotencyKey: mode };
+      const reviewed = await binding.review(request, { summary: "Check persistence", expiresAt });
+      assert.equal(reviewed.status, "review");
+      const queued = await binding.execute(request, { approval: { ...reviewed, eventId: mode } });
+      assert.equal(queued.status, "queued");
+      const settled = (await runDurableWorkerOnce(db, {
+        inbox: () => undefined, outbox: (command) => { claim = command; return binding.dispatch(command); },
+      }, { now: start })).outbox;
+      assert.equal(settled?.id, queued.commandId);
+      assert.equal(sends, 1);
+      if (mode === "retry") {
+        assert.equal(writes, 2);
+        assert.equal(verifies, 1);
+        assert.equal(settled?.status, "completed");
+      } else {
+        assert.equal(verifies, 0);
+        assert.equal(settled?.status, "reconciling");
+        assert.equal(settled?.providerReference, mode === "conflict" ? "prior" : undefined);
+      }
     }
   } finally {
     await db.close();

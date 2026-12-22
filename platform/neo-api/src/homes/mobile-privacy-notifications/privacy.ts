@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../../shared/identity";
+import { withHomesCapabilityDispatchGate } from "../../shared/platform/homes-capability-dispatch";
 import { deleteHomesParticipantData, HOMES_ERASURE_HOLD_RETAINED_RECORD } from "../homes-privacy";
 import { confirmHomesSearchAction, stageHomesSearchAction } from "../homes-searches";
 import { revokeHomesDeviceTokensForParticipant } from "./devices";
@@ -245,15 +246,16 @@ export async function confirmHomesPrivacyRequest(
   db: AppDatabase,
   input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
 ): Promise<HomesPrivacyRequest> {
-  // Erasure and credential issuance share the canonical participant lock, taken first.
+  // Wait for provider dispatch before taking the canonical lock shared with credential issuance.
   const participant = await db.queryOne<{ canonical_phone: string }>(
     "SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2",
     [input.participantId, input.tenantId],
   );
   const confirm = () => confirmHomesPrivacyRequestLocked(db, input);
-  return participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+  return withHomesCapabilityDispatchGate(db, input.tenantId, [input.participantId], async () =>
+    participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
     ? await withCanonicalParticipantLock(db, participant.canonical_phone, async () => await confirm())
-    : await confirm();
+    : await confirm());
 }
 
 async function confirmHomesPrivacyRequestLocked(

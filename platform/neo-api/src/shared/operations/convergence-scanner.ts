@@ -388,12 +388,14 @@ async function detectFindings(
             created_at, updated_at, lease_expires_at
      FROM outbox_commands
      WHERE (
+       (
        status IN ('pending', 'retry') AND updated_at <= $1
      ) OR (
        status = 'processing' AND updated_at <= $2 AND (lease_expires_at IS NULL OR lease_expires_at <= $3)
      ) OR (
        status = 'dead_letter' AND updated_at <= $1
-     )
+     )) AND (command_type <> 'neo_provider_capability' OR
+       (privacy_erased_at IS NULL AND error_type IS DISTINCT FROM 'ProviderOutcomeClosedUnknown'))
      ORDER BY updated_at, id
      LIMIT 500`,
     [agedCommandCutoff, agedCommandCutoff, now],

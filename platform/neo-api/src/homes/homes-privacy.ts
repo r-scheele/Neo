@@ -7,6 +7,7 @@ import {
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
 export type HomesErasureAuthority =
@@ -85,7 +86,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     const held = await holdOpenSafetyReports(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, authority: input.authority, now });
     const revoked = await revokeHomesAccess(transaction, {
       tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, now,
-      pattern: selectors?.pattern, subjects: selectors?.subjects ?? [participant.id], held,
+      pattern: selectors?.pattern, subjects: selectors?.subjects ?? [participant.id], held, canonicalParticipantId,
     });
     await transaction.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) SELECT storage_key,tenant_id,version,$1 FROM homes_profile_photos WHERE tenant_id=$2 AND participant_id=$3 ON CONFLICT DO NOTHING", [now, input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
@@ -201,9 +202,9 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     });
     return { searchesDeleted: searches.length, listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes, holds: held.reports.length };
   };
-  return canonicalParticipantPhoneKeyOf(current.canonical_phone)
+  return withHomesCapabilityDispatchGate(db, input.tenantId, [input.participantId], async () => canonicalParticipantPhoneKeyOf(current.canonical_phone)
     ? await withCanonicalParticipantLock(db, current.canonical_phone, async (transaction) => await erase(transaction))
-    : await db.transaction(erase);
+    : await db.transaction(erase));
 }
 
 /** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
@@ -495,7 +496,10 @@ async function eraseAuditSnapshots(
  */
 async function revokeHomesAccess(
   db: AppDatabase,
-  input: { tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[]; held: HomesErasureHeldRows },
+  input: {
+    tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[];
+    held: HomesErasureHeldRows; canonicalParticipantId: string | null;
+  },
 ): Promise<Record<string, number>> {
   const { tenantId, participantId, phone, now, subjects } = input;
   // Without a canonical number there is nothing to match: this pattern matches no text.
@@ -561,11 +565,11 @@ async function revokeHomesAccess(
   const capabilityApprovals = await db.query<{ id: string; subject_id: string }>(
     `SELECT id, subject_id FROM platform_pending_confirmations WHERE tenant_id = $1 AND domain = 'homes'
        AND subject_type = 'homes_provider_capability' AND actor_id NOT LIKE 'deleted:%'
-       AND (actor_id IN ($3, $4, 'participant:' || $4) OR actor_id ~ $2 OR session_id ~ $2
+       AND (actor_id IN ($3, $4, 'participant:' || $4, $6) OR actor_id ~ $2 OR session_id ~ $2
          OR subject_id = ANY($5::text[]) OR subject_id = $4 OR canonical_payload_json ~ $2
          OR displayed_summary ~ $2 OR COALESCE(result_json, '') ~ $2)
        ORDER BY id FOR UPDATE`,
-    [tenantId, pattern, phone, participantId, subjects],
+    [tenantId, pattern, phone, participantId, subjects, input.canonicalParticipantId],
   );
   const capabilityApprovalIds = capabilityApprovals.map(({ id }) => id);
   if (capabilityApprovals.length > 0) {
