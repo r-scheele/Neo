@@ -1,7 +1,8 @@
 import type { OpenAiConversationPlannerConfig } from "./commerce-conversation-contracts";
+import { wrapUntrustedData } from "./context/untrusted-text";
 import { createOpenAiJsonPlannerTransport } from "./whatsapp-provider";
 
-export const GREETING_PROMPT_VERSION = "neo-greeting-prompt-v1" as const;
+export const GREETING_PROMPT_VERSION = "neo-greeting-prompt-v2" as const;
 
 const GREETING_REQUEST_TIMEOUT_MS = 5_000;
 // Short enough that a greeting line plus a checkpoint stays well inside WhatsApp's 1024-character interactive body.
@@ -133,6 +134,8 @@ export function createOpenAiGreetingWriter(config: OpenAiConversationPlannerConf
 
 export function openAiGreetingPayload(model: string, input: GreetingContext): Record<string, unknown> {
   const local = new Intl.DateTimeFormat("en-NG", { weekday: "long", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Africa/Lagos" }).format(new Date(input.now));
+  const originalGreeting = input.body.trim();
+  const greeting = wrapUntrustedData("user_message", Array.from(originalGreeting).slice(0, 80).join(""));
   return {
     model,
     input: [
@@ -153,7 +156,10 @@ export function openAiGreetingPayload(model: string, input: GreetingContext): Re
       },
       {
         role: "user",
-        content: JSON.stringify({ greeting: Array.from(input.body.trim()).slice(0, 80).join(""), localTimeInNigeria: local }),
+        content: JSON.stringify({
+          greeting: { ...greeting, truncated: greeting.content.length < originalGreeting.length },
+          localTimeInNigeria: local,
+        }),
       },
     ],
     text: {
