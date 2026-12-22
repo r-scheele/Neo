@@ -408,12 +408,12 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
       if (failCompletion) {
         await db.execute(`CREATE OR REPLACE FUNCTION fail_registration_completion() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN
-            IF NEW.code = 'queue.completed' AND NEW.domain = 'neo-registration'
+            IF NEW.status = 'completed' AND OLD.status <> 'completed' AND NEW.domain = 'neo-registration'
               THEN RAISE EXCEPTION 'Synthetic registration completion write failure'; END IF;
             RETURN NEW;
           END;
         $$`);
-        await db.execute(`CREATE TRIGGER fail_registration_completion BEFORE INSERT ON platform_lifecycle_events
+        await db.execute(`CREATE TRIGGER fail_registration_completion BEFORE UPDATE ON outbox_commands
           FOR EACH ROW EXECUTE FUNCTION fail_registration_completion()`);
       }
       requireCertification = scenario === "missing certification";
@@ -423,7 +423,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
       beforeTransport = undefined;
       echoProofInError = false;
       rejection = undefined;
-      if (failCompletion) await db.execute("DROP TRIGGER fail_registration_completion ON platform_lifecycle_events");
+      if (failCompletion) await db.execute("DROP TRIGGER fail_registration_completion ON outbox_commands");
       const result = await confirmationFor(scenarioPath);
       assert.ok(result);
       if (scenario === "skipped completion") {
@@ -452,7 +452,7 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
         assert.equal(settled.providerReference, providerReference);
         assert.equal(settled.attempts, 1);
         assert.equal(sent.length, deliveriesBefore + 1);
-        t.diagnostic("F5: after the mocked send succeeded, a PostgreSQL lifecycle write failure rolled back completion. The matching signed receipt settled it once.");
+        t.diagnostic("F5: after the mocked send succeeded, a PostgreSQL command settlement failure rolled back completion. The matching signed receipt settled it once.");
       } else if (scenario === "unknown" || scenario === "gateway timeout") {
         assert.equal(result.status, "reconciling");
         const marker = JSON.parse(result.response_json!);

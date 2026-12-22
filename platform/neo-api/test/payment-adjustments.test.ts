@@ -42,6 +42,9 @@ test("queues one full refund, preserves pending ambiguity, and posts the provide
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payment_refund' AND source_id = $1", [payment.id]))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_adjustment_evidence WHERE payment_id = $1", [payment.id]))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_type = 'payment_adjustment_notice'"))?.count, 2);
+    assert.deepEqual(await db.query(
+      "SELECT DISTINCT trace_id FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_type = 'payment_adjustment_notice'",
+    ), [{ trace_id: queued.command.traceId }]);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM settlement_reserve_lots WHERE payment_id = $1", [payment.id]))?.status, "consumed");
   });
 });
