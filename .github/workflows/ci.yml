@@ -62,7 +62,8 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # The serial suite already takes about 88 minutes; leave headroom so it finishes instead of being cancelled.
+    timeout-minutes: 120
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:17-alpine

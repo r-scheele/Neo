@@ -342,50 +342,7 @@ export async function searchPublishedProductsWithOptions(
   }
 
   // ponytail: in-memory ranking is fine until catalogue size needs PostgreSQL full-text search.
-  const rows = await db.query<ProductSearchRow>(
-      `SELECT
-        products.*,
-        product_variants.id AS variant_id,
-        product_variants.product_id AS variant_product_id,
-        product_variants.sku AS variant_sku,
-        product_variants.name AS variant_name,
-        product_variants.attributes_json AS variant_attributes_json,
-        product_variants.price AS variant_price,
-        product_variants.quantity_available AS variant_quantity_available,
-        product_variants.reserved_quantity AS variant_reserved_quantity,
-        product_variants.weight_kg AS variant_weight_kg,
-        product_variants.status AS variant_status,
-        product_variants.created_at AS variant_created_at,
-        product_variants.updated_at AS variant_updated_at,
-        stores.name AS store_name,
-        stores.description AS store_description,
-        merchants.id AS merchant_id,
-        merchants.category AS merchant_category,
-        merchants.business_name AS merchant_business_name,
-        merchants.description AS merchant_description,
-        merchants.verification_status AS merchant_verification_status
-       FROM products
-       INNER JOIN product_variants ON product_variants.product_id = products.id
-       INNER JOIN stores ON stores.id = products.store_id
-       INNER JOIN merchants ON merchants.id = stores.merchant_id
-       LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
-       LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
-       LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
-       WHERE products.status = 'published'
-         AND product_variants.status = 'active'
-         AND product_variants.quantity_available > product_variants.reserved_quantity
-         AND (
-           merchant_system_variant_projections.id IS NULL OR (
-             merchant_system_variant_projections.availability = 'available'
-             AND merchant_system_variant_projections.fresh_until::timestamptz >= $1::timestamptz
-             AND merchant_system_product_projections.availability = 'available'
-             AND merchant_system_product_projections.fresh_until::timestamptz >= $1::timestamptz
-             AND merchant_system_connections.status = 'connected'
-             AND merchant_system_connections.provider_state <> 'disabled'
-           )
-         )`,
-      [options.now ?? new Date().toISOString()],
-    );
+  const rows = await availablePublishedRows(db, options.now);
 
   const ranked = rows
     .filter((row) => matchesSearchIntent(row, intent))
@@ -410,6 +367,95 @@ export async function searchPublishedProductsWithOptions(
 
   const results = [...byProduct.values()].map(mapSearchResult);
   return options.limit === undefined ? results : results.slice(0, Math.max(0, options.limit));
+}
+
+/** Every active variant of a published product that can be sold right now, including fresh merchant-system projections only. */
+async function availablePublishedRows(db: AppDatabase, now?: string): Promise<ProductSearchRow[]> {
+  return await db.query<ProductSearchRow>(
+    `SELECT
+      products.*,
+      product_variants.id AS variant_id,
+      product_variants.product_id AS variant_product_id,
+      product_variants.sku AS variant_sku,
+      product_variants.name AS variant_name,
+      product_variants.attributes_json AS variant_attributes_json,
+      product_variants.price AS variant_price,
+      product_variants.quantity_available AS variant_quantity_available,
+      product_variants.reserved_quantity AS variant_reserved_quantity,
+      product_variants.weight_kg AS variant_weight_kg,
+      product_variants.status AS variant_status,
+      product_variants.created_at AS variant_created_at,
+      product_variants.updated_at AS variant_updated_at,
+      stores.name AS store_name,
+      stores.description AS store_description,
+      merchants.id AS merchant_id,
+      merchants.category AS merchant_category,
+      merchants.business_name AS merchant_business_name,
+      merchants.description AS merchant_description,
+      merchants.verification_status AS merchant_verification_status
+     FROM products
+     INNER JOIN product_variants ON product_variants.product_id = products.id
+     INNER JOIN stores ON stores.id = products.store_id
+     INNER JOIN merchants ON merchants.id = stores.merchant_id
+     LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
+     LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
+     LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
+     WHERE products.status = 'published'
+       AND product_variants.status = 'active'
+       AND product_variants.quantity_available > product_variants.reserved_quantity
+       AND (
+         merchant_system_variant_projections.id IS NULL OR (
+           merchant_system_variant_projections.availability = 'available'
+           AND merchant_system_variant_projections.fresh_until::timestamptz >= $1::timestamptz
+           AND merchant_system_product_projections.availability = 'available'
+           AND merchant_system_product_projections.fresh_until::timestamptz >= $1::timestamptz
+           AND merchant_system_connections.status = 'connected'
+           AND merchant_system_connections.provider_state <> 'disabled'
+         )
+       )`,
+    [now ?? new Date().toISOString()],
+  );
+}
+
+export type CatalogueOverview = {
+  /** Distinct published products with at least one sellable variant. */
+  productCount: number;
+  /** Categories by product count, largest first. */
+  categories: { name: string; productCount: number }[];
+  /** A few sellable products at their cheapest sellable variant, spread across categories before repeating one. */
+  highlights: CatalogueSearchResult[];
+};
+
+/** What a buyer can actually buy right now: category counts and a few products, all read from sellable records. */
+export async function catalogueOverview(db: AppDatabase, options: { now?: string; highlightLimit?: number } = {}): Promise<CatalogueOverview> {
+  const cheapest = new Map<string, ProductSearchRow>();
+  for (const row of await availablePublishedRows(db, options.now)) {
+    const existing = cheapest.get(row.id);
+    if (!existing || row.variant_price < existing.variant_price || (row.variant_price === existing.variant_price && row.variant_id < existing.variant_id)) cheapest.set(row.id, row);
+  }
+  const byCategory = new Map<string, ProductSearchRow[]>();
+  for (const row of [...cheapest.values()].sort((a, b) => a.variant_price - b.variant_price || a.id.localeCompare(b.id))) {
+    const category = catalogueCategoryName(row.category);
+    byCategory.set(category, [...(byCategory.get(category) ?? []), row]);
+  }
+  const categories = [...byCategory.entries()]
+    .map(([name, rows]) => ({ name, productCount: rows.length }))
+    .sort((a, b) => b.productCount - a.productCount || a.name.localeCompare(b.name));
+  const highlightLimit = Math.max(0, options.highlightLimit ?? 3);
+  const highlights: ProductSearchRow[] = [];
+  // Round-robin across categories so a large category does not hide the rest.
+  for (let round = 0; highlights.length < highlightLimit; round += 1) {
+    const picked = categories.map((category) => byCategory.get(category.name)?.[round]).filter((row): row is ProductSearchRow => Boolean(row));
+    if (!picked.length) break;
+    highlights.push(...picked.slice(0, highlightLimit - highlights.length));
+  }
+  return { productCount: cheapest.size, categories, highlights: highlights.map(mapSearchResult) };
+}
+
+/** The buyer-facing name of a stored category: case and separators never split one category in two. */
+export function catalogueCategoryName(category: string): string {
+  const value = category.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : "Other";
 }
 
 export async function publishedCatalogueVariant(db: AppDatabase, variantId: string, now?: string): Promise<CatalogueSearchResult | undefined> {
