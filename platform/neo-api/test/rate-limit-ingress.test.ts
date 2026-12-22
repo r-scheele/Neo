@@ -164,7 +164,9 @@ test("slow callback reads leave room for other clients and release their slots",
       const req = request(origin + path, { method: "POST", headers: { "Content-Length": "100", "X-Forwarded-For": slowClient } });
       pending.push(req);
       req.write("{");
-      return once(req, "response", { signal: AbortSignal.timeout(9000) });
+      const answer = once(req, "response", { signal: AbortSignal.timeout(9000) });
+      void answer.catch(() => undefined);
+      return answer;
     });
     await delay(100);
     const callback = whatsappCallback("synthetic-wa-during-slow-reads");
@@ -238,6 +240,7 @@ test("callback buffer budget is released on success, timeout, disconnect and ove
   const body = (address?: string, maxBytes = 8) => {
     const req = incoming("127.0.0.1");
     const result = reader(req, address, maxBytes);
+    void result.catch(() => undefined);
     return { req, result };
   };
   for (const finish of ["success", "timeout", "disconnect", "oversize"]) {
@@ -275,7 +278,10 @@ test("callback process cap rejects an additional unresolved read and releases co
   const requests = Array.from({ length: 128 }, () => incoming("127.0.0.1"));
   const reads = requests.map((req) => reader(req, undefined, 512));
   try {
-    await assert.rejects(reader(incoming("127.0.0.1"), undefined, 512), { status: 503 });
+    const extra = incoming("127.0.0.1");
+    const overflow = reader(extra, undefined, 512);
+    extra.push(null);
+    await assert.rejects(overflow, { status: 503 });
   } finally {
     for (const req of requests) req.push(null);
     await Promise.all(reads);
