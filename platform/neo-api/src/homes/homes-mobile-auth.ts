@@ -23,7 +23,7 @@ export type HomesMobileAuthErrorCode =
   | "verification_required";
 
 export class HomesMobileAuthError extends Error {
-  constructor(public code: HomesMobileAuthErrorCode, message: string) {
+  constructor(public code: HomesMobileAuthErrorCode, message: string, readonly retryAfterSeconds?: number) {
     super(message);
     this.name = "HomesMobileAuthError";
   }
@@ -247,18 +247,21 @@ export async function createHomesMobileAuthChallenge(
   const nowMs = Date.parse(now);
 
   return await db.withAdvisoryLock(`homes-mobile-challenge:${tenantId}:${canonicalPhone}`, async () => {
-  const recent = await db.queryOne<{ id: string }>(
-    "SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3 ORDER BY created_at DESC LIMIT 1",
-    [tenantId, canonicalPhone, new Date(nowMs - challengeResendWindowMs()).toISOString()],
+  const resendWindow = challengeResendWindowMs();
+  const recent = await db.queryOne<{ created_at: string }>(
+    "SELECT created_at FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3 ORDER BY created_at DESC LIMIT 1",
+    [tenantId, canonicalPhone, new Date(nowMs - resendWindow).toISOString()],
   );
-  if (recent) throw new HomesMobileAuthError("challenge_rate_limited", "A verification code was just requested. Please wait before requesting another.");
+  if (recent) throw new HomesMobileAuthError("challenge_rate_limited", "A verification code was just requested. Please wait before requesting another.",
+    Math.max(1, Math.ceil((Date.parse(recent.created_at) + resendWindow - nowMs) / 1000)));
 
-  const windowCount = await db.queryOne<{ count: string }>(
-    "SELECT COUNT(*) AS count FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3",
+  const windowCount = await db.queryOne<{ count: string; oldest: string | null }>(
+    "SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM homes_mobile_auth_challenges WHERE tenant_id = $1 AND canonical_phone = $2 AND created_at >= $3",
     [tenantId, canonicalPhone, new Date(nowMs - CHALLENGE_WINDOW_MS).toISOString()],
   );
-  if (Number(windowCount?.count ?? "0") >= CHALLENGE_WINDOW_LIMIT) {
-    throw new HomesMobileAuthError("challenge_rate_limited", "Too many verification codes requested. Please try again later.");
+  if (windowCount?.oldest && Number(windowCount.count) >= CHALLENGE_WINDOW_LIMIT) {
+    throw new HomesMobileAuthError("challenge_rate_limited", "Too many verification codes requested. Please try again later.",
+      Math.max(1, Math.ceil((Date.parse(windowCount.oldest) + CHALLENGE_WINDOW_MS - nowMs) / 1000)));
   }
 
   const id = randomUUID();
@@ -311,7 +314,8 @@ export async function consumeHomesMobileAuthChallenge(
     if (!row) throw new HomesMobileAuthError("challenge_not_found", "That verification request is not available.");
     if (row.consumed_at) throw new HomesMobileAuthError("challenge_consumed", "That verification code was already used.");
     if (Date.parse(row.expires_at) <= Date.parse(now)) throw new HomesMobileAuthError("challenge_expired", "That verification code expired.");
-    if (row.attempts >= CHALLENGE_ATTEMPT_LIMIT) throw new HomesMobileAuthError("challenge_attempts_exceeded", "Too many incorrect attempts. Request a new code.");
+    if (row.attempts >= CHALLENGE_ATTEMPT_LIMIT) throw new HomesMobileAuthError("challenge_attempts_exceeded", "Too many incorrect attempts. Request a new code.",
+      Math.max(1, Math.ceil((Date.parse(row.expires_at) - Date.parse(now)) / 1000)));
 
     if (row.code_hash !== hashChallengeCode(tenantId, row.id, code)) {
       await transaction.execute(

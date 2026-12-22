@@ -544,6 +544,17 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
     assert.equal((await runtime.request("me", token)).status, 200);
     await registerHomesDeviceToken(db, { tenantId: TENANT, participantId: session.participantId, sessionId: session.sessionId, platform: "ios", pushToken: "ExponentPushToken[erasure-0001]" });
     const queue = await seedQueue(db, phone, "a");
+    await db.execute("UPDATE inbox_events SET paid_ai_allowed = FALSE, paid_speech_allowed = TRUE WHERE id = $1", [queue.pending]);
+    const cooldown = await enqueueOutboxCommand(db, {
+      tenantId: TENANT, domain: "homes", commandType: "whatsapp_send", aggregateType: "whatsapp-paid-notice",
+      aggregateId: session.userId, idempotencyKey: "synthetic-homes-cooldown", orderingSequence: 0, provider: "mock",
+      payload: { message: { toPhoneNumber: phone } },
+    });
+    const otherCooldown = await enqueueOutboxCommand(db, {
+      tenantId: OTHER_TENANT, domain: "homes", commandType: "whatsapp_send", aggregateType: "whatsapp-paid-notice",
+      aggregateId: session.userId, idempotencyKey: "synthetic-control-cooldown", orderingSequence: 0, provider: "mock",
+      payload: { message: { toPhoneNumber: phone } },
+    });
     const outstanding = await insertPendingChallenge(db, phone);
     const sessionEvents = await db.query("SELECT id FROM homes_mobile_session_events WHERE participant_id = $1", [session.participantId]);
     assert.ok(sessionEvents.length > 0);
@@ -578,6 +589,12 @@ test("mobile erasure removes every credential and queued effect, redacts immutab
       "SELECT id, status, payload_json, privacy_erased_at, conversation_key FROM inbox_events WHERE id = ANY($1::text[]) ORDER BY id", [[queue.pending, queue.dead]],
     );
     assert.ok(inbox.every((row) => row.privacy_erased_at && row.payload_json === "{}" && row.status === "dead_letter" && row.conversation_key === `erased:${row.id}`));
+    assert.deepEqual(await db.queryOne("SELECT paid_ai_allowed, paid_speech_allowed FROM inbox_events WHERE id = $1", [queue.pending]),
+      { paid_ai_allowed: null, paid_speech_allowed: null });
+    assert.deepEqual(await db.queryOne("SELECT aggregate_id, status, canonical_payload_json FROM outbox_commands WHERE id = $1", [cooldown.command.id]),
+      { aggregate_id: `erased:${cooldown.command.id}`, status: "cancelled", canonical_payload_json: "{}" });
+    assert.equal((await getOutboxCommand(db, otherCooldown.command.id)).status, "pending");
+    assert.ok(await db.queryOne("SELECT aggregate_id FROM outbox_aggregate_sequences WHERE aggregate_type = 'whatsapp-paid-notice' AND aggregate_id = $1", [session.userId]));
     const outbox = await db.query<{ id: string; status: string; canonical_payload_json: string; privacy_erased_at: string | null }>(
       "SELECT id, status, canonical_payload_json, privacy_erased_at FROM outbox_commands WHERE id = ANY($1::text[]) ORDER BY id", [[queue.reply, queue.deadReply]],
     );

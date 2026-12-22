@@ -45,6 +45,7 @@ import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-c
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
+import { WHATSAPP_PAID_NOTICE } from "./whatsapp-rate-limit";
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
@@ -170,6 +171,33 @@ export function createRoutedWhatsAppProvider(
 }
 
 export async function deliverWhatsAppOutboxCommand(
+  db: AppDatabase,
+  command: OutboxCommand<WhatsAppSendCommandPayload>,
+  provider: WhatsAppProvider,
+  homesMediaSecret?: string,
+): Promise<{ providerReference: string; response?: unknown }> {
+  if (command.aggregateType === WHATSAPP_PAID_NOTICE) {
+    let accepted: Awaited<ReturnType<typeof sendWhatsAppOutboxCommand>> | undefined;
+    try {
+      return await withCanonicalParticipantLock(db, command.payload.message.toPhoneNumber, async (tx) => {
+        const active = await tx.queryOne(
+          `SELECT id FROM outbox_commands WHERE id = $1 AND status = 'processing' AND privacy_erased_at IS NULL
+             AND lease_owner = $2 AND lease_expires_at = $3 FOR UPDATE`,
+          [command.id, command.leaseOwner, command.leaseExpiresAt],
+        );
+        if (!active) throw new InboundMessageErasedError();
+        accepted = await sendWhatsAppOutboxCommand(tx, command, provider, homesMediaSecret);
+        return accepted;
+      });
+    } catch (error) {
+      if (accepted) throw new AmbiguousProviderError("WhatsApp cooldown send was accepted before local settlement failed.", accepted.providerReference, accepted.response);
+      throw error;
+    }
+  }
+  return await sendWhatsAppOutboxCommand(db, command, provider, homesMediaSecret);
+}
+
+async function sendWhatsAppOutboxCommand(
   db: AppDatabase,
   command: OutboxCommand<WhatsAppSendCommandPayload>,
   provider: WhatsAppProvider,

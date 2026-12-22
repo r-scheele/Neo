@@ -8,6 +8,7 @@ import { isCanonicalHomesPhone } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
+import { eraseWhatsAppPaidNotices, WHATSAPP_PAID_NOTICE } from "./whatsapp-rate-limit";
 
 export const PRIVACY_FULFILMENT_PLAN_VERSION = "neo-privacy-fulfilment-v3" as const;
 export const PRIVACY_LEGAL_HOLD_POLICY_VERSION = "neo-privacy-legal-holds-v1" as const;
@@ -229,6 +230,10 @@ const identityHandler = defineHandler({
   },
 });
 
+const privacyInboxConversation = `conversation_key = $2 OR position($2 in payload_json) > 0
+  OR position($2 in COALESCE(result_json, '')) > 0
+  OR (event_type = 'whatsapp_message' AND right(conversation_key, length($2) + 1) = ':' || $2)`;
+
 const conversationHandler = defineHandler({
   category: "conversation_records",
   handlerVersion: "neo-privacy-conversation-v2",
@@ -237,19 +242,22 @@ const conversationHandler = defineHandler({
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
-        + (SELECT COUNT(*) FROM inbox_events
-          WHERE conversation_key = $2 OR position($2 in payload_json) > 0
-            OR position($2 in COALESCE(result_json, '')) > 0)
+        + (SELECT COUNT(*) FROM inbox_events WHERE ${privacyInboxConversation})
         + (SELECT COUNT(*) FROM outbox_commands
           WHERE position($2 in canonical_payload_json) > 0
-            OR position($2 in COALESCE(response_json, '')) > 0) AS count`,
-      [subject.userId, subject.phoneNumber],
+            OR position($2 in COALESCE(response_json, '')) > 0
+            OR (aggregate_type = $3 AND aggregate_id = $1 AND domain = 'commerce'))
+        + (SELECT COUNT(*) FROM outbox_aggregate_sequences seq
+          WHERE seq.aggregate_type = $3 AND seq.aggregate_id = $1
+            AND NOT EXISTS (SELECT 1 FROM outbox_commands cmd WHERE cmd.aggregate_type = $3 AND cmd.aggregate_id = $1 AND cmd.domain <> 'commerce')) AS count`,
+      [subject.userId, subject.phoneNumber, WHATSAPP_PAID_NOTICE],
     );
     return Number(row?.count ?? 0) > 0
       ? [{ operation: "anonymise", subjectReference: `user:${subject.userId}` }]
       : [];
   },
-  async execute(db, { subject }) {
+  async execute(db, { subject, now }) {
+    await eraseWhatsAppPaidNotices(db, subject.userId, now, { domain: "commerce" });
     await db.execute(
       `DELETE FROM whatsapp_webhook_events
        WHERE message_event_id IN (
@@ -276,10 +284,14 @@ const conversationHandler = defineHandler({
            payload_json = '{}',
            payload_hash = '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
            result_json = CASE WHEN result_json IS NULL THEN NULL ELSE '{}' END,
-           error_message = NULL
-       WHERE conversation_key = $2 OR position($2 in payload_json) > 0
-         OR position($2 in COALESCE(result_json, '')) > 0`,
-      [subject.requestId, subject.phoneNumber],
+           error_message = NULL,
+           paid_ai_allowed = NULL, paid_speech_allowed = NULL,
+           privacy_erased_at = CASE WHEN event_type = 'whatsapp_message' THEN COALESCE(privacy_erased_at, $3) ELSE privacy_erased_at END,
+           status = CASE WHEN event_type = 'whatsapp_message' AND status NOT IN ('completed', 'dead_letter') THEN 'dead_letter' ELSE status END,
+           lease_owner = CASE WHEN event_type = 'whatsapp_message' THEN NULL ELSE lease_owner END,
+           lease_expires_at = CASE WHEN event_type = 'whatsapp_message' THEN NULL ELSE lease_expires_at END
+       WHERE ${privacyInboxConversation}`,
+      [subject.requestId, subject.phoneNumber, now],
     );
     await db.execute("DELETE FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [subject.userId, subject.phoneNumber]);
   },
@@ -287,13 +299,15 @@ const conversationHandler = defineHandler({
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
-        + (SELECT COUNT(*) FROM inbox_events
-          WHERE conversation_key = $2 OR position($2 in payload_json) > 0
-            OR position($2 in COALESCE(result_json, '')) > 0)
+        + (SELECT COUNT(*) FROM inbox_events WHERE ${privacyInboxConversation})
         + (SELECT COUNT(*) FROM outbox_commands
           WHERE position($2 in canonical_payload_json) > 0
-            OR position($2 in COALESCE(response_json, '')) > 0) AS count`,
-      [subject.userId, subject.phoneNumber],
+            OR position($2 in COALESCE(response_json, '')) > 0
+            OR (aggregate_type = $3 AND aggregate_id = $1 AND domain = 'commerce'))
+        + (SELECT COUNT(*) FROM outbox_aggregate_sequences seq
+          WHERE seq.aggregate_type = $3 AND seq.aggregate_id = $1
+            AND NOT EXISTS (SELECT 1 FROM outbox_commands cmd WHERE cmd.aggregate_type = $3 AND cmd.aggregate_id = $1 AND cmd.domain <> 'commerce')) AS count`,
+      [subject.userId, subject.phoneNumber, WHATSAPP_PAID_NOTICE],
     );
     return outcomeForCount(row?.count);
   },

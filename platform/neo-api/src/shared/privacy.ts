@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { getUser } from "../commerce/commerce";
 import type { AppDatabase } from "./db";
+import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "./identity";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import type { UploadStorage } from "./uploads";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
@@ -174,13 +175,16 @@ export async function reviewPrivacyRequest(
     let resolutionNotes = notes;
     let auditAction = `privacy_request.${input.status}`;
     if (input.status === "completed") {
-      const tasks = await runPrivacyFulfilment(transaction, {
+      const fulfil = (locked: AppDatabase) => runPrivacyFulfilment(locked, {
         actor: input.actor,
         subject: { requestId: before.id, userId: before.userId, phoneNumber: before.phoneNumber },
         executionEnabled: input.executionEnabled !== false,
         uploadStorage: input.uploadStorage,
         now: reviewedAt,
       });
+      const tasks = input.executionEnabled !== false && canonicalParticipantPhoneKeyOf(before.phoneNumber)
+        ? await withCanonicalParticipantLock(transaction, before.phoneNumber, fulfil)
+        : await fulfil(transaction);
       const assessment = await recordPrivacyFulfilmentAssessment(transaction, before, reviewedAt, tasks);
       if (assessment.outcome !== "complete") {
         nextStatus = "fulfilment_blocked";

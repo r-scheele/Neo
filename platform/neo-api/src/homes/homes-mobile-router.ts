@@ -57,6 +57,7 @@ export type HomesMobileFeatureHandler = (ctx: HomesMobileRouteContext) => Promis
 export type HomesMobileRouterInput = {
   db: AppDatabase;
   env: RuntimeEnv;
+  participantRetryAfter?: (participantId: string, method: string) => Promise<number | undefined>;
   uploadStorage?: UploadStorage;
   whatsappProvider?: WhatsAppProvider;
   whatsappRoute?: ChannelRoute;
@@ -81,6 +82,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
 
     const sendJson = (status: number, payload: unknown) => {
       const body = JSON.stringify(payload);
+      if (status === 429 && !res.hasHeader("Retry-After")) res.setHeader("Retry-After", "1");
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(body);
     };
@@ -142,9 +144,11 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     }
     let session: HomesMobileSession | undefined;
     let staffAuthorizationId: string | undefined;
+    let ordinarySession: ReturnType<typeof resolveHomesMobileSession> | undefined;
+    const resolveSession = () => ordinarySession ??= resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
     const requireSession = async (): Promise<HomesMobileSession> => {
       if (!session) {
-        const ordinary = await resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
+        const ordinary = await resolveSession();
         // Staff scope comes only from a verified explicit staff proof bound to this session.
         const credential = ordinary ? homesStaffProofFromRequest(req) : undefined;
         const staff = ordinary && credential ? await verifyHomesStaffAuthorization(db, { credential, session: ordinary }) : undefined;
@@ -175,12 +179,30 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         await handleVerify(ctx, input, res);
         return true;
       }
-      if (method === "GET" && (pathname === "/api/homes/auth/session" || pathname === "/api/auth/session")) {
-        await handleSession(ctx);
+      if (method === "POST" && (pathname === "/api/homes/auth/sign-out" || pathname === "/api/auth/sign-out")) {
+        await handleSignOut(ctx, res, await resolveSession());
         return true;
       }
-      if (method === "POST" && (pathname === "/api/homes/auth/sign-out" || pathname === "/api/auth/sign-out")) {
-        await handleSignOut(ctx, res);
+      if (token && !signedCallback && input.participantRetryAfter) {
+        const current = await resolveSession();
+        if (current) {
+          let retryAfter: number | undefined;
+          try {
+            retryAfter = await input.participantRetryAfter(current.participantId, method);
+          } catch {
+            res.setHeader("Retry-After", "1");
+            sendJson(503, { ok: false, error: "limit_unavailable", message: "Request limit could not be checked. Please retry." });
+            return true;
+          }
+          if (retryAfter !== undefined) {
+            res.setHeader("Retry-After", String(retryAfter));
+            sendJson(429, { ok: false, error: "rate_limited", message: "Too many requests. Please retry shortly." });
+            return true;
+          }
+        }
+      }
+      if (method === "GET" && (pathname === "/api/homes/auth/session" || pathname === "/api/auth/session")) {
+        await handleSession(ctx);
         return true;
       }
       if (method === "POST" && pathname === "/api/homes/staff/handoff") {
@@ -236,6 +258,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         return true;
       }
       if (error instanceof HomesMobileAuthError) {
+        if (error.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(error.retryAfterSeconds));
         sendJson(homesMobileAuthStatus(error.code), { ok: false, error: error.code, message: error.message });
         return true;
       }
@@ -372,8 +395,7 @@ async function handleSession(ctx: HomesMobileRouteContext): Promise<void> {
   ctx.sendJson(200, { ok: true, user: mobileUserFromSession(session), session, overview });
 }
 
-async function handleSignOut(ctx: HomesMobileRouteContext, res: ServerResponse): Promise<void> {
-  const session = await resolveHomesMobileSession(ctx.db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token: homesMobileTokenFromRequest(ctx.req) });
+async function handleSignOut(ctx: HomesMobileRouteContext, res: ServerResponse, session: HomesMobileSession | undefined): Promise<void> {
   if (session) await revokeHomesMobileSession(ctx.db, { sessionId: session.sessionId, participantId: session.participantId });
   res.setHeader("set-cookie", homesMobileSessionCookieClear());
   ctx.sendJson(200, { ok: true });
