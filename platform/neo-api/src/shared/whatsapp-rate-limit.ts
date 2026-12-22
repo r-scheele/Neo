@@ -1,5 +1,5 @@
 import type { AppDatabase } from "./db";
-import { enqueueOutboxCommand, getInboxEvent } from "./durable-queue";
+import { enqueueOutboxCommand, getInboxEvent, TransientProviderError } from "./durable-queue";
 import { assertInboundEventNotErased, canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "./identity";
 import type { WhatsAppSendCommandPayload } from "./provider-runtime";
 import { consumeRateLimit, rateLimitDigest, type RateLimitRule } from "./rate-limit";
@@ -29,13 +29,20 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
   const now = input.now ?? new Date();
   return await withCanonicalParticipantLock(db, actor.canonicalPhone, async (tx) => {
     await assertInboundEventNotErased(tx, event.id);
+    const count = async (key: string, rule: RateLimitRule) => {
+      try {
+        return await consumeRateLimit(tx, key, rule, now);
+      } catch {
+        throw new TransientProviderError("WhatsApp rate-limit counter is unavailable.");
+      }
+    };
     const rule = paidWork[input.kind];
     const actorHash = rateLimitDigest(input.secret, rule.name, actor.userId);
-    const decision = await consumeRateLimit(tx, `${rule.name}:${actorHash}`, rule, now);
+    const decision = await count(`${rule.name}:${actorHash}`, rule);
     if (decision.allowed) return true;
 
     const noticeHash = rateLimitDigest(input.secret, notice.name, actor.userId);
-    const cooldown = await consumeRateLimit(tx, `${notice.name}:${noticeHash}`, notice, now);
+    const cooldown = await count(`${notice.name}:${noticeHash}`, notice);
     if (cooldown.allowed) {
       await enqueueOutboxCommand<WhatsAppSendCommandPayload>(tx, {
         tenantId: event.tenantId, domain: event.domain,

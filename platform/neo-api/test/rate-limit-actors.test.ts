@@ -8,7 +8,7 @@ import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallen
 import { createAppServer } from "../src/entry/dev-server";
 import { createHomesMobileAuthChallenge, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { claimNextInboxEvent } from "../src/shared/durable-queue";
+import { claimNextInboxEvent, failInboxEvent, getInboxEvent, TransientProviderError } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { CHANNEL_ROUTE_SCHEMA_VERSION, createChannelRouteDirectory } from "../src/shared/platform/channel-routing";
@@ -219,7 +219,13 @@ test("paid-work guard isolates verified participants and queues one notice acros
     await sweepExpiredRateLimits(db, nextWindow);
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 1);
     await db.execute("ALTER TABLE rate_limit_buckets RENAME TO synthetic_unavailable_rate_limits");
-    await assert.rejects(() => run(bText, "ai", nextWindow));
+    const failure = await run(bText, "ai", nextWindow).then(
+      () => assert.fail("paid work must stop when the rate-limit table is unavailable"),
+      (error: unknown) => error,
+    );
+    assert.ok(failure instanceof TransientProviderError);
+    const retried = await failInboxEvent(db, await getInboxEvent(db, bText), failure, nextWindow.toISOString());
+    assert.equal(retried.status, "retry");
   } finally {
     await db.close();
   }
