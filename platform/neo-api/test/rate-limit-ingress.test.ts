@@ -191,9 +191,12 @@ test("a locked invalid counter leaves database capacity for a signed receipt", a
       await tx.query("SELECT bucket_key FROM rate_limit_buckets FOR UPDATE");
       waiting = invalid();
       const deadline = performance.now() + 2000;
-      while (!(await tx.queryOne<{ waiting: boolean }>(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'INSERT INTO rate_limit_buckets%') AS waiting",
-      ))?.waiting) {
+      for (;;) {
+        await tx.query("SELECT pg_stat_clear_snapshot()");
+        const state = await tx.queryOne<{ waiting: boolean }>(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'INSERT INTO rate_limit_buckets%') AS waiting",
+        );
+        if (state?.waiting) break;
         assert.ok(performance.now() < deadline, "invalid counter should wait for the held row lock");
         await delay(10);
       }
