@@ -90,6 +90,17 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_firecrawl_reads",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["request_json", "result_json", "cursor"],
+    nonSensitiveFields: ["id", "workspace_id", "task_id", "request_id", "provider_id", "revision_id",
+      "policy_digest", "request_digest", "operation", "state", "reason", "reserved_credits", "used_credits",
+      "reserved_pages", "provider_job_id", "cached_read_id", "polls", "received_results", "received_bytes", "fetched_at", "deadline", "expires_at"],
+    retention: { kind: "while_active", note: "Public request and evidence expire after 15 minutes. Opaque accounting and duplicate markers follow the workspace." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace-owned public reads only. No participant IDs, private inputs or participant-owned rows. Expiry and policy revocation clear the request, evidence and cursor." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_provider_definitions", category: "workspace_metadata",
     privacySensitiveFields: [],
     nonSensitiveFields: ["id", "provider_key"],
