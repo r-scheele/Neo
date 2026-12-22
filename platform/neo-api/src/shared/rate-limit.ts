@@ -44,6 +44,12 @@ export async function sweepExpiredRateLimits(db: AppDatabase, now: Date): Promis
     SELECT bucket_key FROM rate_limit_buckets WHERE reset_at <= $1
     ORDER BY reset_at LIMIT 1000 FOR UPDATE SKIP LOCKED
   )`, [now.toISOString()]);
+  const decisionsBefore = new Date(now.getTime() - 24 * 60 * 60_000).toISOString();
+  await db.execute(`UPDATE inbox_events SET paid_ai_allowed = NULL, paid_speech_allowed = NULL WHERE id IN (
+    SELECT id FROM inbox_events WHERE status = 'completed' AND completed_at <= $1
+      AND (paid_ai_allowed IS NOT NULL OR paid_speech_allowed IS NOT NULL)
+    ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED
+  )`, [decisionsBefore]);
 }
 
 export function proxyRanges(setting = "127.0.0.0/8,::1/128"): BlockList {

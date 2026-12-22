@@ -1328,7 +1328,8 @@ function webRateLimitPath(method: string | undefined, pathname: string): string 
 }
 
 function sellerWriteLogPath(pathname: string): string {
-  const page = pathname.split("/").filter(Boolean)[1];
+  // webRateLimitPath already validated the decoding before identifying a seller write.
+  const page = decodeURIComponent(pathname.split("/").filter(Boolean)[1] ?? "");
   const pages = ["catalogue", "orders", "customers", "handoff", "payouts", "payout-verification", "payout-account"];
   return page && pages.includes(page) ? `/seller/${page}` : "/seller";
 }

@@ -7,6 +7,7 @@ import {
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { eraseWhatsAppPaidNotices } from "../shared/whatsapp-rate-limit";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
 export type HomesErasureAuthority =
@@ -85,7 +86,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     const held = await holdOpenSafetyReports(transaction, { tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, authority: input.authority, now });
     const revoked = await revokeHomesAccess(transaction, {
       tenantId: input.tenantId, participantId: participant.id, phone: participant.canonical_phone, now,
-      pattern: selectors?.pattern, subjects: selectors?.subjects ?? [participant.id], held,
+      pattern: selectors?.pattern, subjects: selectors?.subjects ?? [participant.id], held, canonicalParticipantId,
     });
     await transaction.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) SELECT storage_key,tenant_id,version,$1 FROM homes_profile_photos WHERE tenant_id=$2 AND participant_id=$3 ON CONFLICT DO NOTHING", [now, input.tenantId, input.participantId]);
     await transaction.execute("DELETE FROM homes_profile_photos WHERE tenant_id=$1 AND participant_id=$2", [input.tenantId, input.participantId]);
@@ -495,7 +496,8 @@ async function eraseAuditSnapshots(
  */
 async function revokeHomesAccess(
   db: AppDatabase,
-  input: { tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[]; held: HomesErasureHeldRows },
+  input: { tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[];
+    held: HomesErasureHeldRows; canonicalParticipantId: string | null },
 ): Promise<Record<string, number>> {
   const { tenantId, participantId, phone, now, subjects } = input;
   // Without a canonical number there is nothing to match: this pattern matches no text.
@@ -503,6 +505,8 @@ async function revokeHomesAccess(
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
+  const paidNotices = input.canonicalParticipantId
+    ? await eraseWhatsAppPaidNotices(db, input.canonicalParticipantId, now, { domain: "homes", tenantId }) : 0;
   const digits = key.slice(-10);
   // Queue work first, while the challenge rows that bind auth sends still exist. Homes
   // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
@@ -517,7 +521,7 @@ async function revokeHomesAccess(
        AND canonical_participant_phone_key(regexp_replace(aggregate_id, '^.*:', '')) = $2`,
     [tenantId, key, digits],
   )).map((row) => row.conversation_key);
-  counts.outboxCommands = await count(
+  counts.outboxCommands = paidNotices + await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
        aggregate_id = 'erased:' || id, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
@@ -548,6 +552,7 @@ async function revokeHomesAccess(
   counts.inboxEvents = await count(
     `UPDATE inbox_events SET privacy_erased_at = $1, conversation_key = 'erased:' || id, payload_json = '{}', result_json = NULL,
        error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
+       paid_ai_allowed = NULL, paid_speech_allowed = NULL,
        status = CASE WHEN status IN ('completed', 'dead_letter') THEN status ELSE 'dead_letter' END,
        error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,

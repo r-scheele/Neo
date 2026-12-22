@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db";
 import { enqueueOutboxCommand, getInboxEvent, TransientProviderError } from "./durable-queue";
 import { assertInboundEventNotErased, canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "./identity";
@@ -9,7 +10,8 @@ const paidWork = {
   ai: { max: 10, name: "whatsapp-ai", windowMs: 60_000 },
   speech: { max: 5, name: "whatsapp-speech", windowMs: 60_000 },
 } satisfies Record<string, RateLimitRule>;
-const notice = { max: 1, name: "whatsapp-paid-notice", windowMs: 60_000 };
+export const WHATSAPP_PAID_NOTICE = "whatsapp-paid-notice";
+const notice = { max: 1, name: WHATSAPP_PAID_NOTICE, windowMs: 60_000 };
 
 /** Call once when a claimed WhatsApp turn first tries paid work. Use the worker's inbox ID. */
 export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
@@ -29,6 +31,7 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
   const now = input.now ?? new Date();
   return await withCanonicalParticipantLock(db, actor.canonicalPhone, async (tx) => {
     await assertInboundEventNotErased(tx, event.id);
+    if (!await tx.queryOne("SELECT id FROM users WHERE id = $1 AND identity_state = 'active'", [actor.userId])) return false;
     const stored = await tx.queryOne<{ allowed: boolean | null }>(
       `SELECT CASE WHEN $2 = 'ai' THEN paid_ai_allowed ELSE paid_speech_allowed END AS allowed
        FROM inbox_events WHERE id = $1 AND status = 'processing' FOR UPDATE`,
@@ -62,9 +65,9 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
         tenantId: event.tenantId, domain: event.domain,
         commandContractVersion: event.domain === "homes" ? "neo-homes-provider-commands-v1" : "neo-commerce-provider-commands-v1",
         commandType: "whatsapp_send", provider: event.provider,
-        aggregateType: "conversation", aggregateId: event.conversationKey,
+        aggregateType: WHATSAPP_PAID_NOTICE, aggregateId: actor.userId,
         idempotencyKey: `${notice.name}:${noticeHash}:${event.id}`,
-        orderingSequence: 0, traceId: event.traceId, now: now.toISOString(),
+        orderingSequence: 0, traceId: randomUUID(), now: now.toISOString(),
         payload: {
           sourceEventId: event.id, routeId: route.routeId,
           message: {
@@ -76,4 +79,27 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
     }
     return false;
   });
+}
+
+/** The caller holds the participant lock in the erasure transaction. */
+export async function eraseWhatsAppPaidNotices(db: AppDatabase, userId: string, now: string,
+  scope: { domain: "commerce" } | { domain: "homes"; tenantId: string }) {
+  const erased = await db.execute(
+    `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL,
+       error_message = NULL, provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
+       aggregate_id = 'erased:' || id, idempotency_key = 'erased:' || id, trace_id = 'erased:' || id,
+       status = CASE WHEN status IN ('pending', 'retry', 'processing', 'reconciling') THEN 'cancelled' ELSE status END,
+       error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
+         WHEN status IN ('pending', 'retry', 'reconciling') THEN 'privacy_erased' ELSE error_type END,
+       updated_at = $1
+     WHERE aggregate_type = $2 AND aggregate_id = $3 AND domain = $4 AND ($5::text IS NULL OR tenant_id = $5)`,
+    [now, WHATSAPP_PAID_NOTICE, userId, scope.domain, scope.domain === "homes" ? scope.tenantId : null],
+  );
+  // Sequences are shared across domains. Keep the sequence while the other domain uses it.
+  await db.execute(
+    `DELETE FROM outbox_aggregate_sequences WHERE aggregate_type = $1 AND aggregate_id = $2
+       AND NOT EXISTS (SELECT 1 FROM outbox_commands WHERE aggregate_type = $1 AND aggregate_id = $2)`,
+    [WHATSAPP_PAID_NOTICE, userId],
+  );
+  return Number(erased.changes);
 }

@@ -8,11 +8,12 @@ import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallen
 import { createAppServer } from "../src/entry/dev-server";
 import { createHomesMobileAuthChallenge, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { claimNextInboxEvent, completeInboxEvent, failInboxEvent, getInboxEvent, TransientProviderError } from "../src/shared/durable-queue";
+import { claimNextInboxEvent, claimNextOutboxCommand, completeInboxEvent, failInboxEvent, getInboxEvent, TransientProviderError, type OutboxCommand } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { CHANNEL_ROUTE_SCHEMA_VERSION, createChannelRouteDirectory } from "../src/shared/platform/channel-routing";
-import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
+import { deliverWhatsAppOutboxCommand, receiveWhatsAppCallback, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 import { sweepExpiredRateLimits } from "../src/shared/rate-limit";
 import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { allowWhatsAppPaidWork } from "../src/shared/whatsapp-rate-limit";
@@ -159,7 +160,7 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
     });
     assert.equal((await form(owner)).status, 403);
     await cap("seller-web", 60);
-    assert.equal((await form(owner, "/%73eller/catalogue")).retryAfter, "60");
+    assert.equal((await form(owner, "/%73eller/%63atalogue")).retryAfter, "60");
     assert.equal((await form(other)).status, 403);
     assert.ok(app.logs.some((row) => row.event === "http.request" && row.path === "/seller/catalogue" && row.status === 429));
     assert.equal((await form("synthetic_fake_seller=ab")).status, 403);
@@ -269,24 +270,79 @@ test("paid-work guard isolates verified participants and queues one notice acros
     assert.equal(await run(denied, "ai", retryAfterWindow), false);
     await complete(denied);
 
-    const notices = await db.query<{ canonical_payload_json: string; idempotency_key: string }>("SELECT canonical_payload_json, idempotency_key FROM outbox_commands");
+    const actor = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1", [phone]);
+    assert.ok(actor);
+    const notices = await db.query<{ id: string; aggregate_id: string; canonical_payload_json: string; idempotency_key: string; trace_id: string }>(
+      "SELECT id, aggregate_id, canonical_payload_json, idempotency_key, trace_id FROM outbox_commands");
     assert.equal(notices.length, 1);
     assert.equal(JSON.parse(notices[0]!.canonical_payload_json).message.toPhoneNumber, phone);
     assert.match(JSON.parse(notices[0]!.canonical_payload_json).message.body, /reached the limit.*try again/);
-    assert.doesNotMatch(notices[0]!.idempotency_key, /23480000000/);
+    assert.equal(notices[0]!.aggregate_id, actor.id);
+    assert.match(notices[0]!.trace_id, /^[a-f0-9-]{36}$/);
+    assert.notEqual(notices[0]!.trace_id, denied);
+    assert.doesNotMatch(JSON.stringify([notices[0]!.idempotency_key, notices[0]!.trace_id, notices[0]!.aggregate_id]), /23480000000/);
+    const sequences = () => db.query("SELECT aggregate_type, aggregate_id FROM outbox_aggregate_sequences");
+    assert.deepEqual(await sequences(), [{ aggregate_type: "whatsapp-paid-notice", aggregate_id: actor.id }]);
     const keys = await db.query<{ bucket_key: string }>("SELECT bucket_key FROM rate_limit_buckets");
     assert.ok(keys.every(({ bucket_key }) => /^whatsapp-(?:ai|speech|paid-notice):[a-f0-9]{64}$/.test(bucket_key)));
 
+    const noticeClaim = await claimNextOutboxCommand(db, "synthetic-send", { now: retryAfterWindow.toISOString() });
+    assert.equal(noticeClaim?.id, notices[0]!.id);
+    const typedNotice = noticeClaim! as OutboxCommand<WhatsAppSendCommandPayload>;
+    let sends = 0;
+    const provider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppSendCommandPayload["message"]) {
+      assert.equal(message.toPhoneNumber, phone);
+      assert.match(message.body ?? "", /reached the limit.*try again/);
+      sends++;
+      return { providerMessageId: "synthetic-cooldown-send" };
+    } };
+    await deliverWhatsAppOutboxCommand(db, typedNotice, provider);
+    assert.equal(sends, 1);
+    const request = await createPrivacyDeletionRequest(db, { userId: actor.id, phoneNumber: phone });
+    const admin = await createUser(db, { phoneNumber: "+2348000000089", name: "Synthetic privacy admin", roles: ["ops_admin"] });
+    const erased = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id },
+      requestId: request.request.id, status: "completed", notes: "Synthetic paid-work erasure", now: retryAfterWindow.toISOString() });
+    assert.equal(erased.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, request.request.id)));
+    const erasedInbox = () => db.queryOne(`SELECT conversation_key, payload_json, privacy_erased_at, paid_ai_allowed, paid_speech_allowed
+      FROM inbox_events WHERE id = $1`, [denied]);
+    assert.deepEqual(await erasedInbox(), { conversation_key: `deleted:${request.request.id}:${(await getInboxEvent(db, denied)).receiptOrder}`,
+      payload_json: "{}", privacy_erased_at: retryAfterWindow.toISOString(), paid_ai_allowed: null, paid_speech_allowed: null });
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events WHERE privacy_erased_at=$1 AND (paid_ai_allowed IS NOT NULL OR paid_speech_allowed IS NOT NULL)",
+      [retryAfterWindow.toISOString()]))?.count, 0);
+    const erasedNotice = () => db.queryOne(`SELECT aggregate_id, idempotency_key, trace_id, canonical_payload_json, response_json, status
+      FROM outbox_commands WHERE id = $1`, [notices[0]!.id]);
+    const marker = `erased:${noticeClaim!.id}`;
+    assert.deepEqual(await erasedNotice(), { aggregate_id: marker, idempotency_key: marker, trace_id: marker,
+      canonical_payload_json: "{}", response_json: null, status: "cancelled" });
+    assert.deepEqual(await sequences(), []);
+    await assert.rejects(deliverWhatsAppOutboxCommand(db, typedNotice, provider), { name: "InboundMessageErasedError" });
+    assert.equal(sends, 1, "the erased cooldown must never reach the provider again");
+
     await sweepExpiredRateLimits(db, retryAfterWindow);
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 0);
-    const newEvent = await receipt(phone, "text", true, retryAfterWindow);
+    const dead = await receipt(other, "audio", true, retryAfterWindow);
+    assert.equal(await run(dead, "speech", retryAfterWindow), true);
+    assert.equal((await failInboxEvent(db, await getInboxEvent(db, dead), new Error("Synthetic terminal failure"), retryAfterWindow.toISOString())).status, "dead_letter");
+    const atExpiry = new Date(fixedTime.getTime() + 24 * 60 * 60_000);
+    const storedAI = async (id: string) => (await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [id]))?.paid_ai_allowed;
+    await sweepExpiredRateLimits(db, new Date(atExpiry.getTime() - 1));
+    assert.equal(await storedAI(bText), true);
+    await sweepExpiredRateLimits(db, atExpiry);
+    assert.equal(await storedAI(bText), null);
+    assert.equal((await db.queryOne("SELECT paid_speech_allowed FROM inbox_events WHERE id=$1", [dead]))?.paid_speech_allowed, true);
+    assert.equal((await erasedInbox())?.paid_ai_allowed, null);
+    assert.equal((await erasedNotice())?.aggregate_id, marker);
+    assert.deepEqual(await sequences(), []);
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 0);
+
+    const newEvent = await receipt(other, "text", true, atExpiry);
     await db.execute("ALTER TABLE rate_limit_buckets RENAME TO synthetic_unavailable_rate_limits");
-    const failure = await run(newEvent, "ai", retryAfterWindow).then(
+    const failure = await run(newEvent, "ai", atExpiry).then(
       () => assert.fail("paid work must stop when the rate-limit table is unavailable"),
       (error: unknown) => error,
     );
     assert.ok(failure instanceof TransientProviderError);
-    const retried = await failInboxEvent(db, await getInboxEvent(db, newEvent), failure, retryAfterWindow.toISOString());
+    const retried = await failInboxEvent(db, await getInboxEvent(db, newEvent), failure, atExpiry.toISOString());
     assert.equal(retried.status, "retry");
   } finally {
     await db.close();
