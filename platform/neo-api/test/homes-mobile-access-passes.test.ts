@@ -659,7 +659,7 @@ test("the signed Homes access callback records payment during invalid-signature 
     await throttled.arrayBuffer();
     const valid = await post(true);
     assert.equal(valid.status, 200);
-    assert.equal((await valid.json()).status, "paid");
+    assert.deepEqual(await valid.json(), { ok: true, duplicate: false, status: "paid" });
     assert.equal((await getHomesAccessCheckout(db, { tenantId: TENANT, participantId: participant.id, checkoutId: checkout.id }))?.status, "paid");
   } finally {
     if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
