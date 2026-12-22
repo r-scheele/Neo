@@ -244,16 +244,27 @@ async function deliverPayoutTransferCommandLocked(
   if (attempt.status === "paid" && attempt.providerReference) return { providerReference: attempt.providerReference, response: { status: "succeeded", recovered: true } };
   if (["failed", "cancelled"].includes(attempt.status)) throw new Error("Terminal payout transfer attempts cannot be replayed.");
 
-  // A stop before the first provider call fails the attempt with proof. After an earlier call the outcome is still unknown.
-  const mayHaveReachedProvider = attempt.status !== "queued" || attempt.startedAt !== undefined;
-  const stopBeforeCall = async (error: unknown): Promise<never> => {
+  const reconcile = async (error: unknown, current: PayoutTransferAttempt): Promise<never> => {
     const reason = error instanceof Error ? error.message : String(error);
-    if (!mayHaveReachedProvider) {
-      await failPayoutTransferAttempt(db, attempt.id, reason);
-      throw error;
+    const evidence = error instanceof AmbiguousProviderError ? error : undefined;
+    const providerReference = evidence?.providerReference ?? current.providerReference ?? command.providerReference;
+    await markPayoutTransferReconciling(db, current.id, reason, providerReference);
+    throw new AmbiguousProviderError(reason, providerReference, evidence?.response ?? command.response);
+  };
+
+  // A committed marker permits only the worker that wrote it to make the call.
+  if (attempt.status !== "queued" || attempt.startedAt !== undefined) {
+    return await reconcile(new Error("A previous delivery may have reached the provider. Check its status before resolving the payout."), attempt);
+  }
+
+  const stopBeforeCall = async (error: unknown): Promise<never> => {
+    // The marker transaction can commit before the worker receives its result.
+    const current = await getPayoutTransferAttempt(db, attempt.id);
+    if (current.status === "processing" || current.status === "reconciling" || current.startedAt !== undefined) {
+      return await reconcile(error, current);
     }
-    await markPayoutTransferReconciling(db, attempt.id, reason);
-    throw new AmbiguousProviderError(reason, attempt.providerReference);
+    await failPayoutTransferAttempt(db, attempt.id, error instanceof Error ? error.message : String(error));
+    throw error;
   };
 
   let recipientReference: string;
@@ -292,14 +303,11 @@ async function deliverPayoutTransferCommandLocked(
     });
   } catch (error) {
     if (!calling) return await stopBeforeCall(error);
-    if (error instanceof AmbiguousProviderError) {
-      await markPayoutTransferReconciling(db, attempt.id, error.message, error.providerReference);
+    if (error instanceof PayoutTransferRejectedError) {
+      await failPayoutTransferAttempt(db, attempt.id, error.message);
       throw error;
     }
-    if (error instanceof PayoutTransferRejectedError || command.attempts >= command.maxAttempts || !isTransientProviderFailure(error)) {
-      await failPayoutTransferAttempt(db, attempt.id, error instanceof Error ? error.message : String(error));
-    }
-    throw error;
+    return await reconcile(error, attempt);
   }
 
   if (providerResult.status === "pending") {
@@ -491,10 +499,12 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
 async function markProviderCallStarted(db: AppDatabase, id: string): Promise<void> {
   const now = new Date().toISOString();
   await db.transaction(async (transaction) => {
-    const before = await getPayoutTransferAttempt(transaction, id);
-    const started = await transaction.execute("UPDATE payout_transfer_attempts SET status = 'processing', started_at = COALESCE(started_at, $1), failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'processing', 'reconciling')", [now, now, id]);
-    if (started.changes !== 1) throw new Error("Payout transfer attempt cannot enter processing.");
-    if (before.status !== "processing") await insertAttemptEvent(transaction, id, "processing", { actorType: "system", actorId: "payout-worker" }, "Payout worker is calling the provider.", undefined, now);
+    const started = await transaction.execute(
+      "UPDATE payout_transfer_attempts SET status = 'processing', started_at = $1, failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status = 'queued' AND started_at IS NULL",
+      [now, now, id],
+    );
+    if (started.changes !== 1) throw new Error("Payout transfer attempt cannot enter processing with a fresh call marker.");
+    await insertAttemptEvent(transaction, id, "processing", { actorType: "system", actorId: "payout-worker" }, "Payout worker is calling the provider.", undefined, now);
   }, { requireTopLevel: true });
 }
 
@@ -564,8 +574,4 @@ function mapAttempt(row: PayoutTransferAttemptRow): PayoutTransferAttempt {
 
 function formatMinorUnits(amount: number, currency: Currency): string {
   return new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(amount / 100);
-}
-
-function isTransientProviderFailure(error: unknown): boolean {
-  return /timeout|timed out|temporar|rate limit|429|502|503|504|ECONNRESET|ENOTFOUND|network/i.test(error instanceof Error ? error.message : String(error));
 }

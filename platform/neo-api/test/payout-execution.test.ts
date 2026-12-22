@@ -16,7 +16,7 @@ import { BuyerOrderRemedyError, createOrderFromVariant, getOrder, requestOrderRe
 import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/shared/payments";
 import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/shared/payout-execution";
-import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer } from "../src/shared/payout-reconciliation";
+import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually } from "../src/shared/payout-reconciliation";
 import { createMockPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
 import { creatorPayoutForOrder, getPayout, payoutLedgerForMerchant } from "../src/commerce/payouts";
@@ -210,13 +210,12 @@ test("buyer refund fails closed for claimed, reconciling, and paid payout transf
   }
 });
 
-test("preserves an ambiguous timeout for reconciliation and later succeeds with the same stable key", async () => {
+test("reconciles an ambiguous timeout through later evidence for the stable key", async () => {
   await withExecutablePayout(async (db, fixture) => {
     let calls = 0;
     const provider = createMockPayoutProvider({ transfer(input) {
       calls += 1;
-      if (calls === 1) throw new AmbiguousProviderError("Provider timeout after accepting transfer.");
-      return { providerReference: `TRF_later_${input.idempotencyKey}`, status: "succeeded" };
+      throw new AmbiguousProviderError("Provider timeout after accepting transfer.", `TRF_later_${input.idempotencyKey}`);
     } });
     const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider, transfersEnabled: true, traceId: "payout-ambiguous" });
     const first = await runDurableWorkerOnce(db, handlers(db, provider), { workerId: "ambiguous-worker" });
@@ -230,11 +229,11 @@ test("preserves an ambiguous timeout for reconciliation and later succeeds with 
     await assert.rejects(() => replayOutboxCommand(db, queued.command.id, { actorType: "admin", actorId: fixture.adminId }), /fresh provider not-found check/);
     const poll = await pollPayoutTransferAttempt(db, { actor: { actorType: "admin", actorId: fixture.adminId }, attemptId: queued.attempt.id, provider, note: "Provider stable-key lookup returned no transfer." });
     assert.equal(poll.evidence.providerStatus, "not_found");
-    await assert.rejects(() => safelyReplayPayoutTransfer(db, { actor: { actorType: "admin", actorId: fixture.adminId }, attemptId: queued.attempt.id, note: "Stale evidence must fail.", now: new Date(Date.parse(poll.evidence.createdAt) + 10 * 60_000).toISOString() }), /fresh provider not-found poll/);
-    await safelyReplayPayoutTransfer(db, { actor: { actorType: "admin", actorId: fixture.adminId }, attemptId: queued.attempt.id, note: "Replay after provider not-found evidence." });
+    const callback = payoutCallback({ eventId: "payout-later-success", status: "succeeded", providerReference: `TRF_later_${queued.attempt.idempotencyKey}`, idempotencyKey: queued.attempt.idempotencyKey, amount: queued.attempt.amount });
+    await receivePayoutCallback(db, { provider, rawBody: callback, signature: provider.callbackSignature(callback) });
     await runDurableWorkerOnce(db, handlers(db, provider), { workerId: "later-success-worker" });
     assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, "paid");
-    assert.equal(new Set(provider.transfers).size, 1);
+    assert.equal(calls, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer'"))?.count, 1);
     await assert.rejects(() => replayOutboxCommand(db, queued.command.id, { actorType: "admin", actorId: fixture.adminId }), /fresh provider not-found check/);
   });

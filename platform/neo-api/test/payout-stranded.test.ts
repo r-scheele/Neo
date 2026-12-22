@@ -17,6 +17,7 @@ import { getSellerPayoutsPage, renderSellerPayoutsPage, webResponseForRequest } 
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { PAYOUT_STATUSES } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { createCreatorAuthChallenge, creatorSessionCookie, verifyCreatorAuthChallenge } from "../src/shared/creator-auth";
 import type { RuntimeEnv } from "../src/shared/env";
 import { platformClearingBalance, recipientSettlementBalance, releaseSettlementReserve, settlementNegativeBalance } from "../src/shared/finance/ledger";
 import { operationsConvergenceCases, runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
@@ -256,6 +257,25 @@ test("a worker that dies between the marker and the call leaves an uncertain att
   await assertNoSecondAttempt(payout);
 });
 
+test("an enabled worker reclaims an expired marked lease without another provider call", async () => {
+  const payout = await executablePayout();
+  await queue(payout);
+  const worker = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+  await new Promise<void>((entered, missed) => {
+    void deliver(payout, { on: worker, call: () => {
+      entered();
+      return new Promise(() => undefined);
+    } }).then(() => missed(new Error("The worker never called the provider.")), missed);
+  });
+  await worker.close();
+  const [started] = await payoutTransferAttemptsForPayout(db, payout.id);
+  assert.ok(started!.startedAt);
+  await deliver(payout, { at: new Date(Date.now() + 60_000).toISOString() });
+  await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
+  assert.equal((await payoutTransferAttemptsForPayout(db, payout.id))[0]!.startedAt, started!.startedAt);
+  await assertNoSecondAttempt(payout);
+});
+
 test("a worker that dies before the marker leaves the attempt to be sent once", async () => {
   const payout = await executablePayout();
   await queue(payout);
@@ -292,14 +312,47 @@ test("a provider rejection and a not-found poll after a call never allow another
   await assertNoSecondAttempt(missing);
 });
 
-test("a redelivery stopped by the kill switch stays uncertain", async () => {
+test("a transport reset reconciles immediately and an enabled worker cannot resend a legacy retry", async () => {
   const payout = await executablePayout();
   await queue(payout);
   await deliver(payout, { call: async () => { throw new Error("ECONNRESET while sending the transfer"); } });
-  await assertMoney(payout, { payout: "processing", attempts: ["processing"], commands: ["retry"], sent: 1 });
-  await deliver(payout, { transfersEnabled: false, at: new Date(Date.now() + 60 * 60_000).toISOString() });
+  await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
+
+  // A previous release could have scheduled a retry after the call before this worker was deployed.
+  const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+  await db.execute("UPDATE payout_transfer_attempts SET status = 'processing' WHERE id = $1", [attempt!.id]);
+  await db.execute("UPDATE outbox_commands SET status = 'retry' WHERE id = $1", [attempt!.outboxCommandId!]);
+  await deliver(payout, { at: new Date(Date.now() + 60_000).toISOString() });
   await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
   await assertNoSecondAttempt(payout);
+});
+
+test("newer signed pending evidence after a not-found poll cannot reopen dispatch", async () => {
+  const payout = await uncertainPayout();
+  const [attempt] = await payoutTransferAttemptsForPayout(db, payout.id);
+  const provider = createMockPayoutProvider();
+  const poll = await pollPayoutTransferAttempt(db, { actor: admin(payout), attemptId: attempt!.id, provider, note: "Provider lookup returned no transfer." });
+  assert.equal(poll.evidence.providerStatus, "not_found");
+  await providerCallback(payout, "pending");
+  const evidence = (await payoutReconciliationOperationsPage(db)).evidence.find((item) =>
+    item.attemptId === attempt!.id && item.evidenceType === "callback" && item.providerStatus === "pending");
+  assert.equal(evidence?.outcome, "observed");
+  assert.ok(evidence!.occurredAt >= poll.evidence.occurredAt);
+
+  const staff = await getUser(db, payout.adminId);
+  const cookie = adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, staff.phoneNumber)).token), SECRET);
+  const path = "/admin/payout-execution";
+  const context = { cookie, payoutProvider: provider };
+  const page = await webResponseForRequest(db, webEnv(), "GET", path, undefined, context);
+  assert.match(String(page?.body), /Poll provider/);
+  assert.doesNotMatch(String(page?.body), /Replay after not-found/);
+  const csrfToken = /name="csrfToken" value="([^"]+)"/.exec(String(page?.body))![1]!;
+  const stalePost = new URLSearchParams({ action: "replay", attemptId: attempt!.id, note: "Stale form", csrfToken });
+  const response = await webResponseForRequest(db, webEnv(), "POST", path, stalePost.toString(), context);
+  assert.equal(response?.status, 400);
+  assert.match(String(response?.body), /Choose a supported payout reconciliation action/);
+  assert.equal((await deliver(payout)).outbox, undefined);
+  await assertMoney(payout, { payout: "processing", attempts: ["reconciling"], commands: ["reconciling"], sent: 1 });
 });
 
 test("each kind of stored doubt closes a stopped payout to a new attempt", async (t) => {
@@ -497,6 +550,38 @@ test("staff and sellers use the existing pages, roles and CSRF checks", async ()
   await deliver(payout);
   await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'whatsapp_send' AND status = 'pending'");
   assert.equal(payout.calls.length, 1);
+});
+
+test("seller and creator Paid pages retain a transfer confirmed after a chargeback loss", async () => {
+  const seller = await uncertainPayout();
+  const creator = await uncertainPayout(await executablePayout("creator"));
+  for (const payout of [seller, creator]) {
+    await chargeback(payout, "opened");
+    await chargeback(payout, "lost");
+    await providerCallback(payout, "succeeded");
+    await finishSentOnce(payout, "lost");
+  }
+
+  const sellerUser = await getUser(db, seller.userId);
+  const sellerCookie = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, sellerUser.phoneNumber)).token), SECRET);
+  const sellerPage = await webResponseForRequest(db, webEnv(), "GET", "/seller/payouts?status=paid", undefined, { cookie: sellerCookie });
+  const sellerBody = String(sellerPage?.body);
+  assert.equal(sellerPage?.status, 200);
+  assert.ok(sellerBody.includes((await getOrder(db, seller.orderId)).orderNumber));
+  assert.ok(!sellerBody.includes((await getOrder(db, creator.orderId)).orderNumber));
+  assert.match(sellerBody, /Order: Refunded/);
+  assert.doesNotMatch(sellerBody, /Request payout/);
+  assert.equal((await payoutLedgerForMerchant(db, seller.ownerId)).totals.paid, seller.amount);
+  assert.equal((await merchantPayoutReadSnapshot(db, seller.ownerId)).totals.paid, seller.amount);
+
+  const creatorUser = await getUser(db, creator.userId);
+  const creatorCookie = creatorSessionCookie(await verifyCreatorAuthChallenge(db, (await createCreatorAuthChallenge(db, creatorUser.phoneNumber)).token), SECRET);
+  const creatorPage = await webResponseForRequest(db, webEnv(), "GET", "/creator/payouts", undefined, { cookie: creatorCookie });
+  const creatorBody = String(creatorPage?.body);
+  assert.equal(creatorPage?.status, 200);
+  assert.match(creatorBody, /order-status">Paid</);
+  assert.match(creatorBody, /NGN 1,000.00/);
+  assert.doesNotMatch(creatorBody, /Send through payout provider|NGN 10,000.00/);
 });
 
 // ---- Forced races ----
@@ -816,7 +901,7 @@ async function stoppedPayout(owner: "merchant" | "creator" = "merchant"): Promis
   return payout;
 }
 
-async function providerCallback(payout: Payout, status: "succeeded" | "failed", options: { on?: AppDatabase; key?: string; runOutbox?: boolean } = {}) {
+async function providerCallback(payout: Payout, status: "pending" | "succeeded" | "failed", options: { on?: AppDatabase; key?: string; runOutbox?: boolean } = {}) {
   const on = options.on ?? payout.db;
   const provider = createMockPayoutProvider();
   const idempotencyKey = options.key ?? (await payoutTransferAttemptsForPayout(payout.db, payout.id)).at(-1)!.idempotencyKey;

@@ -5,7 +5,7 @@ import { getUser } from "../commerce/commerce";
 import { restoreOrderAfterWonChargeback } from "../commerce/payment-adjustments";
 import { getPayout, type PayoutRecord } from "../commerce/payouts";
 import type { AppDatabase } from "./db";
-import { getOutboxCommand, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import type { InboxEvent } from "./durable-queue";
 import {
   closeNeverSentPayoutCommands,
   confirmPayoutTransferFromEvidence,
@@ -128,38 +128,6 @@ export async function pollPayoutTransferAttempt(
     idempotencyKey: attempt.idempotencyKey, amount: result.amount, currency: result.currency,
     outcome: applied.outcome, note: `${note} ${applied.note}`.trim(), actor: input.actor, occurredAt: result.observedAt });
   return { attempt: await getPayoutTransferAttempt(db, attempt.id), evidence };
-}
-
-export async function safelyReplayPayoutTransfer(
-  db: AppDatabase,
-  input: { attemptId: string; actor: AuditActor; note: string; now?: string },
-): Promise<OutboxCommand<PayoutTransferCommandPayload>> {
-  await assertOperationsAdmin(db, input.actor);
-  const now = input.now ?? new Date().toISOString();
-  const note = required(input.note, "Replay note");
-  return await db.withAdvisoryLock(`payout-reconciliation:${input.attemptId}`, async () => {
-    const attempt = await getPayoutTransferAttempt(db, input.attemptId);
-    if (attempt.status !== "reconciling" || !attempt.outboxCommandId) throw new Error("Only a reconciling payout attempt can be replayed.");
-    const latest = await db.queryOne<EvidenceRow>(
-      "SELECT * FROM payout_reconciliation_evidence WHERE payout_transfer_attempt_id = $1 AND evidence_type = 'poll' ORDER BY created_at DESC, id DESC LIMIT 1",
-      [attempt.id],
-    );
-    if (!latest || latest.provider_status !== "not_found" || latest.outcome !== "observed" || Date.parse(now) - Date.parse(latest.created_at) > 5 * 60_000) {
-      throw new Error("A fresh provider not-found poll is required before payout replay.");
-    }
-    const command = await getOutboxCommand<PayoutTransferCommandPayload>(db, attempt.outboxCommandId);
-    if (!["dead_letter", "reconciling"].includes(command.status)) throw new Error("Payout command is not awaiting replay.");
-    await db.transaction(async (transaction) => {
-      await transaction.execute(
-        `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
-         error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling')`,
-        [now, now, command.id],
-      );
-      await insertAuditLogAsync(transaction, { actor: input.actor, action: "payout.transfer_replayed_after_not_found", entityType: "payout_transfer_attempt", entityId: attempt.id,
-        before: { attempt, command, providerEvidence: mapEvidence(latest) }, after: { command: await getOutboxCommand(transaction, command.id), note } });
-    });
-    return await getOutboxCommand<PayoutTransferCommandPayload>(db, command.id);
-  });
 }
 
 export async function resolvePayoutTransferManually(

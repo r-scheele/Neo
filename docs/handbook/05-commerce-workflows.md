@@ -283,7 +283,9 @@ A payout requires:
 - enabled kill switch and certified target;
 - terminal provider evidence before the ledger records completion.
 
-Neo commits a marker immediately before it calls the provider. A new attempt is allowed only when every earlier one has no marker and no stored sign of a provider call. A crash between the marker and the call counts as uncertain, so Neo never sends that payout again.
+Neo commits a marker immediately before it calls the provider. If delivery stops after that point, Neo checks the original transfer through a signed callback, provider lookup, or audited operations resolution. A restart, expired worker lease, or provider lookup that finds no transfer cannot send it again, even with the same transfer key. A new attempt is allowed only when every earlier attempt provably stopped before the provider call.
+
+A confirmed payout remains visible in the owner’s Paid history if a refund or chargeback reverses the underlying payment. The reversal and any money to recover appear separately.
 
 When a check or the kill switch stops a transfer before the marker, an operations admin can allow a new attempt on the payout operations page, with a note. That sends nothing: the payout is checked again and its owner must confirm it again. The operations scan reports any payout that is processing without an active attempt.
 

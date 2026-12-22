@@ -93,13 +93,11 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
   for (const order of await ordersForMerchant(db, merchantId)) {
     const payment = await paymentForOrder(db, order.id);
 
-    if (payment?.status === "confirmed") {
-      items.push({
-        order,
-        payment,
-        payout: await ensureMerchantPayout(db, order, payment, riskHoldReason),
-      });
-    }
+    if (!payment) continue;
+    const payout = payment.status === "confirmed"
+      ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
+      : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
+    if (payout) items.push({ order, payment, payout });
   }
 
   items.sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
@@ -166,11 +164,11 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
 
   const payment = await paymentForOrder(db, order.id);
 
-  if (payment?.status !== "confirmed") {
-    return undefined;
-  }
-
+  if (!payment) return undefined;
   const link = await getAffiliateLink(db, order.attributionId);
+  if (payment.status !== "confirmed") {
+    return await paidPayoutForOrder(db, "creator", link.creatorId, order.id, payment.id);
+  }
   const campaign = await getAffiliateCampaign(db, link.campaignId);
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
   const inferred = inferCreatorPayout(order, hasReturnCase);
@@ -379,6 +377,17 @@ async function payoutForOrder(db: AppDatabase, recipientType: PayoutRecipientTyp
     [recipientType, recipientId, orderId],
   );
   return row ? mapPayout(row) : undefined;
+}
+
+async function paidPayoutForOrder(
+  db: AppDatabase,
+  recipientType: PayoutRecipientType,
+  recipientId: string,
+  orderId: string,
+  paymentId: string,
+): Promise<PayoutRecord | undefined> {
+  const payout = await payoutForOrder(db, recipientType, recipientId, orderId);
+  return payout?.status === "paid" && payout.paymentId === paymentId ? payout : undefined;
 }
 
 async function latestPayoutSettlementPolicy(
