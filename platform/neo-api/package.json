@@ -66,6 +66,7 @@
     "db:migrate:postgres": "node --import tsx src/shared/migrate-postgres.ts",
     "db:copy:postgres": "node --import tsx scripts/copy-sqlite-to-postgres.ts",
     "test:postgres": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec \"test/**/*.test.ts\" \"../../whatsapp/*/test/**/*.test.ts\"",
+    "test:postgres:sharded": "node --import tsx scripts/test-postgres-sharded.ts",
     "test:platform": "NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/platform-*.test.ts",
     "test:homes": "npm run db:test:ensure && NEO_TEST_POSTGRES_URL=${NEO_TEST_POSTGRES_URL:-${POSTGRES_DATABASE_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}} node --test --test-concurrency=1 --import tsx --test-reporter=spec test/homes-*.test.ts test/platform-channel-routing.test.ts \"../../whatsapp/neo-homes/test/*.test.ts\""
   },
