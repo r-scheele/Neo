@@ -1,7 +1,7 @@
 import type { LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
 import https from "node:https";
-import type { ClientRequest } from "node:http";
+import type { ClientRequest, IncomingMessage } from "node:http";
 import { BlockList, isIP } from "node:net";
 
 type GuardedHttpsPolicy = {
@@ -178,6 +178,19 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
             else callback(null, pinned.address, pinned.family);
           },
         }, (incoming) => {
+          try {
+            receive(incoming);
+          } catch {
+            fail("transport");
+          }
+        });
+
+        function receive(incoming: IncomingMessage): void {
+          incoming.once("error", () => fail("transport"));
+          incoming.once("close", () => {
+            if (!incoming.complete) fail("transport");
+          });
+          if (done) return;
           resetIdle();
           const status = incoming.statusCode ?? 0;
           if (status >= 300 && status < 400) return fail("redirect");
@@ -196,6 +209,7 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
               body = controller;
               incoming.pause();
               incoming.on("data", (chunk: Buffer) => {
+                if (done) return;
                 responseBytes += chunk.length;
                 if (responseBytes > maxResponseBytes) return fail("response_size");
                 resetIdle();
@@ -211,15 +225,11 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
             pull() { incoming.resume(); },
             cancel() { abort(); },
           }, { highWaterMark: 0 });
-          incoming.once("error", () => fail("transport"));
-          incoming.once("close", () => {
-            if (!incoming.complete) fail("transport");
-          });
           const response = new Response(stream, { status, statusText: incoming.statusMessage, headers: responseHeaders });
           Object.defineProperty(response, "url", { value: request.url });
           resolve(response);
           if (noBody) finish();
-        });
+        }
 
         // The byte cap bounds headers without silently dropping late headers.
         client.maxHeadersCount = 0;

@@ -4,11 +4,11 @@ import dns from "node:dns/promises";
 import { once } from "node:events";
 import { readFileSync, readdirSync } from "node:fs";
 import https from "node:https";
+import type { ServerResponse } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import test, { type TestContext } from "node:test";
 import tls from "node:tls";
-import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 
 import { createGuardedFetch, GuardedHttpsError } from "../src/shared/guarded-https";
@@ -68,7 +68,8 @@ async function localServer(t: TestContext, listener: Parameters<typeof https.cre
     port,
     server,
     async assertClosed() {
-      for (let i = 0; i < 50 && sockets.size; i++) await delay(10);
+      const signal = AbortSignal.timeout(2_000);
+      await Promise.all([...sockets].map((socket) => once(socket, "close", { signal })));
       assert.equal(sockets.size, 0, "local server still has open sockets");
     },
   };
@@ -269,6 +270,8 @@ test("response size, headers and compressed bodies are bounded and close the soc
       case "/declared": response.writeHead(200, { "content-length": 129 }).flushHeaders(); break;
       case "/chunked": response.write(Buffer.alloc(64)); response.write(Buffer.alloc(65)); break;
       case "/compressed": response.writeHead(200, { "content-encoding": "gzip" }).end(gzipSync(Buffer.alloc(8_192))); break;
+      case "/stacked": response.writeHead(200, { "content-encoding": "identity, gzip" }).end(); break;
+      case "/invalid-encoding": response.writeHead(200, { "content-encoding": "invalid coding" }).end(); break;
       case "/headers": response.setHeader("x-synthetic-padding", "a".repeat(512)).end(); break;
       default: response.end(Buffer.alloc(128));
     }
@@ -278,21 +281,64 @@ test("response size, headers and compressed bodies are bounded and close the soc
   const fetch = guarded({ maxHeaderBytes: 256 });
   await assert.rejects(fetch(URL_BASE + "/declared"), rejectsAs("response_size", "may_have_been_sent"));
   await assert.rejects(async () => (await fetch(URL_BASE + "/chunked")).arrayBuffer(), rejectsAs("response_size", "may_have_been_sent"));
-  await assert.rejects(fetch(URL_BASE + "/compressed"), rejectsAs("encoding", "may_have_been_sent"));
+  for (const path of ["/compressed", "/stacked", "/invalid-encoding"]) {
+    await assert.rejects(fetch(URL_BASE + path), rejectsAs("encoding", "may_have_been_sent"));
+  }
   await assert.rejects(fetch(URL_BASE + "/headers"), rejectsAs("transport", "may_have_been_sent"));
   assert.equal((await (await fetch(URL_BASE)).arrayBuffer()).byteLength, 128);
   await assert.rejects(guarded({ maxRequestBytes: 3 })(URL_BASE, { method: "POST", body: "1234" }), rejectsAs("request_size", "not_sent"));
   await local.assertClosed();
 });
 
-test("idle, total, abort and body cancellation release requests and sockets", async (t) => {
+test("response construction failures are uncertain and checkout falls back without losing the process", async (t) => {
+  const local = await localServer(t, (request, response) => {
+    switch (request.url) {
+      case "/bad-status": response.writeHead(600).end(); break;
+      case "/no-content": response.writeHead(204).end(); break;
+      case "/reset-content": response.writeHead(205).end(); break;
+      case "/headers-refused": response.setHeader("x-synthetic-rejected", "fixture").end(); break;
+      case "/response-refused": response.writeHead(200, "Synthetic rejection", { "content-type": "image/png" }).end(png); break;
+      default: response.end("ok");
+    }
+  });
+  stubPublicDns(t);
+  localDial(t, local.port);
+  const append = Headers.prototype.append;
+  t.mock.method(Headers.prototype, "append", function (this: Headers, name: string, value: string) {
+    if (name === "x-synthetic-rejected") throw new TypeError("synthetic header conversion error");
+    append.call(this, name, value);
+  });
+  const NativeResponse = Response;
+  const constructor = t.mock.method(globalThis, "Response", class extends NativeResponse {
+    constructor(body?: ConstructorParameters<typeof NativeResponse>[0], init?: ResponseInit) {
+      if (init?.statusText === "Synthetic rejection") throw new TypeError("synthetic response conversion error");
+      super(body, init);
+    }
+  });
+  const fetch = guarded();
+  for (const path of ["/response-refused", "/headers-refused", "/bad-status"]) {
+    await assert.rejects(fetch(URL_BASE + path), rejectsAs("transport", "may_have_been_sent"));
+  }
+  const placeholder = await buyerCheckoutFlowImage(undefined);
+  assert.equal(await buyerCheckoutFlowImage(URL_BASE + "/response-refused", [HOST]), placeholder);
+  assert.equal(constructor.mock.callCount(), 2);
+  for (const [path, status] of [["/no-content", 204], ["/reset-content", 205]] as const) {
+    const response = await fetch(URL_BASE + path);
+    assert.equal(response.status, status);
+    assert.equal(response.body, null);
+  }
+  assert.equal((await fetch(URL_BASE, { method: "HEAD" })).body, null);
+  assert.equal(await (await fetch(URL_BASE)).text(), "ok");
+  await local.assertClosed();
+});
+
+test("controlled clock verifies idle, total, abort and body cancellation with real TLS", { timeout: 15_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let activeResponse: ServerResponse;
   const local = await localServer(t, (request, response) => {
     if (request.url === "/slow-headers") return;
+    activeResponse = response;
     response.write("x");
-    if (request.url === "/ticks") {
-      const heartbeat = setInterval(() => response.write("x"), 20);
-      response.once("close", () => clearInterval(heartbeat));
-    }
   });
   const lookup = stubPublicDns(t);
   const { dial } = localDial(t, local.port);
@@ -300,25 +346,52 @@ test("idle, total, abort and body cancellation release requests and sockets", as
   preAbort.abort("synthetic secret");
   await assert.rejects(guarded()(URL_BASE, { signal: preAbort.signal }), rejectsAs("cancelled", "not_sent"));
   assert.equal(lookup.mock.callCount(), 0);
-  lookup.mock.mockImplementationOnce(async () => {
-    await delay(90);
-    return [{ address: PUBLIC_V4, family: 4 }];
-  });
-  await assert.rejects(guarded({ idleTimeoutMs: 30 })(URL_BASE), rejectsAs("idle_timeout", "not_sent"));
-  await delay(100);
+
+  let returnDns!: (addresses: LookupAddress[]) => void;
+  const pendingDns = new Promise<LookupAddress[]>((resolve) => { returnDns = resolve; });
+  lookup.mock.mockImplementationOnce(() => pendingDns);
+  const dnsTimeout = assert.rejects(guarded({ idleTimeoutMs: 125 })(URL_BASE), rejectsAs("idle_timeout", "not_sent"));
+  t.mock.timers.tick(125);
+  await dnsTimeout;
+  returnDns([{ address: PUBLIC_V4, family: 4 }]);
+  await pendingDns;
   assert.equal(dial.mock.callCount(), 0);
+
   const streamFetch = guarded({ idleTimeoutMs: 125, totalTimeoutMs: null });
-  await assert.rejects(streamFetch(URL_BASE + "/slow-headers"), rejectsAs("idle_timeout", "may_have_been_sent"));
-  await assert.rejects(async () => (await streamFetch(URL_BASE)).text(), rejectsAs("idle_timeout", "may_have_been_sent"));
+  const requestReceived = once(local.server, "request");
+  const headerTimeout = assert.rejects(streamFetch(URL_BASE + "/slow-headers"), rejectsAs("idle_timeout", "may_have_been_sent"));
+  await requestReceived;
+  t.mock.timers.tick(125);
+  await headerTimeout;
+
+  const idleReader = (await streamFetch(URL_BASE)).body!.getReader();
+  assert.equal((await idleReader.read()).done, false);
+  const bodyTimeout = assert.rejects(idleReader.read(), rejectsAs("idle_timeout", "may_have_been_sent"));
+  t.mock.timers.tick(125);
+  await bodyTimeout;
+
   const finiteFetch = guarded({ idleTimeoutMs: 125, totalTimeoutMs: 220 });
-  await assert.rejects(async () => (await finiteFetch(URL_BASE + "/ticks")).text(), rejectsAs("total_timeout", "may_have_been_sent"));
+  const finiteReader = (await finiteFetch(URL_BASE)).body!.getReader();
+  assert.equal((await finiteReader.read()).done, false);
+  t.mock.timers.tick(100);
+  activeResponse!.write("x");
+  assert.equal((await finiteReader.read()).done, false);
+  const totalTimeout = assert.rejects(finiteReader.read(), rejectsAs("total_timeout", "may_have_been_sent"));
+  t.mock.timers.tick(120);
+  await totalTimeout;
+
   const abort = new AbortController();
-  const stream = (await streamFetch(URL_BASE + "/ticks", { signal: abort.signal })).body!;
-  const reader = stream.getReader();
-  for (let i = 0; i < 13; i++) assert.equal((await reader.read()).done, false);
+  const reader = (await streamFetch(URL_BASE, { signal: abort.signal })).body!.getReader();
+  assert.equal((await reader.read()).done, false);
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(100);
+    activeResponse!.write("x");
+    assert.equal((await reader.read()).done, false);
+  }
   abort.abort("synthetic secret");
   await assert.rejects(reader.read(), rejectsAs("cancelled", "may_have_been_sent"));
   await (await streamFetch(URL_BASE)).body!.cancel();
+  t.mock.timers.reset();
   await local.assertClosed();
 });
 
