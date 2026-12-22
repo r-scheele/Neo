@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
+import { hasTaskErasureStarted } from "../neo-core/task-privacy";
 import { getUser } from "../commerce/commerce";
 import type { AppDatabase } from "./db";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
@@ -159,6 +160,9 @@ export async function reviewPrivacyRequest(
 
   return await db.withAdvisoryLock(`privacy-request:${input.requestId}`, async () => await db.transaction(async (transaction) => {
     const before = await getPrivacyRequest(transaction, input.requestId);
+    if (input.status === "rejected" && await hasTaskErasureStarted(transaction, before.userId, before.id)) {
+      throw new Error("Erasure has already started. Resolve any remaining hold or fulfilment blocker, then retry completion.");
+    }
     const historicalCompletionNeedsRemediation = before.status === "completed"
       && input.status === "completed"
       && (before.fulfilmentAssessment?.planVersion !== PRIVACY_FULFILMENT_PLAN_VERSION

@@ -8,26 +8,53 @@ export async function hasPersonalNeoTasks(db: AppDatabase, participantId: string
   return Boolean(await db.queryOne("SELECT id FROM neo_tasks WHERE participant_id = $1 LIMIT 1", [participantId]));
 }
 
-async function stopRoots(db: AppDatabase, participantId: string, requestId: string, now: string, homesOrigin?: string) {
-  const scope = "participant_id = $1 AND ($2::text IS NULL OR origin_homes_participant_id = $2)";
-  const ownership = [participantId, homesOrigin ?? null];
-  await db.query(`SELECT id FROM neo_tasks WHERE ${scope} AND parent_id IS NULL ORDER BY id FOR UPDATE`, ownership);
-  await db.query(`SELECT id FROM neo_tasks WHERE ${scope} AND parent_id IS NOT NULL ORDER BY id FOR UPDATE`, ownership);
+// Select the uppermost affected task in each subtree. Cascades cover descendants of any origin.
+async function erasureRoots(db: AppDatabase, participantId: string, homesOrigin?: string): Promise<string[]> {
+  await db.query("SELECT id FROM neo_tasks WHERE participant_id = $1 AND parent_id IS NULL ORDER BY id FOR UPDATE", [participantId]);
+  await db.query("SELECT id FROM neo_tasks WHERE participant_id = $1 AND parent_id IS NOT NULL ORDER BY id FOR UPDATE", [participantId]);
+  if (!homesOrigin) return (await db.query<{ id: string }>("SELECT id FROM neo_tasks WHERE participant_id = $1 AND parent_id IS NULL", [participantId])).map(({ id }) => id);
+  return (await db.query<{ id: string }>(
+    `WITH RECURSIVE affected AS (
+       SELECT id, parent_id FROM neo_tasks WHERE participant_id = $1 AND origin_homes_participant_id = $2
+     ), descendants AS (
+       SELECT task.id FROM neo_tasks task JOIN affected ON task.parent_id = affected.id
+       UNION SELECT task.id FROM neo_tasks task JOIN descendants ON task.parent_id = descendants.id
+     )
+     SELECT id FROM affected WHERE id NOT IN (SELECT id FROM descendants)`, [participantId, homesOrigin],
+  )).map(({ id }) => id);
+}
+
+async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: string, now: string) {
   await db.execute(
     `UPDATE neo_tasks SET state = 'cancelled', state_version = state_version + 1, operation = 'erase',
-       actor_kind = 'system', actor_id = NULL, reason_code = 'erasure', event_key = $3, request_fingerprint = NULL,
-       changed_at = GREATEST(changed_at, $4::timestamptz), event_occurred_at = $4, wait_reason = NULL, paused_from = NULL
-     WHERE ${scope} AND parent_id IS NULL AND NOT neo_task_terminal(state)`,
-    [...ownership, `erasure:${requestId}`, now],
+       actor_kind = 'system', actor_id = NULL, reason_code = 'erasure', event_key = $2, request_fingerprint = NULL,
+       changed_at = GREATEST(changed_at, $3::timestamptz), event_occurred_at = $3,
+       wait_reason = NULL, paused_from = NULL, approval_id = NULL
+     WHERE id = ANY($1::text[]) AND NOT neo_task_terminal(state)`,
+    [roots, `erasure:${requestId}`, now],
   );
+}
+
+export async function hasTaskErasureStarted(db: AppDatabase, participantId: string, requestId: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 AS started FROM neo_task_erased_participants WHERE participant_id = $1 AND privacy_request_id = $2
+     UNION ALL
+     SELECT 1 FROM neo_tasks task JOIN homes_participants origin ON origin.id = task.origin_homes_participant_id
+     WHERE task.participant_id = $1 AND origin.erased_at IS NOT NULL AND EXISTS (
+       SELECT 1 FROM privacy_legal_holds WHERE privacy_request_id = $2
+       AND category = 'conversation_records' AND scope_reference = $3
+     ) LIMIT 1`, [participantId, requestId, neoTaskPrivacyReference(participantId)],
+  ));
 }
 
 // The caller holds the canonical lock throughout the privacy transaction.
 export async function stopPersonalNeoTasks(
   db: AppDatabase, participantId: string, requestId: string, now: string, canonicalPhone?: string,
 ): Promise<void> {
-  await db.execute("INSERT INTO neo_task_erased_participants (participant_id) VALUES ($1) ON CONFLICT DO NOTHING", [participantId]);
-  await stopRoots(db, participantId, requestId, now);
+  await db.execute(
+    "INSERT INTO neo_task_erased_participants (participant_id, privacy_request_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", [participantId, requestId],
+  );
+  await stopRoots(db, await erasureRoots(db, participantId), requestId, now);
   if (!canonicalPhone) return;
   // An already verified message cannot start a new task under a re-enrolled identity.
   await db.execute(
@@ -45,9 +72,10 @@ export async function erasePersonalNeoTasks(db: AppDatabase, participantId: stri
 }
 
 export async function eraseHomesOriginNeoTasks(db: AppDatabase, input: {
-  participantId: string; homesParticipantId: string; tenantId: string; requestId: string; now: string;
+  participantId: string; homesParticipantId: string; requestId: string; now: string;
 }): Promise<void> {
-  await stopRoots(db, input.participantId, input.requestId, input.now, input.homesParticipantId);
+  const roots = await erasureRoots(db, input.participantId, input.homesParticipantId);
+  await stopRoots(db, roots, input.requestId, input.now);
   const held = await db.queryOne(
     `SELECT hold.id FROM privacy_legal_holds hold
      JOIN privacy_requests request ON request.id = hold.privacy_request_id
@@ -57,9 +85,5 @@ export async function eraseHomesOriginNeoTasks(db: AppDatabase, input: {
     [input.participantId, neoTaskPrivacyReference(input.participantId), input.now],
   );
   if (held) return;
-  await db.execute(
-    `DELETE FROM neo_tasks WHERE participant_id = $1 AND origin_homes_participant_id = $2
-       AND origin_tenant_id = $3 AND origin_domain = 'homes' AND parent_id IS NULL`,
-    [input.participantId, input.homesParticipantId, input.tenantId],
-  );
+  await db.execute("DELETE FROM neo_tasks WHERE id = ANY($1::text[])", [roots]);
 }

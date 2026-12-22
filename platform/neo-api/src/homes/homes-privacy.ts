@@ -170,7 +170,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     );
     if (input.authority.kind === "homes_privacy_request" && canonicalParticipantId) {
       await eraseHomesOriginNeoTasks(transaction, {
-        participantId: canonicalParticipantId, homesParticipantId: participant.id, tenantId: input.tenantId,
+        participantId: canonicalParticipantId, homesParticipantId: participant.id,
         requestId: input.authority.requestId, now,
       });
     }
