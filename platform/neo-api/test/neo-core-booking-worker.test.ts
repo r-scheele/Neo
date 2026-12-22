@@ -23,6 +23,13 @@ const origin = "http://127.0.0.1:9459";
 const sessionSecret = "synthetic-booking-session-secret";
 const bookingRule = { key: "consultation", label: "Consultation", schedule: "one_off", purpose: "booking", amountMinorUnits: 5_000_000 } as const;
 
+// This fixture rebinds the same port. Do not pool sockets across server shutdowns.
+function fetchBooking(url: string, init?: RequestInit) {
+  const headers = new Headers(init?.headers);
+  headers.set("connection", "close");
+  return fetch(url, { ...init, headers });
+}
+
 async function startServer(db: AppDatabase, role: "web" | "worker") {
   const server = publicProgrammePaymentServer(db, { PROCESS_ROLE: role, APP_URL: origin, AUTH_SESSION_SECRET: sessionSecret });
   try {
@@ -156,10 +163,10 @@ test("the seller HTTP route applies only canonical verified sandbox receipts to 
     assert.equal(currency, payment.currency);
   }, origin));
   const apply = (id: string, intentId: string, session: string, schedule = scope) =>
-    fetch(`${origin}/seller/bookings/${schedule.workspaceId}/${schedule.scheduleId}/${id}/payment`, {
+    fetchBooking(`${origin}/seller/bookings/${schedule.workspaceId}/${schedule.scheduleId}/${id}/payment`, {
       method: "POST", headers: { cookie: session, "content-type": "application/json" }, body: JSON.stringify({ intentId }),
     });
-  const receive = (body: string, signature: string) => fetch(origin + "/webhooks/neo-core/paystack", {
+  const receive = (body: string, signature: string) => fetchBooking(origin + "/webhooks/neo-core/paystack", {
     method: "POST", headers: { "x-paystack-signature": signature }, body,
   });
   const refund = (reference: string, transactionId: number, amount: number) => {
@@ -264,7 +271,7 @@ test("the seller HTTP route applies only canonical verified sandbox receipts to 
   assert.equal((await refund(intent.providerReference, 15901, 1_000)).status, 200);
   assert.deepEqual(await (await refund(intent.providerReference, 15901, 1_000)).json(), { ok: true, duplicate: true });
   assert.equal((await apply(booking.id, intent.id, cookie)).status, 409);
-  const notices = await fetch(`${origin}/seller/bookings/${scope.workspaceId}/${scheduleId}/notices`, { headers: { cookie } });
+  const notices = await fetchBooking(`${origin}/seller/bookings/${scope.workspaceId}/${scheduleId}/notices`, { headers: { cookie } });
   assert.equal(notices.status, 200);
   const inbox = await notices.json() as { notices: { subject_id: string; kind: string }[] };
   assert.deepEqual(inbox.notices.map(({ subject_id, kind }) => [subject_id, kind]), [[booking.id, "payment_refunded"]]);
@@ -377,7 +384,7 @@ test("the default app worker delivers reschedule, cancellation, waitlist and cur
     const waiting = await changeNeoBookingWaitlist(db, { ...scope, startsAt: slot(3), requestKey: "wait", action: "join", customerKey: "client-3" });
     const listPath = `${origin}/seller/bookings/${workspace.id}/${scheduleId}/notices`;
     const list = async () => {
-      const response = await fetch(listPath, { headers: { cookie } });
+      const response = await fetchBooking(listPath, { headers: { cookie } });
       assert.equal(response.status, 200);
       return (await response.json() as {
         notices: Array<{ id: string; kind: string; subject_id: string; customer_key: string; starts_at: string }>;
@@ -413,8 +420,8 @@ test("the default app worker delivers reschedule, cancellation, waitlist and cur
     let notices: Awaited<ReturnType<typeof list>>;
     try {
       await waitForJobs();
-      assert.equal((await fetch(listPath)).status, 401);
-      assert.equal((await fetch(listPath.replace(workspace.id, "another-workspace"), { headers: { cookie } })).status, 404);
+      assert.equal((await fetchBooking(listPath)).status, 401);
+      assert.equal((await fetchBooking(listPath.replace(workspace.id, "another-workspace"), { headers: { cookie } })).status, 404);
       notices = await list();
       const delivered = notices.filter((item) => item.kind !== "confirmed");
       assert.deepEqual(delivered.map(({ kind, subject_id, customer_key, starts_at }) => [kind, subject_id, customer_key, starts_at]).sort(), [
