@@ -1,28 +1,35 @@
 # Engineering plan for queued operation telemetry
 
-Part of #577. Builds on DESIGN-SPEC-0577 and programme base `bfc42a6`.
+Part of #577. Builds on DESIGN-SPEC-0577 and programme base `94dac651`.
 
-1. Remove queue lifecycle inserts from the claim, dispatch, retry and settlement
-   paths. Read the durable queue and verified result rows through scoped,
-   capped projections. Keep the previous value of an existing trace and
-   use a fixed fallback for an empty legacy ID. Remove the queue trace
-   association during participant erasure and remove legacy queue telemetry
-   linked to that erased row. A trace read does not return underlying row IDs.
-2. Migration 181 adds process checkpoints, minute totals for provider calls and
-   lookup indexes. The separate telemetry connection has one active query and
-   a bounded backlog. Short connection, statement and lock limits drop failed
-   writes. Attempts are timed around the provider call, outside certification
-   and queue settlement. The existing periodic privacy maintenance owns
-   pruning. Expired samples and checkpoints are removed at the next successful
-   cleanup after seven days. Protection and retention do not depend on new
-   heartbeat writes.
-3. Reuse queue aggregation behind operations access, with a short per-process
-   cache and query deadline. Check trace filters and write cost with at least
-   100,000 synthetic rows. Exercise failed INSERT, lock contention, an artificially
-   slow sink, restart, duplicate and late results, erasure joins and tenant
-   refusal on isolated PostgreSQL. Demonstrate each guard with a failing test.
+1. Read capped trace projections from the queue and verified delivery evidence.
+   Retain the stored trace for existing live work and use the queue ID when its
+   trace was empty. The shared recorder gives all Commerce outcome stages the
+   claimed inbox trace. Its detached connection has a 16-item backlog, a
+   100 ms lock deadline, a 250 ms connection and statement deadline and a
+   500 ms client query deadline.
+2. Migration 181 adds checkpoint and provider totals tables. It builds indexes
+   concurrently under an advisory lock. The trigger schema phase commits before
+   the existing erasure backfill starts. Each committed phase is recorded so the
+   app and PostgreSQL CLI can resume after an interrupted migration. The erasure trigger
+   removes queue telemetry, anonymises other linked evidence, and orders old
+   lifecycle writers against erasure on the source row. It recognises Commerce
+   `deleted:%` conversation and idempotency keys from the previous release.
+3. Provider adapters classify their own returns and use the queue's retry and
+   ambiguity rules. Queue, worker and provider health use separate bounded reads
+   and a five-second cache. Existing maintenance prunes seven-day-old records.
+   Verify against PostgreSQL with rejected and blocked writes, duplicate and late
+   results, restart, erasure with a preceding-release writer, tenant refusal
+   and guard removals.
+4. Measure the writer window using 100,000 inbox, 100,000 outbox and
+   200,000 prior lifecycle rows. Both versions retired 20,000 old traces.
+   The longest sampled pair of queue updates was 10.68 s with the reviewed
+   migration and 0.49 s with the split migration. Total migration time
+   was 10.79 s and 10.24 s. These are synthetic local timings.
 
-Apply the additive migration before starting the new binary. To roll back, leave
-the tables and indexes in place and switch the application back. No in-flight
-queue payload or stored trace needs conversion. Replay, acknowledgement,
-provider idempotency and reconciliation stay in their current owners.
+Apply 181 before starting the updated binary. For an application rollback,
+leave the schema, migration records and triggers in place. The prior Commerce
+release still uses the old erasure update and lifecycle insert shapes, which
+181 handles after the rollback. Pause workers if that rollback or the queue
+checkpoint cannot be verified. Queue payload and provider idempotency contracts
+stay with their existing owners.
