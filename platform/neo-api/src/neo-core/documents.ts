@@ -108,7 +108,7 @@ async function staffAccess(db: AppDatabase, actor: Actor, kind: NeoDocumentKind,
   return workspace;
 }
 
-async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: string): Promise<NeoDocumentLine[]> {
+async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: string, now: Date): Promise<NeoDocumentLine[]> {
   const invoice = await db.queryOne<{
     amount: number; currency: string; starts: Date | string | null; ends: Date | string | null; plan: string; paid: boolean;
     term: { count: number; unit: string } | null; review: boolean; received: boolean; rule: string | null; validUntil: Date | string | null; closed: boolean;
@@ -130,20 +130,24 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
   );
   if (!invoice) unavailable();
   const lines: NeoDocumentLine[] = [["Invoice reference", invoiceId], ["Plan", invoice.plan]];
+  const expired = !invoice.paid && !invoice.received && invoice.validUntil != null && new Date(invoice.validUntil) <= now;
   if (invoice.closed) {
     lines.push(["Order status", "Closed. Do not pay this invoice."]);
+  } else if (expired) {
+    lines.push(["Order status", "Expired. Do not pay this invoice."]);
   } else if (invoice.starts && invoice.ends) {
     lines.push(["Period starts", new Date(invoice.starts).toISOString()], ["Period ends", new Date(invoice.ends).toISOString()]);
   } else if (invoice.term) {
     const { count, unit } = invoice.term;
     lines.push(["Service", `Starts when payment is confirmed, lasts ${count} ${unit}${count === 1 ? "" : "s"}`]);
   }
-  if (!invoice.closed && invoice.rule === "renewal") {
+  if (!invoice.closed && !expired && invoice.rule === "renewal") {
     lines.push(["Renewal after expiry", "After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."]);
   }
-  if (!invoice.closed && invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
+  if (!invoice.closed && !invoice.received && !expired && invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
+  if (invoice.paid && invoice.review) lines.push(["Payment review", "An extra payment is under review."]);
   const status = invoice.paid ? "Paid" : invoice.review ? "Payment received. This invoice is under review."
-    : invoice.received ? "Payment received. Review closed for this invoice." : "Unpaid";
+    : invoice.received ? "Payment received. Review closed for this invoice." : expired ? "Expired" : "Unpaid";
   return [...lines, ["Invoice amount", money(invoice.amount, invoice.currency)], ["Payment status at generation", status]];
 }
 
@@ -291,8 +295,9 @@ export async function generateNeoDocument(db: AppDatabase, actor: Actor,
       if (current?.revision !== regenerateFrom) throw new NeoDocumentError("conflict", "The document already has a newer version.");
     } else if (regenerateFrom !== undefined) unavailable();
 
+    const generatedAt = new Date().toISOString();
     const lines = source.kind === "invoice"
-      ? await invoiceLines(tx, workspaceId, source.invoiceId)
+      ? await invoiceLines(tx, workspaceId, source.invoiceId, new Date(generatedAt))
       : await programmeBindings(tx, actor, source, submission!);
     if (!document) {
       const sequence = (await tx.queryOne<{ serial: string }>("SELECT nextval('neo_generated_document_serial')::text AS serial"))!.serial;
@@ -312,7 +317,6 @@ export async function generateNeoDocument(db: AppDatabase, actor: Actor,
       );
     }
 
-    const generatedAt = new Date().toISOString();
     const revision = (regenerateFrom ?? 0) + 1;
     const html = renderNeoDocument({ kind: source.kind, brand: workspace.name, serial: document.serial, generatedAt, lines });
     const versionId = randomUUID();

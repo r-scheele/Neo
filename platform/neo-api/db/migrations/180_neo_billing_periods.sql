@@ -171,6 +171,8 @@ FOR EACH ROW EXECUTE FUNCTION protect_neo_billing_subscription_projection();
 
 CREATE INDEX idx_neo_billing_review_period ON neo_billing_subscription_events ((state->>'periodId'))
   WHERE kind = 'payment_review' AND state->>'receivedPayment' = 'true';
+CREATE INDEX idx_neo_billing_review_charge ON neo_billing_subscription_events ((state->>'providerScope'), (state->>'chargeId'))
+  WHERE kind = 'payment_review' AND state->>'receivedPayment' = 'true';
 CREATE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_events ((state->>'reviewOperationId'))
   WHERE kind = 'payment_review_resolved';
 
@@ -178,7 +180,8 @@ CREATE VIEW neo_billing_received_payment_reviews AS
 SELECT e.workspace_id, e.personal_owner_id, e.operation_key, e.state->>'periodId' AS period_id,
        e.state->>'invoiceId' AS invoice_id, e.recorded_sequence,
        e.state->>'chargeId' AS charge_id, e.state->>'reason' AS reason,
-       e.state->>'blocksPayment' = 'true' AS blocks_payment,
+       e.state->>'providerScope' AS provider_scope, e.state->'amountMinorUnits' AS amount_minor_units,
+       e.state->>'currency' AS currency, e.state->>'blocksPayment' = 'true' AS blocks_payment,
        NOT EXISTS (
          SELECT 1 FROM neo_billing_subscription_events r
          WHERE r.kind = 'payment_review_resolved' AND r.state->>'reviewOperationId' = e.operation_key

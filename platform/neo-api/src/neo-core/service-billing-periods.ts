@@ -54,8 +54,12 @@ export type VerifiedBillingPayment = {
 };
 
 type PaymentReviewReason = "owner_mismatch" | "environment_mismatch" | "payment_binding_mismatch" | "payment_binding_unconfigured"
-  | "amount_mismatch" | "currency_mismatch" | "fenced" | "charge_already_allocated" | "review_open"
+  | "amount_mismatch" | "currency_mismatch" | "fenced" | "charge_already_allocated" | "charge_under_review"
   | "collection_outside_validity" | "period_superseded" | "legacy_period_active";
+
+type PaymentReviewDisposition =
+  | { kind: "payment_hold" | "received" | "evidence_only" | "binding_review" }
+  | { kind: "charge_conflict"; conflictingInvoiceId: string };
 
 type ReviewInput = { operationId: string; action: Action; reviewedAt: string };
 type Reviewed = {
@@ -478,8 +482,13 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
              AND p.revoked_at IS NULL AND i.valid_until > $3
            ORDER BY p.recorded_sequence DESC LIMIT 1`, [...params(key), now],
         );
-        const reviews = await tx.query<{ invoiceId: string; open: boolean; canWithdrawPayment: boolean }>(
-          `SELECT r.invoice_id AS "invoiceId", r.open, p.starts_at IS NULL AND p.revoked_at IS NULL AS "canWithdrawPayment"
+        const reviews = await tx.query<{
+          invoiceId: string; chargeId: string; amountMinorUnits: number; currency: string;
+          open: boolean; paid: boolean; canWithdrawPayment: boolean;
+        }>(
+          `SELECT r.invoice_id AS "invoiceId", r.charge_id AS "chargeId", r.amount_minor_units AS "amountMinorUnits", r.currency,
+                  r.open, p.accepted_invoice_id IS NOT NULL AS paid,
+                  p.starts_at IS NULL AND p.revoked_at IS NULL AS "canWithdrawPayment"
            FROM neo_billing_received_payment_reviews r JOIN neo_billing_service_periods p ON p.id = r.period_id
            WHERE (r.workspace_id = $1 OR r.personal_owner_id = $2)
            ORDER BY r.open DESC, r.recorded_sequence DESC`, params(key),
@@ -490,15 +499,21 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         );
         if (!period && !pending && !future && !reviews.length) throw new BillingPeriodError("unavailable");
         const plan = period ? await loadPlan(tx, period.plan_version_id) : undefined;
+        const pendingReview = pending && reviews.find(({ invoiceId }) => invoiceId === pending.invoiceId);
+        const endsAt = period?.cancelled_at && period.ends_at && period.cancelled_at < period.ends_at
+          ? period.cancelled_at : period?.ends_at;
         return {
-          plan: plan?.display_name, periodId: period?.id, endsAt: period?.ends_at?.toISOString(),
-          access: period ? servicePeriodAccess(period, now).state : "pending",
+          plan: plan?.display_name, periodId: period?.id, endsAt: endsAt?.toISOString(),
+          access: period ? servicePeriodAccess(period, now).state : future ? "pending" : "none",
           pendingOrder: pending ? { invoiceId: pending.invoiceId, validUntil: pending.validUntil.toISOString(),
-            payment: pending.failed ? "failed" : "pending" } : undefined,
+            payment: pendingReview ? pendingReview.open ? "received_under_review" : "received_review_closed"
+              : pending.failed ? "failed" : "pending" } : undefined,
           canWithdrawPayment: Boolean(pending),
-          paymentReviews: reviews.map(({ invoiceId, open, canWithdrawPayment }) => ({
-            invoiceId, canWithdrawPayment, status: open ? "received_under_review" : "received_review_closed",
-            message: open ? "Payment received. This invoice is under review." : "Payment received. Review closed for this invoice.",
+          paymentReviews: reviews.map(({ invoiceId, chargeId, amountMinorUnits, currency, open, paid, canWithdrawPayment }) => ({
+            invoiceId, chargeId, amountMinorUnits, currency, canWithdrawPayment,
+            status: open ? "received_under_review" : "received_review_closed",
+            message: open ? paid ? "An extra payment is under review." : "Payment received. This invoice is under review."
+              : "Payment received. Review closed for this invoice.",
           })),
           scheduledStartsAt: future?.starts_at.toISOString(),
         };
@@ -609,42 +624,70 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         await tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(["neo-billing-charge", providerScope, evidence.chargeId])]);
         const now = clock();
         const period = (await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE id = $1 FOR UPDATE", [invoice.service_period_id]))!;
-        const reviewId = `payment-review-${digest([providerScope, evidence.chargeId || reference, invoice.id])}`;
-        const markReview = async (reason: PaymentReviewReason, appliesToInvoice = true, received = appliesToInvoice) => {
-          const stored = await tx.queryOne<{ reason: PaymentReviewReason }>(
-            `SELECT state->>'reason' AS reason FROM neo_billing_subscription_events WHERE ${OWNER_FILTER} AND operation_key = $3`,
-            [...params(key), reviewId],
-          );
-          if (!stored) {
-            await event(tx, key, { id: reviewId, kind: "payment_review", planId: invoice.plan_version_id, now,
+        const reviewKey = digest([providerScope, evidence.chargeId || reference, invoice.id]);
+        const reviewId = `payment-review-${reviewKey}`;
+        const bindingReviewId = `payment-binding-${reviewKey}`;
+        const reviewReason = async (id: string) => (await tx.queryOne<{ reason: PaymentReviewReason }>(
+          `SELECT state->>'reason' AS reason FROM neo_billing_subscription_events WHERE ${OWNER_FILTER} AND operation_key = $3`,
+          [...params(key), id],
+        ))?.reason;
+        const markReview = async (reason: PaymentReviewReason, disposition: PaymentReviewDisposition = { kind: "payment_hold" }) => {
+          const id = disposition.kind === "binding_review" ? bindingReviewId
+            : disposition.kind === "charge_conflict" ? `payment-conflict-${reviewKey}` : reviewId;
+          const storedReason = await reviewReason(id);
+          if (!storedReason) {
+            await event(tx, key, { id, kind: "payment_review", planId: invoice.plan_version_id, now,
               state: { periodId: period.id, invoiceId: invoice.id, reason, evidenceReference: reference,
                 providerScope, chargeId: evidence.chargeId, amountMinorUnits: evidence.amountMinorUnits, currency: evidence.currency,
-                receivedPayment: received, blocksPayment: appliesToInvoice && !period.starts_at } });
+                conflictingInvoiceId: disposition.kind === "charge_conflict" ? disposition.conflictingInvoiceId : undefined,
+                receivedPayment: disposition.kind !== "evidence_only" && disposition.kind !== "charge_conflict",
+                blocksPayment: disposition.kind === "payment_hold" && !period.starts_at } });
           }
-          return { outcome: "reconcile", reason: stored?.reason ?? reason } as const;
+          return { outcome: "reconcile", reason: storedReason ?? reason } as const;
         };
         if (invoice.workspace_id !== evidence.workspaceId || invoice.personal_owner_id !== evidence.personalOwnerId) {
-          return await markReview("owner_mismatch", false);
+          return await markReview("owner_mismatch", { kind: "evidence_only" });
         }
-        const binding = options.paymentBinding;
-        if (!binding) return await markReview("payment_binding_unconfigured", false, true);
-        if (evidence.environment !== binding.environment || (ownerEnvironment && ownerEnvironment !== evidence.environment)) {
-          return await markReview("environment_mismatch", false);
-        }
-        if (evidence.provider !== binding.provider || evidence.account !== binding.account || evidence.recipient !== binding.recipient
-          || !binding.provider || !binding.account || !binding.recipient || !evidence.chargeId) return await markReview("payment_binding_mismatch", false);
         const used = await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE provider_scope = $1 AND charge_id = $2", [providerScope, evidence.chargeId]);
-        if (used && (used.id !== period.id || used.accepted_invoice_id !== invoice.id)) {
-          return await markReview("charge_already_allocated", false);
-        }
-        if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch", !used);
-        if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch", !used);
         if (used) {
+          if (used.id !== period.id || used.accepted_invoice_id !== invoice.id) {
+            return await markReview("charge_already_allocated", { kind: "evidence_only" });
+          }
+          if (invoice.amount_minor_units !== evidence.amountMinorUnits) return { outcome: "refused", reason: "amount_mismatch" } as const;
+          if (invoice.currency !== evidence.currency) return { outcome: "refused", reason: "currency_mismatch" } as const;
           return { outcome: "replay", periodId: used.id, startsAt: used.starts_at!.toISOString(), endsAt: used.ends_at!.toISOString() } as const;
         }
-        if (period.accepted_invoice_id) return await markReview("charge_already_allocated", false, true);
+        const recordedReason = await reviewReason(reviewId);
+        if (recordedReason) return { outcome: "reconcile", reason: recordedReason } as const;
+        if (!evidence.chargeId) return await markReview("payment_binding_mismatch", { kind: "evidence_only" });
+        const competing = await tx.queryOne<{ invoiceId: string }>(
+          `SELECT invoice_id AS "invoiceId" FROM neo_open_billing_payment_reviews
+           WHERE provider_scope = $1 AND charge_id = $2 AND invoice_id <> $3
+           ORDER BY recorded_sequence LIMIT 1`, [providerScope, evidence.chargeId, invoice.id],
+        );
+        if (competing) {
+          return await markReview("charge_under_review", { kind: "charge_conflict", conflictingInvoiceId: competing.invoiceId });
+        }
+        const binding = options.paymentBinding;
+        if (!binding) return await markReview("payment_binding_unconfigured", { kind: "binding_review" });
+        if (evidence.environment !== binding.environment || (ownerEnvironment && ownerEnvironment !== evidence.environment)) {
+          return await markReview("environment_mismatch", { kind: "binding_review" });
+        }
+        if (evidence.provider !== binding.provider || evidence.account !== binding.account || evidence.recipient !== binding.recipient
+          || !binding.provider || !binding.account || !binding.recipient) {
+          return await markReview("payment_binding_mismatch", { kind: "binding_review" });
+        }
+        if (await tx.queryOne(
+          `SELECT 1 FROM neo_open_billing_payment_reviews WHERE ${OWNER_FILTER} AND operation_key = $3`,
+          [...params(key), bindingReviewId],
+        )) {
+          await event(tx, key, { id: `binding-resolved-${reviewKey}`, kind: "payment_review_resolved", planId: invoice.plan_version_id, now,
+            state: { reviewOperationId: bindingReviewId, reason: "binding_verified" } });
+        }
+        if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch");
+        if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch");
+        if (period.accepted_invoice_id) return await markReview("charge_already_allocated", { kind: "received" });
         if (ownerUnavailable || period.revoked_at) return await markReview("fenced");
-        if (await priorDecision(tx, key, reviewId)) return await markReview("review_open");
         const collected = new Date(evidence.collectedAt);
         if (!(collected.getTime() >= invoice.created_at.getTime() - COLLECTION_CLOCK_TOLERANCE_MS
           && collected.getTime() <= now.getTime() + COLLECTION_CLOCK_TOLERANCE_MS && collected < invoice.valid_until)) {
