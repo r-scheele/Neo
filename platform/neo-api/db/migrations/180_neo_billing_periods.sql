@@ -176,7 +176,9 @@ CREATE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_event
 
 CREATE VIEW neo_billing_received_payment_reviews AS
 SELECT e.workspace_id, e.personal_owner_id, e.operation_key, e.state->>'periodId' AS period_id,
-       e.state->>'invoiceId' AS invoice_id, e.state->>'blocksPayment' = 'true' AS blocks_payment,
+       e.state->>'invoiceId' AS invoice_id, e.recorded_sequence,
+       e.state->>'chargeId' AS charge_id, e.state->>'reason' AS reason,
+       e.state->>'blocksPayment' = 'true' AS blocks_payment,
        NOT EXISTS (
          SELECT 1 FROM neo_billing_subscription_events r
          WHERE r.kind = 'payment_review_resolved' AND r.state->>'reviewOperationId' = e.operation_key
@@ -186,7 +188,7 @@ FROM neo_billing_subscription_events e
 WHERE e.kind = 'payment_review' AND e.state->>'receivedPayment' = 'true';
 
 CREATE VIEW neo_open_billing_payment_reviews AS
-SELECT * FROM neo_billing_received_payment_reviews WHERE open AND blocks_payment;
+SELECT * FROM neo_billing_received_payment_reviews WHERE open;
 
 CREATE FUNCTION protect_neo_billing_period_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

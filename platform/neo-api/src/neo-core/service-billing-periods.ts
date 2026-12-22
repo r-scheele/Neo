@@ -62,7 +62,8 @@ type Reviewed = {
   operationId: string; action: Action; reviewedAt: string; expiresAt: string;
   plan: string; planId: string; amountMinorUnits: number | null; currency: string | null;
   zone: string; duration: PlanTerms["duration"]; effectiveAt: string | null; effect: string; startsWhenPaid: boolean;
-  graceEndsAt: string | null; paidSuccessorEndsAt: string | null; collectionValidUntil: string | null; digest: string;
+  graceEndsAt: string | null; paidSuccessorEndsAt: string | null; collectionValidUntil: string | null;
+  closingInvoiceId: string | null; digest: string;
 };
 
 const HOUR = 3_600_000;
@@ -251,7 +252,7 @@ function normalizedAction(action: Action) {
       return { kind: action.kind, when: action.when };
     case "renew": case "resume": return { kind: action.kind };
     case "withdraw":
-      if (!OPERATION.test(action.invoiceId)) throw new BillingPeriodError("unavailable");
+      if (typeof action.invoiceId !== "string" || !OPERATION.test(action.invoiceId)) throw new BillingPeriodError("unavailable");
       return { kind: action.kind, invoiceId: action.invoiceId };
     default: throw new BillingPeriodError("conflict");
   }
@@ -266,14 +267,14 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
   const currentAccess = current && servicePeriodAccess(current, now);
   const cancelPending = action.kind === "cancel" && action.when === "now"
     && (!currentAccess || currentAccess.state === "expired" || currentAccess.state === "cancelled");
-  const pending = cancelPending || action.kind === "withdraw" ? await tx.queryOne<Period>(
-    `SELECT p.* FROM neo_billing_service_periods p JOIN neo_billing_invoices i ON i.service_period_id = p.id
+  const pending = await tx.queryOne<Period & { invoice_id: string }>(
+    `SELECT p.*, i.id AS invoice_id FROM neo_billing_service_periods p JOIN neo_billing_invoices i ON i.service_period_id = p.id
      WHERE (p.workspace_id = $1 OR p.personal_owner_id = $2) AND p.starts_at IS NULL AND p.revoked_at IS NULL
        AND ($3::text IS NULL OR i.id = $3) ORDER BY p.recorded_sequence DESC LIMIT 1`,
     [...params(key), action.kind === "withdraw" ? action.invoiceId : null],
-  ) : undefined;
+  );
   if (action.kind === "withdraw" && !pending) throw new BillingPeriodError("unavailable");
-  const period = pending ?? current;
+  const period = cancelPending || action.kind === "withdraw" ? pending ?? current : current;
   const access = period && servicePeriodAccess(period, now);
   const future = await tx.queryOne<Period>(
     `SELECT * FROM neo_billing_service_periods WHERE ${OWNER_FILTER} AND starts_at > $3
@@ -281,7 +282,9 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
   );
   const reviewRequired = "planId" in action || action.kind === "renew";
   if (action.kind === "upgrade" && (period?.cancelled_at || period?.paused_at)) {
-    throw new BillingPeriodError("conflict", "Your current service is scheduled to stop. An upgrade is unavailable during a scheduled pause or cancellation.");
+    throw new BillingPeriodError("conflict", access?.active
+      ? "Your current service is scheduled to stop. An upgrade is unavailable during a scheduled pause or cancellation."
+      : "Your service has already stopped. An upgrade requires active service.");
   }
   const planId = "planId" in action ? action.planId : period?.plan_version_id;
   if (!planId) throw new BillingPeriodError("unavailable");
@@ -332,9 +335,10 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
   const boundary = pricedRenewal && pricedRenewal.ends > reviewedAt ? period?.ends_at : null;
   const effectiveAt = boundary?.toISOString() ?? ("when" in action && action.when === "period_end" ? period!.ends_at!.toISOString()
     : reviewRequired && action.kind !== "trial" ? null : reviewedAt.toISOString());
-  const effect = action.kind === "withdraw" ? "Withdraw this pending order. Any payment already received stays with finance for review."
+  const effect = action.kind === "withdraw" ? "Any payment already received stays with finance for review."
     : action.kind === "pause" ? "Paid time keeps running while paused."
-    : action.kind === "cancel" ? "Stop access on the reviewed date and stop future renewal now."
+    : action.kind === "cancel" ? cancelPending ? "Stop future payment on the pending order."
+      : "Stop access on the reviewed date and stop future renewal now."
     : action.kind === "upgrade" ? "Replace the current service when payment is confirmed. Full price; no automatic credit."
     : boundary ? "Renew from the paid boundary if collected before that boundary or in grace. After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."
     : action.kind === "resume" ? "Resume the remaining paid time."
@@ -348,7 +352,9 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
     operationId: input.operationId, action, reviewedAt: reviewedAt.toISOString(), expiresAt: expires.toISOString(),
     plan: plan.display_name, planId: plan.id, amountMinorUnits: reviewRequired ? plan.amount_minor_units : null,
     currency: reviewRequired ? plan.currency : null, zone: plan.lifecycle_terms.timeZone, duration: plan.lifecycle_terms.duration,
-    effectiveAt: effectiveAt ?? null, effect, startsWhenPaid: reviewRequired && action.kind !== "trial",
+    effectiveAt: effectiveAt ?? null,
+    effect: pending ? `Close pending order ${pending.invoice_id}. ${effect}` : effect,
+    closingInvoiceId: pending?.invoice_id ?? null, startsWhenPaid: reviewRequired && action.kind !== "trial",
     graceEndsAt: boundary ? period?.grace_ends_at?.toISOString() ?? null : null,
     paidSuccessorEndsAt: future?.ends_at?.toISOString() ?? null,
     collectionValidUntil: reviewRequired && action.kind !== "trial" ? atHour(reviewedAt, plan.lifecycle_terms.checkoutHours!).toISOString() : null,
@@ -463,33 +469,37 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         const key = await ownerKey(tx, owner, true);
         const now = clock();
         const period = await currentPeriod(tx, key, now);
-        const pending = await tx.queryOne<{ invoiceId: string; reviewed: boolean; received: boolean; failed: boolean; canWithdraw: boolean }>(
-          `SELECT i.id AS "invoiceId", p.revoked_at IS NULL AS "canWithdraw",
-             EXISTS (SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.period_id = p.id AND r.open) AS reviewed,
-             EXISTS (SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.period_id = p.id) AS received,
+        const pending = await tx.queryOne<{ invoiceId: string; validUntil: Date; failed: boolean }>(
+          `SELECT i.id AS "invoiceId", i.valid_until AS "validUntil",
              EXISTS (SELECT 1 FROM neo_billing_subscription_events e
               WHERE e.kind = 'renewal_failed' AND e.state->>'periodId' = p.id) AS failed
            FROM neo_billing_service_periods p JOIN neo_billing_invoices i ON i.service_period_id = p.id
            WHERE (p.workspace_id = $1 OR p.personal_owner_id = $2) AND p.starts_at IS NULL
-             AND ((p.revoked_at IS NULL AND i.valid_until > $3) OR EXISTS (
-               SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.period_id = p.id))
-           ORDER BY reviewed DESC, (p.revoked_at IS NULL) DESC, p.recorded_sequence DESC LIMIT 1`, [...params(key), now],
+             AND p.revoked_at IS NULL AND i.valid_until > $3
+           ORDER BY p.recorded_sequence DESC LIMIT 1`, [...params(key), now],
+        );
+        const reviews = await tx.query<{ invoiceId: string; open: boolean; canWithdrawPayment: boolean }>(
+          `SELECT r.invoice_id AS "invoiceId", r.open, p.starts_at IS NULL AND p.revoked_at IS NULL AS "canWithdrawPayment"
+           FROM neo_billing_received_payment_reviews r JOIN neo_billing_service_periods p ON p.id = r.period_id
+           WHERE (r.workspace_id = $1 OR r.personal_owner_id = $2)
+           ORDER BY r.open DESC, r.recorded_sequence DESC`, params(key),
         );
         const future = await tx.queryOne<{ starts_at: Date }>(
           `SELECT starts_at FROM neo_billing_service_periods WHERE ${OWNER_FILTER} AND starts_at > $3
            AND (cancelled_at IS NULL OR cancelled_at > starts_at) ORDER BY starts_at LIMIT 1`, [...params(key), now],
         );
-        if (!period && !pending && !future) throw new BillingPeriodError("unavailable");
+        if (!period && !pending && !future && !reviews.length) throw new BillingPeriodError("unavailable");
         const plan = period ? await loadPlan(tx, period.plan_version_id) : undefined;
         return {
           plan: plan?.display_name, periodId: period?.id, endsAt: period?.ends_at?.toISOString(),
           access: period ? servicePeriodAccess(period, now).state : "pending",
-          payment: pending?.reviewed ? "received_under_review" : pending?.received ? "received_review_closed"
-            : pending?.failed ? "failed" : pending ? "pending" : undefined,
-          paymentInvoiceId: pending?.invoiceId,
-          canWithdrawPayment: pending?.canWithdraw ?? false,
-          paymentMessage: pending?.reviewed ? "Payment received. This invoice is under review."
-            : pending?.received ? "Payment received. Review closed for this invoice." : undefined,
+          pendingOrder: pending ? { invoiceId: pending.invoiceId, validUntil: pending.validUntil.toISOString(),
+            payment: pending.failed ? "failed" : "pending" } : undefined,
+          canWithdrawPayment: Boolean(pending),
+          paymentReviews: reviews.map(({ invoiceId, open, canWithdrawPayment }) => ({
+            invoiceId, canWithdrawPayment, status: open ? "received_under_review" : "received_review_closed",
+            message: open ? "Payment received. This invoice is under review." : "Payment received. Review closed for this invoice.",
+          })),
           scheduledStartsAt: future?.starts_at.toISOString(),
         };
       });
@@ -609,7 +619,7 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
             await event(tx, key, { id: reviewId, kind: "payment_review", planId: invoice.plan_version_id, now,
               state: { periodId: period.id, invoiceId: invoice.id, reason, evidenceReference: reference,
                 providerScope, chargeId: evidence.chargeId, amountMinorUnits: evidence.amountMinorUnits, currency: evidence.currency,
-                receivedPayment: received && !period.starts_at, blocksPayment: appliesToInvoice && !period.starts_at } });
+                receivedPayment: received, blocksPayment: appliesToInvoice && !period.starts_at } });
           }
           return { outcome: "reconcile", reason: stored?.reason ?? reason } as const;
         };
@@ -623,14 +633,17 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         }
         if (evidence.provider !== binding.provider || evidence.account !== binding.account || evidence.recipient !== binding.recipient
           || !binding.provider || !binding.account || !binding.recipient || !evidence.chargeId) return await markReview("payment_binding_mismatch", false);
-        if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch");
-        if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch");
         const used = await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE provider_scope = $1 AND charge_id = $2", [providerScope, evidence.chargeId]);
-        if (used?.id === period.id && used.accepted_invoice_id === invoice.id) {
+        if (used && (used.id !== period.id || used.accepted_invoice_id !== invoice.id)) {
+          return await markReview("charge_already_allocated", false);
+        }
+        if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch", !used);
+        if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch", !used);
+        if (used) {
           return { outcome: "replay", periodId: used.id, startsAt: used.starts_at!.toISOString(), endsAt: used.ends_at!.toISOString() } as const;
         }
+        if (period.accepted_invoice_id) return await markReview("charge_already_allocated", false, true);
         if (ownerUnavailable || period.revoked_at) return await markReview("fenced");
-        if (used || period.accepted_invoice_id) return await markReview("charge_already_allocated", false);
         if (await priorDecision(tx, key, reviewId)) return await markReview("review_open");
         const collected = new Date(evidence.collectedAt);
         if (!(collected.getTime() >= invoice.created_at.getTime() - COLLECTION_CLOCK_TOLERANCE_MS
