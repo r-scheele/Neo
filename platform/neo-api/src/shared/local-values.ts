@@ -127,13 +127,20 @@ export function parseLocalMobile(source: string, market: Market = nigeria) {
 
 type LocalDate = { date: string; timeZone: string; time?: string; instant?: string; partOfDay?: string };
 type DateReason = "missing_source_time" | "invalid_date" | "invalid_zone" | "past" | "ambiguous_time" | "nonexistent_time" | "missing_time";
+type AmbiguousWeekday = {
+  version: 1;
+  source: string;
+  ok: false;
+  reason: "ambiguous_date";
+  candidates: readonly [string, string];
+};
 const weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const dayMs = 86_400_000;
 
 export function parseLocalDate(
   source: string,
   options: { clock: () => Date | undefined; timeZone?: string; market?: Market; requireTime?: boolean },
-): Result<LocalDate, DateReason> {
+): Result<LocalDate, DateReason> | AmbiguousWeekday {
   const now = options.clock();
   if (!now || !Number.isFinite(now.getTime())) return unresolved(source, "missing_source_time");
   const market = options.market ?? nigeria;
@@ -160,10 +167,20 @@ export function parseLocalDate(
   let date = base;
   if (base === "today" || base === "tomorrow" || weekday >= 0) {
     const currentDay = new Date(`${today}T00:00:00Z`);
-    const offset = base === "today" ? 0 : base === "tomorrow" ? 1
-      : relative?.[1] ? 7 - (currentDay.getUTCDay() + 6) % 7 + (weekday + 6) % 7
-      : (weekday - currentDay.getUTCDay() + 7) % 7;
-    date = new Date(currentDay.getTime() + offset * dayMs).toISOString().slice(0, 10);
+    const dateAfter = (days: number) => new Date(currentDay.getTime() + days * dayMs).toISOString().slice(0, 10);
+    if (weekday >= 0) {
+      const todayIndex = currentDay.getUTCDay();
+      const upcoming = (weekday - todayIndex + 7) % 7;
+      const followingWeek = 7 - (todayIndex + 6) % 7 + (weekday + 6) % 7;
+      const first = relative?.[1] ? upcoming || 7 : upcoming;
+      const second = relative?.[1] ? followingWeek : upcoming || 7;
+      if (first !== second) {
+        return { ...unresolved(source, "ambiguous_date"), candidates: [dateAfter(first), dateAfter(second)] };
+      }
+      date = dateAfter(first);
+    } else {
+      date = dateAfter(base === "today" ? 0 : 1);
+    }
   } else {
     const numeric = /^(\d{1,2})([/.-])(\d{1,2})\2(\d{4})$/.exec(base);
     if (numeric) {

@@ -18,20 +18,22 @@ export function parseLocalPhone(value: string, rules: PhoneRules):
     return { ok: false, reason: "invalid_phone" };
   }
   const digits = text.replace(/\D/g, "");
-  const international = digits.startsWith(rules.callingCode);
-  if (text.startsWith("+") && !international) return { ok: false, reason: "invalid_phone" };
-  const national = international ? digits.slice(rules.callingCode.length)
-    : digits.startsWith(rules.trunkPrefix) ? digits.slice(rules.trunkPrefix.length) : digits;
-  return rules.nationalMobile.test(national)
-    ? { ok: true, e164: `+${rules.callingCode}${national}` }
-    : { ok: false, reason: "invalid_phone" };
+  if (text.startsWith("+") && !digits.startsWith(rules.callingCode)) return { ok: false, reason: "invalid_phone" };
+  const e164 = canonicalFromDigits(digits, rules);
+  return e164 ? { ok: true, e164 } : { ok: false, reason: "invalid_phone" };
 }
 
-// Existing WhatsApp identities include older numbers outside the current mobile ranges.
+function canonicalFromDigits(digits: string, rules: PhoneRules): string | undefined {
+  const national = digits.startsWith(rules.callingCode) ? digits.slice(rules.callingCode.length)
+    : digits.startsWith(rules.trunkPrefix) ? digits.slice(rules.trunkPrefix.length) : digits;
+  return rules.nationalMobile.test(national) ? `+${rules.callingCode}${national}` : undefined;
+}
+
+// Stored WhatsApp identity callers retain their original normalization contract.
 const whatsAppIdentityRules = { ...nigerianMobileRules, nationalMobile: /^[789]\d{9}$/ };
 
 export function normalizeNigerianWhatsAppPhone(value: string): string {
-  const phone = parseLocalPhone(value, whatsAppIdentityRules);
-  if (!phone.ok) throw new Error("Enter a valid Nigerian WhatsApp number.");
-  return phone.e164;
+  const canonical = canonicalFromDigits(value.replace(/\D/g, ""), whatsAppIdentityRules);
+  if (!canonical) throw new Error("Enter a valid Nigerian WhatsApp number.");
+  return canonical;
 }

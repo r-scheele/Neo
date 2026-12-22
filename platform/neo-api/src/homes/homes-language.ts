@@ -12,7 +12,7 @@ export type HomesDemandCriteriaExtraction = {
   ambiguousRentBudget?: { display: string };
   proximityReference?: string;
   budgetNeedsClarification?: true;
-  moveDateNeedsClarification?: true;
+  moveDateNeedsClarification?: true | readonly [string, string];
 };
 
 export function isHomesDemandIntent(value: string): boolean {
@@ -135,13 +135,15 @@ function formatNairaBudget(minorUnits: number): string {
 
 export function homesLocalValueClarification(extraction: HomesDemandCriteriaExtraction): string | undefined {
   if (extraction.budgetNeedsClarification) return "What exact Naira amount is your limit?";
-  if (extraction.moveDateNeedsClarification) return "What future date do you want to move in?";
+  const dates = extraction.moveDateNeedsClarification;
+  if (dates) return dates === true ? "What future date do you want to move in?"
+    : `Do you mean ${dates[0]} or ${dates[1]} for move-in?`;
   return undefined;
 }
 
 type MoveWindow = Pick<HomesInitialDemandCriteria, "moveInStart" | "moveInEnd">;
 
-function parseMoveWindow(value: string, sourceTime: string | undefined): { window: MoveWindow; clarify?: true } {
+function parseMoveWindow(value: string, sourceTime: string | undefined): { window: MoveWindow; clarify?: true | readonly [string, string] } {
   const clock = () => sourceTime ? new Date(sourceTime) : undefined;
   const localToday = parseLocalDate("today", { clock });
   const dateAlternative = /\bor\s+(?:(?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow|\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4})\b/i;
@@ -168,7 +170,8 @@ function parseMoveWindow(value: string, sourceTime: string | undefined): { windo
   const relative = /(?:^\s*|\b(?:by|on|from|move(?: in)?(?: on)?)\s+|[,;]\s*)(?<date>(?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow)(?:\s+(?:morning|afternoon|evening))?\b/i.exec(value);
   if (!relative) return { window: {} };
   const parsed = parseLocalDate(relative.groups!.date!, { clock });
-  return parsed.ok ? { window: { moveInStart: parsed.value.date } } : { window: {}, clarify: true };
+  return parsed.ok ? { window: { moveInStart: parsed.value.date } }
+    : { window: {}, clarify: parsed.reason === "ambiguous_date" ? parsed.candidates : true };
 }
 
 function endOfMonth(year: number, zeroBasedMonth: number): string {

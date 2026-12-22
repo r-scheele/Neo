@@ -518,16 +518,18 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
 }
 
 function parseListingAmount(value: string): number | undefined {
-  const amount = /(?<![\w./+#-])(?:₦\s*|\bNGN\s*)\d[\d,]*(?:\.\d+)?(?:\s*[km])?(?![\w.]|,\d)/gi;
-  const labelled = [...value.matchAll(amount)];
-  if (labelled.length > 1) return undefined;
-  const token = labelled[0] ?? /(?<![\w./+#-])\d[\d,]*(?:\.\d+)?(?:\s*[km])?(?![\w.]|,\d)/i.exec(value);
-  if (!token) return undefined;
+  const amount = /(?<![\w./+#-])(?:₦\s*|\bNGN\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:million|thousand|[km]))?(?![\w.]|,\d)/gi;
+  const matches = [...value.matchAll(amount)];
+  const labelled = matches.filter(([token]) => /^(?:₦|NGN)/i.test(token));
+  const candidates = labelled.length ? labelled : matches;
+  const token = candidates[0];
+  if (candidates.length !== 1 || !token) return undefined;
   const before = value.slice(0, token.index);
   const after = value.slice(token.index + token[0].length);
   if (/(?:-|\b(?:under|above|around|about|like|max|between|from))\s*$/i.test(before) ||
       /^\s*(?:[-–—]|\b(?:to|or|and|reach)\b)\s*(?:₦|NGN\s*)?\d/i.test(after)) return undefined;
-  const parsed = parseLocalMoney(token[0], { declaredCurrency: true });
+  const declaredCurrency = /^(?:\d{4,}|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(token[0]);
+  const parsed = parseLocalMoney(token[0], { declaredCurrency });
   return parsed.ok && parsed.value.qualifier === "exact" && parsed.value.minorUnits > 0
     ? parsed.value.minorUnits : undefined;
 }

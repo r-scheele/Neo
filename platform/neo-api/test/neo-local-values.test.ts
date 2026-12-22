@@ -46,16 +46,24 @@ test("NGN resolves in integer kobo with source and correct qualifier", () => {
 });
 
 test("source-local days and times are stable through Lagos midnight", () => {
-  const clock = () => new Date("2026-12-31T23:30:00Z"); // Friday morning in Lagos
+  const clock = () => new Date("2026-12-31T22:30:00Z"); // Thursday night in Lagos
   const cases = [
-    ["today", "2027-01-01"], ["tomorrow", "2027-01-02"],
-    ["Friday", "2027-01-01"], ["next Friday", "2027-01-08"], ["02/01/2027", "2027-01-02"],
+    ["today", "2026-12-31"], ["tomorrow", "2027-01-01"],
+    ["Friday", "2027-01-01"], ["02/01/2027", "2027-01-02"],
   ] as const;
   for (const [source, date] of cases) {
     assert.deepEqual(parseLocalDate(source, { clock }), {
       version: 1, source, ok: true, value: { date, timeZone: "Africa/Lagos" },
     });
   }
+  const afterMidnight = () => new Date("2026-12-31T23:30:00Z");
+  for (const [source, sourceClock] of [["next Friday", clock], ["Friday", afterMidnight]] as const) {
+    assert.deepEqual(parseLocalDate(source, { clock: sourceClock }), {
+      version: 1, source, ok: false, reason: "ambiguous_date", candidates: ["2027-01-01", "2027-01-08"],
+    });
+  }
+  const sameReading = parseLocalDate("next Friday", { clock: afterMidnight });
+  assert.ok(sameReading.ok && sameReading.value.date === "2027-01-08");
   const exact = parseLocalDate("Friday at 9 am", { clock });
   assert.ok(exact.ok);
   assert.equal(exact.value.instant, "2027-01-01T08:00:00.000Z");
@@ -63,7 +71,7 @@ test("source-local days and times are stable through Lagos midnight", () => {
   assert.ok(window.ok && window.value.partOfDay === "morning");
   for (const [source, reason] of [
     ["Friday morning", "missing_time"], ["Friday at 9", "ambiguous_time"],
-    ["31/12/2026", "past"], ["02/01/27", "invalid_date"], ["31/02/2027", "invalid_date"],
+    ["30/12/2026", "past"], ["02/01/27", "invalid_date"], ["31/02/2027", "invalid_date"],
   ] as const) {
     assert.deepEqual(parseLocalDate(source, { clock, requireTime: true }), { version: 1, source, ok: false, reason });
   }
@@ -82,6 +90,8 @@ test("synthetic mobile inputs normalize without turning partial input into a rec
     assert.deepEqual(parseLocalMobile(source), { version: 1, source, ok: true, value: { e164: "+2348015550100" } });
     assert.equal(normalizeNigerianWhatsAppPhone(source), "+2348015550100");
   }
+  const partialWithExtension = parseLocalMobile("0803123456 ext 7");
+  assert.ok(!partialWithExtension.ok && partialWithExtension.reason === "phone_extension");
   for (const source of ["08015550", "+4408015550100", "call 08015550100", "08015550100 ext 1", "08005550100"]) {
     assert.equal(parseLocalMobile(source).ok, false, source);
   }
@@ -92,7 +102,7 @@ test("owner adapters keep references out of budget fields and preserve exact kob
   assert.equal(parseNigerianPriceConstraint("under ₦1.50"), undefined);
   assert.equal(parseNigerianPriceConstraint("budget 2"), undefined);
   assert.equal(parseNigerianPriceConstraint("from ₦30k to ₦0.001"), undefined);
-  const now = "2026-12-31T23:30:00Z";
+  const now = "2026-12-31T22:30:00Z";
   const ambiguous = extractHomesFollowUpDemandCriteria("2", now, { allowBareBudget: true });
   assert.equal(ambiguous.budgetNeedsClarification, true);
   assert.deepEqual(ambiguous.criteria, {});
