@@ -466,7 +466,9 @@ export function bindProviderCapability<TInput, TOutput>(
       if (remaining <= 0 || !leaseExpiresAt || now() >= leaseExpiresAt || now() >= approved.approvalExpiresAt!) {
         return capabilityOutboxResult(uncertain(approved, "unknown"));
       }
+      let attemptedReference: string | undefined;
       const remember = async (reference: string) => {
+        attemptedReference = reference;
         const recorded = await recordDurableOutboxDispatchReference(db, command, reference);
         if (recorded === "refused" || recorded === "conflict") throw new AmbiguousProviderError("Provider reference requires review.");
       };
@@ -479,9 +481,9 @@ export function bindProviderCapability<TInput, TOutput>(
         }, remaining);
       });
       const delivery = callProvider(approved, { kind: "dispatch", deadline, signal: controller.signal }, remember).then(async (result) => {
-        const providerReference = result.status === "confirmed" ? result.receipt.reference
-          : result.status === "uncertain_outcome" ? result.reference : undefined;
-        if (providerReference) await remember(providerReference);
+        if (result.status === "uncertain_outcome" && result.reference && result.reference !== attemptedReference) {
+          await remember(result.reference);
+        }
         return result;
       });
       try {

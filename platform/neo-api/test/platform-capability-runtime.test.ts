@@ -1268,13 +1268,15 @@ test("reference persistence retries only the database and stops on a refused or 
   try {
     await runMigrations(db);
     const write = "SET provider_reference = $1 WHERE id = $2";
-    for (const mode of ["retry", "refused", "conflict"]) {
+    for (const mode of ["retry", "exhausted", "refused", "conflict"]) {
       let writes = 0;
       let sends = 0;
       let verifies = 0;
       let claim!: NonNullable<Awaited<ReturnType<typeof claimNextOutboxCommand>>>;
       const instrumented = observeDatabase(db, { execute: (sql) => {
-        if (sql.includes(write) && ++writes === 1 && mode === "retry") {
+        if (!sql.includes(write)) return;
+        writes++;
+        if (mode === "exhausted" || (mode === "retry" && writes === 1)) {
           throw Object.assign(new Error("Synthetic database disconnect"), { code: "57P01" });
         }
       } });
@@ -1315,6 +1317,7 @@ test("reference persistence retries only the database and stops on a refused or 
         assert.equal(verifies, 1);
         assert.equal(settled?.status, "completed");
       } else {
+        if (mode === "exhausted") assert.equal(writes, 3);
         assert.equal(verifies, 0);
         assert.equal(settled?.status, "reconciling");
         assert.equal(settled?.providerReference, mode === "conflict" ? "prior" : undefined);
