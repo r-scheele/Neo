@@ -26,7 +26,9 @@ The owning service loads the record and its current scope. The guard compares it
 
 ## Current path inventory
 
-`Guarded` describes this slice only. The checked-in sender list compares file, function and occurrence count. The compiler-based check covers recognized sender symbols, their aliases and wrappers, provider send methods including mobile push, unresolved dynamic imports, and literal outbox inserts and Meta message URLs in platform and WhatsApp source and scripts. It does not infer arbitrary computed URLs or SQL, follow runtime indirection, or cover other languages. A passing check does not establish that a send is authorized.
+`Guarded` describes this slice only. The inventory compares file, function and occurrence count for direct calls to named senders and the tenant enqueue wrapper, plain aliases, named and namespace re-exports, and sender references in arguments and explicit return values. It checks known provider methods including mobile push, unresolved dynamic imports, and literal outbox inserts and Meta message URLs in platform and WhatsApp TypeScript source and scripts.
+
+Known gaps include casts and parenthesised calls, references in object or array values, call and bind, fallback expressions, constant property names, implicit arrow returns, later assignments, defaults and class fields, satisfies, non-null and comma expressions, and destructuring assignments. It also misses some template URLs, computed SQL or URLs, runtime indirection such as require, JavaScript files and other directories. Review new outbound paths directly even when the inventory check passes.
 
 | Path | Status / owner |
 | --- | --- |
