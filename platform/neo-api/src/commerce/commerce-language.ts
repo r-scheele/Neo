@@ -1,4 +1,4 @@
-import { parseLocalMoney } from "../shared/local-values";
+import { nairaAmountToken, parseLocalMoney } from "../shared/local-values";
 
 export type NigerianPriceConstraint = {
   minimumPriceNaira?: number;
@@ -8,35 +8,47 @@ export type NigerianPriceConstraint = {
   end: number;
 };
 
-const PRICE_AMOUNT = String.raw`(?:₦\s*|#|ngn\s*)?(?:\d[\d,]*(?:\.\d+)?)(?:\s*(?:thousand|million|k|m))?(?![\w.]|,\d)`;
 const PRICE_RANGE = new RegExp(
-  String.raw`(?<![\w/#.\d,+-])(?:\b(?:between|from)\s+)?${PRICE_AMOUNT}\s*(?:-|–|—|\bto\b|\band\b|\breach\b)\s*${PRICE_AMOUNT}(?![/.-]\w)`,
-  "i",
+  String.raw`(?<![\w/#.\d,+-])(?:\b(?:between|from)\s+)?${nairaAmountToken}\s*(?:-|–|—|\bto\b|\band\b|\breach\b)\s*${nairaAmountToken}(?![/.-]\d)`,
+  "gi",
 );
 const PRICE_BOUND = new RegExp(
-  String.raw`\b(?:under|below|around|max(?:imum)?|up\s+to|less\s+than|at\s+most|(?:not|no)\s+more\s+than|no\s+pass|(?:my\s+)?budget(?:\s+(?:of|is|na))?(?:\s+around)?|i\s+(?:get|have)|above|over|at\s+least|min(?:imum)?|(?:not|no)\s+less\s+than|from)\s*${PRICE_AMOUNT}(?![/.-]\w)`,
-  "i",
+  String.raw`\b(under|below|around|max(?:imum)?|up\s+to|less\s+than|at\s+most|(?:not|no)\s+more\s+than|no\s+pass|(?:my\s+)?budget(?:\s+(?:of|is|na))?(?:\s+around)?|i\s+(?:get|have)|above|over|at\s+least|min(?:imum)?|(?:not|no)\s+less\s+than|from)\s*(${nairaAmountToken})(?![/.-]\d)`,
+  "gi",
 );
 
 export function parseNigerianPriceConstraint(input: string): NigerianPriceConstraint | undefined {
   const searchable = input.replace(/(?:https?:\/\/|www\.)\S+/gi, (url) => " ".repeat(url.length));
-  const range = PRICE_RANGE.exec(searchable);
-  const rangeValue = range && parseLocalMoney(range[0]);
-  // An invalid monetary range cannot be safely reduced to a one-sided bound.
-  if (rangeValue && !rangeValue.ok && rangeValue.reason !== "missing_unit") return undefined;
-  const match = rangeValue?.ok ? range : PRICE_BOUND.exec(searchable);
-  if (!match) return undefined;
-  const parsed = match === range ? rangeValue : parseLocalMoney(match[0]);
-  if (!parsed?.ok) return undefined;
-  const value = parsed.value;
-  if (value.qualifier === "range") {
-    const minimumPriceNaira = wholeNaira(value.minimumMinorUnits);
-    const maximumPriceNaira = wholeNaira(value.maximumMinorUnits);
-    return minimumPriceNaira && maximumPriceNaira ? constraint(match, { minimumPriceNaira, maximumPriceNaira }) : undefined;
+  for (const range of searchable.matchAll(PRICE_RANGE)) {
+    const parsed = parseLocalMoney(range[0]);
+    if (!parsed.ok) {
+      if (/^(?:between|from)\b/i.test(range[0]) || parsed.reason !== "missing_unit") return undefined;
+      continue;
+    }
+    if (parsed.value.qualifier !== "range") continue;
+    const minimumPriceNaira = wholeNaira(parsed.value.minimumMinorUnits);
+    const maximumPriceNaira = wholeNaira(parsed.value.maximumMinorUnits);
+    return minimumPriceNaira && maximumPriceNaira ? constraint(range, { minimumPriceNaira, maximumPriceNaira }) : undefined;
   }
-  const amount = wholeNaira(value.minorUnits);
-  if (amount === undefined) return undefined;
-  return constraint(match, value.qualifier === "floor" ? { minimumPriceNaira: amount } : { maximumPriceNaira: amount });
+  let first: NigerianPriceConstraint | undefined;
+  for (const match of searchable.matchAll(PRICE_BOUND)) {
+    const amountToken = match[2]!;
+    const declaredCurrency = /^\d{3,}(?:\.\d+)?$/.test(amountToken) && !/^i\s/i.test(match[1]!);
+    const parsed = parseLocalMoney(match[0], { declaredCurrency });
+    if (!parsed.ok || parsed.value.qualifier === "range") continue;
+    const amount = wholeNaira(parsed.value.minorUnits);
+    if (amount === undefined) continue;
+    const current = constraint(match, parsed.value.qualifier === "floor" ? { minimumPriceNaira: amount } : { maximumPriceNaira: amount });
+    if (!first) first = current;
+    else if (/^\s+and\s+$/i.test(searchable.slice(first.end, current.start)) &&
+      (first.minimumPriceNaira === undefined) !== (current.minimumPriceNaira === undefined)) {
+      const minimumPriceNaira = first.minimumPriceNaira ?? current.minimumPriceNaira!;
+      const maximumPriceNaira = first.maximumPriceNaira ?? current.maximumPriceNaira!;
+      if (minimumPriceNaira > maximumPriceNaira) return undefined;
+      return { minimumPriceNaira, maximumPriceNaira, start: first.start, end: current.end, matchedText: input.slice(first.start, current.end) };
+    } else return first;
+  }
+  return first;
 }
 
 function wholeNaira(minorUnits: number): number | undefined {

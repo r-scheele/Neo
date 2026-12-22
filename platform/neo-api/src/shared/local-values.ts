@@ -14,7 +14,7 @@ type Market = {
 export const nigeria = {
   locale: "en-NG",
   currency: "NGN",
-  currencyLabel: /^(?:₦|NGN\b|#)\s*|\s+naira$/gi,
+  currencyLabel: /^(?:₦|NGN(?=\s|\d)|#)\s*|\s+naira$/gi,
   minorScale: 100n,
   shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, million: 1_000_000n },
   dateOrder: "day-first",
@@ -46,6 +46,7 @@ const numberWords = [
 const tensWords = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
 
 function writtenGroup(input: string): string {
+  if (!input) return input;
   const words = /^(?:(\w+) hundred(?: (?:and )?|$))?(.*)$/.exec(input)!;
   const hundreds = words[1] ? numberWords.indexOf(words[1]) : 0;
   if (hundreds < 0 || hundreds > 9) return input;
@@ -57,6 +58,13 @@ function writtenGroup(input: string): string {
   const onesIndex = ones ? numberWords.indexOf(ones) : 0;
   return tensIndex >= 2 && onesIndex >= 0 && onesIndex < 10 && !extra
     ? String(hundreds * 100 + tensIndex * 10 + onesIndex) : input;
+}
+
+// Embedded amount token. Keep sentence punctuation outside the matched span.
+export const nairaAmountToken = String.raw`(?:₦\s*|NGN\s*|#)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)`;
+
+export function isNigerianPhoneDigits(value: string): boolean {
+  return /^(?:070|080|081|090|091)\d{8}$/.test(value);
 }
 
 function moneyParts(text: string, market: Market) {
@@ -72,6 +80,7 @@ function minorAmount(
   parts: ReturnType<typeof moneyParts>, market: Market, inherited: bigint | undefined, declared: boolean,
 ): number | MoneyReason {
   const { digits, labelled, multiplier } = parts;
+  if (!labelled && !multiplier && isNigerianPhoneDigits(digits)) return "invalid_amount";
   if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(digits)) return "invalid_amount";
   const scale = multiplier ?? (!labelled ? inherited : undefined);
   if (!labelled && !scale && !declared) return "missing_unit";
@@ -95,20 +104,21 @@ export function parseLocalMoney(
     : undefined;
   if (cadence) text = text.slice(0, cadence.index);
   const common = { currency: market.currency, ...(period ? { period } : {}), needsPeriod: !!options.salary && !period };
+  const prefix = /^(?:(?<approx>around|about|like|approximately)|(?<floor>above|over|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?budget(?: (?:of|is|na))?|i (?:get|have)))\b\s*[:=]?\s*/i.exec(text);
   const range = /^(?:(?:between|from) )?(.+?)\s*(?:[–—]|(?<=\d|k|m)-(?=[₦#\d\s])|\s-\s|\s(?:to|reach|and)\s)\s*(.+)$/.exec(text);
   // A written number such as “one hundred and fifty thousand” is one amount.
-  if (range && !(writtenGroup(range[1]!) !== range[1] && / hundred$/i.test(range[1]!))) {
+  if (range && (!prefix || /^from\s/i.test(text)) && !(writtenGroup(range[1]!) !== range[1] && / hundred$/i.test(range[1]!))) {
     const first = moneyParts(range[1]!, market);
     const second = moneyParts(range[2]!, market);
-    const low = minorAmount(first, market, second.multiplier, !!options.declaredCurrency);
-    const high = minorAmount(second, market, first.multiplier, !!options.declaredCurrency);
+    const declared = !!options.declaredCurrency || [first, second].some(({ digits }) => digits.includes(",")) || /\snaira$/i.test(text);
+    const low = minorAmount(first, market, second.multiplier, declared);
+    const high = minorAmount(second, market, first.multiplier, declared);
     if (typeof low === "number" && typeof high === "number") {
       return resolved(source, { ...common, qualifier: "range", minimumMinorUnits: Math.min(low, high), maximumMinorUnits: Math.max(low, high) });
     }
     return unresolved(source, typeof low === "string" ? low : high as MoneyReason);
   }
 
-  const prefix = /^(?:(?<approx>around|about|like|approximately)|(?<floor>above|over|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?budget(?: (?:of|is|na))?|i (?:get|have)))\b\s*[:=]?\s*/i.exec(text);
   const rawAmount = prefix ? text.slice(prefix[0].length) : text;
   const approximateBudget = prefix?.groups?.cap && /^(?:around|about|like) /.test(rawAmount);
   const parts = moneyParts(approximateBudget ? rawAmount.replace(/^\w+ /, "") : rawAmount, market);

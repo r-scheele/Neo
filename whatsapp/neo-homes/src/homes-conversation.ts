@@ -1,4 +1,4 @@
-import { parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
+import { nairaAmountToken, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -136,10 +136,11 @@ export async function processHomesSupplyConversation(
     listing = created.listing;
     if (isRentalListingDescription(body)) {
       const scope = homesScope(input, participant, listing);
-      listing = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+      const description = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now, occurredAt: input.event.occurredAt });
+      listing = description.listing;
       if (input.event.media && input.uploadStorage && input.provider.downloadMedia && (input.event.messageType === "image" || input.event.messageType === "video")) listing = await saveInboundListingMedia(db, input, scope, listing, now);
       const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId, unregistered: !existingParticipant });
-      return result("homes_listing_relationship_needed", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+      return result("homes_listing_relationship_needed", description.dateQuestion ? text(description.dateQuestion) : relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
     }
     return result("homes_listing_started", nextPrompt(listing, []), listing.id, 1);
   }
@@ -171,12 +172,19 @@ export async function processHomesSupplyConversation(
     }
   }
   if (isRentalListingDescription(body)) {
-    listing = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+    const description = await captureHomesListingDescription(db, { ...scope, description: body, sourceEventId: input.sourceEventId, traceId: input.traceId, now, occurredAt: input.event.occurredAt });
+    listing = description.listing;
     if (input.event.media && input.uploadStorage && input.provider.downloadMedia && (input.event.messageType === "image" || input.event.messageType === "video")) listing = await saveInboundListingMedia(db, input, scope, listing, now);
     const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId });
-    return result("homes_listing_details_saved", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+    return result("homes_listing_details_saved", description.dateQuestion ? text(description.dateQuestion) : relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
   }
   if (captured) {
+    const availabilityDate = !listing.availabilityDate && input.event.messageType === "text" ? parseDate(body) : undefined;
+    if (availabilityDate) {
+      listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, availabilityDate, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+      const relationship = await listingRelationshipReply(db, scope, { body: "", sourceEventId: input.sourceEventId });
+      return result("homes_listing_details_saved", relationship ?? nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
+    }
     const relationship = await listingRelationshipReply(db, scope, { body, sourceEventId: input.sourceEventId });
     if (relationship) return result("homes_listing_relationship_needed", relationship, listing.id, 0);
     if (body.startsWith("homes:listing-relationship:")) return result("homes_listing_relationship_saved", nextPrompt(listing, await missingFields(db, scope)), listing.id, 1);
@@ -518,8 +526,9 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
 }
 
 function parseListingAmount(value: string): number | undefined {
-  const amount = /(?<![\w./+#-])(?:₦\s*|\bNGN\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:million|thousand|[km]))?(?![\w.]|,\d)/gi;
-  const matches = [...value.matchAll(amount)];
+  const amount = new RegExp(String.raw`(?<![\w./+#-])${nairaAmountToken}`, "gi");
+  const matches = [...value.matchAll(amount)].filter((match) => !(/^\d+$/.test(match[0]) &&
+    /^\s*(?:years?|months?|periods?|bedrooms?)\b/i.test(value.slice(match.index + match[0].length))));
   const labelled = matches.filter(([token]) => /^(?:₦|NGN)/i.test(token));
   const candidates = labelled.length ? labelled : matches;
   const token = candidates[0];

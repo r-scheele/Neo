@@ -34,6 +34,9 @@ test("NGN resolves in integer kobo with source and correct qualifier", () => {
     version: 1, source: "like 150k", ok: true,
     value: { currency: "NGN", qualifier: "approximate", minorUnits: 15_000_000, needsPeriod: true },
   });
+  for (const source of ["₦", "NGN", "k", "max ₦"]) {
+    assert.deepEqual(parseLocalMoney(source), { version: 1, source, ok: false, reason: "invalid_amount" });
+  }
   const monthly = parseLocalMoney("150k per month", { salary: true });
   assert.ok(monthly.ok && monthly.value.period === "month" && !monthly.value.needsPeriod);
   assert.deepEqual(parseLocalMoney("₦2 to 3m"), {
@@ -90,6 +93,7 @@ test("synthetic mobile inputs normalize without turning partial input into a rec
     assert.deepEqual(parseLocalMobile(source), { version: 1, source, ok: true, value: { e164: "+2348015550100" } });
     assert.equal(normalizeNigerianWhatsAppPhone(source), "+2348015550100");
   }
+  assert.equal(parseLocalMobile("+08031234567").ok, false);
   const partialWithExtension = parseLocalMobile("0803123456 ext 7");
   assert.ok(!partialWithExtension.ok && partialWithExtension.reason === "phone_extension");
   for (const source of ["08015550", "+4408015550100", "call 08015550100", "08015550100 ext 1", "08005550100"]) {

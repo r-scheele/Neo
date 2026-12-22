@@ -101,8 +101,8 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     assert.match(ambiguousRent.message.body ?? "", /send the rent with monthly or annual/i);
     await turn({ body: "3.5 million annual" });
     await turn({ body: "1 year upfront" });
-    await turn({ body: "Service charge annual 1 year upfront ₦250,000 non-refundable" });
-    await turn({ body: "Caution deposit ₦50,000 one-time upfront refundable" });
+    await turn({ body: "Service charge 250,000 annual 1 year included non-refundable" });
+    await turn({ body: "Caution deposit ₦50,000, one-time upfront refundable" });
     const feesPrompt = await turn({ body: "No more fees" });
     assert.match(feesPrompt.message.body ?? "", /available/i);
     await turn({ body: "2026-09-01" });
