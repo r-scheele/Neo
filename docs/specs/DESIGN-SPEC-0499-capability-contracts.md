@@ -1,32 +1,50 @@
 # DESIGN-SPEC-0499 · Versioned provider capability contracts
 
 **Tracking issue** [#499](https://github.com/r-scheele/Neo/issues/499)
-**Path** Spec and implementation
-**Surface** Platform Core in `@neo/api`
 
-## Decision
+**Path** Spec and implementation. Platform Core in `@neo/api`.
 
-A provider operation declares the exact qualified tool name and contract version it implements. A reviewed contract owns input and output validation, required permissions and the effect class. The adapter translates provider data into those types. The Platform Core tool registration projects each contract into a read or action. Read and prepare contracts cannot dispatch a consequential effect. External communication, consequential and financial contracts require the existing one-time confirmation.
+## Scope
 
-Keep old contracts keyed by qualified name and version. A new incompatible contract gets a new version. Deployment includes both versions while old work is pinned. An explicit qualified alias resolves to the same tool at the requested version. Registry #500 stores the qualified name and version. Domain owners supply schemas and policy. #94 owns scoped tool discovery, #539 owns provider selection, and #102/#103 own spending and recipient authority.
+Provider conformance extends the #94 descriptor with common value and evidence schemas. Domain owners supply typed input/output codecs, permissions, effect class, policy and idempotency semantics. `defineDomainToolRegistration` projects the descriptor into existing tools. Read and prepare project as reads and may only perform non-mutating provider work. External communication, consequential and financial operations project as actions.
 
-## Values and evidence
+The qualified name is the existing domain tool name, independent of the deployment readiness `CapabilityId` in `capabilities.ts`. #500 stores the qualified name and version. #94 owns scoped discovery. #539 owns selection and fallback. #102 owns spending and must decide delegated grant semantics. #103 owns verified recipient terms, which fit in the reviewed operation parameters. Provider migration, domain pricing rules, new persistence and replacing production handlers are outside this change.
 
-Use safe integers in currency minor units and ISO currency codes. Carry an explicit unknown or unsupported value where a provider cannot establish a fact. A quote carries its currency, expiry, observation time, freshness window and immutable source reference with target and revision. Address and coverage are scoped references, with unknown coverage explicit. Time-sensitive facts carry an ISO instant and IANA zone. Adapters return validated canonical results and stable error codes. Raw provider responses, metadata, exceptions and credentials stay inside the adapter.
+## Versions and values
 
-## Review, dispatch and recovery
+Register each contract by canonical qualified name and exact version. A qualified alias resolves one hop to an existing canonical tool in the same domain. Aliases cannot shadow a canonical name or target another alias. Resolve aliases before preparing work and persist the canonical name. Keep prior tool projections, codec and delivery bindings available by the same pinned version for review, delivery and reconciliation. Reject duplicate definitions for a version. Use no migration or negotiation of an approved payload. `domain-versioning.ts` remains available for artifacts whose owners explicitly support migration.
 
-The existing confirmation digest binds the tenant, actor, subject, session, purpose, exact target, contract, parameters, revision, required permissions and idempotency key. Policy runs on server-resolved authority before review and again at dispatch. The domain policy verifies live grants, authoritative quote evidence and financial terms at that boundary. A rejected or expired request reaches zero provider calls.
+A known charge is a safe integer in ISO currency minor units. The adapter converts decimal provider values using the currency exponent in Node ICU, exposed by `Intl.NumberFormat`. No rounding or inferred zero. Missing data uses explicit unknown or unsupported values. A quote has a target, revision, immutable reference, total, expiry, observation time and freshness window. Quote-dependent consequential actions require known total, currency, expiry and freshness. Financial actions always require a quote. Use the server clock at review, claim and dispatch. Approval expires at the earliest of its own expiry, quote expiry and freshness deadline. Address and coverage use references with explicit unknown coverage. Time-sensitive facts carry an ISO instant and IANA zone.
 
-An outbound acknowledgement only proves dispatch. An authoritative result also needs matching receipt evidence for the original target, revision and idempotency key. A lost reply, invalid receipt or a crash after the durable confirmation claim produces an uncertain outcome. The original work moves to the existing outbox reconciliation state and retains its target, idempotency key and any known provider reference. A new worker may read the recorded result. It cannot reuse the claim to dispatch again. Domain-owned read-only reconciliation verifies the original reference before a final outcome. Only a proven pre-dispatch failure is safe to consider for retry.
+## Approval, dispatch and recovery
 
-No migration. Existing Commerce and Homes delivery paths retain their versioned registrations during provider-by-provider adoption. Reverting this change needs no schema rollback. A worker must retain the pinned contract until outstanding work has drained or been reconciled.
+The mandatory confirmation payload holds tenant, actor, subject, session, purpose, target and connection generation, canonical capability and version, adapter and policy versions, permissions, exact parameters, revision, idempotency key and explicit quote terms or absence. Undefined and non-JSON values are rejected before projection into the payload. The existing digest covers the envelope. Confirm and dispatch rebuild and compare it. Domain policy rechecks current grants, evidence and authoritative revision. Reusing an idempotency key for different tenant, terms or command is refused.
+
+Claim confirmation, enqueue the dedicated `neo_provider_capability` command, and record the queued result on the confirmation in one transaction. The outbox keeps the canonical capability, pinned version, target and confirmation ID. Under the current fenced lease, the handler verifies the approval and records a dispatch-start marker in the existing `outbox_commands.response_json`. The marker commits before the first provider call. Existing `provider_reference` stores a validated acknowledgement or receipt reference for that attempt. A worker reclaiming a marked lease sends it to the existing `reconciling` state without invoking the adapter. Settlement failures after the marker also reconcile. No migration is required.
+
+An acknowledgement proves dispatch only. An authoritative receipt must match the stored attempt, tenant, target, connection generation, version and original idempotency key. With a lost reply and no reference, the domain can look up the original attempt read-only by its approved idempotency key, then attach the verified reference. Without evidence the command stays unresolved. Reconciliation requires scoped evidence for success or failure. Generic replay always refuses contract commands. An earlier version must remain deployed until its outstanding commands settle.
+
+| Error | Dispatch state | Retry and next step |
+| --- | --- | --- |
+| Unsupported | Unsent | Select a supported operation through policy. |
+| Invalid | Unsent | Correct the input. Malformed post-dispatch evidence is uncertain. |
+| Not eligible | Unsent | Recheck provider eligibility. |
+| Stale | Unsent | Obtain fresh terms and review again. |
+| Partial | Unsent or read incomplete | Show known facts and obtain missing data. A possibly sent action is uncertain. |
+| Rate limited | Unsent when proven | Retry reads with backoff. An action needs fresh policy and explicit retry authority. |
+| Policy denied | Unsent | Stop and report the applicable policy refusal. |
+| Retryable pre-dispatch | Unsent when proven | Retry reads with backoff. An action needs explicit retry authority and a fresh policy check. |
+| Uncertain outcome | Sent or unknown | No resend. Verify the original attempt or escalate. |
+
+## Checked assumptions and alternatives
+
+The outbox already persists response, provider reference, lease and reconciliation state, and the confirmation API participates in an outer database transaction. Programme messaging already uses a committed dispatch marker and a fenced claim. A separate attempt table would duplicate that durable state. Provider-side idempotency alone cannot prove the outcome after a lost reply or justify another call. A standalone confirmation claim could strand an approval without a queue row.
 
 ## Build plan
 
 | Acceptance | Check |
 | --- | --- |
-| Typed units, errors, evidence and scope | Shared conformance kit with two synthetic adapters using different currencies and error shapes, including mismatched evidence, wrong units, stale quotes and revoked authority. |
-| Stable names and pinned versions | Compile existing Commerce tools, compile an alias, resolve a pinned older contract, and reject duplicate definitions at the same version. |
-| Approval and external effects | Run projected reads and actions through the existing runtime with PostgreSQL 17. Try changed parameters, actor, revision, key and permissions. Race the same approval. |
-| Recovery | Persist an uncertain attempt in the existing outbox, check a later worker cannot resend it, and verify recovery against the original provider evidence. |
+| Canonical units, policy and evidence | Run the shared kit against two synthetic adapters and intentionally broken mappings. Count fake transport reads and writes and compare actual normalized values, failures and receipts. |
+| Version compatibility | Compile canonical names and a qualified alias, reject collisions and chaining, resolve old and new pinned bindings, and reject duplicate version definitions. |
+| Approval | Run projected reads and actions on PostgreSQL 17. Refuse changed tenant, target, adapter, generation, permission, revision, key, parameters and quote terms. Race the approval and prove the outbox row commits with the claim. |
+| Recovery | Stop the worker after the provider records the effect and before settlement. Expire the lease and run a second worker. Assert one transport call, one reconciling command, refusal of generic replay and evidence-free failure, then settle the original verified receipt. |
