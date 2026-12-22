@@ -1261,3 +1261,56 @@ test("approval silence times out its own confirmation and stays distinct from a 
     }, randomUUID(), "2026-12-22T12:04:00.000Z")).state, "running");
   });
 });
+
+test("mixed task deadlines recover the same branch in either expiry order", async () => {
+  await withDb(async (db) => {
+    const successAt = "2026-12-22T11:50:00.000Z";
+    const earlyAt = "2026-12-22T11:55:00.000Z";
+    const unrelated = await createNeoTask(db, other, { ...leaf, deadlineAt: earlyAt, requestId: "other-graph" }, now);
+    for (const fixture of ["mixed", "equal", "dependency", "no-success"] as const) {
+      const outcomes = [];
+      for (const rootFirst of [false, true]) {
+        const key = `${fixture}-${rootFirst}`;
+        const root = await createNeoTask(db, owner, { ...parent, deadlineAt, requestId: `root-${key}` }, now);
+        const middle = await createNeoTask(db, owner, { ...parent, deadlineAt, parentId: root.id, requestId: `middle-${key}` }, now);
+        const quick = await createNeoTask(db, owner, {
+          ...leaf, parentId: middle.id, deadlineAt: fixture === "equal" ? deadlineAt : earlyAt, requestId: `quick-${key}`,
+        }, now);
+        const success = await createNeoTask(db, owner, { ...leaf, parentId: middle.id, requestId: `success-${key}` }, now);
+        const dependent = fixture === "dependency" ? await createNeoTask(db, owner, {
+          ...leaf, parentId: middle.id, prerequisites: [quick.id], requestId: `dependent-${key}`,
+        }, now) : undefined;
+        const activeRoot = await change(db, root, { operation: "start" });
+        const activeMiddle = await change(db, middle, { operation: "start" });
+        if (fixture === "no-success") {
+          await change(db, success, { operation: "cancel" });
+        } else {
+          const activeSuccess = await change(db, success, { operation: "start" });
+          await change(db, activeSuccess, { operation: "complete", evidence: await fact(db, success.id, "completion", successAt) });
+        }
+
+        if (!rootFirst) {
+          await change(db, quick, { operation: "expire" }, randomUUID(), afterDeadline);
+          await change(db, activeMiddle, { operation: "expire" }, randomUUID(), afterDeadline);
+        }
+        await change(db, activeRoot, { operation: "expire" }, randomUUID(), afterDeadline);
+        const outcome = [];
+        for (const item of [root, middle, quick, ...(dependent ? [dependent] : [])]) {
+          const [event] = await getNeoTaskHistory(db, owner, item.id);
+          outcome.push([event.state, event.occurredAt]);
+        }
+        outcomes.push(outcome);
+      }
+
+      const winning = fixture === "mixed" || fixture === "dependency";
+      const expected = [
+        [winning ? "completed" : "expired", winning ? earlyAt : deadlineAt],
+        [winning ? "completed" : "expired", winning ? earlyAt : deadlineAt],
+        ["expired", fixture === "equal" ? deadlineAt : earlyAt],
+        ...(fixture === "dependency" ? [["cancelled", earlyAt]] : []),
+      ];
+      assert.deepEqual(outcomes, [expected, expected], `both expiry orders must agree in ${fixture}`);
+    }
+    assert.equal((await getNeoTask(db, other, unrelated.id)).state, "created");
+  });
+});

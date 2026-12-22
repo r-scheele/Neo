@@ -339,6 +339,42 @@ CREATE FUNCTION neo_task_has_pending_completion(target TEXT) RETURNS BOOLEAN LAN
   )
 $$;
 
+CREATE FUNCTION neo_task_recover_earlier_deadlines(target TEXT, cutoff TIMESTAMPTZ, processed_at TIMESTAMPTZ)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+  step RECORD;
+  step_key TEXT;
+BEGIN
+  -- A graph settlement already holds the root lock. Use occurrence time, then sibling creation order.
+  LOOP
+    WITH live AS MATERIALIZED (
+      SELECT * FROM neo_task_subtree(target) task
+      WHERE task.id <> target AND NOT neo_task_terminal(task.state) AND NOT neo_task_erased_scope(task.id)
+    )
+    SELECT * INTO step FROM (
+      SELECT id, ordinal, state_version, deadline_at AS occurred_at, 'expire' AS operation
+      FROM live WHERE deadline_at < cutoff
+      UNION ALL
+      SELECT task.id, task.ordinal, task.state_version, proof.occurred_at, 'complete'
+      FROM live task
+      CROSS JOIN LATERAL (SELECT neo_task_children_completed_at(task.id, task.min_successful_children) AS occurred_at) proof
+      WHERE task.state = 'running' AND task.min_successful_children IS NOT NULL AND proof.occurred_at < cutoff
+        AND neo_task_can_complete(task, proof.occurred_at)
+    ) due ORDER BY occurred_at, ordinal LIMIT 1;
+    EXIT WHEN NOT FOUND;
+
+    step_key := 'deadline-recovery:' || step.id || ':' || step.state_version;
+    UPDATE neo_tasks SET state = CASE WHEN step.operation = 'expire' THEN 'expired' ELSE 'completed' END,
+      operation = step.operation, state_version = state_version + 1,
+      paused_from = NULL, wait_reason = NULL, approval_id = NULL, evidence_kind = NULL, evidence_ref = NULL,
+      actor_kind = 'system', actor_id = NULL, changed_at = GREATEST(changed_at, processed_at),
+      event_occurred_at = step.occurred_at, reason_code = CASE WHEN step.operation = 'expire' THEN 'deadline_elapsed' END,
+      event_key = step_key, request_fingerprint = encode(sha256(convert_to(step_key, 'UTF8')), 'hex')
+    WHERE id = step.id;
+  END LOOP;
+END
+$$;
+
 CREATE FUNCTION neo_task_consume_fact(previous neo_tasks, proposed neo_tasks, required_kind TEXT)
 RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
 DECLARE
@@ -530,8 +566,14 @@ BEGIN
   NEW.event_occurred_at := neo_task_consume_fact(OLD, NEW, required_kind);
   IF NEW.operation IN ('start', 'wait', 'continue', 'complete', 'fail', 'compensate', 'resume', 'edit')
     AND required_kind IS NULL THEN NEW.event_occurred_at := NEW.changed_at; END IF;
-  IF NEW.operation = 'expire' AND neo_task_has_pending_completion(OLD.id) THEN
-    RAISE EXCEPTION 'Settle timely task completion before retrying expiry' USING ERRCODE = '23514';
+  IF NEW.operation = 'expire' THEN
+    IF neo_task_has_pending_completion(OLD.id) THEN
+      RAISE EXCEPTION 'Settle timely task completion before retrying expiry' USING ERRCODE = '23514';
+    END IF;
+    -- Inner steps share this ordered traversal. They still pass through the ordinary transition guards.
+    IF pg_trigger_depth() = 1 THEN
+      PERFORM neo_task_recover_earlier_deadlines(OLD.id, OLD.deadline_at, NEW.changed_at);
+    END IF;
   END IF;
   IF NEW.operation IN ('expire', 'complete') AND OLD.min_successful_children IS NOT NULL THEN
     children_completed_at := neo_task_children_completed_at(OLD.id, OLD.min_successful_children);
