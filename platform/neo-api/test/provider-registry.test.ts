@@ -112,12 +112,17 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       ...binding, scopes: ["calendar.read"], consented: true, credentials,
     });
     const actor = { ...legacyActor, connectionId: connection.id };
-    const queued = await externalConnections.enqueue(legacyActor, {
-      connectionId: connection.id, scope: "calendar.read", subjectId: randomUUID(), idempotencyKey: "legacy-calendar-callback",
-    });
-    await externalConnections.dispatch(legacyActor, { connectionId: connection.id, commandId: queued.id });
+    // Seed what the previous binary left on disk, before either upgrade's columns exist.
+    const commandId = randomUUID();
+    const dispatchedAt = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO neo_external_commands (id, workspace_id, connection_id, generation, idempotency_digest,
+       scope, subject_id, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'awaiting_receipt', $8, $8)`,
+      [commandId, workspace.id, connection.id, connection.generation,
+        createHash("sha256").update("legacy-calendar-callback").digest("hex"), "calendar.read", randomUUID(), dispatchedAt],
+    );
     const rawBody = Buffer.from(JSON.stringify({
-      ...binding, contract: NEO_EXTERNAL_CONTRACT, connectionId: connection.id, commandId: queued.id,
+      ...binding, contract: NEO_EXTERNAL_CONTRACT, connectionId: connection.id, commandId,
       generation: connection.generation, eventId: "legacy-synthetic-completion", status: "succeeded",
     }));
     const legacyRow = await db.queryOne<{ status: string; generation: number; credential_ciphertext: string }>(
@@ -133,6 +138,9 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     };
     assert.equal((await externalConnections.receiveWebhook(webhook)).outcome, "accepted");
     assert.equal((await externalConnections.receiveWebhook(webhook)).outcome, "duplicate");
+    assert.deepEqual(await db.queryOne(
+      "SELECT status, dispatch_outcome FROM neo_external_commands WHERE id = $1", [commandId],
+    ), { status: "succeeded", dispatch_outcome: "unknown" });
     assert.equal(await resolveProviderTargetForConnection(db, actor), undefined);
     const otherActor = { actorUserId: external.id, workspaceId: foreign.id };
     const foreignLookup = await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: connection.id });
