@@ -3,14 +3,14 @@
 **Tracking issue** [#512](https://github.com/r-scheele/Neo/issues/512)
 **Design** [Document scan clearance](DESIGN-SPEC-0512-scan-clearance.md)
 
-1. Migration 178 adds bounded scan state, attempt count and a clean digest to `neo_document_revisions`. An older row has no verdict. Older rows also store retry timing and a provisional result before any replacement request. A published row allows only a missing legacy verdict or accepted clearance. A system request for replacement can write a review event without a reviewer user ID. A clean digest is allowed only for an accepted scan and must match the revision's content digest. Record the new fingerprint in the existing privacy classification. Clear it during the owning purge so deletion and erasure use the same path.
+1. Migration 178 adds bounded scan state, attempt count and a clean digest to `neo_document_revisions`. An older row has no verdict. Older rows also store retry timing and a provisional result before any replacement request. A published row allows only a missing legacy verdict or accepted clearance. A system request for replacement can write a review event without a reviewer user ID. A clean digest is allowed only for an accepted scan and must match the revision's content digest. Record the new fingerprint in the existing privacy classification. A trigger clears the scan fields when the row is purged so both releases can use the same cleanup query.
 2. Apply the shared inspection port to #148 staging under the existing blob lock. After a clean verdict, verify storage and publish the result in the same database transaction that consumes upload authority and updates the current revision. Existing cleanup handles a crash before that transaction. Public and staff byte reads return the checked buffer after the final scope and clearance checks.
 3. Run the focused PostgreSQL document and registration tests against `neo_test_512`, plus typecheck, documentation checks and diff checks. Use only synthetic content. Rollout requires migration before new code and no old readers serving during the switchover.
 
 ## Operator rollout
 
 1. Apply migration 178 before starting the new readers. After #643 qualifies the scanner, set `NEO_DOCUMENT_SCANNER_PATH` and the existing database and upload-storage configuration. The opt-in flag stays off by default.
-2. From `platform/neo-api`, verify the storage for the workspace, then run one rescan batch. Both commands use read-only storage. The scan checks storage again before claiming any file. It saves a retry window before inspection and records only its result. A batch works on at most five revisions.
+2. From `platform/neo-api`, verify storage for the workspace, then run one rescan batch. The storage check requires all five newest retained files and five selected by revision ID to match, with overlap counted once. Both commands use read-only storage. Scanning checks storage again and can record provisional results if at least one sample matches. It saves a retry window before inspection. A batch works on at most five revisions.
 
    ```sh
    NEO_DOCUMENT_LEGACY_RESCAN=1 node --import tsx scripts/rescan-legacy-documents.ts check-storage '<workspace ID>'
@@ -34,12 +34,16 @@
    GROUP BY 1;
    ```
 
-3. After confirming that affected applicants need a new copy, preview the request command and review its counts by reason. The command rechecks storage and the candidate files, then verifies the current document and application when applying. Each run considers at most five revisions. Only `--apply` creates requests and reminders. A current missing result must be confirmed again by this command.
+3. Preview the request command and review its counts by reason. The command refuses the whole run if any checked file is missing or changed. It rechecks each candidate and the current application when applying. Each run considers at most five candidates. Use the returned `nextAfter` with `--after '<revision ID>'` to advance past skipped files. Only `--apply` creates requests and reminders.
 
    ```sh
    NEO_DOCUMENT_LEGACY_RESCAN=1 node --import tsx scripts/rescan-legacy-documents.ts request-copies '<workspace ID>'
    NEO_DOCUMENT_LEGACY_RESCAN=1 node --import tsx scripts/rescan-legacy-documents.ts request-copies '<workspace ID>' --apply
    ```
+
+   For a genuinely lost file, confirm the loss independently of this command. On `check-storage` and `request-copies`, specify `--confirmed-lost='<document ID>'`, `--operator='<workspace reviewer user ID>'` and `--loss-reason='<short operational reason>'`. Repeat `--confirmed-lost` for up to ten IDs. The configured storage must still lack the original bytes for each named file. The preview shows the exclusions. Applying records each named loss with its operator and reason, and only current eligible legacy files can produce requests. If there are no retained files outside these named losses, an operator can still preview and apply those explicit requests.
+
+   If an original file returns, run the scan against the corrected storage. A clean scan of the exact original bytes restores the preceding review status and withdraws the open request and reminder unless the applicant already uploaded a replacement. Review the skip reasons before requesting any other copies. Staff can also use the existing manual replacement flow.
 
 4. To retry exhausted files after fixing the scanner or storage problem, stop the batch and list the exhausted revisions. Run the storage check again before restarting.
 
@@ -63,6 +67,6 @@
      AND valid_until > to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
    ```
 
-5. To stop, stop invoking the commands and unset `NEO_DOCUMENT_LEGACY_RESCAN`. Let an in-flight invocation exit or terminate it. Keep the clearance-enforcing readers and preserve recorded results and replacement events. If the application binary must go back past this change, keep upload and original-file readers out of service until clearance enforcement returns.
+5. To stop, stop invoking the commands and unset `NEO_DOCUMENT_LEGACY_RESCAN`. Use SIGINT or SIGTERM to interrupt a scan. The command aborts the scanner group and waits for cleanup. Preserve recorded results and review events. If the application binary must go back past this change, keep upload and original-file readers out of service until clearance enforcement returns. The previous release can still run its original cleanup query. Migration 178 clears scan metadata automatically when that query marks a revision purged.
 
 Only synthetic files are used for local qualification. No production run is recorded.
