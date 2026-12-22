@@ -343,20 +343,25 @@ test("paid-work guard isolates verified participants and queues one notice acros
     const admin = await createUser(db, { phoneNumber: "+2348000000089", name: "Synthetic privacy admin", roles: ["ops_admin"] });
     const unexpectedUpload = async () => assert.fail("This erasure fixture has no private uploads");
     // The erasure connection must hold the same transaction lock as the paid-work guard.
-    await db.execute(`CREATE FUNCTION require_test_erasure_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+    await db.execute(`CREATE TABLE test_erasure_lock_checks (held BOOLEAN NOT NULL);
+      CREATE FUNCTION record_test_erasure_lock() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        IF NEW.privacy_erased_at IS NOT NULL AND OLD.privacy_erased_at IS NULL AND NOT EXISTS (
-          SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted AND objsubid = 1
-            AND objid::bigint = (hashtext('canonical-participant:+2348000000075')::bigint & 4294967295)
-        ) THEN RAISE EXCEPTION 'canonical erasure lock missing'; END IF;
+        IF NEW.privacy_erased_at IS NOT NULL AND OLD.privacy_erased_at IS NULL THEN
+          INSERT INTO test_erasure_lock_checks (held) SELECT EXISTS (
+            SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted AND objsubid = 1
+              AND objid::bigint = (hashtext('canonical-participant:+2348000000075')::bigint & 4294967295)
+          );
+        END IF;
         RETURN NEW;
       END; $$;
-      CREATE TRIGGER require_test_erasure_lock BEFORE UPDATE ON inbox_events
-      FOR EACH ROW EXECUTE FUNCTION require_test_erasure_lock();`);
+      CREATE TRIGGER record_test_erasure_lock BEFORE UPDATE ON inbox_events
+      FOR EACH ROW EXECUTE FUNCTION record_test_erasure_lock();`);
     const erased = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id },
       requestId: request.request.id, status: "completed", notes: "Synthetic paid-work erasure", now: retryAfterWindow.toISOString(),
       uploadStorage: { get: unexpectedUpload, put: unexpectedUpload, remove: unexpectedUpload } });
     assert.equal(erased.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, request.request.id)));
+    assert.equal((await db.queryOne("SELECT bool_and(held) AS held FROM test_erasure_lock_checks"))?.held,
+      true, "canonical erasure lock missing");
     const erasedInbox = () => db.queryOne(`SELECT conversation_key, payload_json, privacy_erased_at, paid_ai_allowed, paid_speech_allowed
       FROM inbox_events WHERE id = $1`, [denied]);
     assert.deepEqual(await erasedInbox(), { conversation_key: `deleted:${request.request.id}:${(await getInboxEvent(db, denied)).receiptOrder}`,
