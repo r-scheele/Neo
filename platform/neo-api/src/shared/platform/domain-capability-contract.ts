@@ -45,6 +45,13 @@ export class CapabilityValidationError extends Error {
   }
 }
 
+export class CapabilityContractNotFoundError extends CapabilityValidationError {
+  constructor() {
+    super("unsupported");
+    this.name = "CapabilityContractNotFoundError";
+  }
+}
+
 const stableReference = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 
@@ -70,6 +77,11 @@ export function decodeCapabilityMoney(value: unknown): CapabilityMoney {
   if (typeof amountMinor !== "number" || !Number.isSafeInteger(amountMinor) || amountMinor < 0
       || typeof currency !== "string" || !currencies.has(currency)) throw new CapabilityValidationError();
   return { amountMinor, currency };
+}
+
+export function capabilityCurrencyExponent(currency: string): number {
+  decodeCapabilityMoney({ amountMinor: 0, currency });
+  return new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits!;
 }
 
 export function capabilityInstant(value: unknown): string {
@@ -179,15 +191,19 @@ export function createProviderCapabilityDirectory<T extends CapabilityReference>
     pinned.set(contract.version, contract);
     versions.set(contract.id, pinned);
   }
+  function pinned(reference: CapabilityReference): T {
+    const contract = versions.get(reference.id)?.get(reference.version);
+    if (!contract) throw new CapabilityContractNotFoundError();
+    return contract;
+  }
   return {
+    pinned,
     resolve(
       registration: Parameters<typeof resolveDomainToolAlias<string, string>>[0],
       reference: CapabilityReference,
     ): T {
       const tool = resolveDomainToolAlias(registration, reference.id, { allowLegacyUnqualified: false });
-      const contract = versions.get(`${registration.domain}.${tool}`)?.get(reference.version);
-      if (!contract) throw new CapabilityValidationError("unsupported");
-      return contract;
+      return pinned({ id: `${registration.domain}.${tool}`, version: reference.version });
     },
   };
 }

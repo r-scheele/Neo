@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import { verifyProviderCapabilityConformance } from "../src/shared/platform/domain-capability-conformance";
+import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { verifyProviderCapabilityConformance, verifyProviderCapabilityScenario, type CapabilityScenario } from "../src/shared/platform/domain-capability-conformance";
 import {
-  capabilityReference, createProviderCapabilityDirectory, decodeCapabilityAddress, decodeCapabilityMoney,
+  CapabilityContractNotFoundError, capabilityCurrencyExponent, capabilityReference, createProviderCapabilityDirectory, decodeCapabilityAddress, decodeCapabilityMoney,
   decodeCapabilityQuote, decodeCapabilityTime, defineProviderCapability, projectProviderCapabilityTools,
   type CapabilityMoney, type CapabilityQuote,
 } from "../src/shared/platform/domain-capability-contract";
@@ -61,6 +62,8 @@ test("qualified aliases compile with both versions and duplicate contract versio
   }
   assert.throws(() => createProviderCapabilityDirectory([quoteContract, { ...quoteContract, output: decodeCapabilityMoney }]));
   assert.throws(() => directory.resolve(newTools, { id: next.id, version: "synthetic-delivery-v99" }), { code: "unsupported" });
+  assert.throws(() => directory.pinned({ id: next.id, version: "synthetic-delivery-v99" }), CapabilityContractNotFoundError);
+  assert.throws(() => directory.pinned({ id: "synthetic-delivery.price", version: next.version }), CapabilityContractNotFoundError);
   assert.throws(() => projectProviderCapabilityTools({ ...registration, aliases: { "synthetic-delivery.quote": "book" } }, [next, pay]));
 });
 
@@ -84,6 +87,9 @@ function mapSyntheticQuote(source: (typeof syntheticAdapters)[number]) {
   return source.map(source.quote);
 }
 
+type Fault = "major_units" | "unknown_zero" | "retry_after_send" | "ack_as_confirmed" | "foreign_receipt"
+  | "raw_error" | "leak" | "write_during_read";
+
 for (const source of syntheticAdapters) {
   test(`${source.targetId} passes the common provider conformance kit`, async (t) => {
     const db = openTestDatabase();
@@ -95,62 +101,119 @@ for (const source of syntheticAdapters) {
         evidence: { targetId, revision: "r1", reference: "quote-1", observedAt: start },
         expiresAt: expiry, freshnessMs: 60_000,
       };
-      await verifyProviderCapabilityConformance({
-        expectedQuote: quote,
-        exercise: async (scenario) => {
-          let calls = 0;
-          let revoked = false;
-          let time = start;
-          const contract = ["quote", "wrong_units", "rate_limited"].includes(scenario) ? quoteContract : pay;
-          const capability = bindProviderCapability<string, CapabilityMoney | CapabilityQuote>(db, contract, {
-            contract, providerState: "test", targetId,
-            invoke: async (intent): Promise<ProviderCapabilityReply> => {
-              calls++;
-              try {
-                if (scenario === "rate_limited") throw source.error;
-                if (scenario === "lost_reply") throw new Error("synthetic private response");
-                if (scenario === "acknowledged") return { status: "dispatched", reference: "received-1" };
-                if (scenario === "wrong_evidence") return {
-                  status: "confirmed", output: source.expectedTotal,
-                  receipt: { ...quote.evidence, targetId: "another-target", idempotencyKey: intent.idempotencyKey },
-                };
-                const money = mapSyntheticQuote(source);
-                const total = scenario === "wrong_units" ? { ...money, amountMinor: 12.5 } : money;
-                return { status: "read", output: { ...quote, total: { status: "known", value: total } } };
-              } catch (error) {
-                if (source.rateLimited(error)) return { status: "not_dispatched", code: "rate_limited" };
-                throw error;
-              }
-            },
-          }, async () => revoked ? "policy_denied" : "allowed", () => new Date(time));
-          const key = `${source.targetId}:${scenario}`;
-          const request: CapabilityRequest = {
-            tenantId: "test-workspace", actorId: "test-actor", subjectId: "test-subject", sessionId: key,
-            purpose: "synthetic-certification", revision: "r1", idempotencyKey: key, input: "order-1",
-            ...(contract === pay ? { quote } : {}),
-          };
-          if (contract === quoteContract) return { result: await capability.execute(request), calls };
-          const review = await capability.review(request, { summary: "Synthetic booking", expiresAt: expiry });
-          assert.equal(review.status, "review");
-          revoked = scenario === "revoked";
-          if (scenario === "expired") time = expiry;
-          const approval = { ...review, eventId: "synthetic-approval" };
-          if (scenario === "acknowledged") {
-            const currency = source.expectedTotal.currency === "NGN" ? "JPY" : "NGN";
-            const changedQuote: CapabilityQuote = { ...quote, total: { status: "known", value: { ...source.expectedTotal, currency } } };
-            assert.deepEqual(await capability.execute({ ...request, quote: changedQuote }, { approval }),
-              { status: "failed", code: "policy_denied" });
-            assert.equal(calls, 0);
-          }
-          const result = await capability.execute(request, { approval });
-          if (result.status === "uncertain_outcome") {
-            assert.deepEqual(await capability.execute(request, { approval }), result);
-            assert.equal(result.targetId, targetId);
-            assert.equal(result.idempotencyKey, key);
-          }
-          return { result, calls };
-        },
-      });
+      const privateMarker = "synthetic private response";
+      function fixture(fault?: Fault) {
+        return {
+          expectedQuote: quote, privateMarker,
+          async exercise(scenario: CapabilityScenario) {
+            const transport = { reads: 0, writes: 0 };
+            const getQuote = () => {
+              transport.reads++;
+              if (scenario === "rate_limited") throw source.error;
+              return mapSyntheticQuote(source);
+            };
+            const book = () => {
+              transport.writes++;
+              if (scenario === "lost_reply") throw new Error(privateMarker);
+              return "received-1";
+            };
+            let declaration: string | undefined;
+            let revoked = false;
+            let time = start;
+            const read = ["quote", "unknown_quote", "wrong_units", "rate_limited"].includes(scenario);
+            const contract = !read ? pay : fault !== "leak" ? quoteContract : defineProviderCapability({
+              ...quoteContract, output: (value) => ({ ...decodeCapabilityQuote(value), rawProviderDetail: privateMarker }),
+            });
+            const capability = bindProviderCapability<string, CapabilityMoney | CapabilityQuote>(db, contract, {
+              contract, providerState: "test", targetId, connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1",
+              invoke: async (intent): Promise<ProviderCapabilityReply> => {
+                if (contract === pay) {
+                  const reference = book();
+                  if (fault === "retry_after_send") {
+                    declaration = "retryable_pre_dispatch";
+                    return { status: "not_dispatched", code: "retryable_pre_dispatch" };
+                  }
+                  if (fault === "ack_as_confirmed" || fault === "foreign_receipt") {
+                    declaration = "confirmed";
+                    return {
+                      status: "confirmed", output: source.expectedTotal,
+                      receipt: {
+                        ...quote.evidence, reference, targetId: fault === "foreign_receipt" ? "another-target" : targetId,
+                        idempotencyKey: intent.idempotencyKey, connectionGeneration: 1,
+                      },
+                    };
+                  }
+                  return scenario === "wrong_evidence" ? { status: "uncertain", reference } : { status: "dispatched", reference };
+                }
+                if (fault === "write_during_read") book();
+                try {
+                  const money = getQuote();
+                  const amountMinor = fault === "major_units"
+                    ? money.amountMinor / 10 ** capabilityCurrencyExponent(money.currency)
+                    : scenario === "wrong_units" ? 12.5 : money.amountMinor;
+                  const total = scenario === "unknown_quote"
+                    ? fault === "unknown_zero" ? { status: "known", value: { ...money, amountMinor: 0 } } : { status: "unknown" }
+                    : { status: "known", value: { ...money, amountMinor } };
+                  return { status: "read", output: { ...quote, total } };
+                } catch (error) {
+                  if (source.rateLimited(error)) {
+                    if (fault === "raw_error") {
+                      return { status: "not_dispatched", code: privateMarker } as unknown as ProviderCapabilityReply;
+                    }
+                    return { status: "not_dispatched", code: "rate_limited" };
+                  }
+                  throw error;
+                }
+              },
+            }, async () => revoked ? "policy_denied" : "allowed", { clock: () => new Date(time) });
+            const key = `${targetId}:${scenario}:${fault ?? "valid"}`;
+            const request: CapabilityRequest = {
+              tenantId: "test-workspace", actorId: "test-actor", subjectId: key, sessionId: key,
+              purpose: "synthetic-certification", revision: "r1", idempotencyKey: key, input: "order-1",
+              ...(contract === pay ? { quote } : {}),
+            };
+            if (read) return { result: await capability.execute(request), transport };
+            const review = await capability.review(request, { summary: "Synthetic booking", expiresAt: expiry });
+            assert.equal(review.status, "review");
+            revoked = scenario === "revoked";
+            if (scenario === "expired") time = expiry;
+            const approval = { ...review, eventId: "synthetic-approval" };
+            const queued = await capability.execute(request, { approval });
+            if (queued.status !== "queued") return { result: queued, transport };
+            if (scenario === "acknowledged") {
+              const currency = source.expectedTotal.currency === "NGN" ? "JPY" : "NGN";
+              const changedQuote: CapabilityQuote = {
+                ...quote, total: { status: "known", value: { ...source.expectedTotal, currency } },
+              };
+              assert.deepEqual(await capability.execute({ ...request, quote: changedQuote }, { approval }),
+                { status: "failed", code: "policy_denied" });
+              assert.equal(transport.writes, 0);
+            }
+            await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: capability.dispatch }, { now: time });
+            const result = await getOutboxCommand(db, queued.commandId);
+            return { result: { status: result.status }, transport, declaration };
+          },
+        };
+      }
+      await verifyProviderCapabilityConformance(fixture());
+      if (targetId === "synthetic-lagos") {
+        for (const [fault, scenario, reason] of [
+          ["major_units", "quote", /wrong canonical quote/],
+          ["unknown_zero", "unknown_quote", /wrong canonical quote/],
+          ["retry_after_send", "acknowledged", /retry claimed after sending/],
+          ["ack_as_confirmed", "acknowledged", /unverified receipt claimed as confirmed/],
+          ["foreign_receipt", "wrong_evidence", /unverified receipt claimed as confirmed/],
+          ["leak", "quote", /leaked raw provider data/],
+          ["write_during_read", "quote", /write during a read/],
+        ] as const) {
+          await assert.rejects(() => verifyProviderCapabilityScenario(fixture(fault), scenario), reason);
+        }
+        const malformedError = fixture("raw_error");
+        const result = await malformedError.exercise("rate_limited");
+        assert.deepEqual(result.result, { status: "failed", code: "invalid" });
+        // The kit rejects the malformed adapter classification even though the boundary scrubs its raw code.
+        await assert.rejects(() => verifyProviderCapabilityScenario(malformedError, "rate_limited"), /wrong failure/);
+      }
       t.diagnostic(JSON.stringify(quote));
     } finally {
       await db.close();

@@ -1,38 +1,50 @@
 import assert from "node:assert/strict";
 import type { CapabilityQuote } from "./domain-capability-contract";
-import type { CapabilityResult } from "./domain-capability-provider";
 
-type Case = "quote" | "wrong_units" | "rate_limited" | "revoked" | "expired" | "wrong_evidence" | "acknowledged" | "lost_reply";
+export type CapabilityScenario =
+  | "quote" | "unknown_quote" | "wrong_units" | "rate_limited" | "revoked" | "expired"
+  | "wrong_evidence" | "acknowledged" | "lost_reply";
 
-/** Adapter certification helper. Each scenario must exercise the bound capability, with isolated fixtures. */
-export async function verifyProviderCapabilityConformance(fixture: {
+type Probe = {
+  result: unknown;
+  transport: { reads: number; writes: number };
+  declaration?: string;
+};
+
+type ConformanceFixture = {
   expectedQuote: CapabilityQuote;
-  exercise(scenario: Case): Promise<{ result: CapabilityResult<unknown>; calls: number }>;
-}): Promise<void> {
-  const quote = await fixture.exercise("quote");
-  assert.equal(quote.calls, 1);
-  assert.equal(quote.result.status, "read");
-  if (quote.result.status !== "read") throw new Error("Expected a canonical quote.");
-  assert.deepEqual(quote.result.output, fixture.expectedQuote);
+  privateMarker: string;
+  exercise(scenario: CapabilityScenario): Promise<Probe>;
+};
 
-  for (const [scenario, code, calls] of [
-    ["wrong_units", "invalid", 1],
-    ["rate_limited", "rate_limited", 1],
-    ["revoked", "policy_denied", 0],
-    ["expired", "stale", 0],
-  ] as const) {
-    assert.deepEqual(await fixture.exercise(scenario), { result: { status: "failed", code }, calls }, scenario);
+/** Each probe wraps the actual fake transport rather than counting adapter-reported calls. */
+export async function verifyProviderCapabilityScenario(fixture: ConformanceFixture, scenario: CapabilityScenario): Promise<void> {
+  const { result, transport, declaration } = await fixture.exercise(scenario);
+  assert.ok(!JSON.stringify(result).includes(fixture.privateMarker), `${scenario}: leaked raw provider data`);
+  if (scenario === "quote" || scenario === "unknown_quote") {
+    assert.equal(transport.writes, 0, `${scenario}: write during a read`);
+    assert.equal(transport.reads, 1, `${scenario}: expected one provider read`);
+    const quote = scenario === "quote" ? fixture.expectedQuote : { ...fixture.expectedQuote, total: { status: "unknown" } };
+    assert.deepEqual(result, { status: "read", output: quote }, `${scenario}: wrong canonical quote`);
+    return;
   }
-  for (const [scenario, dispatch] of [
-    ["wrong_evidence", "unknown"], ["acknowledged", "sent"], ["lost_reply", "unknown"],
+  if (scenario === "wrong_units" || scenario === "rate_limited" || scenario === "revoked" || scenario === "expired") {
+    const codes = { wrong_units: "invalid", rate_limited: "rate_limited", revoked: "policy_denied", expired: "stale" };
+    assert.deepEqual(result, { status: "failed", code: codes[scenario] }, `${scenario}: wrong failure`);
+    assert.deepEqual(transport, { reads: scenario === "wrong_units" || scenario === "rate_limited" ? 1 : 0, writes: 0 });
+    return;
+  }
+  assert.equal(transport.writes, 1, `${scenario}: expected one provider write`);
+  assert.notEqual(declaration, "retryable_pre_dispatch", `${scenario}: retry claimed after sending`);
+  assert.notEqual(declaration, "confirmed", `${scenario}: unverified receipt claimed as confirmed`);
+  assert.deepEqual(result, { status: "reconciling" }, `${scenario}: expected reconciliation`);
+}
+
+export async function verifyProviderCapabilityConformance(fixture: ConformanceFixture): Promise<void> {
+  for (const scenario of [
+    "quote", "unknown_quote", "wrong_units", "rate_limited", "revoked", "expired",
+    "wrong_evidence", "acknowledged", "lost_reply",
   ] as const) {
-    const { result, calls } = await fixture.exercise(scenario);
-    assert.equal(calls, 1, scenario);
-    assert.equal(result.status, "uncertain_outcome", scenario);
-    if (result.status !== "uncertain_outcome") throw new Error("Expected a recoverable outcome.");
-    assert.equal(result.dispatch, dispatch, scenario);
-    assert.ok(result.targetId);
-    assert.ok(result.idempotencyKey);
-    if (dispatch === "sent") assert.ok(result.reference);
+    await verifyProviderCapabilityScenario(fixture, scenario);
   }
 }

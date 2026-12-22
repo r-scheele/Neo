@@ -7,17 +7,16 @@ import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import {
-  enqueueOutboxCommand, getOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
+  claimNextOutboxCommand, enqueueOutboxCommand, getOutboxCommand, NEO_PROVIDER_CAPABILITY, renewDurableOutboxClaim,
+  replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
+  TransientProviderError,
 } from "../src/shared/durable-queue";
 import {
-  capabilityReference, defineProviderCapability, projectProviderCapabilityTools, type ProviderCapabilityContract,
+  capabilityReference, createProviderCapabilityDirectory, defineProviderCapability, projectProviderCapabilityTools, type ProviderCapabilityContract,
 } from "../src/shared/platform/domain-capability-contract";
 import {
-  bindProviderCapability, capabilityOutboxResult, type CapabilityRequest,
+  bindProviderCapability, providerCapabilityCommandReference, type CapabilityRequest,
 } from "../src/shared/platform/domain-capability-provider";
-import {
-  createDomainQueueDirectory, defineDomainQueueRegistration, dispatchDomainOutbox, verifyDomainReconciliationEvidence,
-} from "../src/shared/platform/domain-queue";
 import { defineDomainRuntimeRegistration, dispatchDomainAction, dispatchDomainRead } from "../src/shared/platform/domain-runtime";
 import { compileDomainToolPlan } from "../src/shared/platform/domain-tools";
 
@@ -57,31 +56,32 @@ function runtime<TReadInput, TReadOutput, TActionInput, TActionOutput>(
   });
 }
 
-test("PostgreSQL approval binds scope, parameters, policy version and one committed dispatch claim", async () => {
+test("PostgreSQL approval and outbox commit together, with exact scope and pinned adapter terms", async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    let entered!: () => void;
-    let resume!: () => void;
-    const callingProvider = new Promise<void>((resolve) => { entered = resolve; });
-    const paused = new Promise<void>((resolve) => { resume = resolve; });
     let calls = 0;
     const adapter = {
       contract: actionContract, targetId: "synthetic-target", providerState: "test" as const,
+      connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1" as const,
       invoke: async (intent: { idempotencyKey: string; revision: string }) => {
         calls++;
-        entered();
-        await paused;
         return {
           status: "confirmed" as const, output: "updated-record", receipt: {
-            targetId: "synthetic-target", reference: "receipt-1", revision: intent.revision,
+            targetId: "synthetic-target", reference: "receipt-1", revision: intent.revision, connectionGeneration: 1,
             observedAt: start, idempotencyKey: intent.idempotencyKey,
           },
         };
       },
     };
     const allow = async () => "allowed" as const;
-    const capability = bindProviderCapability(db, actionContract, adapter, allow, clock);
+    const capability = bindProviderCapability(db, actionContract, adapter, allow, {
+      clock,
+      verifyReceipt: async (intent, reference) => ({
+        outcome: "succeeded", reference, targetId: adapter.targetId, connectionGeneration: 1,
+        revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: start,
+      }),
+    });
     const review = await capability.review(sampleRequest, { summary: "Sync synthetic record", expiresAt });
     assert.equal(review.status, "review");
     const approval = { ...review, eventId: "review-event" };
@@ -93,41 +93,79 @@ test("PostgreSQL approval binds scope, parameters, policy version and one commit
     ]) {
       assert.deepEqual(await capability.execute({ ...sampleRequest, ...patch }, { approval }), { status: "failed", code: "policy_denied" });
     }
+    assert.deepEqual(await capability.execute({ ...sampleRequest, quote: undefined }, { approval }), { status: "failed", code: "invalid" });
     for (const changed of [
-      { ...actionContract, permissions: ["calendar.write"] },
-      { ...actionContract, policyVersion: "sandbox-calendar-policy-v2" as const },
-    ]) {
-      const newer = bindProviderCapability(db, changed, adapter, allow, clock);
-      assert.equal((await newer.execute(sampleRequest, { approval })).status, "failed");
-    }
+      bindProviderCapability(db, { ...actionContract, permissions: ["calendar.write"] }, adapter, allow, { clock }),
+      bindProviderCapability(db, { ...actionContract, policyVersion: "sandbox-calendar-policy-v2" }, adapter, allow, { clock }),
+      bindProviderCapability(db, actionContract, { ...adapter, targetId: "changed-target" }, allow, { clock }),
+      bindProviderCapability(db, actionContract, { ...adapter, adapterVersion: "synthetic-adapter-v2" }, allow, { clock }),
+      bindProviderCapability(db, actionContract, { ...adapter, connectionGeneration: 2 }, allow, { clock }),
+    ]) assert.deepEqual(await changed.execute(sampleRequest, { approval }), { status: "failed", code: "policy_denied" });
     assert.deepEqual(await capability.execute(sampleRequest, { approval, replay: true }), { status: "failed", code: "policy_denied" });
-    await assert.rejects(() => db.transaction(() => capability.execute(sampleRequest, { approval })), /requires a committed transaction/);
-    assert.equal(calls, 0);
 
-    const first = capability.execute(sampleRequest, { approval });
-    try {
-      await Promise.race([callingProvider, first.then(() => assert.fail("Expected provider entry"))]);
-      assert.equal((await capability.execute(sampleRequest, { approval })).status, "uncertain_outcome");
-      assert.deepEqual(await capability.execute(sampleRequest, { approval: { ...approval, eventId: "other-event" } }),
-        { status: "failed", code: "policy_denied" });
-    } finally {
-      resume();
-    }
-    const completed = await first;
-    assert.equal(completed.status, "confirmed");
-    assert.deepEqual(await capability.execute(sampleRequest, { approval }), completed);
-    assert.equal(calls, 1);
-    const persisted = await db.queryOne<{ status: string; confirmation_digest: string }>(
-      "SELECT status, confirmation_digest FROM platform_pending_confirmations WHERE id = $1", [review.id],
+    const nextContract = defineProviderCapability({ ...actionContract, version: "sandbox-calendar-v2" });
+    const next = bindProviderCapability(db, nextContract, { ...adapter, contract: nextContract }, allow, { clock });
+    const directory = createProviderCapabilityDirectory([
+      { ...capability.reference, binding: capability }, { ...next.reference, binding: next },
+    ]);
+    assert.equal((await next.execute(sampleRequest, { approval })).status, "failed");
+    const [first, duplicate] = await Promise.all([
+      directory.pinned(capability.reference).binding.execute(sampleRequest, { approval }),
+      directory.pinned(capability.reference).binding.execute(sampleRequest, { approval }),
+    ]);
+    assert.equal(first.status, "queued");
+    assert.deepEqual(duplicate, first);
+    assert.equal(calls, 0);
+    assert.deepEqual(await capability.execute(sampleRequest, { approval: { ...approval, eventId: "other-event" } }),
+      { status: "failed", code: "policy_denied" });
+
+    const other = { ...sampleRequest, tenantId: "another-workspace" };
+    const otherReview = await capability.review(other, { summary: "Another synthetic workspace", expiresAt });
+    assert.equal(otherReview.status, "review");
+    assert.deepEqual(await capability.execute(other, { approval: { ...otherReview, eventId: "another-event" } }),
+      { status: "failed", code: "policy_denied" });
+    const retained = await db.queryOne<{ status: string }>("SELECT status FROM platform_pending_confirmations WHERE id = $1", [otherReview.id]);
+    assert.equal(retained?.status, "awaiting_confirmation");
+    const persisted = await db.queryOne<{ status: string; confirmation_digest: string; command_id: string; payload: string }>(
+      `SELECT confirmation.status, confirmation.confirmation_digest, command.id AS command_id, confirmation.canonical_payload_json AS payload
+       FROM platform_pending_confirmations confirmation JOIN outbox_commands command ON command.action_id = confirmation.id
+       WHERE confirmation.id = $1`, [review.id],
     );
+    assert.equal(persisted?.command_id, first.commandId);
     assert.equal(persisted?.status, "completed");
     assert.match(persisted?.confirmation_digest ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(JSON.parse(persisted!.payload).quote, null);
+
+    const result = await runDurableWorkerOnce(db, {
+      inbox: () => assert.fail("Unexpected inbox event"),
+      outbox: (command) => {
+        assert.equal(command.commandContractVersion, capability.reference.version);
+        return directory.pinned(providerCapabilityCommandReference(command)).binding.dispatch(command);
+      },
+    }, { now: start });
+    assert.equal(result.outbox?.status, "completed");
+    assert.equal(result.outbox?.providerReference, "receipt-1");
+    assert.equal(calls, 1);
+
+    const settleRequest = { ...sampleRequest, idempotencyKey: "settlement-failure", sessionId: "settlement-session" };
+    const settleReview = await capability.review(settleRequest, { summary: "Prove settlement failure", expiresAt });
+    assert.equal(settleReview.status, "review");
+    const settle = await capability.execute(settleRequest, { approval: { ...settleReview, eventId: "settlement-event" } });
+    assert.equal(settle.status, "queued");
+    const failure = await runDurableWorkerOnce(db, {
+      inbox: () => undefined,
+      outbox: capability.dispatch,
+    }, { now: start, afterHandler: () => { throw new TransientProviderError("synthetic private response"); } });
+    assert.equal(failure.outbox?.status, "reconciling");
+    assert.equal(failure.outbox?.providerReference, "receipt-1");
+    assert.doesNotMatch(JSON.stringify(failure.outbox), /synthetic private response/);
+    assert.equal(calls, 2);
   } finally {
     await db.close();
   }
 });
 
-test("projected runtime tools dispatch a real sandbox connection and reconcile its original PostgreSQL receipt", async () => {
+test("expired worker claim reconciles one real sandbox dispatch and verifies its original PostgreSQL receipt", async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -137,8 +175,10 @@ test("projected runtime tools dispatch a real sandbox connection and reconcile i
     const credentials = { token: randomBytes(32).toString("hex"), webhookSecret: randomBytes(32).toString("hex") };
     const target = { provider: "synthetic-calendar", targetRef: "sandbox-calendar-target" };
     const scopes = ["calendar.read", "calendar.sync"];
+    let time = start;
+    const sandboxClock = () => new Date(time);
     const service = createNeoExternalConnections(db, {
-      encryptionKey: randomBytes(32), now: clock,
+      encryptionKey: randomBytes(32), now: sandboxClock,
       fixtures: [{
         ...target, workspaceId: workspace.id, scopes, outcome: "awaiting_receipt",
         credentialDigest: createHash("sha256").update(credentials.token).digest("hex"),
@@ -157,101 +197,134 @@ test("projected runtime tools dispatch a real sandbox connection and reconcile i
       return current.status === "active" && String(current.generation) === intent.revision
         && intent.permissions.every((permission) => current.scopes.includes(permission)) ? "allowed" : "policy_denied";
     };
-    let dispatches = 0;
+    const binding = { targetId: connection.id, providerState: "sandbox" as const,
+      adapterVersion: "sandbox-calendar-adapter-v1" as const, connectionGeneration: connection.generation };
     const read = bindProviderCapability(db, readContract, {
-      contract: readContract, targetId: connection.id, providerState: "sandbox",
+      ...binding, contract: readContract,
       invoke: async () => ({ status: "read", output: (await service.inspect(actor, connection.id)).status }),
-    }, policy, clock);
-    const bindAction = () => bindProviderCapability(db, actionContract, {
-      contract: actionContract, targetId: connection.id, providerState: "sandbox",
+    }, policy, { clock: sandboxClock });
+
+    let sent!: (reference: string) => void;
+    const providerRecordedEffect = new Promise<string>((resolve) => { sent = resolve; });
+    let resume!: () => void;
+    const afterDispatch = new Promise<void>((resolve) => { resume = resolve; });
+    let dispatches = 0;
+    const action = bindProviderCapability(db, actionContract, {
+      ...binding, contract: actionContract,
       invoke: async (intent) => {
-        dispatches++;
         const queued = await service.enqueue(actor, {
           connectionId: connection.id, scope: "calendar.sync", subjectId: intent.subjectId, idempotencyKey: intent.idempotencyKey,
         });
-        const sent = await service.dispatch(actor, { connectionId: connection.id, commandId: queued.id });
-        assert.equal(sent.status, "awaiting_receipt");
-        return { status: "dispatched", reference: sent.id };
+        dispatches++;
+        const result = await service.dispatch(actor, { connectionId: connection.id, commandId: queued.id });
+        assert.equal(result.status, "awaiting_receipt");
+        sent(result.id);
+        await afterDispatch;
+        return { status: "dispatched", reference: result.id };
       },
-    }, policy, clock);
-    const action = bindAction();
-    const registered = runtime([readContract, actionContract], read.execute, action.execute);
-    assert.deepEqual(compileDomainToolPlan(registered.tools, ["inspect", "sync"]).map(({ kind }) => kind), ["read", "action"]);
-    assert.deepEqual(await dispatchDomainRead(registered, "sandbox-calendar", request), { status: "read", output: "active" });
+    }, policy, {
+      clock: sandboxClock,
+      verifyReceipt: async (intent, reference) => {
+        const evidence = await db.queryOne<{ received_at: string }>(
+          `SELECT receipt.received_at FROM neo_external_receipts receipt
+           JOIN neo_external_commands command ON command.id = receipt.command_id
+           WHERE receipt.workspace_id = $1 AND receipt.connection_id = $2 AND receipt.generation = $3
+             AND receipt.command_id = $4 AND receipt.status = 'succeeded'
+             AND command.status = 'succeeded' AND command.subject_id = $5 AND command.idempotency_digest = $6`,
+          [intent.tenantId, intent.targetId, intent.connectionGeneration, reference, intent.subjectId,
+            createHash("sha256").update(intent.idempotencyKey).digest("hex")],
+        );
+        if (!evidence) return undefined;
+        return {
+          reference, outcome: "succeeded", targetId: intent.targetId, revision: intent.revision,
+          connectionGeneration: intent.connectionGeneration, idempotencyKey: intent.idempotencyKey, observedAt: evidence.received_at,
+        };
+      },
+    });
 
     const review = await action.review(request, { summary: "Sync the synthetic calendar", expiresAt });
     assert.equal(review.status, "review");
     const approval = { ...review, eventId: "calendar-review" };
-    const { command } = await enqueueOutboxCommand(db, {
-      tenantId: workspace.id, domain: "sandbox-calendar", commandContractVersion: actionContract.version,
-      commandType: "sync", aggregateType: "sandbox-calendar", aggregateId: request.subjectId, actionId: review.id,
-      idempotencyKey: request.idempotencyKey, orderingSequence: 0, provider: connection.id, payload: { revision: request.revision },
-      now: start,
-    });
-    const actionRuntime = runtime([readContract, actionContract], read.execute,
+    const registered = runtime([readContract, actionContract], read.execute,
       (input: CapabilityRequest) => action.execute(input, { approval }));
-    const directory = createDomainQueueDirectory(defineDomainQueueRegistration({
-      schemaVersion: "neo-domain-queue-registration-v1", domain: "sandbox-calendar",
-      commandContractVersion: actionContract.version, eventContractVersion: "sandbox-calendar-events-v1", inbox: {},
-      outbox: { sync: async () => capabilityOutboxResult(await dispatchDomainAction(actionRuntime, "sandbox-calendar", request)) },
-      reconciliation: { sync: async (database, original, reference) => {
-        if (original.provider !== connection.id || original.providerReference !== reference) return false;
-        return !!await database.queryOne(
-          `SELECT 1 FROM neo_external_receipts receipt
-            JOIN neo_external_commands command ON command.id = receipt.command_id
-            WHERE receipt.workspace_id = $1 AND receipt.connection_id = $2 AND receipt.generation = $3
-              AND receipt.command_id = $4 AND receipt.status = 'succeeded'
-              AND command.status = 'succeeded' AND command.subject_id = $5 AND command.idempotency_digest = $6`,
-          [original.tenantId, original.provider, connection.generation, reference, original.aggregateId,
-            createHash("sha256").update(original.idempotencyKey).digest("hex")],
-        );
-      } },
-    }));
-    const worker = {
-      inbox: () => assert.fail("Unexpected inbox event"),
-      outbox: async (queued: Parameters<typeof dispatchDomainOutbox>[2]) => {
-        assert.equal(queued.id, command.id);
-        assert.equal(queued.provider, connection.id);
-        return await dispatchDomainOutbox(db, directory, queued) as ReturnType<typeof capabilityOutboxResult>;
-      },
-    };
-    await runDurableWorkerOnce(db, worker, { workerId: "original-worker", now: start });
-    const pending = await getOutboxCommand(db, command.id);
-    assert.equal(pending.status, "reconciling");
-    assert.equal(pending.reconciliationStatus, "pending");
-    assert.equal(pending.attempts, 1);
-    assert.ok(pending.providerReference);
-    const reference = pending.providerReference;
+    assert.deepEqual(compileDomainToolPlan(registered.tools, ["inspect", "sync"]).map(({ kind }) => kind), ["read", "action"]);
+    assert.deepEqual(await dispatchDomainRead(registered, "sandbox-calendar", request), { status: "read", output: "active" });
+    const queued = await dispatchDomainAction(registered, "sandbox-calendar", request);
+    assert.equal(queued.status, "queued");
 
-    assert.equal((await runDurableWorkerOnce(db, worker, { workerId: "restarted-worker", now: expiresAt })).outbox, undefined);
-    assert.equal((await bindAction().execute(request, { approval })).status, "uncertain_outcome");
-    assert.equal(dispatches, 1);
-    await assert.rejects(() => verifyDomainReconciliationEvidence(db, directory, pending, reference), /evidence was rejected/);
+    const original = await claimNextOutboxCommand(db, "original-worker", { now: time });
+    assert.equal(original?.id, queued.commandId);
+    assert.equal(original?.commandType, NEO_PROVIDER_CAPABILITY);
+    const dispatch = action.dispatch(original!).catch((error: unknown) => error);
+    try {
+      const reference = await Promise.race([providerRecordedEffect, dispatch.then(() => assert.fail("Sandbox did not record the effect"))]);
+      const unsettled = await getOutboxCommand(db, queued.commandId);
+      assert.deepEqual(unsettled.response, { dispatchState: "started", startedAt: start });
+      assert.equal(unsettled.providerReference, undefined);
 
-    const timestamp = String(clock().getTime());
-    const rawBody = Buffer.from(JSON.stringify({
-      contract: NEO_EXTERNAL_CONTRACT, ...target, eventId: "synthetic-calendar-receipt", commandId: reference,
-      generation: connection.generation, status: "succeeded", connectionId: connection.id,
-    }));
-    const signature = createHmac("sha256", Buffer.from(credentials.webhookSecret, "hex"))
-      .update(timestamp + ".").update(rawBody).digest("hex");
-    assert.deepEqual(await service.receiveWebhook({ connectionId: connection.id, timestamp, rawBody, signature }), { outcome: "accepted" });
-    await assert.rejects(() => verifyDomainReconciliationEvidence(db, directory, pending, randomUUID()), /evidence was rejected/);
-    const evidence = await verifyDomainReconciliationEvidence(db, directory, pending, reference);
-    const resolved = await resolveOutboxReconciliation(db, command.id, {
-      outcome: "succeeded", providerReference: reference, evidence,
-      actor: { actorType: "system", actorId: "synthetic-reconciler" }, note: "Verified sandbox calendar receipt", now: start,
-    });
-    assert.equal(resolved.status, "completed");
-    assert.equal(resolved.reconciliationStatus, "succeeded");
+      // The original worker makes no settlement write after its provider call.
+      time = "2026-12-22T09:00:20.000Z";
+      assert.equal(await renewDurableOutboxClaim(db, original!, time), true);
+      time = "2026-12-22T09:00:31.000Z";
+      assert.equal(await claimNextOutboxCommand(db, "too-early-worker", { now: time }), undefined);
+      time = "2026-12-22T09:00:51.000Z";
+      const worker = { inbox: () => undefined, outbox: () => assert.fail("Expired worker attempt was dispatched again") };
+      const recovered = await runDurableWorkerOnce(db, worker, { workerId: "replacement-worker", now: time });
+      assert.equal(recovered.outbox?.status, "reconciling");
+      assert.equal(recovered.outbox?.providerReference, undefined);
+      assert.equal(dispatches, 1);
+      assert.equal(await renewDurableOutboxClaim(db, original!, time), false);
+      const { command: unrelated } = await enqueueOutboxCommand(db, {
+        tenantId: "another-workspace", domain: original!.domain, commandType: "domain_notification",
+        aggregateType: original!.aggregateType, aggregateId: original!.aggregateId, orderingSequence: 0,
+        payload: {}, idempotencyKey: "unrelated-calendar-work", provider: "synthetic", now: time,
+      });
+      const independent = await runDurableWorkerOnce(db, {
+        inbox: () => undefined,
+        outbox: (command) => {
+          assert.equal(command.id, unrelated.id);
+          return { response: { status: "done" } };
+        },
+      }, { now: time });
+      assert.equal(independent.outbox?.status, "completed");
+      await assert.rejects(() => replayOutboxCommand(db, queued.commandId, { actorType: "system", actorId: "test" }), /cannot be replayed/);
+      await assert.rejects(() => resolveOutboxReconciliation(db, queued.commandId, {
+        outcome: "failed", actor: { actorType: "system", actorId: "test" }, note: "No receipt",
+      }), /requires evidence/);
+      await assert.rejects(() => action.verifyReceipt(queued.commandId, reference, "succeeded"));
+
+      const timestamp = String(sandboxClock().getTime());
+      const rawBody = Buffer.from(JSON.stringify({
+        contract: NEO_EXTERNAL_CONTRACT, ...target, eventId: "synthetic-calendar-receipt", commandId: reference,
+        generation: connection.generation, status: "succeeded", connectionId: connection.id,
+      }));
+      const signature = createHmac("sha256", Buffer.from(credentials.webhookSecret, "hex"))
+        .update(timestamp + ".").update(rawBody).digest("hex");
+      assert.deepEqual(await service.receiveWebhook({ connectionId: connection.id, timestamp, rawBody, signature }), { outcome: "accepted" });
+      await assert.rejects(() => action.verifyReceipt(queued.commandId, randomUUID(), "succeeded"));
+      const evidence = await action.verifyReceipt(queued.commandId, reference, "succeeded");
+      const resolved = await resolveOutboxReconciliation(db, queued.commandId, {
+        outcome: "succeeded", providerReference: reference, evidence,
+        actor: { actorType: "system", actorId: "synthetic-reconciler" }, note: "Verified sandbox calendar receipt", now: time,
+      });
+      assert.equal(resolved.status, "completed");
+      assert.equal(resolved.reconciliationStatus, "succeeded");
+      assert.equal(resolved.providerReference, reference);
+    } finally {
+      resume();
+      await dispatch;
+    }
     assert.equal(dispatches, 1);
 
     const revokedRequest = { ...request, idempotencyKey: "synthetic-calendar-revoked-command", sessionId: "new-session" };
     const revokedReview = await action.review(revokedRequest, { summary: "Sync a second time", expiresAt });
     assert.equal(revokedReview.status, "review");
+    const revoked = await action.execute(revokedRequest, { approval: { ...revokedReview, eventId: "revoked-review" } });
+    assert.equal(revoked.status, "queued");
     await service.revoke(actor, connection.id);
-    assert.deepEqual(await action.execute(revokedRequest, { approval: { ...revokedReview, eventId: "revoked-review" } }),
-      { status: "failed", code: "policy_denied" });
+    const denied = await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: action.dispatch }, { now: time });
+    assert.equal(denied.outbox?.status, "dead_letter");
+    assert.deepEqual(denied.outbox?.response, { status: "failed", code: "policy_denied" });
     assert.equal(dispatches, 1);
   } finally {
     await db.close();
