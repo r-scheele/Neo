@@ -103,12 +103,23 @@ CREATE TABLE neo_task_dependencies (
 
 CREATE INDEX idx_neo_task_dependencies_prerequisite ON neo_task_dependencies(prerequisite_id);
 
+CREATE FUNCTION neo_task_ancestor_epochs(parent_ref TEXT) RETURNS JSONB LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE ancestors AS (
+    SELECT id, parent_id, execution_epoch, 1 AS distance FROM neo_tasks WHERE id = parent_ref
+    UNION ALL SELECT parent.id, parent.parent_id, parent.execution_epoch, child.distance + 1
+    FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
+  )
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('id', id, 'epoch', execution_epoch) ORDER BY distance), '[]'::jsonb)
+  FROM ancestors
+$$;
+
 -- Only trusted wake and effect adapters write verified facts; the task binding carries the tenant.
 CREATE TABLE neo_task_evidence (
   task_id TEXT NOT NULL REFERENCES neo_tasks(id) ON DELETE CASCADE,
   id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('signal', 'timer', 'human', 'wait_timeout', 'completion', 'effect_unknown', 'effect_resolved', 'failure', 'compensation')),
   execution_epoch INTEGER NOT NULL CHECK (execution_epoch > 0),
+  ancestor_epochs JSONB NOT NULL CHECK (jsonb_typeof(ancestor_epochs) = 'array'),
   received_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   provider_occurred_at TIMESTAMPTZ,
   occurred_at TIMESTAMPTZ NOT NULL,
@@ -139,8 +150,8 @@ DECLARE
   checked_at TIMESTAMPTZ;
 BEGIN
   IF TG_OP = 'INSERT' AND NEW.consumed_version IS NULL THEN
-    IF NEW.kind = 'effect_unknown' THEN
-      -- Serialize inserts against settlement and another receipt for this graph.
+    IF NEW.kind IN ('effect_unknown', 'completion') THEN
+      -- Serialize completion and unknown receipts against graph settlement.
       PERFORM root.id FROM neo_tasks root JOIN (
         WITH RECURSIVE ancestors AS (
           SELECT id, parent_id FROM neo_tasks WHERE id = NEW.task_id
@@ -148,6 +159,8 @@ BEGIN
         )
         SELECT id FROM ancestors WHERE parent_id IS NULL
       ) ancestry ON root.id = ancestry.id FOR UPDATE OF root;
+    END IF;
+    IF NEW.kind = 'effect_unknown' THEN
       IF EXISTS (
         SELECT 1 FROM neo_task_evidence fact
         WHERE fact.task_id = NEW.task_id AND fact.effect_id = NEW.effect_id AND fact.kind = 'effect_unknown'
@@ -213,7 +226,7 @@ RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
     WHEN operation = 'wait' AND (current_state = 'running' OR (current_state = 'waiting_approval' AND requested_wait = current_state))
       AND requested_wait IN ('waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human') THEN requested_wait
     WHEN operation = 'continue' AND current_state IN ('waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human') THEN 'running'
-    WHEN operation = 'approval_declined' AND current_state = 'waiting_approval' THEN 'running'
+    WHEN operation IN ('approval_declined', 'approval_timeout') AND current_state = 'waiting_approval' THEN 'running'
     WHEN operation = 'wait_timeout' AND current_state IN ('waiting_timer', 'waiting_signal', 'waiting_human') THEN 'running'
     WHEN operation = 'reconcile' AND current_state IN ('running', 'reconciling') THEN 'reconciling'
     WHEN operation = 'resolve' AND current_state = 'reconciling' THEN 'running'
@@ -248,12 +261,6 @@ CREATE FUNCTION neo_task_subtree_has_unknown_effect(target TEXT) RETURNS BOOLEAN
   SELECT EXISTS (SELECT 1 FROM neo_task_subtree(target) task WHERE neo_task_has_unknown_effect(task.id))
 $$;
 
-CREATE FUNCTION neo_task_children_completed_at(target TEXT, minimum_successes INTEGER)
-RETURNS TIMESTAMPTZ LANGUAGE sql STABLE AS $$
-  SELECT max(event_occurred_at) FROM neo_tasks WHERE parent_id = target
-  HAVING bool_and(neo_task_terminal(state)) AND count(*) FILTER (WHERE state = 'completed') >= minimum_successes
-$$;
-
 CREATE FUNCTION neo_task_erased_scope(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
   WITH RECURSIVE ancestry AS (
     SELECT id, parent_id, participant_id, origin_homes_participant_id FROM neo_tasks WHERE id = target
@@ -269,6 +276,12 @@ CREATE FUNCTION neo_task_erased_scope(target TEXT) RETURNS BOOLEAN LANGUAGE sql 
   )
 $$;
 
+CREATE FUNCTION neo_task_children_completed_at(target TEXT, minimum_successes INTEGER)
+RETURNS TIMESTAMPTZ LANGUAGE sql STABLE AS $$
+  SELECT max(event_occurred_at) FROM neo_tasks WHERE parent_id = target AND NOT neo_task_erased_scope(id)
+  HAVING bool_and(neo_task_terminal(state)) AND count(*) FILTER (WHERE state = 'completed') >= minimum_successes
+$$;
+
 CREATE FUNCTION neo_task_predecessors_available(target neo_tasks, eligibility_at TIMESTAMPTZ)
 RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
   WITH RECURSIVE ancestors AS (
@@ -280,32 +293,46 @@ RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
       OR deadline_at <= eligibility_at
   ) AND NOT EXISTS (
     SELECT 1 FROM neo_task_dependencies dependency JOIN neo_tasks prerequisite ON prerequisite.id = dependency.prerequisite_id
-    WHERE dependency.task_id = target.id AND prerequisite.state <> 'completed'
+    WHERE dependency.task_id = target.id
+      AND (prerequisite.state <> 'completed' OR neo_task_erased_scope(prerequisite.id))
   )
 $$;
 
-CREATE FUNCTION neo_task_has_completable_receipt(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+CREATE FUNCTION neo_task_can_complete(target neo_tasks, verified_at TIMESTAMPTZ) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT verified_at IS NOT NULL AND target.state = 'running'
+    AND (target.deadline_at IS NULL OR verified_at < target.deadline_at)
+    AND neo_task_predecessors_available(target, verified_at)
+    AND NOT neo_task_subtree_has_unknown_effect(target.id) AND NOT neo_task_erased_scope(target.id)
+    AND EXISTS (
+      SELECT 1 FROM users actor WHERE actor.id = target.initiated_by_user_id AND actor.identity_state = 'active'
+      AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = actor.id)
+          AND ((target.tenant_id IS NULL AND canonical_participant_phone_key(actor.phone_number) = actor.phone_number) OR EXISTS (
+            SELECT 1 FROM neo_workspaces workspace JOIN neo_workspace_members member ON member.workspace_id = workspace.id
+            JOIN neo_workspace_roles role ON role.id = member.role_id AND role.workspace_id = workspace.id
+            WHERE workspace.id = target.tenant_id AND workspace.status = 'active'
+              AND member.user_id = actor.id AND member.status = 'active'
+              AND (workspace.owner_user_id = actor.id OR (role.key <> 'owner'
+                AND role.permissions_json::jsonb ? 'programme.manage' AND EXISTS (
+                  SELECT 1 FROM neo_workspace_member_scopes scope
+                  WHERE scope.member_id = member.id AND scope.scope_type = 'workspace' AND scope.scope_ref = workspace.id
+                )))
+          ))
+    )
+$$;
+
+CREATE FUNCTION neo_task_has_pending_completion(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
   SELECT EXISTS (
     SELECT 1 FROM neo_task_subtree(target) task
-    JOIN neo_task_evidence fact ON fact.task_id = task.id AND fact.kind = 'completion'
-      AND fact.execution_epoch = task.execution_epoch AND fact.consumed_version IS NULL
-    JOIN users actor ON actor.id = task.initiated_by_user_id AND actor.identity_state = 'active'
-    WHERE task.state = 'running' AND task.min_successful_children IS NULL
-      AND (task.deadline_at IS NULL OR fact.received_at < task.deadline_at)
-      AND neo_task_predecessors_available(task, fact.received_at)
-      AND NOT neo_task_subtree_has_unknown_effect(task.id) AND NOT neo_task_erased_scope(task.id)
-      AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = actor.id)
-      AND ((task.tenant_id IS NULL AND canonical_participant_phone_key(actor.phone_number) = actor.phone_number) OR EXISTS (
-        SELECT 1 FROM neo_workspaces workspace JOIN neo_workspace_members member ON member.workspace_id = workspace.id
-        JOIN neo_workspace_roles role ON role.id = member.role_id AND role.workspace_id = workspace.id
-        WHERE workspace.id = task.tenant_id AND workspace.status = 'active'
-          AND member.user_id = actor.id AND member.status = 'active'
-          AND (workspace.owner_user_id = actor.id OR (role.key <> 'owner'
-            AND role.permissions_json::jsonb ? 'programme.manage' AND EXISTS (
-              SELECT 1 FROM neo_workspace_member_scopes scope
-              WHERE scope.member_id = member.id AND scope.scope_type = 'workspace' AND scope.scope_ref = workspace.id
-            )))
+    WHERE task.state = 'running' AND (
+      (task.min_successful_children IS NOT NULL AND task.id <> target
+        AND neo_task_can_complete(task, neo_task_children_completed_at(task.id, task.min_successful_children)))
+      OR (task.min_successful_children IS NULL AND EXISTS (
+        SELECT 1 FROM neo_task_evidence fact WHERE fact.task_id = task.id AND fact.kind = 'completion'
+          AND fact.execution_epoch = task.execution_epoch AND fact.consumed_version IS NULL
+          AND fact.ancestor_epochs = neo_task_ancestor_epochs(task.parent_id)
+          AND neo_task_can_complete(task, fact.received_at)
       ))
+    )
   )
 $$;
 
@@ -318,10 +345,11 @@ BEGIN
     RAISE EXCEPTION 'Task operation needs verified evidence' USING ERRCODE = '23514';
   END IF;
   IF required_kind IS NULL THEN RETURN proposed.event_occurred_at; END IF;
-  IF required_kind IN ('approval', 'approval_declined') THEN
+  IF required_kind IN ('approval', 'approval_declined', 'approval_timeout') THEN
     SELECT CASE
       WHEN proposed.operation = 'wait' THEN approval.created_at::timestamptz
       WHEN proposed.operation = 'approval_declined' THEN approval.updated_at::timestamptz
+      WHEN proposed.operation = 'approval_timeout' THEN approval.expires_at::timestamptz
       ELSE COALESCE(approval.claimed_at, approval.completed_at::timestamptz)
     END
       INTO verified_at
@@ -330,20 +358,32 @@ BEGIN
       AND approval.domain = 'neo-task' AND approval.subject_type = 'neo_task' AND approval.subject_id = previous.id
       AND approval.actor_id = previous.initiated_by_user_id AND approval.session_id = 'neo-task:' || previous.id
       AND approval.canonical_payload_json::jsonb->'taskEpoch' = to_jsonb(previous.execution_epoch)
+      AND COALESCE(approval.canonical_payload_json::jsonb->'taskAncestorEpochs', '[]'::jsonb)
+        = neo_task_ancestor_epochs(previous.parent_id)
       AND CASE WHEN proposed.operation = 'wait' THEN
         approval.status = 'awaiting_confirmation' AND approval.expires_at::timestamptz > proposed.changed_at
       WHEN proposed.operation = 'approval_declined' THEN
-        approval.id = previous.approval_id AND approval.status IN ('cancelled', 'rejected', 'expired')
+        approval.id = previous.approval_id AND approval.status IN ('cancelled', 'rejected')
+      WHEN proposed.operation = 'approval_timeout' THEN
+        approval.id = previous.approval_id AND approval.status IN ('awaiting_confirmation', 'expired')
+        AND approval.claimed_at IS NULL
+        AND approval.expires_at::timestamptz <= LEAST(proposed.changed_at, clock_timestamp())
       ELSE
         approval.id = previous.approval_id AND approval.status = 'completed'
         AND (approval.claimed_at IS NOT NULL OR approval.completed_at::timestamptz < approval.expires_at::timestamptz)
         AND approval.confirmation_event_id IS NOT NULL AND approval.confirmation_digest IS NOT NULL
       END
-    FOR SHARE;
+    FOR UPDATE;
+    IF verified_at IS NOT NULL AND required_kind = 'approval_timeout' THEN
+      UPDATE platform_pending_confirmations SET status = 'expired', updated_at = to_char(proposed.changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      WHERE id = proposed.evidence_ref AND status = 'awaiting_confirmation';
+    END IF;
   ELSE
     UPDATE neo_task_evidence fact SET consumed_version = proposed.state_version
     WHERE fact.task_id = previous.id AND fact.id = proposed.evidence_ref AND fact.kind = required_kind
       AND fact.execution_epoch = previous.execution_epoch AND fact.consumed_version IS NULL
+      AND (required_kind IN ('effect_unknown', 'effect_resolved')
+        OR fact.ancestor_epochs = neo_task_ancestor_epochs(previous.parent_id))
       AND (proposed.operation NOT IN ('continue', 'wait_timeout') OR fact.wait_version = previous.state_version)
       AND (required_kind <> 'effect_unknown' OR neo_task_fact_is_open(fact.task_id, fact.id))
       AND (required_kind <> 'effect_resolved' OR EXISTS (
@@ -391,7 +431,7 @@ BEGIN
     END IF;
     IF NEW.parent_id IS NOT NULL THEN
       SELECT * INTO task_parent FROM neo_tasks WHERE id = NEW.parent_id AND owner_key = scoped_owner FOR UPDATE;
-      IF NOT FOUND OR task_parent.ordinal >= NEW.ordinal OR task_parent.state NOT IN (
+      IF NOT FOUND OR neo_task_erased_scope(task_parent.id) OR task_parent.ordinal >= NEW.ordinal OR task_parent.state NOT IN (
             'created', 'running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human'
           )
           OR task_parent.min_successful_children IS NULL
@@ -445,7 +485,7 @@ BEGIN
      OR (NEW.operation = 'expire' AND (OLD.deadline_at IS NULL OR OLD.deadline_at > NEW.changed_at))
      OR (NEW.operation = 'edit' AND NEW.deadline_at IS DISTINCT FROM OLD.deadline_at AND NEW.deadline_at <= NEW.changed_at)
      OR (NEW.operation NOT IN ('cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'prerequisite_stopped') AND
-       ((NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'wait_timeout', 'reconcile', 'resolve', 'complete', 'fail', 'compensate', 'expire')) <> (NEW.actor_kind = 'system')))
+       ((NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'approval_timeout', 'wait_timeout', 'reconcile', 'resolve', 'complete', 'fail', 'compensate', 'expire')) <> (NEW.actor_kind = 'system')))
      OR (NEW.operation IN ('cascade_cancel', 'cascade_expire') AND pg_trigger_depth() < 2)
      OR (NEW.operation = 'erase' AND NOT (
        EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = NEW.participant_id)
@@ -476,6 +516,7 @@ BEGIN
       WHEN 'waiting_timer' THEN 'timer' WHEN 'waiting_signal' THEN 'signal'
       WHEN 'waiting_human' THEN 'human' WHEN 'waiting_approval' THEN 'approval' END
     WHEN 'approval_declined' THEN 'approval_declined'
+    WHEN 'approval_timeout' THEN 'approval_timeout'
     WHEN 'wait_timeout' THEN 'wait_timeout'
     WHEN 'reconcile' THEN 'effect_unknown'
     WHEN 'resolve' THEN 'effect_resolved'
@@ -486,17 +527,15 @@ BEGIN
   NEW.event_occurred_at := neo_task_consume_fact(OLD, NEW, required_kind);
   IF NEW.operation IN ('start', 'wait', 'continue', 'complete', 'fail', 'compensate', 'resume', 'edit')
     AND required_kind IS NULL THEN NEW.event_occurred_at := NEW.changed_at; END IF;
-  IF NEW.operation = 'expire' AND neo_task_has_completable_receipt(OLD.id) THEN
-    RAISE EXCEPTION 'A timely completion receipt must be settled before expiry' USING ERRCODE = '23514';
+  IF NEW.operation = 'expire' AND neo_task_has_pending_completion(OLD.id) THEN
+    RAISE EXCEPTION 'Settle timely task completion before retrying expiry' USING ERRCODE = '23514';
   END IF;
   IF NEW.operation IN ('expire', 'complete') AND OLD.min_successful_children IS NOT NULL THEN
     children_completed_at := neo_task_children_completed_at(OLD.id, OLD.min_successful_children);
     IF NEW.operation = 'complete' AND children_completed_at IS NULL THEN
       RAISE EXCEPTION 'Task completion condition is not met' USING ERRCODE = '23514';
     END IF;
-    deadline_completion := NEW.operation = 'expire' AND children_completed_at < OLD.deadline_at
-      AND NOT neo_task_subtree_has_unknown_effect(OLD.id)
-      AND neo_task_predecessors_available(OLD, children_completed_at);
+    deadline_completion := NEW.operation = 'expire' AND neo_task_can_complete(OLD, children_completed_at);
     IF deadline_completion THEN
       NEW.state := 'completed';
       NEW.operation := 'complete';
@@ -515,7 +554,7 @@ BEGIN
     RAISE EXCEPTION 'Task has an unresolved effect' USING ERRCODE = '23514';
   END IF;
 
-  eligibility_at := CASE WHEN NEW.operation IN ('continue', 'approval_declined', 'wait_timeout', 'complete', 'fail', 'compensate')
+  eligibility_at := CASE WHEN NEW.operation IN ('continue', 'approval_declined', 'approval_timeout', 'wait_timeout', 'complete', 'fail', 'compensate')
     THEN NEW.event_occurred_at ELSE NEW.changed_at END;
   IF NEW.operation NOT IN ('cancel', 'expire', 'cascade_cancel', 'cascade_expire', 'erase', 'prerequisite_erased', 'prerequisite_stopped', 'reconcile', 'resolve')
     AND OLD.deadline_at <= eligibility_at THEN
@@ -523,7 +562,7 @@ BEGIN
   END IF;
   NEW.approval_id := CASE WHEN NEW.operation = 'wait' AND required_kind = 'approval' THEN NEW.evidence_ref
     WHEN NEW.operation = 'edit' THEN OLD.approval_id END;
-  IF (NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'wait_timeout', 'complete', 'fail', 'compensate')
+  IF (NEW.operation IN ('start', 'wait', 'continue', 'approval_declined', 'approval_timeout', 'wait_timeout', 'complete', 'fail', 'compensate')
     OR (NEW.operation = 'resume' AND NEW.state = 'running'))
     AND NOT neo_task_predecessors_available(OLD, eligibility_at) THEN
     RAISE EXCEPTION 'Task predecessors are unavailable' USING ERRCODE = '23514';
@@ -600,6 +639,7 @@ BEGIN
     JOIN neo_tasks parent ON parent.id = NEW.parent_id
     WHERE child.id = NEW.task_id AND child.ordinal > earlier.ordinal
       AND (earlier.state = 'completed' OR NOT neo_task_terminal(earlier.state))
+      AND NOT neo_task_erased_scope(earlier.id)
       AND child.state = 'created' AND child.state_version = 1
       AND parent.state IN ('created', 'running', 'waiting_timer', 'waiting_signal', 'waiting_approval', 'waiting_human')
     FOR SHARE OF earlier

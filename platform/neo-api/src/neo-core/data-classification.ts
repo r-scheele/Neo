@@ -115,7 +115,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_task_evidence", category: "audit",
-    privacySensitiveFields: ["task_id", "id", "effect_id", "unknown_fact_id"],
+    privacySensitiveFields: ["task_id", "id", "effect_id", "unknown_fact_id", "ancestor_epochs"],
     nonSensitiveFields: ["kind", "execution_epoch", "occurred_at", "received_at", "provider_occurred_at", "wait_version", "consumed_version"],
     retention: { kind: "while_active", note: "Keep verified fact references with their task." },
     deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },

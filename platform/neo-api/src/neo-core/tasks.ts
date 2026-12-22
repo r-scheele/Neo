@@ -32,7 +32,7 @@ type CustomerAction =
   | { operation: "cancel"; reason?: "prerequisite_unsatisfied" }
   | { operation: "edit"; details: TaskDetails };
 type TaskEvidence = {
-  kind: "signal" | "timer" | "human" | "completion" | "effect_unknown" | "effect_resolved" | "failure" | "compensation" | "approval" | "approval_declined" | "wait_timeout";
+  kind: "signal" | "timer" | "human" | "completion" | "effect_unknown" | "effect_resolved" | "failure" | "compensation" | "approval" | "approval_declined" | "approval_timeout" | "wait_timeout";
   id: string;
 };
 type AdapterAction =
@@ -40,6 +40,7 @@ type AdapterAction =
   | { operation: "wait"; reason: WaitReason; evidence?: TaskEvidence }
   | { operation: "continue" | "reconcile" | "resolve" | "fail" | "compensate"; evidence: TaskEvidence }
   | { operation: "approval_declined"; evidence: TaskEvidence & { kind: "approval_declined" } }
+  | { operation: "approval_timeout"; evidence: TaskEvidence & { kind: "approval_timeout" } }
   | { operation: "wait_timeout"; evidence: TaskEvidence & { kind: "wait_timeout" } }
   | { operation: "complete"; evidence?: TaskEvidence };
 
@@ -151,7 +152,8 @@ function mapTaskError(error: unknown): never {
   if (code === "23514" || code === "23503") {
     const detail = (error as Error).message;
     console.warn("Neo task constraint refused", { code, detail });
-    throw new NeoTaskError("invalid", detail === "Task nesting may contain at most 20 levels" ? detail : "Task operation is not allowed.");
+    const expected = ["Task nesting may contain at most 20 levels", "Settle timely task completion before retrying expiry"];
+    throw new NeoTaskError("invalid", expected.includes(detail) ? detail : "Task operation is not allowed.");
   }
   throw error;
 }
@@ -213,16 +215,9 @@ function replay(event: TaskEvent, digest: string) {
 }
 
 async function ancestorEpochs(db: AppDatabase, task: TaskRow): Promise<TaskEpoch[]> {
-  if (!task.parent_id) return [];
-  return await db.query<TaskEpoch>(
-    `WITH RECURSIVE ancestors AS (
-       SELECT id, parent_id, execution_epoch, 1 AS distance FROM neo_tasks WHERE id = $1
-       UNION ALL SELECT parent.id, parent.parent_id, parent.execution_epoch, child.distance + 1
-       FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
-     )
-     SELECT id, execution_epoch AS epoch FROM ancestors ORDER BY distance`,
-    [task.parent_id],
-  );
+  return (await db.queryOne<{ epochs: TaskEpoch[] }>(
+    "SELECT neo_task_ancestor_epochs($1) AS epochs", [task.parent_id],
+  ))!.epochs;
 }
 
 export function createNeoTask(db: AppDatabase, actor: NeoTaskActor, input: TaskDetails & {
@@ -324,11 +319,12 @@ export async function transitionNeoTask(db: AppDatabase, actor: NeoTaskActor, in
 
 /** Trusted worker entry. Adapters supply references to facts they have already authenticated and persisted. */
 export async function settleNeoTask(db: AppDatabase, input: TransitionRequest & {
-  action: AdapterAction;
+  action: AdapterAction; expectedAncestorEpochs: readonly TaskEpoch[];
 }, now = new Date().toISOString()) {
-  if (!["start", "wait", "continue", "approval_declined", "wait_timeout", "reconcile", "resolve", "complete", "fail", "compensate", "expire"].includes(input.action.operation)) {
+  if (!["start", "wait", "continue", "approval_declined", "approval_timeout", "wait_timeout", "reconcile", "resolve", "complete", "fail", "compensate", "expire"].includes(input.action.operation)) {
     invalid("Invalid worker task operation.");
   }
+  if (!Array.isArray(input.expectedAncestorEpochs)) invalid("Worker settlement requires the task ancestor fence.");
   const task = await db.queryOne<TaskRow>("SELECT * FROM neo_tasks WHERE id = $1", [reference(input.taskId)]);
   if (!task) throw new NeoTaskError("not_found", "Task not found.");
   const settle = (transaction: AppDatabase, owner: Owner) => applyTaskTransition(transaction, owner, input, timestamp(now), true);
