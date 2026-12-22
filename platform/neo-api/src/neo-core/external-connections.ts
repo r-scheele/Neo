@@ -14,6 +14,7 @@ type Credentials = { token: string; webhookSecret: string };
 
 type Binding = { provider: string; targetRef: string };
 export type NeoExternalFixture = Binding & {
+  registryTargetId?: string;
   workspaceId: string;
   scopes: readonly string[];
   credentialDigest: string;
@@ -44,6 +45,7 @@ type ConnectionRow = {
   scopes_json: string;
   status: ConnectionStatus;
   credential_ciphertext: string | null;
+  registry_target_id?: string | null;
   consented_at: string;
   updated_at: string;
 };
@@ -176,6 +178,7 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
   for (const fixture of config.fixtures) {
     const id = bindingKey(fixture);
     if (fixtures.has(id) || !KEY.test(fixture.provider) || !KEY.test(fixture.targetRef)
+      || (fixture.registryTargetId !== undefined && !UUID.test(fixture.registryTargetId))
       || !DIGEST.test(fixture.credentialDigest) || !UUID.test(fixture.workspaceId)
       || !fixture.scopes.every((scope) => KEY.test(scope)) || !validScopes(fixture.scopes, fixture.scopes)
       || !["succeeded", "failed", "awaiting_receipt"].includes(fixture.outcome)) {
@@ -251,6 +254,21 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
           [row.id, workspaceId, input.provider, input.targetRef, scopesJson, row.generation, encrypted, timestamp],
         );
       if (!saved) throw new NeoExternalError("conflict", "Sandbox binding is unavailable.");
+      if (fixture.registryTargetId !== undefined) {
+        const linked = await tx.execute(`
+          UPDATE neo_external_connections connection SET registry_target_id = target.id
+          FROM neo_provider_targets target
+          JOIN neo_provider_definitions provider ON provider.id = target.provider_id
+          JOIN neo_workspaces workspace ON workspace.id = $1 AND workspace.environment = target.environment
+          WHERE connection.workspace_id = workspace.id AND connection.id = $2
+            AND target.id = $3 AND provider.provider_key = connection.provider
+            AND EXISTS (SELECT 1 FROM neo_provider_revisions revision WHERE revision.target_id = target.id)`,
+        [workspaceId, row.id, fixture.registryTargetId]);
+        if (linked.changes !== 1) throw new NeoExternalError("blocked", "Registry target is unavailable for this connection.");
+      } else if (existing?.registry_target_id) {
+        await tx.execute("UPDATE neo_external_connections SET registry_target_id = NULL WHERE workspace_id = $1 AND id = $2", [workspaceId, row.id]);
+      }
+
       const recordedKey = await tx.queryOne(
         `INSERT INTO neo_external_webhook_keys (workspace_id, connection_id, webhook_key_digest)
          VALUES ($1, $2, $3)
