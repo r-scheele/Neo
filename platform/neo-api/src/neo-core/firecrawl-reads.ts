@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
-import { DeferredCommandError, enqueueOutboxCommand, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
+import { DeferredCommandError, enqueueOutboxCommand, isRetryablePostgresError, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
 import { canonicalJsonString } from "./application-definition";
@@ -44,6 +45,7 @@ type Row = {
   cached_read_id: string | null; participant_user_id: string | null;
   source_addresses: string[] | null; source_erased: boolean; submitted_at: string | Date;
   booked_at: string | Date | null; cost_basis: CostBasis | null; crawl_errors_checked: boolean;
+  settlement_version: number;
   cursor: string | null; polls: number; received_results: number; result_json: ReadEvidence[] | null;
   fetched_at: string | Date | null; deadline: string | Date; expires_at: string | Date;
 };
@@ -57,6 +59,30 @@ const resultList = (value: unknown): unknown[] => {
   if (!Array.isArray(value)) throw new ReadError("malformed");
   return value;
 };
+async function databaseClock(db: AppDatabase): Promise<string> {
+  const row = await db.queryOne<{ database_time: string | Date }>("SELECT clock_timestamp() AS database_time");
+  if (!row) throw new Error("Database clock unavailable.");
+  return stamp(row.database_time);
+}
+
+function canRetrySave(error: unknown) {
+  if (isRetryablePostgresError(error)) return true;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^(?:08...|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT)$/.test(code)
+    || error instanceof Error && /connection terminated|not queryable|Postgres transaction is not active|connection is not active/i.test(error.message);
+}
+
+async function retrySave(save: () => Promise<unknown>) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await save();
+      return;
+    } catch (error) {
+      if (attempt >= 5 || !canRetrySave(error)) throw error;
+      await delay(50 * 2 ** attempt);
+    }
+  }
+}
 
 export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) {
   const now = deps.now ?? Date.now;
@@ -85,18 +111,19 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
     }
     const config = await authorize(scope, input);
     const requestDigest = digest(config.request);
-    const submittedAt = stamp(now());
-    const month = utcMonth(submittedAt);
     return db.transaction(async (tx) => {
-      if (!await tx.queryOne("SELECT id FROM neo_workspaces WHERE id=$1 AND status='active' FOR SHARE", [scope.workspaceId])) {
-        throw new ReadError("denied", true);
-      }
       if (config.participantUserId && !await tx.queryOne(
         "SELECT id FROM users WHERE id=$1 AND identity_state <> 'erased' FOR SHARE", [config.participantUserId])) {
         throw new ReadError("denied", true);
       }
-      // All providers acquiring or holding space in this table take the same provider row lock.
-      await tx.queryOne("SELECT id FROM neo_provider_definitions WHERE id = $1 FOR UPDATE", [config.revision.provider_id]);
+      if (!await tx.queryOne("SELECT id FROM neo_workspaces WHERE id=$1 AND status='active' FOR SHARE", [scope.workspaceId])) {
+        throw new ReadError("denied", true);
+      }
+      // See the lock order in ENG-PLAN-0632. The provider lock must allow FK key-share locks from settlement.
+      await tx.queryOne("SELECT id FROM neo_provider_definitions WHERE id = $1 FOR NO KEY UPDATE", [config.revision.provider_id]);
+      const submittedAt = await databaseClock(tx);
+      const month = utcMonth(submittedAt);
+      const requestTime = stamp(now());
       const existing = await tx.queryOne<Row>(
         "SELECT * FROM neo_firecrawl_reads WHERE workspace_id=$1 AND task_id=$2 AND request_id=$3",
         [scope.workspaceId, scope.taskId, requestId]);
@@ -110,7 +137,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
         WHERE workspace_id=$1 AND task_id=$2 AND revision_id=$3 AND policy_digest=$4 AND request_digest=$5
           AND state='complete' AND expires_at > $6 AND result_json IS NOT NULL AND participant_user_id IS NOT DISTINCT FROM $7
         ORDER BY fetched_at DESC LIMIT 1`,
-      [scope.workspaceId, scope.taskId, config.revision.id, config.policyDigest, requestDigest, submittedAt, config.participantUserId]);
+      [scope.workspaceId, scope.taskId, config.revision.id, config.policyDigest, requestDigest, requestTime, config.participantUserId]);
       if (cached) {
         const bucket = await tx.queryOne(`INSERT INTO neo_firecrawl_credit_buckets
           (provider_id, workspace_id, scope_key, month, credits, pages, cache_hits)
@@ -127,7 +154,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
           operation, 'complete', 0, 0, 0, deadline, expires_at,
           fetched_at, provider_job_id, id, participant_user_id, $4, $4, 'cache' FROM neo_firecrawl_reads WHERE id=$3
         RETURNING *`, [randomUUID(), requestId, cached.id, submittedAt]))!;
-        await enqueue(tx, alias, PRUNE, stamp(now() + SETTLED_RETENTION_MS));
+        await enqueue(tx, alias, PRUNE, stamp(millis(submittedAt) + SETTLED_RETENTION_MS));
         return view(alias, cached);
       }
 
@@ -147,7 +174,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
       const active = await tx.queryOne<{ count: number }>(`SELECT count(*)::float8 AS count FROM (
         SELECT 1 FROM neo_firecrawl_reads WHERE provider_id=$1 AND deadline > $2
         AND state IN ('queued','starting','polling','unknown') LIMIT $3) active`,
-      [config.revision.provider_id, submittedAt, limits.concurrency]);
+      [config.revision.provider_id, requestTime, limits.concurrency]);
       if (active && active.count >= limits.concurrency) throw new ReadError("busy", true);
       if (credits("provider") > limits.providerCredits || credits("workspace") > limits.workspaceCredits
         || credits(`task:${scope.taskId}`) > limits.taskCredits
@@ -210,17 +237,23 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
 
   async function run(command: OutboxCommand<unknown, string>) {
     const id = commandId(command);
-    return db.withAdvisoryLock(`neo-firecrawl-read:${id}`, async () => {
+    const recovery: { save?: () => Promise<boolean> } = {};
+    const saveResult = async (...args: Parameters<typeof finish>) => {
+      recovery.save = () => finish(...args);
+      await recovery.save();
+      recovery.save = undefined;
+    };
+    const runLocked = () => db.withAdvisoryLock(`neo-firecrawl-read:${id}`, async () => {
       const row = await loadCommandRow(db, command, id);
       if (!row || terminal(row.state)) return;
       if (row.state === "starting") {
-        await finish(db, row, "unknown", "transport", null, now());
+        await finish(db, row, "unknown", "transport", null);
         return;
       }
       const starting = row.state === "queued";
       const input = row.request_json;
       if (!input || millis(row.deadline) - now() < 500) {
-        await finish(db, row, starting ? "failed" : "unknown", "timeout", starting ? waived : null, now());
+        await finish(db, row, starting ? "failed" : "unknown", "timeout", starting ? waived : null);
         return;
       }
 
@@ -236,7 +269,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
         transport = firecrawlTransport(config.origin, credential);
       } catch (error) {
         const reason = error instanceof ReadError ? error.code : "transport";
-        await finish(db, row, starting ? "failed" : "unknown", reason, starting ? waived : null, now());
+        await finish(db, row, starting ? "failed" : "unknown", reason, starting ? waived : null);
         if (reason === "denied") await eraseContent(db, row.id, row.workspace_id);
         return;
       }
@@ -245,7 +278,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
       const remainingMs = millis(row.deadline) - now();
       if (remainingMs < (starting ? limits.timeoutMs + 500 : 500) || (!starting && row.polls >= limits.polls)) {
         await finish(db, row, starting ? "failed" : "unknown", remainingMs < 500 || starting ? "timeout" : "poll_limit",
-          starting ? waived : null, now());
+          starting ? waived : null);
         return;
       }
       const marked = await db.execute(starting
@@ -255,11 +288,13 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
       if (starting) row.state = "starting";
 
       let cost: Cost | null = null;
+      let errorReference: string | undefined;
       try {
         const path = starting ? config.wire.path : `${asyncPath(row.operation)}/${row.provider_job_id}${row.cursor ?? ""}`;
         if (!starting && !validReference(row.provider_job_id)) throw new ReadError("malformed", true);
         const callLimits = { bytes: limits.bytes, timeoutMs: Math.min(limits.timeoutMs + 500, remainingMs) };
         const json = await transport.call(path, callLimits, starting ? config.wire.body : undefined);
+        if (validReference(json.jobId)) errorReference = json.jobId;
         const isJob = row.operation === "crawl" || row.operation === "batch";
         if (starting && isJob) {
           if (json.success !== true || !validReference(json.id)) throw new ReadError("malformed");
@@ -342,7 +377,7 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
           }
         }
 
-        await finish(db, row, reason ? "partial" : "complete", reason, cost, now(), {
+        await saveResult(db, row, reason ? "partial" : "complete", reason, cost, {
           evidence, pages: saved, reference, fetchedAt: row.fetched_at ?? stamp(now()),
         });
       } catch (error) {
@@ -352,12 +387,20 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
           const retryMs = error.retryMs || 500;
           if (row.polls + 1 < limits.polls && now() + retryMs + 500 < millis(row.deadline)) defer(retryMs, row);
         }
-        // These API responses reject validation, authentication or available quota before a start.
-        if (starting && (error.notSent || error.refusedBeforeWork ||
-          (error.status !== undefined && [400, 401, 402, 429].includes(error.status)))) cost = waived;
-        await finish(db, row, cost ? "failed" : "unknown", error.code, cost, now());
+        if (starting && (error.notSent || error.refusal?.preflight)) cost = waived;
+        else if (starting && error.refusal?.status === 408 && error.refusal.empty &&
+          (row.operation === "scrape" || row.operation === "extract")) cost = { credits: 0, basis: "estimated" };
+        await saveResult(db, row, cost ? "failed" : "unknown", error.code, cost, undefined, error.refusal?.jobId ?? errorReference);
       }
     });
+
+    try {
+      await runLocked();
+    } catch (error) {
+      if (!recovery.save || !canRetrySave(error)) throw error;
+      // A lost connection also loses the advisory lock. Retry just the guarded save on a fresh connection.
+      await retrySave(recovery.save);
+    }
   }
 
   function defer(delay: number, row: Row): never {
@@ -370,23 +413,44 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
 
 const utcMonth = (time: string) => `${time.slice(0, 7)}-01`;
 
-async function finish(db: AppDatabase, row: Row, state: State, reason: string | null, cost: Cost | null, now: number,
-  result?: { evidence: ReadEvidence[]; pages: number; reference: string | null; fetchedAt: string | Date }) {
-  await db.transaction(async (tx) => {
+async function finish(db: AppDatabase, row: Row, state: State, reason: string | null, cost: Cost | null,
+  result?: { evidence: ReadEvidence[]; pages: number; reference: string | null; fetchedAt: string | Date }, errorReference?: string) {
+  return db.transaction(async (tx) => {
+    if (!await lockReadWorkspace(tx, row.workspace_id)) return false;
+    const bookedAt = cost ? await databaseClock(tx) : null;
     const changed = await tx.execute(`UPDATE neo_firecrawl_reads SET state=$1,reason=$2,used_credits=$3,cost_basis=$4,booked_at=$5,
-      result_json=$6::jsonb, received_results=$7, cursor=NULL, fetched_at=$8, provider_job_id=$9,
+      result_json=CASE WHEN expires_at > clock_timestamp() THEN $6::jsonb ELSE NULL END,
+      received_results=$7, cursor=NULL, fetched_at=$8, provider_job_id=$9,
       source_addresses=CASE WHEN $3::integer IS NULL THEN source_addresses ELSE NULL END,
       request_json=CASE WHEN $1='unknown' THEN NULL ELSE request_json END
-      WHERE id=$10 AND state=$11 AND used_credits IS NULL`,
-    [state, reason, cost?.credits ?? null, cost?.basis ?? null, cost ? stamp(now) : null,
+      WHERE id=$10 AND (state=$11 OR ($11='starting' AND state='unknown' AND reason='transport'))
+        AND used_credits IS NULL AND (NOT source_erased OR $4='operator')`,
+    [state, reason, cost?.credits ?? null, cost?.basis ?? null, bookedAt,
       result ? JSON.stringify(result.evidence) : null, result?.pages ?? 0,
-      state === "unknown" ? null : result?.fetchedAt ?? row.fetched_at, result?.reference ?? row.provider_job_id, row.id, row.state]);
-    if (changed.changes && cost) await enqueue(tx, row, PRUNE, stamp(now + SETTLED_RETENTION_MS));
+      state === "unknown" ? null : result?.fetchedAt ?? row.fetched_at, result?.reference ?? row.provider_job_id ?? errorReference, row.id, row.state]);
+    if (changed.changes && bookedAt) await enqueue(tx, row, PRUNE, stamp(millis(bookedAt) + SETTLED_RETENTION_MS));
+    return changed.changes === 1;
   });
 }
 
 type Operator = { cookie?: string; secret?: string };
-type Decision = { used: false } | { used: true; credits: number };
+type Decision = { used: false } | { used: true; credits: number; confirmOverageCredits?: number };
+
+async function lockReadWorkspace(db: AppDatabase, workspaceId: string) {
+  return db.queryOne("SELECT id FROM neo_workspaces WHERE id=$1 FOR KEY SHARE", [workspaceId]);
+}
+
+async function lockOperatorRead(db: AppDatabase, id: string, action: "settle" | "correct") {
+  const scope = await db.queryOne<{ workspace_id: string }>("SELECT workspace_id FROM neo_firecrawl_reads WHERE id=$1", [id]);
+  if (!scope || !await lockReadWorkspace(db, scope.workspace_id)) return undefined;
+  return db.queryOne<Row>(`SELECT * FROM neo_firecrawl_reads WHERE id=$1 AND workspace_id=$2 AND
+    ${action === "settle" ? "state='unknown' AND used_credits IS NULL" : "cost_basis='operator'"} FOR UPDATE`, [id, scope.workspace_id]);
+}
+
+function confirmCost(row: Row, credits: number, confirmation?: number) {
+  if (!integer(credits, 0, 2_147_483_647) || (row.source_erased && credits !== row.reserved_credits)
+    || (credits > row.reserved_credits && credits !== confirmation)) throw new ReadError("cost", true);
+}
 
 async function settlementActor(db: AppDatabase, { cookie, secret }: Operator) {
   const context = await adminSessionContext(db, cookie, secret);
@@ -402,29 +466,57 @@ async function settlementActor(db: AppDatabase, { cookie, secret }: Operator) {
 
 export function createFirecrawlSettlement(db: AppDatabase) {
   return {
-    inspect: (operator: Operator, id: string) => db.transaction(async (tx) => {
+    list: (operator: Operator, after = "") => db.transaction(async (tx) => {
       await settlementActor(tx, operator);
-      return tx.queryOne(`SELECT submitted_at,operation,source_addresses,provider_job_id,reserved_credits,source_erased
-        FROM neo_firecrawl_reads WHERE id=$1 AND state='unknown' AND used_credits IS NULL`, [id]);
+      return tx.query(`SELECT id,submitted_at,operation,provider_job_id,reserved_credits,source_erased
+        FROM neo_firecrawl_reads WHERE state='unknown' AND used_credits IS NULL AND id > $1 ORDER BY id LIMIT 50`, [after]);
+    }),
+    listDetached: (operator: Operator, after = "") => db.transaction(async (tx) => {
+      await settlementActor(tx, operator);
+      return tx.query(`SELECT provider_id,detached_credits FROM neo_firecrawl_credit_buckets
+        WHERE workspace_id IS NULL AND scope_key='provider' AND month=DATE '0001-01-01'
+          AND detached_credits > 0 AND provider_id > $1 ORDER BY provider_id LIMIT 50`, [after]);
+    }),
+    inspect: (operator: Operator, id: string) => db.transaction(async (tx) => {
+      const actor = await settlementActor(tx, operator);
+      const record = await tx.queryOne(`SELECT submitted_at,operation,source_addresses,provider_job_id,reserved_credits,
+        source_erased,used_credits,settlement_version FROM neo_firecrawl_reads
+        WHERE id=$1 AND ((state='unknown' AND used_credits IS NULL) OR cost_basis='operator')`, [id]);
+      if (record) await insertAuditLogAsync(tx, { actor, action: "firecrawl.read.inspected", entityType: "neo_firecrawl_read",
+        entityId: id, before: null, after: null });
+      return record;
     }),
     settle: (operator: Operator, id: string, decision: Decision) => db.transaction(async (tx) => {
       const actor = await settlementActor(tx, operator);
-      const row = await tx.queryOne<Row>(`SELECT * FROM neo_firecrawl_reads WHERE id=$1 AND state='unknown'
-        AND used_credits IS NULL FOR UPDATE`, [id]);
+      const row = await lockOperatorRead(tx, id, "settle");
       if (!row) throw new ReadError("conflict", true);
       if (decision.used !== true && decision.used !== false) throw new ReadError("cost", true);
       const credits = decision.used ? decision.credits : 0;
-      if (!integer(credits, decision.used ? 1 : 0, 2_147_483_647) ||
-        (row.source_erased && credits !== row.reserved_credits)) throw new ReadError("cost", true);
-      await finish(tx, row, "failed", "operator_settled", { credits, basis: "operator" }, Date.now());
+      if (decision.used && credits === 0) throw new ReadError("cost", true);
+      confirmCost(row, credits, decision.used ? decision.confirmOverageCredits : undefined);
+      if (!await finish(tx, row, "failed", "operator_settled", { credits, basis: "operator" })) throw new ReadError("conflict", true);
       await insertAuditLogAsync(tx, { actor, action: "firecrawl.read.settled", entityType: "neo_firecrawl_read",
-        entityId: id, before: { reservedCredits: row.reserved_credits }, after: { credits, basis: "operator" } });
+        entityId: id, before: { reservedCredits: row.reserved_credits }, after: { credits, basis: "operator", ...(credits > row.reserved_credits ? { confirmedOverageCredits: credits } : {}) } });
       return { credits, basis: "operator" as const };
     }),
+    correct: (operator: Operator, id: string, input: { expectedVersion: number; credits: number; confirmOverageCredits?: number }) =>
+      db.transaction(async (tx) => {
+        const actor = await settlementActor(tx, operator);
+        const row = await lockOperatorRead(tx, id, "correct");
+        if (!row || row.settlement_version !== input.expectedVersion || row.used_credits === input.credits) throw new ReadError("conflict", true);
+        confirmCost(row, input.credits, input.confirmOverageCredits);
+        const version = row.settlement_version + 1;
+        await tx.execute("UPDATE neo_firecrawl_reads SET used_credits=$1,settlement_version=$2 WHERE id=$3",
+          [input.credits, version, id]);
+        await insertAuditLogAsync(tx, { actor, action: "firecrawl.read.corrected", entityType: "neo_firecrawl_read", entityId: id,
+          before: { credits: row.used_credits, version: row.settlement_version }, after: { credits: input.credits, version, ...(input.credits > row.reserved_credits ? { confirmedOverageCredits: input.credits } : {}) } });
+        return { credits: input.credits, version };
+      }),
     bookDetached: (operator: Operator, providerId: string, credits: number) => db.transaction(async (tx) => {
       const actor = await settlementActor(tx, operator);
       if (!integer(credits, 1, 2_147_483_647)) throw new ReadError("cost", true);
-      await tx.queryOne("SELECT id FROM neo_provider_definitions WHERE id=$1 FOR UPDATE", [providerId]);
+      await tx.queryOne("SELECT id FROM neo_provider_definitions WHERE id=$1 FOR NO KEY UPDATE", [providerId]);
+      const month = utcMonth(await databaseClock(tx));
       const hold = await tx.execute(`UPDATE neo_firecrawl_credit_buckets SET
         credits=credits-$2, detached_credits=detached_credits-$2
         WHERE provider_id=$1 AND workspace_id IS NULL AND scope_key='provider' AND month=DATE '0001-01-01'
@@ -433,7 +525,7 @@ export function createFirecrawlSettlement(db: AppDatabase) {
       await tx.execute(`INSERT INTO neo_firecrawl_credit_buckets (provider_id,workspace_id,scope_key,month,credits,pages)
         VALUES ($1,NULL,'provider',$2,$3,0) ON CONFLICT (provider_id,workspace_id,scope_key,month)
         DO UPDATE SET credits=neo_firecrawl_credit_buckets.credits+excluded.credits`,
-      [providerId, utcMonth(stamp(Date.now())), credits]);
+      [providerId, month, credits]);
       await insertAuditLogAsync(tx, { actor, action: "firecrawl.detached.booked", entityType: "neo_provider",
         entityId: providerId, before: null, after: { credits, basis: "operator" } });
     }),
@@ -468,48 +560,56 @@ async function eraseContent(db: AppDatabase, id: string, workspaceId: string) {
     [id, workspaceId]);
 }
 
+function retryableHandler(handler: (db: AppDatabase, command: OutboxCommand<unknown, string>) => Promise<unknown>) {
+  return async (db: AppDatabase, command: OutboxCommand<unknown, string>) => {
+    try {
+      return await handler(db, command);
+    } catch (error) {
+      if (error instanceof DeferredCommandError || error instanceof ReadError) throw error;
+      throw new TransientProviderError("Public read persistence needs a retry.");
+    }
+  };
+}
+
 export function registerFirecrawlQueue(service?: ReturnType<typeof createFirecrawlReadService>) {
   return defineDomainQueueRegistration({
     schemaVersion: "neo-domain-queue-registration-v1",
     domain: FIRECRAWL_DOMAIN, commandContractVersion: CONTRACT, eventContractVersion: "neo-firecrawl-events-v1",
     inbox: {},
     outbox: {
-      [RUN]: async (db, command) => {
-        if (service) {
-          try {
-            return await service.run(command);
-          } catch (error) {
-            if (error instanceof DeferredCommandError || error instanceof ReadError) throw error;
-            // Retrying the outbox can only start a queued read that never reached its marker.
-            throw new TransientProviderError("Public read persistence needs a retry.");
-          }
-        }
+      [RUN]: retryableHandler(async (db, command) => {
+        if (service) return service.run(command);
         const id = commandId(command);
         await db.withAdvisoryLock(`neo-firecrawl-read:${id}`, async () => {
           const row = await loadCommandRow(db, command, id);
           if (!row || terminal(row.state)) return;
-          await finish(db, row, row.state === "queued" ? "failed" : "unknown", "disabled", row.state === "queued" ? waived : null, Date.now());
+          await finish(db, row, row.state === "queued" ? "failed" : "unknown", "disabled", row.state === "queued" ? waived : null);
           await eraseContent(db, id, command.tenantId);
         });
-      },
-      [EXPIRE]: async (db, command) => {
+      }),
+      [EXPIRE]: retryableHandler(async (db, command) => {
         const id = commandId(command);
         await db.withAdvisoryLock(`neo-firecrawl-read:${id}`, async () => {
           const row = await loadCommandRow(db, command, id);
           if (!row) return;
-          if (millis(row.expires_at) > Date.now()) throw new DeferredCommandError(stamp(row.expires_at));
+          if (millis(row.expires_at) > millis(await databaseClock(db))) throw new DeferredCommandError(stamp(row.expires_at));
           if (!terminal(row.state)) {
             const queued = row.state === "queued";
-            await finish(db, row, queued ? "failed" : "unknown", "timeout", queued ? waived : null, Date.now());
+            await finish(db, row, queued ? "failed" : "unknown", "timeout", queued ? waived : null);
           }
           await eraseContent(db, id, row.workspace_id);
           if (row.booked_at) await enqueue(db, row, PRUNE, stamp(millis(row.booked_at) + SETTLED_RETENTION_MS));
         });
-      },
-      [PRUNE]: async (db, command) => {
+      }),
+      [PRUNE]: retryableHandler(async (db, command) => {
+        const id = commandId(command);
+        const row = await db.queryOne<{ due_at: string | Date }>(`SELECT booked_at + interval '720 hours' AS due_at
+          FROM neo_firecrawl_reads WHERE id=$1 AND workspace_id=$2 AND booked_at IS NOT NULL`, [id, command.tenantId]);
+        if (!row) return;
+        if (millis(row.due_at) > millis(await databaseClock(db))) throw new DeferredCommandError(stamp(row.due_at));
         await db.execute(`DELETE FROM neo_firecrawl_reads WHERE id=$1 AND workspace_id=$2
-          AND booked_at <= now() - interval '30 days'`, [commandId(command), command.tenantId]);
-      },
+          AND booked_at <= clock_timestamp() - interval '720 hours'`, [id, command.tenantId]);
+      }),
     },
   });
 }

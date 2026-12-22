@@ -228,7 +228,7 @@ test("FC-1 refuses HTTP redirects and unusual POST outcomes without resending or
     if (mode === 3) reply(res, { success: false, message: `processing continues ${SECRET} ${PAGE}` });
     if (mode === 4) res.destroy();
     if (mode === 5) res.writeHead(403).end(PAGE);
-    if (mode === 6) res.writeHead(429, { "retry-after": "1" }).end(PAGE);
+    if (mode === 6) res.writeHead(429, { "retry-after": "1" }).end(JSON.stringify({ success: false, error: "Request rate limit exceeded" }));
   });
   const instance = service({ ...policy, limits: { ...policy.limits, concurrency: 10 } }, { credential: SECRET });
   for (mode = 0; mode <= 6; mode++) {
@@ -542,7 +542,7 @@ test("a write fault before the start marker retries the queue without a provider
 
 test("documented refusal releases the hold, while an ambiguous result holds across a UTC month boundary", async (t) => {
   let response = 402;
-  const calls = await fake(t, (_call, res) => res.writeHead(response).end());
+  const calls = await fake(t, (_call, res) => res.writeHead(response).end(JSON.stringify({ success: false, error: "Synthetic provider refusal." })));
   const settings = { ...policy, limits: { ...policy.limits, taskCredits: 1 } };
   const instance = service(settings);
   clock = Date.UTC(2026, 11, 31, 23, 59, 55);
@@ -576,6 +576,7 @@ test("settled acquisition detail is pruned without removing the booked provider 
 });
 
 test("booked credit resets by UTC month, and cache hits are capped and expire from serving", async (t) => {
+  controlledDatabaseClock(t, db, () => instant());
   await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
   const settings = { ...policy, limits: { ...policy.limits, taskCredits: 1, workspaceCacheHits: 1 } };
   const instance = service(settings);
@@ -759,14 +760,410 @@ test("operator settles unknown reads, erasure requires full cost, and workspace 
   const other = { ...workspace, workspaceId: "synthetic-b" };
   const detached = await service().submit(other, "detached", crawlOne);
   await work(service());
+  const detachedTwo = await service().submit(other, "detached-two", crawlOne);
+  await work(service());
+  const neverStarted = await service().submit(other, "queued-to-delete", crawlOne);
   await db.execute("DELETE FROM neo_workspaces WHERE id=$1", [other.workspaceId]);
   assert.equal(await settlement.inspect(operator, detached.id), undefined);
+  assert.equal(await settlement.inspect(operator, detachedTwo.id), undefined);
+  assert.equal(await db.queryOne("SELECT id FROM neo_firecrawl_reads WHERE id=$1", [neverStarted.id]), undefined);
   const totals = await db.queryOne("SELECT credits::int,detached_credits::int FROM neo_firecrawl_credit_buckets WHERE workspace_id IS NULL AND month=DATE '0001-01-01'");
-  assert.deepEqual(totals, { credits: 1, detached_credits: 1 });
-  await assert.rejects(service({ ...policy, limits: { ...policy.limits, providerCredits: 2 } })
+  assert.deepEqual(totals, { credits: 2, detached_credits: 2 });
+  assert.deepEqual(await settlement.listDetached(operator), [{ provider_id: "fc-def", detached_credits: 2 }]);
+  await assert.rejects(settlement.bookDetached(operator, "fc-def", 1), { code: "conflict" });
+  await assert.rejects(service({ ...policy, limits: { ...policy.limits, providerCredits: 3 } })
     .submit(workspace, "count-detached", crawlOne), { code: "budget" });
-  await settlement.bookDetached(operator, "fc-def", 1);
+  await settlement.bookDetached(operator, "fc-def", 2);
+  assert.deepEqual(await settlement.listDetached(operator), []);
   const logs = await db.query("SELECT before_snapshot,after_snapshot FROM audit_logs WHERE action IN ('firecrawl.read.settled','firecrawl.detached.booked')");
   assert.equal(logs.length, 3);
   assert.doesNotMatch(JSON.stringify(logs), /public\.example|operator-erased|synthetic-b/);
+});
+
+function controlledDatabaseClock(t: TestContext, database: AppDatabase, time: () => string) {
+  const query = database.queryOne.bind(database);
+  return t.mock.method(database, "queryOne", async (sql: string, params?: unknown[]) => {
+    if (sql === "SELECT clock_timestamp() AS database_time") return { database_time: time() };
+    return query(sql, params);
+  });
+}
+
+test("bounded refusal body keeps jobs and waives only documented preflight or document-free scrape timeouts", async (t) => {
+  const cases = [
+    [400, "Bad Request", undefined, undefined, "waived"],
+    [401, "Unauthorized: Invalid token", undefined, undefined, "waived"],
+    [402, "Payment Required: Insufficient credits", undefined, undefined, "waived"],
+    [403, "Unsupported URL", "UNSUPPORTED_SITE", undefined, "waived"],
+    [429, "Request rate limit exceeded", undefined, undefined, "waived"],
+    [400, "Bad Request", undefined, "job-400", null],
+    [402, "Payment Required", undefined, "job-402", null],
+    [403, "Forbidden", undefined, "job-403", null],
+    [403, "Unclassified", undefined, undefined, null],
+    [408, "Request timed out", "SCRAPE_TIMEOUT", undefined, "estimated"],
+    [408, "Request timed out", "SCRAPE_TIMEOUT", "job-408", null],
+    [502, "Unclear", undefined, "job-502", null],
+  ] as const;
+  let active = cases[0] as typeof cases[number];
+  const calls = await fake(t, (_call, res) => {
+    const [status, error, code, jobId] = active;
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ success: false, error, code, jobId }));
+  });
+  const instance = service({ ...policy, limits: { ...policy.limits, concurrency: 10 } });
+  for (const [index, item] of cases.entries()) {
+    active = item;
+    const job = await instance.submit(workspace, `refusal-${index}`, scrape);
+    await work(instance);
+    const result = await instance.get(workspace, job.id, scrape);
+    assert.equal(result?.providerReference, item[3] ?? null);
+    assert.equal(result?.costBasis, item[4]);
+    assert.equal(result?.credits, item[4] ? 0 : null);
+    assert.equal(result?.state, item[4] ? "failed" : "unknown");
+  }
+  assert.deepEqual(calls.map(({ method }) => method), Array(cases.length).fill("POST"));
+});
+
+test("provider-reported crawl errors or robots exclusions block a complete cache entry", async (t) => {
+  let robots = false;
+  const calls = await fake(t, ({ method, path }, res) => {
+    if (method === "POST") return reply(res, { success: true, id: "synthetic-incomplete" });
+    if (path.endsWith("/errors")) return reply(res, {
+      errors: robots ? [] : [{ url: `${SOURCE}/could-not-read` }],
+      robotsBlocked: robots ? [`${SOURCE}/robot-denial`] : [],
+    });
+    reply(res, { status: "completed", total: 1, completed: 1, creditsUsed: 1, data: [page()] });
+  });
+  const instance = service();
+  for (const mode of ["failed-page", "robots-denial"]) {
+    const run = await instance.submit(workspace, mode, crawlOne);
+    assert.equal(run.cacheHit, false);
+    await work(instance);
+    clock += 300;
+    await work(instance);
+    const result = await instance.get(workspace, run.id);
+    assert.equal(result?.state, "partial");
+    assert.equal(result.evidence.length, 1);
+    robots = true;
+  }
+  assert.equal(calls.filter(({ path }) => path.endsWith("/errors")).length, 2);
+});
+
+test("numeric text evidence has whole-number boundaries and understands the Unicode minus sign", () => {
+  const text = { operation: "extract", url: SOURCE, schemaRevision: "text-v1", fields: { value: "string" } } as const;
+  const number = { ...text, fields: { value: "number" } } as const;
+  for (const [token, content] of [["200", "1,200.50"], ["12", "12.30"], ["50", "12.50"],
+    ["12", "-12"], ["12", "−12"], ["50 units", "12.50 units"], ["lot 12", "lot 12.50"]]) {
+    assert.throws(() => readEvidence(text, policy, { ...page(SOURCE, content), json: { value: token } }, instant()), { code: "schema" });
+  }
+  assert.throws(() => readEvidence(number, policy, { ...page(SOURCE, "cost −12"), json: { value: 12 } }, instant()), { code: "schema" });
+  assert.deepEqual(readEvidence(number, policy, { ...page(SOURCE, "cost −12"), json: { value: -12 } }, instant()).data, { value: -12 });
+});
+
+async function peerDatabase(t: TestContext) {
+  const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  t.after(() => peer.close());
+  await peer.query("SELECT 1");
+  return peer;
+}
+
+test("a paid completion can book while another submission holds the provider lock", async (t) => {
+  const peer = await peerDatabase(t);
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const reader = service();
+  const first = await reader.submit(workspace, "lock-first", scrape);
+  const query = peer.queryOne.bind(peer);
+  let locked!: () => void;
+  let release!: () => void;
+  const providerLocked = new Promise<void>((resolve) => { locked = resolve; });
+  const mayContinue = new Promise<void>((resolve) => { release = resolve; });
+  t.mock.method(peer, "queryOne", async (sql: string, params?: unknown[]) => {
+    const value = await query(sql, params);
+    if (sql.includes("FROM neo_provider_definitions WHERE id =") && sql.includes("FOR ")) {
+      locked();
+      await mayContinue;
+    }
+    return value;
+  });
+  const second = service(policy, { database: peer }).submit({ ...workspace, taskId: "lock-peer" }, "lock-second", scrape);
+  await providerLocked;
+  const completed = work(reader);
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const worked = await Promise.race([completed, new Promise<undefined>((resolve) => { timeout = setTimeout(() => resolve(undefined), 2500); })]);
+    assert.equal(worked?.outbox?.status, "completed");
+    assert.equal((await reader.get(workspace, first.id))?.state, "complete");
+  } finally {
+    clearTimeout(timeout);
+    release();
+    await Promise.all([second, completed]);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test("a deadlock and a severed PostgreSQL connection retry only the result save", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const peer = await peerDatabase(t);
+  const instance = service();
+  const job = await instance.submit(workspace, "recover-paid-save", scrape);
+  const execute = db.execute.bind(db);
+  let attempts = 0;
+  t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SET state=$1,reason=$2,used_credits=$3")) {
+      attempts++;
+      if (attempts === 1) throw Object.assign(new Error("Synthetic deadlock"), { code: "40P01" });
+      if (attempts === 2) {
+        const backend = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid;
+        const response = await peer.queryOne("SELECT pg_terminate_backend($1) AS terminated", [backend]);
+        assert.equal(response?.terminated, true);
+      }
+    }
+    return execute(sql, params);
+  });
+  assert.equal((await work(instance)).outbox?.status, "completed");
+  assert.equal((await instance.get(workspace, job.id))?.state, "complete");
+  assert.equal(attempts, 3);
+  assert.deepEqual(calls.map(({ method }) => method), ["POST"]);
+});
+
+test("six concurrent lanes preserve every paid Firecrawl result", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const peers = await Promise.all(Array.from({ length: 6 }, () => peerDatabase(t)));
+  const settings = { ...policy, limits: { ...policy.limits, concurrency: 10,
+    operationCredits: { ...policy.limits.operationCredits, scrape: 200 } } };
+  const reads = 72;
+  await Promise.all(peers.map(async (peer, index) => {
+    const instance = service(settings, { database: peer });
+    for (let i = 0; i < reads / peers.length; i++) {
+      await instance.submit({ ...workspace, taskId: `lane-${index}-${i}` }, "acquire", scrape);
+      await work(instance, peer);
+    }
+  }));
+  const result = await db.queryOne<{ saved: number }>("SELECT count(*)::int AS saved FROM neo_firecrawl_reads WHERE state='complete'");
+  const posts = calls.filter(({ method }) => method === "POST").length;
+  const lost = posts - (result?.saved ?? 0);
+  assert.equal(result?.saved, reads);
+  assert.equal(posts, reads);
+  assert.equal(lost, 0);
+  console.log(`Concurrent Firecrawl: ${reads} reads, ${posts} POSTs, ${lost} lost paid results.`);
+});
+
+test("expiry, prune and disabled consumption retry brief storage faults and an early prune is deferred", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const read = service();
+  const disabled = await read.submit(workspace, "disabled-retry", scrape);
+  const execute = db.execute.bind(db);
+  let fault: string | undefined = "SET state=$1,reason=$2,used_credits=$3";
+  t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+    if (fault && sql.includes(fault)) {
+      fault = undefined;
+      throw new Error("Synthetic storage interruption.");
+    }
+    return execute(sql, params);
+  });
+  const retry = async (instance?: ReturnType<typeof service>) => {
+    const attempt = (await work(instance)).outbox;
+    assert.equal(attempt?.status, "retry");
+    clock = Date.parse(attempt.nextAttemptAt) + 1;
+    assert.equal((await work(instance)).outbox?.status, "completed");
+  };
+  await retry();
+  assert.equal((await db.queryOne("SELECT state FROM neo_firecrawl_reads WHERE id=$1", [disabled.id]))?.state, "failed");
+  assert.equal(calls.length, 0);
+
+  const expiring = await read.submit(workspace, "expiry-retry", scrape);
+  await work(read);
+  await execute("UPDATE neo_firecrawl_reads SET expires_at=clock_timestamp()-interval '1 second' WHERE id IN ($1,$2)", [expiring.id, disabled.id]);
+  clock += 16 * 60_000;
+  await work();
+  fault = "SET request_json=NULL, result_json=NULL, cursor=NULL";
+  await retry();
+  assert.equal((await db.queryOne("SELECT result_json FROM neo_firecrawl_reads WHERE id=$1", [expiring.id]))?.result_json, null);
+  clock += 40 * 24 * 60 * 60_000;
+  const early = (await work()).outbox;
+  assert.equal(early?.commandType, "neo_firecrawl_prune");
+  assert.equal(early.status, "pending");
+  assert.ok(await db.queryOne("SELECT id FROM neo_firecrawl_reads WHERE id=$1", [expiring.id]));
+
+  await execute("UPDATE neo_firecrawl_reads SET booked_at=clock_timestamp()-interval '31 days' WHERE id IN ($1,$2)", [expiring.id, disabled.id]);
+  fault = "DELETE FROM neo_firecrawl_reads WHERE id=$1";
+  await retry();
+  await work();
+  assert.equal(await db.queryOne("SELECT id FROM neo_firecrawl_reads WHERE id=$1", [expiring.id]), undefined);
+});
+
+test("month comes from the database after the provider lock, despite an app clock in a different month", async (t) => {
+  const fakeClock = controlledDatabaseClock(t, db, () => "2027-02-01T00:00:01.000Z");
+  await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  clock = Date.UTC(2027, 0, 31, 23, 59, 0);
+  const instance = service({ ...policy, limits: { ...policy.limits, taskCredits: 1 } });
+  const job = await instance.submit(workspace, "database-month", scrape);
+  const statements = fakeClock.mock.calls.map((call) => String(call.arguments[0]));
+  const providerLock = statements.findIndex((statement) => statement.includes("neo_provider_definitions"));
+  assert.ok(providerLock >= 0 && statements.indexOf("SELECT clock_timestamp() AS database_time") > providerLock);
+  await work(instance);
+  assert.equal((await instance.get(workspace, job.id))?.credits, 1);
+  assert.equal((await db.queryOne(`SELECT credits::int FROM neo_firecrawl_credit_buckets
+    WHERE workspace_id IS NULL AND month=DATE '2027-02-01'`))?.credits, 1);
+  await assert.rejects(instance.submit(workspace, "same-db-month", { ...scrape, url: `${SOURCE}/next` }), { code: "budget" });
+});
+
+test("blocked pages are free, unpriced routed pages hold and search reserves by blocks of ten", async (t) => {
+  let status: number | "routed" = 401;
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: { ...page(), metadata: {
+    ...page().metadata, statusCode: status === "routed" ? 200 : status,
+    ...(status === "routed" ? { provider: { id: "third_party", creditsCost: 12 } } : {}),
+  } } }));
+  const instance = service();
+  for (status of [401, 403, 429, "routed"] as const) {
+    const job = await instance.submit(workspace, `page-${status}`, scrape);
+    await work(instance);
+    const result = await instance.get(workspace, job.id, scrape);
+    assert.equal(result?.credits, status === "routed" ? null : 0);
+    assert.equal(result?.costBasis, status === "routed" ? null : "estimated");
+    assert.deepEqual(result?.evidence, []);
+  }
+  const search = service({ ...policy, limits: { ...policy.limits, results: 11, taskCredits: 2 } });
+  await assert.rejects(search.submit({ ...workspace, taskId: "search-price" }, "too-many-search-results",
+    { operation: "search", query: "synthetic", limit: 11 }), { code: "budget" });
+  assert.equal(calls.length, 4);
+});
+
+test("participant and task cache boundaries are independent of workspace, and blocked owners cannot submit", async (t) => {
+  const calls = await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
+  const participant = await createUser(db, { phoneNumber: "+2348050000641" });
+  const other = await createUser(db, { phoneNumber: "+2348050000642" });
+  const read = service(policy, { participantUserId: participant.id });
+  const original = await read.submit(workspace, "original-participant", scrape);
+  await work(read);
+  assert.equal((await read.get(workspace, original.id))?.state, "complete");
+  assert.equal((await service(policy, { participantUserId: other.id }).submit(workspace, "new-participant", scrape)).cacheHit, false);
+  assert.equal((await read.submit({ ...workspace, taskId: "another-task" }, "new-task", scrape)).cacheHit, false);
+
+  await db.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [participant.id]);
+  await assert.rejects(read.submit(workspace, "erased-user", scrape), { code: "denied" });
+  await db.execute("UPDATE neo_workspaces SET status='archived',archived_at=now() WHERE id=$1", [workspace.workspaceId]);
+  try {
+    await assert.rejects(service().submit(workspace, "archived-workspace", scrape), { code: "denied" });
+  } finally {
+    await db.execute("UPDATE neo_workspaces SET status='active',archived_at=NULL WHERE id=$1", [workspace.workspaceId]);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test("erasure stops an in-flight acquisition, user deletion clears source data, and late saves cannot undo recovery", async (t) => {
+  const peer = await peerDatabase(t);
+  let release!: () => void;
+  let started!: () => void;
+  let pending: Promise<void>;
+  const reset = () => {
+    pending = new Promise<void>((resolve) => { release = resolve; });
+    return new Promise<void>((resolve) => { started = resolve; });
+  };
+  const calls = await fake(t, (_call, res) => {
+    started();
+    void pending.then(() => reply(res, { success: true, data: page() }));
+  });
+  const participant = await createUser(db, { phoneNumber: "+2348050000643" });
+  const reader = service(policy, { participantUserId: participant.id });
+  const job = await reader.submit(workspace, "in-flight-erase", scrape);
+  const began = reset();
+  const run = work(reader);
+  await began;
+  try {
+    await peer.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [participant.id]);
+    assert.equal((await peer.queryOne("SELECT state FROM neo_firecrawl_reads WHERE id=$1", [job.id]))?.state, "unknown");
+  } finally {
+    release();
+    await run;
+  }
+  const erased = await db.queryOne("SELECT participant_user_id,source_addresses,request_json,result_json,used_credits FROM neo_firecrawl_reads WHERE id=$1", [job.id]);
+  assert.deepEqual(erased, { participant_user_id: null, source_addresses: null, request_json: null, result_json: null, used_credits: null });
+
+  const another = await createUser(db, { phoneNumber: "+2348050000644" });
+  const queued = await service(policy, { participantUserId: another.id }).submit(workspace, "delete-queued-user", scrape);
+  await db.execute("DELETE FROM users WHERE id=$1", [another.id]);
+  assert.deepEqual(await db.queryOne("SELECT source_addresses,state,used_credits FROM neo_firecrawl_reads WHERE id=$1", [queued.id]),
+    { source_addresses: null, state: "failed", used_credits: 0 });
+  await work();
+
+  const otherJob = await service().submit(workspace, "late-recovery", scrape);
+  const second = reset();
+  const late = work(service());
+  await second;
+  try {
+    await peer.execute("UPDATE neo_firecrawl_reads SET state='unknown',reason='timeout' WHERE id=$1", [otherJob.id]);
+  } finally {
+    release();
+    await late;
+  }
+  assert.deepEqual(await db.queryOne("SELECT state,result_json,used_credits FROM neo_firecrawl_reads WHERE id=$1", [otherJob.id]),
+    { state: "unknown", result_json: null, used_credits: null });
+  assert.equal(calls.length, 2);
+});
+
+test("operator role, row lock, overage confirmation, audit and correction protect booked credits", async (t) => {
+  await fake(t, (_call, res) => res.writeHead(502).end(JSON.stringify({ success: false, error: "Synthetic failure" })));
+  const user = await createUser(db, { phoneNumber: "+2348050000645", roles: ["super_admin"] });
+  const staff = await createUser(db, { phoneNumber: "+2348050000646", roles: ["support_admin"] });
+  const secret = "synthetic-firecrawl-operator-confirmation";
+  const session = async (phone: string) => {
+    const verified = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phone)).token);
+    return { cookie: adminSessionCookie(verified, secret).split(";")[0], secret };
+  };
+  const operator = await session(user.phoneNumber);
+  const support = await session(staff.phoneNumber);
+  const job = await service().submit(workspace, "correct-settlement", scrape);
+  await work(service());
+  const settlement = createFirecrawlSettlement(db);
+  await assert.rejects(settlement.settle(support, job.id, { used: false }), { code: "denied" });
+  await assert.rejects(settlement.list(support), { code: "denied" });
+  assert.deepEqual((await settlement.list(operator)).map(({ id }) => id), [job.id]);
+  assert.deepEqual((await settlement.inspect(operator, job.id))?.source_addresses, [SOURCE]);
+  await assert.rejects(settlement.settle(operator, job.id, { used: true, credits: 4 }), { code: "cost" });
+
+  const peer = await peerDatabase(t);
+  let release!: () => void;
+  let locked!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const ready = new Promise<void>((resolve) => { locked = resolve; });
+  const blocker = peer.transaction(async (tx) => {
+    await tx.queryOne("SELECT id FROM neo_firecrawl_reads WHERE id=$1 FOR UPDATE", [job.id]);
+    locked();
+    await hold;
+  });
+  const execute = db.execute.bind(db);
+  const query = db.queryOne.bind(db);
+  let selecting!: () => void;
+  const acquisitionRead = new Promise<void>((resolve) => { selecting = resolve; });
+  t.mock.method(db, "queryOne", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("state='unknown' AND used_credits IS NULL") && params?.[0] === job.id) selecting();
+    return query(sql, params);
+  });
+  let attempted = false;
+  t.mock.method(db, "execute", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SET state=$1,reason=$2,used_credits=$3")) attempted = true;
+    return execute(sql, params);
+  });
+  await ready;
+  const booked = settlement.settle(operator, job.id, { used: true, credits: 4, confirmOverageCredits: 4 });
+  try {
+    await acquisitionRead;
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    assert.equal(attempted, false, "settlement must lock the acquisition before attempting the write");
+  } finally {
+    release();
+    await blocker;
+  }
+  assert.deepEqual(await booked, { credits: 4, basis: "operator" });
+  assert.equal((await settlement.list(operator)).length, 0);
+  const providerTotal = async () => (await db.queryOne(`SELECT sum(credits)::int AS credits FROM neo_firecrawl_credit_buckets
+    WHERE workspace_id IS NULL AND month<>DATE '0001-01-01'`))?.credits;
+  assert.equal(await providerTotal(), 4);
+  await assert.rejects(settlement.correct(operator, job.id, { expectedVersion: 0, credits: 3 }), { code: "cost" });
+  assert.deepEqual(await settlement.correct(operator, job.id, { expectedVersion: 0, credits: 1 }), { credits: 1, version: 1 });
+  await assert.rejects(settlement.correct(operator, job.id, { expectedVersion: 0, credits: 0 }), { code: "conflict" });
+  assert.equal(await providerTotal(), 1);
+  const logs = await db.query("SELECT action,before_snapshot,after_snapshot FROM audit_logs WHERE entity_id=$1 ORDER BY created_at", [job.id]);
+  assert.deepEqual(logs.map(({ action }) => action), ["firecrawl.read.inspected", "firecrawl.read.settled", "firecrawl.read.corrected"]);
+  assert.doesNotMatch(JSON.stringify(logs), /public\.example/);
 });

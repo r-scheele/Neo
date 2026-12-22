@@ -96,7 +96,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     nonSensitiveFields: ["id", "workspace_id", "task_id", "request_id", "provider_id", "revision_id",
       "policy_digest", "request_digest", "operation", "state", "reason", "reserved_credits", "used_credits",
       "reserved_pages", "provider_job_id", "cached_read_id", "polls", "received_results", "crawl_errors_checked",
-      "fetched_at", "deadline", "expires_at", "submitted_at", "booked_at", "cost_basis", "source_erased"],
+      "fetched_at", "deadline", "expires_at", "submitted_at", "booked_at", "cost_basis", "source_erased", "settlement_version"],
     retention: { kind: "while_active", note: "Public evidence expires in 15 minutes, settled rows in 30 days. Unresolved records keep the minimum needed to reconcile a held charge." },
     deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion cascades. The users erasure trigger clears participant ownership, source addresses, requests, results and cursors. Unknown erased rows settle only at the full held amount." },
     legalHold: "not_applicable",

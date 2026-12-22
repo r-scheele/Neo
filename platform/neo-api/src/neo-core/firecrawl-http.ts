@@ -25,8 +25,8 @@ export type ReadPolicy = {
 type ReadFault = "policy" | "budget" | "busy" | "disabled" | "conflict" | "denied" | "retry_after"
   | "transport" | "timeout" | "bytes" | "redirect" | "malformed" | "schema" | "cost" | "poll_limit";
 export class ReadError extends Error {
-  constructor(readonly code: ReadFault, readonly notSent = false, readonly retryMs = 0, readonly status?: number,
-    readonly refusedBeforeWork = false) {
+  constructor(readonly code: ReadFault, readonly notSent = false, readonly retryMs = 0,
+    readonly refusal?: { status: number; empty: boolean; preflight: boolean; jobId?: string }) {
     super(`Public read failed (${code}).`);
   }
 }
@@ -197,19 +197,25 @@ export function firecrawlTransport(origin: string, credential?: string) {
         });
         if (!response.ok) {
           const retry = response.headers.get("retry-after");
-          if (response.status === 403) {
-            const error = await response.json().catch(() => null) as { code?: string; error?: string } | null;
-            const refused = error?.error === "Forbidden" || ["UNSUPPORTED_SITE", "THIRD_PARTY_DATA_NOT_ENABLED",
-              "THIRD_PARTY_DATA_ENRICHMENT_NOT_ENABLED", "THIRD_PARTY_DATA_TERMS_REQUIRED"].includes(error?.code ?? "");
-            throw new ReadError("denied", false, 0, 403, refused);
+          let details: Record<string, unknown> | undefined;
+          try {
+            details = object(await response.json());
+          } catch (error) {
+            if (error instanceof GuardedHttpsError) throw error;
           }
-          await response.body?.cancel();
+          const status = response.status;
+          const empty = Boolean(details && details.success !== true && typeof details.error === "string"
+            && !Object.hasOwn(details, "jobId") && !Object.hasOwn(details, "chargeId") && !Object.hasOwn(details, "data"));
+          const preflight = empty && ([400, 401, 402, 429].includes(status) ||
+            (status === 403 && (details?.error === "Forbidden" || ["UNSUPPORTED_SITE", "THIRD_PARTY_DATA_NOT_ENABLED",
+              "THIRD_PARTY_DATA_ENRICHMENT_NOT_ENABLED", "THIRD_PARTY_DATA_TERMS_REQUIRED"].includes(String(details?.code)))));
+          const refusal = { status, empty, preflight, jobId: validReference(details?.jobId) ? details.jobId : undefined };
           if (response.status === 429) {
             const millis = retry && /^\d+$/.test(retry) ? Number(retry) * 1_000 : Date.parse(retry ?? "") - Date.now();
-            throw new ReadError("retry_after", false, Number.isFinite(millis) ? Math.max(250, millis) : 1_000, 429);
+            throw new ReadError("retry_after", false, Number.isFinite(millis) ? Math.max(250, millis) : 1_000, refusal);
           }
-          if ([400, 401, 402, 451].includes(response.status)) throw new ReadError("denied", false, 0, response.status);
-          throw new ReadError("transport", false, 0, response.status);
+          if ([400, 401, 402, 403, 451].includes(status)) throw new ReadError("denied", false, 0, refusal);
+          throw new ReadError(status === 408 ? "timeout" : "transport", false, 0, refusal);
         }
         const raw = await response.text();
         try {
@@ -231,12 +237,19 @@ export function firecrawlTransport(origin: string, credential?: string) {
 }
 
 function evidenced(markdown: string, value: unknown): boolean {
+  const numericStart = "(?<![\\p{L}\\p{N}_.+−-]|\\d[,\\u00a0\\u202f])";
+  const numericEnd = "(?![\\p{L}\\p{N}_]|[.,+−-]\\d)";
   if (typeof value === "number") {
-    return [...markdown.matchAll(/(?<![\p{L}\p{N}_.+-]|\d[,\u00a0\u202f])[-+]?(?:(?:\d{1,3}(?:[,\u00a0\u202f]\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?![\p{L}\p{N}_]|[.,+-]\d)/gu)]
-      .some(([token]) => Number(token.replace(/[,\u00a0\u202f]/g, "")) === value);
+    const numericToken = /[-+−]?(?:(?:\d{1,3}(?:[,\u00a0\u202f]\d{3})+|\d+)(?:\.\d+)?|\.\d+)/u;
+    return [...markdown.matchAll(new RegExp(numericStart + numericToken.source + numericEnd, "gu"))]
+      .some(([token]) => Number(token.replace(/[,\u00a0\u202f]/g, "").replace("−", "-")) === value);
   }
-  return typeof value === "string" && Boolean(value.trim()) &&
-    new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(value)}(?![\\p{L}\\p{N}_])`, "u").test(markdown);
+  if (typeof value !== "string" || !value.trim()) return false;
+  const startsNumber = /^(?:[-+−]?\d|[-+−]?\.\d)/.test(value);
+  const endsNumber = /\d$/.test(value);
+  const start = startsNumber ? numericStart : "(?<![\\p{L}\\p{N}_])";
+  const end = endsNumber ? numericEnd : "(?![\\p{L}\\p{N}_])";
+  return new RegExp(start + escapeRegex(value) + end, "u").test(markdown);
 }
 
 export type ReadEvidence = {
