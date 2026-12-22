@@ -119,3 +119,243 @@ profile memory. Existing issues updated/reused by mapping: #95, #98, #112, #145,
 #166, #171.
 
 No new external dependency was introduced by this research.
+
+## Delta: 2026-12-22
+
+This section extends the research above for the work now being built: durable tasks,
+the provider registry, MCP, web reads and document handling. The earlier conclusion
+still holds: keep Neo's PostgreSQL queue, confirmations and typed tools.
+
+**Nothing below has been adopted. No code was copied and no dependency was added.**
+Commits, licences and attribution duties for every project are in the
+[adoption register](OPEN-SOURCE-ADOPTION-REGISTER.md).
+
+### How this was checked
+
+- Third-party source was read at pinned commits. Nothing from it was installed, built or run.
+- Licences were read from each repository's own licence files.
+- Neo references are to `programme/neo-core` at `6f107a58`.
+- "None found" means not in the files cited, not that a whole codebase was searched.
+- Hosted terms, ClamAV memory figures and Survey Creator licensing came from vendor
+  pages on 2026-12-22. They are not legal advice.
+- No runtime memory, speed or accuracy was measured.
+
+### Decisions at a glance
+
+| Area | Decision |
+|---|---|
+| Durable tasks and schedules (#496, #497, #522) | Keep Neo's inbox/outbox; add no scheduler. Adapt ideas from pg-boss and DBOS |
+| Outbound requests (#278, #500) | Build one shared guard first; port the one in the MCP TypeScript SDK |
+| MCP client (#278) | Adopt the official client, pinned, with redirects and automatic retries off |
+| Provider manifest (#500) | Write Neo's own; take ideas from Activepieces and no code from Nango |
+| OpenAPI import (#536) | Adopt `@seriousme/openapi-schema-validator`, given parsed objects only |
+| Mapping (#537) | Write a small closed set of operations; add no expression language |
+| Public web reads (#632, #693) | Use the MIT Firecrawl SDK behind an adapter; do not self-host the AGPL server |
+| Browser execution (#171) | Playwright, isolated from the API. Avoid Skyvern; do not adopt Browser Use or Steel now |
+| Malware scanning (#643, #512) | ClamAV daemon as a separate service, if about 4 GiB of memory is available |
+| OCR and extraction (#642) | Tesseract as the local baseline; add nothing heavier until fixtures show a need |
+
+### Problems found in Neo
+
+These came up while comparing code. None is fixed here.
+
+1. **Remote product images in buyer checkout Flows cannot load on Node 24.**
+   `whatsapp/neo-commerce/src/buyer-checkout-flow-image.ts:50` supplies a `lookup`
+   hook that always returns one address. Node 24 calls the hook with `all: true` and
+   expects an array. The same callback shape failed on Node 24.16.0 with
+   `ERR_INVALID_IP_ADDRESS`; a hook honouring `options.all` connected. Lines 24-26
+   catch the error and return the placeholder. This was reproduced with the callback
+   alone, not with the whole function over HTTPS.
+2. **The same file's private-address check allows what it does not recognise**
+   (101-113), including NAT64, carrier NAT, multicast and most of `fe80::/10`. A host
+   allowlist (42) limits the exposure. Do not reuse this check for #278 or #500.
+3. **A new outbox command type is not protected by its lease unless it is added in two
+   places** in `platform/neo-api/src/shared/durable-queue.ts`: `usesFencedOutboxClaim`
+   (623-626) and the claim SQL (282-283). Otherwise a stale worker can settle a newer
+   worker's claim, which breaks #522.
+4. **A dead-lettered command blocks later commands on the same aggregate**
+   (`durable-queue.ts:268-276`). Choose the task aggregate deliberately and test it.
+
+### 1. Durable tasks and schedules
+
+| Project | Take | Leave |
+|---|---|---|
+| pg-boss | Move the schedule cursor and create the job in one compare-and-set (`src/plans.ts:3796-3906`); settle only while the claim's attempt number still matches (`3318-3348`) | The library: it duplicates Neo's queue |
+| DBOS | Check the ownership token inside the write that records a step (`src/system_database.ts:6981-7003`); store the step name and stop if it differs on resume (`src/error.ts:115-126`) | The runtime and its own schema |
+| Graphile Worker | Edit a job only while it is unlocked (`sql/000020.sql:167-189`) | UTC-only cron; completion without an owner check |
+| Hatchet | Rank work per tenant before `LIMIT` so one tenant cannot fill the queue (`pkg/repository/sqlcv1/concurrency.sql:601`) | The service; its cron sends have no repeat-safe key |
+| Trigger.dev | Nothing | Its schedule engine needs Redis |
+
+Rules for Neo:
+
+- Make `(schedule, revision, due time)` unique. Write the occurrence and its outbox row
+  in one transaction. Check the revision again when the wake is dispatched.
+- Check the lease owner and the task revision in the same statement or transaction as
+  the write. This protects the database only: record an effect intent before any
+  provider call and reconcile unknown results.
+- After downtime, send one wake for the latest missed time and report how many were
+  missed. Never replay them all.
+- When clocks go forward past a scheduled time, fire at the first valid moment after
+  it. When a time happens twice, fire once, at the earlier one. The projects disagree
+  here, so record this product choice in the #497 specification.
+- Compute the next run from the stored wall-clock rule, never by adding 24 hours.
+
+### 2. Provider registry, MCP and OpenAPI
+
+**Outbound guard.** The MCP client contains no private-address check that we found, and
+it can fetch a URL named by the remote server (`packages/client/src/client/auth.ts:1596,
+1660-1672`). The same repository's server package has a good guard
+(`packages/server/src/ext/events/specialAddresses.ts:61-105`, `node.ts:66-157`). It
+resolves all addresses, refuses if any is special, pins the connection and caps size and
+time. Composio's guard also blocks 6to4, Teredo and Azure's `168.63.129.16`
+(`ts/packages/core/src/utils/ssrfGuard.node.ts:163-293`). Neo should allow HTTPS to
+exact approved hosts only and follow no redirects.
+
+**MCP client.** Version 2.6.0 brings eight direct dependencies. Neo must:
+
+- pass its guarded `fetch` for both transport and OAuth;
+- set `requestInit.redirect` to `"error"`, because same-origin redirects are followed by default;
+- turn off re-authorise-and-resend for consequential calls. After a 401 the client can
+  send the same message again (`streamableHttp.ts:1080-1104`);
+- set stream reconnects to zero for those calls (default two, `streamableHttp.ts:52-57`);
+- always store the credential issuer and refuse plain-HTTP token endpoints in production;
+- treat tool annotations as untrusted, and disable a tool whose definition changes until reviewed;
+- never import the `stdio` entry point.
+
+**Manifest.** Activepieces classes each action as `READ`, `SEARCH`, `WRITE` or
+`DESTRUCTIVE`, and an unclassified action is not treated as read-only
+(`packages/pieces/framework/src/lib/piece-metadata.ts:61-67`). Neo should go further and
+refuse to publish it. Nango shows what a declarative manifest can grow into: script
+hooks, a switch to allow unverified HTTPS, and `${...}` inside hosts
+(`packages/types/lib/providers/provider.ts:93-110`). Neo's manifest should hold literal
+hosts, credential references and immutable revisions, and no scripts, templates or
+expressions.
+
+**Credentials.** Open them only inside the guarded sender. Use authenticated encryption
+bound to tenant and connection. Activepieces uses AES-256-CBC with no integrity check
+(`packages/server/api/src/app/helper/encryption.ts:14`); do not copy that.
+
+**OpenAPI.** `@seriousme/openapi-schema-validator` supports 3.0, 3.1 and 3.2
+(`index.js:18`) and resolves only references inside the document. Give it a copy of a
+parsed object, never a string: it treats a one-line string as a file path and reads that
+file (`index.js:90-101`). `swagger-parser` lacks 3.2 and fetches external references by
+default. `@scalar/openapi-validator` is the fallback; it is pre-1.0.
+
+**Mapping.** Allow only select, rename, safe cast, date, money, default and one bounded
+list. Use JSON Pointer, not JSONPath or JSONata. Refuse `__proto__` and similar keys,
+hold money as integer minor units, and validate the result against its schema.
+
+### 3. Web reads and browser execution
+
+**Firecrawl (#632, #693).** The server is AGPL-3.0. The JavaScript SDK is MIT
+(`apps/js-sdk/firecrawl/LICENSE`).
+
+- Self-hosting is a poor fit. The sample stack caps the API at 8 GB and the browser
+  service at 4 GB, beside Redis, RabbitMQ, PostgreSQL and FoundationDB
+  (`docker-compose.yaml`). Changing it and offering it over a network also brings
+  source-sharing duties.
+- For the hosted service, the SDK licence is not permission to use the service. The
+  terms dated 2026-10-07 prohibit commercial use "except as expressly authorized"
+  (5.d.1) and grant a broad licence over content posted to the service (8.d).
+  **#694 should obtain written confirmation covering Neo's commercial use before any
+  live call.** Send no customer data.
+- Set `maxRetries: 1`. The SDK defaults to three attempts and resends a POST after a 502
+  (`src/v2/utils/httpClient.ts:46, 91-137`), which could create a second paid job. Only
+  batch scraping was seen to accept an idempotency key.
+- Set `maxAge` and `storeInCache` explicitly and store the observation time, so an old
+  cached price is never shown as current. Vendor documentation says zero data retention
+  is an Enterprise option.
+- Never set `skipTlsVerification` or a stealth proxy, and do not use a fallback to get
+  round a site that refused access.
+
+A small direct HTTP adapter through Neo's own guard is a reasonable alternative to the
+SDK. The SDK adds `axios`, `zod`, `zod-to-json-schema` and a nested `firecrawl` package.
+
+**Browser execution (#171).** Neo has a fixture-only runtime
+(`platform/neo-api/src/neo-core/browser-runtime.ts`) and already uses Playwright in tests.
+
+| Project | Finding | Decision |
+|---|---|---|
+| Playwright | Apache-2.0. Its Docker image runs as root by default with Chromium's sandbox off, and is "not recommended" for untrusted sites (`docs/src/docker.md:15, 38`). A separate user and seccomp profile are advised (62-80) | Preferred driver |
+| Browser Use | MIT, Python 3.11 or later. The model writes and runs Python. Its README calls domain rules "a guard for an aligned model, not a sandbox" (line 280) | Avoid as runtime |
+| Steel | Apache-2.0. Its API has no authentication and can navigate anywhere (`SECURITY.md`) | Avoid for now; possible later as an isolated worker |
+| Skyvern | AGPL-3.0, Python, telemetry on by default (`README.md:588-590`) | Avoid |
+| Stagehand | Assessed on 2026-12-15 | Still conditional; not re-read |
+
+Run the browser outside the API process, as a non-root user with the sandbox on. Give it
+no database access or provider secrets. Enforce allowed hosts **at the network**, because
+page scripts, frames and images also make requests. Keep submission behind Neo's
+confirmation, and never replay a submit automatically.
+
+### 4. Document scanning and extraction
+
+**ClamAV (#643, #512).** It is GPL-2.0, with several bundled components under other
+licences. Run the unmodified daemon as a separate service and talk to it over a socket;
+do not link `libclamav` into Neo. Have the arrangement reviewed if Neo ever distributes it.
+
+- **Memory decides this.** ClamAV's documentation gives 3 GiB as a minimum and 4 GiB as
+  preferred: about 1.2 GiB for the engine and briefly twice that during the daily reload.
+  Turning off `ConcurrentDatabaseReload` lowers the peak but blocks scans while it reloads.
+- **Do not point `NEO_DOCUMENT_SCANNER_PATH` at `clamscan`.** Neo starts a new process
+  per file with a 10-second limit (`platform/neo-api/src/entry/dev-server.ts:1041-1055`),
+  and `clamscan` loads its whole database each time. Use a tiny client that streams to
+  the daemon with `INSTREAM` and prints `accepted` or `rejected`.
+- **The defaults can call an unscanned file clean.** `AlertExceedsMax` and
+  `AlertEncrypted` are both off (`etc/clamd.conf.sample:393-396, 751-755`). Turn both on,
+  so oversized and encrypted files are not accepted.
+- Neo accepts files up to 50 MB. Keep the daemon's stream limit above that.
+- Any error, timeout or stale signature set must leave the file closed. Record the
+  engine and signature versions with the result.
+- Listen on a private socket only. A clean result means "no known signature", not "safe".
+
+If that memory is not available, a managed scanner is the alternative #643 already lists.
+
+**Extraction (#642).**
+
+| Project | Runtime and cost | Decision |
+|---|---|---|
+| Tesseract 5.5.6 | Native binary, Apache-2.0; uses Leptonica (BSD-2-Clause). Language data is separate. Needs PDF pages turned into images first | Local baseline |
+| Docling 2.159.1 | Python, MIT code. **Model licences are separate** (`README.md:155`). The base install is described as about 50 MB, before PDF, OCR and model extras | Candidate if tables fail the baseline |
+| PaddleOCR | Python and PaddleX, Apache-2.0. Models need their own licence check | Benchmark only if Tesseract fails on photos |
+| Apache Tika | Java 17, Apache-2.0 with a NOTICE file. Broad format support | Avoid for now: another runtime for formats Neo does not need |
+| Unstructured | Python 3.11, Apache-2.0, with heavy base dependencies. **Sends analytics by default** (`README.md:275-277`) | Avoid |
+
+- Extract only from bytes the scanner accepted, in a separate process with no network,
+  a read-only file system and limits on time, memory, pages and pixels.
+- Start with embedded PDF text, then OCR.
+- Keep page and position for each value. Show dates, prices and grades for confirmation
+  when confidence is low; return "unknown" rather than a guess.
+- The API image has no OCR or Python today (`platform/neo-api/Dockerfile`). Put
+  extraction in its own image.
+
+### 5. Other projects
+
+None changes a current decision.
+
+| Project | Conclusion |
+|---|---|
+| SurveyJS | The form library is MIT and could render reviewed forms on the web. Survey Creator is commercial. Not needed for WhatsApp Flows |
+| Form.io | Avoid: OSL-3.0 server that needs MongoDB |
+| Novu | Avoid: MIT core plus proprietary parts, needing MongoDB and Redis. Neo's outbox already delivers notifications |
+| OpenTelemetry JS | Best option if Neo adds tracing (Apache-2.0). `@opentelemetry/api` already arrives with the MCP client; the Node SDK is still 0.x. Never put message text or contact details in spans |
+| Langfuse | Avoid self-hosting now: needs ClickHouse, Redis, PostgreSQL and object storage. MIT outside its `ee` folders |
+| Phoenix | Avoid the server: Elastic License 2.0. Its client and OpenTelemetry packages are Apache-2.0 |
+| promptfoo | Optional development-only evaluation tool, MIT. Disable telemetry and remote generation first; use synthetic data only |
+| Mastra | Avoid: Apache-2.0 with `ee` folders; duplicates Neo's runtime |
+| OpenAI Agents SDK | Avoid as runtime (MIT). Its `needsApproval` idea is weaker than Neo's confirmations bound to exact content |
+| Pydantic AI | Avoid: MIT, but Python would add a second runtime |
+
+### Proposed issue changes
+
+These are proposals; no issue was edited.
+
+- **New bug:** fix the pinned lookup and address check in `buyer-checkout-flow-image.ts`,
+  with a test that makes a real pinned connection on Node 24.
+- **New task, before #278 and #500:** one shared outbound request guard.
+- **#497:** record the missed-run and clock-change rules above.
+- **#522:** require new command types to be lease-fenced, and test a dead-lettered wake.
+- **#278:** forbid resend after a 401 on consequential calls; review changed tool definitions.
+- **#536:** pass the validator parsed objects only; test that import touches no file or network.
+- **#632:** set SDK retries to one attempt. **#694:** settle Firecrawl's commercial-use terms first.
+- **#643:** decide on memory first; require the two ClamAV alert settings.
+- **#642:** start with Tesseract, and check model licences separately from code licences.
