@@ -113,7 +113,9 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
     amount: number; currency: string; starts: Date | string | null; ends: Date | string | null; plan: string; paid: boolean;
     term: { count: number; unit: string } | null; review: boolean; received: boolean; rule: string | null; validUntil: Date | string | null; closed: boolean;
   }>(
-    `SELECT i.amount_minor_units AS amount, i.currency, i.period_starts_at AS starts, i.period_ends_at AS ends,
+    `SELECT i.amount_minor_units AS amount, i.currency,
+       CASE WHEN b.accepted_invoice_id = i.id THEN b.starts_at ELSE i.period_starts_at END AS starts,
+       CASE WHEN b.accepted_invoice_id = i.id THEN b.ends_at ELSE i.period_ends_at END AS ends,
        p.display_name AS plan, p.lifecycle_terms->'duration' AS term, i.start_rule AS rule, i.valid_until AS "validUntil",
        b.revoked_at IS NOT NULL AS closed, EXISTS (
          SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id AND r.open
@@ -137,14 +139,16 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
     lines.push(["Order status", "Expired. Do not pay this invoice."]);
   } else if (invoice.starts && invoice.ends) {
     lines.push(["Period starts", new Date(invoice.starts).toISOString()], ["Period ends", new Date(invoice.ends).toISOString()]);
-  } else if (invoice.term) {
+  } else if (!invoice.paid && invoice.term) {
     const { count, unit } = invoice.term;
     lines.push(["Service", `Starts when payment is confirmed, lasts ${count} ${unit}${count === 1 ? "" : "s"}`]);
   }
-  if (!invoice.closed && !expired && invoice.rule === "renewal") {
+  if (!invoice.paid && !invoice.closed && !expired && invoice.rule === "renewal") {
     lines.push(["Renewal after expiry", "After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."]);
   }
-  if (!invoice.closed && !invoice.received && !expired && invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
+  if (!invoice.paid && !invoice.closed && !invoice.received && !expired && invoice.validUntil) {
+    lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
+  }
   if (invoice.paid && invoice.review) lines.push(["Payment review", "An extra payment is under review."]);
   const status = invoice.paid ? "Paid" : invoice.review ? "Payment received. This invoice is under review."
     : invoice.received ? "Payment received. Review closed for this invoice." : expired ? "Expired" : "Unpaid";

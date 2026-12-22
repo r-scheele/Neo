@@ -173,7 +173,8 @@ CREATE INDEX idx_neo_billing_review_period ON neo_billing_subscription_events ((
   WHERE kind = 'payment_review' AND state->>'receivedPayment' = 'true';
 CREATE INDEX idx_neo_billing_review_charge ON neo_billing_subscription_events ((state->>'providerScope'), (state->>'chargeId'))
   WHERE kind = 'payment_review' AND state->>'receivedPayment' = 'true';
-CREATE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_events ((state->>'reviewOperationId'))
+CREATE UNIQUE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_events
+  ((state->>'reviewOperationId'), workspace_id, personal_owner_id) NULLS NOT DISTINCT
   WHERE kind = 'payment_review_resolved';
 
 CREATE VIEW neo_billing_received_payment_reviews AS

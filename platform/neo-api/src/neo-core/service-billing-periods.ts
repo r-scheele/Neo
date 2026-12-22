@@ -310,7 +310,7 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
          THEN p.purpose = $4 AND p.predecessor_id IS NOT DISTINCT FROM $5
            AND p.plan_version_id = $6 AND p.task_ref IS NOT DISTINCT FROM $7
          WHEN EXISTS (SELECT 1 FROM neo_billing_received_payment_reviews r WHERE r.period_id = p.id
-           AND r.blocks_payment AND NOT r.open) THEN FALSE
+           AND NOT r.open) THEN FALSE
          ELSE NOT (
            ($4 IN ('upgrade', 'renewal') AND p.purpose = 'upgrade')
            OR ($8 AND p.purpose = 'renewal')
@@ -659,6 +659,11 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         }
         const recordedReason = await reviewReason(reviewId);
         if (recordedReason) return { outcome: "reconcile", reason: recordedReason } as const;
+        const bindingReview = await tx.queryOne<{ reason: PaymentReviewReason; open: boolean }>(
+          `SELECT reason, open FROM neo_billing_received_payment_reviews WHERE ${OWNER_FILTER} AND operation_key = $3`,
+          [...params(key), bindingReviewId],
+        );
+        if (bindingReview && !bindingReview.open) return { outcome: "reconcile", reason: bindingReview.reason } as const;
         if (!evidence.chargeId) return await markReview("payment_binding_mismatch", { kind: "evidence_only" });
         const competing = await tx.queryOne<{ invoiceId: string }>(
           `SELECT invoice_id AS "invoiceId" FROM neo_open_billing_payment_reviews
@@ -677,12 +682,19 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
           || !binding.provider || !binding.account || !binding.recipient) {
           return await markReview("payment_binding_mismatch", { kind: "binding_review" });
         }
-        if (await tx.queryOne(
-          `SELECT 1 FROM neo_open_billing_payment_reviews WHERE ${OWNER_FILTER} AND operation_key = $3`,
-          [...params(key), bindingReviewId],
-        )) {
-          await event(tx, key, { id: `binding-resolved-${reviewKey}`, kind: "payment_review_resolved", planId: invoice.plan_version_id, now,
-            state: { reviewOperationId: bindingReviewId, reason: "binding_verified" } });
+        if (bindingReview) {
+          const resolutionId = `binding-resolved-${reviewKey}`;
+          // A finance close can win after the open review was read.
+          const resolution = await tx.execute(
+            `INSERT INTO neo_billing_subscription_events
+               (workspace_id, personal_owner_id, operation_key, kind, command_digest, plan_version_id, state, recorded_at)
+             VALUES ($1,$2,$3,'payment_review_resolved',$4,$5,$6,$7)
+             ON CONFLICT ((state->>'reviewOperationId'), workspace_id, personal_owner_id)
+             WHERE kind = 'payment_review_resolved' DO NOTHING`,
+            [...params(key), resolutionId, digest([resolutionId, "payment_review_resolved"]), invoice.plan_version_id,
+              JSON.stringify({ reviewOperationId: bindingReviewId, reason: "binding_verified" }), now],
+          );
+          if (!resolution.changes) return { outcome: "reconcile", reason: bindingReview.reason } as const;
         }
         if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch");
         if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch");
