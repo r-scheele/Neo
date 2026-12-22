@@ -90,6 +90,12 @@ test("R6-1 WhatsApp asks about money that may not be the budget, and yes or no b
   assert.deepEqual(await budgetRow(db, "+2348015552001"), [null, null, null, 50_000_000, "NGN"]);
   assert.match((await yes("yes")).text, /When do you need it/);
   assert.deepEqual(await budgetRow(db, "+2348015552001"), [50_000_000, "annual", null, null, "NGN"]);
+  const historical = homesPhone(db, "+2348015552004");
+  await historical("I need a studio in Wuse, I paid 880k yearly in my old flat");
+  for (const reply of ["Yes, but I cannot pay that much", "Yes, but monthly", "Yes if I get a raise", "No, 880k yearly"]) {
+    assert.match((await historical(reply)).text, /Is ₦880,000 a year your limit/);
+    assert.deepEqual(await budgetRow(db, "+2348015552004"), [null, null, null, 88_000_000, "NGN"], reply);
+  }
   // A saved limit is not reopened by other money.
   assert.doesNotMatch((await yes("next month, my salary is 300k monthly")).text, /₦300,000/);
   assert.deepEqual(await budgetRow(db, "+2348015552001"), [50_000_000, "annual", null, null, "NGN"]);
@@ -141,7 +147,7 @@ async function mobile(db: AppDatabase, phone: string) {
   };
   return {
     capture: (text: string) => call(capture, "POST", "/api/homes/search-agent/capture", { text }),
-    browse: (text: string) => call(browse, "GET", `/api/homes/listings/browse?text=${encodeURIComponent(text)}`),
+    browse: (text: string, replies: Record<string, string> = {}) => call(browse, "GET", `/api/homes/listings/browse?${new URLSearchParams({ text, ...replies })}`),
   };
 }
 
@@ -157,17 +163,44 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   assert.deepEqual(await budgetRow(db, "+2348015552201"), [200_000_000, "annual", null, null, "NGN"]);
 
   const second = await mobile(db, "+2348015552202");
-  await second.capture("I need a studio in Wuse, my allowance is 60k monthly");
+  await second.capture("I need a studio in Wuse, my take-home pay is 290k monthly");
+  const rejected = await second.capture("Yes, it is not my limit");
+  assert.match(rejected.clarification, /Is ₦290,000 a month your limit/);
+  assert.deepEqual(await budgetRow(db, "+2348015552202"), [null, null, null, 29_000_000, "NGN"]);
   assert.equal((await second.capture("yes")).clarification, undefined);
-  assert.deepEqual(await budgetRow(db, "+2348015552202"), [6_000_000, "monthly", null, null, "NGN"]);
+  assert.deepEqual(await budgetRow(db, "+2348015552202"), [29_000_000, "monthly", null, null, "NGN"]);
 
-  const browsed = await phone.browse("studio in Wuse, my last rent was 900k yearly");
+  const description = "studio in Wuse, my last rent was 900k yearly";
+  const browsed = await phone.browse(description);
   assert.match(browsed.clarification, /Is ₦900,000 a year your limit\?/);
-  assert.equal(browsed.confirmText, "studio in Wuse, my last rent was 900k yearly, budget ₦900,000 a year");
-  assert.equal((await phone.browse(browsed.confirmText)).clarification, undefined);
-  assert.deepEqual(extractHomesFollowUpDemandCriteria(browsed.confirmText, now).criteria, { apartmentType: "studio", areaLabel: "Wuse", maxRentMinorUnits: 90_000_000, maxRentPeriod: "annual" });
+  assert.equal(browsed.budgetStep, "confirm");
+  const yes = { budgetConfirmation: "yes" };
+  assert.equal((await phone.browse(description, yes)).clarification, undefined);
   assert.match((await phone.browse("yes")).clarification, /Describe the whole search/);
   for (const text of ["2m yearly no agent fee", "2m yearly direct from landlord"]) assert.equal((await phone.browse(text)).clarification, undefined, text);
+
+  const supplier = await getOrCreateHomesParticipant(db, { tenantId: "neo-homes", phoneNumber: "+2348015552203" });
+  for (const [id, type, area, rent] of [
+    ["wuse-studio", "studio", "Wuse", 80_000_000], ["wuse-pricey", "studio", "Wuse", 130_000_000],
+    ["maitama-studio", "studio", "Maitama", 70_000_000], ["wuse-duplex", "duplex", "Wuse", 70_000_000],
+  ] as const) {
+    await db.execute(`INSERT INTO homes_listings (id, tenant_id, owner_participant_id, conversation_identity, source_route_id, source_event_id, status,
+      apartment_type, area_label, rent_minor_units, currency, rent_period, availability_date, fees_confirmed, rent_periods_due_upfront, published_at, created_at, updated_at)
+      VALUES ($1,'neo-homes',$2,'browse-fixture','homes-primary',$1,'published',$3,$4,$5,'NGN','annual','2026-12-22',TRUE,1,$6,$6,$6)`,
+    [id, supplier.id, type, area, rent, now]);
+  }
+  const noPeriod = "Studio in Wuse, I earned 1.2m";
+  const meaning = await phone.browse(noPeriod, yes);
+  assert.equal(meaning.budgetStep, "meaning");
+  assert.match(meaning.clarification, /rent .* per year/);
+  const filtered = await phone.browse(noPeriod, { ...yes, budgetAnswer: "rent ₦1,200,000 per year" });
+  assert.equal(filtered.budgetStep, undefined);
+  assert.deepEqual(filtered.listings.map((listing: { id: string }) => listing.id), ["wuse-studio"]);
+  assert.equal(filtered.confirmedBudget, "rent ₦1,200,000 yearly");
+  const long = "Studio in Wuse, " + "nice ".repeat(109) + "place; my last rent was 900k yearly";
+  assert.equal(long.length, 596);
+  assert.equal((await phone.browse(long)).budgetStep, "confirm");
+  assert.equal((await phone.browse(long, yes)).confirmedBudget, "rent ₦900,000 yearly");
 }));
 
 async function listerAtFees(db: AppDatabase, phone: string) {
@@ -233,6 +266,24 @@ test("R6-4 and R6-5 no named fee is lost, merged or removed without telling the 
   const [fees, events] = [await replay.fees(), (await db.query("SELECT id FROM homes_listing_events")).length];
   await replay.turn("Agency 10%, legal 20k", {}, "fee-replay");
   assert.deepEqual([await replay.fees(), (await db.query("SELECT id FROM homes_listing_events")).length], [fees, events]);
+
+  const custom = await listerAtFees(db, "+2348015552306");
+  assert.match((await custom.turn("Legal fee not confirmed 100k")).text, /couldn't read the amount for Legal fee/);
+  assert.deepEqual(await custom.fees(), {});
+  assert.match((await custom.turn("Meter fee 25k not confirmed Water levy 15k")).text, /Saved Water levy ₦15,000\. I couldn't read the amount for Legal fee, Meter fee/);
+  assert.deepEqual(await custom.fees(), { "Water levy": 15_000 });
+  assert.match((await custom.turn("Meter fee 25k Water levy 15k")).text, /Saved Meter fee ₦25,000\. Saved Water levy ₦15,000/);
+  await custom.turn("Meter fee 25k");
+  await custom.turn("Service charge 50k each month");
+  assert.deepEqual(await custom.fees(), { "Meter fee": 25_000, "Water levy": 15_000, "Service charge": 50_000 });
+  assert.match((await custom.turn("done")).text, /couldn't read Legal fee/);
+  const rent = homesPhone(db, "+2348015552307");
+  await rent("List an apartment");
+  await rent("", { messageType: "location", location: { latitude: 9.0765, longitude: 7.3986 } });
+  await rent("Two-bedroom flat");
+  await rent("Rent not 2m yearly");
+  assert.deepEqual(await db.queryOne("SELECT rent_minor_units, rent_period FROM homes_listings WHERE owner_participant_id = (SELECT id FROM homes_participants WHERE canonical_phone = $1)", ["+2348015552307"]),
+    { rent_minor_units: null, rent_period: null });
 }));
 
 test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as a minimum", () => withDb(async db => {
@@ -249,9 +300,11 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["shoes, i am not ready to spend more than 20k", cheap], ["shoes, i'm not going to pay more than 20k", cheap], ["shoes, i no go spend more than 20k", cheap],
     ["shoes, not willing to pay more than 20k", cheap], ["shoes, i won't be able to pay more than 20k", cheap], ["shoes, i dont plan to spend more than 20k", cheap],
     ["shoes. It should not be above 20k", cheap], ["i don't want shoes above 20k", cheap], ["shoes, i don't mind spending above 20k", dear],
+    ["Shoes, I do not think I can pay more than 21k", cheap], ["Shoes, I cannot pay more than 21k", cheap],
+    ["Shoes, at least 21k and under 40k", ["Canvas Shoes 30k"]],
   ] as const).entries()) {
     const id = `limit-${index}`;
-    const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: `+234801555241${index}`, messageType: "text", body });
+    const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: `+23480155524${String(index + 10).padStart(2, "0")}`, messageType: "text", body });
     const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "limit-planner", plan: () => ({
       intent: "buyer_discovery", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "",
       language: "en-NG", reason: "test plan", extractedEntities: { productQuery: "shoes" }, requiredTools: ["search_products"] }) } });

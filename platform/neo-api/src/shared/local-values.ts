@@ -83,8 +83,8 @@ const moneyLead = new RegExp(String.raw`(?<!\w)(?:(?<approx>around|about|like|ap
 export const negation = /\b(?:no|not|nothing|never|without|cannot|unable|refuse|(?:ca|wo|do|does|did|could|should|would|must|is|are|was|has|have)n['’]?t)\b/i;
 const spending = String.raw`(?:pay|spend|go|afford|buy|exceed)(?:ing)?`;
 const wanting = new RegExp(String.raw`\b(?:${spending}|cost|get|have|want|need|take|be|do|suppose|show|send)\b`, "i");
-const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|it|even|anything)\b)*$`, "i");
-const clauseStart = /[,;.!?\n]|\b(?:but|and|abeg|please|pls)\b|\b(?=(?:i|we) (?:want|need|can|will|fit|like|prefer)\b)|(?<!\bnot\s)(?<!n['’]?t\s)\b(?=(?:give|show|get|find) me\b)/i;
+const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|show|send|me|us|it|even|anything)\b)*$`, "i");
+const clauseStart = /[,;.!?\n]|\b(?:but|and|abeg|please|pls)\b/i;
 
 type Qualifier = "exact" | "cap" | "floor" | "approximate";
 
@@ -100,15 +100,15 @@ function readLead(before: string, after = "", search = false) {
   let qualifier: Qualifier | "unclear" = approx ? "approximate" : cap ? "cap" : floor ? "floor" : "exact";
   let negated = false;
   if (cap && negative && /^(?:under|below|less than)$/i.test(cap)) {
-    if (!governed.trim() || wanting.test(governed)) {
+    if (helpers.test(governed)) {
       qualifier = "floor";
-      negated = helpers.test(governed);
+      negated = true;
     }
   } else if ((over || floor) && negative && !welcome) {
     if (over && (!governed.trim() || wanting.test(governed))) {
       qualifier = "cap";
       negated = helpers.test(governed);
-    } else if (over || wanting.test(governed)) qualifier = "unclear";
+    } else qualifier = "unclear";
   } else if (over) {
     const willing = new RegExp(String.raw`\b(?:can|could|will|fit|mind|(?:ready|willing|able|want|like|love|happy|prepared) to)\s+${spending}\b`, "i");
     qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || /\bif\b/i.test(clause) || /^\s*(?:is|na|be|are)\b/i.test(after)

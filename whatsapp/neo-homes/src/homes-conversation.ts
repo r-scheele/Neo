@@ -1,5 +1,5 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
-import { scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
+import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -537,12 +537,20 @@ type ListingFee = { label: string; amountMinorUnits: number; cadence: "one_time"
 const feeAction = "(?:add|include|put|record|change|update)";
 const politeStart = new RegExp(String.raw`^\s*(?:(?:please|pls|abeg|kindly|also|and|then)\s+)*(?:(?:(?:can you|could you|will you|would you|i want to|i(?:['’]d| would) like to|let me)\s+)?${feeAction}\s+)?(?:(?:the|a|an|fee)\s+)*`, "i");
 const question = /^(?:can|could|would|do|does|how|what|when|where|which|why|is|are|should)\b/i;
-const feeTerms = /\b(?:per (?:month|year|annum)|monthly|yearly|annual(?:ly)?|one[ -]?time|non[ -]?refundable|refundable|upfront|included|(?:paid )?separately|later)\b/gi;
-const undecided = /\b(?:(?:amount|is|still|not|yet|to be)\s+)*(?:pending|unknown|negotiable|uncertain|sure|fixed|decided|confirmed|discussed|tbc|tbd)\b.*$/is;
+const feeTerms = /\b(?:one[ -]?time|non[ -]?refundable|refundable|upfront|included|(?:paid )?separately|later)\b/gi;
+const uncertainAmount = /\b(?:pending|unknown|negotiable|uncertain|unsure|tbc|tbd|maybe|(?:not(?:\s+yet)?|to be)\s+(?:sure|fixed|decided|confirmed|discussed))\b/i;
+const uncertaintyTail = new RegExp(uncertainAmount.source + ".*$", "is");
 const connector = /^(?:\W|(?:the|a|for|of|is|na|it|under|about|around)\b)+|(?:[\s:=–—-]|\b(?:is|na|of|at|to|for|price|costs?|about|around|under|NGN|N)\b)+$/gi;
 
+function maskPeriods(value: string): string {
+  for (let period = localPeriod(value); period; period = localPeriod(value)) {
+    value = value.slice(0, period.start) + " ".repeat(period.end - period.start) + value.slice(period.end);
+  }
+  return value;
+}
+
 function feeLabel(value: string): string {
-  const tidy = (part: string) => part.replace(undecided, "").replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  const tidy = (part: string) => maskPeriods(part.replace(uncertaintyTail, "")).replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
   const name = tidy(value.replace(/[₦#\d].*$/s, "")) || tidy(value.replace(/^[^₦#\d]*[₦#\d][\d,.]*\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?/i, "").replace(/[₦#\d].*$/s, ""));
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
@@ -551,7 +559,10 @@ function feeLabel(value: string): string {
 export function readListingFees(body: string, feeNames: string[], unanswered: string[] = []): { fees: ListingFee[]; unread: { label: string; question?: string }[] } | undefined {
   const aliases = new Set(feeNames.map(name => name.toLowerCase().replace(/\s+(?:fees?|charge|deposit)$/, "").replace(/[^\w /&-]/g, "")).filter(Boolean));
   const names = [...aliases].join("|");
-  const known = new RegExp(String.raw`\b(?:${names ? `${names}|` : ""}fees?|charges?|deposits?|lev(?:y|ies)|bills?)\b`, "i");
+  const feeNoun = String.raw`(?:fees?|charges?|deposits?|lev(?:y|ies)|bills?)`;
+  const known = new RegExp(String.raw`\b(?:${names ? `${names}|` : ""}${feeNoun})\b`, "i");
+  const terms = String.raw`(?:${feeTerms.source}|${uncertainAmount.source})`;
+  const adjacent = new RegExp(String.raw`(?:\d\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?|${uncertainAmount.source})(?:\s+${terms})*\s+(?!${terms})(?=${names ? `(?:${names})\\b|` : ""}[a-z][a-z' -]{0,80}\s+${feeNoun}\b)`, "gi");
   const message = body.replace(politeStart, "").replace(/\?\s*$/, "");
   if (question.test(message)) return undefined;
   const parts: string[] = [];
@@ -559,7 +570,13 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   for (const piece of message.split(/([;\n]|(?<!\d),|,(?!\s*\d)|\+|&|\b(?:and|plus)\b)/i)) {
     if (/^(?:[;\n,+&]|and|plus)$/i.test(piece)) { separator = piece; continue; }
     if (!piece.trim()) continue;
-    const spaced = !names || !feeLabel(piece.split(/[₦#\d]/)[0]!) ? piece : piece.replace(new RegExp(String.raw`(\d\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?(?:\s+${feeTerms.source})*)\s+(?=(?:${names})\b)`, "gi"), "$1\n");
+    let spaced = piece;
+    if (feeLabel(piece.split(/[₦#\d]/)[0]!)) {
+      for (const match of [...maskPeriods(piece).matchAll(adjacent)].reverse()) {
+        const next = match.index + match[0].length;
+        spaced = spaced.slice(0, next) + "\n" + spaced.slice(next);
+      }
+    }
     for (const part of spaced.split("\n").map(value => value.replace(politeStart, "").trim())) {
       const previous = parts.at(-1), label = feeLabel(part);
       const compound = `${previous} ${separator} ${label}`.toLowerCase();
@@ -573,13 +590,16 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   const waiting = unanswered[0];
   const fees: ListingFee[] = [], unread: { label: string; question?: string }[] = [];
   for (let part of parts) {
-    let label = feeLabel(part);
-    if (waiting?.startsWith("₦") && part.length === label.length && known.test(label)) part = `${label} ${waiting}`;
-    const waived = /^(?:no|without)\s+(.+)$/i.exec(label);
-    if (waived && !/\d/.test(part) && known.test(label)) { label = waived[1]!; part = `${label} 0`; }
-    if (!/\d/.test(part) && !known.test(part)) continue;
+    const waived = /^(?:no|without)\s+(.+)$/i.exec(part);
+    if (waived && !/\d/.test(part) && known.test(part) && !uncertainAmount.test(part)) part = `${waived[1]} 0`;
     let amount: number | undefined, choice: string | undefined;
-    try { if (!/%|\bpercent\b|\beach\b|\d,\s+\d/i.test(part)) amount = parseListingAmount(part, true); } catch (error) { choice = (error as Error).message; }
+    try { if (!/%|\bpercent\b|\beach\b|\d,\s+\d/i.test(maskPeriods(part))) amount = parseListingAmount(part, true); } catch (error) { choice = (error as Error).message; }
+    const label = feeLabel(part);
+    if (waiting?.startsWith("₦") && part.length === label.length && known.test(label)) {
+      part = `${label} ${waiting}`;
+      amount = parseListingAmount(part, true);
+    }
+    if (!/\d/.test(part) && !known.test(part)) continue;
     const waitingLabel = waiting && !waiting.startsWith("₦") ? waiting : undefined;
     const name = label || waitingLabel;
     const periodMatch = part.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
@@ -623,6 +643,7 @@ async function saveListingFees(db: AppDatabase, scope: HomesListingScope & {
 }
 
 function parseListingAmount(value: string, allowZero = false): number | undefined {
+  if (negation.test(value) || uncertainAmount.test(value)) return undefined;
   const { amounts } = scanLocalValues(value, "listing");
   const [amount] = amounts;
   if (!amount) return undefined;
