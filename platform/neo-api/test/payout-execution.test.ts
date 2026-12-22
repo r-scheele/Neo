@@ -19,7 +19,7 @@ import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook
 import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/shared/payout-execution";
 import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer } from "../src/shared/payout-reconciliation";
-import { createMockPayoutProvider, createPaystackPayoutProvider, PayoutTransferRejectedError, type PayoutProvider } from "../src/shared/payout-provider";
+import { createMockPayoutProvider, createPaystackPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
 import { observePayoutProvider } from "../src/shared/provider-operations";
 import { createQueueTelemetryWriter } from "../src/shared/queue-observability";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
@@ -357,7 +357,8 @@ test("Paystack payout HTTP 429 is final in saved telemetry when the payout owner
       const address = fake.address();
       assert.ok(address && typeof address !== "string");
       const transport = createPaystackPayoutProvider({ baseUrl: `http://127.0.0.1:${address.port}`, secretKey: "synthetic" });
-      const provider = observePayoutProvider({ ...fixture.provider, createTransfer: transport.createTransfer });
+      const fixtureProvider = { ...fixture.provider, createTransfer: transport.createTransfer };
+      const provider = { ...fixtureProvider, ...observePayoutProvider(fixtureProvider) };
       const queued = await queuePayoutTransfer(db, {
         actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider, transfersEnabled: true,
       });
@@ -553,7 +554,7 @@ test("Postgres serializes buyer refund confirmation against payout delivery", as
   }
 });
 
-function handlers(db: AppDatabase, provider: PayoutProvider) {
+function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutProvider>) {
   return createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
     paymentProvider: mockPaymentProvider,
