@@ -205,7 +205,7 @@ test("paid-work guard isolates verified participants and queues one notice acros
     operationalProfile: { ...route.operationalProfile, displayAddress: "+2348000000078" },
   });
   const phone = "+2348000000075";
-  const other = "+2348000000076";
+  const other = "+2348060000076";
   try {
     let receiptSequence = 0;
     async function receipt(fromPhoneNumber: string, messageType: "text" | "audio", routed = true, now = fixedTime) {
@@ -215,35 +215,45 @@ test("paid-work guard isolates verified participants and queues one notice acros
           phoneNumberId: messageType === "audio" ? "synthetic-speech-address" : "synthetic-address" } });
       const received = await receiveWhatsAppCallback(db, { rawBody, signature: createMockWhatsAppSignature(rawBody),
         provider: mockWhatsAppProvider, channelRoutes: routed ? routes : undefined, environment: "test", now: now.toISOString() });
-      assert.equal(await allowWhatsAppPaidWork(db, { inboxEventId: received.event.id, kind: "ai", secret, now: fixedTime }), false);
+      assert.equal(await allowWhatsAppPaidWork(db, { inboxEventId: received.event.id, kind: "ai", secret, now: fixedTime }), "unavailable");
       assert.equal((await claimNextInboxEvent(db, "synthetic-worker", { now: now.toISOString() }))?.id, received.event.id);
       return received.event.id;
     }
     const run = (inboxEventId: string, kind: "ai" | "speech" = "ai", now = fixedTime) =>
       allowWhatsAppPaidWork(db, { inboxEventId, kind, secret, now });
     const complete = (id: string) => completeInboxEvent(db, id, undefined, fixedTime.toISOString());
-    async function retry(id: string, when: Date) {
-      const settled = await failInboxEvent(db, await getInboxEvent(db, id), new TransientProviderError("Synthetic retry"), when.toISOString());
+    async function retry(id: string, when: Date, error = new TransientProviderError("Synthetic retry")) {
+      const settled = await failInboxEvent(db, await getInboxEvent(db, id), error, when.toISOString());
+      assert.equal(settled.status, "retry");
       const afterBackoff = new Date(Date.parse(settled.nextAttemptAt) + 1);
       assert.equal((await claimNextInboxEvent(db, "replacement-worker", { now: afterBackoff.toISOString() }))?.id, id);
       return afterBackoff;
     }
     const aText = await receipt(phone, "text");
     const unrouted = await receipt(other, "audio", false);
-    assert.equal(await run(unrouted, "speech"), false);
+    assert.equal(await run(unrouted, "speech"), "unavailable");
     await complete(unrouted);
-    assert.equal(await run(aText, "speech"), false);
-    assert.ok((await Promise.all(Array.from({ length: 15 }, () => run(aText)))).every(Boolean));
+    assert.equal(await run(aText, "speech"), "unavailable");
+    const originalPayload = (await db.queryOne<{ payload_json: string }>("SELECT payload_json FROM inbox_events WHERE id=$1", [aText]))!.payload_json;
+    const payload = JSON.parse(originalPayload);
+    for (const mismatch of [{ tenantId: "synthetic-other-tenant" }, { addressId: "synthetic-other-address" }]) {
+      await db.execute("UPDATE inbox_events SET payload_json=$1 WHERE id=$2", [JSON.stringify({
+        ...payload, channelRoute: { ...payload.channelRoute, ...mismatch },
+      }), aText]);
+      assert.equal(await run(aText), "unavailable");
+    }
+    await db.execute("UPDATE inbox_events SET payload_json=$1 WHERE id=$2", [originalPayload, aText]);
+    assert.ok((await Promise.all(Array.from({ length: 15 }, () => run(aText)))).every((decision) => decision === "allowed"));
     // Leave the first worker's claim unfinished and reclaim it after lease expiry.
     const retryTime = new Date(fixedTime.getTime() + 30_001);
     assert.equal((await claimNextInboxEvent(db, "replacement-after-crash", { now: retryTime.toISOString() }))?.id, aText);
-    assert.equal(await run(aText, "ai", retryTime), true);
+    assert.equal(await run(aText, "ai", retryTime), "allowed");
     assert.equal((await db.queryOne("SELECT request_count FROM rate_limit_buckets WHERE bucket_key LIKE 'whatsapp-ai:%'"))?.request_count, 1);
     await complete(aText);
 
     for (let index = 0; index < 9; index++) {
       const id = await receipt(phone, "text", true, retryTime);
-      assert.equal(await run(id, "ai", retryTime), true);
+      assert.equal(await run(id, "ai", retryTime), "allowed");
       await complete(id);
     }
     const denied = await receipt(phone, "text", true, retryTime);
@@ -254,20 +264,48 @@ test("paid-work guard isolates verified participants and queues one notice acros
     await assert.rejects(run(denied, "ai", retryTime), /synthetic outbox failure/);
     assert.equal((await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [denied]))?.paid_ai_allowed, null);
     assert.equal((await db.queryOne("SELECT request_count FROM rate_limit_buckets WHERE bucket_key LIKE 'whatsapp-ai:%'"))?.request_count, 10);
+    const disconnected = new Proxy(db, {
+      get(target, key) {
+        if (key === "queryOne") return () => target.queryOne("SELECT pg_terminate_backend(pg_backend_pid())");
+        const member = Reflect.get(target, key);
+        return typeof member === "function" ? member.bind(target) : member;
+      },
+    });
+    const lostConnection = await allowWhatsAppPaidWork(disconnected, { inboxEventId: denied, kind: "ai", secret, now: retryTime }).then(
+      () => assert.fail("Expected the connection loss to request a retry"), (cause: unknown) => cause);
+    assert.ok(lostConnection instanceof TransientProviderError);
+    let failureTime = await retry(denied, retryTime, lostConnection);
+    for (const [code, label] of [["40P01", "deadlock"], ["08006", "connection failure SQLSTATE"], ["40001", "serialization failure"]]) {
+      await db.execute(`CREATE OR REPLACE FUNCTION reject_test_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic database failure' USING ERRCODE = '${code}'; END; $$;`);
+      const error = await run(denied, "ai", failureTime).then(
+        () => assert.fail(`Expected a retry for ${label}`), (cause: unknown) => cause);
+      assert.ok(error instanceof TransientProviderError, label);
+      assert.equal((await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [denied]))?.paid_ai_allowed, null);
+      assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM outbox_commands"))?.count, 0);
+      failureTime = await retry(denied, failureTime, error);
+    }
     await db.execute("DROP TRIGGER reject_test_notice ON outbox_commands");
-    assert.ok((await Promise.all(Array.from({ length: 5 }, () => run(denied, "ai", retryTime)))).every((allowed) => !allowed));
+    assert.ok((await Promise.all(Array.from({ length: 5 }, () => run(denied, "ai", failureTime)))).every((decision) => decision === "limited"));
+    assert.equal((await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [denied]))?.paid_ai_allowed, false);
 
     for (let index = 0; index < 6; index++) {
       const id = await receipt(phone, "audio", true, retryTime);
-      assert.equal(await run(id, "speech", retryTime), index < 5);
+      assert.equal(await run(id, "speech", failureTime), index < 5 ? "allowed" : "limited");
+      assert.deepEqual(await db.queryOne("SELECT paid_ai_allowed, paid_speech_allowed FROM inbox_events WHERE id=$1", [id]),
+        { paid_ai_allowed: null, paid_speech_allowed: index < 5 });
+      assert.equal(await run(id, "speech", failureTime), index < 5 ? "allowed" : "limited");
       await complete(id);
     }
-    const bText = await receipt(other, "text", true, retryTime);
-    assert.equal(await run(bText, "ai", retryTime), true);
+    const legacy = await createUser(db, { phoneNumber: other, name: "Synthetic legacy account", roles: ["buyer"] });
+    await db.execute("UPDATE users SET phone_number = $1 WHERE id = $2", ["08060000076", legacy.id]);
+    const bText = await receipt(other, "text", true, failureTime);
+    assert.equal(await run(bText, "ai", failureTime), "allowed");
+    assert.equal((await db.queryOne("SELECT phone_number FROM users WHERE id=$1", [legacy.id]))?.phone_number, "08060000076");
     await complete(bText);
-    const nextWindow = new Date(retryTime.getTime() + 60_000);
+    const nextWindow = new Date(failureTime.getTime() + 60_000);
     const retryAfterWindow = await retry(denied, nextWindow);
-    assert.equal(await run(denied, "ai", retryAfterWindow), false);
+    assert.equal(await run(denied, "ai", retryAfterWindow), "limited");
     await complete(denied);
 
     const actor = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1", [phone]);
@@ -296,11 +334,25 @@ test("paid-work guard isolates verified participants and queues one notice acros
       sends++;
       return { providerMessageId: "synthetic-cooldown-send" };
     } };
+    await assert.rejects(deliverWhatsAppOutboxCommand(db, { ...typedNotice, leaseOwner: "synthetic-old-claim" }, provider),
+      { name: "InboundMessageErasedError" });
+    assert.equal(sends, 0);
     await deliverWhatsAppOutboxCommand(db, typedNotice, provider);
     assert.equal(sends, 1);
     const request = await createPrivacyDeletionRequest(db, { userId: actor.id, phoneNumber: phone });
     const admin = await createUser(db, { phoneNumber: "+2348000000089", name: "Synthetic privacy admin", roles: ["ops_admin"] });
     const unexpectedUpload = async () => assert.fail("This erasure fixture has no private uploads");
+    // The erasure connection must hold the same transaction lock as the paid-work guard.
+    await db.execute(`CREATE FUNCTION require_test_erasure_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.privacy_erased_at IS NOT NULL AND OLD.privacy_erased_at IS NULL AND NOT EXISTS (
+          SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted AND objsubid = 1
+            AND objid::bigint = (hashtext('canonical-participant:+2348000000075')::bigint & 4294967295)
+        ) THEN RAISE EXCEPTION 'canonical erasure lock missing'; END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER require_test_erasure_lock BEFORE UPDATE ON inbox_events
+      FOR EACH ROW EXECUTE FUNCTION require_test_erasure_lock();`);
     const erased = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id },
       requestId: request.request.id, status: "completed", notes: "Synthetic paid-work erasure", now: retryAfterWindow.toISOString(),
       uploadStorage: { get: unexpectedUpload, put: unexpectedUpload, remove: unexpectedUpload } });
@@ -320,10 +372,12 @@ test("paid-work guard isolates verified participants and queues one notice acros
     await assert.rejects(deliverWhatsAppOutboxCommand(db, typedNotice, provider), { name: "InboundMessageErasedError" });
     assert.equal(sends, 1, "the erased cooldown must never reach the provider again");
 
+    await db.execute(`INSERT INTO rate_limit_buckets (bucket_key, window_started_at, reset_at, request_count, updated_at)
+      SELECT 'synthetic-expired:' || i, $1, $1, 1, $1 FROM generate_series(1, 1002) i`, [fixedTime.toISOString()]);
     await sweepExpiredRateLimits(db, retryAfterWindow);
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 0);
     const dead = await receipt(other, "audio", true, retryAfterWindow);
-    assert.equal(await run(dead, "speech", retryAfterWindow), true);
+    assert.equal(await run(dead, "speech", retryAfterWindow), "allowed");
     assert.equal((await failInboxEvent(db, await getInboxEvent(db, dead), new Error("Synthetic terminal failure"), retryAfterWindow.toISOString())).status, "dead_letter");
     const atExpiry = new Date(fixedTime.getTime() + 24 * 60 * 60_000);
     const storedAI = async (id: string) => (await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [id]))?.paid_ai_allowed;

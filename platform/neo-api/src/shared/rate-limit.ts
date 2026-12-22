@@ -40,16 +40,27 @@ export function rateLimitDigest(secret: string | Buffer, ...identity: string[]):
 }
 
 export async function sweepExpiredRateLimits(db: AppDatabase, now: Date): Promise<void> {
-  await db.execute(`DELETE FROM rate_limit_buckets WHERE bucket_key IN (
-    SELECT bucket_key FROM rate_limit_buckets WHERE reset_at <= $1
-    ORDER BY reset_at LIMIT 1000 FOR UPDATE SKIP LOCKED
-  )`, [now.toISOString()]);
+  const deadline = performance.now() + 1000;
   const decisionsBefore = new Date(now.getTime() - 24 * 60 * 60_000).toISOString();
-  await db.execute(`UPDATE inbox_events SET paid_ai_allowed = NULL, paid_speech_allowed = NULL WHERE id IN (
-    SELECT id FROM inbox_events WHERE status = 'completed' AND completed_at <= $1
-      AND (paid_ai_allowed IS NOT NULL OR paid_speech_allowed IS NOT NULL)
-    ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED
-  )`, [decisionsBefore]);
+  let anotherBatch = true;
+  while (anotherBatch && performance.now() < deadline) {
+    anotherBatch = await db.transaction(async (tx) => {
+      const setBudget = () => tx.queryOne("SELECT set_config('statement_timeout', $1, true)",
+        [`${Math.max(1, Math.ceil(deadline - performance.now()))}ms`]);
+      await setBudget();
+      const buckets = await tx.execute(`DELETE FROM rate_limit_buckets WHERE bucket_key IN (
+        SELECT bucket_key FROM rate_limit_buckets WHERE reset_at <= $1
+        ORDER BY reset_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )`, [now.toISOString()]);
+      await setBudget();
+      const decisions = await tx.execute(`UPDATE inbox_events SET paid_ai_allowed = NULL, paid_speech_allowed = NULL WHERE id IN (
+        SELECT id FROM inbox_events WHERE status = 'completed' AND completed_at <= $1
+          AND (paid_ai_allowed IS NOT NULL OR paid_speech_allowed IS NOT NULL)
+        ORDER BY completed_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED
+      )`, [decisionsBefore]);
+      return Number(buckets.changes) === 1000 || Number(decisions.changes) === 1000;
+    });
+  }
 }
 
 export function proxyRanges(setting = "127.0.0.0/8,::1/128"): BlockList {

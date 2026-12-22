@@ -162,6 +162,7 @@ export async function isCanonicalParticipantTenant(db: AppDatabase, tenantId: st
 export async function resolveCanonicalParticipant(
   db: AppDatabase,
   input: CanonicalParticipantContext,
+  options?: { allowLegacyCommercePhone?: boolean },
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
@@ -186,7 +187,11 @@ export async function resolveCanonicalParticipant(
     const user = users[0];
     const home = homes[0];
     if (users.length > 1 || homes.length > 1) return undefined;
-    if (user && (user.phone_number !== canonicalPhone || user.identity_state !== "active")) return undefined;
+    // A verified Commerce inbox turn may use the unique active account that the database
+    // normalized to this phone. Leave its stored spelling and the stricter sign-in rules alone.
+    const acceptsLegacyPhone = options?.allowLegacyCommercePhone && input.domain === "commerce"
+      && input.claim.kind === "verified_entry" && Boolean(input.inboundEventId);
+    if (user && (user.identity_state !== "active" || (user.phone_number !== canonicalPhone && !acceptsLegacyPhone))) return undefined;
     if (home && (home.erased_at || home.canonical_phone !== canonicalPhone || (home.user_id && home.user_id !== user?.id))) return undefined;
     if (input.domain === "homes" && home && home.tenant_id !== input.tenantId) return undefined;
 

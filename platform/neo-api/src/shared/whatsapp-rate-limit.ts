@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db";
-import { enqueueOutboxCommand, getInboxEvent, TransientProviderError } from "./durable-queue";
+import { enqueueOutboxCommand, getInboxEvent, isRetryablePostgresError, TransientProviderError } from "./durable-queue";
 import { assertInboundEventNotErased, canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "./identity";
 import type { WhatsAppSendCommandPayload } from "./provider-runtime";
 import { consumeRateLimit, rateLimitDigest, type RateLimitRule } from "./rate-limit";
@@ -13,42 +13,54 @@ const paidWork = {
 export const WHATSAPP_PAID_NOTICE = "whatsapp-paid-notice";
 const notice = { max: 1, name: WHATSAPP_PAID_NOTICE, windowMs: 60_000 };
 
-/** Call once when a claimed WhatsApp turn first tries paid work. Use the worker's inbox ID. */
-export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
+export type WhatsAppPaidWorkDecision = "allowed" | "limited" | "unavailable";
+type PaidWorkInput = {
   inboxEventId: string; kind: keyof typeof paidWork; secret: string | Buffer; now?: Date;
-}): Promise<boolean> {
+};
+
+/** Call once when a claimed WhatsApp turn first tries paid work. Only `limited` owns its reply. */
+export async function allowWhatsAppPaidWork(db: AppDatabase, input: PaidWorkInput): Promise<WhatsAppPaidWorkDecision> {
+  try {
+    return await decideWhatsAppPaidWork(db, input);
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code ?? "";
+    const message = error instanceof Error ? error.message : "";
+    // If a connection disappears during commit, the worker's cleanup can report an inactive
+    // transaction. A retry is safe because a committed decision and notice are read back together.
+    if (isRetryablePostgresError(error) || /^(?:08\d{3}|57P0[123]|ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|42P01)$/.test(code)
+      || /^(?:Connection terminated(?: unexpectedly)?|Client has encountered a connection error and is not queryable|Postgres transaction is not active)\.?$/i.test(message)) {
+      throw new TransientProviderError("WhatsApp paid-work decision needs a database retry.");
+    }
+    throw error;
+  }
+}
+
+async function decideWhatsAppPaidWork(db: AppDatabase, input: PaidWorkInput): Promise<WhatsAppPaidWorkDecision> {
   const event = await getInboxEvent<WhatsAppInboundWebhookEvent>(db, input.inboxEventId);
-  if (event.eventType !== "whatsapp_message" || event.status !== "processing") return false;
+  if (event.eventType !== "whatsapp_message" || event.status !== "processing") return "unavailable";
   const { channelRoute: route, channelAddress, fromPhoneNumber, messageType } = event.payload;
   if (!route?.enabled || route.channel !== "whatsapp" || route.provider !== event.provider
     || route.tenantId !== event.tenantId || route.domain !== event.domain || !channelAddress
     || route.accountId !== channelAddress.businessAccountId || route.addressId !== channelAddress.phoneNumberId
-    || (input.kind === "speech" && messageType !== "audio")) return false;
+    || (input.kind === "speech" && messageType !== "audio")) return "unavailable";
 
   const entry = canonicalEntryFromVerifiedRoute(route, fromPhoneNumber, event.id);
-  const actor = entry && await resolveCanonicalParticipant(db, entry);
-  if (!actor) return false;
+  const actor = entry && await resolveCanonicalParticipant(db, entry, { allowLegacyCommercePhone: true });
+  if (!actor) return "unavailable";
   const now = input.now ?? new Date();
   return await withCanonicalParticipantLock(db, actor.canonicalPhone, async (tx) => {
     await assertInboundEventNotErased(tx, event.id);
-    if (!await tx.queryOne("SELECT id FROM users WHERE id = $1 AND identity_state = 'active'", [actor.userId])) return false;
+    if (!await tx.queryOne("SELECT id FROM users WHERE id = $1 AND identity_state = 'active'", [actor.userId])) return "unavailable";
     const stored = await tx.queryOne<{ allowed: boolean | null }>(
       `SELECT CASE WHEN $2 = 'ai' THEN paid_ai_allowed ELSE paid_speech_allowed END AS allowed
        FROM inbox_events WHERE id = $1 AND status = 'processing' FOR UPDATE`,
       [event.id, input.kind],
     );
-    if (!stored) return false;
-    if (stored.allowed !== null) return stored.allowed;
-    const count = async (key: string, rule: RateLimitRule) => {
-      try {
-        return await consumeRateLimit(tx, key, rule, now);
-      } catch {
-        throw new TransientProviderError("WhatsApp rate-limit counter is unavailable.");
-      }
-    };
+    if (!stored) return "unavailable";
+    if (stored.allowed !== null) return stored.allowed ? "allowed" : "limited";
     const rule = paidWork[input.kind];
     const actorHash = rateLimitDigest(input.secret, rule.name, actor.userId);
-    const decision = await count(`${rule.name}:${actorHash}`, rule);
+    const decision = await consumeRateLimit(tx, `${rule.name}:${actorHash}`, rule, now);
     await tx.execute(
       `UPDATE inbox_events
        SET paid_ai_allowed = CASE WHEN $2 = 'ai' THEN $3 ELSE paid_ai_allowed END,
@@ -56,10 +68,10 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
        WHERE id = $1`,
       [event.id, input.kind, decision.allowed],
     );
-    if (decision.allowed) return true;
+    if (decision.allowed) return "allowed";
 
     const noticeHash = rateLimitDigest(input.secret, notice.name, actor.userId);
-    const cooldown = await count(`${notice.name}:${noticeHash}`, notice);
+    const cooldown = await consumeRateLimit(tx, `${notice.name}:${noticeHash}`, notice, now);
     if (cooldown.allowed) {
       await enqueueOutboxCommand<WhatsAppSendCommandPayload>(tx, {
         tenantId: event.tenantId, domain: event.domain,
@@ -77,7 +89,7 @@ export async function allowWhatsAppPaidWork(db: AppDatabase, input: {
         },
       });
     }
-    return false;
+    return "limited";
   });
 }
 
