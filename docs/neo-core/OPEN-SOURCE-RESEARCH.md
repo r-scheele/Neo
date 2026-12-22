@@ -146,11 +146,11 @@ Commits, licences and attribution duties for every project are in the
 |---|---|
 | Durable tasks and schedules (#496, #497, #522) | Keep Neo's inbox/outbox; add no scheduler. Adapt ideas from pg-boss and DBOS |
 | Outbound requests (#278, #500) | Build one shared guard first; port the one in the MCP TypeScript SDK |
-| MCP client (#278) | Adopt the official client, pinned, behind a guard that refuses every redirect; no resend after a 401 or 403 on consequential calls |
+| MCP client (#278) | Adopt the official client, pinned, behind a guard that refuses every redirect; no automatic resend of consequential calls |
 | Provider manifest (#500) | Write Neo's own; take ideas from Activepieces and no code from Nango |
 | OpenAPI import (#536) | Adopt `@seriousme/openapi-schema-validator`, given parsed objects only |
 | Mapping (#537) | Write a small closed set of operations; add no expression language |
-| Public web reads (#632, #693) | Conditional: no live call until #694 confirms commercial use of the hosted service. Then use the MIT SDK behind an adapter. Do not self-host the AGPL server |
+| Public web reads (#632, #693) | Conditional: no live call until #694 confirms commercial use of the hosted service. Then call its HTTP API through Neo's guarded client (#758), not the SDK. Do not self-host the AGPL server |
 | Browser execution (#171) | Playwright, isolated from the API. Avoid Skyvern; do not adopt Browser Use or Steel now |
 | Malware scanning (#643, #512) | ClamAV daemon as a separate service, if about 4 GiB of memory is available |
 | OCR and extraction (#642) | Tesseract as the local baseline; add nothing heavier until fixtures show a need |
@@ -176,9 +176,18 @@ These came up while comparing code. None is fixed here.
    have this problem: they use a separate path that renews the claim before and after the
    work (659-704). #522 should first choose which path its commands use.
 4. **A dead-lettered command can block later commands on the same aggregate**
-   (`durable-queue.ts:268-276`). There are two exceptions: a dead letter whose
-   `reconciliation_status` is `failed` blocks nothing, and no dead letter blocks a later
-   `whatsapp_send`. Other later commands wait until the dead letter is reconciled as failed.
+   (`durable-queue.ts:268-276`). While the row is `dead_letter`, it blocks unless its
+   `reconciliation_status` is `failed` or the later command is a `whatsapp_send`. A
+   `reconciling` row blocks every later command. A blocked queue is released in one of
+   three ways:
+   - **Reconciled as failed.** The row stays `dead_letter` but no longer blocks. Only a
+     `reconciling` row can take this route (772, 804-808).
+   - **Verified late success.** The row moves to `completed`. From `dead_letter` this exists
+     only for programme messages (`neo_application_message`), and needs matching local
+     delivery evidence (771-783, 796-803).
+   - **Operator replay.** The row returns to `pending` and runs again (727-754). It releases
+     the queue when it settles. Payouts, refunds, programme messages and scheduled actions
+     refuse this route, as do some registration messages.
 
 ### 1. Durable tasks and schedules
 
@@ -232,21 +241,62 @@ redirect and then follows same-origin redirects itself. A guard that merely retu
 |---|---|---|
 | MCP-R1 | The guarded `fetch` ignores the caller's `redirect` value and **throws** on 301, 302, 303, 307 and 308. It never returns the response | Call it with `redirect` unset, `"follow"` and `"manual"`: each throws and the target gets no request |
 | MCP-R2 | Pass the guard as the transport's `fetch`, and set `requestInit.redirect: "error"` as a second barrier. Never set `redirectPolicy: "follow"` | Redirect the server POST, GET stream and DELETE, to the same and another origin: the target gets no request |
-| MCP-R3 | OAuth metadata, client registration, token and refresh requests use the same guard (`auth.ts:1729, 2288, 2620`) | Redirect each, to the same and another origin: the target gets no request and no credential |
-| MCP-R4 | Any request an auth provider makes with its own `fetch` also uses the guard. The SDK's redirect option does not reach these (`streamableHttp.ts:213-214`) | For each provider Neo ships, redirect its own request: refused. Use of the global `fetch` fails the test |
+| MCP-R3 | OAuth runs outside the tool call (see MCP-S1), so MCP-R2 does not cover it. One Neo OAuth module makes every OAuth request and passes the guard explicitly to each helper, as listed below | See "Testing OAuth redirects" |
+| MCP-R4 | Any request an auth provider makes with its own `fetch` also uses the guard. The SDK's redirect option does not reach these (`streamableHttp.ts:213-214`) | For each provider Neo ships, apply the same four checks as for OAuth |
 
-*Resending.* The client can send the same message again after a 401
-(`streamableHttp.ts:1080-1104`) and, separately, after a 403 with `insufficient_scope`
-(`1120-1131`, on by default at `409`). Both must be closed for consequential calls.
+*Wiring the guard into OAuth.* Each SDK helper uses the global `fetch` unless given another.
+Neo must pass the guard in these places (`auth.ts`):
 
-| ID | Requirement for #278 | Test |
+| Step | Helper | Where the guard goes |
 |---|---|---|
-| MCP-S1 | Supply only a token callback, with no `onUnauthorized`. Do not pass an `OAuthClientProvider`, which the transport adapts into one that can retry | Server answers 401: **exactly one POST** reaches the MCP endpoint and the call fails closed |
-| MCP-S2 | Set `onInsufficientScope: "throw"` | Server answers 403 `insufficient_scope`: **exactly one POST** reaches the MCP endpoint, no authorisation starts and the call fails closed |
-| MCP-S3 | Refresh or widen authorisation outside the call. A new attempt needs Neo's normal idempotency and confirmation checks | After either failure, no POST is sent until Neo starts a new attempt |
+| Protected-resource discovery | `discoverOAuthProtectedResourceMetadata` (1688) | Third argument |
+| Authorization-server discovery | `discoverAuthorizationServerMetadata` (1957) | `fetchFn` option |
+| Client registration | `registerClient` (2586) | `fetchFn` option |
+| Code exchange | `exchangeAuthorization` (2345) | `fetchFn` option |
+| Refresh | `refreshAuthorization` (2408) | `fetchFn` option |
+| Other grants, if used | `fetchToken` (2484) | `fetchFn` option |
 
-Stream reconnection is a separate setting (default two retries, `streamableHttp.ts:52-57`).
-Set it to zero for consequential calls, but do not count it as covering either case above.
+- Call these helpers directly. Do not use `auth()` or `discoverOAuthServerInfo()`: both hide
+  some guard errors. They ignore a failed resource discovery unless it is a `TypeError`
+  (1212-1227, 2086-2103), and `auth()` turns a failed refresh into a new authorisation
+  request (1444-1460). The #758 guard's error is not a `TypeError`.
+- Calling the helpers directly skips work `auth()` does. Neo must check and store the issuer
+  itself and apply the SDK's metadata defaults with `resolveClientMetadata` (2612-2614).
+- Give the guard its own approved host list for the authorization server. A host named by
+  the MCP server is not approved until Neo's configuration says so.
+- Any guard refusal ends the OAuth attempt. No step may fall back to another address.
+
+*Testing OAuth redirects.* Test each row in the table through Neo's OAuth module, not by
+calling the guard alone. Answer the first request with a 307 to the **same origin**, which
+the SDK alone would follow, and then repeat with another origin. Check all four:
+
+1. The original endpoint received exactly one request, so the step really ran.
+2. The redirect target received none.
+3. The guard recorded a redirect refusal, so the SDK's own rule did not hide missing wiring.
+4. Neo's OAuth step failed, saved no token or registration and started no new authorisation.
+
+Also replace the global `fetch` with one that throws, so any missed wiring fails. Apply the
+same checks to the transport in MCP-R2 and to providers in MCP-R4.
+
+*Resending.* The client has **five** ways to send a tool call again besides redirects. All
+must be closed for consequential calls.
+
+| ID | What resends | Requirement for #278 | Test: exactly one tool-call POST |
+|---|---|---|---|
+| MCP-S1 | A 401 (`streamableHttp.ts:1080-1104`) | Supply only a token callback, with no `onUnauthorized`. Do not pass an `OAuthClientProvider`, which the transport adapts into one that can retry | Server answers 401; the call fails closed |
+| MCP-S2 | A 403 `insufficient_scope` (`1120-1131`, on by default at `409`) | Set `onInsufficientScope: "throw"` | Server answers 403 with a valid `WWW-Authenticate` challenge; no authorisation starts |
+| MCP-S4 | An `input_required` result. By default the client answers it through registered handlers and sends the call again, up to 10 rounds (`client.ts:269-292`; defaults in `core-internal/src/shared/inputRequiredDriver.ts:30-36`) | Set `inputRequired: { autoFulfill: false }`. Neo asks the customer, then treats the answer as a new, confirmed attempt | Server answers `input_required` with a handler registered; the handler is not called |
+| MCP-S5 | A header mismatch error. The client reloads the tool list and calls again (`client.ts:2679-2722`) | Pass the approved, stored definition as `toolDefinition` on every call. That turns this path off (2691) and prevents use of an unreviewed definition | Server answers with that error; no tool list is fetched during the call |
+| MCP-S6 | A DPoP nonce challenge (`middleware.ts:149-185`) | Do not use the SDK's DPoP wrappers for these calls. If a provider requires DPoP, stop and design it separately | Server answers with a nonce challenge; the call fails closed |
+
+**MCP-S3:** refresh or widen authorisation outside the call. A new attempt needs Neo's normal
+idempotency and confirmation checks. Test that no POST follows any failure above until Neo
+starts a new attempt.
+
+In each test, finish connection setup first and count only POSTs carrying the tool call.
+MCP-S4 and MCP-S5 apply to protocol `2026-07-28` connections. Stream reconnection is a
+separate setting (default two retries, `streamableHttp.ts:52-57`): set it to zero for these
+calls, but do not count it as covering anything above.
 
 Neo must also:
 
@@ -291,24 +341,34 @@ hold money as integer minor units, and validate the result against its schema.
   (5.d.1) and grant a broad licence over content posted to the service (8.d).
   **#694 should obtain written confirmation covering Neo's commercial use before any
   live call.** Send no customer data.
-- The SDK has **two separate** ways to repeat a POST. Turn off both:
-  - `maxRetries: 1` on the client. The default of three attempts resends after a 502
-    (`src/v2/utils/httpClient.ts:46, 91-137`), which could create a second paid job.
-  - `autoResume: false` on each scrape. By default the SDK sends the scrape again when the
-    service says processing continues, up to five times or 20 minutes
-    (`src/v2/methods/scrape.ts:62-75, 119-150`). Upstream says this attaches to the job
-    already running.
-
-  Test that one scrape sends exactly one POST after a 502 and after a "processing
-  continues" response. Only batch scraping was seen to accept an idempotency key.
+- **Do not use the SDK for live calls at this version. Call the HTTP API through the #758
+  client instead.** The SDK can repeat a POST in three ways, and the third cannot be turned
+  off:
+  - After a 502, up to three attempts (`src/v2/utils/httpClient.ts:46, 91-137`).
+    `maxRetries: 1` stops this.
+  - When the service says processing continues, up to five more times or 20 minutes
+    (`src/v2/methods/scrape.ts:62-75, 119-150`). `autoResume: false` stops this.
+  - On a redirect. The SDK creates its Axios client without a redirect setting
+    (`httpClient.ts:49-60`), and Axios 1.22.0 then follows redirects
+    (`lib/adapters/http.js:1251-1327`). A 307 or 308 repeats the POST inside one attempt.
+- Axios can refuse redirects with `maxRedirects: 0`, but the SDK gives no supported way to
+  set it: the option is not in `FirecrawlClientOptions` (`src/v2/client.ts:131-148`) and the
+  Axios instance is private (`httpClient.ts:36`). Changing Axios's global defaults or
+  reaching into the private field would be fragile, so neither is recommended.
+- **FC-1:** the direct adapter sends one POST per call and never retries by itself. Test
+  **exactly one POST** in total after each of: a same-origin 307, a cross-origin 308, a 502, a
+  "processing continues" response and a dropped connection. The redirect target gets no
+  request or API key. After an unclear result, reconcile before starting another paid job.
+- Reconsider the SDK only if a later version lets Neo supply its own HTTP client or refuse
+  redirects, and it passes FC-1.
 - Set `maxAge` and `storeInCache` explicitly and store the observation time, so an old
   cached price is never shown as current. Vendor documentation says zero data retention
   is an Enterprise option.
 - Never set `skipTlsVerification` or a stealth proxy, and do not use a fallback to get
   round a site that refused access.
 
-A small direct HTTP adapter through Neo's own guard is a reasonable alternative to the
-SDK. The SDK adds `axios`, `zod`, `zod-to-json-schema` and a nested `firecrawl` package.
+The direct adapter also avoids adding `axios`, `zod`, `zod-to-json-schema` and a nested
+`firecrawl` package. Its cost is that Neo must maintain the request and response types it uses.
 
 **Browser execution (#171).** Neo has a fixture-only runtime
 (`platform/neo-api/src/neo-core/browser-runtime.ts`) and already uses Playwright in tests.
@@ -319,13 +379,46 @@ SDK. The SDK adds `axios`, `zod`, `zod-to-json-schema` and a nested `firecrawl` 
 | Browser Use | MIT, Python 3.11 or later. The model writes and runs Python. Its README calls domain rules "a guard for an aligned model, not a sandbox" (line 280) | Avoid as runtime |
 | Steel | Apache-2.0. Its API has no authentication and can navigate anywhere (`SECURITY.md`) | Avoid for now; possible later as an isolated worker |
 | Skyvern | AGPL-3.0, Python, telemetry on by default (`README.md:588-590`) | Avoid |
-| Stagehand | Assessed on 2026-12-15 | Still conditional; not re-read |
+| Stagehand | Assessed on 2026-12-15 | No recommendation until its retry and self-healing behaviour is read against BR-1 below |
 
 Run the browser outside the API process, as a non-root user, and set `chromiumSandbox: true`
 (it is off by default, `docs/src/api/params.md`). Give it
 no database access or provider secrets. Enforce allowed hosts **at the network**, because
 page scripts, frames and images also make requests. Keep submission behind Neo's
 confirmation, and never replay a submit automatically.
+
+**BR-1: one submit per confirmation.** A browser follows redirects itself, and a 307 or 308
+repeats a form POST. Playwright's `page.route` handler sees only the first address
+(`docs/src/api/class-page.md:3799`), so route rules alone cannot stop the second.
+
+- Intercept the confirmed submit and send it with `route.fetch` using `maxRedirects: 0` and
+  `maxRetries: 0`. The default is to follow 20 redirects (`class-route.md:512-523`). Treat a
+  307 or 308 as an unclear result for a person to check.
+- Set `serviceWorkers: "block"`, because service workers can bypass interception
+  (`class-page.md:3803`).
+- Do not use Playwright's separate request API for submits; it also follows redirects.
+- Test a submit answered by a same-origin 307, a cross-origin 308, a dropped connection and
+  a normal 303 result page: exactly one POST arrives each time. This interception has not
+  been tried in Neo. Until the test passes, a person must make consequential submits.
+
+**Other clients checked for the same problem**
+
+| Component | Can it repeat or redirect a consequential request? |
+|---|---|
+| MCP client | Yes: redirects and five resend paths. See MCP-R1 to R4 and MCP-S1 to S6 |
+| Firecrawl SDK | Yes: three ways, one with no supported switch. See FC-1 |
+| Playwright | Yes: browser redirects. See BR-1 |
+| OpenAPI validator | No network use when given a parsed object |
+| ClamAV daemon | Repeating a scan has no outside effect; `INSTREAM` over a private socket is not HTTP |
+| Tesseract | Local program; no request to repeat |
+| Scalar, Docling, PaddleOCR, SurveyJS, OpenTelemetry, promptfoo, Stagehand | Not checked. None is recommended; check before any of them handles a consequential or paid request |
+
+**CL-1, for every future client:** a consequential or paid call goes through the #758 client,
+or the component proves with a test that a same-origin 307, 401, 403, 502 and dropped
+connection each produce exactly one request.
+
+The #758 client is being built in PR #765. It is an open draft and its handling of malformed
+replies is still being repaired, so nothing here should be read as saying it is finished.
 
 ### 4. Document scanning and extraction
 
@@ -396,18 +489,22 @@ None changes a current decision.
 These are proposals; no issue was edited.
 
 - **#758** (opened since this research): one guarded outbound client and the checkout image
-  repair. Add MCP-R1, and say that the guard throws on a redirect.
+  repair, in progress in draft PR #765. It should meet MCP-R1.
 - **#497:** record the missed-run and clock-change rules above.
 - **#522:** state whether task commands use the generic outbox path or the scheduled-action
   path. On the generic path, require both fencing changes and test that a stale worker
-  cannot settle. Test ordering in three cases: an unresolved dead letter blocks the next
-  non-message command on that aggregate; one reconciled as `failed` does not; and a later
-  `whatsapp_send` is not blocked by either. Waits that must not block each other need
-  different aggregates.
-- **#278:** add MCP-R2 to MCP-R4 and MCP-S1 to MCP-S3 as acceptance criteria; review
+  cannot settle. Test ordering on one aggregate: an unresolved dead letter blocks the next
+  non-message command but not a `whatsapp_send`; a `reconciling` command blocks both. Then
+  test each release: reconciled as `failed`; verified late success of a programme message;
+  and operator replay, which releases only after the replayed command settles. Waits that
+  must not block each other need different aggregates.
+- **#278:** add MCP-R2 to MCP-R4 and MCP-S1 to MCP-S6 as acceptance criteria; review
   changed tool definitions.
 - **#536:** pass the validator parsed objects only; test that import touches no file or network.
-- **#632:** set `maxRetries: 1` and `autoResume: false`, and test for one POST. **#694:** settle Firecrawl's commercial-use terms first.
+- **#632:** its scope says to pin the official Node SDK. Change that to a direct adapter
+  through the #758 client, and add FC-1. **#694:** settle Firecrawl's commercial-use terms first.
+- **#171:** add BR-1. **#633 and other new integrations:** apply CL-1 to any paid or
+  consequential call.
 - **#643:** decide on memory first; require the three ClamAV settings and treat incomplete
   inspection as unresolved.
 - **#642:** start with Tesseract, and check model licences separately from code licences.

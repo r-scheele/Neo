@@ -12,13 +12,16 @@ operational detail for everything recommended.
 
 The reasons are in [Open-source research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). Projects
 assessed on 2026-12-15 stay in that document's source table; none of them has been
-adopted either.
+adopted either. Those marked conditional there, including Stagehand and A2UI, are **idea only**
+here until they have a record.
 
 ## Decisions
 
 - **Adopt:** use as a dependency or separate service once the issue is approved.
 - **Adapt:** take an idea, or port a small piece with attribution.
-- **Conditional:** consider only if a stated need is shown.
+- **Conditional:** consider only if the stated condition is met. Has a component record.
+- **Idea only:** named as something to look at. **This is not a recommendation or an approved
+  fallback.** It has no component record and cannot be adopted until a new decision adds one.
 - **Avoid:** do not use for the stated purpose.
 
 ## Before changing a status to "In use"
@@ -37,7 +40,8 @@ blocks the change.
 8. Integration-test evidence: test file, command, result and commit.
 9. Neo pull request and file paths.
 
-A conditional project with no record below needs one first.
+A component without a record cannot be adopted. Being named as an alternative, a fallback or
+an exit plan inside another record is not a recommendation.
 
 "Attribution needed" below assumes code is copied or shipped. Ideas alone need none, but
 name the source in the pull request.
@@ -61,7 +65,7 @@ name the source in the pull request.
 | Composio | [ComposioHQ/composio](https://github.com/ComposioHQ/composio) | `6f333e3d67e715e1a7d30db18c7d914a78818aa8` | MIT | Avoid service; adapt idea | Extra blocked address ranges | MIT notice if ported | #278, #500, #758 |
 | Nango | [NangoHQ/nango](https://github.com/NangoHQ/nango) | `b3469ee1a278e177f683e6d5c4ff83adc4f211da` | Elastic License 2.0 | Avoid | No code or catalogue data | Do not copy | #500 |
 | openapi-schema-validator | [seriousme/openapi-schema-validator](https://github.com/seriousme/openapi-schema-validator) | `c5b58e8074486452ba7315725973fa7c88411e7f` | MIT | Adopt | OpenAPI 3.0-3.2 validation of parsed objects | Keep MIT notice | #536 |
-| Scalar | [scalar/scalar](https://github.com/scalar/scalar) | `63c27efece3ddccbd467c90f7f662644d36d02f7` | MIT | Conditional | Fallback validator | Keep MIT notice | #536 |
+| Scalar | [scalar/scalar](https://github.com/scalar/scalar) | `63c27efece3ddccbd467c90f7f662644d36d02f7` | MIT | Conditional: only if the first choice fails | Fallback validator | Keep MIT notice | #536 |
 | swagger-parser | [APIDevTools/swagger-parser](https://github.com/APIDevTools/swagger-parser) | `4e6bc902e2e9daaf7a48dc070aeb1c802889ccb5` | MIT | Avoid | Nothing | None | #536 |
 | oas | [readmeio/oas](https://github.com/readmeio/oas) | `2c0e702012f7c99a901435ffade860b174c23da6` | MIT (`packages/oas`) | Avoid | Nothing | None | #536 |
 
@@ -69,7 +73,8 @@ name the source in the pull request.
 
 | Project | Repository | Commit | Licence | Decision | What we take | Attribution needed | Neo issues |
 |---|---|---|---|---|---|---|---|
-| Firecrawl JavaScript SDK | [firecrawl/firecrawl](https://github.com/firecrawl/firecrawl) (`apps/js-sdk/firecrawl`) | `25528c1c5e872a67638ddabebeffc331f6d77db2` | MIT; hosted service has separate terms | Conditional on #694 | Read client behind Neo's adapter | Keep MIT notice | #632, #693, #694 |
+| Firecrawl JavaScript SDK | [firecrawl/firecrawl](https://github.com/firecrawl/firecrawl) (`apps/js-sdk/firecrawl`) | `25528c1c5e872a67638ddabebeffc331f6d77db2` | MIT; hosted service has separate terms | Avoid at this version | Nothing; it cannot refuse redirects | None | #632, #693, #694 |
+| Firecrawl hosted API | [API documentation](https://docs.firecrawl.dev/) | Not applicable: hosted service | Hosted terms dated 2026-10-07 | Conditional on #694 | Read API, called through Neo's own client | None; terms apply | #632, #693, #694 |
 | Firecrawl server | [firecrawl/firecrawl](https://github.com/firecrawl/firecrawl) | `25528c1c5e872a67638ddabebeffc331f6d77db2` | AGPL-3.0 | Avoid | Nothing | Do not copy | #632, #693 |
 | Playwright | [microsoft/playwright](https://github.com/microsoft/playwright) | `3e38e4b306c5b944b6efe854ab6c9c9a2f94b52a` | Apache-2.0, with NOTICE | Adopt for #171; already used for tests | Browser driver in an isolated worker | Licence and NOTICE if shipped | #171 |
 | Browser Use | [browser-use/browser-use](https://github.com/browser-use/browser-use) | `68dd14f0b5203a086dac0f50acee6b3322e4bd7f` | MIT | Avoid | Nothing | None | #171 |
@@ -93,13 +98,13 @@ No Neo issue is assigned unless one is shown.
 
 | Project | Repository | Commit | Licence | Decision | What we take | Attribution needed | Neo issues |
 |---|---|---|---|---|---|---|---|
-| SurveyJS Form Library | [surveyjs/survey-library](https://github.com/surveyjs/survey-library) | `ac25572dd5ddbcf8772fd9cbcbcb847d9ecd4467` | MIT; Survey Creator is commercial | Conditional | Web form rendering, if needed | Keep MIT notice | None |
+| SurveyJS Form Library | [surveyjs/survey-library](https://github.com/surveyjs/survey-library) | `ac25572dd5ddbcf8772fd9cbcbcb847d9ecd4467` | MIT; Survey Creator is commercial | Idea only | Web form rendering, if needed | Keep MIT notice | None |
 | Form.io | [formio/formio](https://github.com/formio/formio) | `8b9fe9a29dfcd452f1ab7385b8921b06b70eb6dc` | OSL-3.0 | Avoid | Nothing | Do not copy | None |
 | Novu | [novuhq/novu](https://github.com/novuhq/novu) | `227500d60683af1d20cf088fa0ad6e70c470e819` | MIT, with proprietary enterprise parts | Avoid | Nothing | None | None |
-| OpenTelemetry JS | [open-telemetry/opentelemetry-js](https://github.com/open-telemetry/opentelemetry-js) | `a87d84147cf5f66c6a9155ff73f0aa594f73388f` | Apache-2.0 | Conditional | Tracing, if Neo adds it | Licence text if shipped | #98 |
+| OpenTelemetry JS | [open-telemetry/opentelemetry-js](https://github.com/open-telemetry/opentelemetry-js) | `a87d84147cf5f66c6a9155ff73f0aa594f73388f` | Apache-2.0 | Idea only | Tracing, if Neo adds it | Licence text if shipped | #98 |
 | Langfuse | [langfuse/langfuse](https://github.com/langfuse/langfuse) | `47805ed2f05b0856ead926b806cdc64a22f4cfaa` | MIT, except `ee` folders | Avoid for now | Nothing | None | #98 |
 | Phoenix | [Arize-ai/phoenix](https://github.com/Arize-ai/phoenix) | `ab69d292440ad398423ad401d337291a1364b191` | Elastic License 2.0; some client packages Apache-2.0 | Avoid | Nothing | Do not copy server code | #98 |
-| promptfoo | [promptfoo/promptfoo](https://github.com/promptfoo/promptfoo) | `f248b59b641d350a86b1776a40d4e01a9b8ec395` | MIT | Conditional | Development-only evaluation | Keep MIT notice | None |
+| promptfoo | [promptfoo/promptfoo](https://github.com/promptfoo/promptfoo) | `f248b59b641d350a86b1776a40d4e01a9b8ec395` | MIT | Idea only | Development-only evaluation | Keep MIT notice | None |
 | Mastra | [mastra-ai/mastra](https://github.com/mastra-ai/mastra) | `d98a50b2dce824e493670a088481b4d5e53dae66` | Apache-2.0, except `ee` folders | Avoid | Nothing | None | None |
 | OpenAI Agents SDK | [openai/openai-agents-js](https://github.com/openai/openai-agents-js) | `441e7e54e82995e2ec7142159fb285172c55f5f3` | MIT | Avoid | Nothing | None | None |
 | Pydantic AI | [pydantic/pydantic-ai](https://github.com/pydantic/pydantic-ai) | `cf3159ce4aec736bfa221e19906d423f40a94b50` | MIT | Avoid | Nothing | None | None |
@@ -117,7 +122,7 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Alternatives:** hand-written client (more protocol and OAuth risk); Composio (sends customer credentials to another service).
 - **Version:** 2.6.0 declared at the commit read. Exact release to pin: pending.
 - **Runtime and operations:** Node 20 or later; eight direct dependencies; no extra service.
-- **Security notes:** requirements MCP-R1 to R4 and MCP-S1 to S3 in the [research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). No private-address check found. No `stdio`.
+- **Security notes:** requirements MCP-R1 to R4 and MCP-S1 to S6 in the [research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). No private-address check found. No `stdio`.
 - **Actual modifications:** pending; none planned.
 - **Maintenance owner:** unassigned; #278 must name one. Re-run redirect and resend tests on every upgrade.
 - **Exit plan:** keep it behind a Neo interface that exposes no SDK types, so it can be replaced without changing tools or stored records.
@@ -135,7 +140,7 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Actual modifications:** pending. Expected: the changes above with no trusted-origin bypass, two extra blocked ranges, response streaming and a `fetch` interface.
 - **Maintenance owner:** unassigned; #758 must name one. Watch upstream and IANA range changes.
 - **Exit plan:** Neo owns the copy, so there is no package to remove. Keep one module so it can be replaced in one place.
-- **Integration-test evidence:** pending; must include a real pinned TLS connection on Node 24.
+- **Integration-test evidence:** pending. Work is under way in draft PR #765, which describes an original implementation with no copied code; its handling of malformed replies is still being repaired. If it merges that way, change this record to ideas only.
 
 ### @seriousme/openapi-schema-validator
 
@@ -147,8 +152,21 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Security notes:** a one-line string is read as a file path. Pass only a copy of a parsed object.
 - **Actual modifications:** pending; none planned.
 - **Maintenance owner:** unassigned; #536 must name one.
-- **Exit plan:** hide it behind one validate function; swap to Scalar and re-run the same fixtures.
+- **Exit plan:** hide it behind one validate function; if it must go, complete the Scalar record below and re-run the same fixtures.
 - **Integration-test evidence:** pending; must prove import touches no file or network.
+
+### Scalar OpenAPI validator (fallback)
+
+- **Decision and issue:** conditional for #536, only if `@seriousme/openapi-schema-validator` fails Neo's fixtures or stops being maintained.
+- **Why:** it also has 3.0, 3.1 and 3.2 schemas.
+- **Alternatives:** the first choice above; refusing OpenAPI import.
+- **Version:** `@scalar/openapi-validator` 0.1.35 at the commit read. Exact release to pin: pending.
+- **Runtime and operations:** in-process; adds `@scalar/helpers`, `@scalar/json-schema-validator`, `@scalar/types` and `yaml`. Node version and size: pending.
+- **Security notes:** pre-1.0, so expect breaking changes. Its handling of strings, files, URLs and external references has **not** been reviewed and must be first.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; the #536 owner must accept it.
+- **Exit plan:** the same single validate function as the first choice.
+- **Integration-test evidence:** pending; must pass the same fixtures and no-network test.
 
 ### Playwright (browser worker)
 
@@ -157,11 +175,11 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Alternatives:** Stagehand (conditional); Browser Use (runs model-written Python); Steel (unauthenticated API); Skyvern (AGPL).
 - **Version:** the commit read is an unreleased 1.67.0-next. Released version for the worker: pending.
 - **Runtime and operations:** separate worker and image with browser binaries. Memory per session: not measured.
-- **Security notes:** set `chromiumSandbox: true`; run as non-root with a seccomp profile; enforce hosts at the network; no database or provider secrets.
+- **Security notes:** BR-1, one submit per confirmation; set `chromiumSandbox: true`; run as non-root with a seccomp profile; enforce hosts at the network; no database or provider secrets.
 - **Actual modifications:** pending; none planned.
 - **Maintenance owner:** unassigned; #171 must name one. Browser security updates need a schedule.
 - **Exit plan:** keep it behind the existing browser runtime interface; stop the worker and hand tasks to a person.
-- **Integration-test evidence:** pending. Existing Playwright tests do not count.
+- **Integration-test evidence:** pending; must include BR-1. Existing Playwright tests do not count.
 
 ### Tesseract
 
@@ -176,16 +194,44 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Exit plan:** keep a neutral result (text, page, position, confidence) so the engine can change; fall back to asking the customer.
 - **Integration-test evidence:** pending; needs the labelled fixtures in #642.
 
-### Firecrawl hosted service and JavaScript SDK
+### Docling (candidate)
 
-- **Decision and issue:** conditional for #632 and #693. **Blocked by #694** until commercial use is confirmed in writing.
-- **Why:** reads varied public pages without Neo running browsers for them.
-- **Alternatives:** official feeds first; a small direct adapter through Neo's guard; Tavily or Apify under #693; self-hosting (AGPL and heavy).
-- **Version:** SDK 4.61.0 at the commit read. Exact release to pin: pending.
-- **Runtime and operations:** paid external service; needs an API key, credit limits and monitoring. Cost: not measured.
-- **Security notes:** public URLs only; no customer data; `maxRetries: 1` and `autoResume: false`; treat page content as untrusted.
+- **Decision and issue:** conditional for #642, only if Tesseract fails on tables or layout in Neo's fixtures.
+- **Why:** it extracts tables and page layout, which plain OCR does not.
+- **Alternatives:** Tesseract with customer confirmation; managed extraction, listed in #642.
+- **Version:** 2.159.1 at the commit read. Exact release and models to pin: pending.
+- **Runtime and operations:** Python 3.10 or later in its own image. Upstream describes the base as about 50 MB, before PDF, OCR and model extras. Memory and speed: not measured.
+- **Security notes:** scanned files only; no network at run time, so models must be built into the image; keep remote services and external plugins off.
+- **Licences:** MIT code. Each model has its own licence, not yet checked.
 - **Actual modifications:** pending; none planned.
-- **Maintenance owner:** unassigned; #632 must name one.
+- **Maintenance owner:** unassigned; #642 must name one who can maintain Python.
+- **Exit plan:** the same neutral result as Tesseract; remove the image.
+- **Integration-test evidence:** pending; needs the labelled fixtures in #642.
+
+### PaddleOCR (benchmark candidate)
+
+- **Decision and issue:** conditional for #642, for a **benchmark only**, if Tesseract fails on phone photos. Production use needs a new decision.
+- **Why:** it is a separate OCR engine to compare on difficult photos.
+- **Alternatives:** Tesseract with better image preparation; asking for a clearer photo.
+- **Version:** pending; none was read from the package metadata.
+- **Runtime and operations:** Python 3.9 or later with PaddleX. Memory, speed and image size: not measured.
+- **Security notes:** synthetic or approved fixtures only; no network at run time; no customer documents.
+- **Licences:** Apache-2.0 code. Models not yet checked.
+- **Actual modifications:** pending; none planned.
+- **Maintenance owner:** unassigned; the #642 benchmark owner must accept it.
+- **Exit plan:** delete the benchmark image; nothing in Neo may depend on it.
+- **Integration-test evidence:** pending.
+
+### Firecrawl hosted API, through Neo's own client
+
+- **Decision and issue:** conditional for #632 and #693. **Blocked by #694** until commercial use is confirmed in writing, and by #758 for the client.
+- **Why:** reads varied public pages without Neo running browsers for them.
+- **Alternatives:** official feeds first; Tavily or Apify under #693; the JavaScript SDK (avoided: it cannot refuse redirects); self-hosting (AGPL and heavy).
+- **Version:** API v2, as used by SDK 4.61.0 at the commit read. Exact contract to pin: pending.
+- **Runtime and operations:** paid external service; needs an API key, credit limits and monitoring. No new package. Cost: not measured.
+- **Security notes:** requirement FC-1, one POST per call with redirects refused; public URLs only; no customer data; treat page content as untrusted.
+- **Actual modifications:** not applicable to a hosted API; adapter pending.
+- **Maintenance owner:** unassigned; #632 must name one, including for API type changes.
 - **Exit plan:** neutral read contract with stored source and time; disable the provider and fall back to feeds or "unavailable".
 - **Integration-test evidence:** pending; use a fake service until #694 is settled.
 
