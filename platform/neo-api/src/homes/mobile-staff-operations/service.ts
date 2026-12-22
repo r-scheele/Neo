@@ -1,5 +1,6 @@
 import { recordStaffActionEvent } from "./audit";
 import type { AppDatabase } from "../../shared/db";
+import { cutHeldNumbersFromStaffText } from "../homes-privacy";
 import { INSPECTION_SERVICES } from "../mobile-inspection-trust/agents";
 import { applyStaffInspectionOperation, inspectionOffer, inspectionOperationSummary, staffInspectionAgents, staffInspectionRequests } from "./inspections";
 
@@ -80,6 +81,36 @@ export const STAFF_ACTION_CAPABILITIES: Record<StaffActionType, keyof StaffCapab
   approve_verified: "canModerateListings", reject_verified: "canModerateListings", revoke_verified: "canModerateListings",
 };
 
+/** Profile fields that are structured values (enums and timestamps), validated as such, not text. */
+const STRUCTURED_PROFILE_FIELDS = new Set(["status", "feeCadence", "approvedAt", "approvalExpiresAt", "services"]);
+
+/**
+ * A staged inspector profile with every staff-typed string, and every string in a list (languages),
+ * cut like a reason: renters read the name, city, service area, scope and languages on the agent list.
+ */
+async function cutInspectionProfileText(db: AppDatabase, tenantId: string, profile: string): Promise<string> {
+  let value: unknown;
+  try { value = JSON.parse(profile); } catch { return profile; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return profile;
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const cut = async (text: string) => {
+    const result = await cutHeldNumbersFromStaffText(db, tenantId, text);
+    changed ||= result !== text;
+    return result;
+  };
+  for (const [field, text] of Object.entries(record)) {
+    if (STRUCTURED_PROFILE_FIELDS.has(field)) continue;
+    if (typeof text === "string") record[field] = await cut(text);
+    else if (Array.isArray(text)) {
+      const items: unknown[] = [];
+      for (const item of text as unknown[]) items.push(typeof item === "string" ? await cut(item) : item);
+      record[field] = items;
+    }
+  }
+  return changed ? JSON.stringify(record) : profile;
+}
+
 /**
  * Consequential staff actions run in two steps: the staff member reviews a
  * staged confirmation, then confirms it. The staged payload binds the action
@@ -101,9 +132,12 @@ export async function stageStaffOperation(
 ): Promise<StaffConsequentialConfirmationStage> {
   requireStaffCapability(actor, STAFF_ACTION_CAPABILITIES[input.actionType]);
   const subject = await staffSubject(db, actor, input.actionType, input.subjectId, false, input.options ?? {});
-  const reason = input.reason.trim();
+  // Free text staff type is cut of every held number in the tenant before the payload, digest and
+  // shown summary are built, so the confirmation, the action and its history keep the cut text.
+  const reason = await cutHeldNumbersFromStaffText(db, actor.tenantId, input.reason.trim());
   if (!reason) throw new Error("Homes staff actions require a reason.");
   const options = { ...input.options };
+  if (input.actionType === "register_inspection_agent" && options.profile) options.profile = await cutInspectionProfileText(db, actor.tenantId, options.profile);
   if ((input.actionType === "register_inspection_agent" || input.actionType === "publish_inspection_slots") && Number(options.expectedVersion) !== subject.version) {
     throw new Error("The inspector record changed. Refresh and review the current approval again.");
   }

@@ -1,4 +1,4 @@
-import { homesErasureAuthority } from "./homes-erasure-fixture";
+import { homesErasureAuthority, seedActiveErasureHolds } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -9,7 +9,7 @@ import { createAdminAuthChallenge,verifyAdminAuthChallenge,adminSessionContext,a
 import { createOrResumeHomesListingDraft,addHomesListingMedia,publishHomesListing,setHomesListingLocation,stageHomesListingPublication,updateHomesListingDetails } from '../src/homes/homes-listings';
 import { createOrResumeHomesSearchDraft,updateHomesSearch,stageHomesSearchAction,confirmHomesSearchAction } from '../src/homes/homes-searches';
 import { evaluateHomesSearchMatches } from '../src/homes/homes-matching';
-import { changeHomesSelfVisit,completeHomesManualReminder,homesOperationsQueue,homesPropertyDetail,homesSelfVisits,homesStaffOwnsConversation,listHomesProperties,proposeHomesSelfVisit,requestHomesOperation,requestHomesSelfVisit,saveHomesProperty,updateHomesOperation } from '../src/homes/homes-renter-journey';
+import { changeHomesSelfVisit,completeHomesManualReminder,homesOperationsForRenter,homesOperationsQueue,homesPropertyDetail,homesSelfVisits,homesStaffOwnsConversation,listHomesProperties,proposeHomesSelfVisit,requestHomesOperation,requestHomesSelfVisit,saveHomesProperty,updateHomesOperation } from '../src/homes/homes-renter-journey';
 import { deleteHomesParticipantData } from '../src/homes/homes-privacy';
 import { stageHomesVisitAcceptance,confirmHomesVisitAcceptance } from '../src/homes/homes-visit-confirmation';
 import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
@@ -179,5 +179,22 @@ test('Saved comparison stays concise while full costs and private notes remain b
  await db.execute("UPDATE homes_listings SET status='withdrawn' WHERE id=$1",[homes[1]!.listingId]);assert.match((await turn('compare saved')).message.body!,/saved home has changed/);
  await saveHomesProperty(db,x.scope,homes[0]!.id,false,undefined,'remove-long-comparison-home');const removed=await turn(`homes:note:view:${homes[0]!.id}`);assert.notEqual(removed.outcome,'homes_private_note');assert.ok(!notes.some(n=>(removed.message.body??'').includes(n)));assert.equal((await turn(`homes:compare:${homes.map(h=>h.id).join(',')}:1`)).outcome,'homes_compare_unavailable');
  for(const home of homes.slice(1))await saveHomesProperty(db,x.scope,home.id,false,undefined,`remove-${home.id}`);const empty=await turn('compare saved');assert.match(empty.message.body!,/haven’t saved any homes/);assert.equal(empty.message.interactive?.type,'button');
+ }finally{await db.close();}
+});
+
+// R88C4-2 (ENG-PLAN-0088 88C): staff text the renter reads (a support reply, a visit's access,
+// charges and meeting details) loses the number of every active erasure hold in the tenant.
+test('Staff replies and visit proposals written during an erasure hold reach the renter without the held number',async context=>{
+ context.mock.timers.enable({apis:['Date'],now:Date.parse(now)});const db=openTestDatabase();await runMigrations(db);try{
+  const x=await setup(db);await seedActiveErasureHolds(db,'neo-homes',['+2348000077001']);const held='0800 007 7001';
+  const support=await requestHomesOperation(db,x.scope,{kind:'support',question:'Who is the lister?',sourceEventId:'held-help'});
+  await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:support.id,version:1,action:'claim',sourceEventId:'held-claim'});
+  await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:support.id,version:2,action:'reply',reply:`Do not pay ${held}; we removed that listing`,sourceEventId:'held-reply'});
+  assert.equal((await homesOperationsForRenter(db,x.scope)).find(task=>task.id===support.id)?.reply,'Do not pay [number removed]; we removed that listing');
+  const visit=await requestHomesSelfVisit(db,x.scope,x.match.id,'held-visit');const task=(await homesOperationsQueue(db,x.scope.tenantId,x.staff)).find(t=>t.kind==='visit')!;
+  await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:task.id,version:task.version,action:'claim',sourceEventId:'held-visit-claim'});
+  await proposeHomesSelfVisit(db,x.scope.tenantId,x.staff,{id:visit.id,version:1,slotAt:'2026-10-08T12:00:00Z',accessEvidence:`Supplier confirmed by phone; not ${held}`,charges:`No fee; ignore ${held}`,meeting:`Meet the caretaker, not ${held}`,meetingAuthorized:true,sourceEventId:'held-proposal'});
+  const proposed=(await homesSelfVisits(db,x.scope)).find(row=>row.id===visit.id) as unknown as {access_evidence:string;charges_text:string;meeting_details:string};
+  assert.deepEqual({access:proposed.access_evidence,charges:proposed.charges_text,meeting:proposed.meeting_details},{access:'Supplier confirmed by phone; not [number removed]',charges:'No fee; ignore [number removed]',meeting:'Meet the caretaker, not [number removed]'});
  }finally{await db.close();}
 });

@@ -2,6 +2,7 @@ import { inspectionMutation } from "./mutation";
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
+import { cutHeldNumbersFromStaffText } from "../homes-privacy";
 import { inspectionBadRequest, inspectionConflict, inspectionNotFound, requireStaff } from "./authorization";
 import { boundedText, isoTimestamp, normalizeArea, optionalText, parseJsonObject, sha256 } from "./support";
 import type {
@@ -133,7 +134,8 @@ export async function reviewListingVerification(
     requireStaff(actor);
     const now = input.now ?? new Date().toISOString();
     const staffId = actor.staffUserId ?? actor.staffRole ?? "staff";
-    const note = optionalText(input.note, "Review note", 1_000);
+    // Staff notes are cut of every held number before the row and the mutation-result cache store them.
+    const note = await cutHeldNumbersFromStaffText(db, actor.tenantId, optionalText(input.note, "Review note", 1_000));
     const sourceEventId = boundedText(input.sourceEventId, "Source event", 200);
     const validUntil = input.validUntil ? isoTimestamp(input.validUntil, "Validity end") : undefined;
     const row = await db.queryOne<ReviewRow>("SELECT * FROM homes_verification_reviews WHERE tenant_id = $1 AND id = $2", [actor.tenantId, input.reviewId]);
@@ -289,7 +291,7 @@ export async function reviewListingRiskSignal(
   return await inspectionMutation(db, actor, "reviewListingRiskSignal", input, async (db) => {
     requireStaff(actor);
     const now = input.now ?? new Date().toISOString();
-    const note = optionalText(input.note, "Review note", 1_000);
+    const note = await cutHeldNumbersFromStaffText(db, actor.tenantId, optionalText(input.note, "Review note", 1_000));
     const sourceEventId = boundedText(input.sourceEventId, "Source event", 200);
     const row = await db.queryOne<SignalRow>("SELECT * FROM homes_listing_risk_signals WHERE tenant_id = $1 AND id = $2", [actor.tenantId, input.signalId]);
     if (!row) throw inspectionNotFound("That review signal was not found.");
@@ -334,10 +336,10 @@ export async function recordIdentityCheck(
     if (level !== "phone_linked" && level !== "document_reviewed") throw inspectionBadRequest("Identity check level is not supported.");
     const status = input.status;
     if (!["pending", "verified", "rejected", "expired", "revoked"].includes(status)) throw inspectionBadRequest("Identity check status is not supported.");
-    const method = boundedText(input.method, "Identity method", 80);
-    const evidenceReference = boundedText(input.evidenceReference, "Evidence reference", 120);
+    const method = await cutHeldNumbersFromStaffText(db, actor.tenantId, boundedText(input.method, "Identity method", 80));
+    const evidenceReference = await cutHeldNumbersFromStaffText(db, actor.tenantId, boundedText(input.evidenceReference, "Evidence reference", 120));
     const expiresAt = input.expiresAt ? isoTimestamp(input.expiresAt, "Expiry") : undefined;
-    const note = optionalText(input.note, "Review note", 1_000);
+    const note = await cutHeldNumbersFromStaffText(db, actor.tenantId, optionalText(input.note, "Review note", 1_000));
     const sourceEventId = boundedText(input.sourceEventId, "Source event", 200);
     await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`inspection-identity:${actor.tenantId}:${participantId}:${level}:${method}`]);
     const existing = await db.queryOne<IdentityRow>(
