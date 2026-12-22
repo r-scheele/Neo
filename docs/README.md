@@ -50,7 +50,7 @@ The accepted Neo Core programme has durable records under [`docs/neo-core/`](neo
 - [Current state](neo-core/CURRENT-STATE.md): verified baseline, evidence and current constraints.
 - [Target architecture](neo-core/TARGET-ARCHITECTURE.md) and [architecture decisions](neo-core/ARCHITECTURE-DECISIONS.md): workspace tenancy, application engine, shared capabilities and preserved Platform Core boundaries.
 - [Requirements traceability](neo-core/REQUIREMENTS-TRACEABILITY.md), [issue index](neo-core/ISSUE-INDEX.md), [issue manifest](neo-core/issue-manifest.json) and [execution order](neo-core/EXECUTION-ORDER.md): mapping from requirements to real GitHub work.
-- [Open-source research](neo-core/OPEN-SOURCE-RESEARCH.md), [current status](neo-core/CURRENT-STATUS.md) and [handoff](neo-core/HANDOFF.md): research decisions and the exact resumable programme checkpoint.
+- [Open-source research](neo-core/OPEN-SOURCE-RESEARCH.md), [adoption register](neo-core/OPEN-SOURCE-ADOPTION-REGISTER.md), [current status](neo-core/CURRENT-STATUS.md) and [handoff](neo-core/HANDOFF.md): research decisions and the exact resumable programme checkpoint.
 
 ## 5. Understand decisions and remaining work
 
