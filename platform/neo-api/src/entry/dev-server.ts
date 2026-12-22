@@ -11,7 +11,7 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { inboxEventPrivacyErased, NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
@@ -800,7 +800,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
           });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
@@ -877,7 +877,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           ?? headerValue(request.headers["x-neo-payout-signature"]);
         try {
           const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -929,7 +929,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const eventType = paystackEventType(rawBody);
           if (eventType.startsWith("transfer.")) {
             const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
-            checkCallbackReplay(result, rawBody);
+            await checkCallbackReplay(db, result, rawBody);
             observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
             send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
             queueMicrotask(() => void runWorker());
@@ -942,7 +942,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           }
 
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody, traceId: requestId });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -964,7 +964,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new WebhookReceiptError(400, "Flutterwave webhook requires the Flutterwave payment provider.");
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody, traceId: requestId });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -984,7 +984,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -1004,7 +1004,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
-          checkCallbackReplay(result, rawBody);
+          await checkCallbackReplay(db, result, rawBody);
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
@@ -1362,8 +1362,9 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function checkCallbackReplay(result: { duplicate: boolean; event: { payloadHash: string } } | undefined, rawBody: string): void {
-  if (result?.duplicate && result.event.payloadHash !== createHash("sha256").update(rawBody).digest("hex")) {
+async function checkCallbackReplay(db: AppDatabase, result: { duplicate: boolean; event: { id: string; payloadHash: string } } | undefined, rawBody: string): Promise<void> {
+  if (result?.duplicate && result.event.payloadHash !== createHash("sha256").update(rawBody).digest("hex")
+    && !await inboxEventPrivacyErased(db, result.event.id)) {
     throw new WebhookReceiptError(409, "Callback event ID was reused with different details.");
   }
 }
