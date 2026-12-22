@@ -62,8 +62,8 @@ function extractHomesDemandCriteria(
 
   const clauses = body.split(/,(?!\s*(?:monthly|yearly|annual(?:ly)?)\b)(?:(?<!\d,)|(?!\d))|;|\bwith\b|\.(?:\s+|$)/i).flatMap((clause) => {
     const between = scanLocalValues(clause, options.allowBareBudget ? "reply" : undefined).amounts.find(amount => amount.between && amount.range);
-    if (!between) return clause.split(/\band\b/i);
-    const [period, ...rest] = clause.slice(between.end).split(/\band\b/i);
+    if (!between) return clause.split(/\b(?:and|but)\b/i);
+    const [period, ...rest] = clause.slice(between.end).split(/\b(?:and|but)\b/i);
     return [clause.slice(0, between.end) + period, ...rest];
   });
   let budgetNeedsClarification: true | string | undefined;
@@ -88,8 +88,11 @@ function extractHomesDemandCriteria(
       budgets.length = 0;
     }
   }
-  if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits && !isNonBudgetAmount(body) && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
-    budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits, cue: false });
+  if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits) {
+    const budgetMeaning = clauses.filter(clause => !isNonBudgetAmount(clause)).join(", ");
+    if (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(budgetMeaning) || parseRentPeriod(budgetMeaning)) {
+      budgets.push({ clause: budgetMeaning, minorUnits: options.unresolvedBudgetMinorUnits, cue: false });
+    }
   }
   let ambiguousRentBudget: HomesDemandCriteriaExtraction["ambiguousRentBudget"];
   for (const { clause, minorUnits } of budgets) {

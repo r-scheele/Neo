@@ -346,12 +346,21 @@ test("round five everyday messages distinguish spending limits, listing amounts 
       ["within 90m radius of the school", undefined],
       ["Salary 350k monthly, budget 850k yearly", 85_000_000],
       ["Agency fee max 80k; my budget is 930k yearly", 93_000_000],
+      ["I earn 420k monthly but have no budget yet", undefined],
+      ["I earn 420k monthly but my budget is 880k yearly", 88_000_000],
+      ["My salary is 380k monthly, but I haven't set a budget", undefined],
+      ["I am paying 750k yearly now but I can afford 1.2m a year", 120_000_000],
     ] as const) {
       const result = extractHomesFollowUpDemandCriteria(message, "2026-12-22T12:00:00Z", { allowBareBudget });
       assert.equal(result.criteria.maxRentMinorUnits, amount, message);
       assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
     }
   }
+  const unresolved = { allowBareBudget: true, unresolvedBudgetMinorUnits: 88_000_000 };
+  const noBudget = extractHomesFollowUpDemandCriteria("I earn 420k monthly but have no budget yet", "2026-12-22T12:00:00Z", unresolved);
+  assert.equal(noBudget.criteria.maxRentMinorUnits, undefined);
+  const budgetMeaning = extractHomesFollowUpDemandCriteria("I earn 420k monthly but my earlier figure is the annual rent limit", "2026-12-22T12:00:00Z", unresolved);
+  assert.equal(budgetMeaning.criteria.maxRentPeriod, "annual");
   for (const [message, minimum, maximum] of [
     ["No replicas please I need the jacket above 30k", 30000, undefined],
     ["I don't mind paying above 18k", 18000, undefined],
