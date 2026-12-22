@@ -1,0 +1,78 @@
+import { createHash } from "node:crypto";
+import type { IncomingUploadFile } from "../shared/uploads";
+
+export type DocumentScanState = "pending" | "accepted" | "rejected" | "infected" | "unsupported" | "failed" | "timed_out" | "unavailable";
+export type NeoDocumentInspection = (file: Readonly<IncomingUploadFile>, signal: AbortSignal) => Promise<DocumentScanState>;
+
+export const MAX_DOCUMENT_SCAN_ATTEMPTS = 3;
+const DOCUMENT_SCAN_TIMEOUT_MS = 8_000;
+const nonCleanMessages = {
+  pending: "The file check is pending. Retry the upload.",
+  rejected: "The file did not pass document inspection. Send another file.",
+  infected: "The file did not pass document inspection because unsafe content was detected. Send another file.",
+  unsupported: "The file type or contents cannot be checked. Send a supported file.",
+  failed: "The file check failed. Retry the upload.",
+  timed_out: "The file check timed out. Retry the upload.",
+  unavailable: "Document inspection is unavailable. Try again later.",
+  legacy: "This file has no recorded scan clearance. Upload a fresh copy.",
+  exhausted: "The file check could not be completed. Start a new upload.",
+  changed: "The stored file no longer matches the scan result. Upload a fresh copy.",
+} satisfies Record<Exclude<DocumentScanState, "accepted"> | "legacy" | "exhausted" | "changed", string>;
+
+export class NeoDocumentClearanceError extends Error {
+  readonly code: "invalid_file" | "unavailable";
+  constructor(public readonly state: keyof typeof nonCleanMessages) {
+    super(nonCleanMessages[state]);
+    this.name = "NeoDocumentClearanceError";
+    this.code = state === "rejected" || state === "infected" || state === "unsupported" ? "invalid_file" : "unavailable";
+  }
+}
+
+export function documentDigest(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+export type RecordedClearance = {
+  scan_state: DocumentScanState | null;
+  scan_digest: string | null;
+  content_hash: string | null;
+};
+
+export function requireDocumentClearance(revision: RecordedClearance): string {
+  if (revision.scan_state !== "accepted") throw new NeoDocumentClearanceError(revision.scan_state ?? "legacy");
+  if (!revision.scan_digest || revision.scan_digest !== revision.content_hash) throw new NeoDocumentClearanceError("legacy");
+  return revision.scan_digest;
+}
+
+export async function inspectDocument(
+  file: IncomingUploadFile, inspect: NeoDocumentInspection, timeoutMs = DOCUMENT_SCAN_TIMEOUT_MS,
+): Promise<DocumentScanState> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<"timed_out">((resolve) => {
+      timer = setTimeout(() => {
+        resolve("timed_out");
+        controller.abort();
+      }, timeoutMs);
+    });
+    const state = await Promise.race([inspect({ ...file, data: Buffer.from(file.data) }, controller.signal), timeout]);
+    switch (state) {
+      case "accepted":
+      case "pending":
+      case "rejected":
+      case "infected":
+      case "unsupported":
+      case "failed":
+      case "timed_out":
+      case "unavailable":
+        return state;
+      default:
+        return "failed";
+    }
+  } catch {
+    return "failed";
+  } finally {
+    clearTimeout(timer);
+  }
+}

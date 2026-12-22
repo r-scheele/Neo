@@ -401,13 +401,59 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     };
     await assert.rejects(uploadPublicNeoDocument(db, { ...upload, requestId: second.requestId }, services), { code: "invalid_token" });
     assert.equal(readCount + writeCount, 0);
-    await assert.rejects(uploadPublicNeoDocument(db, upload, { ...services, inspect: async () => "rejected" }), { code: "invalid_file" });
+    const infected = { ...upload, operationKey: "synthetic-infected" };
+    await assert.rejects(uploadPublicNeoDocument(db, infected, { storage, inspect: async () => "infected" }),
+      { code: "invalid_file", state: "infected" });
+    await assert.rejects(uploadPublicNeoDocument(db, infected, { storage, inspect: async () => assert.fail("Terminal refusal must not rescan") }),
+      { state: "infected" });
+
+    const scanRecord = (op: string) => db.queryOne<{ id: string; scan_state: string; scan_attempts: number; scan_digest: string | null }>(
+      "SELECT id, scan_state, scan_attempts, scan_digest FROM neo_document_revisions WHERE request_id = $1 AND operation_key = $2",
+      [request.requestId, op],
+    );
+    assert.equal((await scanRecord(infected.operationKey))?.scan_state, "infected");
+    const transient = { ...upload, operationKey: "synthetic-transient" };
+    const pendingReader = concurrentDb;
+    await assert.rejects(uploadPublicNeoDocument(db, transient, { storage, inspect: async () => {
+      const stage = await scanRecord(transient.operationKey);
+      assert.equal(stage?.scan_state, "pending");
+      assert.equal(stage!.scan_digest, null);
+      const ref = { ...request, documentId: stage!.id };
+      await assert.rejects(readNeoDocumentForReviewer(pendingReader, storage, owner.id, ref), { state: "pending" });
+      await assert.rejects(readPublicNeoDocument(pendingReader, storage, { ...ref, token: uploadLink.token }), { state: "pending" });
+      return "pending";
+    } }), { state: "pending" });
+    await assert.rejects(uploadPublicNeoDocument(db, transient, { storage, inspect: async () => { throw new Error("Synthetic scan failure"); } }),
+      { state: "failed" });
+    await assert.rejects(uploadPublicNeoDocument(db, transient, { storage, inspect: async () => "timed_out" }), { state: "timed_out" });
+    await assert.rejects(uploadPublicNeoDocument(db, transient, services), { state: "exhausted" });
+    assert.equal((await scanRecord(transient.operationKey))?.scan_attempts, 3);
+    await assert.rejects(uploadPublicNeoDocument(db, { ...upload, operationKey: "missing-scanner" }, { storage }), { state: "unavailable" });
+    assert.equal((await scanRecord("missing-scanner"))?.scan_state, "unavailable");
     assert.equal(readCount + writeCount, 0);
+    const quarantineCleanup = { workspaceId: workspace.id, now: new Date(Date.now() + 16 * 60_000).toISOString() };
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, quarantineCleanup), { removed: 3, retry: 0 });
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, quarantineCleanup), { removed: 0, retry: 0 });
+    const swapped = { ...upload, operationKey: "synthetic-storage-swap" };
+    await assert.rejects(uploadPublicNeoDocument(db, swapped, { ...services, storage: {
+      ...storage,
+      async put(key, saved) {
+        await storage.put(key, { ...saved, data: Buffer.from("%PDF-1.7\nSynthetic storage swap") });
+      },
+    } }), { code: "conflict" });
+    assert.equal((await scanRecord(swapped.operationKey))?.scan_digest, null);
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, quarantineCleanup), { removed: 1, retry: 0 });
+    assert.equal(files.size, 0);
+    writeCount = 0;
     const [firstDocument, retryReceipt] = await Promise.all([
       uploadPublicNeoDocument(db, upload, services),
       uploadPublicNeoDocument(concurrentDb, upload, services),
     ]);
     assert.deepEqual(retryReceipt, firstDocument);
+    const clearance = await scanRecord(upload.operationKey);
+    assert.equal(clearance?.scan_state, "accepted");
+    assert.equal(clearance?.scan_attempts, 1);
+    assert.match(clearance!.scan_digest!, /^[a-f0-9]{64}$/);
     assert.equal(firstDocument.status, "awaiting_review");
     assert.deepEqual(await uploadPublicNeoDocument(db, upload, services), firstDocument);
     await assert.rejects(uploadPublicNeoDocument(db, { ...upload, operationKey: "different-operation" }, services), { code: "invalid_token" });
@@ -444,6 +490,24 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
 
     const publicFileRef = { ...request, documentId: firstDocument.documentId, token: uploadLink.token };
     assert.deepEqual((await readPublicNeoDocument(db, storage, publicFileRef)).data, file.data);
+    const [objectKey] = files.keys();
+    files.set(objectKey, Buffer.from("%PDF-1.7\nSynthetic changed stored bytes"));
+    await assert.rejects(readPublicNeoDocument(db, storage, publicFileRef), { state: "changed" });
+    await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef), { state: "changed" });
+    files.set(objectKey, file.data);
+
+    await db.execute("UPDATE neo_document_revisions SET status = 'accepted', scan_state = NULL, scan_digest = NULL, scan_attempts = 0 WHERE id = $1", [firstDocument.documentId]);
+    const readsBeforeLegacy = readCount;
+    await assert.rejects(readPublicNeoDocument(db, storage, publicFileRef), { state: "legacy" });
+    await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef), { state: "legacy" });
+    await assert.rejects(uploadPublicNeoDocument(db, upload, services), { state: "legacy" });
+    assert.equal(readCount, readsBeforeLegacy);
+    assert.equal((await getNeoDocumentChecklist(db, owner.id, request)).checklist[0]?.status, "replacement_requested");
+    assert.equal((await lookupNeoFormDocuments(db, request)).has(firstDocument.documentId), false);
+    await assert.rejects(reviewNeoDocument(db, owner.id, {
+      ...request, documentId: firstDocument.documentId, expectedStatus: "accepted", expectedReviewSequence: 0, decision: "accepted",
+    }), { state: "legacy" });
+    await db.execute("UPDATE neo_document_revisions SET status = 'awaiting_review', scan_state = 'accepted', scan_digest = content_hash, scan_attempts = 1 WHERE id = $1", [firstDocument.documentId]);
     const temporaryReadLink = await issueNeoPublicAccessToken(db, {
       ...manager, scopeType: "document_request", scopeRef: request.requestId, capabilities: ["document.download_own"],
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
@@ -552,10 +616,11 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
       },
     }), { code: "invalid_token" });
     assert.equal((await getNeoDocumentChecklist(db, owner.id, request)).checklist[0]?.documentId, firstDocument.documentId);
-    const abandoned = await db.queryOne<{ id: string }>(
-      "UPDATE neo_document_revisions SET created_at = $1 WHERE request_id = $2 AND operation_key = 'revoked-replacement' RETURNING id",
+    const abandoned = await db.queryOne<{ id: string; scan_digest: string | null }>(
+      "UPDATE neo_document_revisions SET created_at = $1 WHERE request_id = $2 AND operation_key = 'revoked-replacement' RETURNING id, scan_digest",
       [new Date(Date.now() - 16 * 60_000).toISOString(), request.requestId]);
     assert.ok(abandoned);
+    assert.equal(abandoned.scan_digest, null);
     const cleanupWorker = createAppServer({
       db, uploadStorage: storage, env: {
         APP_ENV: "test", APP_URL: "http://localhost", PROCESS_ROLE: "worker", RUN_LIVE_INTEGRATION_TESTS: false,

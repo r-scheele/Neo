@@ -164,7 +164,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     failureUpload.set("uploadOperation", "scanner-error");
     const failed = await upload(first, failureUpload);
     assert.equal(failed.status, 503);
-    assert.match(await failed.text(), /Document upload unavailable/);
+    assert.match(await failed.text(), /The file check failed/);
     assert.equal(await countBlobs(), 0);
     t.diagnostic("Scanner rejection returned 400; scanner process failure returned 503; both stored zero blobs.");
 
@@ -343,14 +343,14 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     assert.deepEqual(await localStorage.get(supportingPrior.key), syntheticPdf);
     const inspectRetention = () => db.query(
       `SELECT id, status, storage_key, display_name, content_type, size_bytes, content_hash,
-          operation_key, uploaded_by_token_id FROM neo_document_revisions WHERE id IN ($1, $2) ORDER BY status`,
+          operation_key, uploaded_by_token_id, scan_state, scan_attempts, scan_digest FROM neo_document_revisions WHERE id IN ($1, $2) ORDER BY status`,
       [priors.get("supporting_letter"), priors.get("school_letter")],
     );
     const [pending, purged] = await inspectRetention();
     assert.equal(pending?.status, "purge_pending");
     const redacted = (id: string) => ({
       id, status: "purged", storage_key: null, display_name: null, content_type: null, size_bytes: null,
-      content_hash: null, operation_key: null, uploaded_by_token_id: null,
+      content_hash: null, operation_key: null, uploaded_by_token_id: null, scan_state: null, scan_attempts: 0, scan_digest: null,
     });
     assert.deepEqual(purged, redacted(priors.get("school_letter")!));
     await assert.rejects(localStorage.get(schoolPrior.key), { code: "ENOENT" });

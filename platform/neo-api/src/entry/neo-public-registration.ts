@@ -7,6 +7,7 @@ import {
   recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
 import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { NeoDocumentClearanceError } from "../neo-core/document-clearance";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoProgrammePaymentError, readPublicNeoProgrammePayments, startPublicNeoProgrammeSandboxCheckout } from "../neo-core/programme-payment-intents";
@@ -230,20 +231,17 @@ export async function neoPublicRegistrationResponse(
           ...documentScope, requestId: documents.requestId, formToken, fieldKey, operationKey,
           expectedRevisionId: revision ?? undefined,
           file: { fileName: file.name, contentType: file.type, data: Buffer.from(await file.arrayBuffer()) },
-        }, {
-          storage,
-          async inspect(file) {
-            try {
-              return await inspect(file);
-            } catch {
-              throw new NeoDocumentCollectionError("unavailable", "Document inspection is unavailable.");
-            }
-          },
-        });
+        }, { storage, inspect });
       } catch (error) {
         if (error instanceof NeoBillingEntitlementError) {
           return renderPage(409, copy.ui("uploadUnavailable"),
             `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
+        }
+        if (error instanceof NeoDocumentClearanceError) {
+          const refused = error.code === "invalid_file";
+          const response = renderPage(refused ? 400 : 503, copy.ui(refused ? "uploadFailed" : "uploadUnavailable"),
+            `<p role="alert">${t("uploadError", { detail: copy.web(error.message) })}</p>${returnLink(path)}`);
+          return refused ? response : { ...response, operationError: error };
         }
         if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
           return { ...uploadUnavailable(path), operationError: error };

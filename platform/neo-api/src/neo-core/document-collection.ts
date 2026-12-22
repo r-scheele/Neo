@@ -7,6 +7,10 @@ import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion, type NeoApplicationDefinitionVersionRecord } from "./application-lifecycle";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
+  documentDigest, inspectDocument, MAX_DOCUMENT_SCAN_ATTEMPTS, NeoDocumentClearanceError,
+  requireDocumentClearance, type NeoDocumentInspection, type RecordedClearance,
+} from "./document-clearance";
+import {
   compileNeoDocumentPolicy, NeoDocumentPolicyError, projectNeoDocumentRequirements, type NeoDocumentRule,
 } from "./document-policy";
 import { neoCurrentDocument } from "./document-review-state";
@@ -36,16 +40,16 @@ type DocumentRevisionSummary = { id: string; field_key: string; status: FileStat
 export type PublicNeoDocumentUpload = {
   token: string; fieldKey: string; operationKey: string; expectedRevisionId?: string; file: IncomingUploadFile;
 };
-export type NeoDocumentInspection = (file: Readonly<IncomingUploadFile>) => Promise<"accepted" | "rejected">;
+export type { NeoDocumentInspection } from "./document-clearance";
 type PublicUpload = RequestRef & PublicNeoDocumentUpload & { formToken?: never };
 type RegistrationUpload = RequestRef & PublicNeoDocumentUpload & { formToken: string };
 type DocumentUploadServices = {
   storage: UploadStorage;
-  inspect: NeoDocumentInspection;
+  inspect?: NeoDocumentInspection;
 };
-type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & {
+type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & RecordedClearance & {
   status: FileStatus | "staging" | "purge_pending" | "purged";
-  replaces_revision_id: string | null; content_hash: string | null; storage_key: string | null;
+  replaces_revision_id: string | null; storage_key: string | null; scan_attempts: number;
   capacity_reserved: boolean;
   uploaded_by_token_id: string | null;
   display_name: string | null; content_type: string | null; size_bytes: number | null; replaced_at: string | null;
@@ -325,8 +329,8 @@ async function checklist(
 ) {
   const files = await db.query<Omit<DocumentRevisionSummary, "valid_until"> & { valid_until: string | null }>(
     `SELECT revision.id, revision.field_key, revision.review_sequence,
-       CASE WHEN revision.status IN ('purge_pending', 'purged') THEN 'replacement_requested' ELSE revision.status END AS status,
-       CASE WHEN revision.status NOT IN ('purge_pending', 'purged') THEN revision.valid_until END AS valid_until
+       CASE WHEN revision.status IN ('purge_pending', 'purged') OR revision.scan_state IS DISTINCT FROM 'accepted' THEN 'replacement_requested' ELSE revision.status END AS status,
+       CASE WHEN revision.status NOT IN ('purge_pending', 'purged') AND revision.scan_state = 'accepted' THEN revision.valid_until END AS valid_until
      FROM neo_document_revisions revision
      WHERE revision.workspace_id = $1 AND revision.request_id = $2 AND ${neoCurrentDocument}`,
     [input.workspaceId, input.requestId],
@@ -520,7 +524,7 @@ async function uploadDocument(
     throw new NeoDocumentCollectionError("conflict", "A valid upload operation key is required.");
   }
   const upload = prepareDocumentFile(input.file);
-  const hash = createHash("sha256").update(upload.data).digest("hex");
+  const hash = documentDigest(upload.data);
   const reservation = await db.transaction(async (tx) => {
     const receipt = await readUploadRetry(tx, input, upload, hash);
     if (receipt) return { receipt } as const;
@@ -545,8 +549,8 @@ async function uploadDocument(
     const created = await tx.queryOne<DocumentRevision>(
       `INSERT INTO neo_document_revisions
        (id, workspace_id, request_id, field_key, operation_key, content_hash, status, storage_key, uploaded_by_token_id,
-        display_name, content_type, size_bytes, created_at, valid_until, retain_until, replaces_revision_id)
-       VALUES ($1, $2, $3, $4, $5, $6, 'staging', $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        display_name, content_type, size_bytes, created_at, valid_until, retain_until, replaces_revision_id, scan_state)
+       VALUES ($1, $2, $3, $4, $5, $6, 'staging', $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending')
        RETURNING *`,
       [documentId, input.workspaceId, input.requestId, input.fieldKey, input.operationKey, hash, storageKey, access.id,
         upload.fileName, upload.contentType, upload.data.byteLength, now.toISOString(),
@@ -568,8 +572,25 @@ async function uploadDocument(
     });
     if (current.status !== "staging") throw unavailable();
     if (!current.storage_key || current.valid_until <= new Date().toISOString()) throw unavailable();
-    if (await services.inspect({ ...upload, data: Buffer.from(upload.data) }) !== "accepted") {
-      throw new NeoDocumentCollectionError("invalid_file", "The uploaded file did not pass document inspection.");
+    if (current.scan_state === "infected" || current.scan_state === "rejected" || current.scan_state === "unsupported") {
+      throw new NeoDocumentClearanceError(current.scan_state);
+    }
+    if (current.scan_attempts >= MAX_DOCUMENT_SCAN_ATTEMPTS) throw new NeoDocumentClearanceError("exhausted");
+    const inspect = services.inspect;
+    await db.execute(
+      `UPDATE neo_document_revisions SET scan_state = $4, scan_attempts = scan_attempts + $5
+       WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND status = 'staging'`,
+      [input.workspaceId, input.requestId, staged.id, inspect ? "pending" : "unavailable", inspect ? 1 : 0],
+    );
+    if (!inspect) throw new NeoDocumentClearanceError("unavailable");
+    const scan = await inspectDocument(upload, inspect);
+    if (scan !== "accepted") {
+      await db.execute(
+        `UPDATE neo_document_revisions SET scan_state = $4
+         WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND status = 'staging'`,
+        [input.workspaceId, input.requestId, staged.id, scan],
+      );
+      throw new NeoDocumentClearanceError(scan);
     }
     if (!current.capacity_reserved) {
       await db.transaction(async (tx) => {
@@ -599,10 +620,10 @@ async function uploadDocument(
         );
       }
       const finalized = await tx.queryOne<DocumentRevision>(
-        `UPDATE neo_document_revisions SET status = 'awaiting_review', finalized_at = $5
+        `UPDATE neo_document_revisions SET status = 'awaiting_review', finalized_at = $5, scan_state = 'accepted', scan_digest = $6
          WHERE workspace_id = $1 AND request_id = $2 AND id = $3 AND uploaded_by_token_id = $4
-           AND status = 'staging' RETURNING *`,
-        [input.workspaceId, input.requestId, staged.id, access.id, now],
+           AND status = 'staging' AND scan_state = 'pending' AND storage_key = $7 AND content_hash = $6 RETURNING *`,
+        [input.workspaceId, input.requestId, staged.id, access.id, now, hash, key],
       );
       if (!finalized) throw unavailable();
       await bindToDraft?.(tx, finalized.id);
@@ -642,6 +663,7 @@ async function readUploadRetry(db: AppDatabase, input: Upload, upload: IncomingU
     });
   if (!receipt) return undefined;
   assertUploadIdentity(receipt, input, upload, hash);
+  requireDocumentClearance(await loadDocumentRevision(db, input, receipt.id));
   return projectUploadReceipt(receipt);
 }
 
@@ -677,16 +699,17 @@ async function storeDocumentOnce(storage: UploadStorage, key: string, file: Inco
     const reason = error as { code?: string; name?: string };
     if (reason.code !== "ENOENT" && !["NoSuchKey", "NotFound"].includes(reason.name ?? "")) throw error;
     await storage.put(key, { contentType: file.contentType, data: file.data });
-    return;
+    stored = await storage.get(key);
   }
-  if (createHash("sha256").update(stored).digest("hex") !== expectedHash) {
+  if (documentDigest(stored) !== expectedHash) {
     throw new NeoDocumentCollectionError("conflict", "The staged file does not match the requested upload.");
   }
 }
 
 async function confirmCurrentDocument(db: AppDatabase, input: Upload, facts: SubmissionDocumentFacts) {
   const current = await db.queryOne<{ id: string; replacement_requested: boolean }>(
-    `SELECT revision.id, revision.status IN ('replacement_requested', 'purge_pending', 'purged') AS replacement_requested
+    `SELECT revision.id, (revision.status IN ('replacement_requested', 'purge_pending', 'purged')
+       OR revision.scan_state IS DISTINCT FROM 'accepted') AS replacement_requested
      FROM neo_document_revisions revision
      WHERE revision.workspace_id = $1 AND revision.request_id = $2 AND revision.field_key = $3
        AND ${neoCurrentDocument} FOR UPDATE OF revision`,
@@ -733,6 +756,7 @@ export async function reviewNeoDocument(
     const revision = await loadDocumentRevision(tx, input, input.documentId, true);
     const now = new Date().toISOString();
     if (revision.replaced_at || revision.valid_until <= now || ["staging", "purge_pending", "purged"].includes(revision.status)) throw unavailable();
+    if (input.decision === "accepted") requireDocumentClearance(revision);
     if (revision.status === input.decision && revision.review_sequence === input.expectedReviewSequence + 1) {
       const replay = await tx.queryOne(
         `SELECT id FROM neo_document_review_events
@@ -794,12 +818,13 @@ async function readDocumentFile(
     return await requireReadableDocument(tx, input, currentOnly);
   });
   const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, verified.storageKey);
-  const data = await storage.get(key);
+  const data = Buffer.from(await storage.get(key));
+  const digest = documentDigest(data);
   const confirmed = await db.transaction(async (tx) => {
     const actor = await authorize(tx, true);
-    const file = await requireReadableDocument(tx, input, currentOnly);
-    if (file.storageKey !== verified.storageKey || createHash("sha256").update(data).digest("hex") !== file.contentHash) {
-      throw new NeoDocumentCollectionError("unavailable", "The private file does not match the recorded document.");
+    const file = await requireReadableDocument(tx, input, currentOnly, true);
+    if (file.storageKey !== verified.storageKey || file.contentHash !== verified.contentHash || digest !== file.contentHash) {
+      throw new NeoDocumentClearanceError("changed");
     }
     await auditDocument(tx, input.workspaceId, actor, "neo.document.opened", input.documentId, { requestId: input.requestId });
     return file;
@@ -807,17 +832,19 @@ async function readDocumentFile(
   return { data, fileName: confirmed.displayName, contentType: confirmed.contentType };
 }
 
-async function requireReadableDocument(db: AppDatabase, input: DocumentRead, currentOnly: boolean) {
+async function requireReadableDocument(db: AppDatabase, input: DocumentRead, currentOnly: boolean, lock = false) {
   await requireDocumentRequest(db, input);
   const facts = await loadSubmissionFacts(db, input, false);
-  const revision = await loadDocumentRevision(db, input, input.documentId);
+  const revision = await loadDocumentRevision(db, input, input.documentId, lock);
   if (!revision.storage_key || !revision.content_hash || !revision.display_name || !revision.content_type || revision.valid_until <= new Date().toISOString()
-    || (currentOnly && revision.replaced_at) || ["staging", "purge_pending", "purged"].includes(revision.status)) throw unavailable();
+    || (currentOnly && revision.replaced_at) || ["purge_pending", "purged"].includes(revision.status)) throw unavailable();
+  const contentHash = requireDocumentClearance(revision);
+  if (revision.status === "staging") throw unavailable();
   if (currentOnly) {
     const requirements = await readRequirements(db, input.workspaceId, facts);
     if (!requirements.some(({ fieldKey, applicable }) => fieldKey === revision.field_key && applicable)) throw unavailable();
   }
-  return { storageKey: revision.storage_key, contentHash: revision.content_hash, displayName: revision.display_name, contentType: revision.content_type };
+  return { storageKey: revision.storage_key, contentHash, displayName: revision.display_name, contentType: revision.content_type };
 }
 
 export const lookupNeoFormDocuments: NeoFormUploadLookup = async (db, scope) => {
@@ -827,7 +854,7 @@ export const lookupNeoFormDocuments: NeoFormUploadLookup = async (db, scope) => 
      JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
      WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3
        AND revision.status IN ('awaiting_review', 'accepted') AND revision.replaced_at IS NULL
-       AND revision.valid_until > $4 FOR SHARE OF revision`,
+       AND revision.valid_until > $4 AND revision.scan_state = 'accepted' FOR SHARE OF revision`,
     [scope.workspaceId, scope.instanceId, scope.submissionId, new Date().toISOString()],
   );
   return new Map(rows.map((row) => [row.id, {
@@ -851,7 +878,7 @@ export async function hasCurrentReviewedNeoDocuments(
      JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
      WHERE request.workspace_id = $1 AND request.instance_id = $2 AND request.submission_id = $3
        AND revision.field_key = ANY($4::text[]) AND revision.status = 'accepted' AND revision.replaced_at IS NULL
-       AND revision.valid_until > $5 FOR SHARE OF revision`,
+       AND revision.valid_until > $5 AND revision.scan_state = 'accepted' FOR SHARE OF revision`,
     [scope.workspaceId, scope.instanceId, scope.submissionId, applicableFields, now],
   );
   return applicableFields.every((field) => reviewed.some((file) => file.field_key === field && file.id === answers[field]));
@@ -903,7 +930,8 @@ export async function purgeExpiredNeoDocuments(
           await tx.execute(
             `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
                display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
-               operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE
+               operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE,
+               scan_state = NULL, scan_attempts = 0, scan_digest = NULL
              WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
             [expires, workspaceId, id],
           );
