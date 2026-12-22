@@ -62,8 +62,7 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    # The serial suite already takes about 88 minutes; leave headroom so it finishes instead of being cancelled.
-    timeout-minutes: 120
+    timeout-minutes: 75
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:17-alpine
@@ -101,10 +100,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install dependencies
         run: npm ci
+      - name: Configure PostgreSQL lock capacity
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_SERVICE" psql -U neo -d neo_test -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$POSTGRES_SERVICE"
+          for attempt in {1..30}; do
+            if docker exec "$POSTGRES_SERVICE" pg_isready -h 127.0.0.1 -U neo -d neo_test; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
       - name: Validate canonical WhatsApp Flow assets
         run: npm run test:flows:local
       - name: Run migrations and the full test suite
-        run: npm run db:migrate:postgres && npm test
+        env:
+          NEO_TEST_POSTGRES_WORKERS: "4"
+        run: npm run db:migrate:postgres && npm run test:postgres:sharded
       - name: Run Neo Core acceptance evaluation
         id: neo-core-eval
         if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
