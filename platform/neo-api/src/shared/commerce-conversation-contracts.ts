@@ -8,7 +8,7 @@ import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { GreetingWriter } from "./conversation-greeting";
-import type { ConversationalAct, ConversationalReplyWriter } from "./conversation-about-neo";
+import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -303,8 +303,10 @@ export type ConversationPlan = {
   confirmationProvided?: boolean;
   responsePlan?: string;
   semanticDelta?: SemanticTurnDelta;
-  /** Set when the turn is conversation about Neo or a polite closing rather than a task; absent means none. */
+  /** Set when the turn is conversation (about Neo, small talk or a polite closing) rather than a task; absent means none. */
   conversationalAct?: ConversationalAct;
+  /** The buyer wants to see what is on Neo in general rather than a named product or category. */
+  catalogueOverview?: boolean;
   providerResponseId?: string;
   providerUsage?: {
     inputTokens?: number;
@@ -340,8 +342,10 @@ export type ConversationPlanner = {
   capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
   /** Writes a short reply to a pure greeting in the customer's own style. Optional; a deterministic mirrored reply is used without it. */
   greet?: GreetingWriter;
-  /** Answers a question about Neo from the live capability list, or acknowledges a polite closing. Optional; deterministic wording is used without it. */
+  /** Answers a question about Neo or small talk from the live capability list, or acknowledges a polite closing. Optional; deterministic wording is used without it. */
   converse?: ConversationalReplyWriter;
+  /** Checks a model-written reply about Neo or small talk against Neo's facts and live capabilities before it is sent. */
+  checkReply?: ConversationalReplyChecker;
 };
 
 export type OpenAiConversationPlannerConfig = {
