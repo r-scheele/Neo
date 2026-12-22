@@ -828,7 +828,9 @@ test("a Homes capability and a real introduction use the same participant lock o
         if (key === "transaction") return <T>(action: (tx: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }) =>
           target.transaction(() => action(watched as AppDatabase), options);
         if (key === "query") return async (sql: string, params?: unknown[]) => {
-          if (sql.includes("ORDER BY id FOR SHARE")) introducedLockRequested();
+          if (/\bFROM\s+homes_participants\b/i.test(sql) && /\bORDER\s+BY\s+id(?:\s+LIMIT\s+2)?\s+FOR\s+SHARE\b/i.test(sql)) {
+            introducedLockRequested();
+          }
           return target.query(sql, params);
         };
         if (key === "queryOne") return async (sql: string, params?: unknown[]) => {
