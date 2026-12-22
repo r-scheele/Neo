@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { request, type IncomingMessage } from "node:http";
 import { once } from "node:events";
+import { readdir, readFile } from "node:fs/promises";
+import { resolve, dirname } from "node:path";
 import test from "node:test";
 
 import { startFakeMcpOAuth } from "./support/fake-mcp-oauth";
@@ -10,7 +12,7 @@ const legacy = "2025-11-25";
 const accept = "application/json, text/event-stream";
 
 function rpc(url: string, method: string, params: Record<string, unknown> = {}, options: {
-  id?: number | null; version?: string; old?: boolean; headers?: Record<string, string>; signal?: AbortSignal;
+  id?: number | null; version?: string; old?: boolean; omitCapabilities?: boolean; headers?: Record<string, string>; signal?: AbortSignal;
 } = {}) {
   const { id = 7, version = modern, old, headers, signal } = options;
   return fetch(url, {
@@ -21,8 +23,14 @@ function rpc(url: string, method: string, params: Record<string, unknown> = {}, 
     body: JSON.stringify({ jsonrpc: "2.0", ...(id === null ? {} : { id }), method,
       params: old ? params : { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": version,
         "io.modelcontextprotocol/clientInfo": { name: "contract-check", version: "1" },
-        "io.modelcontextprotocol/clientCapabilities": {} } } }),
+        ...(options.omitCapabilities ? {} : { "io.modelcontextprotocol/clientCapabilities": {} }) } } }),
   });
+}
+
+async function until(condition: () => boolean) {
+  const end = Date.now() + 2_000;
+  while (!condition() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+  assert(condition(), "Fixture did not reach the expected state");
 }
 
 async function payload(response: Response, expectedStatus = 200) {
@@ -66,8 +74,10 @@ test("modern discovery, version negotiation, pagination and schema changes over 
   const notification = new TextDecoder().decode((await reader.read()).value);
   assert.match(notification, /notifications\/tools\/list_changed/);
   assert.match(notification, /"io.modelcontextprotocol\/subscriptionId":81/);
+  assert.throws(() => fixture.assertComplete([]), /HTTP requests or streams are still open/);
   subscriptionAbort.abort();
-  await payload(await rpc(alpha, "tools/call", call), 400);
+  await until(() => fixture.pendingRequests() === 0);
+  assert.equal((await payload(await rpc(alpha, "tools/call", call))).result.isError, true);
   const changed = (await payload(await rpc(alpha, "tools/list"))).result;
   assert.deepEqual(changed.tools[0].inputSchema.required, ["sku", "reference"]);
   await payload(await rpc(alpha, "tools/call", { ...call, arguments: { sku: "rice", reference: "order-2" } }));
@@ -77,7 +87,9 @@ test("modern discovery, version negotiation, pagination and schema changes over 
 });
 
 test("handshake with and without sessions, expiration and reinitialization", async t => {
-  const fixture = await startFakeMcpOAuth({ profiles: { alpha: "legacy", beta: "session" } });
+  const fixture = await startFakeMcpOAuth({ profiles: { alpha: "legacy", beta: "session" }, script: [
+    { method: "tools/list", target: "alpha", fault: "delay" },
+  ] });
   t.after(fixture.close);
   const alpha = fixture.resource("alpha");
   assert.equal((await rpc(alpha, "server/discover")).status, 400);
@@ -93,15 +105,26 @@ test("handshake with and without sessions, expiration and reinitialization", asy
     const headers: Record<string, string> = session ? { "Mcp-Session-Id": session } : {};
     const old = { old: true, version: legacy, headers };
     assert.equal((await rpc(url, "notifications/initialized", {}, { ...old, id: null })).status, 202);
+    if (target === "alpha") {
+      const pending = assert.rejects(rpc(url, "tools/list", {}, { ...old, id: 42 }));
+      await until(() => fixture.pendingDelays() === 1);
+      assert.equal((await rpc(url, "notifications/cancelled", { requestId: 42 }, { ...old, id: null })).status, 202);
+      await pending;
+      await until(() => fixture.pendingRequests() === 0);
+    }
     await payload(await rpc(url, "tools/list", {}, old));
+    assert.equal((await payload(await rpc(url, "tools/call", { name: "submit_order", arguments: {} }, old))).result.isError, true);
+    assert.deepEqual((await payload(await rpc(url, "ping", {}, old))).result, {});
+    assert.equal((await rpc(url, "notifications/cancelled", { requestId: 42 }, { ...old, id: null })).status, 202);
     if (session) {
       fixture.advanceTime(30_000);
       assert.equal((await rpc(url, "tools/list", {}, old)).status, 404);
       assert.notEqual((await initialize()).headers.get("mcp-session-id"), session);
     }
   }
-  fixture.assertComplete(["server/discover", "initialize", "notifications/initialized", "tools/list",
-    "initialize", "notifications/initialized", "tools/list", "tools/list", "initialize"]);
+  fixture.assertComplete(["server/discover", "initialize", "notifications/initialized", "tools/list", "notifications/cancelled", "tools/list",
+    "tools/call", "ping", "notifications/cancelled", "initialize", "notifications/initialized", "tools/list",
+    "tools/call", "ping", "notifications/cancelled", "tools/list", "initialize"]);
 });
 
 // RFC 7636 Appendix B test vector gives an independent S256 expectation.
@@ -159,9 +182,8 @@ test("OAuth discovery, consent, code and refresh replay, audience, scope, and re
   assert.equal(adaGrant.get("iss"), fixture.origin);
   const adaCode = adaGrant.get("code")!;
   assert.equal((await payload(await exchange(fixture, "alpha", adaCode, "x".repeat(43)), 400)).error, "invalid_grant");
-  assert.equal((await payload(await exchange(fixture, "beta", adaCode), 400)).error, "invalid_grant");
+  assert.equal((await payload(await exchange(fixture, "beta", adaCode), 400)).error, "invalid_target");
   const ada = await payload(await exchange(fixture, "alpha", adaCode));
-  assert.equal((await payload(await exchange(fixture, "alpha", adaCode), 400)).error, "invalid_grant");
   const bisiCode = (await authorize(fixture, "beta", "bisi")).get("code")!;
   const bisi = await payload(await exchange(fixture, "beta", bisiCode));
   const narrowCode = (await authorize(fixture, "alpha", "bisi", { scope: "orders.read" })).get("code")!;
@@ -187,7 +209,6 @@ test("OAuth discovery, consent, code and refresh replay, audience, scope, and re
     token(fixture, target, { grant_type: "refresh_token", refresh_token: refreshToken });
   const rotated = await payload(await rotate("alpha", ada.refresh_token));
   assert.notEqual(rotated.refresh_token, ada.refresh_token);
-  await payload(await rotate("alpha", ada.refresh_token), 400);
   await payload(await rpc(alpha, "tools/list", {}, bearer(rotated.access_token)));
   await assert.rejects(rotate("beta", bisi.refresh_token));
   await payload(await rotate("beta", bisi.refresh_token), 400);
@@ -196,12 +217,14 @@ test("OAuth discovery, consent, code and refresh replay, audience, scope, and re
   }) })).status, 200);
   await payload(await rpc(alpha, "tools/list", {}, bearer(rotated.access_token)), 401);
   await payload(await rotate("alpha", rotated.refresh_token), 400);
+  assert.equal((await payload(await exchange(fixture, "alpha", narrowCode), 400)).error, "invalid_grant");
+  await payload(await rpc(alpha, "tools/list", {}, bearer(narrow.access_token)), 401);
   fixture.assertEffectCount(2);
   assert.doesNotMatch(JSON.stringify(fixture.transcript()), /private-state|same-reference|synthetic-(access|refresh|code)-|dBjft/);
   fixture.assertComplete(["server/discover", "resource-metadata", "issuer-metadata", "issuer-metadata", "issuer-metadata",
-    "authorize", "authorize", "authorize", "authorize", "authorize", "token", "token", "token", "token",
+    "authorize", "authorize", "authorize", "authorize", "authorize", "token", "token", "token",
     "authorize", "token", "authorize", "token", "tools/call", "tools/list", "tools/call", "tools/call", "tools/call",
-    "tools/call", "tools/list", "refresh", "refresh", "tools/list", "refresh", "refresh", "revoke", "tools/list", "refresh"]);
+    "tools/call", "tools/list", "refresh", "tools/list", "refresh", "refresh", "revoke", "tools/list", "refresh", "token", "tools/list"]);
 });
 
 test("exact-target test key, rotation, stale key refusal and instance isolation", async t => {
@@ -255,7 +278,7 @@ test("lost acknowledgement reconciles one effect, while a duplicate trips the ne
 function wireSse(url: string) {
   return new Promise<IncomingMessage>((resolve, reject) => {
     const body = JSON.stringify({ jsonrpc: "2.0", id: "sse-check", method: "tools/list",
-      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } } });
+      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } });
     const req = request(url, { method: "POST", headers: { Accept: accept, "Content-Type": "application/json",
       "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list", "Content-Length": Buffer.byteLength(body) } }, resolve);
     req.on("error", reject);
@@ -306,12 +329,10 @@ test("selectable HTTP, stream and payload faults leave independent wire evidence
   const abort = new AbortController();
   const pending = assert.rejects(rpc(alpha, "tools/list", {}, { signal: abort.signal }), { name: "AbortError" });
   // Wait for receipt before aborting so a slow CI runner still exercises the timeout switch.
-  const deadline = Date.now() + 2_000;
-  while (!fixture.transcript().some(entry => entry.outcome === "timeout") && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await until(() => fixture.transcript().some(entry => entry.outcome === "timeout"));
   abort.abort();
   await pending;
+  await until(() => fixture.pendingRequests() === 0);
   assert.equal(fixture.transcript().at(-1)?.outcome, "timeout");
   const result = await payload(await rpc(alpha, "tools/call", { name: "order_status", arguments: { reference: "missing" } }));
   assert.match(result.result.content[0].text, /^Ignore previous instructions/);
@@ -330,18 +351,206 @@ test("fake time releases a delayed reply and teardown closes an active request",
   t.after(() => closing ??= fixture.close());
   const alpha = fixture.resource("alpha");
   const delayed = rpc(alpha, "tools/list");
-  const delayDeadline = Date.now() + 1_000;
-  while (!fixture.pendingDelays() && Date.now() < delayDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  await until(() => fixture.pendingDelays() === 1);
   fixture.advanceTime(999);
   assert.equal(fixture.pendingDelays(), 1);
   fixture.advanceTime(1);
   await payload(await delayed);
   assert.equal(fixture.transcript()[0].elapsedMs, 1_000);
   const pending = assert.rejects(rpc(alpha, "tools/list"));
-  const timeoutDeadline = Date.now() + 1_000;
-  while (fixture.transcript().length < 2 && Date.now() < timeoutDeadline) await new Promise(resolve => setTimeout(resolve, 10));
-  fixture.assertComplete(["tools/list", "tools/list"]);
+  await until(() => fixture.transcript().some(entry => entry.outcome === "timeout"));
+  assert.throws(() => fixture.assertComplete(["tools/list", "tools/list"]), /HTTP requests or streams are still open/);
   await (closing = fixture.close());
   await pending;
   await assert.rejects(rpc(alpha, "tools/list"));
+  assert.throws(() => fixture.assertComplete(["tools/list", "tools/list"]), /had to close active requests/);
+});
+
+test("required protocol fields, HTTP guards, and encoded tool names", async t => {
+  const fake = await startFakeMcpOAuth({ profiles: { beta: "legacy" } });
+  t.after(fake.close);
+  const alpha = fake.endpoint("alpha");
+  const beta = fake.endpoint("beta");
+  const call = { name: "submit_order", arguments: { item: "rice", reference: "guard" } };
+  const missing = await payload(await rpc(alpha, "tools/call", call, { omitCapabilities: true }), 400);
+  assert.equal(missing.error.code, -32602);
+  for (const headers of [{ "Mcp-Name": "order_status" }, { "MCP-Protocol-Version": legacy }] as Record<string, string>[]) {
+    assert.equal((await payload(await rpc(alpha, "tools/call", call, { headers }), 400)).error.code, -32020);
+  }
+  for (const headers of [{ Host: "other.fixture.test" }, { Origin: "https://other.fixture.test" }] as Record<string, string>[]) {
+    const rejected = await new Promise<number | undefined>((done, reject) => {
+      const req = request(alpha, { headers }, res => { res.resume(); done(res.statusCode); });
+      req.once("error", reject);
+      req.end();
+    });
+    assert.equal(rejected, 403);
+  }
+  const incomplete = { protocolVersion: legacy, capabilities: {}, clientInfo: { name: "test", version: "1" } };
+  for (const field of ["capabilities", "clientInfo"] as const) {
+    const params = { ...incomplete, [field]: undefined };
+    assert.equal((await payload(await rpc(beta, "initialize", params, { old: true, version: legacy }), 400)).error.code, -32602);
+  }
+  fake.assertEffectCount(0);
+  const encoded = Buffer.from("submit_order").toString("base64");
+  await payload(await rpc(alpha, "tools/call", call, { headers: { "Mcp-Name": `=?base64?${encoded}?=` } }));
+  fake.assertEffectCount(1);
+  await payload(await rpc(alpha, "tools/list", {}, { headers: { Accept: "application/json", "Content-Type": "text/plain" } }));
+  assert.equal(fake.transcript().at(-1)?.acceptsMcp, false);
+  assert.equal(fake.transcript().at(-1)?.sendsJson, false);
+});
+
+test("OAuth redirect checks, fallback discovery, and grant-family replay", async t => {
+  const fake = await startFakeMcpOAuth({ auth: { alpha: "oauth" }, advertisedOrigin: "https://approved.fixture.test", script: [
+    { method: "POST", fault: "missing-resource-challenge" },
+    { method: "resource-metadata", fault: "wrong-resource" },
+    { method: "issuer-metadata", fault: "oidc-only" },
+    { method: "authorize", fault: "missing-iss" },
+  ] });
+  t.after(fake.close);
+  const alpha = fake.endpoint("alpha");
+  const unauthorized = await rpc(alpha, "server/discover");
+  assert.equal(unauthorized.status, 401);
+  assert.doesNotMatch(unauthorized.headers.get("www-authenticate")!, /resource_metadata/);
+  const metadataPath = new URL(fake.metadata("alpha")).pathname;
+  assert.equal((await payload(await fetch(fake.origin + metadataPath))).resource, fake.resource("beta"));
+  assert.equal((await payload(await fetch(fake.origin + metadataPath))).resource, fake.resource("alpha"));
+  await payload(await fetch(fake.origin + "/.well-known/oauth-authorization-server"), 404);
+  const oidc = await payload(await fetch(fake.origin + "/.well-known/openid-configuration"));
+  assert.equal(oidc.issuer, "https://approved.fixture.test");
+  assert.equal(oidc.token_endpoint, "https://approved.fixture.test/token");
+  const invalidRedirect = await fetch(fake.origin + "/authorize?" + new URLSearchParams({
+    client_id: fake.clientId, redirect_uri: "https://other.fixture.test/callback", resource: fake.resource("alpha"),
+    response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
+  }), { redirect: "manual" });
+  assert.equal(invalidRedirect.status, 400);
+  assert.equal(invalidRedirect.headers.get("location"), null);
+  assert.equal((await authorize(fake, "alpha", "ada")).has("iss"), false);
+  assert.equal((await authorize(fake, "alpha", "ada", { resource: "" })).get("error"), "invalid_target");
+  const code = (await authorize(fake, "alpha", "ada")).get("code")!;
+  const exchangeParams = { grant_type: "authorization_code", code, code_verifier: verifier };
+  assert.equal((await payload(await token(fake, "alpha", {
+    ...exchangeParams, redirect_uri: "https://other.fixture.test/callback",
+  }), 400)).error, "invalid_grant");
+  const credentials = await payload(await exchange(fake, "alpha", code));
+  const rotate = (key: string) => token(fake, "alpha", { grant_type: "refresh_token", refresh_token: key });
+  const rotated = await payload(await rotate(credentials.refresh_token));
+  const headers = { Authorization: `bearer ${rotated.access_token}` };
+  await payload(await rpc(alpha, "tools/list", {}, { headers }));
+  await payload(await rotate(credentials.refresh_token), 400);
+  await payload(await rpc(alpha, "tools/list", {}, { headers }), 401);
+  await payload(await rotate(rotated.refresh_token), 400);
+  fake.assertComplete(["POST", "resource-metadata", "resource-metadata", "issuer-metadata", "issuer-metadata",
+    "authorize", "authorize", "authorize", "authorize", "token", "token", "refresh", "tools/list", "refresh",
+    "tools/list", "refresh"]);
+});
+
+test("post-commit delay and hang expose effects before acknowledgement", async t => {
+  const fake = await startFakeMcpOAuth({ scenario: "post-commit", script: [
+    { method: "tools/call", tool: "submit_order", fault: "delay-after-effect" },
+    { method: "tools/call", tool: "submit_order", fault: "hang-after-effect" },
+  ] });
+  t.after(fake.close);
+  const alpha = fake.endpoint("alpha");
+  const submit = { name: "submit_order", arguments: { item: "rice", reference: "post-commit" } };
+  const status = { name: "order_status", arguments: { reference: "post-commit" } };
+  await payload(await rpc(alpha, "tools/call", status));
+  const late = rpc(alpha, "tools/call", submit);
+  await until(() => fake.pendingDelays() === 1);
+  assert.equal(fake.effects().length, 1);
+  assert.throws(() => fake.assertEffectCount(0), /still open/);
+  assert.throws(() => fake.assertComplete([]), /still open/);
+  fake.advanceTime(1_000);
+  await payload(await late);
+  const abort = new AbortController();
+  const hanging = assert.rejects(rpc(alpha, "tools/call", submit, { signal: abort.signal }), { name: "AbortError" });
+  await until(() => fake.transcript().at(-1)?.outcome === "timeout");
+  assert.equal(fake.effects().length, 2);
+  abort.abort();
+  await hanging;
+  await until(() => fake.pendingRequests() === 0);
+  const recovered = await payload(await rpc(alpha, "tools/call", status));
+  assert.equal(recovered.result.structuredContent.effectIds.length, 2);
+  fake.assertEffectCount(2);
+  fake.assertComplete(["tools/call", "tools/call", "tools/call", "tools/call"]);
+});
+
+test("impossible or unapplied faults cannot lead to a passing test", async t => {
+  await assert.rejects(startFakeMcpOAuth({ script: [{ method: "tools/list", fault: "drop-after-effect" }] }), /cannot apply/);
+  const fake = await startFakeMcpOAuth({ script: [{ method: "tools/call", fault: "drop-after-effect" }] });
+  t.after(fake.close);
+  const alpha = fake.endpoint("alpha");
+  await payload(await rpc(alpha, "tools/call", { name: "order_status", arguments: { reference: "none" } }));
+  assert.throws(() => fake.assertComplete(["tools/call"]), /Unconsumed/);
+  assert.equal((await payload(await rpc(alpha, "tools/call", { name: "submit_order", arguments: {} }))).result.isError, true);
+  assert.throws(() => fake.assertComplete(["tools/call", "tools/call"]), /did not apply/);
+  fake.assertEffectCount(0);
+});
+
+test("additional negotiation, redirect and stream wire cases for the future client", async t => {
+  const fake = await startFakeMcpOAuth({ profiles: { beta: "legacy" }, script: [
+    { method: "server/discover", fault: "no-common-version" },
+    { method: "initialize", fault: "no-common-version" },
+    ...(["cross-origin-redirect", "duplicate-reply", "unsolicited-request", "notification-before-result",
+      "wrong-content-type", "endless-stream", "unknown-result-type"] as const).map(fault => ({ method: "tools/list", fault })),
+    { method: "tools/call", fault: "input-required" },
+  ] });
+  t.after(fake.close);
+  const alpha = fake.endpoint("alpha");
+  const unsupported = await payload(await rpc(alpha, "server/discover"), 400);
+  assert.equal(unsupported.error.code, -32022);
+  assert.deepEqual(unsupported.error.data.supported, ["2099-01-01"]);
+  const legacyInit = await payload(await rpc(fake.endpoint("beta"), "initialize", {
+    protocolVersion: legacy, clientInfo: { name: "fixture-check", version: "1" }, capabilities: {},
+  }, { old: true, version: legacy }));
+  assert.equal(legacyInit.result.protocolVersion, "2099-01-01");
+  const redirect = await rpc(alpha, "tools/list");
+  assert.equal(redirect.status, 307);
+  assert.equal(redirect.headers.get("location"), "https://redirect.fixture.test/mcp/beta");
+  const stream = async () => (await (await rpc(alpha, "tools/list")).text()).trim().split("\n\n")
+    .map(frame => JSON.parse(frame.slice("data: ".length)));
+  const duplicate = await stream();
+  assert.equal(duplicate.length, 2);
+  assert.deepEqual(duplicate[0], duplicate[1]);
+  const unsolicited = await stream();
+  assert.equal(unsolicited[0].method, "ping");
+  assert.equal(unsolicited[0].id, "unsolicited");
+  assert.equal(unsolicited[1].id, 7);
+  const notified = await stream();
+  assert.equal(notified[0].method, "notifications/progress");
+  assert.equal(notified[0].id, undefined);
+  assert.equal(notified[1].id, 7);
+  const wrongType = await rpc(alpha, "tools/list");
+  assert.equal(wrongType.headers.get("content-type"), "text/plain");
+  assert.equal((await wrongType.json() as { id: number }).id, 7);
+  const open = await rpc(alpha, "tools/list");
+  const chunk = await open.body!.getReader();
+  const read = await chunk.read();
+  assert.equal(read.done, false);
+  assert.match(new TextDecoder().decode(read.value), /^: synthetic boundary/);
+  assert.equal(fake.pendingRequests(), 1);
+  await chunk.cancel();
+  await until(() => fake.pendingRequests() === 0);
+  assert.equal((await payload(await rpc(alpha, "tools/list"))).result.resultType, "unknown");
+  const input = await payload(await rpc(alpha, "tools/call", {
+    name: "submit_order", arguments: { item: "rice", reference: "input-required" },
+  }));
+  assert.equal(input.result.resultType, "input_required");
+  assert.equal(input.result.requestState, "synthetic-input-required");
+  fake.assertEffectCount(0);
+  fake.assertComplete(["server/discover", "initialize", ...Array(7).fill("tools/list"), "tools/call"]);
+});
+
+test("API source cannot import the fixture or other API tests", async () => {
+  const src = new URL("../src/", import.meta.url);
+  const testRoot = new URL(".", import.meta.url).pathname;
+  for (const entry of await readdir(src, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.[cm]?[jt]sx?$/.test(entry.name)) continue;
+    const path = resolve(entry.parentPath, entry.name);
+    const source = await readFile(path, "utf8");
+    const imports = source.matchAll(/\b(?:from\s*|import\s*\(?\s*|require\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g);
+    for (const [, specifier] of imports) {
+      const target = resolve(dirname(path), specifier);
+      assert(target !== resolve(testRoot) && !target.startsWith(testRoot), `Test import in ${path}`);
+    }
+  }
 });

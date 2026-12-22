@@ -105,6 +105,14 @@ Playwright uses semantic roles and minimal test IDs, waits on rendered state rat
 
 The E2E command starts its own reset-on-start `neo_lab_e2e` database on local ports `4200`/`4201`; it does not reuse or mutate an interactive Lab on `3190`/`3191`.
 
+### MCP and OAuth contract fixture
+
+From the worktree root, run `node --test --import tsx platform/neo-api/test/fake-mcp-oauth.test.ts` with Node 24. The fixture uses an ephemeral loopback listener and separate synthetic accounts and targets. It exercises modern Streamable HTTP, the legacy handshake and optional sessions, OAuth, and failure cases without contacting an outside service.
+
+Client integration tests can import `startFakeMcpOAuth` from `platform/neo-api/test/support/fake-mcp-oauth.ts`. Start a new instance for each test, register `t.after(fixture.close)`, and use `script` to select faults by method, target, or tool. For public HTTPS registration tests, set `advertisedOrigin` and map the approved URLs to the loopback listener in the injected test transport. Keep the production destination checks in place.
+
+Use the redacted `transcript()` to count requests separately from `effects()`. After a dropped, delayed, or hanging acknowledgement, use `order_status` to verify the original effect and check that the client sent only one action request. Close any open streams, then call `assertComplete` to catch extra requests and unused switches. Run PostgreSQL 17 restart and persistence checks in the consuming client or worker suite.
+
 ## Flow tooling decision
 
 - Adopted: Playwright for the browser regression and Neo's existing Meta parser, encrypted Flow endpoint, canonical Flow assets, contract tests, and protected Meta command.
