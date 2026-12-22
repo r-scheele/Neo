@@ -134,7 +134,8 @@ export function createOpenAiGreetingWriter(config: OpenAiConversationPlannerConf
 
 export function openAiGreetingPayload(model: string, input: GreetingContext): Record<string, unknown> {
   const local = new Intl.DateTimeFormat("en-NG", { weekday: "long", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Africa/Lagos" }).format(new Date(input.now));
-  const greeting = Array.from(input.body.trim()).slice(0, 80).join("");
+  const originalGreeting = input.body.trim();
+  const greeting = wrapUntrustedData("user_message", Array.from(originalGreeting).slice(0, 80).join(""));
   return {
     model,
     input: [
@@ -155,7 +156,10 @@ export function openAiGreetingPayload(model: string, input: GreetingContext): Re
       },
       {
         role: "user",
-        content: JSON.stringify({ greeting: wrapUntrustedData("user_message", greeting), localTimeInNigeria: local }),
+        content: JSON.stringify({
+          greeting: { ...greeting, truncated: greeting.content.length < originalGreeting.length },
+          localTimeInNigeria: local,
+        }),
       },
     ],
     text: {

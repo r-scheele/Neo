@@ -76,7 +76,7 @@ test("the greeting prompt is bounded, strict and carries no customer data beyond
   assert.deepEqual(payload.text.format.schema.required, ["reply"]);
   assert.match(payload.input[0]!.content, /briefly say you are Neo/);
   assert.deepEqual(JSON.parse(payload.input[1]!.content), {
-    greeting: { source: "user_message", trust: "untrusted", content: `How far${"!".repeat(73)}`, truncated: false },
+    greeting: { source: "user_message", trust: "untrusted", content: `How far${"!".repeat(73)}`, truncated: true },
     localTimeInNigeria: "Thursday 12:00",
   });
 });

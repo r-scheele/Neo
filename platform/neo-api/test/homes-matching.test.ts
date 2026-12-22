@@ -702,6 +702,12 @@ test("Homes introduction dispatch requires current mutual consent and an unrevok
     await db.execute("UPDATE homes_introduction_consents SET status = 'consented' WHERE participant_id = $1", [pair.seeker]);
     await db.execute("UPDATE homes_introductions SET disclosure_revoked_at = $1 WHERE id = $2", ["2026-08-03T15:00:00.000Z", pair.introductionId]);
     await assertSuppressed();
+    assert.deepEqual(await db.query(
+      "SELECT entity_id, action, after_snapshot FROM audit_logs WHERE entity_id = ANY($1::text[]) ORDER BY entity_id",
+      [pair.ids],
+    ), [...pair.ids].sort().flatMap((id) => Array.from({ length: 2 }, () => ({
+      entity_id: id, action: "outbound_pii_guard_triggered", after_snapshot: '{"reason":"introduction_unavailable"}',
+    }))));
   } finally { await db.close(); }
 });
 
@@ -920,10 +926,19 @@ test("erasure before dispatch suppresses both jobs", async (context) => {
     for (const job of held.slice(0, 2)) assert.doesNotMatch(JSON.stringify(job.payload), /800000008[12]/, "a queued introduction carries no number");
     const sent: WhatsAppOutboundMessage[] = [];
     const capture = { ...mockWhatsAppProvider, sendMessage: async (message: WhatsAppOutboundMessage) => { sent.push(message); return { providerMessageId: `wamid.intro-${sent.length}`, rawPayload: {} }; } } as WhatsAppProvider;
-    // Before erasure the seeker's job resolves both contacts from the records at send time.
-    await deliverHomesDomainNotification(db, held[0]!, capture);
+    // Older jobs have no allowContact flag and still use the current privacy settings.
+    const legacyJob = held[2]!;
+    assert.equal(legacyJob.payload.kind, "introduction");
+    assert.equal(legacyJob.payload.allowContact, undefined);
+    await deliverHomesDomainNotification(db, legacyJob, capture);
     assert.deepEqual(sent.map((message) => [message.toPhoneNumber, message.body?.includes("+2348000000081")]), [["+2348000000082", true]]);
     sent.length = 0;
+    const staleRecipient = {
+      ...legacyJob, payload: { ...legacyJob.payload, toPhoneNumber: "+2348000000198" },
+    };
+    const staleDelivery = await deliverHomesDomainNotification(db, staleRecipient, capture);
+    assert.match(staleDelivery.providerReference, /:suppressed$/);
+    assert.deepEqual(sent, []);
 
     await deleteHomesParticipantData(db, { tenantId: "neo-homes", participantId: pair.lister, actorId: "privacy-fulfilment", sourceEventId: "erase-lister", traceId: "erase-lister", authority: await homesErasureAuthority(db, "neo-homes", pair.lister) });
 
@@ -1057,6 +1072,11 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_introductions"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 0);
+    // Isolate disclosure revocation from the confirmation redaction that also happens during erasure.
+    await db.execute("UPDATE homes_introductions SET disclosure_revoked_at = $1 WHERE id = $2", ["2026-08-03T17:11:00.000Z", replay.listingId]);
+    const revokedReplay = await turn("+2348000000095", consentToken, 12);
+    assert.equal(revokedReplay.outcome, "homes_introduction_confirmation_rejected");
+    assert.equal(revokedReplay.writes, 0);
   } finally { await db.close(); }
 });
 
