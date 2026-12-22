@@ -418,6 +418,7 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["Shoes (under 21k)", cheap],
     ["Shoes (under 21k, please)", cheap],
     ["Shoes (under 21k!)", cheap],
+    ["Shoes (under 21k… please)", cheap],
     ["Shoes (under 21k was the previous price)", unfiltered],
     ["Shoes (my budget is under 21k)", cheap],
     ["Shoes (no more than 21k)", cheap],

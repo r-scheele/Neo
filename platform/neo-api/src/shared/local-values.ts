@@ -108,7 +108,7 @@ function standalonePriceClause(text: string): boolean {
   if (!first || extra) return false;
   const last = second ?? first;
   const suffix = text.slice(last.index + last[0].length);
-  if (!/^[\s,.!?]*(?:(?:please|pls|abeg)[\s,.!?]*)?$/i.test(suffix)) return false;
+  if (!/^[\s,，…\p{Sentence_Terminal}]*(?:(?:please|pls|abeg)[\s,，…\p{Sentence_Terminal}]*)?$/iu.test(suffix)) return false;
   const opening = text.slice(0, first.index);
   const lead = moneyLead.exec(opening);
   const subject = lead ? opening.slice(0, lead.index) : opening;
