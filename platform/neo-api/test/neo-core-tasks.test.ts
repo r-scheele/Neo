@@ -1123,6 +1123,14 @@ test("a held erased success cannot satisfy a new prerequisite, readiness or comp
     const rootRunning = await change(db, root, { operation: "start" });
     const childRunning = await change(db, child, { operation: "start" });
     await change(db, childRunning, { operation: "complete", evidence: await fact(db, child.id, "completion") });
+    const secondRoot = await createNeoTask(db, owner, { ...parent, requestId: "retained-effect-root" }, now);
+    const retainedEffect = await createNeoTask(db, homes, { ...leaf, parentId: secondRoot.id, requestId: "retained-effect" }, now);
+    const visibleChild = await createNeoTask(db, owner, { ...leaf, parentId: secondRoot.id, requestId: "visible-success" }, now);
+    const secondRunning = await change(db, secondRoot, { operation: "start" });
+    const visibleRunning = await change(db, visibleChild, { operation: "start" });
+    await change(db, visibleRunning, { operation: "complete", evidence: await fact(db, visibleChild.id, "completion") });
+    await fact(db, retainedEffect.id, "effect_unknown");
+    assert.equal((await getNeoTask(db, owner, secondRoot.id)).hasUnresolvedEffect, true);
     const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
     const admin = await createUser(db, { phoneNumber: "+2348019600005", roles: ["ops_admin"] });
     await applyPrivacyLegalHold(db, {
@@ -1145,6 +1153,10 @@ test("a held erased success cannot satisfy a new prerequisite, readiness or comp
     ), { ready: false }, "held erased prerequisite cannot make work ready");
     await assert.rejects(change(db, rootRunning, { operation: "complete" }), { code: "invalid" },
       "held erased child cannot count as success");
+    assert.deepEqual(await db.queryOne("SELECT state FROM neo_tasks WHERE id = $1", [retainedEffect.id]), { state: "cancelled" });
+    assert.equal((await getNeoTask(db, owner, secondRoot.id)).hasUnresolvedEffect, false);
+    assert.equal((await change(db, secondRunning, { operation: "complete" })).state, "completed",
+      "a held erased effect cannot veto independently proved success");
   });
 });
 

@@ -257,10 +257,6 @@ CREATE FUNCTION neo_task_subtree(target TEXT) RETURNS SETOF neo_tasks LANGUAGE s
   SELECT * FROM subtree
 $$;
 
-CREATE FUNCTION neo_task_subtree_has_unknown_effect(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-  SELECT EXISTS (SELECT 1 FROM neo_task_subtree(target) task WHERE neo_task_has_unknown_effect(task.id))
-$$;
-
 CREATE FUNCTION neo_task_erased_scope(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
   WITH RECURSIVE ancestry AS (
     SELECT id, parent_id, participant_id, origin_homes_participant_id FROM neo_tasks WHERE id = target
@@ -273,6 +269,13 @@ CREATE FUNCTION neo_task_erased_scope(target TEXT) RETURNS BOOLEAN LANGUAGE sql 
     LEFT JOIN neo_task_erased_participants marker ON marker.participant_id = ancestry.participant_id
     LEFT JOIN homes_participants origin ON origin.id = ancestry.origin_homes_participant_id
     WHERE marker.participant_id IS NOT NULL OR origin.erased_at IS NOT NULL
+  )
+$$;
+
+CREATE FUNCTION neo_task_subtree_has_unknown_effect(target TEXT) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM neo_task_subtree(target) task
+    WHERE neo_task_has_unknown_effect(task.id) AND NOT neo_task_erased_scope(task.id)
   )
 $$;
 
