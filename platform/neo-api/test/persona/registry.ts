@@ -301,7 +301,7 @@ const definitions: ScenarioDefinition[] = [
     id: "S16", role: "seller", group: "seller-money-customers", capability: "Payout transfer and reconciliation",
     requiredAssertion: "One queued transfer remains reconciling after provider acceptance and reaches paid only from terminal evidence.",
     primary: evidence("test/payout-execution.test.ts", "provider acceptance alone leaves a payout reconciling with no paid journal"),
-    boundary: evidence("test/payout-execution.test.ts", "preserves an ambiguous timeout for reconciliation and later succeeds with the same stable key"),
+    boundary: evidence("test/payout-execution.test.ts", "reconciles an ambiguous timeout through later evidence for the stable key"),
   },
   {
     id: "S17", role: "seller", group: "seller-money-customers", capability: "Customer list and detail",
