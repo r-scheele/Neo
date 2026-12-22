@@ -672,6 +672,40 @@ async function introducePair(db: AppDatabase) {
   return { seeker: search.participantId, lister: expressed.listerParticipantId, introductionId: introduced.introductionId, ids, erase };
 }
 
+test("Homes introduction enqueue requires recorded mutual consent before replay", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const input = {
+      tenantId: "neo-homes", introductionId: pair.introductionId, routeId: "homes-primary",
+      channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, traceId: "synthetic-introduction-replay",
+    };
+    assert.equal(pair.ids.length, 2);
+    const replay = () => queueHomesIntroductionNotifications(db, input);
+    assert.deepEqual(await Promise.all([replay(), replay()]), [pair.ids, pair.ids]);
+    const before = await db.query<{ id: string; canonical_payload_json: string }>("SELECT id, canonical_payload_json FROM outbox_commands ORDER BY id");
+    const introductions = before.filter((row) => pair.ids.includes(row.id));
+    assert.equal(introductions.length, 2);
+    assert.doesNotMatch(JSON.stringify(introductions), /800000008[12]/);
+
+    await db.execute("UPDATE homes_introduction_consents SET status = 'expired' WHERE participant_id = $1", [pair.seeker]);
+    assert.deepEqual(await replay(), []);
+    assert.deepEqual(await db.query("SELECT id, canonical_payload_json FROM outbox_commands ORDER BY id"), before);
+    assert.deepEqual(await db.query("SELECT action, before_snapshot, after_snapshot FROM audit_logs WHERE entity_id = $1", [input.traceId]), [
+      { action: "outbound_pii_guard_triggered", before_snapshot: null, after_snapshot: '{"reason":"introduction_unavailable"}' },
+    ]);
+    for (const id of pair.ids) {
+      const command = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, id);
+      const result = await deliverHomesDomainNotification(db, command, {
+        ...mockWhatsAppProvider, sendMessage: () => assert.fail("Introduction without current consent reached dispatch"),
+      });
+      assert.match(result.providerReference, /:suppressed$/);
+    }
+  } finally { await db.close(); }
+});
+
 /** A provider that records each message and holds the send open until released. */
 function heldProvider() {
   let release!: () => void;
@@ -955,7 +989,23 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     const kept = await turn("+2348000000095", "homes:connection:not-now", 4);
     assert.equal(kept.outcome, "homes_connection_review_kept");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_introductions"))?.count, 0);
-    const introduced = await turn("+2348000000095", consentToken, 5);
+    // Simulate a disclosure becoming unavailable after confirmation and before either enqueue.
+    await db.execute(`CREATE FUNCTION test_revoke_intro() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN NEW.disclosure_revoked_at := NEW.introduced_at; RETURN NEW; END $$;
+      CREATE TRIGGER test_revoke_intro BEFORE INSERT ON homes_introductions FOR EACH ROW EXECUTE FUNCTION test_revoke_intro();`);
+    const blocked = await turn("+2348000000095", consentToken, 5);
+    assert.equal(blocked.outcome, "homes_introduction_delivery_blocked");
+    assert.equal(blocked.writes, 0);
+    assert.equal(blocked.message.body, "I can’t complete that request.");
+    assert.deepEqual(await db.query("SELECT id FROM homes_introductions"), []);
+    assert.deepEqual(await db.query("SELECT id FROM homes_introduction_consents WHERE party = 'lister'"), []);
+    assert.deepEqual(await db.query("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-introduction:%'"), []);
+    assert.equal((await db.queryOne("SELECT status FROM platform_pending_confirmations WHERE action_type = 'consent_introduction'"))?.status, "awaiting_confirmation");
+    assert.deepEqual(await db.query("SELECT action, after_snapshot FROM audit_logs WHERE entity_id = 'trace-connection-5'"), [
+      { action: "outbound_pii_guard_triggered", after_snapshot: '{"reason":"introduction_unavailable"}' },
+    ]);
+    await db.execute("DROP TRIGGER test_revoke_intro ON homes_introductions");
+    const introduced = await turn("+2348000000095", consentToken, 6);
     assert.equal(introduced.outcome, "homes_introduction_created");
     const introCommands = await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-introduction:%' ORDER BY id");
     assert.equal(introCommands.length, 2);

@@ -1,0 +1,147 @@
+{
+  "platform/neo-api/src/commerce/payment-adjustments.ts": {
+    "owner": "owner needed: payment adjustment notices",
+    "calls": [
+      "queueAdjustmentNotifications enqueueOutboxCommand",
+      "queueChargebackOpenedNotification enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/commerce/seller-conversation-actions.ts": {
+    "owner": "#94 and #110",
+    "calls": [
+      "queueSellerCustomerFollowUpAction enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/entry/dev-server.ts": {
+    "owner": "#87 and #499",
+    "calls": [
+      "createAppServer.stageProvider.prepareMessageSend prepareMessageSend",
+      "createAppServer.stageProvider.prepareMessageSend prepareMessageSend",
+      "createAppServer.stageProvider.prepareMessageSend sendMessage",
+      "createAppServer.stageProvider.sendMessage sendMessage"
+    ]
+  },
+  "platform/neo-api/src/entry/web.ts": {
+    "owner": "#88 for identity; owner needed: other web notifications",
+    "calls": [
+      "sellerWebResponse notificationWhatsAppProvider",
+      "sendAdminStepUpLink notificationWhatsAppProvider",
+      "sendAdminStepUpLink sendWhatsAppMessage",
+      "sendBuyerOrderMagicLink notificationWhatsAppProvider",
+      "sendBuyerOrderMagicLink sendWhatsAppMessage",
+      "sendCreatorMagicLink notificationWhatsAppProvider",
+      "sendCreatorMagicLink sendWhatsAppMessage",
+      "sendReturnCaseReceipt notificationWhatsAppProvider",
+      "sendReturnCaseReceipt sendWhatsAppMessage",
+      "sendSellerMagicLink notificationWhatsAppProvider",
+      "sendSellerMagicLink sendWhatsAppMessage",
+      "submitAdminDisputeDecision notificationWhatsAppProvider",
+      "submitAdminDisputeDecision sendWhatsAppMessage",
+      "submitAdminDisputeDecision sendWhatsAppMessage",
+      "submitAdminVerificationDecision notificationWhatsAppProvider",
+      "submitAdminVerificationDecision sendWhatsAppMessage"
+    ]
+  },
+  "platform/neo-api/src/homes/homes-matching.ts": {
+    "owner": "#87 for WhatsApp transport; owner needed: Homes notifications",
+    "calls": [
+      "queueHomesListerConsentNotification enqueueOutboxCommand",
+      "queueHomesMatchMediaNotifications enqueueOutboxCommand",
+      "queueHomesRentalCostChangeNotifications enqueueOutboxCommand",
+      "queueMatchAlert enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/homes/homes-mobile-auth-delivery.ts": {
+    "owner": "#88",
+    "calls": [
+      "deliverHomesMobileAuthCommand sendMessage"
+    ]
+  },
+  "platform/neo-api/src/homes/homes-mobile-router.ts": {
+    "owner": "#88",
+    "calls": [
+      "deliverChallengeCode sendMessage",
+      "handleChallenge enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/neo-core/application-messaging.ts": {
+    "owner": "owner needed: programme application messaging",
+    "calls": [
+      "reserveNeoApplicationMessage enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/neo-core/tenant-isolation.ts": {
+    "owner": "#499",
+    "calls": [
+      "enqueueTenantScopedOutboxCommand enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/shared/payments.ts": {
+    "owner": "#499 and #103",
+    "calls": [
+      "persistQueuedPaymentInitialization enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/shared/payout-execution.ts": {
+    "owner": "#499 and #103",
+    "calls": [
+      "persistPayoutTransferSuccess enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/shared/provider-canary.ts": {
+    "owner": "#499",
+    "calls": [
+      "runProviderCanary sendMessage"
+    ]
+  },
+  "platform/neo-api/src/shared/provider-certification.ts": {
+    "owner": "#499",
+    "calls": [
+      "createCertifiedWhatsAppProvider.prepareMessageSend prepareMessageSend",
+      "createCertifiedWhatsAppProvider.prepareMessageSend prepareMessageSend",
+      "createCertifiedWhatsAppProvider.prepareMessageSend sendMessage"
+    ]
+  },
+  "platform/neo-api/src/shared/provider-runtime.ts": {
+    "owner": "#87, #94 and #499",
+    "calls": [
+      "createOutboxWhatsAppProvider.sendMessage enqueueOutboxCommand",
+      "createRoutedWhatsAppProvider.sendMessage sendMessage",
+      "createRuntimeWorkerHandlers.domain_notification.sendMessage sendMessage",
+      "createRuntimeWorkerHandlers.whatsapp_message sendMessage",
+      "deliverWhatsAppOutboxCommand sendMessage",
+      "enqueueWhatsAppFlowFailureFallback enqueueOutboxCommand"
+    ]
+  },
+  "platform/neo-api/src/shared/retention-notifications.ts": {
+    "owner": "owner needed: retention",
+    "calls": [
+      "queueDueRetentionAlert enqueueOutboxCommand"
+    ]
+  },
+  "whatsapp/neo-commerce/src/commerce-conversation.ts": {
+    "owner": "#94",
+    "calls": [
+      "insertOutboundWhatsAppMessage sendMessage",
+      "sendWhatsAppMessage sendMessage"
+    ]
+  },
+  "whatsapp/neo-homes/src/homes-notifications.ts": {
+    "owner": "#87 for WhatsApp transport; owner needed: Homes notifications",
+    "calls": [
+      "deliverHomesDomainNotification sendMessage",
+      "deliverHomesMatchAlert sendMessage",
+      "deliverHomesMatchMedia sendMessage",
+      "deliverListerConsentNotification sendMessage"
+    ]
+  },
+  "whatsapp/neo-registration/src/registration.ts": {
+    "owner": "#87",
+    "calls": [
+      "createNeoRegistrationQueue.whatsapp_send prepareMessageSend",
+      "createNeoRegistrationQueue.whatsapp_send prepareMessageSend",
+      "createNeoRegistrationQueue.whatsapp_send.send sendMessage",
+      "enqueueDelivery enqueueOutboxCommand"
+    ]
+  }
+}

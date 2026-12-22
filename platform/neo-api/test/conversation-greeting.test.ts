@@ -75,9 +75,10 @@ test("the greeting prompt is bounded, strict and carries no customer data beyond
   assert.equal(payload.text.format.strict, true);
   assert.deepEqual(payload.text.format.schema.required, ["reply"]);
   assert.match(payload.input[0]!.content, /briefly say you are Neo/);
-  const user = JSON.parse(payload.input[1]!.content) as { greeting: string; localTimeInNigeria: string };
-  assert.equal(user.greeting.length, 80);
-  assert.deepEqual(Object.keys(user), ["greeting", "localTimeInNigeria"]);
+  assert.deepEqual(JSON.parse(payload.input[1]!.content), {
+    greeting: { source: "user_message", trust: "untrusted", content: "How far!", truncated: false },
+    localTimeInNigeria: "Thursday 12:00",
+  });
 });
 
 test("the OpenAI-compatible writer makes one bounded Responses call and returns the reply", async (t) => {

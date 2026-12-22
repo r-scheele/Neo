@@ -4,7 +4,7 @@ import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/sh
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
 import { homesReply, type HomesChoice } from "./homes-replies";
-import { confirmHomesInterest, confirmHomesListerConsent, declineHomesIntroduction, declineHomesMatch, queueHomesIntroductionNotifications, queueHomesListerConsentNotification, queueHomesMatchMediaNotifications, stageHomesInterest, stageHomesListerConsent, withdrawHomesInterest } from "../../../platform/neo-api/src/homes/homes-matching";
+import { confirmHomesInterest, confirmAndQueueHomesIntroduction, declineHomesIntroduction, declineHomesMatch, queueHomesListerConsentNotification, queueHomesMatchMediaNotifications, stageHomesInterest, stageHomesListerConsent, withdrawHomesInterest } from "../../../platform/neo-api/src/homes/homes-matching";
 
 export async function processHomesConnectionConversation(db: AppDatabase, input: {
   tenantId: string; conversationIdentity: string; routeId: string; sourceEventId: string; traceId: string;
@@ -57,9 +57,13 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
     if (!record) return text("homes_introduction_confirmation_rejected", "That contact-sharing action is invalid. Nothing changed.", 0);
     const payload = record.payload as { matchId?: string; listerParticipantId?: string };
     try {
-      const introduced = await confirmHomesListerConsent(db, { tenantId: input.tenantId, matchId: payload.matchId ?? "", interestId: record.subjectId, listerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, token: body, confirmationEventId: input.sourceEventId, traceId: input.traceId, now });
-      if (input.event.channelAddress) await queueHomesIntroductionNotifications(db, { tenantId: input.tenantId, introductionId: introduced.introductionId, routeId: input.routeId, channelAddress: input.event.channelAddress, traceId: input.traceId });
-      return text("homes_introduction_created", `Both people consented. The introduction is ready and will be sent through this Homes number. You can arrange your own visit here. No rent, paid inspection, escrow, or tenancy was created.`, 1, introduced.introductionId, [{ id: "my options", title: "Current options" }]);
+      const introduced = await confirmAndQueueHomesIntroduction(db, {
+        tenantId: input.tenantId, matchId: payload.matchId ?? "", interestId: record.subjectId, listerParticipantId: participant.id,
+        actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, token: body,
+        confirmationEventId: input.sourceEventId, traceId: input.traceId, now,
+      }, { routeId: input.routeId, channelAddress: input.event.channelAddress });
+      if (!introduced.allowed) return text("homes_introduction_delivery_blocked", introduced.reply, 0);
+      return text("homes_introduction_created", "Both people consented. We’ll send an update through this Homes number. Contact details follow each person's privacy settings.", 1, introduced.value, [{ id: "my options", title: "Current options" }]);
     } catch { return text("homes_introduction_confirmation_rejected", "That contact-sharing confirmation is stale, expired, or not yours. No contact details were shared.", 0); }
   }
   const withdrawClick = body.match(/^homes:withdraw-interest:([0-9a-f-]{36})$/i);

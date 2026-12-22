@@ -530,7 +530,7 @@ test("MC-18 mobile interest is approved through WhatsApp into the same connectio
     await confirmHomesMobileInterest(db, seeker, { token: review.token!, requestId: "mobile-wa", now: NOW });
     const message = async (body: string, eventId: string) => await processHomesConnectionConversation(db, {
       tenantId: TENANT, conversationIdentity: `homes-primary:${LISTER_PHONE}`, routeId: "homes-primary", sourceEventId: eventId, traceId: eventId,
-      event: { eventId, providerMessageId: eventId, fromPhoneNumber: LISTER_PHONE, messageType: "text", body, rawPayload: {} }, now: NOW,
+      event: { eventId, providerMessageId: eventId, fromPhoneNumber: LISTER_PHONE, messageType: "text", body, rawPayload: {}, channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } }, now: NOW,
     });
     const staged = await message(`homes:lister-consent:${match.id}:${review.interestId}`, "wa-review-mobile");
     const interactive = staged?.message?.interactive;
