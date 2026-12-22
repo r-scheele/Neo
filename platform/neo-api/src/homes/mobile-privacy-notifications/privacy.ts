@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../../shared/identity";
-import { deleteHomesParticipantData } from "../homes-privacy";
+import { deleteHomesParticipantData, HOMES_ERASURE_HOLD_RETAINED_RECORD } from "../homes-privacy";
 import { confirmHomesSearchAction, stageHomesSearchAction } from "../homes-searches";
 import { revokeHomesDeviceTokensForParticipant } from "./devices";
 import { homesPrivacyRequestType, type HomesPrivacyRequestStatus, type HomesPrivacyRequestType } from "./types";
@@ -293,13 +293,16 @@ async function confirmHomesPrivacyRequestLocked(
     now,
   });
 
+  // Evidence of a report still held for the safety team goes when the hold is released.
   await db.execute(`DELETE FROM homes_listing_report_evidence WHERE tenant_id=$1 AND report_id IN
-    (SELECT id FROM homes_listing_reports WHERE tenant_id=$1 AND reporter_participant_id=$2)`, [input.tenantId,input.participantId]);
+    (SELECT id FROM homes_listing_reports WHERE tenant_id=$1 AND reporter_participant_id=$2)
+    AND report_id NOT IN (SELECT report_id FROM homes_privacy_erasure_holds WHERE tenant_id=$1 AND participant_id=$2 AND status='active')`, [input.tenantId,input.participantId]);
   const retained = [
     "Audit history of listing and search changes",
     "Homes event history kept for the platform record",
     "Records that belong to the other person in a match or an introduction",
-    "Inspection requests, bookings and reports that belong to someone else, and staff notes on your listings. Any value in them that names your number is removed; an inspection quote you gave as an agent stays in the renter's records unless it names your number",
+    "Inspection requests, bookings and reports that belong to someone else, and staff notes on your listings. Any value in them that names your number is removed; an inspection quote you gave as an agent stays in the renter's records unless it names your number. Staff notes keep their wording with your number cut out",
+    ...(result.holds > 0 ? [HOMES_ERASURE_HOLD_RETAINED_RECORD] : []),
   ];
   const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value. Every signed in device, verification code, push registration and staff access was removed.`;
   await db.execute(

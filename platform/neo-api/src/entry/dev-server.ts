@@ -15,6 +15,7 @@ import { NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type Schedu
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
+import { releaseExpiredHomesErasureHolds } from "../homes/homes-privacy";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
@@ -431,6 +432,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           lastIdentityProofPurge = Date.now();
           await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Identity proof purge failed", error instanceof Error ? error.name : "UnknownError");
+          });
+          // Each hold is released on its own; a failing one is named by its opaque ID only.
+          await releaseExpiredHomesErasureHolds(db).then((sweep) => {
+            if (env.APP_ENV === "test") return;
+            for (const failure of sweep.failed) console.error("Homes erasure hold release failed", failure.holdId, failure.error);
+            // A hold past its expiry by more than a sweep interval breaks the 90-day promise: count and IDs only.
+            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.join(","));
+          }).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", error instanceof Error ? error.name : "UnknownError");
           });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../shared/db";
+import { cutHeldNumbersFromStaffText } from "../homes-privacy";
 import { updateHomesNotificationPreference } from "../mobile-privacy-notifications/notifications";
 import { homesAreaCatalog } from "../mobile-maps-details/area-catalog";
 import { publicHomesAreaLabel } from "../homes-listings";
@@ -78,6 +79,7 @@ export async function reviewInspectionApplication(db: AppDatabase, actor: Resolv
     const application = await tx.queryOne<InspectionApplication>("SELECT * FROM homes_inspection_applications WHERE tenant_id=$1 AND id=$2 FOR UPDATE", [actor.tenantId, input.applicationId]);
     if (!application || application.status !== "awaiting_approval") throw inspectionConflict("This application is no longer awaiting approval.");
     if (!["approve", "reject"].includes(input.decision)) throw inspectionBadRequest("Choose approve or reject.");
+    const reference = await cutHeldNumbersFromStaffText(tx, actor.tenantId, boundedText(input.approvalReference, "Review reference", 120));
     if (input.decision === "approve") {
       const preferences = await providerPreferences(tx, actor.tenantId, application.participant_id);
       if (!preferences.areas.length) throw inspectionConflict("The applicant needs to choose areas first.");
@@ -86,10 +88,10 @@ export async function reviewInspectionApplication(db: AppDatabase, actor: Resolv
       await registerInspectionAgent(tx, actor, { participantId: application.participant_id, displayName: application.display_name,
         city: preferences.areas[0]!.split(",").at(-1)!.trim(), serviceArea: preferences.areas.join(","), services: ["listing_inspection"],
         inspectionFeeMinorUnits: 0, cancellationWindowHours: 0, scopeSummary: "Apartment inspection with agreed findings and report. Fees are quoted for each request.",
-        approvalReference: input.approvalReference, approvedAt: now, approvalExpiresAt: input.approvalExpiresAt });
+        approvalReference: reference, approvedAt: now, approvalExpiresAt: input.approvalExpiresAt });
     }
     await tx.execute("UPDATE homes_inspection_applications SET status=$1,reviewed_by=$2,review_reference=$3,updated_at=$4 WHERE tenant_id=$5 AND id=$6",
-      [input.decision === "approve" ? "approved" : "rejected", actor.staffUserId ?? actor.staffRole, boundedText(input.approvalReference, "Review reference", 120), new Date().toISOString(), actor.tenantId, application.id]);
+      [input.decision === "approve" ? "approved" : "rejected", actor.staffUserId ?? actor.staffRole, reference, new Date().toISOString(), actor.tenantId, application.id]);
     return { reviewed: true };
   });
 }

@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
+import { releaseHomesErasureHoldsForReport } from "../homes-privacy";
 
 import { recordPlatformAudit, recordStaffActionEvent } from "./audit";
 import { assertStaffTenant, requireStaffCapability, staffCapabilitiesFor } from "./capability";
@@ -29,15 +30,20 @@ type AbuseReportRow = {
   inspection_request_id: string | null;
 };
 
-const REPORT_WITH_LISTING = `SELECT reports.*, listings.status AS listing_status, listings.area_label AS listing_area_label,
-  listings.apartment_type AS listing_apartment_type, listings.version AS listing_version,
+// While an erasure hold keeps a report, erasure has already replaced its listing's text on the
+// listing; staff see the copy the hold keeps (read once per row).
+const REPORT_WITH_LISTING = `SELECT reports.*, listings.status AS listing_status,
+  COALESCE(held.text ->> 'area_label', listings.area_label) AS listing_area_label,
+  COALESCE(held.text ->> 'apartment_type', listings.apartment_type) AS listing_apartment_type, listings.version AS listing_version,
   (SELECT event.request_id FROM homes_inspection_events event JOIN homes_inspection_requests request
     ON request.id = event.request_id AND request.tenant_id = event.tenant_id AND request.listing_id = reports.listing_id
     AND request.requester_participant_id = reports.reporter_participant_id
     WHERE event.tenant_id = reports.tenant_id AND event.listing_id = reports.listing_id
       AND event.event_type = 'inspection_disputed' AND (event.metadata_json::jsonb ->> 'reportId') = reports.id
     ORDER BY event.created_at DESC, event.id DESC LIMIT 1) AS inspection_request_id
-  FROM homes_listing_reports reports JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id`;
+  FROM homes_listing_reports reports JOIN homes_listings listings ON listings.id = reports.listing_id AND listings.tenant_id = reports.tenant_id
+  LEFT JOIN LATERAL (SELECT hold.held_listing_text::jsonb AS text FROM homes_privacy_erasure_holds hold WHERE hold.tenant_id = listings.tenant_id
+    AND hold.listing_id = listings.id AND hold.status = 'active' AND hold.held_listing_text IS NOT NULL ORDER BY hold.created_at, hold.id LIMIT 1) held ON TRUE`;
 
 export const STAFF_ABUSE_OUTCOMES = ["resolved", "dismissed", "escalated"] as const;
 
@@ -94,6 +100,8 @@ export async function resolveAbuseReport(
       [input.reportId, actor.tenantId],
     );
     if (!current) throw new Error("Homes abuse report is not available in this tenant.");
+    // The reason comes from the staged confirmation, already cut of every held number in the tenant
+    // (stageStaffOperation), so the report's own copy (a follow-up the renter and agent read) keeps it.
     if (current.status === "resolved" || current.status === "dismissed" || (input.outcome === "escalated" && current.escalated_at)) {
       return { report: current, changed: false, fromStatus: current.status };
     }
@@ -113,6 +121,11 @@ export async function resolveAbuseReport(
       [input.outcome, outcomeReason, actor.userId, now, now, current.id, actor.tenantId],
     );
     if (Number(changed.changes) !== 1) throw new Error("Homes abuse report changed before the outcome was recorded.");
+    // A closed report ends any erasure hold on it, in this transaction: the erasure deferred for
+    // the held rows runs now, including on the outcome reason just recorded.
+    if (input.outcome !== "escalated") {
+      await releaseHomesErasureHoldsForReport(transaction, { tenantId: actor.tenantId, reportId: current.id, actorId: `staff:${actor.userId}`, now });
+    }
     const updated = await transaction.queryOne<AbuseReportRow>(
       `${REPORT_WITH_LISTING} WHERE reports.id = $1 AND reports.tenant_id = $2`,
       [current.id, actor.tenantId],

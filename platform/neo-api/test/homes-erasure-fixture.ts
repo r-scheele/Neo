@@ -40,3 +40,23 @@ export async function grantHomesStaffProof(
   const { credential } = await redeemHomesStaffHandoff(db, { handoffId: staged.handoffId, verifier, session });
   return { credential, authorizationId: staged.handoffId };
 }
+
+/**
+ * Active erasure holds keeping the given canonical phones, inserted directly for tests that only
+ * need the tenant-wide staff-text cut to see them (foreign keys and triggers are bypassed for the
+ * fixture rows only). Returns the hold IDs.
+ */
+export async function seedActiveErasureHolds(db: AppDatabase, tenantId: string, phones: readonly string[]): Promise<string[]> {
+  const now = new Date().toISOString();
+  const later = new Date(Date.now() + 86_400_000).toISOString();
+  const ids = phones.map(() => randomUUID());
+  await db.transaction(async (transaction) => {
+    await transaction.execute("SET LOCAL session_replication_role = replica");
+    await transaction.execute(`INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, details, status, source_event_id, created_at, updated_at)
+      SELECT 'fixture-report-' || id, $1, 'fixture-listing', 'fixture-reporter', 'fixture', 'fixture', 'open', 'fixture-report-' || id, $2, $2 FROM unnest($3::text[]) AS id`, [tenantId, now, ids]);
+    await transaction.execute(`INSERT INTO homes_privacy_erasure_holds (id, tenant_id, participant_id, authority_ref, report_id, listing_id, retained_phone, status, expires_at, created_at)
+      SELECT hold.id, $1, 'fixture-participant-' || hold.id, 'homes:fixture', 'fixture-report-' || hold.id, NULL, hold.phone, 'active', $2, $3
+      FROM unnest($4::text[], $5::text[]) AS hold(id, phone)`, [tenantId, later, now, ids, phones]);
+  });
+  return ids;
+}

@@ -341,6 +341,18 @@ test("participant erasure classifies every text and JSON column of every Homes a
         await db.queryOne(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = $1 AND (${condition})`, ["tenant", "participant"]);
       }
       assert.ok(!guarded.has(table), `${table} refuses UPDATE in a trigger; erase it in a dedicated step`);
+      // A table whose redacted rows belong to a listing or a report must say whether an erasure
+      // hold on an open safety report keeps them (88C), so a new one cannot escape the hold.
+      const allColumns = (await db.query<{ column_name: string }>(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1", [table],
+      )).map(({ column_name }) => column_name);
+      if (["homes_listings", "homes_listing_reports"].includes(table) || allColumns.includes("listing_id") || allColumns.includes("report_id")) {
+        assert.ok(columns.heldBy, `${table} redacts rows of a listing or report: declare heldBy`);
+      }
+      if (typeof columns.heldBy === "object") {
+        const column = "report" in columns.heldBy ? columns.heldBy.report : columns.heldBy.listing;
+        assert.ok(allColumns.includes(column), `${table}.${column} (heldBy) is not a column`);
+      }
       for (const column of [...(columns.redact ?? []), ...(columns.redactJson ?? [])]) {
         const collides = unique.some((index) => index.table_name === table && new RegExp(`[(, ]${column}[,)]`).test(index.definition));
         assert.ok(!collides, `${table}.${column} is UNIQUE: classify it as redactDistinct so redaction cannot collide`);
@@ -368,9 +380,9 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
   // The ratchet proves every column is listed once, not that its label is honest. These are the
   // reviewed lists: moving a column out of erasedByStep or deferred into structured, or calling
   // participant text not personal, changes them and fails here until it is reviewed again.
-  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep" | "writtenByOthers") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
+  const labels = (kind: "deferred" | "notPersonal" | "erasedByStep" | "writtenByOthers" | "staffText") => Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) =>
     (entry.participantErasure[kind] ?? []).length > 0 ? [[entry.table, [...entry.participantErasure[kind]!].sort().join(" ")]] : []));
-  assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome reason trace_id" });
+  assert.deepEqual(labels("deferred"), { homes_staff_action_events: "outcome trace_id" });
   // Text only someone else writes in the participant's own rows: replaced only where it names the
   // number. The report and evidence an agent writes, and risk evidence copying the lister's labels,
   // are the participant's own and are replaced whole (security review 5, S725E-1; R6-1).
@@ -383,7 +395,33 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
   for (const { table, participantErasure: columns } of HOMES_PARTICIPANT_ERASURE_CLASSIFICATION) {
     const redacted = [...(columns.redact ?? []), ...(columns.redactDistinct ?? []), ...(columns.redactJson ?? [])];
     for (const column of columns.writtenByOthers ?? []) assert.ok(redacted.includes(column), `${table}.${column} is writtenByOthers but not redacted`);
+    for (const column of columns.staffText ?? []) assert.ok(columns.writtenByOthers?.includes(column), `${table}.${column} is staffText but not writtenByOthers`);
   }
+  // Of the text others write, what staff or the system write keeps its wording with only the number
+  // cut out; text another participant wrote (the agent's quote) is still replaced whole (88C).
+  assert.deepEqual(labels("staffText"), {
+    homes_listing_reports: "escalation_reason outcome_reason",
+    homes_listing_risk_signals: "review_note summary",
+    homes_verification_reviews: "review_note",
+  });
+  // What an erasure hold keeps until an open safety report is closed (88C), and what proceeds.
+  assert.deepEqual(Object.fromEntries(HOMES_PARTICIPANT_ERASURE_CLASSIFICATION.flatMap((entry) => entry.participantErasure.heldBy
+    ? [[entry.table, typeof entry.participantErasure.heldBy === "string" ? entry.participantErasure.heldBy : JSON.stringify(entry.participantErasure.heldBy)]] : [])), {
+    homes_inspection_bookings: "not_held",
+    homes_inspection_evidence: "not_held",
+    homes_inspection_reports: "not_held",
+    homes_inspection_requests: "not_held",
+    homes_listing_fees: "not_held",
+    homes_listing_media: "not_held",
+    homes_listing_report_evidence: '{"report":"report_id"}',
+    homes_listing_reports: '{"report":"id"}',
+    homes_listing_risk_signals: '{"listing":"listing_id"}',
+    // Counterparties read the listing, so its text goes at once; the hold keeps a staff-only copy.
+    homes_listings: "not_held",
+    homes_mobile_listing_profiles: "not_held",
+    homes_rental_cost_reviews: "not_held",
+    homes_verification_reviews: '{"listing":"listing_id"}',
+  });
   assert.deepEqual(labels("notPersonal"), {
       homes_access_offer_prices: "summary title",
       homes_access_products: "benefits_json",
@@ -422,7 +460,8 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
       homes_rental_cost_drafts: "input_json",
       homes_search_events: "actor_id metadata_json trace_id",
       homes_search_subscriptions: "apartment_type area_label conversation_identity hard_requirements preferences",
-      homes_staff_action_events: "metadata_json",
+      homes_privacy_erasure_holds: "held_listing_text retained_phone",
+      homes_staff_action_events: "metadata_json reason",
       homes_workplaces: "label location_source",
       inbox_events: "conversation_key error_message payload_json result_json trace_id",
       outbox_aggregate_sequences: "aggregate_id",

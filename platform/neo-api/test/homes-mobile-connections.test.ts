@@ -8,6 +8,7 @@ import type { UploadStorage } from "../src/shared/uploads";
 import {
   addHomesListingMedia,
   createOrResumeHomesListingDraft,
+  publicHomesAreaLabel,
   publishHomesListing,
   setHomesListingLocation,
   stageHomesListingPublication,
@@ -32,7 +33,7 @@ import {
 import { handleHomesMobileConnectionsRoute } from "../src/homes/mobile-connections/routes";
 import { HomesConnectionsError, type HomesConnectionsScope } from "../src/homes/mobile-connections/types";
 import { randomUUID } from "node:crypto";
-import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { deleteHomesParticipantData, releaseExpiredHomesErasureHolds } from "../src/homes/homes-privacy";
 import { listHomesProperties } from "../src/homes/homes-renter-journey";
 import { inspectionListingContext } from "../src/homes/mobile-inspection-trust/arrangements";
 import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
@@ -683,12 +684,22 @@ test("MC-23 after the lister is erased the seeker's connections, properties and 
     assert.equal(connections.length, 1);
     assert.equal(connections[0]?.listing.listingId, listing.id);
     assert.equal(connections[0]?.listing.rentMinorUnits, 3_500_000_00);
+    // S88C-5: the seeker's open report holds the listing for staff (ENG-PLAN-0088 88C), but the
+    // listing's own text is erased on the listing at once: the seeker sees what any erased listing
+    // shows, and only the hold keeps a staff-only copy.
+    assert.equal(connections[0]?.listing.apartmentType, "[erased]");
+    assert.equal(connections[0]?.listing.areaLabel, publicHomesAreaLabel("[erased]") ?? null);
+    assert.ok((await db.queryOne<{ held_listing_text: string | null }>("SELECT held_listing_text FROM homes_privacy_erasure_holds WHERE listing_id = $1 AND status = 'active'", [listing.id]))?.held_listing_text);
     const properties = await listHomesProperties(db, { tenantId: TENANT, participantId: seeker.participantId });
     assert.equal(properties.length, 1);
     assert.equal(properties[0]?.listingId, listing.id);
     // The withdrawn listing is no longer open for inspection: a not-found answer, not a failure.
     const actor = await resolveInspectionActor(db, { tenantId: TENANT, participantId: seeker.participantId });
     await assert.rejects(() => inspectionListingContext(db, actor, listing.id), { name: "InspectionTrustError", code: "not_found" });
+    // The report was still open, so it is held for staff unchanged (ENG-PLAN-0088 88C); once the
+    // hold ends, only the value naming the lister's number goes and the seeker's reason stays.
+    assert.deepEqual(await db.queryOne("SELECT reason, details FROM homes_listing_reports WHERE id = $1", [reportId]), { reason, details: "He said pay N200,000 to 0800 000 0411 first." });
+    assert.equal((await releaseExpiredHomesErasureHolds(db, "2099-01-01T00:00:00.000Z")).released, 1);
     assert.deepEqual(await db.queryOne("SELECT reason, details FROM homes_listing_reports WHERE id = $1", [reportId]), { reason, details: "[erased]" });
   } finally { await db.close(); }
 });
