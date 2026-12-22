@@ -29,7 +29,7 @@ async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: s
     `UPDATE neo_tasks SET state = 'cancelled', state_version = state_version + 1, operation = 'erase',
        actor_kind = 'system', actor_id = NULL, reason_code = 'erasure', event_key = $2, request_fingerprint = NULL,
        changed_at = GREATEST(changed_at, $3::timestamptz), event_occurred_at = $3,
-       wait_reason = NULL, paused_from = NULL, approval_id = NULL
+       wait_reason = NULL, paused_from = NULL, approval_id = NULL, evidence_ref = NULL, evidence_kind = NULL
      WHERE id = ANY($1::text[]) AND NOT neo_task_terminal(state)`,
     [roots, `erasure:${requestId}`, now],
   );
@@ -38,6 +38,8 @@ async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: s
 export async function hasTaskErasureStarted(db: AppDatabase, participantId: string, requestId: string): Promise<boolean> {
   return Boolean(await db.queryOne(
     `SELECT 1 AS started FROM neo_task_erased_participants WHERE participant_id = $1 AND privacy_request_id = $2
+     UNION ALL
+     SELECT 1 FROM privacy_fulfilment_tasks WHERE privacy_request_id = $2 AND attempt_count > 0
      UNION ALL
      SELECT 1 FROM neo_tasks task JOIN homes_participants origin ON origin.id = task.origin_homes_participant_id
      WHERE task.participant_id = $1 AND origin.erased_at IS NOT NULL AND EXISTS (
@@ -76,6 +78,24 @@ export async function eraseHomesOriginNeoTasks(db: AppDatabase, input: {
 }): Promise<void> {
   const roots = await erasureRoots(db, input.participantId, input.homesParticipantId);
   await stopRoots(db, roots, input.requestId, input.now);
+  const dependents = await db.query<{ id: string }>(
+    `WITH RECURSIVE erased AS (
+       SELECT id FROM neo_tasks WHERE id = ANY($1::text[])
+       UNION ALL SELECT child.id FROM neo_tasks child JOIN erased parent ON child.parent_id = parent.id
+     )
+     SELECT DISTINCT dependency.task_id AS id FROM neo_task_dependencies dependency
+     JOIN erased prerequisite ON prerequisite.id = dependency.prerequisite_id
+     WHERE dependency.task_id NOT IN (SELECT id FROM erased) ORDER BY id`, [roots],
+  );
+  for (const { id } of dependents) {
+    await db.execute(
+      `UPDATE neo_tasks SET state = 'cancelled', state_version = state_version + 1, operation = 'prerequisite_erased',
+         actor_kind = 'system', actor_id = NULL, reason_code = 'prerequisite_unsatisfied', event_key = $2,
+         request_fingerprint = NULL, changed_at = GREATEST(changed_at, $3::timestamptz), event_occurred_at = $3,
+         wait_reason = NULL, paused_from = NULL, approval_id = NULL, evidence_ref = NULL, evidence_kind = NULL
+       WHERE id = $1 AND NOT neo_task_terminal(state)`, [id, `prerequisite-erasure:${input.requestId}`, input.now],
+    );
+  }
   const held = await db.queryOne(
     `SELECT hold.id FROM privacy_legal_holds hold
      JOIN privacy_requests request ON request.id = hold.privacy_request_id

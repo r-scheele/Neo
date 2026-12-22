@@ -55,7 +55,7 @@ type TaskRow = {
 type TaskEvent = {
   task_id: string; event_key: string; state_version: number; from_state: TaskState | null;
   to_state: TaskState; operation: string; reason_code: string | null; actor_kind: string;
-  execution_epoch: number; definition_version: number; deadline_at: string | null; min_successful_children: number | null; occurred_at: string; recorded_at: string; request_fingerprint: string | null;
+  execution_epoch: number; definition_version: number; evidence_kind: string | null; evidence_ref: string | null; deadline_at: string | null; min_successful_children: number | null; occurred_at: string; recorded_at: string; request_fingerprint: string | null;
 };
 type TaskEpoch = { id: string; epoch: number };
 
@@ -289,7 +289,7 @@ export function getNeoTaskHistory(db: AppDatabase, actor: NeoTaskActor, taskId: 
     await loadTask(transaction, owner, taskId);
     const events = await transaction.query<TaskEvent>(
       `SELECT task_id, state_version, execution_epoch, definition_version, from_state, to_state, operation, reason_code,
-        actor_kind, occurred_at, recorded_at, deadline_at, min_successful_children FROM neo_task_events
+        actor_kind, occurred_at, recorded_at, deadline_at, min_successful_children, evidence_kind, evidence_ref FROM neo_task_events
        WHERE task_id = $1 AND owner_key = $2 AND ($3::integer IS NULL OR state_version < $3)
        ORDER BY state_version DESC LIMIT 100`,
       [taskId, owner.ownerKey, beforeVersion ?? null],
@@ -297,6 +297,7 @@ export function getNeoTaskHistory(db: AppDatabase, actor: NeoTaskActor, taskId: 
     return events.map((event) => ({
       ...receipt(event), fromState: event.from_state, operation: event.operation, reasonCode: event.reason_code,
       actorKind: event.actor_kind, definitionVersion: event.definition_version,
+      evidence: event.evidence_kind && event.evidence_ref ? { kind: event.evidence_kind, id: event.evidence_ref } : null,
       deadlineAt: event.deadline_at && new Date(event.deadline_at).toISOString(), minSuccessfulChildren: event.min_successful_children,
       occurredAt: new Date(event.occurred_at).toISOString(), recordedAt: new Date(event.recorded_at).toISOString(),
     }));
@@ -348,55 +349,6 @@ export async function settleNeoTask(db: AppDatabase, input: TransitionRequest & 
   }
 }
 
-async function taskEvidenceTime(db: AppDatabase, owner: Owner, task: TaskRow, action: CustomerAction | AdapterAction, now: string) {
-  const supplied = "evidence" in action ? action.evidence : undefined;
-  let kind: TaskEvidence["kind"] | undefined;
-  switch (action.operation) {
-    case "wait": if (waitStates[action.reason] === "waiting_approval") kind = "approval"; break;
-    case "continue":
-      kind = task.state === "waiting_timer" ? "timer" : task.state === "waiting_approval" ? "approval" :
-        task.state === "waiting_human" ? "human" : "signal";
-      break;
-    case "reconcile": kind = "effect_unknown"; break;
-    case "resolve": kind = "effect_resolved"; break;
-    case "fail": kind = "failure"; break;
-    case "compensate": kind = "compensation"; break;
-    case "complete":
-      if (task.min_successful_children === null) kind = "completion";
-      else if (!supplied) {
-        const latest = await db.queryOne<{ at: string | null }>(
-          "SELECT max(event_occurred_at) AS at FROM neo_tasks WHERE parent_id = $1", [task.id],
-        );
-        return latest?.at ? new Date(latest.at).toISOString() : now;
-      }
-  }
-  if (!kind && !supplied) return now;
-  if (!kind || supplied?.kind !== kind) invalid("Task operation needs matching verified evidence.");
-  const id = reference(supplied.id);
-  if (kind === "approval") {
-    if (action.operation === "continue" && task.approval_id !== id) invalid("Task operation needs matching verified evidence.");
-    const confirmation = await db.queryOne<{ at: string }>(
-      `SELECT CASE WHEN $7 = 'completed' THEN completed_at ELSE created_at END AS at
-       FROM platform_pending_confirmations
-       WHERE id = $1 AND tenant_id = $2 AND domain = 'neo-task' AND subject_type = 'neo_task' AND subject_id = $3
-         AND actor_id = $4 AND session_id = 'neo-task:' || $3 AND canonical_payload_json::jsonb->'taskEpoch' = to_jsonb($5::int)
-         AND expires_at::timestamptz > $6::timestamptz AND status = $7
-         AND ($7 <> 'completed' OR (completed_at IS NOT NULL AND confirmation_event_id IS NOT NULL AND confirmation_digest IS NOT NULL))
-       FOR SHARE`,
-      [id, task.origin_tenant_id, task.id, owner.actorId, task.execution_epoch, now,
-        action.operation === "wait" ? "awaiting_confirmation" : "completed"],
-    );
-    if (!confirmation) invalid("Task operation needs matching verified evidence.");
-    return new Date(confirmation.at).toISOString();
-  }
-  const stored = await db.queryOne<{ occurred_at: string }>(
-    "SELECT occurred_at FROM neo_task_evidence WHERE task_id = $1 AND id = $2 AND kind = $3 AND execution_epoch = $4 FOR SHARE",
-    [task.id, id, kind, task.execution_epoch],
-  );
-  if (!stored) invalid("Task operation needs matching verified evidence.");
-  return new Date(stored.occurred_at).toISOString();
-}
-
 async function applyTaskTransition(
   db: AppDatabase, owner: Owner, input: TransitionRequest & { action: CustomerAction | AdapterAction }, now: string, system: boolean,
 ) {
@@ -427,23 +379,19 @@ async function applyTaskTransition(
       throw new NeoTaskError("stale", "Task ancestor changed. Reload the task.");
     }
   }
-  const occurredAt = await taskEvidenceTime(db, owner, task, action, now);
-  const evidenceRef = action.operation === "complete" || action.operation === "compensate" ? supplied?.id ?? null : null;
-  const approval = waitReason && waitStates[waitReason] === "waiting_approval" ? supplied?.id ?? null : null;
   const event = await db.queryOne<{ id: string; state: TaskState; state_version: number; execution_epoch: number }>(
     `UPDATE neo_tasks SET state = neo_task_next_state(state, $4, $5, paused_from), state_version = state_version + 1,
       paused_from = CASE WHEN $4 = 'pause' THEN state WHEN $4 = 'edit' THEN paused_from END,
       wait_reason = CASE WHEN $4 = 'edit' THEN wait_reason ELSE $6 END,
-      approval_id = CASE WHEN $4 = 'edit' THEN approval_id ELSE $18 END,
-      evidence_ref = $7, purpose = CASE WHEN $4 = 'edit' THEN $8 ELSE purpose END,
+      evidence_ref = $7, evidence_kind = $18, purpose = CASE WHEN $4 = 'edit' THEN $8 ELSE purpose END,
       min_successful_children = CASE WHEN $4 = 'edit' THEN $9 ELSE min_successful_children END,
       deadline_at = CASE WHEN $4 = 'edit' THEN $10 ELSE deadline_at END,
-      changed_at = GREATEST(changed_at, $11::timestamptz, $16::timestamptz), operation = $4,
-      actor_id = $12, event_key = $13, request_fingerprint = $14, actor_kind = $15, event_occurred_at = $16, reason_code = $17
+      changed_at = GREATEST(changed_at, $11::timestamptz), operation = $4,
+      actor_id = $12, event_key = $13, request_fingerprint = $14, actor_kind = $15, event_occurred_at = $16::timestamptz, reason_code = $17
      WHERE id = $1 AND owner_key = $2 AND state_version = $3 RETURNING id, state, state_version, execution_epoch`,
     [task.id, owner.ownerKey, expectedVersion, action.operation, waitReason ? waitStates[waitReason] : null,
-      waitReason, evidenceRef, details?.purpose ?? null, details?.minSuccessful ?? null, details?.deadlineAt ?? null,
-      now, system ? null : owner.actorId, eventKey, digest, system ? "system" : owner.actorKind, occurredAt, reasonCode, approval],
+      waitReason, supplied ? reference(supplied.id) : null, details?.purpose ?? null, details?.minSuccessful ?? null, details?.deadlineAt ?? null,
+      now, system ? null : owner.actorId, eventKey, digest, system ? "system" : owner.actorKind, now, reasonCode, supplied?.kind ?? null],
   );
   if (!event) throw new NeoTaskError("stale", "Task version changed. Reload the task.");
   return { id: event.id, state: event.state, version: event.state_version, epoch: event.execution_epoch };
