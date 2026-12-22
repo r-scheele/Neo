@@ -119,7 +119,7 @@ test("inbox lifecycle preserves one trace through retry and completion without r
       "queue.completed",
     ].sort());
     assert.equal(new Set(rows.map((row) => row.trace_id)).size, 1);
-    assert.equal(rows[0]?.trace_id, `inbox:${received.event.id}`);
+    assert.equal(rows[0]?.trace_id, received.event.traceId);
     assert.equal(rows.find((row) => row.code === "queue.completed")?.outcome, "completed");
     assert.equal(rows.find((row) => row.code === "queue.completed")?.stage, "queue");
     assert.doesNotMatch(rows.map((row) => row.metadata_json).join(" "), /private buyer request|2348000000002/);
@@ -139,7 +139,7 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
       idempotencyKey: "lifecycle:crash:send",
       orderingSequence: 0,
       provider: "meta",
-      traceId: "trace-crash-replay",
+      traceId: "trace_57700000-0000-4000-8000-000000000001",
       now: "2026-07-28T12:00:00.000Z",
     })).command;
     let providerCalls = 0;
@@ -191,7 +191,7 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
       "queue.completed",
     ].sort());
     assert.equal(new Set(crashRows.map((row) => row.event_key)).size, crashRows.length);
-    assert.deepEqual(new Set(crashRows.map((row) => row.trace_id)), new Set(["trace-crash-replay"]));
+    assert.deepEqual(new Set(crashRows.map((row) => row.trace_id)), new Set(["trace_57700000-0000-4000-8000-000000000001"]));
     assert.doesNotMatch(crashRows.map((row) => row.metadata_json).join(" "), /private delivery update/);
 
     const ambiguousCommand = (await enqueueOutboxCommand(db, {
@@ -202,7 +202,7 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
       idempotencyKey: "lifecycle:ambiguous:payment",
       orderingSequence: 0,
       provider: "paystack",
-      traceId: "trace-reconciliation",
+      traceId: "trace_57700000-0000-4000-8000-000000000002",
       now: "2026-07-28T12:01:00.000Z",
     })).command;
     await runDurableWorkerOnce(db, {
@@ -228,7 +228,7 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
     ].sort());
     assert.equal(reconciliationRows.find((row) => row.code === "queue.reconciling")?.outcome, "blocked");
     assert.equal(reconciliationRows.find((row) => row.code === "queue.dead_letter")?.outcome, "failed");
-    assert.deepEqual(new Set(reconciliationRows.map((row) => row.trace_id)), new Set(["trace-reconciliation"]));
+    assert.deepEqual(new Set(reconciliationRows.map((row) => row.trace_id)), new Set(["trace_57700000-0000-4000-8000-000000000002"]));
   } finally {
     await db.close();
   }

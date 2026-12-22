@@ -90,6 +90,15 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_worker_checkpoints", category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["instance_id", "role", "checked_at"],
+    retention: { kind: "fixed_days", days: 7, note: "Active workers prune expired process checkpoints." },
+    deletion: { method: "operator_managed", note: "Process-only checkpoint. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+    participantErasure: { notPersonal: ["instance_id", "role", "checked_at"] },
+  },
+  {
     table: "neo_profile_memory", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
     retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },

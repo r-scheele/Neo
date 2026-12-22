@@ -1,15 +1,33 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
 export const REQUEST_ID_HEADER = "x-request-id";
 
-// A correlation ID is operational metadata, never caller content. Keep the
-// accepted form deliberately narrow so it is safe in logs and durable events.
-const SAFE_REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,95}$/;
-
-export function safeRequestId(value: unknown): string | undefined {
-  return typeof value === "string" && SAFE_REQUEST_ID.test(value) ? value : undefined;
+export function requestCorrelationId(): string {
+  return `req_${randomUUID()}`;
 }
 
-export function requestCorrelationId(value: unknown): string {
-  return safeRequestId(value) ?? `req_${randomUUID()}`;
+// A request can be acknowledged more than once. The queue owns the execution ID.
+const EXECUTION_TRACE_ID = /^trace_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function newExecutionTraceId(): string {
+  return `trace_${randomUUID()}`;
+}
+
+export function isExecutionTraceId(value: unknown): value is string {
+  return typeof value === "string" && EXECUTION_TRACE_ID.test(value);
+}
+
+const executionTrace = new AsyncLocalStorage<{ tenantId: string; traceId: string }>();
+
+export function withExecutionTrace<T>(source: { tenantId: string; traceId: string }, run: () => T): T {
+  return executionTrace.run({ tenantId: source.tenantId, traceId: source.traceId }, run);
+}
+
+export function queuedExecutionTraceId(tenantId: string, supplied?: string): string {
+  const active = executionTrace.getStore();
+  if (active) {
+    return active.tenantId === tenantId && isExecutionTraceId(active.traceId) ? active.traceId : newExecutionTraceId();
+  }
+  return isExecutionTraceId(supplied) ? supplied : newExecutionTraceId();
 }

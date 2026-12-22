@@ -227,6 +227,9 @@ test("a Homes message erased after its claim is settled under the conversation l
     assert.equal(result.inbox?.id, inboxId);
     assert.deepEqual(await db.queryOne("SELECT status, error_type, payload_json, privacy_erased_at IS NOT NULL AS erased FROM inbox_events WHERE id = $1", [inboxId]),
       { status: "dead_letter", error_type: "privacy_erased", payload_json: "{}", erased: true });
+    const history = await db.query("SELECT * FROM platform_lifecycle_events WHERE source_id = $1", [inboxId]);
+    assert.ok(history.length > 0);
+    assert.doesNotMatch(JSON.stringify(history), /2348000074011|privacyErased|claimed@example/);
     // The same pass still delivers the next unrelated reply.
     assert.equal(result.outbox?.id, unrelatedId);
     assert.equal((await getOutboxCommand(db, unrelatedId)).status, "completed");

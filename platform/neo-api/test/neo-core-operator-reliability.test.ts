@@ -128,7 +128,7 @@ test("tenant outbox lease recovery keeps one mock delivery and redacts the corre
     const context = await resolveNeoCoreTenantContext(db, { ...manager, permission: "programme.manage" });
     const privateBody = "Synthetic private message marker 167";
     const privateResponse = "Synthetic private provider response 167";
-    const traceId = "synthetic-operator-recovery-167";
+    const traceId = `trace_${randomUUID()}`;
     const input = {
       commandType: "whatsapp_send", aggregateType: "programme_submission", aggregateId: randomUUID(),
       payload: { workspaceId: manager.workspaceId, body: privateBody },
@@ -189,7 +189,7 @@ test("tenant outbox lease recovery keeps one mock delivery and redacts the corre
       assert.equal(event.tenant_id, manager.workspaceId);
       assert.equal(event.trace_id, traceId);
       assert.deepEqual(Object.keys(JSON.parse(event.metadata_json)).sort(), [
-        "attempts", "commandType", "maxAttempts", "queueKind", "reconciliationStatus", "status",
+        "attempts", "capability", "maxAttempts", "queueKind", "reconciliationStatus", "status",
       ]);
     }
     const telemetry = JSON.stringify(events);

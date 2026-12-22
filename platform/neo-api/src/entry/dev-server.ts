@@ -11,7 +11,7 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { NEO_SCHEDULED_COMMAND, queueSnapshot, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
@@ -19,7 +19,7 @@ import { releaseExpiredHomesErasureHolds } from "../homes/homes-privacy";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
-import { createNeoCoreTelemetry, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
+import { createNeoCoreTelemetry, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
@@ -48,7 +48,7 @@ import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-pa
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
-import { createObservability, type Observability } from "../shared/observability";
+import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
 import { type OperationalClosureInput } from "../shared/operational-closure";
 import { runtimeOperationalClosure } from "../shared/operational-closure-runtime";
 import { operationsConvergenceScannerSnapshot } from "../shared/operations/convergence-scanner";
@@ -94,6 +94,9 @@ import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken,
 import { databaseTargetSha256 } from "../shared/release-qualification";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
+import { checkpointQueueWorker, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
+import { adminSessionContext } from "../commerce/admin-auth";
+import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
 const gzipBody = promisify(gzip);
@@ -118,7 +121,7 @@ const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 /** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
 export function durableWorkerFailureCode(error: unknown): string {
   const code = typeof error === "object" && error !== null && "code" in error ? (error as { code: unknown }).code : undefined;
-  return typeof code === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : "unclassified";
+  return typeof code === "string" && ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "40001", "40P01", "53200"].includes(code) ? code : "unclassified";
 }
 
 /**
@@ -129,7 +132,10 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   try {
     await pass();
   } catch (error) {
-    log?.("Durable worker pass failed", { error: error instanceof Error ? error.name : "UnknownError", code: durableWorkerFailureCode(error) });
+    log?.("Durable worker pass failed", {
+      error: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "UnknownError",
+      code: durableWorkerFailureCode(error),
+    });
   }
 }
 
@@ -149,7 +155,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappChannelRoutes = validatedWhatsAppRouteDirectory(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
-  const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test" });
+  const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   function stageProvider(provider: WhatsAppProvider, phoneId: string | undefined): WhatsAppProvider {
     const guard = stagingWhatsAppDispatchGuard(env, phoneId);
     if (!guard) return provider;
@@ -398,6 +404,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     execute: (db, command, now) => scheduledHandler(command).execute(db, command, now),
     recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
   };
+  const workerId = randomUUID();
+  let lastWorkerCheckpoint = 0;
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
@@ -458,11 +466,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox });
+          const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
           if (result.outbox?.commandType === NEO_SCHEDULED_COMMAND) {
             await neoCoreTelemetry.scheduledResult(db, result.outbox, startedAt);
           }
           if (!result.inbox && !result.outbox) break;
+        }
+        const checkpointAt = Date.now();
+        if (checkpointAt - lastWorkerCheckpoint >= 5_000) {
+          await checkpointQueueWorker(db, workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date(checkpointAt).toISOString())
+            .then(() => { lastWorkerCheckpoint = checkpointAt; }).catch(() => undefined);
         }
       }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
@@ -484,11 +497,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const malformedPath = operation === "malformed_path";
     const neoOperation = malformedPath ? undefined : operation;
     const neoRequest = neoOperation && neoCoreTelemetry.request(neoOperation, startedAt);
-    const requestId = neoRequest?.requestId
-      ?? requestCorrelationId(verification || malformedPath ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
-    const logPath = malformedPath ? "/invalid-path" : verification
-      ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
-      : url.pathname;
+    const requestId = neoRequest?.requestId ?? requestCorrelationId();
+    const logPath = httpTelemetryRoute(malformedPath ? "/invalid-path" : url.pathname);
+    const recordProviderEvent = (event: Omit<ProviderEventInput, "error" | "requestId" | "durationMs">) => {
+      observability.recordProviderEvent({
+        ...event, requestId, durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    };
     const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
     const resolveNeoSession: NeoProgrammeSessionResolver = (seller) => {
       const session = neoSessions.get(seller) ?? resolveNeoProgrammeSession(db, seller, cookie, env.AUTH_SESSION_SECRET);
@@ -506,7 +521,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       });
       const nonIndexableOrigin = matchesDistinctOrigin(hostname, applicationUrl(env), publicSiteUrl(env))
         || matchesDistinctOrigin(hostname, apiUrl(env), publicSiteUrl(env));
-      response.writeHead(status, { "content-type": contentType, "x-request-id": requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
+      response.writeHead(status, { "content-type": contentType, [REQUEST_ID_HEADER]: requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
       response.end(body);
     };
 
@@ -576,7 +591,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       } catch (error) {
         if (error instanceof RequestBodyTooLargeError) throw error;
         const status = error instanceof WebhookReceiptError ? error.status : 400;
-        observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: callbackProvider, status, error });
+        recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: callbackProvider, status });
         send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed callback." }));
         return;
       }
@@ -588,10 +603,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           event: "rate_limit.blocked",
           level: "warn",
           method: request.method ?? "UNKNOWN",
-          path: url.pathname,
+          path: logPath,
           requestId,
-          remoteAddress: request.socket.remoteAddress,
-          rule: rateLimit.rule,
           status: 429,
         });
         send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), {
@@ -738,7 +751,36 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "GET" && url.pathname === "/health/queues") {
-        send(200, "application/json", JSON.stringify({ ok: true, ...await queueSnapshot(db) }));
+        await db.queryOne("SELECT 1 AS ok");
+        send(200, "application/json", JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/admin/operations/queues") {
+        const session = await adminSessionContext(db, cookie, env.AUTH_SESSION_SECRET);
+        const headers = { "Cache-Control": "private, no-store" };
+        if (session?.role !== "ops_admin" && session?.role !== "super_admin") {
+          send(403, "application/json", JSON.stringify({ ok: false, error: "Access denied." }), headers);
+          return;
+        }
+        const traceId = url.searchParams.get("traceId");
+        const result = traceId === null
+          ? await queueOperationsHealth(db, env.APP_ENV)
+          : await readQueueTrace(db, "neo", traceId);
+        send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }), headers);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/workspace/operations/trace") {
+        const session = await resolveNeoSession(false);
+        const workspaceId = url.searchParams.get("workspaceId");
+        const traceId = url.searchParams.get("traceId");
+        const result = session && workspaceId && workspaceId.length <= 200 && traceId
+          ? await readWorkspaceOperationTrace(db, { actorUserId: session.actorUserId, workspaceId, traceId })
+            .catch((error: unknown) => { if (!(error instanceof NeoTenantIsolationError)) throw error; })
+          : undefined;
+        send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }),
+          { "Cache-Control": "private, no-store" });
         return;
       }
 
@@ -748,10 +790,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const challenge = url.searchParams.get("hub.challenge");
 
         if (mode === "subscribe" && token && token === env.META_WHATSAPP_WEBHOOK_VERIFY_TOKEN && challenge) {
-          observability.recordProviderEvent({ ok: true, operation: "webhook.verify", provider: "whatsapp", status: 200 });
+          recordProviderEvent({ ok: true, operation: "webhook.verify", provider: "whatsapp", status: 200 });
           send(200, "text/plain; charset=utf-8", challenge);
         } else {
-          observability.recordProviderEvent({ ok: false, operation: "webhook.verify", provider: "whatsapp", status: 403, error: "Invalid WhatsApp webhook verification token." });
+          recordProviderEvent({ ok: false, operation: "webhook.verify", provider: "whatsapp", status: 403 });
           send(403, "application/json", JSON.stringify({ ok: false, error: "Invalid WhatsApp webhook verification token." }));
         }
         return;
@@ -766,7 +808,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             provider: whatsappProvider,
             rawBody,
             signature,
-            traceId: requestId,
             channelRoutes: whatsappChannelRoutes,
             registrationProgrammes,
             environment: env.APP_ENV,
@@ -779,14 +820,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
           });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200,
+            traceId: result?.event.traceId });
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
             : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           if (result) queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
         }
         return;
@@ -814,12 +856,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           );
           const clientError = whatsappFlowClientErrorNotification(decrypted.request);
           if (clientError) {
-            observability.recordProviderEvent({
+            recordProviderEvent({
               ok: false,
               operation: "flow.client_error",
               provider: "meta",
               status: 200,
-              error: `${clientError.code}${clientError.message ? `: ${clientError.message}` : ""}`,
             });
           }
           const flowResponse = await processBuyerCheckoutFlowRequest(db, {
@@ -828,17 +869,17 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             logisticsProvider,
             imageAllowedHosts: env.WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS,
           });
-          observability.recordProviderEvent({ ok: true, operation: "flow.endpoint", provider: "meta", status: 200 });
+          recordProviderEvent({ ok: true, operation: "flow.endpoint", provider: "meta", status: 200 });
           send(200, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse(flowResponse, decrypted.aesKey, decrypted.initialVector));
         } catch (error) {
           if (error instanceof WhatsAppFlowEndpointError) {
-            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status: error.status, error });
+            recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status: error.status });
             send(error.status, "text/plain; charset=utf-8", "");
             return;
           }
           if (decrypted && error instanceof BuyerCheckoutFlowError) {
             const status = ["expired", "not_found", "not_open", "tampered"].includes(error.code) ? 427 : 400;
-            observability.recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status, error });
+            recordProviderEvent({ ok: false, operation: "flow.endpoint", provider: "meta", status });
             send(status, "text/plain; charset=utf-8", encryptWhatsAppFlowResponse({ error_message: error.message }, decrypted.aesKey, decrypted.initialVector));
             return;
           }
@@ -852,13 +893,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const signature = headerValue(request.headers["x-paystack-signature"])
           ?? headerValue(request.headers["x-neo-payout-signature"]);
         try {
-          const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
+          const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200, traceId: result.event.traceId });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed payout event." }));
         }
         return;
@@ -891,8 +932,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         try {
           const eventType = paystackEventType(rawBody);
           if (eventType.startsWith("transfer.")) {
-            const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature, traceId: requestId });
-            observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
+            const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
+            recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200, traceId: result.event.traceId });
             send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
             queueMicrotask(() => void runWorker());
             return;
@@ -903,13 +944,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             throw new Error("Paystack webhook requires the Paystack payment provider.");
           }
 
-          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody, traceId: requestId });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200, traceId: result.event.traceId });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Paystack event." }));
         }
         return;
@@ -923,13 +964,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         try {
           const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
-          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody, traceId: requestId });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
+          const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200, traceId: result.event.traceId });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Flutterwave event." }));
         }
         return;
@@ -941,13 +982,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         try {
           const provider = logisticsProvider;
           if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
-          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200, traceId: result.event.traceId });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Kwik event." }));
         }
         return;
@@ -959,13 +1000,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         try {
           const provider = logisticsProvider;
           if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
-          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature, traceId: requestId });
-          observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
+          const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200, traceId: result.event.traceId });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
-          observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status, error });
+          recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status });
           send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Sendbox event." }));
         }
         return;
@@ -1018,7 +1059,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     } catch (error) {
       const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
       if (neoRequest) neoRequest.recordFailure(error);
-      else observability.log({ event: "http.error", error: error instanceof Error ? error.message : String(error), level: "error", path: url.pathname, requestId, status });
+      else observability.log({ event: "http.error", level: "error", path: logPath, requestId, status });
       send(status, "application/json", JSON.stringify({ ok: false, error: status === 413 ? "Request body too large." : "Request failed." }));
     }
   });

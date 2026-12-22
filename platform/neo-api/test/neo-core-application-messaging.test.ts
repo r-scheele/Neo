@@ -1,3 +1,4 @@
+import { readWorkspaceOperationTrace } from "../src/neo-core/operation-telemetry";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { confirmTestBillingChange } from "./helpers/neo-billing";
 import assert from "node:assert/strict";
@@ -477,6 +478,11 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
     const recovered = await getOutboxCommand(db, failed.id);
     assert.equal(recovered.status, "completed");
     assert.equal(recovered.reconciliationStatus, "succeeded");
+    const trace = await readWorkspaceOperationTrace(db, { ...actor, traceId: failed.traceId });
+    assert.equal(trace?.traceId, recovered.traceId);
+    assert.deepEqual(trace?.stages.filter(({ code }) => code === "provider.result").map(({ outcome }) => outcome).sort(),
+      ["completed", "failed"]);
+    assert.doesNotMatch(JSON.stringify(trace), /synthetic-email|failed-after-persistence-error|delivery-after-failure|test-email-/);
     const audits = await db.query<{ before_snapshot: string; after_snapshot: string }>(
       "SELECT before_snapshot, after_snapshot FROM audit_logs WHERE entity_id = $1 AND action LIKE 'outbox.reconciliation_%'", [failed.id],
     );
@@ -674,6 +680,16 @@ test("scheduled actions and document reminders send through the same consented q
       assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, "completed");
     }
     assert.equal((await runDurableWorkerOnce(db, handlers)).outbox, undefined);
+    const schedule = await db.queryOne<{ trace_id: string }>(
+      `SELECT command.trace_id FROM neo_scheduled_actions action
+       JOIN outbox_commands command ON command.tenant_id = action.workspace_id AND command.id = action.outbox_id
+       WHERE action.workspace_id = $1 AND action.submission_id = $2 AND action.rule_key = 'submission_notice'`,
+      [workspace.id, scheduled.submissionId],
+    );
+    assert.ok(schedule);
+    const trace = await readWorkspaceOperationTrace(db, { ...actor, traceId: schedule.trace_id });
+    assert.deepEqual(trace?.stages.filter(({ code }) => code === "queue.completed").map(({ capability }) => capability).sort(),
+      ["messaging", "schedule"]);
     assert.deepEqual(
       (await listNeoInAppMessages(db, { workspaceId: workspace.id, actorUserId: applicant.id })).map((message) => message.rendered_body).sort(),
       ["We received your application for Spring intake.", "Your checklist for Spring intake has a missing document."],

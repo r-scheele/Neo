@@ -85,10 +85,10 @@ test("inbox correlation remains stable through duplicate receipt and retry lifec
       [first.event.id],
     );
 
-    assert.equal(first.event.traceId, "queue_request_20260809");
-    assert.equal(duplicate.event.traceId, "queue_request_20260809");
+    assert.match(first.event.traceId, /^trace_/);
+    assert.equal(duplicate.event.traceId, first.event.traceId);
     assert.equal(retried.inbox?.status, "retry");
-    assert.equal(lifecycle.every((event) => event.trace_id === "queue_request_20260809"), true);
+    assert.equal(lifecycle.every((event) => event.trace_id === first.event.traceId), true);
     assert.equal(lifecycle.some((event) => event.code === "queue.retry_scheduled"), true);
   } finally {
     await db.close();

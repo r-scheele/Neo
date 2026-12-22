@@ -1,8 +1,22 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import type { OutboxCommand } from "../shared/durable-queue";
 import type { Observability } from "../shared/observability";
+import { isExecutionTraceId, requestCorrelationId } from "../shared/request-correlation";
+import { readQueueTrace } from "../shared/queue-observability";
+import { resolveNeoCoreTenantContext } from "./tenant-isolation";
+
+export async function readWorkspaceOperationTrace(db: AppDatabase, input: {
+  actorUserId: string; workspaceId: string; traceId: string;
+}) {
+  const { actorUserId, workspaceId, traceId } = input;
+  if (!isExecutionTraceId(traceId)) return undefined;
+  const context = await resolveNeoCoreTenantContext(db, {
+    actorUserId, workspaceId, permission: "workspace.view_audit", scope: { type: "workspace", ref: workspaceId },
+  });
+  return await readQueueTrace(db, context.tenantId, traceId);
+}
 
 type SubmissionScope = { workspaceId: string; submissionId: string };
 export type NeoCoreHttpOperation =
@@ -20,7 +34,7 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
 
   return {
     request(operation: NeoCoreHttpOperation, startedAt: number) {
-      const requestId = `req_${randomUUID()}`;
+      const requestId = requestCorrelationId();
       let scope: SubmissionScope | undefined;
       let failure: unknown;
       return {
@@ -46,11 +60,12 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
          FROM neo_scheduled_actions WHERE outbox_id = $1 AND workspace_id = $2`,
         [command.id, command.tenantId],
       ).catch(() => undefined);
-      const requestId = `req_${randomUUID()}`;
+      const requestId = requestCorrelationId();
       observability.log({
         event: "neo_core.operation", operation: "scheduled_action", requestId,
         level: command.status === "dead_letter" ? "error" : command.status === "retry" ? "warn" : "info",
-        traceId: submissionTrace(schedule?.submissionId ? schedule : undefined) ?? command.id,
+        traceId: submissionTrace(schedule?.submissionId ? schedule : undefined) ?? requestId,
+        executionTraceId: isExecutionTraceId(command.traceId) ? command.traceId : undefined,
         outcome: command.status, attempt: command.attempts,
         overdueMs: schedule ? Math.max(0, startedAt - Date.parse(schedule.dueAt)) : undefined,
         durationMs: Math.max(0, Date.now() - startedAt),
@@ -61,16 +76,15 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
 
 function errorMetadata(error: unknown) {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
-  if (typeof code === "string" && error instanceof Error && "syscall" in error && typeof error.syscall === "string") {
-    return { errorClass: "SystemError", errorCode: /^E[A-Z0-9]{1,47}$/.test(code) ? code : "internal_error" };
+  if (matches(code, ["EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EAI_AGAIN"])) {
+    return { errorClass: "SystemError", errorCode: code };
   }
-  // PostgreSQL worker errors cross the message boundary as plain Error objects.
-  if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+  if (matches(code, ["42P01", "P0001", "40001", "40P01", "23505", "23503", "57014", "53200"])) {
     return { errorClass: "DatabaseError", errorCode: code };
   }
-  const name = error instanceof Error ? error.constructor.name : "";
-  const errorClass = /^[A-Za-z][A-Za-z0-9]{0,47}$/.test(name) ? name : "Error";
-  const errorCode = typeof code === "string" && /^Neo[A-Z][A-Za-z0-9]*Error$/.test(errorClass) && /^[a-z][a-z0-9_]{0,47}$/.test(code)
-    ? code : "internal_error";
-  return { errorClass, errorCode };
+  return { errorClass: "Error", errorCode: "internal_error" };
+}
+
+function matches(code: unknown, known: readonly string[]): code is string {
+  return typeof code === "string" && known.includes(code);
 }

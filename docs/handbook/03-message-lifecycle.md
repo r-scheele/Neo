@@ -10,7 +10,7 @@ Example:
 
 Meta sends a signed webhook to Neo.
 
-The HTTP boundary verifies the request, accepts only a bounded safe request ID or creates one, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. The request ID is returned in `x-request-id`, appears in structured HTTP logs, and becomes the durable lifecycle trace at the inbox/queue handoff. It never contains payload text, credentials, phone numbers, addresses, coordinates, or private evidence. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
+The HTTP boundary verifies the request, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Each receipt gets its own server-generated `x-request-id`. The inbox assigns an independent execution trace that stays with the queue work through retries. Duplicate receipts keep the original trace. The redacted receipt log links the two IDs. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
 
 ```mermaid
 sequenceDiagram

@@ -391,7 +391,9 @@ test("a routed Homes message executes the Homes module and never creates Commerc
     const lifecycle = await db.query<{ metadata_json: string }>(
       "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' ORDER BY occurred_at, id",
     );
-    assert.equal(lifecycle.some((event) => JSON.parse(event.metadata_json).routeId === "homes-primary"), true);
+    assert.ok(lifecycle.length > 0);
+    assert.doesNotMatch(JSON.stringify(lifecycle), /homes-primary/);
+    assert.equal(result.outbox?.traceId, receipt.event.traceId);
   } finally {
     await db.close();
   }
