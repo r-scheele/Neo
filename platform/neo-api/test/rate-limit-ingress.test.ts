@@ -125,6 +125,9 @@ test("WhatsApp, Flow and Paystack accept valid callbacks alongside same-address 
       post(origin, "/webhooks/paystack", paystack, { "x-paystack-signature": "invalid" }),
     ]);
     assert.deepEqual(pay.map(({ status }) => status), [200, 429]);
+    const changed = paystack.replace('"amount":1000', '"amount":2000');
+    const signedChange = createHmac("sha512", paystackSecret).update(changed).digest("hex");
+    assert.equal((await post(origin, "/webhooks/paystack", changed, { "x-paystack-signature": signedChange })).status, 409);
 
     const aes = randomBytes(16);
     const vector = randomBytes(16);
@@ -276,6 +279,13 @@ test("signed callbacks reach the server with the default intake limits occupied 
   } finally { await db.close(); }
 });
 
+test("an oversized declared callback is rejected before reading the stream", async () => {
+  const callback = incoming("127.0.0.1");
+  callback.headers["content-length"] = "9";
+  await assert.rejects(createWebhookBodyReader(50)(callback, undefined, 8), { status: 413 });
+  assert.equal(callback.listenerCount("data"), 0);
+});
+
 test("callback buffer budget is released on success, timeout, disconnect and oversize", async () => {
   const reader = createWebhookBodyReader(120, 8);
   const body = (address?: string, maxBytes = 8) => {
@@ -362,6 +372,11 @@ test("signed malformed or unknown WhatsApp events return 400, changed replay 409
     assert.equal(JSON.parse((await send(original)).body).duplicate, true);
     assert.equal((await send(envelope("synthetic-meta-phone", "Synthetic changed"))).status, 409);
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 1);
+    await db.execute(`UPDATE inbox_events SET payload_json = '{}', payload_hash = 'erased', privacy_erased_at = $1`, [fixedTime]);
+    const erasedReplay = await send(original);
+    assert.equal(erasedReplay.status, 200);
+    assert.equal(JSON.parse(erasedReplay.body).duplicate, true);
+    assert.deepEqual(await db.query("SELECT payload_json, payload_hash FROM inbox_events"), [{ payload_json: "{}", payload_hash: "erased" }]);
     await db.execute("ALTER TABLE inbox_events RENAME TO synthetic_receipts_unavailable");
     assert.equal((await send(original)).status, 503);
   } finally {
