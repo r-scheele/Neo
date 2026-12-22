@@ -21,21 +21,49 @@ recipient verification to #103.
   retains its search-only bounds, span and whole-Naira interface.
 - **Dates.** Use the source event time to get the local calendar day in the
   configured IANA zone, defaulting to Africa/Lagos. Interpret numeric dates
-  day-first with a full year. Treat “next Friday” as Friday of the next
-  calendar week, and “Friday” as the first Friday on or after the source
-  day. “Friday morning” resolves the day and asks for an exact time when
-  one is needed. Past dates, missing event time, and ambiguous wall times
+  day-first with a full year. For “next Friday”, compare the upcoming Friday
+  after the source day with Friday of the next calendar week. A bare weekday
+  matching the source day can mean that day or a week later. When readings
+  differ, return both candidate dates for one clarification. “Friday morning”
+  on an unambiguous day asks for an exact time when one is needed. Past dates,
+  missing event time, and ambiguous wall times
   give typed results. Confirm the local calendar date and any exact time
   before a consequential action.
 - **Phones.** Use the existing phone seam and country rules for supported
-  national and international forms. Keep partial numbers and extensions
-  unresolved. Normalization only validates form. Do not log or display
+  national and international forms. Strict user-entry parsing keeps partial
+  numbers and extensions unresolved before digits are canonicalized. Existing
+  WhatsApp identity callers keep their legacy normalization contract.
+  Normalization only validates form. Do not log or display
   a full number outside an authorized recipient view.
 
 Country data holds the locale, currency, unit factors, numeric date order,
 IANA zone and phone rules. The parser is pure, with no migration, provider
 calls, or storage changes. #97 should reuse this contract for transcript
 values and supply the original event time on both delivery and replay.
+
+## Parser inventory
+
+| Existing parser | Decision |
+| --- | --- |
+| `commerce-language.ts` `parseNigerianPriceConstraint` and `parseNaira` | Migrate amount interpretation. Preserve match spans and whole-Naira search bounds. |
+| `homes-language.ts` `parseNairaBudget` and `parseMoveWindow` | Migrate budget and local dates. Preserve separate rent and Total package meanings and month windows. Share clarification with mobile capture, browse, and WhatsApp. |
+| `homes-rental-costs.ts` `parseRentalAmount` | Migrate conversion. Preserve the structured field's exact amount, precision and zero rules. |
+| `src/entry/web.ts` `parseNairaInput` | Leave with #500. Shared seller form entry is outside this issue's ownership. |
+| WhatsApp `homes-conversation.ts` `parseNaira` and `parseDate` | Migrate rent and fee conversion. Keep the listing availability field's exact calendar-date syntax. |
+| WhatsApp `homes-demand-conversation.ts` `parseNaira` | Remove the fallback. The same Homes demand parser handles both the first message and follow-up answers. |
+| WhatsApp `buyer-checkout-flow.ts` `optionalPositiveNaira` | Leave the structured Flow wire field's integer-Naira validation in place. |
+| WhatsApp `commerce-conversation.ts` `parseNairaMinor` | Leave seller entry with the owning session. Commerce search uses the shared adapter through its existing import. |
+| `phone.ts` `normalizeNigerianWhatsAppPhone` | Reuse its number-formatting seam. Keep existing identity callers on their legacy contract and give scoped user-entry values strict format validation. |
+| Meta transport and generic-record phone validators, structured ISO validators and stored timestamp arithmetic | Leave their wire and storage contracts in place. They handle typed values from other boundaries. |
+
+## Acceptance checks
+
+| Issue acceptance | Named check |
+| --- | --- |
+| `₦2k` is 200,000 kobo and `like 150k` is approximate with salary period unresolved | “NGN resolves in integer kobo with source and correct qualifier” in `neo-local-values.test.ts` |
+| Friday quote keeps its source date after midnight, and alternatives stay unresolved | “delayed Homes turns keep their source-local date and leave ambiguous dates unset” in `neo-local-values-replay.test.ts`, plus “source-local days and times are stable through Lagos midnight” in `neo-local-values.test.ts` |
+| Equivalent mobile forms converge with partial input and extensions refused | “synthetic mobile inputs normalize without turning partial input into a recipient” in `neo-local-values.test.ts` |
+| Commerce and Homes entry points retain supported existing behavior | Existing Commerce price, Homes search, cost, mobile and WhatsApp conversation tests, plus the signed isolated Lab text and synthetic transcript fixtures |
 
 ## Build plan
 
