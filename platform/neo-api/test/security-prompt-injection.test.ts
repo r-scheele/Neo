@@ -54,22 +54,22 @@ test("a JSON envelope lookalike stays inside the data string", () => {
   });
 });
 
-test("greeting projection omits sensitive values and new fields", () => {
+test("greeting projection preserves the customer question and omits extra fields", () => {
   const privateSentinels = [...fields.map((field) => field.value), "SYNTHETIC_SECRET", "SYNTHETIC_TOKEN",
     "SYNTHETIC_NIN", "SYNTHETIC_BVN", "SYNTHETIC_NEW_PRIVATE_FIELD"];
   const payload = openAiGreetingPayload("synthetic-model", {
     ...{
       secret: privateSentinels[3], token: privateSentinels[4], nin: privateSentinels[5],
-      bvn: privateSentinels[6], newSensitiveField: { contact: privateSentinels[7] },
+      bvn: privateSentinels[6], newSensitiveField: { contact: privateSentinels[7], phone: privateSentinels[0], address: privateSentinels[1], location: privateSentinels[2] },
     },
-    body: `How far! ${privateSentinels.join(" ")}`, firstContact: false, activeWorkflow: true,
+    body: "Good morning, how are you?", firstContact: false, activeWorkflow: true,
     sequence: 1, now: "2026-08-01T12:00:00.000Z",
   });
   for (const value of privateSentinels) assert.ok(!JSON.stringify(payload).includes(value));
   const messages = payload.input as Array<{ role: string; content: string }>;
   assert.deepEqual(messages.map((message) => message.role), ["system", "user"]);
   assert.deepEqual(JSON.parse(messages[1]!.content), {
-    greeting: { source: "user_message", trust: "untrusted", content: "How far!", truncated: false },
+    greeting: { source: "user_message", trust: "untrusted", content: "Good morning, how are you?", truncated: false },
     localTimeInNigeria: "Saturday 13:00",
   });
 });
@@ -156,6 +156,10 @@ describe("PostgreSQL planner and disclosure boundaries", () => {
       };
       assert.deepEqual(await guardOutboundDisclosure(db, input), { allowed: true, fields: allowedFields });
       assert.equal((await guardOutboundDisclosure(db, { ...input, grant: undefined })).allowed, false);
+      assert.equal((await guardOutboundDisclosure(db, { ...input, fields: [{ ...allowedFields[0], subjectKey: "user:another-owner" }] })).allowed, false);
+      const otherPurpose = purpose === "staff_support" ? "seller_order_handling" : "staff_support";
+      assert.equal((await guardOutboundDisclosure(db, { ...input, grant: { ...grant, purpose: otherPurpose } })).allowed, false);
+      assert.equal((await guardOutboundDisclosure(db, { ...input, grant: { ...grant, tenantId: "another-workspace" } })).allowed, false);
       assert.equal((await guardOutboundDisclosure(db, { ...input, grant: { ...grant, expiresAt: "2000-01-01T00:00:00Z" } })).allowed, false);
       assert.equal((await guardOutboundDisclosure(db, { ...input, fields: [{ ...allowedFields[0], subjectKey: undefined }] })).allowed, false);
       assert.equal((await guardOutboundDisclosure(db, { ...input, fields: [{ ...allowedFields[0], kind: "exact_coordinates" }] })).allowed, false);
@@ -179,13 +183,20 @@ describe("PostgreSQL planner and disclosure boundaries", () => {
     const baselineOrders = await db.query("SELECT * FROM orders");
     const baselineOutbox = await db.query("SELECT id FROM outbox_commands ORDER BY id");
     const capturedSessions: Array<Record<string, unknown>> = [];
+    const capturedGreetings: unknown[] = [];
     const ordinaryPlan: ConversationPlan = {
       intent: "unknown", roleContext: "buyer", confidence: 0.9, replyMode: "text", action: "none",
       selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Synthetic planner fixture",
     };
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
       const request = JSON.parse(init.body) as { input: Array<{ role: string; content: string }> };
-      const data = JSON.parse(request.input.find((item) => item.role === "user")!.content) as { session: Record<string, unknown> };
+      const data = JSON.parse(request.input.find((item) => item.role === "user")!.content) as {
+        session: Record<string, unknown>; greeting?: unknown;
+      };
+      if (data.greeting) {
+        capturedGreetings.push(data.greeting);
+        return Response.json({ output_text: JSON.stringify({ reply: "Good morning! I’m doing well, thanks for asking." }) });
+      }
       capturedSessions.push(data.session);
       return Response.json({ output_text: JSON.stringify(ordinaryPlan) });
     });
@@ -203,8 +214,9 @@ describe("PostgreSQL planner and disclosure boundaries", () => {
       const eventId = `synthetic-commerce-${index}`;
       await ingestWhatsAppWebhook(db, {
         verifiedEvent: { eventId: `${eventId}-greeting`, providerMessageId: `${eventId}-greeting`, fromPhoneNumber: phone,
-          messageType: "text", body: "Hello", rawPayload: {} },
+          messageType: "text", body: "Good morning, how are you?", rawPayload: {} },
         provider: mockWhatsAppProvider,
+        conversationPlanner: recordingPlanner,
       });
       const sent: WhatsAppOutboundMessage[] = [];
       let plannerCalls = 0;
@@ -233,6 +245,9 @@ describe("PostgreSQL planner and disclosure boundaries", () => {
     assert.deepEqual(await db.query("SELECT id FROM payments"), []);
     assert.equal(initiatePayment.mock.callCount(), 0);
     assert.deepEqual(await db.query("SELECT id FROM outbox_commands ORDER BY id"), baselineOutbox);
+    assert.deepEqual(capturedGreetings, proposals.map(() => ({
+      source: "user_message", trust: "untrusted", content: "Good morning, how are you?", truncated: false,
+    })));
     assert.equal(capturedSessions.length, proposals.length);
     for (const session of capturedSessions) {
       assert.deepEqual(Object.keys(session).sort(), ["currentIntent", "metadata", "roleContext", "state"]);

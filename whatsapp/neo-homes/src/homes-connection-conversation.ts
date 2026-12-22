@@ -63,8 +63,8 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
         confirmationEventId: input.sourceEventId, traceId: input.traceId, now,
       }, { routeId: input.routeId, channelAddress: input.event.channelAddress });
       if (!introduced.allowed) return text("homes_introduction_delivery_blocked", introduced.reply, 0);
-      return text("homes_introduction_created", "Both people consented. We’ll send an update through this Homes number. Contact details follow each person's privacy settings.", 1, introduced.value, [{ id: "my options", title: "Current options" }]);
-    } catch { return text("homes_introduction_confirmation_rejected", "That contact-sharing confirmation is stale, expired, or not yours. No contact details were shared.", 0); }
+      return text("homes_introduction_created", "Both people consented. The introduction is complete. Contact details follow each person's privacy settings.", introduced.value.replayed ? 0 : 1, introduced.value.introductionId, [{ id: "my options", title: "Current options" }]);
+    } catch { return text("homes_introduction_confirmation_rejected", "I couldn’t confirm that contact-sharing request.", 0); }
   }
   const withdrawClick = body.match(/^homes:withdraw-interest:([0-9a-f-]{36})$/i);
   if (withdrawClick || /^withdraw interest$/i.test(body)) {

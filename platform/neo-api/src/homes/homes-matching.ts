@@ -14,6 +14,8 @@ import { enqueueOutboxCommand, DeferredCommandError, type OutboxCommand } from "
 import type { UploadStorage } from "../shared/uploads";
 import {
   claimDomainConfirmation,
+  PlatformDomainConfirmationError,
+  readBoundDomainConfirmation,
   completeDomainConfirmation,
   createDomainConfirmation,
   defineDomainConfirmationRegistration,
@@ -294,33 +296,44 @@ class HomesIntroductionDeliveryDenied extends Error {
   constructor(readonly reason: DisclosureDenialReason) { super(reason); }
 }
 
-async function commitHomesIntroductionDelivery<T>(db: AppDatabase, eventId: string, action: (tx: AppDatabase) => Promise<T>) {
-  try {
-    return { allowed: true as const, value: await db.transaction(action, { requireTopLevel: true }) };
-  } catch (error) {
-    if (!(error instanceof HomesIntroductionDeliveryDenied)) throw error;
-    return await refuseExternalContentAction(db, eventId, { event: "outbound_pii_guard_triggered", reason: error.reason });
-  }
-}
-
-export async function queueHomesIntroductionNotifications(db: AppDatabase, input: HomesIntroductionDelivery & { introductionId: string }): Promise<string[]> {
-  const result = await commitHomesIntroductionDelivery(db, input.traceId, (tx) => enqueueHomesIntroductionNotifications(tx, input));
-  return result.allowed ? result.value : [];
-}
-
 export async function confirmAndQueueHomesIntroduction(
   db: AppDatabase,
   input: Parameters<typeof confirmHomesListerConsent>[1],
   delivery: Pick<HomesIntroductionDelivery, "routeId"> & { channelAddress?: HomesIntroductionDelivery["channelAddress"] },
 ) {
-  return await commitHomesIntroductionDelivery(db, input.traceId, async (tx) => {
-    if (!delivery.channelAddress) throw new HomesIntroductionDeliveryDenied("recipient_unavailable");
-    const { introductionId } = await confirmHomesListerConsent(tx, input);
-    await enqueueHomesIntroductionNotifications(tx, {
-      routeId: delivery.routeId, channelAddress: delivery.channelAddress, tenantId: input.tenantId, traceId: input.traceId, introductionId,
-    });
-    return introductionId;
-  });
+  try {
+    const value = await db.transaction(async (tx) => {
+      let introductionId: string;
+      try {
+        ({ introductionId } = await confirmHomesListerConsent(tx, input));
+      } catch (error) {
+        if (!(error instanceof PlatformDomainConfirmationError) || error.code !== "not_open") throw error;
+        const confirmation = await readBoundDomainConfirmation(tx, CONSENT_CONFIRMATION, {
+          tenantId: input.tenantId, token: input.token, actorId: input.actorId,
+          subjectId: input.interestId, sessionId: input.conversationIdentity,
+        });
+        const result = confirmation.result as { introductionId?: unknown } | undefined;
+        if (confirmation.status !== "completed" || typeof result?.introductionId !== "string") throw error;
+        const existing = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM homes_introductions WHERE tenant_id = $1 AND id = $2 AND match_id = $3
+             AND interest_id = $4 AND lister_participant_id = $5 AND status = 'introduced' AND disclosure_revoked_at IS NULL`,
+          [input.tenantId, result.introductionId, input.matchId, input.interestId, input.listerParticipantId],
+        );
+        if (!existing) throw error;
+        return { introductionId: existing.id, replayed: true };
+      }
+      if (!delivery.channelAddress) throw new HomesIntroductionDeliveryDenied("recipient_unavailable");
+      await enqueueHomesIntroductionNotifications(tx, {
+        routeId: delivery.routeId, channelAddress: delivery.channelAddress,
+        tenantId: input.tenantId, traceId: input.traceId, introductionId,
+      });
+      return { introductionId, replayed: false };
+    }, { requireTopLevel: true });
+    return { allowed: true as const, value };
+  } catch (error) {
+    if (!(error instanceof HomesIntroductionDeliveryDenied)) throw error;
+    return await refuseExternalContentAction(db, input.traceId, { event: "outbound_pii_guard_triggered", reason: error.reason });
+  }
 }
 
 async function enqueueHomesIntroductionNotifications(db: AppDatabase, input: HomesIntroductionDelivery & { introductionId: string }) {
@@ -347,17 +360,14 @@ async function enqueueHomesIntroductionNotifications(db: AppDatabase, input: Hom
   }
 
   // Both disclosure decisions are settled before inserting either recipient's job.
-  const commands: string[] = [];
   for (const { recipient, allowContact } of notifications) {
-    const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+    await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
       tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
       aggregateType: "homes_match", aggregateId: introduction.match_id, payload: { kind: "introduction", introductionId,
         recipientParticipantId: recipient.id, allowContact, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId } },
       idempotencyKey: `homes-introduction:${introductionId}:${recipient.id}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
     });
-    commands.push(queued.command.id);
   }
-  return commands;
 }
 
 export async function declineHomesMatch(db: AppDatabase, input: { tenantId: string; matchId: string; seekerParticipantId: string; sourceEventId: string; traceId: string; now?: string }): Promise<void> {

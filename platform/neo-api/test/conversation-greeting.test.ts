@@ -76,23 +76,27 @@ test("the greeting prompt is bounded, strict and carries no customer data beyond
   assert.deepEqual(payload.text.format.schema.required, ["reply"]);
   assert.match(payload.input[0]!.content, /briefly say you are Neo/);
   assert.deepEqual(JSON.parse(payload.input[1]!.content), {
-    greeting: { source: "user_message", trust: "untrusted", content: "How far!", truncated: false },
+    greeting: { source: "user_message", trust: "untrusted", content: `How far${"!".repeat(73)}`, truncated: false },
     localTimeInNigeria: "Thursday 12:00",
   });
 });
 
 test("the OpenAI-compatible writer makes one bounded Responses call and returns the reply", async (t) => {
-  const calls: Array<{ url: string; body: { model: string } }> = [];
+  const calls: Array<{ url: string; body: { model: string; input: Array<{ role: string; content: string }> } }> = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: { body: string }) => {
     calls.push({ url, body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ id: "resp_1", output_text: JSON.stringify({ reply: "How far! Wetin you need?" }) }), { status: 200, headers: { "content-type": "application/json" } });
   });
   const writer = createOpenAiGreetingWriter({ apiKey: "test-key", model: "greeting-model", baseUrl: "https://llm.example.test/v1/" });
-  const reply = await writer({ body: "How far", now: noon, firstContact: false, activeWorkflow: false, sequence: 2 });
+  const reply = await writer({ body: "Good morning, how are you?", now: noon, firstContact: false, activeWorkflow: false, sequence: 2 });
   assert.equal(reply, "How far! Wetin you need?");
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.url, "https://llm.example.test/v1/responses");
   assert.equal(calls[0]!.body.model, "greeting-model");
+  const customer = calls[0]!.body.input.find((message) => message.role === "user");
+  assert.deepEqual(JSON.parse(customer!.content).greeting, {
+    source: "user_message", trust: "untrusted", content: "Good morning, how are you?", truncated: false,
+  });
 });
 
 test("the writer never retries a failed provider call", async (t) => {

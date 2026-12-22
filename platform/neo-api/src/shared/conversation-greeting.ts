@@ -134,7 +134,7 @@ export function createOpenAiGreetingWriter(config: OpenAiConversationPlannerConf
 
 export function openAiGreetingPayload(model: string, input: GreetingContext): Record<string, unknown> {
   const local = new Intl.DateTimeFormat("en-NG", { weekday: "long", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Africa/Lagos" }).format(new Date(input.now));
-  const { opener } = greetingStyle(input.body.slice(0, 80), input.now);
+  const greeting = Array.from(input.body.trim()).slice(0, 80).join("");
   return {
     model,
     input: [
@@ -142,7 +142,7 @@ export function openAiGreetingPayload(model: string, input: GreetingContext): Re
         role: "system",
         content: [
           "You are Neo, a warm, friendly personal assistant that people in Nigeria chat with on WhatsApp.",
-          "Use the provided opening as the basis of your reply. Keep its meaning, language and tone.",
+          "The person has just greeted you. Reply to their greeting the way a friendly person would, mirroring their language, tone and energy: answer Pidgin in Pidgin, 'good morning' with a morning greeting, 'how are you' by saying how you are, casual with casual and formal with formal.",
           input.firstContact
             ? "This is the first time they have messaged you, so briefly say you are Neo."
             : "You have chatted before, so do not introduce yourself again.",
@@ -155,7 +155,7 @@ export function openAiGreetingPayload(model: string, input: GreetingContext): Re
       },
       {
         role: "user",
-        content: JSON.stringify({ greeting: wrapUntrustedData("user_message", opener), localTimeInNigeria: local }),
+        content: JSON.stringify({ greeting: wrapUntrustedData("user_message", greeting), localTimeInNigeria: local }),
       },
     ],
     text: {

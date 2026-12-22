@@ -1,6 +1,24 @@
 {
+  "platform/neo-api/scripts/buyer-checkout-flow-canary.ts": {
+    "owner": "#499",
+    "calls": [
+      "runCanary sendMessage"
+    ]
+  },
+  "platform/neo-api/scripts/meta-product-card-canary.ts": {
+    "owner": "#499",
+    "calls": [
+      "runCanary.send sendMessage"
+    ]
+  },
+  "platform/neo-api/scripts/physical-android-whatsapp-device-e2e.ts": {
+    "owner": "#499",
+    "calls": [
+      "runScenario sendMessage"
+    ]
+  },
   "platform/neo-api/src/commerce/payment-adjustments.ts": {
-    "owner": "owner needed: payment adjustment notices",
+    "owner": "#774",
     "calls": [
       "queueAdjustmentNotifications enqueueOutboxCommand",
       "queueChargebackOpenedNotification enqueueOutboxCommand"
@@ -22,7 +40,7 @@
     ]
   },
   "platform/neo-api/src/entry/web.ts": {
-    "owner": "#88 for identity; owner needed: other web notifications",
+    "owner": "#88 for identity and #774",
     "calls": [
       "sellerWebResponse notificationWhatsAppProvider",
       "sendAdminStepUpLink notificationWhatsAppProvider",
@@ -43,7 +61,7 @@
     ]
   },
   "platform/neo-api/src/homes/homes-matching.ts": {
-    "owner": "#87 for WhatsApp transport; owner needed: Homes notifications",
+    "owner": "#87 for WhatsApp transport and #774",
     "calls": [
       "queueHomesListerConsentNotification enqueueOutboxCommand",
       "queueHomesMatchMediaNotifications enqueueOutboxCommand",
@@ -64,8 +82,14 @@
       "handleChallenge enqueueOutboxCommand"
     ]
   },
+  "platform/neo-api/src/homes/mobile-privacy-notifications/notifications.ts": {
+    "owner": "#774",
+    "calls": [
+      "deliverHomesDeviceNotifications send"
+    ]
+  },
   "platform/neo-api/src/neo-core/application-messaging.ts": {
-    "owner": "owner needed: programme application messaging",
+    "owner": "#774",
     "calls": [
       "reserveNeoApplicationMessage enqueueOutboxCommand"
     ]
@@ -114,7 +138,7 @@
     ]
   },
   "platform/neo-api/src/shared/retention-notifications.ts": {
-    "owner": "owner needed: retention",
+    "owner": "#774",
     "calls": [
       "queueDueRetentionAlert enqueueOutboxCommand"
     ]
@@ -127,7 +151,7 @@
     ]
   },
   "whatsapp/neo-homes/src/homes-notifications.ts": {
-    "owner": "#87 for WhatsApp transport; owner needed: Homes notifications",
+    "owner": "#87 for WhatsApp transport and #774",
     "calls": [
       "deliverHomesDomainNotification sendMessage",
       "deliverHomesMatchAlert sendMessage",
