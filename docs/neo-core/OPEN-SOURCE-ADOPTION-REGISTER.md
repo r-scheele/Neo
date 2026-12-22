@@ -172,7 +172,7 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 
 - **Decision and issue:** adopt for #171. Current use in Neo is for tests only.
 - **Why:** Neo already uses it in tests, and it is a driver rather than an agent.
-- **Alternatives:** Stagehand (conditional); Browser Use (runs model-written Python); Steel (unauthenticated API); Skyvern (AGPL).
+- **Alternatives:** Stagehand (idea only); Browser Use (runs model-written Python); Steel (unauthenticated API); Skyvern (AGPL).
 - **Version:** the commit read is an unreleased 1.67.0-next. Released version for the worker: pending.
 - **Runtime and operations:** separate worker and image with browser binaries. Memory per session: not measured.
 - **Security notes:** BR-1, one submit per confirmation; set `chromiumSandbox: true`; run as non-root with a seccomp profile; enforce hosts at the network; no database or provider secrets.

@@ -178,16 +178,23 @@ These came up while comparing code. None is fixed here.
 4. **A dead-lettered command can block later commands on the same aggregate**
    (`durable-queue.ts:268-276`). While the row is `dead_letter`, it blocks unless its
    `reconciliation_status` is `failed` or the later command is a `whatsapp_send`. A
-   `reconciling` row blocks every later command. A blocked queue is released in one of
-   three ways:
-   - **Reconciled as failed.** The row stays `dead_letter` but no longer blocks. Only a
-     `reconciling` row can take this route (772, 804-808).
+   `reconciling` row blocks every later command. The claim looks only at the earlier row's
+   **current state**, so the block can lift and return. Ways out of a dead-letter block
+   include:
+   - **Reconciled as failed.** The row stays `dead_letter` but no longer blocks. The row
+     must be `reconciling` when this is recorded (772, 804-808).
    - **Verified late success.** The row moves to `completed`. From `dead_letter` this exists
      only for programme messages (`neo_application_message`), and needs matching local
-     delivery evidence (771-783, 796-803).
-   - **Operator replay.** The row returns to `pending` and runs again (727-754). It releases
-     the queue when it settles. Payouts, refunds, programme messages and scheduled actions
-     refuse this route, as do some registration messages.
+     delivery evidence (771-783, 796-803). A `reconciling` row can also complete
+     on verified success; payouts and refunds have their own flows (769-770).
+   - **Operator replay.** The row returns to `pending`, due now, and runs again (727-754).
+     Successful completion releases the queue. Payouts, refunds, programme messages and
+     scheduled actions refuse this route, as do some registration messages.
+
+   Replay does not guarantee that later work waits for it. If the replayed command is
+   deferred, it becomes `pending` with a future time (485-493), and later commands can pass
+   it (273). A transient failure sets `retry` instead (451, 464), which still blocks. If the
+   replay ends in another unresolved dead letter, it blocks again.
 
 ### 1. Durable tasks and schedules
 
@@ -285,9 +292,9 @@ must be closed for consequential calls.
 |---|---|---|---|
 | MCP-S1 | A 401 (`streamableHttp.ts:1080-1104`) | Supply only a token callback, with no `onUnauthorized`. Do not pass an `OAuthClientProvider`, which the transport adapts into one that can retry | Server answers 401; the call fails closed |
 | MCP-S2 | A 403 `insufficient_scope` (`1120-1131`, on by default at `409`) | Set `onInsufficientScope: "throw"` | Server answers 403 with a valid `WWW-Authenticate` challenge; no authorisation starts |
-| MCP-S4 | An `input_required` result. By default the client answers it through registered handlers and sends the call again, up to 10 rounds (`client.ts:269-292`; defaults in `core-internal/src/shared/inputRequiredDriver.ts:30-36`) | Set `inputRequired: { autoFulfill: false }`. Neo asks the customer, then treats the answer as a new, confirmed attempt | Server answers `input_required` with a handler registered; the handler is not called |
-| MCP-S5 | A header mismatch error. The client reloads the tool list and calls again (`client.ts:2679-2722`) | Pass the approved, stored definition as `toolDefinition` on every call. That turns this path off (2691) and prevents use of an unreviewed definition | Server answers with that error; no tool list is fetched during the call |
-| MCP-S6 | A DPoP nonce challenge (`middleware.ts:149-185`) | Do not use the SDK's DPoP wrappers for these calls. If a provider requires DPoP, stop and design it separately | Server answers with a nonce challenge; the call fails closed |
+| MCP-S4 | An `input_required` result. By default the client answers it through registered handlers and sends the call again, up to 10 rounds (`client.ts:269-292`; defaults in `core-internal/src/shared/inputRequiredDriver.ts:30-36`) | Set `inputRequired: { autoFulfill: false }` on the client **and** pass `allowInputRequired: true` on each call. The first alone only throws `UnsupportedResultType` (`client.ts:817-831`), so Neo never sees the questions. The second returns them to Neo (`core-internal/src/shared/protocol.ts:155-168, 1685-1691`); wrap the schema with `withInputRequired()` if the call passes its own. Neo asks the customer, then sends `inputResponses` and `requestState` as a new, confirmed attempt | Server answers with a valid `input_required` result and a handler is registered. Neo receives the input requests, the handler is not called, and no further POST arrives until the customer confirms a new attempt |
+| MCP-S5 | A header mismatch error. The client reloads the tool list and calls again (`client.ts:2679-2722`) | Pass the approved, stored definition as `toolDefinition` on every call. That turns this path off (2691) and prevents use of an unreviewed definition | Server answers with that exact protocol error; no tool list is fetched during the call |
+| MCP-S6 | A DPoP nonce challenge (`middleware.ts:149-185`) | Do not use the SDK's DPoP wrappers for these calls. If a provider requires DPoP, stop and design it separately | Server answers 401 with a DPoP `use_dpop_nonce` challenge and a `DPoP-Nonce` header; the call fails closed |
 
 **MCP-S3:** refresh or widen authorisation outside the call. A new attempt needs Neo's normal
 idempotency and confirmation checks. Test that no POST follows any failure above until Neo
@@ -357,7 +364,7 @@ hold money as integer minor units, and validate the result against its schema.
   reaching into the private field would be fragile, so neither is recommended.
 - **FC-1:** the direct adapter sends one POST per call and never retries by itself. Test
   **exactly one POST** in total after each of: a same-origin 307, a cross-origin 308, a 502, a
-  "processing continues" response and a dropped connection. The redirect target gets no
+  "processing continues" response and a connection dropped after the POST is accepted. The redirect target gets no
   request or API key. After an unclear result, reconcile before starting another paid job.
 - Reconsider the SDK only if a later version lets Neo supply its own HTTP client or refuse
   redirects, and it passes FC-1.
@@ -391,15 +398,34 @@ confirmation, and never replay a submit automatically.
 repeats a form POST. Playwright's `page.route` handler sees only the first address
 (`docs/src/api/class-page.md:3799`), so route rules alone cannot stop the second.
 
-- Intercept the confirmed submit and send it with `route.fetch` using `maxRedirects: 0` and
-  `maxRetries: 0`. The default is to follow 20 redirects (`class-route.md:512-523`). Treat a
-  307 or 308 as an unclear result for a person to check.
+- Intercept the confirmed submit and send it once with `route.fetch`, using
+  `maxRedirects: 0` and `maxRetries: 0`. The default is to follow 20 redirects. With `0`,
+  Playwright returns the redirect response to Neo instead of following it
+  (`class-route.md:516-517`; `packages/playwright-core/src/server/fetch.ts:231-232, 455`).
+- Do not set `httpCredentials` on that browser context. With them, a Basic 401 makes
+  `route.fetch` send the POST again (`fetch.ts:515-524`).
+- After `route.fetch` has sent the POST, never call `route.continue` or `route.fallback`,
+  even on an error: either could send it again. Finish the route according to the response:
+
+  | Response | What Neo does |
+  |---|---|
+  | Not a redirect | Pass it to the page with `route.fulfill` |
+  | 303 | Resolve `Location` and check it against the approved result pages. If it matches, abort the route and open that address with a new GET. If not, treat it as unclear |
+  | 307, 308 or any other redirect | Abort the route. Do not pass the redirect to the page. The result is unclear; a person checks it |
+  | Error or dropped connection | Abort the route. The result is unclear; a person checks it |
+
 - Set `serviceWorkers: "block"`, because service workers can bypass interception
   (`class-page.md:3803`).
 - Do not use Playwright's separate request API for submits; it also follows redirects.
-- Test a submit answered by a same-origin 307, a cross-origin 308, a dropped connection and
-  a normal 303 result page: exactly one POST arrives each time. This interception has not
-  been tried in Neo. Until the test passes, a person must make consequential submits.
+- Test all of these against a local server, each with exactly one POST:
+  - a normal 303: one GET reaches the approved result page, and the browser shows its
+    expected content;
+  - a 303 to an address that is not approved: no request reaches it;
+  - a same-origin 307 and a cross-origin 308: no request reaches either target;
+  - a Basic 401, and a connection dropped after the server has accepted the POST.
+
+This design comes from reading the source. It has not been tried in Neo or run here,
+including the 303 step. Until the test passes, a person must make consequential submits.
 
 **Other clients checked for the same problem**
 
@@ -411,11 +437,16 @@ repeats a form POST. Playwright's `page.route` handler sees only the first addre
 | OpenAPI validator | No network use when given a parsed object |
 | ClamAV daemon | Repeating a scan has no outside effect; `INSTREAM` over a private socket is not HTTP |
 | Tesseract | Local program; no request to repeat |
-| Scalar, Docling, PaddleOCR, SurveyJS, OpenTelemetry, promptfoo, Stagehand | Not checked. None is recommended; check before any of them handles a consequential or paid request |
+| Scalar, Docling, PaddleOCR, SurveyJS, OpenTelemetry, promptfoo, Stagehand | Resending was outside this review. This does not change their decisions in the register; check before any of them handles a consequential or paid request |
 
-**CL-1, for every future client:** a consequential or paid call goes through the #758 client,
-or the component proves with a test that a same-origin 307, 401, 403, 502 and dropped
-connection each produce exactly one request.
+**CL-1, for every future client:** test the full production caller of each consequential or
+paid call, **even when it uses the #758 client**. That client can limit each call to one
+request, but it cannot stop the code above it from calling again.
+
+- Cases: a same-origin 307, 401, 403, 502, and a connection dropped after the server has
+  accepted the request. Add anything else that makes that component retry.
+- Each case must produce exactly one request, no traffic to a redirect target, and the
+  expected refusal or uncertain result.
 
 The #758 client is being built in PR #765. It is an open draft and its handling of malformed
 replies is still being repaired, so nothing here should be read as saying it is finished.
@@ -496,15 +527,16 @@ These are proposals; no issue was edited.
   cannot settle. Test ordering on one aggregate: an unresolved dead letter blocks the next
   non-message command but not a `whatsapp_send`; a `reconciling` command blocks both. Then
   test each release: reconciled as `failed`; verified late success of a programme message;
-  and operator replay, which releases only after the replayed command settles. Waits that
-  must not block each other need different aggregates.
+  and an operator replay that completes. Also test a replay that is deferred (later commands
+  can pass it), one that is waiting to retry (they cannot) and one that dead-letters again
+  (it blocks again). Waits that must not block each other need different aggregates.
 - **#278:** add MCP-R2 to MCP-R4 and MCP-S1 to MCP-S6 as acceptance criteria; review
   changed tool definitions.
 - **#536:** pass the validator parsed objects only; test that import touches no file or network.
 - **#632:** its scope says to pin the official Node SDK. Change that to a direct adapter
   through the #758 client, and add FC-1. **#694:** settle Firecrawl's commercial-use terms first.
-- **#171:** add BR-1. **#633 and other new integrations:** apply CL-1 to any paid or
-  consequential call.
+- **#171:** add BR-1. **#633 and other new integrations:** apply CL-1 to the full
+  production caller of any paid or consequential call.
 - **#643:** decide on memory first; require the three ClamAV settings and treat incomplete
   inspection as unresolved.
 - **#642:** start with Tesseract, and check model licences separately from code licences.
