@@ -65,6 +65,37 @@ test("manifest requires every resolved address to be public and fails closed on 
   });
 });
 
+const specialUseAddresses = [
+  ["192.31.196.1", "192.31.196.1"],
+  ["192.52.193.1", "192.52.193.1"],
+  ["192.175.48.1", "192.175.48.1"],
+  ["2620:4f:8000::1", "[2620:4f:8000::1]"],
+] as const;
+
+test("manifest refuses the shared special-use ranges", async (t) => {
+  for (const [address, host] of specialUseAddresses) {
+    await t.test(address, async () => {
+      const rules = { ...contractRules, lookup: async () => ["8.8.8.8", address] };
+      await assert.rejects(validateProviderManifest(fixture, rules), { field: "manifest.endpoints.0.origin" });
+      await assert.rejects(validateProviderManifest({
+        ...fixture, endpoints: [{ key: "api", origin: `https://${host}:8443` }],
+      }, rules), { field: "manifest.endpoints.0.origin" });
+    });
+  }
+});
+
+test("manifest allows custom HTTPS ports and public IP literals", async () => {
+  const rules = { ...contractRules, lookup: async () => ["8.8.8.8"] };
+  await validateProviderManifest({
+    ...fixture, endpoints: [{ key: "api", origin: "https://synthetic.example:8443" }],
+  }, rules);
+  for (const origin of ["https://8.8.8.8:8443", "https://[2606:4700:4700::1111]:8443"]) {
+    await validateProviderManifest({ ...fixture, endpoints: [{ key: "api", origin }] }, {
+      ...rules, lookup: () => assert.fail("Public literals do not require DNS"),
+    });
+  }
+});
+
 test("manifest refuses credential-shaped identifiers without echoing their value", async () => {
   const key = "ghp_synthetic_fixture";
   const qualified = `homes.${key}`;

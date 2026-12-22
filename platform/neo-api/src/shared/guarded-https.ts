@@ -47,6 +47,24 @@ function isPublicAddress({ address, family }: LookupAddress): boolean {
   return family === 6 && allocatedV6.check(address, "ipv6") && !special.check(address, "ipv6");
 }
 
+export function isPublicOutboundAddress(address: string): boolean {
+  return isPublicAddress({ address, family: isIP(address) });
+}
+
+// Manifest validation checks both DNS families directly. Guarded fetch keeps the OS lookup used for connection pinning.
+export async function resolveDualStackDns(hostname: string): Promise<string[]> {
+  const resolver = new dns.Resolver({ timeout: 1500, tries: 1 });
+  const records = await Promise.all([resolver.resolve4(hostname), resolver.resolve6(hostname)].map(async (query) => {
+    try {
+      return await query;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENODATA") return [];
+      throw error;
+    }
+  }));
+  return records.flat();
+}
+
 const FORBIDDEN_HEADERS = new Set([
   "connection", "content-length", "expect", "host", "keep-alive", "proxy-authenticate",
   "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
