@@ -14,7 +14,8 @@ import { platformClearingBalance, recipientSettlementBalance, reverseJournalTran
 import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
 import { BuyerOrderRemedyError, createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
 import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/shared/payments";
-import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
+import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
+import { operationsConvergenceCases, runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/shared/payout-execution";
 import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer } from "../src/shared/payout-reconciliation";
 import { createMockPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
@@ -463,52 +464,224 @@ test("Postgres serializes payout delivery against a provider dispute", async () 
   }
 });
 
-test("Postgres serializes buyer refund confirmation against payout delivery", async () => {
+// Only a completed order can queue a payout, and only a paid or disputed order can be refunded, so no normal route
+// leaves a queued payout on a refundable order. The race sets the order back to paid by hand to reach the code that keeps them apart.
+test("Postgres lets a buyer refund or a payout move the money, never both", async (t) => {
   const schema = `neo_payout_refund_${crypto.randomUUID().replaceAll("-", "")}`;
-  const first = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
-  let second: AppDatabase | undefined;
+  const workerDb = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
+  let buyerDb: AppDatabase | undefined;
   try {
-    await runMigrations(first);
-    const fixture = await createExecutableMerchantPayout(first);
-    const queued = await queuePayoutTransfer(first, {
-      actor: { actorType: "user", actorId: fixture.ownerId },
-      payoutId: fixture.payoutId,
-      provider: fixture.provider,
-      transfersEnabled: true,
+    await runMigrations(workerDb);
+    buyerDb = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+    const connections = { workerDb, buyerDb };
+
+    await t.test("refund confirmed before the worker claims: the payout is cancelled", async () => {
+      const race = await startRefundPayoutRace(connections);
+      await race.setOrderPaid();
+      assert.equal((await race.requestRefund()).order.status, "refund_requested");
+      assert.equal((await race.deliver()).outbox, undefined);
+      await assertRaceState(race, { attempt: "cancelled", command: "cancelled", payout: "held", order: "refund_requested", transfers: 0 });
+      await finishWithRefund(race);
     });
-    await first.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]);
-    second = openDatabase(postgresUrl, { schema, dropSchemaOnClose: true });
 
-    const [delivery, refund] = await Promise.allSettled([
-      runDurableWorkerOnce(first, handlers(first, fixture.provider), { workerId: "payout-refund-delivery" }),
-      requestOrderRefundByBuyer(second, {
-        orderId: fixture.orderId,
-        buyerId: fixture.buyerId,
-        expectedOrderStatus: "paid",
-        expectedPaymentId: fixture.paymentId,
-        expectedPaymentStatus: "confirmed",
-        reason: "Concurrent refund and payout delivery",
-      }),
-    ]);
+    await t.test("refund requested after the claim and before delivery: both stop, and the buyer can ask again", async () => {
+      const race = await stopRefundAndPayout(connections);
+      assert.equal((await race.requestRefund()).order.status, "refund_requested");
+      await finishWithRefund(race);
+    });
 
-    const attempt = await getPayoutTransferAttempt(first, queued.attempt.id);
-    const order = await getOrder(first, fixture.orderId);
-    const command = await getOutboxCommand(first, queued.command.id);
-    assert.equal([delivery, refund].filter((result) => result.status === "fulfilled").length >= 1, true);
-    assert.equal(
-      (attempt.status === "cancelled" && order.status === "refund_requested" && fixture.provider.transfers.length === 0)
-      || (attempt.status === "failed" && command.status === "dead_letter" && order.status === "refund_requested" && fixture.provider.transfers.length === 0)
-      || (attempt.status === "paid" && order.status === "paid" && fixture.provider.transfers.length === 1),
-      true,
-      JSON.stringify({ attemptStatus: attempt.status, attemptFailure: attempt.failureReason, commandStatus: command.status, commandError: command.errorMessage, orderStatus: order.status, providerTransfers: fixture.provider.transfers.length, delivery: delivery.status, refund: refund.status }),
-    );
+    await t.test("both stop and the buyer does not ask again: operations can close the payout after an outside transfer", async () => {
+      const race = await stopRefundAndPayout(connections);
+      const { adminId, orderId, paymentId, payoutId } = race.fixture;
+      await completeOrder(workerDb, orderId);
+      await resolvePayoutTransferManually(workerDb, { attemptId: race.queued.attempt.id, actor: { actorType: "admin", actorId: adminId }, outcome: "paid", providerReference: `TRF_outside_${payoutId}`, note: "Paid outside Neo after the transfer stopped." });
+      await assertRaceState(race, { attempt: "paid", command: "completed", payout: "paid", order: "completed", transfers: 0 });
+      await assertRefundRefusedAfterPayout(race);
+      assert.deepEqual(await moneyMovements(workerDb, paymentId), ["payout_transfer"]);
+    });
+
+    await t.test("the worker claims while the refund is being confirmed: the refund rolls back", async () => {
+      const race = await startRefundPayoutRace(connections);
+      await race.setOrderPaid();
+      let delivery: ReturnType<typeof race.deliver> | undefined;
+      const refund = await settle(race.requestRefund(beforeExecute(connections.buyerDb, /UPDATE outbox_commands SET status = 'cancelled'/, async () => {
+        await new Promise<void>((claimed, notClaimed) => {
+          delivery = race.deliver({ afterClaim: async () => claimed() });
+          delivery.then(() => notClaimed(new Error("The worker finished without claiming the payout.")), notClaimed);
+        });
+      })));
+      assertRefundRefused(refund, /payout command was claimed while the refund was being confirmed/);
+      assert.equal((await delivery)?.outbox?.id, race.queued.command.id);
+      await assertRaceState(race, { attempt: "failed", command: "dead_letter", payout: "failed", order: "paid", transfers: 0 });
+      assert.equal((await race.requestRefund()).order.status, "refund_requested");
+      await finishWithRefund(race);
+    });
+
+    await t.test("refund requested while a delivery is failing: it waits, then succeeds", async () => {
+      const race = await startRefundPayoutRace(connections);
+      await race.setOrderPaid();
+      let refund: ReturnType<typeof settle<Awaited<ReturnType<typeof race.requestRefund>>>> | undefined;
+      let waited = false;
+      await race.deliver({ db: beforeExecute(workerDb, /UPDATE payout_transfer_attempts SET status = 'failed'/, async () => {
+        refund = settle(race.requestRefund());
+        waited = await waitsForDeliveryLock(workerDb, race.fixture.paymentId);
+      }) });
+      assert.equal(waited, true, "the refund must wait until the delivery releases the payment");
+      assert.equal((await refund)?.value?.order.status, "refund_requested");
+      await assertRaceState(race, { attempt: "failed", command: "dead_letter", payout: "held", order: "refund_requested", transfers: 0 });
+      await finishWithRefund(race);
+    });
+
+    await t.test("refund requested while the provider is paying: it waits, then is refused", async () => {
+      const race = await startRefundPayoutRace(connections);
+      const { paymentId, provider } = race.fixture;
+      let refund: ReturnType<typeof settle> | undefined;
+      let waited = false;
+      await race.deliver({ provider: { ...provider, async createTransfer(input) {
+        await race.setOrderPaid();
+        refund = settle(race.requestRefund());
+        waited = await waitsForDeliveryLock(workerDb, paymentId);
+        return await provider.createTransfer(input);
+      } } });
+      assert.equal(waited, true, "the refund must wait until the delivery releases the payment");
+      assertRefundRefused((await refund)!, /payout is already paid/);
+      await assertRaceState(race, { attempt: "paid", command: "completed", payout: "paid", order: "paid", transfers: 1 });
+      assert.equal((await race.deliver()).outbox, undefined);
+      await assertRefundRefusedAfterPayout(race);
+      assert.equal(provider.transfers.length, 1);
+      assert.deepEqual(await moneyMovements(workerDb, paymentId), ["payout_transfer"]);
+    });
   } finally {
-    await first.close();
-    await second?.close();
+    await buyerDb?.close();
+    await workerDb.close();
   }
 });
 
-function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutProvider>) {
+type RefundPayoutRace = Awaited<ReturnType<typeof startRefundPayoutRace>>;
+
+async function startRefundPayoutRace(connections: { workerDb: AppDatabase; buyerDb: AppDatabase }) {
+  const { workerDb, buyerDb } = connections;
+  const fixture = await createExecutableMerchantPayout(workerDb);
+  const queued = await queuePayoutTransfer(workerDb, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: fixture.provider, transfersEnabled: true });
+  return {
+    workerDb,
+    fixture,
+    queued,
+    setOrderPaid: async () => { await workerDb.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [new Date().toISOString(), fixture.orderId]); },
+    requestRefund: async (db: AppDatabase = buyerDb) => await requestOrderRefundByBuyer(db, { orderId: fixture.orderId, buyerId: fixture.buyerId, expectedOrderStatus: "paid", expectedPaymentId: fixture.paymentId, expectedPaymentStatus: "confirmed", reason: "Concurrent refund and payout delivery" }),
+    deliver: async (options: { db?: AppDatabase; provider?: typeof fixture.provider; afterClaim?: () => Promise<void> } = {}) => {
+      const db = options.db ?? workerDb;
+      const runtime = handlers(db, options.provider ?? fixture.provider);
+      return await runDurableWorkerOnce(db, { ...runtime, async outbox(command) {
+        await options.afterClaim?.();
+        return await runtime.outbox(command);
+      } }, { workerId: "payout-refund-delivery" });
+    },
+  };
+}
+
+// The claim makes the refund stop, and the paid order makes the payout stop, so neither side moves money.
+async function stopRefundAndPayout(connections: { workerDb: AppDatabase; buyerDb: AppDatabase }): Promise<RefundPayoutRace> {
+  const race = await startRefundPayoutRace(connections);
+  const { workerDb, fixture, queued } = race;
+  await race.setOrderPaid();
+  let refund: Awaited<ReturnType<typeof settle>> | undefined;
+  await race.deliver({ afterClaim: async () => { refund = await settle(race.requestRefund()); } });
+  assertRefundRefused(refund!, /no longer provably undelivered/);
+  await assertRaceState(race, { attempt: "failed", command: "dead_letter", payout: "failed", order: "paid", transfers: 0 });
+  assert.deepEqual(await moneyMovements(workerDb, fixture.paymentId), []);
+
+  const listed = (await payoutReconciliationOperationsPage(workerDb)).attempts.find((attempt) => attempt.id === queued.attempt.id);
+  assert.equal(listed?.failureReason, "Payment or order became ineligible before payout delivery.");
+  await runOperationsConvergenceScan(workerDb, { idempotencyKey: `refund-race-${queued.command.id}`, ownerAdminId: fixture.adminId, now: new Date(Date.now() + 48 * 60 * 60_000).toISOString() });
+  const raised = (await operationsConvergenceCases(workerDb, { status: "open" })).find((item) => item.sourceId === queued.command.id);
+  assert.equal(raised?.severity, "critical");
+  return race;
+}
+
+async function finishWithRefund(race: RefundPayoutRace): Promise<void> {
+  const { workerDb, fixture, queued } = race;
+  const actor = { actorType: "admin" as const, actorId: fixture.adminId };
+  await assert.rejects(() => resolvePayoutTransferManually(workerDb, { attemptId: queued.attempt.id, actor, outcome: "paid", providerReference: "TRF_after_refund", note: "Late payout evidence" }), /is not awaiting provider/);
+
+  const refund = await queuePaymentRefund(workerDb, { actor, paymentId: fixture.paymentId, provider: mockPaymentProvider, reason: "Approved after the race", refundsEnabled: true });
+  const delivered = await runDurableWorkerOnce(workerDb, handlers(workerDb, fixture.provider, true), { workerId: "refund-delivery" });
+  assert.equal(delivered.outbox?.id, refund.command.id);
+  assert.equal(delivered.outbox?.status, "completed");
+  const payment = await getPayment(workerDb, fixture.paymentId);
+  await processPaymentAdjustmentEvent(workerDb, { provider: "mock", event: {
+    kind: "adjustment", eventId: `refund-confirmed-${payment.id}`, providerReference: payment.providerReference, providerCaseReference: delivered.outbox!.providerReference!,
+    adjustmentType: "refund", status: "succeeded", amount: payment.amount, currency: payment.currency, occurredAt: new Date().toISOString(), rawPayload: { synthetic: true },
+  } });
+
+  assert.equal((await getOrder(workerDb, fixture.orderId)).status, "refunded");
+  assert.equal((await getPayment(workerDb, fixture.paymentId)).status, "refunded");
+  assert.equal((await race.deliver()).outbox, undefined);
+  assert.equal(fixture.provider.transfers.length, 0);
+  assert.deepEqual(await moneyMovements(workerDb, fixture.paymentId), ["payment_refund"]);
+}
+
+async function assertRefundRefusedAfterPayout(race: RefundPayoutRace): Promise<void> {
+  const { workerDb, fixture } = race;
+  assertRefundRefused(await settle(race.requestRefund()), /payout is already paid/);
+  await assert.rejects(() => queuePaymentRefund(workerDb, { actor: { actorType: "admin", actorId: fixture.adminId }, paymentId: fixture.paymentId, provider: mockPaymentProvider, reason: "Refund after payout", refundsEnabled: true }), /requires a buyer refund request or dispute/);
+}
+
+function assertRefundRefused(outcome: { error?: unknown }, message: RegExp): void {
+  assert.ok(outcome.error instanceof BuyerOrderRemedyError, `expected a refused refund, got ${String(outcome.error)}`);
+  assert.equal(outcome.error.code, "state_changed");
+  assert.match(outcome.error.message, message);
+}
+
+async function assertRaceState(race: RefundPayoutRace, expected: { attempt: string; command: string; payout: string; order: string; transfers: number }): Promise<void> {
+  const { workerDb, fixture, queued } = race;
+  assert.deepEqual({
+    attempt: (await getPayoutTransferAttempt(workerDb, queued.attempt.id)).status,
+    command: (await getOutboxCommand(workerDb, queued.command.id)).status,
+    payout: (await getPayout(workerDb, fixture.payoutId)).status,
+    order: (await getOrder(workerDb, fixture.orderId)).status,
+    transfers: fixture.provider.transfers.length,
+  }, expected);
+}
+
+async function moneyMovements(db: AppDatabase, paymentId: string): Promise<string[]> {
+  return (await db.query<{ transaction_type: string }>("SELECT transaction_type FROM financial_journal_transactions WHERE source_id = $1 AND transaction_type IN ('payout_transfer', 'payment_refund')", [paymentId])).map((row) => row.transaction_type);
+}
+
+async function settle<T>(work: Promise<T>): Promise<{ value?: T; error?: unknown }> {
+  return await work.then((value) => ({ value }), (error: unknown) => ({ error }));
+}
+
+function beforeExecute(db: AppDatabase, statement: RegExp, action: () => Promise<void>): AppDatabase {
+  let pending = true;
+  const wrapped: AppDatabase = {
+    dialect: db.dialect,
+    query: (sql, params) => db.query(sql, params),
+    queryOne: (sql, params) => db.queryOne(sql, params),
+    async execute(sql, params) {
+      if (pending && statement.test(sql)) {
+        pending = false;
+        await action();
+      }
+      return await db.execute(sql, params);
+    },
+    transaction: (work, options) => db.transaction(() => work(wrapped), options),
+    withAdvisoryLock: (key, work) => db.withAdvisoryLock(key, work),
+    close: () => db.close(),
+  };
+  return wrapped;
+}
+
+async function waitsForDeliveryLock(db: AppDatabase, paymentId: string): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (await db.queryOne("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = (hashtext($1)::bigint & 4294967295)::oid", [`payment-adjustment:${paymentId}`])) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
+function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutProvider>, paymentRefundsEnabled = false) {
   return createRuntimeWorkerHandlers(db, {
     whatsappProvider: mockWhatsAppProvider,
     paymentProvider: mockPaymentProvider,
@@ -516,6 +689,7 @@ function handlers(db: AppDatabase, provider: ReturnType<typeof createMockPayoutP
     conversationPlanner: mockConversationPlanner,
     whatsappDeliveryMode: "outbox",
     paymentDeliveryMode: "outbox",
+    paymentRefundsEnabled,
     logisticsDeliveryMode: "outbox",
     payoutProvider: provider,
     payoutTransfersEnabled: true,
