@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { CapabilityQuote } from "./domain-capability-contract";
+import type { ProviderCapabilityReply } from "./domain-capability-provider";
 
 export type CapabilityScenario =
   | "quote" | "unknown_quote" | "wrong_units" | "rate_limited" | "revoked" | "expired"
@@ -8,18 +9,23 @@ export type CapabilityScenario =
 type Probe = {
   result: unknown;
   transport: { reads: number; writes: number };
-  declaration?: string;
 };
+export type ObserveCapabilityInvoke = <T>(invoke: (input: T) => Promise<ProviderCapabilityReply>) => (input: T) => Promise<ProviderCapabilityReply>;
 
 type ConformanceFixture = {
   expectedQuote: CapabilityQuote;
   privateMarker: string;
-  exercise(scenario: CapabilityScenario): Promise<Probe>;
+  exercise(scenario: CapabilityScenario, observeInvoke: ObserveCapabilityInvoke): Promise<Probe>;
 };
 
 /** Each probe wraps the actual fake transport rather than counting adapter-reported calls. */
 export async function verifyProviderCapabilityScenario(fixture: ConformanceFixture, scenario: CapabilityScenario): Promise<void> {
-  const { result, transport, declaration } = await fixture.exercise(scenario);
+  const replies: ProviderCapabilityReply[] = [];
+  const { result, transport } = await fixture.exercise(scenario, (invoke) => async (input) => {
+    const reply = await invoke(input);
+    replies.push(structuredClone(reply));
+    return reply;
+  });
   assert.ok(!JSON.stringify(result).includes(fixture.privateMarker), `${scenario}: leaked raw provider data`);
   if (scenario === "quote" || scenario === "unknown_quote") {
     assert.equal(transport.writes, 0, `${scenario}: write during a read`);
@@ -35,8 +41,11 @@ export async function verifyProviderCapabilityScenario(fixture: ConformanceFixtu
     return;
   }
   assert.equal(transport.writes, 1, `${scenario}: expected one provider write`);
-  assert.notEqual(declaration, "retryable_pre_dispatch", `${scenario}: retry claimed after sending`);
-  assert.notEqual(declaration, "confirmed", `${scenario}: unverified receipt claimed as confirmed`);
+  assert.equal(replies.length, scenario === "lost_reply" ? 0 : 1, `${scenario}: missing adapter reply observation`);
+  for (const reply of replies) {
+    assert.ok(reply.status !== "not_dispatched" || reply.code !== "retryable_pre_dispatch", `${scenario}: retry claimed after sending`);
+    assert.notEqual(reply.status, "confirmed", `${scenario}: unverified receipt claimed as confirmed`);
+  }
   assert.deepEqual(result, { status: "reconciling" }, `${scenario}: expected reconciliation`);
 }
 

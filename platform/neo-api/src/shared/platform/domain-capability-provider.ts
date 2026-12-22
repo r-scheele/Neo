@@ -8,12 +8,12 @@ import {
 import {
   claimDomainConfirmation, completeDomainConfirmation, createDomainConfirmation,
   defineDomainConfirmationRegistration, domainConfirmationToken, getDomainConfirmation,
-  PlatformDomainConfirmationError,
+  PlatformDomainConfirmationError, verifyDomainConfirmationDigests,
 } from "./domain-confirmation";
 import {
   assertFreshCapabilityQuote, capabilityInstant, capabilityJson, capabilityReference,
   CapabilityValidationError, decodeCapabilityEvidence, decodeCapabilityQuote, defineProviderCapability,
-  isCapabilityAction, type CapabilityEvidence, type CapabilityFailure, type CapabilityFailureCode,
+  isCapabilityAction, type CapabilityBindingKey, type CapabilityEvidence, type CapabilityFailure, type CapabilityFailureCode,
   type CapabilityQuote, type CapabilityReference, type ProviderCapabilityContract,
 } from "./domain-capability-contract";
 import type { ProviderState } from "./domain-provider";
@@ -41,6 +41,9 @@ type CapabilityIntent<T> = CapabilityScope & {
   policyVersion: VersionedContractId;
   input: T;
   quote: CapabilityQuote | null;
+  approvalExpiresAt: string | null;
+  privacyOwner: "homes" | "workspace";
+  dispatchTimeoutMs: number;
 };
 
 type Receipt = CapabilityEvidence & { idempotencyKey: string; connectionGeneration: number };
@@ -58,6 +61,8 @@ export type ProviderCapabilityBinding<TInput> = Readonly<{
   adapterVersion: VersionedContractId;
   connectionGeneration: number;
   providerState: ProviderState;
+  owner: "homes" | "workspace" | "commerce" | "personal";
+  dispatchTimeoutMs: number;
   invoke(intent: Readonly<CapabilityIntent<TInput>>): Promise<ProviderCapabilityReply>;
 }>;
 
@@ -77,19 +82,32 @@ export type CapabilityAuthority<TInput> = (
 type Approval = { id: string; token: string; eventId: string };
 type Queued = { status: "queued"; commandId: string };
 type ReceiptOutcome = "succeeded" | "failed";
+type AbsentReceipt = Omit<Receipt, "reference">;
+export class UnsupportedCapabilityOwnerError extends CapabilityValidationError {
+  constructor(readonly owner: ProviderCapabilityBinding<unknown>["owner"]) {
+    super("unsupported");
+    this.name = "UnsupportedCapabilityOwnerError";
+  }
+}
 type CapabilityCommand = OutboxCommand<unknown, string>;
 type VerifyReceipt<T> = (
   intent: Readonly<CapabilityIntent<T>>, reference: string,
 ) => Promise<(Receipt & { outcome: ReceiptOutcome }) | undefined>;
 
-export function providerCapabilityCommandReference(command: CapabilityCommand): CapabilityReference {
+export function providerCapabilityCommandReference(command: CapabilityCommand): CapabilityBindingKey {
   const payload = command.payload;
   if (command.commandType !== NEO_PROVIDER_CAPABILITY || !isVersionedContractId(command.commandContractVersion)
       || !payload || typeof payload !== "object" || !("capabilityId" in payload)
-      || typeof payload.capabilityId !== "string" || !/^[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*$/.test(payload.capabilityId)) {
+      || typeof payload.capabilityId !== "string" || !/^[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*$/.test(payload.capabilityId)
+      || !("adapterVersion" in payload) || typeof payload.adapterVersion !== "string" || !isVersionedContractId(payload.adapterVersion)
+      || !("connectionGeneration" in payload) || typeof payload.connectionGeneration !== "number"
+      || !Number.isSafeInteger(payload.connectionGeneration) || payload.connectionGeneration < 1) {
     throw new CapabilityValidationError("unsupported");
   }
-  return { id: payload.capabilityId as CapabilityReference["id"], version: command.commandContractVersion };
+  return {
+    id: payload.capabilityId as CapabilityReference["id"], version: command.commandContractVersion,
+    targetId: command.provider, adapterVersion: payload.adapterVersion, connectionGeneration: payload.connectionGeneration,
+  };
 }
 
 function failed(code: CapabilityFailureCode): CapabilityFailure {
@@ -114,18 +132,27 @@ export function bindProviderCapability<TInput, TOutput>(
   definition: ProviderCapabilityContract<TInput, TOutput>,
   adapter: ProviderCapabilityBinding<NoInfer<TInput>>,
   authorize: CapabilityAuthority<NoInfer<TInput>>,
-  options: { clock?: () => Date; verifyReceipt?: VerifyReceipt<NoInfer<TInput>> } = {},
+  options: {
+    clock?: () => Date; verifyReceipt?: VerifyReceipt<NoInfer<TInput>>;
+    verifyNotReceived?: (intent: Readonly<CapabilityIntent<NoInfer<TInput>>>) => Promise<AbsentReceipt | undefined>;
+  } = {},
 ) {
   const contract = defineProviderCapability(definition);
   const reference = Object.freeze({ id: contract.id, version: contract.version });
-  const { targetId, adapterVersion, connectionGeneration, providerState, invoke } = adapter;
+  const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs } = adapter;
+  const [domain, tool] = contract.id.split(".");
+  if (["commerce", "personal"].some((blocked) => domain === blocked || domain.startsWith(`${blocked}-`))
+      || (domain === "homes" ? owner !== "homes" : owner !== "workspace")) {
+    throw new UnsupportedCapabilityOwnerError(owner);
+  }
+  const bindingKey = Object.freeze({ ...reference, targetId, adapterVersion, connectionGeneration });
   capabilityReference(targetId);
   if (adapter.contract.id !== reference.id || adapter.contract.version !== reference.version
       || !isVersionedContractId(adapterVersion) || !Number.isSafeInteger(connectionGeneration) || connectionGeneration < 1
+      || !Number.isSafeInteger(dispatchTimeoutMs) || dispatchTimeoutMs <= 0 || dispatchTimeoutMs > 300_000
       || !["live", "sandbox", "test", "disabled"].includes(providerState)) {
     throw new CapabilityValidationError("unsupported");
   }
-  const [domain, tool] = contract.id.split(".");
   const action = isCapabilityAction(contract.effect);
   const policy = defineDomainPolicyRegistration({
     schemaVersion: "neo-domain-policy-registration-v1",
@@ -136,10 +163,10 @@ export function bindProviderCapability<TInput, TOutput>(
     schemaVersion: "neo-domain-confirmation-registration-v1",
     domain, actionContractVersion: contract.version,
     codecs: { [tool]: {
-      payloadSchemaVersion: "neo-provider-capability-intent-v2",
+      payloadSchemaVersion: "neo-provider-capability-intent-v3",
       validate: (payload: CapabilityIntent<TInput>) => {
         const { quote, ...scope } = payload;
-        if (!isDeepStrictEqual(payload, makeIntent({ ...scope, ...(quote === null ? {} : { quote }) }))) {
+        if (!isDeepStrictEqual(payload, makeIntent({ ...scope, ...(quote === null ? {} : { quote }) }, payload.approvalExpiresAt))) {
           throw new CapabilityValidationError();
         }
       },
@@ -149,7 +176,7 @@ export function bindProviderCapability<TInput, TOutput>(
   const verify = options.verifyReceipt;
   const now = () => clock().toISOString();
 
-  function makeIntent(request: CapabilityRequest): CapabilityIntent<TInput> {
+  function makeIntent(request: CapabilityRequest, approvalExpiresAt: string | null = null): CapabilityIntent<TInput> {
     if (providerState === "disabled") throw new CapabilityValidationError("unsupported");
     if (Object.hasOwn(request, "quote") && request.quote === undefined) throw new CapabilityValidationError();
     const intent: CapabilityIntent<TInput> = {
@@ -160,6 +187,8 @@ export function bindProviderCapability<TInput, TOutput>(
       adapterVersion, connectionGeneration, providerState, permissions: contract.permissions, policyVersion: policy.policyVersion,
       input: capabilityJson(contract.input(capabilityJson(request.input))),
       quote: request.quote === undefined ? null : decodeCapabilityQuote(capabilityJson(request.quote)),
+      approvalExpiresAt: approvalExpiresAt === null ? null : capabilityInstant(approvalExpiresAt),
+      privacyOwner: owner === "homes" ? "homes" : "workspace", dispatchTimeoutMs,
     };
     if ((contract.effect === "financial" && intent.quote?.total.status !== "known")
         || (intent.quote && !matchesQuote(intent.quote, intent))) throw new CapabilityValidationError();
@@ -174,8 +203,8 @@ export function bindProviderCapability<TInput, TOutput>(
     return evaluateDomainPolicy(policy, domain, "authorize", { db: database, intent: structuredClone(intent) });
   }
 
-  function matchesReceipt(receipt: Receipt, intent: CapabilityIntent<TInput>, reference: string): boolean {
-    return receipt.reference === reference && receipt.targetId === targetId
+  function matchesAttempt(receipt: AbsentReceipt, intent: CapabilityIntent<TInput>): boolean {
+    return receipt.targetId === targetId
       && receipt.connectionGeneration === connectionGeneration && receipt.revision === intent.revision
       && receipt.idempotencyKey === intent.idempotencyKey && capabilityInstant(receipt.observedAt) <= now();
   }
@@ -187,7 +216,9 @@ export function bindProviderCapability<TInput, TOutput>(
     };
   }
 
-  async function callProvider(intent: CapabilityIntent<TInput>): Promise<CapabilityResult<TOutput>> {
+  async function callProvider(
+    intent: CapabilityIntent<TInput>, rememberReference?: (reference: string) => Promise<void>,
+  ): Promise<CapabilityResult<TOutput>> {
     let reply: ProviderCapabilityReply;
     try {
       reply = await invoke(structuredClone(intent));
@@ -210,10 +241,11 @@ export function bindProviderCapability<TInput, TOutput>(
           ...evidence, idempotencyKey: capabilityReference(reply.receipt.idempotencyKey),
           connectionGeneration: reply.receipt.connectionGeneration,
         };
-        if (matchesReceipt(receipt, intent, receipt.reference)) {
+        if (matchesAttempt(receipt, intent)) {
           try {
+            await rememberReference?.(receipt.reference);
             const verified = await verify?.(structuredClone(intent), receipt.reference);
-            if (verified?.outcome === "succeeded" && matchesReceipt(verified, intent, receipt.reference)) {
+            if (verified?.outcome === "succeeded" && verified.reference === receipt.reference && matchesAttempt(verified, intent)) {
               return { status: "confirmed", dispatch: "sent", receipt, output: capabilityJson(contract.output(reply.output)) };
             }
           } catch {
@@ -244,14 +276,15 @@ export function bindProviderCapability<TInput, TOutput>(
     }
     const decision = await checkPolicy(db, intent);
     if (decision !== "allowed") return failed(decision);
-    const { confirmation: saved, token } = await createDomainConfirmation(db, confirmation, {
-      ...intent, actionType: tool, payload: intent, displayedSummary: summary,
-      expiresAt: intent.quote ? [
+    const approvalExpiresAt = intent.quote ? [
         expiresAt, intent.quote.expiresAt,
         new Date(Math.min(Date.parse(intent.quote.evidence.observedAt) + intent.quote.freshnessMs,
           Date.parse(expiresAt))).toISOString(),
-      ].sort()[0] : expiresAt,
-      now: time,
+      ].sort()[0] : expiresAt;
+    const { confirmation: saved, token } = await createDomainConfirmation(db, confirmation, {
+      ...intent, actionType: tool, payload: { ...intent, approvalExpiresAt }, displayedSummary: summary,
+      subjectType: owner === "homes" ? "homes_provider_capability" : undefined,
+      expiresAt: approvalExpiresAt, now: time,
     });
     return { status: "review" as const, id: saved.id, token };
   }
@@ -287,7 +320,8 @@ export function bindProviderCapability<TInput, TOutput>(
           [approval.id, intent.tenantId, domain],
         );
         const saved = await getDomainConfirmation(tx, confirmation, { tenantId: intent.tenantId, id: approval.id });
-        if (!isDeepStrictEqual(saved.payload, intent) || saved.idempotencyKey !== intent.idempotencyKey
+        if (!verifyDomainConfirmationDigests(saved)
+            || !isDeepStrictEqual(saved.payload, { ...intent, approvalExpiresAt: saved.expiresAt }) || saved.idempotencyKey !== intent.idempotencyKey
             || saved.actorId !== intent.actorId || saved.subjectId !== intent.subjectId || saved.sessionId !== intent.sessionId
             || approval.token !== domainConfirmationToken(saved)) return failed("policy_denied");
         if (saved.status === "completed" && saved.confirmationEventId === approval.eventId) return saved.result as Queued;
@@ -302,10 +336,10 @@ export function bindProviderCapability<TInput, TOutput>(
         const { command, duplicate } = await enqueueOutboxCommand(tx, {
           commandType: NEO_PROVIDER_CAPABILITY, commandContractVersion: contract.version, domain,
           tenantId: intent.tenantId, provider: targetId, aggregateType: NEO_PROVIDER_CAPABILITY,
-          aggregateId: intent.subjectId, actionId: claimed.id, idempotencyKey: intent.idempotencyKey,
-          payload: { capabilityId: contract.id }, orderingSequence: 0, now: time,
+          aggregateId: intent.subjectId, actionId: claimed.id, idempotencyKey: scopedKey(intent),
+          payload: { capabilityId: contract.id, adapterVersion, connectionGeneration }, orderingSequence: 0, now: time,
         });
-        // The existing outbox key is global. A conflict rolls back the approval claim.
+        // A collision within the approved scope rolls back the approval claim.
         if (duplicate) throw new CapabilityValidationError();
         const result = { status: "queued", commandId: command.id } as const;
         await completeDomainConfirmation(tx, confirmation, { tenantId: intent.tenantId, id: claimed.id, result, now: time });
@@ -318,18 +352,22 @@ export function bindProviderCapability<TInput, TOutput>(
     }
   }
 
+  function scopedKey(intent: CapabilityIntent<TInput>) {
+    return JSON.stringify([intent.tenantId, domain, intent.idempotencyKey]);
+  }
+
   async function loadAttempt(tx: AppDatabase, command: CapabilityCommand) {
-    if (!action || command.commandType !== NEO_PROVIDER_CAPABILITY || command.domain !== domain
-        || command.commandContractVersion !== contract.version || command.provider !== targetId
-        || !isDeepStrictEqual(command.payload, { capabilityId: contract.id }) || !command.actionId) {
+    if (!action || command.domain !== domain || !command.actionId
+        || !isDeepStrictEqual(providerCapabilityCommandReference(command), bindingKey)) {
       throw new CapabilityValidationError("unsupported");
     }
     const saved = await getDomainConfirmation(tx, confirmation, { tenantId: command.tenantId, id: command.actionId });
     const intent = saved.payload;
-    if (saved.status !== "completed" || !saved.confirmationDigest
+    if (saved.status !== "completed" || !verifyDomainConfirmationDigests(saved)
         || !isDeepStrictEqual(saved.result, { status: "queued", commandId: command.id })
-        || intent.subjectId !== command.aggregateId || intent.idempotencyKey !== command.idempotencyKey
-        || saved.idempotencyKey !== command.idempotencyKey || saved.tenantId !== intent.tenantId
+        || intent.subjectId !== command.aggregateId || scopedKey(intent) !== command.idempotencyKey
+        || saved.idempotencyKey !== intent.idempotencyKey || saved.tenantId !== intent.tenantId
+        || saved.expiresAt !== intent.approvalExpiresAt
         || saved.actorId !== intent.actorId || saved.sessionId !== intent.sessionId || saved.subjectId !== intent.subjectId) {
       throw new CapabilityValidationError();
     }
@@ -348,8 +386,9 @@ export function bindProviderCapability<TInput, TOutput>(
         const time = now();
         if (time >= saved.expiresAt) return failed("stale");
         checkQuote(saved.payload, time);
-        if (!await markDurableOutboxDispatchStarted(tx, claimed, time)) return failed("stale");
-        return { saved, expiry };
+        const deadline = new Date(Date.parse(time) + dispatchTimeoutMs).toISOString();
+        if (!await markDurableOutboxDispatchStarted(tx, claimed, time, deadline)) return failed("stale");
+        return { saved, expiry, deadline };
       } catch (error) {
         if (error instanceof PlatformDomainConfirmationError) return failed("policy_denied");
         if (error instanceof CapabilityValidationError) return failedValidation(error);
@@ -359,16 +398,27 @@ export function bindProviderCapability<TInput, TOutput>(
     if ("status" in prepared) {
       throw new DurableOutboxPreDispatchError(prepared.code, prepared.code === "rate_limited" || prepared.code === "retryable_pre_dispatch");
     }
-    const { saved, expiry } = prepared;
+    const { saved, expiry, deadline } = prepared;
     const time = now();
-    if (time >= expiry || time >= saved.expiresAt) return capabilityOutboxResult(uncertain(saved.payload, "unknown"));
+    if (time >= expiry || time >= deadline || time >= saved.expiresAt) return capabilityOutboxResult(uncertain(saved.payload, "unknown"));
 
-    const result = await callProvider(saved.payload);
-    const providerReference = result.status === "confirmed" ? result.receipt.reference
-      : result.status === "uncertain_outcome" ? result.reference : undefined;
-    if (providerReference) await recordDurableOutboxDispatchReference(db, command, providerReference, now());
-    // An adapter cannot request a new attempt once the committed dispatch marker exists.
-    return capabilityOutboxResult(result);
+    const remember = (reference: string) => recordDurableOutboxDispatchReference(db, command, reference);
+    const delivery = callProvider(saved.payload, remember).then(async (result) => {
+      const providerReference = result.status === "confirmed" ? result.receipt.reference
+        : result.status === "uncertain_outcome" ? result.reference : undefined;
+      if (providerReference) await remember(providerReference);
+      return result;
+    });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadlineReached = new Promise<CapabilityResult<TOutput>>((resolve) => {
+        timeout = setTimeout(() => resolve(uncertain(saved.payload, "unknown")), Date.parse(deadline) - Date.parse(time));
+      });
+      // Keep the late reference write alive, but release the worker at the deadline.
+      return capabilityOutboxResult(await Promise.race([delivery, deadlineReached]));
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async function verifyReceipt(
@@ -377,19 +427,32 @@ export function bindProviderCapability<TInput, TOutput>(
     outcome: ReceiptOutcome,
   ) {
     const command = await getOutboxCommand(db, commandId);
+    if (command.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
     const reference = capabilityReference(candidateReference);
     if (command.status !== "reconciling" || (command.providerReference && command.providerReference !== reference)) {
       throw new CapabilityValidationError();
     }
     const { payload: intent } = await loadAttempt(db, command);
     const receipt = await verify?.(structuredClone(intent), reference);
-    if (!receipt || receipt.outcome !== outcome || !matchesReceipt(receipt, intent, reference)) {
+    if (!receipt || receipt.outcome !== outcome || receipt.reference !== reference || !matchesAttempt(receipt, intent)) {
       throw new CapabilityValidationError();
     }
     return { verified: true as const, commandId, contractVersion: contract.version, providerReference: reference, outcome };
   }
 
-  return { reference, review, execute, dispatch, verifyReceipt };
+  async function verifyNotReceived(commandId: string) {
+    const command = await getOutboxCommand(db, commandId);
+    if (command.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
+    if (command.status !== "reconciling" || command.providerReference) throw new CapabilityValidationError();
+    const { payload: intent } = await loadAttempt(db, command);
+    const marker = command.response as { deadline?: string } | undefined;
+    const deadline = capabilityInstant(marker?.deadline);
+    const evidence = await options.verifyNotReceived?.(structuredClone(intent));
+    if (!evidence || !matchesAttempt(evidence, intent) || evidence.observedAt < deadline) throw new CapabilityValidationError();
+    return { verified: true as const, commandId, contractVersion: contract.version, outcome: "not_received" as const };
+  }
+
+  return { reference, bindingKey, review, execute, dispatch, verifyReceipt, verifyNotReceived };
 }
 
 function capabilityOutboxResult<T>(result: CapabilityResult<T>) {

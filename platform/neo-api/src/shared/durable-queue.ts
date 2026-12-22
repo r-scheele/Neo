@@ -34,6 +34,7 @@ type OutboxRow = {
   provider_reference: string | null; response_json: string | null; reconciliation_status: "none" | "pending" | "succeeded" | "failed";
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
   lease_exhausted?: boolean;
+  privacy_erased_at?: string | null;
 };
 
 export type InboxEvent<T = unknown, TEventType extends string = InboxEventType> = {
@@ -51,6 +52,7 @@ export type OutboxCommand<T = unknown, TCommandType extends string = OutboxComma
   reconciliationStatus: "none" | "pending" | "succeeded" | "failed"; errorType?: string; errorMessage?: string;
   traceId: string; completedAt?: string; createdAt: string; updatedAt: string;
   expiredFinalClaim?: true;
+  privacyErasedAt?: string;
 };
 
 export class TransientProviderError extends Error {
@@ -468,7 +470,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     });
   }
   const preDispatch = error instanceof DurableOutboxPreDispatchError ? error : undefined;
-  const retryable = durable ? preDispatch?.retryable === true : isTransient(error);
+  const retryable = durable ? preDispatch?.retryable === true || isRetryablePostgresError(error) : isTransient(error);
   const terminal = command.attempts >= command.maxAttempts || !retryable;
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = durable
@@ -488,9 +490,10 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     }
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = $1, next_attempt_at = $2, lease_owner = NULL, lease_expires_at = NULL,
-       error_type = $3, error_message = $4, response_json = COALESCE($5, response_json), updated_at = $6
+       error_type = $3, error_message = $4, response_json = COALESCE($5, response_json), updated_at = $6,
+       reconciliation_status = CASE WHEN $8 THEN 'failed' ELSE reconciliation_status END
        WHERE id = $7 AND status = 'processing'`,
-      [status, terminal ? now : retryAt(command.attempts, now, command.id), failureName, failureMessage, providerResponse, now, command.id],
+      [status, terminal ? now : retryAt(command.attempts, now, command.id), failureName, failureMessage, providerResponse, now, command.id, durable && terminal],
     );
     if (Number(changed.changes) !== 1) {
       const erased = await erasedOutboxSettlement(transaction, command.id);
@@ -569,7 +572,9 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
   scheduledOutbox?: ScheduledOutboxHandler;
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
-}, options: { workerId?: string; now?: string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
+}, options: {
+  workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void;
+} = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
   const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
   if (inbox) {
@@ -597,8 +602,8 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
     await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
   } else if (outbox?.status === "processing") {
-    const heartbeat = usesDurableOutboxDispatch(outbox) && !options.now ? setInterval(() => {
-      void renewDurableOutboxClaim(db, outbox).catch(() => undefined);
+    const heartbeat = usesDurableOutboxDispatch(outbox) && (!options.now || options.clock) ? setInterval(() => {
+      void renewDurableOutboxClaim(db, outbox, options.clock?.()).catch(() => undefined);
     }, 10_000) : undefined;
     try {
       await recordOutboxQueueLifecycle(db, outbox, {
@@ -612,7 +617,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         : await handlers.outbox(outbox);
       try {
         options.afterHandler?.("outbox", outbox.id);
-        await settleOutboxClaim(db, outbox, options.now, (transaction) =>
+        await settleOutboxClaim(db, outbox, options.clock?.() ?? options.now, (transaction) =>
           completeOutboxCommand(transaction, outbox.id, { ...(result ?? {}), now: options.now }));
       } catch (error) {
         if (isRegistrationDelivery(outbox) && result?.providerReference
@@ -628,7 +633,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       if (error instanceof DeferredCommandError && !usesDurableOutboxDispatch(outbox)) {
         await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now, error.response));
       } else {
-        const failed = await settleOutboxFailure(db, outbox, error, options.now);
+        const failed = await settleOutboxFailure(db, outbox, error, options.clock?.() ?? options.now);
         if (failed) await handlers.afterOutboxFailure?.(failed,
           usesDurableOutboxDispatch(failed) ? new Error(failed.errorMessage ?? "Durable dispatch failed.") : error);
       }
@@ -667,34 +672,39 @@ function durableOutboxDispatchStarted(command: OutboxCommand<unknown, string>): 
     && command.response !== null && "dispatchState" in command.response && command.response.dispatchState === "started";
 }
 
-export async function markDurableOutboxDispatchStarted(tx: AppDatabase, command: OutboxCommand<unknown, string>, now: string): Promise<boolean> {
-  if (!usesDurableOutboxDispatch(command)) return false;
+export async function markDurableOutboxDispatchStarted(tx: AppDatabase, command: OutboxCommand<unknown, string>, now: string, deadline: string): Promise<boolean> {
+  if (!usesDurableOutboxDispatch(command) || !Number.isFinite(Date.parse(deadline))
+      || new Date(deadline).toISOString() !== deadline || deadline <= now) return false;
   const expiry = await lockMessageClaim(tx, command);
   if (!expiry || expiry <= now) return false;
   const marked = await tx.execute(
-    "UPDATE outbox_commands SET response_json = $1, updated_at = $2 WHERE id = $3 AND response_json IS NULL AND privacy_erased_at IS NULL",
-    [canonicalJson({ dispatchState: "started", startedAt: now }), now, command.id],
+    `UPDATE outbox_commands SET response_json = $1, updated_at = $2, lease_expires_at = LEAST(lease_expires_at, $4)
+     WHERE id = $3 AND response_json IS NULL AND privacy_erased_at IS NULL`,
+    [canonicalJson({ dispatchState: "started", startedAt: now, deadline, attempt: command.leaseOwner }), now, command.id, deadline],
   );
   return Number(marked.changes) === 1;
 }
 
-export async function recordDurableOutboxDispatchReference(db: AppDatabase, command: OutboxCommand<unknown, string>, reference: string, now: string) {
-  if (!usesDurableOutboxDispatch(command)) return;
-  await db.transaction(async (tx) => {
-    const expiry = await lockMessageClaim(tx, command);
-    if (!expiry || expiry <= now) return;
-    const current = await getOutboxCommand(tx, command.id);
-    if (!durableOutboxDispatchStarted(current) || current.providerReference) return;
-    await tx.execute("UPDATE outbox_commands SET provider_reference = $1 WHERE id = $2 AND privacy_erased_at IS NULL", [reference, command.id]);
-  });
+export async function recordDurableOutboxDispatchReference(db: AppDatabase, command: OutboxCommand<unknown, string>, reference: string) {
+  if (!usesDurableOutboxDispatch(command) || !command.leaseOwner) return;
+  await db.execute(
+    `UPDATE outbox_commands SET provider_reference = $1
+     WHERE id = $2 AND tenant_id = $3 AND domain = $4 AND command_type = $5 AND provider = $6
+       AND status IN ('processing', 'reconciling') AND privacy_erased_at IS NULL AND provider_reference IS NULL
+       AND response_json::jsonb ->> 'attempt' = $7 AND response_json::jsonb ->> 'dispatchState' = 'started'`,
+    [reference, command.id, command.tenantId, command.domain, command.commandType, command.provider, command.leaseOwner],
+  );
 }
 
 export async function renewDurableOutboxClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now = new Date().toISOString()) {
   if (!usesDurableOutboxDispatch(command)) return false;
   const expiresAt = new Date(Date.parse(now) + 30_000).toISOString();
   const updated = await db.execute(
-    `UPDATE outbox_commands SET lease_expires_at = $1 WHERE id = $2 AND tenant_id = $3 AND domain = $4 AND command_type = $5
-       AND lease_owner = $6 AND status = 'processing' AND lease_expires_at > $7 AND lease_expires_at < $1 AND privacy_erased_at IS NULL`,
+    `UPDATE outbox_commands SET lease_expires_at = LEAST($1, response_json::jsonb ->> 'deadline')
+     WHERE id = $2 AND tenant_id = $3 AND domain = $4 AND command_type = $5
+       AND lease_owner = $6 AND status = 'processing' AND lease_expires_at > $7 AND privacy_erased_at IS NULL
+       AND response_json::jsonb ->> 'attempt' = $6
+       AND lease_expires_at < LEAST($1, response_json::jsonb ->> 'deadline')`,
     [expiresAt, command.id, command.tenantId, command.domain, command.commandType, command.leaseOwner, now],
   );
   return Number(updated.changes) === 1;
@@ -833,15 +843,16 @@ export async function resolveOutboxReconciliation(
   db: AppDatabase,
   id: string,
   input: {
-    outcome: "succeeded" | "failed";
+    outcome: "succeeded" | "failed" | "not_received";
     providerReference?: string;
-    evidence?: { verified: true; contractVersion: string; providerReference: string; commandId?: string; outcome?: "succeeded" | "failed" };
+    evidence?: { verified: true; contractVersion: string; providerReference?: string; commandId?: string; outcome?: "succeeded" | "failed" | "not_received" };
     actor: AuditActor;
     note: string;
     now?: string;
   },
 ): Promise<OutboxCommand> {
   const before = await getOutboxCommand(db, id);
+  const durable = usesDurableOutboxDispatch(before);
   if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
   if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
   const lateMessageDelivery = input.outcome === "succeeded" && before.commandType === NEO_APPLICATION_MESSAGE && before.status === "dead_letter";
@@ -849,11 +860,14 @@ export async function resolveOutboxReconciliation(
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();
   let providerReference: string | undefined;
-  if (usesDurableOutboxDispatch(before)) {
+  if (input.outcome === "not_received" && !durable) throw new Error("This outbox command does not support absent-attempt evidence.");
+  if (durable) {
     const reference = input.providerReference ?? before.providerReference;
-    if (!reference || !input.evidence?.verified || input.evidence.commandId !== before.id
+    const referenceMatches = input.outcome === "not_received" ? reference === undefined
+      : !!reference && (!before.providerReference || reference === before.providerReference);
+    if (before.privacyErasedAt || !referenceMatches || !input.evidence?.verified || input.evidence.commandId !== before.id
         || input.evidence.outcome !== input.outcome || input.evidence.contractVersion !== before.commandContractVersion
-        || input.evidence.providerReference !== reference || (before.providerReference && reference !== before.providerReference)) {
+        || input.evidence.providerReference !== reference) {
       throw new Error("Durable dispatch reconciliation requires evidence for the original attempt.");
     }
     providerReference = reference;
@@ -883,19 +897,21 @@ export async function resolveOutboxReconciliation(
         `UPDATE outbox_commands SET status = 'completed', reconciliation_status = 'succeeded',
          provider_reference = CASE WHEN privacy_erased_at IS NULL THEN $1 ELSE NULL END,
          error_type = NULL, error_message = $2, completed_at = $3, updated_at = $4 WHERE id = $5
-           AND (status = 'reconciling' OR ($6 AND status = 'dead_letter'))`,
-        [providerReference, note, now, now, id, lateMessageDelivery],
+           AND (status = 'reconciling' OR ($6 AND status = 'dead_letter'))
+           AND (NOT $7 OR (privacy_erased_at IS NULL AND (provider_reference IS NULL OR provider_reference = $1)))`,
+        [providerReference, note, now, now, id, lateMessageDelivery, durable],
       )
       : await transaction.execute(
         `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed', error_type = 'ReconciliationFailed',
          error_message = $1, updated_at = $2, provider_reference = CASE
            WHEN privacy_erased_at IS NULL THEN COALESCE($4, provider_reference) ELSE provider_reference END
-         WHERE id = $3 AND status = 'reconciling'`,
-        [note, now, id, providerReference ?? null],
+         WHERE id = $3 AND status = 'reconciling'
+           AND (NOT $5 OR (privacy_erased_at IS NULL AND (provider_reference IS NULL OR provider_reference = $4)))`,
+        [note, now, id, providerReference ?? null, durable],
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);
-    const snapshot = (command: OutboxCommand) => command.commandType === NEO_APPLICATION_MESSAGE
+    const snapshot = (command: OutboxCommand) => command.commandType === NEO_APPLICATION_MESSAGE || usesDurableOutboxDispatch(command)
       ? { status: command.status, reconciliationStatus: command.reconciliationStatus }
       : command;
     await insertAuditLogAsync(transaction, {
@@ -957,6 +973,7 @@ function mapOutbox(row: OutboxRow): OutboxCommand {
     maxAttempts: row.max_attempts, nextAttemptAt: row.next_attempt_at, leaseOwner: row.lease_owner ?? undefined,
     leaseExpiresAt: row.lease_expires_at ?? undefined, providerReference: row.provider_reference ?? undefined,
     response: row.response_json ? JSON.parse(row.response_json) : undefined, reconciliationStatus: row.reconciliation_status,
+    ...(row.privacy_erased_at && DURABLE_DISPATCH_COMMAND_TYPES.includes(row.command_type) ? { privacyErasedAt: row.privacy_erased_at } : {}),
     errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined, traceId: row.trace_id,
     completedAt: row.completed_at ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
     ...(row.lease_exhausted ? { expiredFinalClaim: true } : {}) };

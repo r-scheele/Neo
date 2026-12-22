@@ -3,7 +3,9 @@ import test from "node:test";
 
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
-import { verifyProviderCapabilityConformance, verifyProviderCapabilityScenario, type CapabilityScenario } from "../src/shared/platform/domain-capability-conformance";
+import {
+  verifyProviderCapabilityConformance, verifyProviderCapabilityScenario, type CapabilityScenario, type ObserveCapabilityInvoke,
+} from "../src/shared/platform/domain-capability-conformance";
 import {
   CapabilityContractNotFoundError, capabilityCurrencyExponent, capabilityReference, createProviderCapabilityDirectory, decodeCapabilityAddress, decodeCapabilityMoney,
   decodeCapabilityQuote, decodeCapabilityTime, defineProviderCapability, projectProviderCapabilityTools,
@@ -105,7 +107,7 @@ for (const source of syntheticAdapters) {
       function fixture(fault?: Fault) {
         return {
           expectedQuote: quote, privateMarker,
-          async exercise(scenario: CapabilityScenario) {
+          async exercise(scenario: CapabilityScenario, observeInvoke: ObserveCapabilityInvoke) {
             const transport = { reads: 0, writes: 0 };
             const getQuote = () => {
               transport.reads++;
@@ -117,24 +119,20 @@ for (const source of syntheticAdapters) {
               if (scenario === "lost_reply") throw new Error(privateMarker);
               return "received-1";
             };
-            let declaration: string | undefined;
             let revoked = false;
             let time = start;
             const read = ["quote", "unknown_quote", "wrong_units", "rate_limited"].includes(scenario);
             const contract = !read ? pay : fault !== "leak" ? quoteContract : defineProviderCapability({
               ...quoteContract, output: (value) => ({ ...decodeCapabilityQuote(value), rawProviderDetail: privateMarker }),
             });
-            const capability = bindProviderCapability<string, CapabilityMoney | CapabilityQuote>(db, contract, {
-              contract, providerState: "test", targetId, connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1",
-              invoke: async (intent): Promise<ProviderCapabilityReply> => {
+            const createAdapter = bindProviderCapability<string, CapabilityMoney | CapabilityQuote>;
+            const adapterReply = async (intent: { idempotencyKey: string }): Promise<ProviderCapabilityReply> => {
                 if (contract === pay) {
                   const reference = book();
                   if (fault === "retry_after_send") {
-                    declaration = "retryable_pre_dispatch";
                     return { status: "not_dispatched", code: "retryable_pre_dispatch" };
                   }
                   if (fault === "ack_as_confirmed" || fault === "foreign_receipt") {
-                    declaration = "confirmed";
                     return {
                       status: "confirmed", output: source.expectedTotal,
                       receipt: {
@@ -164,8 +162,18 @@ for (const source of syntheticAdapters) {
                   }
                   throw error;
                 }
-              },
-            }, async () => revoked ? "policy_denied" : "allowed", { clock: () => new Date(time) });
+            };
+            const capability = createAdapter(db, contract, {
+              contract, providerState: "test", targetId, connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1",
+              owner: "workspace", dispatchTimeoutMs: 60_000,
+              invoke: observeInvoke(adapterReply),
+            }, async () => revoked ? "policy_denied" : "allowed", {
+              clock: () => new Date(time),
+              verifyReceipt: async (intent, reference) => fault === "foreign_receipt" ? {
+                ...quote.evidence, reference, outcome: "succeeded",
+                idempotencyKey: intent.idempotencyKey, connectionGeneration: 1,
+              } : undefined,
+            });
             const key = `${targetId}:${scenario}:${fault ?? "valid"}`;
             const request: CapabilityRequest = {
               tenantId: "test-workspace", actorId: "test-actor", subjectId: key, sessionId: key,
@@ -191,7 +199,7 @@ for (const source of syntheticAdapters) {
             }
             await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: capability.dispatch }, { now: time });
             const result = await getOutboxCommand(db, queued.commandId);
-            return { result: { status: result.status }, transport, declaration };
+            return { result: { status: result.status }, transport };
           },
         };
       }
@@ -209,7 +217,7 @@ for (const source of syntheticAdapters) {
           await assert.rejects(() => verifyProviderCapabilityScenario(fixture(fault), scenario), reason);
         }
         const malformedError = fixture("raw_error");
-        const result = await malformedError.exercise("rate_limited");
+        const result = await malformedError.exercise("rate_limited", (invoke) => invoke);
         assert.deepEqual(result.result, { status: "failed", code: "invalid" });
         // The kit rejects the malformed adapter classification even though the boundary scrubs its raw code.
         await assert.rejects(() => verifyProviderCapabilityScenario(malformedError, "rate_limited"), /wrong failure/);

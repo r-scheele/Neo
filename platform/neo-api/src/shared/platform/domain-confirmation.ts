@@ -80,7 +80,7 @@ export async function createDomainConfirmation<TDomain extends string, TAction e
   const id = randomUUID();
   const canonicalPayload = canonicalJson(input.payload);
   const subjectType = input.subjectType ?? "domain_subject";
-  const payloadDigest = digest([registration.domain, input.actionType, input.actorId, input.subjectId, input.sessionId, canonicalPayload].join("\n"));
+  const payloadDigest = confirmationPayloadDigest({ ...input, domain: registration.domain }, canonicalPayload);
   try {
     await db.transaction(async (transaction) => {
       await transaction.execute(
@@ -220,6 +220,23 @@ export async function cancelDomainConfirmation<TDomain extends string, TAction e
 
 export function domainConfirmationToken(confirmation: PlatformConfirmation): string {
   return `confirm:${confirmation.domain}:${confirmation.actionType}:${confirmation.id}:${confirmation.payloadDigest}`;
+}
+
+/** Recheck the stored payload and, once claimed, its binding to the confirmation event. */
+export function verifyDomainConfirmationDigests(confirmation: PlatformConfirmation): boolean {
+  if (!safeEqual(confirmation.payloadDigest, confirmationPayloadDigest(confirmation))) return false;
+  if (!confirmation.confirmationEventId || !confirmation.confirmationDigest) {
+    return !confirmation.confirmationEventId && !confirmation.confirmationDigest && confirmation.status === "awaiting_confirmation";
+  }
+  const expected = digest([confirmation.confirmationEventId, confirmation.payloadDigest, confirmation.idempotencyKey].join("\n"));
+  return safeEqual(confirmation.confirmationDigest, expected);
+}
+
+function confirmationPayloadDigest(
+  input: Pick<PlatformConfirmation, "domain" | "actionType" | "actorId" | "subjectId" | "sessionId" | "payload">,
+  canonicalPayload = canonicalJson(input.payload),
+): string {
+  return digest([input.domain, input.actionType, input.actorId, input.subjectId, input.sessionId, canonicalPayload].join("\n"));
 }
 
 function parseConfirmationToken(value: string): { domain: string; actionType: string; id: string; payloadDigest: string } | undefined {

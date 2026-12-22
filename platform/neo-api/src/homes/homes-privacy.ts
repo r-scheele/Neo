@@ -524,7 +524,7 @@ async function revokeHomesAccess(
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
-     WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND (
+     WHERE domain = 'homes' AND tenant_id = $2 AND command_type <> 'neo_provider_capability' AND privacy_erased_at IS NULL AND (
        aggregate_id = ANY($3::text[])
        OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
          SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5))
@@ -558,6 +558,43 @@ async function revokeHomesAccess(
   // payload, result and summary. Elsewhere a payload, summary or result naming the number does the
   // same, except on one of the participant's subjects, handled next.
   const participantActed = "(actor_id IN ($4, $5, 'participant:' || $5) OR COALESCE(actor_id, '') ~ $3 OR COALESCE(session_id, '') ~ $3)";
+  const capabilityApprovals = await db.query<{ id: string; subject_id: string }>(
+    `SELECT id, subject_id FROM platform_pending_confirmations WHERE tenant_id = $1 AND domain = 'homes'
+       AND subject_type = 'homes_provider_capability' AND actor_id NOT LIKE 'deleted:%'
+       AND (actor_id IN ($3, $4, 'participant:' || $4) OR actor_id ~ $2 OR session_id ~ $2
+         OR subject_id = ANY($5::text[]) OR subject_id = $4 OR canonical_payload_json ~ $2
+         OR displayed_summary ~ $2 OR COALESCE(result_json, '') ~ $2)`,
+    [tenantId, pattern, phone, participantId, subjects],
+  );
+  const capabilityApprovalIds = capabilityApprovals.map(({ id }) => id);
+  if (capabilityApprovals.length > 0) {
+    counts.outboxCommands += await count(
+      `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}',
+         response_json = CASE
+           WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+             THEN '{"dispatchState":"started","outcome":"unknown"}'
+           WHEN status = 'completed' THEN '{"dispatchState":"started","outcome":"settled"}'
+           ELSE NULL END,
+         status = CASE WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+             THEN 'reconciling' WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
+         reconciliation_status = CASE
+           WHEN status IN ('processing', 'reconciling') AND response_json::jsonb ->> 'dispatchState' = 'started'
+             THEN 'pending' ELSE reconciliation_status END,
+         provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
+         lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
+         idempotency_key = 'erased:' || id, updated_at = $1
+       WHERE tenant_id = $2 AND domain = 'homes' AND command_type = 'neo_provider_capability'
+         AND action_id = ANY($3::text[]) AND privacy_erased_at IS NULL`,
+      [now, tenantId, capabilityApprovalIds],
+    );
+    await db.execute(
+      `DELETE FROM outbox_aggregate_sequences sequence
+       WHERE sequence.aggregate_type = 'neo_provider_capability' AND sequence.aggregate_id = ANY($1::text[])
+         AND NOT EXISTS (SELECT 1 FROM outbox_commands command WHERE command.aggregate_type = sequence.aggregate_type
+           AND command.aggregate_id = sequence.aggregate_id AND command.privacy_erased_at IS NULL)`,
+      [capabilityApprovals.map(({ subject_id }) => subject_id)],
+    );
+  }
   counts.confirmations = await count(
     `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', displayed_summary = 'Homes personal data deleted',
        actor_id = 'deleted:' || id, session_id = 'deleted:' || id, result_json = NULL, confirmation_event_id = NULL,
@@ -568,6 +605,16 @@ async function revokeHomesAccess(
          AND (canonical_payload_json ~ $3 OR displayed_summary ~ $3 OR COALESCE(result_json, '') ~ $3)))`,
     [now, tenantId, pattern, phone, participantId, subjects],
   );
+  if (capabilityApprovals.length > 0) {
+    await db.execute(
+      `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', result_json = NULL,
+         displayed_summary = 'Homes personal data deleted', actor_id = 'deleted:' || id, subject_id = 'deleted:' || id,
+         session_id = 'deleted:' || id, idempotency_key = 'deleted:' || id, confirmation_event_id = NULL,
+         confirmation_digest = NULL, payload_digest = 'deleted:' || id, updated_at = $1,
+         status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END
+       WHERE tenant_id = $2 AND domain = 'homes' AND id = ANY($3::text[])`, [now, tenantId, capabilityApprovalIds],
+    );
+  }
   // A staff or system action on one of the participant's subjects keeps who did it, its session,
   // status and confirmation event. Its shown summary and payload are generated from the subject
   // (an agent registration copies the whole profile), so they are the participant's and go whole,

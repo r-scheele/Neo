@@ -28,6 +28,11 @@ export type CapabilityFailureCode =
 export type CapabilityFailure = { status: "failed"; code: CapabilityFailureCode };
 export type CapabilityEffect = "read" | "prepare" | "external_communication" | "consequential" | "financial";
 export type CapabilityReference = { id: `${string}.${string}`; version: VersionedContractId };
+export type CapabilityBindingKey = CapabilityReference & {
+  targetId: string;
+  adapterVersion: VersionedContractId;
+  connectionGeneration: number;
+};
 
 export type ProviderCapabilityContract<TInput, TOutput> = Readonly<CapabilityReference & {
   effect: CapabilityEffect;
@@ -204,6 +209,24 @@ export function createProviderCapabilityDirectory<T extends CapabilityReference>
     ): T {
       const tool = resolveDomainToolAlias(registration, reference.id, { allowLegacyUnqualified: false });
       return pinned({ id: `${registration.domain}.${tool}`, version: reference.version });
+    },
+  };
+}
+
+export function createProviderCapabilityBindingDirectory<T extends CapabilityBindingKey>(bindings: readonly T[]) {
+  const keyOf = ({ id, version, targetId, adapterVersion, connectionGeneration }: CapabilityBindingKey) =>
+    JSON.stringify([id, version, targetId, adapterVersion, connectionGeneration]);
+  const pinnedBindings = new Map<string, T>();
+  for (const binding of bindings) {
+    const key = keyOf(binding);
+    if (pinnedBindings.has(key)) throw new CapabilityValidationError();
+    pinnedBindings.set(key, binding);
+  }
+  return {
+    pinned(key: CapabilityBindingKey): T {
+      const binding = pinnedBindings.get(keyOf(key));
+      if (!binding) throw new CapabilityContractNotFoundError();
+      return binding;
     },
   };
 }

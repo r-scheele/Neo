@@ -5,17 +5,20 @@ import test from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-core/external-connections";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import {
-  claimNextOutboxCommand, enqueueOutboxCommand, getOutboxCommand, NEO_PROVIDER_CAPABILITY, renewDurableOutboxClaim,
+  claimNextOutboxCommand, enqueueOutboxCommand, getOutboxCommand, markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY, renewDurableOutboxClaim,
   replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce,
   TransientProviderError,
 } from "../src/shared/durable-queue";
 import {
-  capabilityReference, createProviderCapabilityDirectory, defineProviderCapability, projectProviderCapabilityTools, type ProviderCapabilityContract,
+  capabilityReference, createProviderCapabilityBindingDirectory, defineProviderCapability, projectProviderCapabilityTools, type ProviderCapabilityContract,
 } from "../src/shared/platform/domain-capability-contract";
 import {
-  bindProviderCapability, providerCapabilityCommandReference, type CapabilityRequest,
+  bindProviderCapability, providerCapabilityCommandReference, UnsupportedCapabilityOwnerError, type CapabilityRequest,
 } from "../src/shared/platform/domain-capability-provider";
 import { defineDomainRuntimeRegistration, dispatchDomainAction, dispatchDomainRead } from "../src/shared/platform/domain-runtime";
 import { compileDomainToolPlan } from "../src/shared/platform/domain-tools";
@@ -63,7 +66,7 @@ test("PostgreSQL approval and outbox commit together, with exact scope and pinne
     let calls = 0;
     const adapter = {
       contract: actionContract, targetId: "synthetic-target", providerState: "test" as const,
-      connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1" as const,
+      connectionGeneration: 1, adapterVersion: "synthetic-adapter-v1" as const, owner: "workspace" as const, dispatchTimeoutMs: 60_000,
       invoke: async (intent: { idempotencyKey: string; revision: string }) => {
         calls++;
         return {
@@ -77,10 +80,17 @@ test("PostgreSQL approval and outbox commit together, with exact scope and pinne
     const allow = async () => "allowed" as const;
     const capability = bindProviderCapability(db, actionContract, adapter, allow, {
       clock,
-      verifyReceipt: async (intent, reference) => ({
-        outcome: "succeeded", reference, targetId: adapter.targetId, connectionGeneration: 1,
-        revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: start,
-      }),
+      verifyReceipt: async (intent, reference) => {
+        const recorded = await db.queryOne<{ provider_reference: string }>(
+          "SELECT provider_reference FROM outbox_commands WHERE idempotency_key = $1",
+          [JSON.stringify([intent.tenantId, "sandbox-calendar", intent.idempotencyKey])],
+        );
+        assert.equal(recorded?.provider_reference, reference);
+        return {
+          outcome: "succeeded", reference, targetId: adapter.targetId, connectionGeneration: 1,
+          revision: intent.revision, idempotencyKey: intent.idempotencyKey, observedAt: start,
+        };
+      },
     });
     const review = await capability.review(sampleRequest, { summary: "Sync synthetic record", expiresAt });
     assert.equal(review.status, "review");
@@ -105,13 +115,20 @@ test("PostgreSQL approval and outbox commit together, with exact scope and pinne
 
     const nextContract = defineProviderCapability({ ...actionContract, version: "sandbox-calendar-v2" });
     const next = bindProviderCapability(db, nextContract, { ...adapter, contract: nextContract }, allow, { clock });
-    const directory = createProviderCapabilityDirectory([
-      { ...capability.reference, binding: capability }, { ...next.reference, binding: next },
-    ]);
+    const otherTarget = bindProviderCapability(db, actionContract, { ...adapter, targetId: "other-target" }, allow, { clock });
+    const nextGeneration = bindProviderCapability(db, actionContract, { ...adapter, connectionGeneration: 2 }, allow, { clock });
+    const directory = createProviderCapabilityBindingDirectory([capability, next, otherTarget, nextGeneration].map(
+      (binding) => ({ ...binding.bindingKey, binding }),
+    ));
+    assert.equal(directory.pinned(otherTarget.bindingKey).binding, otherTarget);
+    assert.equal(directory.pinned(nextGeneration.bindingKey).binding, nextGeneration);
+    for (const owner of ["commerce", "personal"] as const) {
+      assert.throws(() => bindProviderCapability(db, actionContract, { ...adapter, owner }, allow, { clock }), UnsupportedCapabilityOwnerError);
+    }
     assert.equal((await next.execute(sampleRequest, { approval })).status, "failed");
     const [first, duplicate] = await Promise.all([
-      directory.pinned(capability.reference).binding.execute(sampleRequest, { approval }),
-      directory.pinned(capability.reference).binding.execute(sampleRequest, { approval }),
+      directory.pinned(capability.bindingKey).binding.execute(sampleRequest, { approval }),
+      directory.pinned(capability.bindingKey).binding.execute(sampleRequest, { approval }),
     ]);
     assert.equal(first.status, "queued");
     assert.deepEqual(duplicate, first);
@@ -122,10 +139,12 @@ test("PostgreSQL approval and outbox commit together, with exact scope and pinne
     const other = { ...sampleRequest, tenantId: "another-workspace" };
     const otherReview = await capability.review(other, { summary: "Another synthetic workspace", expiresAt });
     assert.equal(otherReview.status, "review");
-    assert.deepEqual(await capability.execute(other, { approval: { ...otherReview, eventId: "another-event" } }),
-      { status: "failed", code: "policy_denied" });
-    const retained = await db.queryOne<{ status: string }>("SELECT status FROM platform_pending_confirmations WHERE id = $1", [otherReview.id]);
-    assert.equal(retained?.status, "awaiting_confirmation");
+    const independentKey = await capability.execute(other, { approval: { ...otherReview, eventId: "another-event" } });
+    assert.equal(independentKey.status, "queued");
+    assert.notEqual(independentKey.commandId, first.commandId);
+    assert.notEqual((await getOutboxCommand(db, independentKey.commandId)).idempotencyKey,
+      (await getOutboxCommand(db, first.commandId)).idempotencyKey);
+    await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [expiresAt, independentKey.commandId]);
     const persisted = await db.queryOne<{ status: string; confirmation_digest: string; command_id: string; payload: string }>(
       `SELECT confirmation.status, confirmation.confirmation_digest, command.id AS command_id, confirmation.canonical_payload_json AS payload
        FROM platform_pending_confirmations confirmation JOIN outbox_commands command ON command.action_id = confirmation.id
@@ -198,7 +217,8 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
         && intent.permissions.every((permission) => current.scopes.includes(permission)) ? "allowed" : "policy_denied";
     };
     const binding = { targetId: connection.id, providerState: "sandbox" as const,
-      adapterVersion: "sandbox-calendar-adapter-v1" as const, connectionGeneration: connection.generation };
+      adapterVersion: "sandbox-calendar-adapter-v1" as const, connectionGeneration: connection.generation,
+      owner: "workspace" as const, dispatchTimeoutMs: 60_000 };
     const read = bindProviderCapability(db, readContract, {
       ...binding, contract: readContract,
       invoke: async () => ({ status: "read", output: (await service.inspect(actor, connection.id)).status }),
@@ -219,7 +239,7 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
         const result = await service.dispatch(actor, { connectionId: connection.id, commandId: queued.id });
         assert.equal(result.status, "awaiting_receipt");
         sent(result.id);
-        await afterDispatch;
+        if (dispatches === 1) await afterDispatch;
         return { status: "dispatched", reference: result.id };
       },
     }, policy, {
@@ -259,7 +279,9 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
     try {
       const reference = await Promise.race([providerRecordedEffect, dispatch.then(() => assert.fail("Sandbox did not record the effect"))]);
       const unsettled = await getOutboxCommand(db, queued.commandId);
-      assert.deepEqual(unsettled.response, { dispatchState: "started", startedAt: start });
+      assert.deepEqual(unsettled.response, {
+        dispatchState: "started", startedAt: start, deadline: "2026-12-22T09:01:00.000Z", attempt: original!.leaseOwner,
+      });
       assert.equal(unsettled.providerReference, undefined);
 
       // The original worker makes no settlement write after its provider call.
@@ -268,9 +290,15 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
       time = "2026-12-22T09:00:31.000Z";
       assert.equal(await claimNextOutboxCommand(db, "too-early-worker", { now: time }), undefined);
       time = "2026-12-22T09:00:51.000Z";
-      const worker = { inbox: () => undefined, outbox: () => assert.fail("Expired worker attempt was dispatched again") };
+      let replacementEntries = 0;
+      const worker = { inbox: () => undefined, outbox: (command: typeof original & object) => {
+        replacementEntries++;
+        return action.dispatch(command);
+      } };
       const recovered = await runDurableWorkerOnce(db, worker, { workerId: "replacement-worker", now: time });
       assert.equal(recovered.outbox?.status, "reconciling");
+      assert.equal(dispatches, 1, "Replacement must not make a second provider call");
+      assert.equal(replacementEntries, 0, "Reclaim does not run the real dispatch handler");
       assert.equal(recovered.outbox?.providerReference, undefined);
       assert.equal(dispatches, 1);
       assert.equal(await renewDurableOutboxClaim(db, original!, time), false);
@@ -302,7 +330,24 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
         .update(timestamp + ".").update(rawBody).digest("hex");
       assert.deepEqual(await service.receiveWebhook({ connectionId: connection.id, timestamp, rawBody, signature }), { outcome: "accepted" });
       await assert.rejects(() => action.verifyReceipt(queued.commandId, randomUUID(), "succeeded"));
-      const evidence = await action.verifyReceipt(queued.commandId, reference, "succeeded");
+      const rotated = bindProviderCapability(db, actionContract, {
+        ...binding, contract: actionContract, connectionGeneration: connection.generation + 1,
+        invoke: async () => assert.fail("Reconciliation does not dispatch"),
+      }, policy, { clock: sandboxClock });
+      const versions = createProviderCapabilityBindingDirectory([action, rotated].map(
+        (binding) => ({ ...binding.bindingKey, binding }),
+      ));
+      await assert.rejects(() => rotated.verifyReceipt(queued.commandId, reference, "succeeded"), { code: "unsupported" });
+      const pinned = versions.pinned(providerCapabilityCommandReference(recovered.outbox!));
+      const evidence = await pinned.binding.verifyReceipt(queued.commandId, reference, "succeeded");
+      assert.equal(evidence.verified, true);
+      await assert.rejects(() => resolveOutboxReconciliation(db, queued.commandId, {
+        outcome: "succeeded", providerReference: reference, evidence: { ...evidence, commandId: unrelated.id },
+        actor: { actorType: "system", actorId: "test" }, note: "Proof from a different command",
+      }), /requires evidence/);
+      resume();
+      await dispatch;
+      assert.equal((await getOutboxCommand(db, queued.commandId)).providerReference, reference);
       const resolved = await resolveOutboxReconciliation(db, queued.commandId, {
         outcome: "succeeded", providerReference: reference, evidence,
         actor: { actorType: "system", actorId: "synthetic-reconciler" }, note: "Verified sandbox calendar receipt", now: time,
@@ -326,6 +371,292 @@ test("expired worker claim reconciles one real sandbox dispatch and verifies its
     assert.equal(denied.outbox?.status, "dead_letter");
     assert.deepEqual(denied.outbox?.response, { status: "failed", code: "policy_denied" });
     assert.equal(dispatches, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("committed marker rejects another dispatch under the same live lease", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let calls = 0;
+    const capability = bindProviderCapability(db, actionContract, {
+      contract: actionContract, targetId: "synthetic-sandbox", providerState: "test", owner: "workspace",
+      adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { calls++; return { status: "dispatched", reference: "synthetic-receipt" }; },
+    }, async () => "allowed", { clock });
+    const review = await capability.review(sampleRequest, { summary: "Synthetic marker guard", expiresAt });
+    assert.equal(review.status, "review");
+    const queued = await capability.execute(sampleRequest, { approval: { ...review, eventId: "marker-approval" } });
+    assert.equal(queued.status, "queued");
+    const claim = await claimNextOutboxCommand(db, "original", { now: start });
+    assert.equal(claim?.id, queued.commandId);
+    await assert.rejects(() => capability.dispatch(claim!));
+    await assert.rejects(() => capability.dispatch(claim!));
+    assert.equal(calls, 1, "The marker rejects a duplicate even under the same lease");
+  } finally {
+    await db.close();
+  }
+});
+
+test("tampered approvals fail at confirmation and dispatch, before the provider runs", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let calls = 0;
+    const capability = bindProviderCapability(db, actionContract, {
+      contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
+      adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { calls++; return { status: "dispatched", reference: "unexpected" }; },
+    }, async () => "allowed", { clock });
+    for (const phase of ["confirm", "dispatch", "claimed-digest"] as const) {
+      const request = { ...sampleRequest, idempotencyKey: phase, sessionId: phase, subjectId: phase };
+      const review = await capability.review(request, { summary: "Synthetic approved payment terms", expiresAt });
+      assert.equal(review.status, "review");
+      const approval = { ...review, eventId: "review-event" };
+      const queued = phase === "confirm" ? undefined : await capability.execute(request, { approval });
+      if (phase === "claimed-digest") {
+        await db.execute("UPDATE platform_pending_confirmations SET confirmation_digest = $1 WHERE id = $2", ["wrong-digest", review.id]);
+      } else {
+        await db.execute(
+          "UPDATE platform_pending_confirmations SET canonical_payload_json = jsonb_set(canonical_payload_json::jsonb, '{input}', to_jsonb($1::text))::text WHERE id = $2",
+          ["edited-terms", review.id],
+        );
+      }
+      if (!queued) {
+        // Even matching the altered stored payload is insufficient with the original digest.
+        assert.deepEqual(await capability.execute({ ...request, input: "edited-terms" }, { approval }),
+          { status: "failed", code: "policy_denied" });
+      } else {
+        assert.equal(queued.status, "queued");
+        const result = await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: capability.dispatch }, { now: start });
+        assert.equal(result.outbox?.id, queued.commandId);
+        assert.equal(result.outbox?.status, "dead_letter");
+        assert.equal(result.outbox?.reconciliationStatus, "failed");
+      }
+    }
+    assert.equal(calls, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("unsent failures release ordering, transient database errors retry, and negative proof closes an uncertain attempt", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let time = start;
+    let failPolicy = false;
+    let calls = 0;
+    const capability = bindProviderCapability(db, actionContract, {
+      contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
+      adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { calls++; return { status: "dispatched", reference: "dispatch-ref" }; },
+    }, async () => {
+      if (failPolicy) throw Object.assign(new Error("Synthetic database deadlock"), { code: "40P01" });
+      return "allowed";
+    }, {
+      clock: () => new Date(time),
+      verifyNotReceived: async (intent) => ({
+        targetId: intent.targetId, connectionGeneration: intent.connectionGeneration, idempotencyKey: intent.idempotencyKey,
+        revision: intent.revision, observedAt: time,
+      }),
+    });
+    const enqueue = async (key: string, end = expiresAt) => {
+      const request = { ...sampleRequest, sessionId: key, idempotencyKey: key };
+      const review = await capability.review(request, { summary: "Synthetic delivery", expiresAt: end });
+      assert.equal(review.status, "review");
+      const result = await capability.execute(request, { approval: { ...review, eventId: key } });
+      assert.equal(result.status, "queued");
+      return result.commandId;
+    };
+    const worker = { inbox: () => undefined, outbox: capability.dispatch };
+    const staleId = await enqueue("stale", "2026-12-22T09:00:01.000Z");
+    const retryId = await enqueue("brief-deadlock");
+    time = "2026-12-22T09:00:02.000Z";
+    const stale = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(stale?.id, staleId);
+    assert.equal(stale?.status, "dead_letter");
+    assert.equal(stale?.reconciliationStatus, "failed");
+    failPolicy = true;
+    const retry = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(retry?.id, retryId);
+    assert.equal(retry?.status, "retry");
+    assert.equal(retry?.response, undefined);
+    assert.equal(retry?.attempts, 1);
+    failPolicy = false;
+    time = retry!.nextAttemptAt;
+
+    // The first worker dies after recording a marker, before it enters the transport.
+    const claim = await claimNextOutboxCommand(db, "original", { now: time });
+    assert.equal(claim?.id, retryId);
+    assert.equal(await db.transaction((tx) => markDurableOutboxDispatchStarted(
+      tx, claim!, time, new Date(Date.parse(time) + 1000).toISOString(),
+    )), true);
+    time = new Date(Date.parse(time) + 2000).toISOString();
+    const abandoned = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(abandoned?.id, retryId);
+    assert.equal(abandoned?.status, "reconciling");
+    const after = await enqueue("after-proof");
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: time })).outbox, undefined);
+    assert.equal(calls, 0);
+    const proof = await capability.verifyNotReceived(retryId);
+    assert.equal(proof.verified, true);
+    const resolved = await resolveOutboxReconciliation(db, retryId, {
+      outcome: "not_received", evidence: proof, actor: { actorType: "system", actorId: "test" }, note: "Original attempt absent",
+    });
+    assert.equal(resolved.status, "dead_letter");
+    assert.equal(resolved.reconciliationStatus, "failed");
+    // A different worker dies with a claim but without starting dispatch. The attempt is safe to take over.
+    const unstarted = await claimNextOutboxCommand(db, "worker-before-marker", { now: time, leaseMs: 1000 });
+    assert.equal(unstarted?.id, after);
+    assert.equal(unstarted?.response, undefined);
+    time = new Date(Date.parse(time) + 2000).toISOString();
+    const next = (await runDurableWorkerOnce(db, worker, { now: time })).outbox;
+    assert.equal(next?.id, after);
+    assert.equal(next?.status, "reconciling");
+    assert.equal(calls, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("heartbeat renews only the current owner and stops at the dispatch deadline", async (t) => {
+  const db = openTestDatabase();
+  const timers = t.mock.timers;
+  timers.enable({ apis: ["setInterval", "setTimeout"] });
+  let release!: () => void;
+  const paused = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await runMigrations(db);
+    let entered!: () => void;
+    const dispatched = new Promise<void>((resolve) => { entered = resolve; });
+    let calls = 0;
+    let time = start;
+    let wrongOwnerCheck = false;
+    const capability = bindProviderCapability(db, actionContract, {
+      contract: actionContract, targetId: "sandbox-target", providerState: "test", owner: "workspace",
+      adapterVersion: "sandbox-adapter-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => {
+        calls++;
+        if (wrongOwnerCheck) return { status: "dispatched", reference: "unexpected-wrong-owner" };
+        entered();
+        await paused;
+        return { status: "dispatched", reference: "late-reference" };
+      },
+    }, async () => "allowed", { clock: () => new Date(time) });
+    const review = await capability.review(sampleRequest, { summary: "Synthetic deadline", expiresAt });
+    assert.equal(review.status, "review");
+    const record = await capability.execute(sampleRequest, { approval: { ...review, eventId: "deadline" } });
+    assert.equal(record.status, "queued");
+    const worker = {
+      inbox: () => undefined,
+      outbox: async (command: NonNullable<Awaited<ReturnType<typeof claimNextOutboxCommand>>>) => {
+        wrongOwnerCheck = true;
+        try {
+          await assert.rejects(() => capability.dispatch({ ...command, leaseOwner: "different-worker" }));
+        } finally {
+          wrongOwnerCheck = false;
+        }
+        assert.equal(calls, 0);
+        return capability.dispatch(command);
+      },
+    };
+    const original = runDurableWorkerOnce(db, worker, { now: start, clock: () => time, workerId: "real-original" });
+    try {
+      await Promise.race([dispatched, original.then(() => assert.fail("Expected call within the live lease"))]);
+      time = "2026-12-22T09:00:20.000Z";
+      timers.tick(10_000);
+      let observed = await getOutboxCommand(db, record.commandId);
+      for (let count = 0; count < 12 && observed.leaseExpiresAt === "2026-12-22T09:00:30.000Z"; count++) {
+        observed = await getOutboxCommand(db, record.commandId);
+      }
+      assert.equal(observed.leaseExpiresAt, "2026-12-22T09:00:45.000Z", "Heartbeat must extend the lease only through the deadline");
+      time = "2026-12-22T09:00:46.000Z";
+      timers.tick(35_000);
+      await original;
+      const recovered = (await runDurableWorkerOnce(db, {
+        inbox: () => undefined, outbox: capability.dispatch,
+      }, { now: time, workerId: "real-replacement" })).outbox;
+      assert.equal(recovered?.status, "reconciling");
+      assert.equal(calls, 1);
+    } finally {
+      release();
+      await original;
+    }
+    let late = await getOutboxCommand(db, record.commandId);
+    for (let count = 0; count < 12 && !late.providerReference; count++) late = await getOutboxCommand(db, record.commandId);
+    assert.equal(late.providerReference, "late-reference");
+  } finally {
+    timers.reset();
+    await db.close();
+  }
+});
+
+test("Homes erasure clears provider data and preserves a redacted uncertain attempt", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const tenantId = "neo-homes";
+    const phoneNumber = "+2348010499001";
+    const participant = await getOrCreateHomesParticipant(db, { tenantId, phoneNumber, now: start });
+    const contract = defineProviderCapability({ ...actionContract, id: "homes.provider_sync" });
+    let calls = 0;
+    const binding = bindProviderCapability(db, contract, {
+      contract, owner: "homes", providerState: "test", targetId: "synthetic-private-target",
+      adapterVersion: "homes-sandbox-v1", connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { calls++; return { status: "dispatched", reference: "synthetic-private-reference" }; },
+    }, async () => "allowed", { clock });
+    const items = [];
+    for (const status of ["sent", "in-flight", "pending"] as const) {
+      const request = {
+        ...sampleRequest, tenantId, actorId: participant.id, subjectId: participant.id, sessionId: status,
+        idempotencyKey: `key-${status}-${phoneNumber.slice(1)}`, input: phoneNumber.slice(1),
+      };
+      const review = await binding.review(request, { summary: `Synthetic review for ${phoneNumber}`, expiresAt });
+      assert.equal(review.status, "review");
+      const queued = await binding.execute(request, { approval: { ...review, eventId: status } });
+      assert.equal(queued.status, "queued");
+      items.push({ status, id: queued.commandId, reviewId: review.id });
+    }
+    const worker = { inbox: () => undefined, outbox: binding.dispatch };
+    const sent = (await runDurableWorkerOnce(db, worker, { now: start })).outbox;
+    assert.equal(sent?.id, items[0].id);
+    assert.equal(sent?.providerReference, "synthetic-private-reference");
+    assert.equal(calls, 1);
+    // The next related action correctly stays pending. Move a separate synthetic claim into
+    // dispatching state to check erasure's in-flight branch without delivering it.
+    const inFlight = items[1].id;
+    await db.execute(
+      "UPDATE outbox_commands SET status = 'processing', response_json = $1 WHERE id = $2",
+      [JSON.stringify({ dispatchState: "started", startedAt: start, deadline: expiresAt, attempt: "synthetic-lost-worker" }), inFlight],
+    );
+
+    await deleteHomesParticipantData(db, {
+      tenantId, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: "synthetic-erase",
+      traceId: "synthetic-erase", authority: await homesErasureAuthority(db, tenantId, participant.id),
+    });
+    for (const item of items) {
+      const erased = await getOutboxCommand(db, item.id);
+      assert.ok(erased.privacyErasedAt);
+      assert.deepEqual(erased.payload, {});
+      assert.equal(erased.providerReference, undefined);
+      assert.equal(erased.actionId, undefined);
+      assert.equal(erased.status, item.status === "pending" ? "cancelled" : "reconciling");
+      assert.deepEqual(erased.response, item.status === "pending" ? undefined : { dispatchState: "started", outcome: "unknown" });
+      const confirmation = await db.queryOne<{ canonical_payload_json: string; idempotency_key: string; subject_id: string }>(
+        "SELECT canonical_payload_json, idempotency_key, subject_id FROM platform_pending_confirmations WHERE id = $1", [item.reviewId],
+      );
+      assert.equal(confirmation?.canonical_payload_json, "{}");
+      assert.equal(confirmation?.subject_id, `deleted:${item.reviewId}`);
+      assert.equal(confirmation?.idempotency_key, `deleted:${item.reviewId}`);
+      assert.doesNotMatch(JSON.stringify(erased), /synthetic-private|2348010499001/);
+    }
+    assert.deepEqual(await binding.verifyReceipt(items[0].id, "synthetic-private-reference", "succeeded"),
+      { status: "erased", outcome: "unknown" });
+    assert.equal((await runDurableWorkerOnce(db, worker, { now: expiresAt })).outbox, undefined);
+    assert.equal(calls, 1);
   } finally {
     await db.close();
   }
