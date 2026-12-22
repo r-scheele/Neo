@@ -66,7 +66,7 @@ const homes: Comparison[] = [
   ["monthly rent under 150k", [15000000, null, null, null, null]],
   ["annual rent ₦2,500,000.", [250000000, null, null, null, null]],
   ["annual rent ₦2,500,000, Wuse", [250000000, null, null, null, null]],
-  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "Is ₦2,500,000 your exact limit?", null], "Confirm approximate amount first"]],
+  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "What exact annual Naira limit should I use? You mentioned about ₦2,500,000.", null], "Confirm approximate amount first"]],
   ["Today I saw a flat in Wuse, I need one like it", [null, null, null, null, null]],
   ["today", [null, null, null, null, null], [[null, null, "2026-12-31", null, null], "Explicit move-in answer"]],
   ["tomorrow", [null, null, null, null, null], [[null, null, "2027-01-01", null, null], "Relative move-in answer"]],
@@ -95,4 +95,97 @@ test("67 Commerce and Homes messages preserve recorded baseline behavior or docu
       criteria.unresolvedBudgetMinorUnits ?? null,
     ], change?.[0] ?? before, change?.[1] ? `${message} (${change[1]})` : message);
   }
+});
+
+const reviewCommerce: Comparison[] = [
+  ["₦10-20k",[10000,20000]],
+  ["₦10 to 20k",[10000,20000]],
+  ["#10-20k",[10000,20000]],
+  ["₦2-3m",[2000000,3000000]],
+  ["₦1000 to 5000",[1000,5000]],
+  ["₦5000 to 8000 shoes",[5000,8000]],
+  ["₦15000 - 20000 gown",[15000,20000]],
+  ["#5000-8000",[5000,8000]],
+  ["1000 to ₦5000",[1000,5000]],
+  ["budget ₦20000-25000",[20000,25000]],
+  ["size between 40 and 42 under 25k",[null,25000]],
+  ["kids aged between 3 and 5 under 10k",[null,10000]],
+  ["tv between 32 and 43 inches under 200k",[null,200000]],
+  ["between 5 and 10 pieces, max 20k",[null,20000]],
+  ["party between 20 and 30 people, budget 100k",[null,100000]],
+  ["under 20k/2 pieces",[null,20000]],
+  ["under 5000/3 yards",[null,5000]],
+  ["max 20k-08031234567",[null,20000]],
+  ["max 5000-7000",[null,5000],[[5000,7000],"Keep both stated endpoints"]],
+  ["budget 20000-25000",[null,20000],[[20000,25000],"Keep both stated endpoints"]],
+  ["max 15k and min 20k",[20000,null],[[null,null],"Refuse contradictory bounds"]],
+  ["under ₦08031234567",[null,8031234567],[[null,null],"A label cannot turn a phone into a price"]],
+  ["budget 2348031234567",[null,null]],
+];
+
+const reviewHomes: Comparison[] = [
+  ["budget - ₦2m yearly",[200000000,null,null,false]],
+  ["rent - 2m yearly",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["- 2m yearly",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["Budget - ₦2m yearly\n",[200000000,null,null,false]],
+  ["N2m yearly",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["N500k per year",[null,null,null,false],[[50000000,null,null,false],"Keep one clear rent amount"]],
+  ["N2,000,000 yearly",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["2m yearly call me 08031234567",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["2m yearly for 2 people",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["2m yearly from 2027",[null,null,null,false],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["max 2 people, annual rent under ₦2m",[200000000,null,null,true],[[200000000,null,null,false],"Keep one clear rent amount"]],
+  ["2m yearly and 200k agency",[null,null,null,false],[[null,null,null,true],"Ask on ambiguity"]],
+  ["₦2m/₦3m yearly",[null,null,null,true]],
+  ["07112345678 yearly",[null,null,null,false]],
+  ["07212345678 yearly",[null,null,null,false]],
+  ["₦08031234567 yearly",[803123456700,null,null,false],[[null,null,null,false],"Ignore phone-like digits"]],
+  ["2027-01-15.",[null,"2027-01-15",null,false]],
+  ["from 2027-01-15.",[null,"2027-01-15",null,false]],
+  ["2027-01-15/2027-02-01",[null,"2027-01-15","2027-02-01",false]],
+  ["15/01/2027-20/01/2027",[null,null,null,false],[[null,"2027-01-15","2027-01-20",false],"Preserve the entire calendar value"]],
+  ["I viewed a flat on Monday, I need a studio in Yaba, annual rent under ₦2m",[200000000,null,null,false]],
+  ["available, inspection on Saturday",[null,null,null,false]],
+  ["from Saturday 9th January",[null,null,null,false],[[null,null,null,true],"Ask on ambiguity"]],
+  ["I called you on Tuesday about a flat",[null,null,null,false]],
+  ["call me by Friday about a flat",[null,null,null,false]],
+  ["reference NEO-2026-150k yearly",[null,null,null,false]],
+];
+
+test("round two review phrases preserve their full price, rent or date", () => {
+  for (const [message, baseline, change] of reviewCommerce) {
+    const price = parseNigerianPriceConstraint(message);
+    assert.deepEqual([price?.minimumPriceNaira ?? null, price?.maximumPriceNaira ?? null], change?.[0] ?? baseline, message);
+  }
+  for (const [message, baseline, change] of reviewHomes) {
+    const { criteria, budgetNeedsClarification, moveDateNeedsClarification } =
+      extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z", { allowBareBudget: true });
+    assert.deepEqual([criteria.maxRentMinorUnits ?? null, criteria.moveInStart ?? null, criteria.moveInEnd ?? null,
+      !!(budgetNeedsClarification || moveDateNeedsClarification)], change?.[0] ?? baseline, message);
+  }
+});
+
+test("810 deterministic combinations keep a clear amount and ignore unlabelled small quantities", () => {
+  const labels = ["₦", "NGN", "N", "#", ""];
+  const spellings = ["2m", "2 million", "2,000,000"];
+  const separators = [" ", " - ", ": "];
+  const periods = ["yearly", "annual rent"];
+  const neighbours = ["", ", call 07112345678", ", available from 2027-01-15", " for 2 people", " for 3 bedrooms"];
+  let checked = 0;
+  for (const label of labels) for (const spelling of spellings) for (const separator of separators)
+    for (const period of periods) for (const nearby of neighbours) {
+      const amount = label ? label + spelling : spelling + " naira";
+      const budget = `budget${separator}${amount} ${period}`;
+      const before = nearby.replace(/^(?:,\s*| for )/, "");
+      for (const message of before ? [`${budget}${nearby}.`, `${before}, ${budget}.`] : [`${budget}.`]) {
+        const capture = extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z", { allowBareBudget: true });
+        assert.equal(capture.criteria.maxRentMinorUnits, 200_000_000, message);
+        assert.equal(capture.budgetNeedsClarification, undefined, message);
+        assert.equal(parseNigerianPriceConstraint(`rice under 2${nearby}`), undefined, nearby);
+        assert.equal(extractHomesFollowUpDemandCriteria(`budget 2 ${period}${nearby}`, "2026-12-31T22:30:00Z",
+          { allowBareBudget: true }).criteria.maxRentMinorUnits, undefined, nearby);
+        checked++;
+      }
+    }
+  assert.equal(checked, 810);
 });

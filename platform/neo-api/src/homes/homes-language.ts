@@ -1,5 +1,5 @@
 import { formatNaira } from "./homes-costs";
-import { nairaAmountToken, parseLocalDate, parseLocalMoney } from "../shared/local-values";
+import { scanLocalValues, parseLocalDate, parseLocalMoney } from "../shared/local-values";
 import type { HomesSearchSubscription } from "./homes-searches";
 
 export type HomesInitialDemandCriteria = Partial<Pick<
@@ -58,10 +58,8 @@ function extractHomesDemandCriteria(
   }
 
   const clauses = body.split(/(?<!\d),|,(?!\d)|;|\bwith\b|\.(?:\s+|$)/i).flatMap((clause) => {
-    const between = betweenBudget.exec(clause);
-    if (!between) return clause.split(/\band\b/i);
-    const end = between.index + between[0].length;
-    return [clause.slice(0, end), ...clause.slice(end).split(/\band\b/i)];
+    const between = scanLocalValues(clause).amounts.find(amount => amount.between && amount.range);
+    return between ? [clause.slice(0, between.end), ...clause.slice(between.end).split(/\band\b/i)] : clause.split(/\band\b/i);
   });
   let budgetNeedsClarification: true | string | undefined;
   const budgets = clauses.flatMap((clause) => {
@@ -75,17 +73,17 @@ function extractHomesDemandCriteria(
   if (options.allowBareBudget && budgets.length > 1) {
     const upfront = budgets.filter(({ clause }) => /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
     if (budgets.length !== 2 || upfront.length !== 1) {
+      budgetNeedsClarification = `Which is your exact limit, ${budgets.map(({ minorUnits }) => formatNaira(minorUnits)).join(" or ")}?`;
       budgets.length = 0;
-      budgetNeedsClarification = true;
     }
   }
   if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
-    budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits, ambiguous: false });
+    budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits });
   }
   let ambiguousRentBudget: HomesDemandCriteriaExtraction["ambiguousRentBudget"];
-  for (const { clause, minorUnits, ambiguous } of budgets) {
-    const rentPeriod = ambiguous ? undefined : parseRentPeriod(clause);
-    const upfrontBudget = !ambiguous && (options.budgetMeaning === "upfront" || /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
+  for (const { clause, minorUnits } of budgets) {
+    const rentPeriod = parseRentPeriod(clause);
+    const upfrontBudget = (options.budgetMeaning === "upfront" || /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
     if (upfrontBudget) {
       result.maxUpfrontMinorUnits = minorUnits;
     } else if (rentPeriod) {
@@ -108,35 +106,18 @@ function extractHomesDemandCriteria(
   };
 }
 
-const betweenBudget = new RegExp(String.raw`\bbetween\s+${nairaAmountToken}\s+and\s+${nairaAmountToken}`, "i");
-const budgetLead = /\b(?:nothing pass|no pass|under|below|around|about|like|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|max(?:imum)?(?: (?:rent|budget))?|up to|budget(?: (?:is|na|of))?)\s*[:=]?\s*/gi;
-const budgetAmount = new RegExp(String.raw`^(?:${betweenBudget.source}|(?:from\s+)?${nairaAmountToken}(?:\s*(?:[-–—]|\b(?:to|reach)\b)\s*${nairaAmountToken})?)(?![/.-]\d)`, "i");
-const amountCandidates = new RegExp(String.raw`(?<![\w./+#-])${nairaAmountToken}`, "gi");
-
-function parseNairaBudget(value: string, allowBareBudget: boolean): { minorUnits: number; ambiguous: boolean } | string | undefined {
-  const clause = value.trim();
-  const bounded = [...clause.matchAll(budgetLead)].flatMap((lead) => {
-    const candidate = budgetAmount.exec(clause.slice(lead.index + lead[0].length))?.[0];
-    return candidate ? [lead[0] + candidate] : [];
-  })[0];
-  const candidates = [...clause.matchAll(amountCandidates)].filter((match) => {
-    const before = clause.slice(0, match.index);
-    const after = clause.slice(match.index + match[0].length);
-    if (/(?:https?:\/\/\S*|-\s*)$/i.test(before) || /^[/.-]\d/.test(after)) return false;
-    if (match[0].startsWith("#") && !(allowBareBudget && !before) && !/\b(?:budget|rent|upfront|total package)(?:\s+(?:is|na|of))?\s*[:=]?\s*$/i.test(before)) return false;
-    return !(/^\d+$/.test(match[0]) && /^\s*(?:bedrooms?|beds?|months?|years?|periods?)\b/i.test(after));
-  });
-  const explicit = candidates.filter(([token]) => /^(?:₦|NGN|#)/i.test(token));
-  if (allowBareBudget && candidates.length > 1) return "clarify";
-  const first = explicit[0] ?? (allowBareBudget ? candidates[0] : undefined);
-  const candidate = first ? budgetAmount.exec(clause.slice(first.index))?.[0] : undefined;
-  const text = bounded ?? betweenBudget.exec(clause)?.[0] ?? candidate;
-  if (!text) return undefined;
-  const declaredCurrency = allowBareBudget && /^(?:\d{4,}|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(text);
-  const parsed = parseLocalMoney(text, { declaredCurrency });
+function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnits: number } | string | undefined {
+  const candidates = scanLocalValues(clause).amounts.filter(amount => !amount.quantity &&
+    (amount.prefix || amount.between || amount.labelled || (amount.suffixed && /\b(?:rent|budget|upfront|total)\b/i.test(clause)) || (allowBareBudget && (amount.suffixed || Number(amount.digits.replaceAll(",", "")) >= 1000))) &&
+    (amount.label !== "#" || amount.prefix || (allowBareBudget && !clause.slice(0, amount.start).trim()) || /\b(?:rent|budget|upfront|total package)\s*[-:–—]?\s*$/i.test(clause.slice(0, amount.start))));
+  const first = candidates[0];
+  if (!first) return allowBareBudget && /^\s*\d+(?:\.\d+)?\s*$/.test(clause) ? "clarify" : undefined;
+  const parsed = parseLocalMoney(`${first.prefix ?? ""} ${first.token}`, { declaredCurrency: allowBareBudget && Number(first.digits.replaceAll(",", "")) >= 1000 });
+  if (first.range) return `Which is your exact limit, ${first.token} or ${first.range.token}?`;
   if (!parsed.ok || parsed.value.qualifier === "range" || parsed.value.qualifier === "floor" || parsed.value.minorUnits === 0) return "clarify";
-  if (parsed.value.qualifier === "approximate") return `Is ${formatNaira(parsed.value.minorUnits)} your exact limit?`;
-  return { minorUnits: parsed.value.minorUnits, ambiguous: explicit.length > 1 };
+  if (candidates.length > 1) return `Which is your exact limit, ${candidates.map(({ token }) => token).join(" or ")}?`;
+  if (parsed.value.qualifier === "approximate") return `What exact ${parseRentPeriod(clause) ?? ""} Naira limit should I use? You mentioned about ${formatNaira(parsed.value.minorUnits)}.`.replace("  ", " ");
+  return { minorUnits: parsed.value.minorUnits };
 }
 
 function parseRentPeriod(value: string): "monthly" | "annual" | undefined {
@@ -180,18 +161,19 @@ function parseMoveWindow(value: string, sourceTime: string | undefined): { windo
     return { window: { moveInStart: start.toISOString().slice(0, 10), moveInEnd: endOfMonth(start.getUTCFullYear(), start.getUTCMonth()) } };
   }
   if (/\bjust\s+looking\b/i.test(value)) return { window: { moveInStart: today, moveInEnd: endOfMonth(current.getUTCFullYear(), current.getUTCMonth() + 5) } };
-  const dates = [...value.matchAll(/(?<![\w/#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})(?![\w/.-])/g)];
+  const { dates } = scanLocalValues(value);
   if (dates.length) {
-    const resolved = dates.map(([date]) => parseLocalDate(date, { clock }));
+    const resolved = dates.map(date => parseLocalDate(date, { clock }));
     const first = resolved[0], second = resolved[1];
     if (!first?.ok || (second && (!second.ok || first.value.date > second.value.date)) || resolved.length > 2) {
       return { window: {}, clarify: true };
     }
     return { window: { moveInStart: first.value.date, ...(second?.ok ? { moveInEnd: second.value.date } : {}) } };
   }
-  const relative = /\b(?:by|on|from|available|move(?: in)?(?: on)?)\s+((?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow)\b/i.exec(value)
-    ?? /^\s*((?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow)(?:\s+(?:morning|afternoon|evening))?[.!?]?\s*$/i.exec(value);
-  if (!relative) return { window: {} };
+  const relative = /(?:\b(?:available|availability|move(?: in)?)(?:\s+(?:by|on|from))?|(?:^|[,;])\s*by)\s+((?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow)\b/i.exec(value)
+    ?? /^\s*(?:(?:from|on|by)\s+)?((?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|today|tomorrow)(?:\s+(?:morning|afternoon|evening))?[.!?]?\s*$/i.exec(value);
+  if (!relative) return /^(?:(?:on|from)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+\d/i.test(value.trim()) ? { window: {}, clarify: true } : { window: {} };
+  if (/^\s+\d/.test(value.slice(relative.index + relative[0].length))) return { window: {}, clarify: true };
   const date = relative[1]!;
   const parsed = parseLocalDate(date, { clock });
   return parsed.ok ? { window: { moveInStart: parsed.value.date } }

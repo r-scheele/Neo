@@ -14,7 +14,7 @@ type Market = {
 export const nigeria = {
   locale: "en-NG",
   currency: "NGN",
-  currencyLabel: /^(?:₦|NGN(?=\s|\d)|#)\s*|\s+naira$/gi,
+  currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|\s+naira$/gi,
   minorScale: 100n,
   shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, million: 1_000_000n },
   dateOrder: "day-first",
@@ -60,11 +60,49 @@ function writtenGroup(input: string): string {
     ? String(hundreds * 100 + tensIndex * 10 + onesIndex) : input;
 }
 
-// Embedded amount token. Keep sentence punctuation outside the matched span.
-export const nairaAmountToken = String.raw`(?:₦\s*|NGN\s*|#)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)`;
+const amountToken = /(?<![\w.#])(?:₦\s*|NGN\s*|N\s*|#)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:million|thousand|[km])\b)?(?:\s+naira\b)?(?!\w|[.,]\d)/gi;
+const dateToken = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
+const moneyPrefix = /^(?:(?<approx>around|about|like|approximately)|(?<floor>above|over|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?budget(?: (?:of|is|na))?|i (?:get|have)))\b\s*[:=–—-]?\s*/i;
+const moneyLead = new RegExp(moneyPrefix.source.slice(1) + "$", "i");
 
-export function isNigerianPhoneDigits(value: string): boolean {
-  return /^(?:070|080|081|090|091)\d{8}$/.test(value);
+export function scanLocalValues(source: string) {
+  const mask = (text: string) => " ".repeat(text.length);
+  const searchable = source.replace(/(?:https?:\/\/|www\.)\S+/gi, mask)
+    .replace(/\+?\d(?:[ .-]?\d){9,12}(?!\d)/g, text => isNigerianPhoneDigits(text.replace(/\D/g, "")) ? mask(text) : text);
+  const dates = [...searchable.matchAll(dateToken)];
+  const text = searchable.replace(dateToken, mask).replace(/(\b(?:annual(?:ly)?|yearly|monthly)\s+from\s+)(?:19|20)\d{2}\b/gi, (_match, cue) => cue + "    ");
+  const amounts = [...text.matchAll(amountToken)].map(match => {
+    const token = match[0], start = match.index, end = start + token.length;
+    const lead = moneyLead.exec(text.slice(Math.max(0, start - 60), start));
+    const { labelled, multiplier, digits } = moneyParts(token, nigeria);
+    const period = /^(?:\s*\/\s*|\s+(?:(?:per|a)\s+)?)(month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i.exec(text.slice(end))?.[1];
+    return {
+      token, start, end, leadLength: lead?.[0].length ?? 0, prefix: lead?.[0].replace(/[:=–—-]\s*$/, "").trim(),
+      qualifier: lead?.groups?.approx ? "approximate" : lead?.groups?.floor ? "floor" : lead?.groups?.cap ? "cap" : "exact",
+      period: period ? /^month/i.test(period) ? "month" : "year" : undefined,
+      labelled, label: (token.match(/^(?:₦|NGN|N|#)|naira$/i)?.[0])?.toLowerCase(), suffixed: !!multiplier, grouped: digits.includes(","), digits,
+      quantity: !labelled && !multiplier && /^\s*-?\s*(?:beds?|bedrooms?|years?|months?|periods?|people|persons?|pieces?|yards?|inches|kg|phones?|kids)\b/i.test(text.slice(end)),
+    } as const;
+  });
+  const values = [];
+  for (let i = 0; i < amounts.length; i++) {
+    const first = amounts[i]!, next = amounts[i + 1];
+    const gap = next ? text.slice(first.end, next.start).trim() : "";
+    const between = /\bbetween\s*$/i.exec(text.slice(Math.max(0, first.start - 12), first.start));
+    const ranged = next && (/^(?:[-–—]|to|reach)$/i.test(gap) || (/^and$/i.test(gap) && (between || /naira$/i.test(next.token))));
+    const start = between ? first.start - between[0].length : first.start - first.leadLength;
+    if (/(?<=\w)-$/.test(text.slice(Math.max(first.start - 2, 0), first.start))) continue;
+    if (ranged) {
+      values.push({ ...first, start, end: next.end, range: next, between: !!between });
+      i++;
+    } else values.push({ ...first, start, range: undefined, between: false });
+  }
+  return { dates: dates.map(match => match[0]), amounts: values };
+}
+
+function isNigerianPhoneDigits(value: string): boolean {
+  return parseLocalPhone(value, nigerianMobileRules).ok ||
+    /^(?:0|234)(?:70|71|72|80|81|90|91)\d{8}$/.test(value);
 }
 
 function moneyParts(text: string, market: Market) {
@@ -80,9 +118,9 @@ function minorAmount(
   parts: ReturnType<typeof moneyParts>, market: Market, inherited: bigint | undefined, declared: boolean,
 ): number | MoneyReason {
   const { digits, labelled, multiplier } = parts;
-  if (!labelled && !multiplier && isNigerianPhoneDigits(digits)) return "invalid_amount";
+  if (isNigerianPhoneDigits(digits)) return "invalid_amount";
   if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(digits)) return "invalid_amount";
-  const scale = multiplier ?? (!labelled ? inherited : undefined);
+  const scale = multiplier ?? (labelled && digits.includes(".") ? undefined : inherited);
   if (!labelled && !scale && !declared) return "missing_unit";
   const [whole, decimal = ""] = digits.replaceAll(",", "").split(".");
   const denominator = 10n ** BigInt(decimal.length);
@@ -104,13 +142,14 @@ export function parseLocalMoney(
     : undefined;
   if (cadence) text = text.slice(0, cadence.index);
   const common = { currency: market.currency, ...(period ? { period } : {}), needsPeriod: !!options.salary && !period };
-  const prefix = /^(?:(?<approx>around|about|like|approximately)|(?<floor>above|over|at least|min(?:imum)?|from|(?:not|no) less than)|(?<cap>under|below|max(?:imum)?(?: (?:rent|budget))?|up to|less than|at most|(?:not|no) more than|nothing pass|no pass|(?:should(?:n['’]t| not)|can(?:not|'t)|not|no) be more than|(?:my )?budget(?: (?:of|is|na))?|i (?:get|have)))\b\s*[:=]?\s*/i.exec(text);
-  const range = /^(?:(?:between|from) )?(.+?)\s*(?:[–—]|(?<=\d|k|m)-(?=[₦#\d\s])|\s-\s|\s(?:to|reach|and)\s)\s*(.+)$/.exec(text);
+  const prefix = moneyPrefix.exec(text);
+  const rangeText = prefix?.groups?.cap ? text.slice(prefix[0].length) : text;
+  const range = /^(?:(?:between|from) )?(.+?)\s*(?:[–—]|(?<=\d|k|m)-(?=[₦#\d\s])|\s-\s|\s(?:to|reach|and)\s)\s*(.+)$/.exec(rangeText);
   // A written number such as “one hundred and fifty thousand” is one amount.
-  if (range && (!prefix || /^from\s/i.test(text)) && !(writtenGroup(range[1]!) !== range[1] && / hundred$/i.test(range[1]!))) {
+  if (range && (!prefix || !!prefix.groups?.cap || /^from\s/i.test(text)) && !(writtenGroup(range[1]!) !== range[1] && / hundred$/i.test(range[1]!))) {
     const first = moneyParts(range[1]!, market);
     const second = moneyParts(range[2]!, market);
-    const declared = !!options.declaredCurrency || [first, second].some(({ digits }) => digits.includes(",")) || /\snaira$/i.test(text);
+    const declared = !!options.declaredCurrency || [first, second].some(({ digits, labelled }) => labelled || digits.includes(",")) || /\snaira$/i.test(text);
     const low = minorAmount(first, market, second.multiplier, declared);
     const high = minorAmount(second, market, first.multiplier, declared);
     if (typeof low === "number" && typeof high === "number") {

@@ -1,4 +1,4 @@
-import { nairaAmountToken, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
+import { scanLocalValues, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -526,28 +526,22 @@ function parseFee(value: string): { label: string; amountMinorUnits: number; cad
 }
 
 function parseListingAmount(value: string): number | undefined {
-  const amount = new RegExp(String.raw`(?<![\w./+#-])${nairaAmountToken}`, "gi");
-  const matches = [...value.matchAll(amount)].filter((match) => !(/^\d+$/.test(match[0]) &&
-    /^\s*(?:years?|months?|periods?|bedrooms?)\b/i.test(value.slice(match.index + match[0].length))));
-  const labelled = matches.filter(([token]) => /^(?:₦|NGN)/i.test(token));
-  const candidates = labelled.length ? labelled : matches;
-  const token = candidates[0];
-  if (candidates.length !== 1 || !token) return undefined;
-  const before = value.slice(0, token.index);
-  const after = value.slice(token.index + token[0].length);
-  if (/(?:-|\b(?:under|above|around|about|like|max|between|from))\s*$/i.test(before) ||
-      /^\s*(?:[-–—]|\b(?:to|or|and|reach)\b)\s*(?:₦|NGN\s*)?\d/i.test(after)) return undefined;
-  const declaredCurrency = /^(?:\d{4,}|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(token[0]);
-  const parsed = parseLocalMoney(token[0], { declaredCurrency });
+  const [amount, extra] = scanLocalValues(value).amounts.filter(item => !item.quantity &&
+    (item.labelled || item.suffixed || Number(item.digits.replaceAll(",", "")) >= 1000));
+  const other = amount?.range ?? extra;
+  if (amount && other) throw new Error(`Which listing amount do you mean, ${amount.token} or ${other.token}?`);
+  if (!amount || amount.qualifier !== "exact") return undefined;
+  const parsed = parseLocalMoney(amount.token, { declaredCurrency: true });
   return parsed.ok && parsed.value.qualifier === "exact" && parsed.value.minorUnits > 0
     ? parsed.value.minorUnits : undefined;
 }
 
 function parseDate(value: string): string | undefined {
-  const exact = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const dateText = value.trim().replace(/\.$/, "");
+  const exact = dateText.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!exact) return undefined;
   const date = new Date(`${exact[1]}-${exact[2]}-${exact[3]}T00:00:00.000Z`);
-  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value.trim() ? undefined : value.trim();
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== dateText ? undefined : dateText;
 }
 
 function publicationConfirmationToken(value: string): string | undefined {
