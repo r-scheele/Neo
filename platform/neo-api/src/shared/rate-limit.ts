@@ -1,8 +1,9 @@
 import type { IncomingMessage } from "node:http";
 import { createHmac } from "node:crypto";
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
 
 import type { AppDatabase } from "./db";
+import { createIpRangeMatcher } from "./guarded-https";
 
 export type RateLimitRule = { max: number; name: string; windowMs: number };
 export type RateLimitDecision = { allowed: boolean; retryAfterSeconds: number; count: number; resetAt: string };
@@ -46,9 +47,9 @@ export async function sweepExpiredRateLimits(db: AppDatabase, now: Date): Promis
   )`, [now.toISOString()]);
 }
 
-export function proxyRanges(setting = "127.0.0.0/8,::1/128"): BlockList {
-  const ranges = new BlockList();
-  if (!setting) return ranges;
+export function proxyRanges(setting = "127.0.0.0/8,::1/128"): (address: string) => boolean {
+  const subnets: Array<[address: string, prefix: number]> = [];
+  if (!setting) return createIpRangeMatcher(subnets);
   for (const entry of setting.split(",")) {
     const [ip, prefix, ...extra] = entry.trim().split("/");
     const address = ip && normalizeAddress(ip);
@@ -56,18 +57,13 @@ export function proxyRanges(setting = "127.0.0.0/8,::1/128"): BlockList {
     if (!address || !family || !prefix || !/^\d{1,3}$/.test(prefix) || extra.length) throw new Error("Invalid proxy CIDR");
     const bits = Number(prefix) - (family === 4 && isIP(ip!) === 6 ? 96 : 0);
     if (bits < 1 || bits > (family === 4 ? 32 : 128)) throw new Error("Invalid proxy CIDR");
-    ranges.addSubnet(address, bits, family === 4 ? "ipv4" : "ipv6");
+    subnets.push([address, bits]);
   }
-  return ranges;
+  return createIpRangeMatcher(subnets);
 }
 
 const localProxies = proxyRanges();
 const legacyProxyPeers = proxyRanges("127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7");
-
-function trustedAddress(address: string, ranges: BlockList): boolean {
-  const family = isIP(address);
-  return family !== 0 && ranges.check(address, family === 4 ? "ipv4" : "ipv6");
-}
 
 function forwardedChain(request: IncomingMessage): string[] {
   const fields = request.headersDistinct["x-forwarded-for"];
@@ -79,14 +75,14 @@ export function socketAddress(request: IncomingMessage): string {
   return normalizeAddress(request.socket.remoteAddress?.split("%")[0] ?? "") ?? "unknown";
 }
 
-export function resolveClientIp(request: IncomingMessage, ranges = localProxies): string {
+export function resolveClientIp(request: IncomingMessage, isTrusted = localProxies): string {
   const peer = socketAddress(request);
-  if (!trustedAddress(peer, ranges)) return peer;
+  if (!isTrusted(peer)) return peer;
   const chain = forwardedChain(request);
   for (let i = chain.length - 1; i >= 0; i--) {
     const address = normalizeAddress(chain[i]!.trim());
     if (!address) return peer;
-    if (!trustedAddress(address, ranges)) return address;
+    if (!isTrusted(address)) return address;
   }
   return peer;
 }
@@ -94,7 +90,7 @@ export function resolveClientIp(request: IncomingMessage, ranges = localProxies)
 /** Compatibility for existing Neo Core operators with a fixed private proxy chain. */
 export function legacyProxyClientIp(request: IncomingMessage, hops: number): string {
   const peer = socketAddress(request);
-  if (!trustedAddress(peer, legacyProxyPeers) || !Number.isSafeInteger(hops) || hops < 1) return peer;
+  if (!legacyProxyPeers(peer) || !Number.isSafeInteger(hops) || hops < 1) return peer;
   const chain = forwardedChain(request).slice(-hops).map((address) => normalizeAddress(address.trim()));
   return chain.length === hops && chain.every(Boolean) ? chain[0]! : peer;
 }
