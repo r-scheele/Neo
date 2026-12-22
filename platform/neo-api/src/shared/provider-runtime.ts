@@ -8,6 +8,7 @@ import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPo
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
 import { hasNeoSandboxBilling, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
+import { FIRECRAWL_DOMAIN, registerFirecrawlQueue } from "../neo-core/firecrawl-reads";
 import { requireWhatsAppMessageAllowance } from "./whatsapp-message-allowance";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
@@ -900,7 +901,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       },
     },
   });
-  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...(dependencies.domainQueueRegistrations ?? []));
+  const extraQueues = dependencies.domainQueueRegistrations ?? [];
+  const firecrawlQueues = extraQueues.some(({ domain }) => domain === FIRECRAWL_DOMAIN) ? [] : [registerFirecrawlQueue()];
+  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...extraQueues, ...firecrawlQueues);
   return {
     async inbox(event: InboxEvent) {
       // A claimed event can be erased before its handler runs; its claim copy still holds the
