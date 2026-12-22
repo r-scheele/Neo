@@ -207,6 +207,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
+    // The Firecrawl queue accepts only its read, expiry, and prune commands.
+    ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
   ]) {
     expected[path] = [...(expected[path] ?? []), call].sort();
   }
