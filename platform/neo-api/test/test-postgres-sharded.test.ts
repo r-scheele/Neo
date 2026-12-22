@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { testPostgresDatabaseUrl } from "../src/shared/db";
 import { partition, runWorker, testGlobs } from "../scripts/test-postgres-sharded";
 
 test("PostgreSQL shards cover the serial suite once and keep fixed resources together", () => {
@@ -41,4 +45,37 @@ test("PostgreSQL shards reject failures, crashes and missing file completions", 
   await assert.rejects(run(), /no assigned test files/);
   await assert.rejects(run(empty), /missing: .*empty\.test\.mjs/);
   await assert.rejects(run(pass, empty), /missing: .*empty\.test\.mjs/);
+});
+
+test("the PostgreSQL runner exits non-zero when one of its workers fails", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "neo-pg-runner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "db", "migrations"), { recursive: true });
+  mkdirSync(join(dir, "test"));
+  writeFileSync(join(dir, "test", "pass.test.ts"), 'import test from "node:test"; test("passed", () => {});');
+  writeFileSync(join(dir, "test", "fail.test.ts"), 'import test from "node:test"; test("failed", () => { throw new Error("fixture"); });');
+
+  // Lower-capacity databases can still exercise the serial failure path.
+  const db = new pg.Client({ connectionString: testPostgresDatabaseUrl() });
+  await db.connect();
+  let workers: string;
+  try {
+    const { rows: [settings] } = await db.query("SHOW max_locks_per_transaction");
+    workers = Number(settings.max_locks_per_transaction) >= 512 ? "2" : "1";
+  } finally {
+    await db.end();
+  }
+  const script = fileURLToPath(new URL("../scripts/test-postgres-sharded.ts", import.meta.url));
+  const child = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), script], {
+    cwd: dir,
+    env: { ...process.env, NEO_TEST_POSTGRES_WORKERS: workers, NODE_TEST_CONTEXT: undefined },
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stdout, /✔ passed/);
+  assert.match(child.stdout, /✖ failed/);
+  if (workers === "2") assert.match(child.stdout, /\[pg 2\] 1 files on/);
+  assert.match(child.stderr, /PostgreSQL test shards failed/);
 });

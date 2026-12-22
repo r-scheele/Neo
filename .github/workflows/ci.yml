@@ -101,6 +101,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install dependencies
         run: npm ci
+      - name: Configure PostgreSQL lock capacity
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_SERVICE" psql -U neo -d neo_test -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$POSTGRES_SERVICE"
+          for attempt in {1..30}; do
+            if docker exec "$POSTGRES_SERVICE" pg_isready -h 127.0.0.1 -U neo -d neo_test; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
       - name: Validate canonical WhatsApp Flow assets
         run: npm run test:flows:local
       - name: Run migrations and the full test suite
@@ -163,6 +176,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install dependencies
         run: npm ci
+      - name: Configure PostgreSQL lock capacity
+        env:
+          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_SERVICE" psql -U neo -d neo_test -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$POSTGRES_SERVICE"
+          for attempt in {1..30}; do
+            if docker exec "$POSTGRES_SERVICE" pg_isready -h 127.0.0.1 -U neo -d neo_test; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
       - name: Validate canonical WhatsApp Flow assets
         run: npm run test:flows:local
       - name: Run migrations and the full test suite

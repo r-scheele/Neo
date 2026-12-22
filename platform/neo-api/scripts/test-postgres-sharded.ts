@@ -61,7 +61,7 @@ export default async function* report(suite: AsyncIterable<TestEvent>) {
 export async function runWorker(files: string[], env: NodeJS.ProcessEnv, label: string, signal?: AbortSignal) {
   if (!files.length) throw new Error(`${label} has no assigned test files`);
   const child = spawn(process.execPath, [
-    "--test", "--test-concurrency=1", "--import", "tsx",
+    "--test", "--test-concurrency=1", "--import", import.meta.resolve("tsx"),
     "--test-reporter=spec", "--test-reporter-destination=stdout",
     `--test-reporter=${reporter}`, "--test-reporter-destination=stderr",
     ...files.map((file) => resolve(file)),
@@ -122,36 +122,67 @@ async function main() {
   adminUrl.pathname = "/postgres";
   const admin = new pg.Client({ connectionString: adminUrl.href });
   const stop = new AbortController();
-  process.once("SIGINT", () => stop.abort());
-  process.once("SIGTERM", () => stop.abort());
+  const interrupt = () => stop.abort();
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  admin.on("error", (error) => stop.abort(error));
+  const created: string[] = [];
   const start = performance.now();
   try {
     await admin.connect();
-    const results = await Promise.allSettled(partition(files, workers).map(async (shard, index) => {
+    const shards = partition(files, workers);
+    if (shards.length > 1) {
+      const { rows: [settings] } = await admin.query("SHOW max_locks_per_transaction");
+      const minimum = 256 * shards.length;
+      if (Number(settings.max_locks_per_transaction) < minimum) {
+        throw new Error(`Set PostgreSQL max_locks_per_transaction to at least ${minimum} for ${shards.length} workers, then restart PostgreSQL`);
+      }
+    }
+
+    const results = await Promise.allSettled(shards.map(async (shard, index) => {
       const label = `pg ${index + 1}`;
       const name = `neo_test_shard_${randomUUID().replaceAll("-", "")}`;
+      stop.signal.throwIfAborted();
       await admin.query(`CREATE DATABASE "${name}"`);
-      try {
-        const url = new URL(base);
-        url.pathname = `/${name}`;
-        const env = {
-          ...process.env,
-          NEO_TEST_POSTGRES_URL: url.href,
-          POSTGRES_DATABASE_URL: url.href,
-          DATABASE_URL: url.href,
-        };
-        console.log(`[${label}] ${shard.length} files on ${name}`);
-        await runPostgresMigrations(url.href);
-        return await runWorker(shard, env, label, stop.signal);
-      } finally {
-        await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
-      }
+      created.push(name);
+      stop.signal.throwIfAborted();
+      const url = new URL(base);
+      url.pathname = `/${name}`;
+      const env = {
+        ...process.env,
+        NEO_TEST_POSTGRES_URL: url.href,
+        POSTGRES_DATABASE_URL: url.href,
+        DATABASE_URL: url.href,
+      };
+      console.log(`[${label}] ${shard.length} files on ${name}`);
+      await runPostgresMigrations(url.href);
+      return runWorker(shard, env, label, stop.signal);
     }));
+    stop.signal.throwIfAborted();
     const failures = results.filter((result) => result.status === "rejected");
     if (failures.length) throw new AggregateError(failures.map((result) => result.reason), "PostgreSQL test shards failed");
     console.log(`PostgreSQL suite: ${results.reduce((total, result) => total + (result.status === "fulfilled" ? result.value : 0), 0)} tests in ${files.length} files, ${results.length} workers, ${((performance.now() - start) / 1000).toFixed(2)}s`);
   } finally {
-    await admin.end();
+    try {
+      await admin.end();
+      if (created.length) {
+        // Use a fresh connection so a lost admin session cannot strand the worker databases.
+        const cleanup = new pg.Client({ connectionString: adminUrl.href });
+        cleanup.on("error", (error) => console.error("PostgreSQL cleanup connection failed", error));
+        try {
+          await cleanup.connect();
+          const drops = await Promise.allSettled(created.map((name) => cleanup.query(`DROP DATABASE "${name}" WITH (FORCE)`)));
+          const failures = drops.filter((result) => result.status === "rejected");
+          if (failures.length) throw new AggregateError(failures.map((result) => result.reason), "PostgreSQL shard cleanup failed");
+        } finally {
+          await cleanup.end();
+        }
+      }
+    } finally {
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", interrupt);
+      stop.signal.throwIfAborted();
+    }
   }
 }
 
