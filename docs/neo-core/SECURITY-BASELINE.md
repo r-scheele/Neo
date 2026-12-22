@@ -57,20 +57,17 @@ including work that settles without a provider handoff.
 
 The new review, definition, document download and upload buckets use a keyed
 digest of the verified session user ID when a session applies. Requests without
-a verified session use separate address buckets. Registration and provider
-callbacks also use address buckets. IPv6 addresses share a bucket within each
+a verified session use separate address buckets. Registration and rejected callback signatures use address buckets. Verified
+callback requests bypass address limits. IPv6 addresses share a bucket within each
 `/64` prefix. IPv4-mapped IPv6 uses the plain IPv4 bucket. Path and query values
 do not affect the key.
 
-Neo Core uses the socket peer address by default. Behind Coolify this groups
-anonymous traffic arriving through the same proxy into one address bucket per
-surface and method. Signed-in organisers keep their own buckets. Set
-`TRUSTED_PROXY_HOPS` to the exact number of trusted proxies only when every
-request reaches Neo through that fixed chain and those proxies supply the
-forwarding addresses. For example, with one trusted proxy, Neo uses the last
-address in `X-Forwarded-For`. Missing, short or malformed trusted entries fall
-back to the socket address. Keep the setting off if clients can reach Neo directly
-or via a shorter path. Homes and Commerce keep their existing rate-limit keys.
+Set `TRUSTED_PROXY_CIDRS` for the Coolify forwarding proxies before relying on
+per-address limits. Neo starts with the socket peer and walks the forwarded chain
+from the right while each hop matches a configured range. With no setting Neo
+trusts only loopback and warns that anonymous traffic can share a proxy bucket.
+Existing Neo Core-only `TRUSTED_PROXY_HOPS` continues for private proxy peers
+when CIDRs are unset.
 
 Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
 

@@ -93,8 +93,8 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
       FOR EACH ROW EXECUTE FUNCTION reject_baseline_rate_limit();
     `);
     const failed = await request(routes[0]!.path(marker), "POST");
-    assert.equal(failed.status, 500);
-    assert.deepEqual(await failed.json(), { ok: false, error: "Request failed." });
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await failed.json(), { ok: false, error: "Request limit could not be checked. Please retry." });
     assert.equal(events.length, routes.length * 2 + 5);
     for (const event of events) {
       assert.equal(event.event, "neo_core.operation");
@@ -119,7 +119,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
 
 test("anonymous traffic and a signed-in organiser each have separate limits from other organisers", async () => {
   const db = openTestDatabase();
-  const server = publicProgrammePaymentServer(db, { AUTH_SESSION_SECRET: sessionSecret });
+  const server = publicProgrammePaymentServer(db, { AUTH_SESSION_SECRET: sessionSecret, TRUSTED_PROXY_CIDRS: "10.24.0.0/24" });
   try {
     await runMigrations(db);
     const first = await organiser(db, "Riverside Academy", "+2348014700201");
@@ -182,9 +182,8 @@ test("configured proxy hops select the client address for Neo Core only", async 
     const sharedKeys = await db.query<{ bucket_key: string }>(
       "SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE 'auth:%' ORDER BY bucket_key",
     );
-    assert.deepEqual(sharedKeys.map((bucket) => bucket.bucket_key), [
-      "auth:127.0.0.1:POST:/api/homes/auth/challenge", "auth:127.0.0.1:POST:/seller/claim",
-    ]);
+    assert.equal(sharedKeys.length, 2);
+    assert.ok(sharedKeys.every(({ bucket_key }) => /^auth:[a-f0-9]{64}:POST:\/(?:api\/homes\/auth\/challenge|seller\/claim)$/.test(bucket_key)));
   } finally {
     await close(server);
     await db.close();

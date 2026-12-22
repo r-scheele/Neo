@@ -310,7 +310,7 @@ test("canonical auth rejects cross-origin forms, survives lookup failure and bou
     const value = Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;
   } });
-  const server = createAppServer({ db: faulty, env: testEnv });
+  const server = createAppServer({ db: faulty, env: { ...testEnv, TRUSTED_PROXY_CIDRS: "10.0.1.0/24" } });
   const base = await listen(server);
   try {
     const challenge = (await postJson(`${base}/api/homes/auth/challenge`, { phone: PHONE_A })).body as { challengeId: string; verificationCodePreview: string };
