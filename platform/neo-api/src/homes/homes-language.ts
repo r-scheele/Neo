@@ -90,7 +90,7 @@ function extractHomesDemandCriteria(
   return {
     criteria: result,
     ...(budgetNeedsClarification ? { budgetNeedsClarification: true } : {}),
-    ...(clarify ? { moveDateNeedsClarification: true } : {}),
+    ...(clarify ? { moveDateNeedsClarification: clarify } : {}),
     ...(ambiguousRentBudget ? { ambiguousRentBudget } : {}),
     ...(directArea && proximity ? { proximityReference: proximity[1].trim() } : {}),
   };
