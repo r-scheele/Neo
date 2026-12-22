@@ -672,6 +672,12 @@ test("a real inbound reply survives rejected or locked conversation telemetry", 
         assert.equal(deliveries.length, count);
       };
       await waitFor(await send("r3-conversation-rejected", "+2348012340571"), 1);
+      const deadline = performance.now() + 6_000;
+      while (!(await queueOperationsHealth(db, "test", new Date().toISOString())).dropped) {
+        assert.ok(performance.now() < deadline, "expected durable drops");
+        await delay(25);
+      }
+      assert.ok(logs.some((event) => event.event === "queue.telemetry_dropped" && event.level === "warn"));
       await db.execute("DROP TRIGGER r3_reject_conversation ON platform_lifecycle_events");
       const locker = await lockPool.connect();
       try {
@@ -682,13 +688,6 @@ test("a real inbound reply survives rejected or locked conversation telemetry", 
         await locker.query("ROLLBACK");
         locker.release();
       }
-
-      const deadline = performance.now() + 6_000;
-      while (!(await queueOperationsHealth(db, "test", new Date().toISOString())).dropped) {
-        assert.ok(performance.now() < deadline, "expected durable drops");
-        await delay(25);
-      }
-      assert.ok(logs.some((event) => event.event === "queue.telemetry_dropped" && event.level === "warn"));
     } finally {
       await close(server);
       await lockPool.end();
