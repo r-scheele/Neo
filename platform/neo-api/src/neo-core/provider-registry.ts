@@ -1,11 +1,11 @@
 import { adminSessionContext } from "../commerce/admin-auth";
-import { auditLogsForEntity, insertAuditLogAsync } from "../shared/audit";
+import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import type { AppEnv } from "../shared/env";
 import { canonicalJsonString } from "./application-definition";
 import {
   providerManifestDigest, ProviderManifestError, redactProviderManifest, validateProviderManifest,
-  type ProviderCapabilityRef, type ProviderManifest,
+  type ProviderCapabilityRef, type ProviderManifest, type ProviderManifestRules,
 } from "./provider-manifest";
 import { providerRegistryRules } from "./provider-registry-rules";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
@@ -21,9 +21,18 @@ type Target = {
 };
 type Revision = {
   id: string; target_id: string; revision: number; source: Source;
-  manifest: ProviderManifest; published_at: string;
+  manifest: ProviderManifest; published_at: string; reason: Reason; changed_fields: string[]; previous_revision_id: string | null;
 };
 const entityType = "neo_provider_target";
+const revisionEntityType = "neo_provider_revision";
+const STEP_UP_WINDOW_MS = 15 * 60 * 1000;
+
+function requirePublicationStepUp(stepUpAt: string) {
+  const age = Date.now() - Date.parse(stepUpAt);
+  if (!Number.isFinite(age) || age < 0 || age > STEP_UP_WINDOW_MS) {
+    throw new ProviderRegistryError("forbidden", "Step up again before publishing a provider revision.");
+  }
+}
 
 export class ProviderRegistryError extends Error {
   constructor(readonly code: "forbidden" | "not_found" | "conflict", message: string) { super(message); }
@@ -61,6 +70,7 @@ function revisionView(row: Revision) {
   return {
     revisionId: row.id, targetId: row.target_id, revision: row.revision,
     source: row.source, digest: providerManifestDigest(manifest), manifest, publishedAt: row.published_at,
+    reason: row.reason, changedFields: row.changed_fields, previousRevisionId: row.previous_revision_id,
   };
 }
 
@@ -81,6 +91,17 @@ function stale(): never {
 function changedFields(before: ProviderManifest | null, after: ProviderManifest) {
   return (Object.keys(after) as Array<keyof ProviderManifest>).filter((key) =>
     !before || canonicalJsonString(before[key]) !== canonicalJsonString(after[key])).sort();
+}
+
+function originChanges(before: ProviderManifest | undefined, after: ProviderManifest | null) {
+  if (!after) return [];
+  const previous = new Map(before?.endpoints.map(({ key, origin }) => [key, origin]));
+  const proposed = new Map(after.endpoints.map(({ key, origin }) => [key, origin]));
+  return [...new Set([...previous.keys(), ...proposed.keys()])].sort().flatMap((key) => {
+    const from = previous.get(key) ?? null;
+    const to = proposed.get(key) ?? null;
+    return from === to ? [] : [{ key, from, to }];
+  });
 }
 
 export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rules = providerRegistryRules) {
@@ -118,12 +139,9 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
       return await db.transaction(async (tx) => {
         const actor = await requireOperator(tx, operator, true);
         await tx.execute("INSERT INTO neo_provider_definitions (provider_key) VALUES ($1) ON CONFLICT DO NOTHING", [manifest.providerKey]);
-        const provider = await tx.queryOne<{ id: string; adapter_kind: string | null }>(
-          "SELECT id, adapter_kind FROM neo_provider_definitions WHERE provider_key = $1 FOR UPDATE", [manifest.providerKey]);
+        const provider = await tx.queryOne<{ id: string }>(
+          "SELECT id FROM neo_provider_definitions WHERE provider_key = $1", [manifest.providerKey]);
         if (!provider) throw new Error("Provider identity insert failed.");
-        if (provider.adapter_kind && provider.adapter_kind !== manifest.adapter.kind) {
-          throw new ProviderManifestError("manifest.adapter.kind", "Adapter kind is fixed for this provider identity.");
-        }
         await tx.execute(`INSERT INTO neo_provider_targets (provider_id, target_key, environment)
           VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [provider.id, manifest.targetKey, environment]);
         const target = requireTarget(await tx.queryOne<Target>(`SELECT * FROM neo_provider_targets
@@ -133,7 +151,6 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
           (!manifest.auth.credentialRef && previous.digest === publicDigest))) return previous;
         if (target.generation !== input.expectedGeneration) stale();
         if (target.draft_digest === digest) return previous;
-        if (!provider.adapter_kind) await tx.execute("UPDATE neo_provider_definitions SET adapter_kind = $2 WHERE id = $1", [provider.id, manifest.adapter.kind]);
         const saved = requireTarget(await tx.queryOne<Target>(`UPDATE neo_provider_targets
           SET generation = generation + 1, draft_manifest = $2, draft_digest = $3, draft_source = $4
           WHERE id = $1 RETURNING *`, [target.id, canonicalJsonString(manifest), digest, input.source]));
@@ -147,7 +164,8 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
     },
 
     async publish(operator: Operator, input: { targetId: string; expectedGeneration: number; expectedDigest: string; reason: Reason }) {
-      await requireOperator(db, operator);
+      const session = await requireOperator(db, operator);
+      requirePublicationStepUp(session.session.stepUpAt);
       const reason = reasonCode(input.reason);
       const draft = await getDraft(db, input.targetId, environment);
       if (draft.generation !== input.expectedGeneration || draftView(draft).digest !== input.expectedDigest) stale();
@@ -155,20 +173,22 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
       const digest = providerManifestDigest(manifest);
       return await db.transaction(async (tx) => {
         const actor = await requireOperator(tx, operator, true);
+        requirePublicationStepUp(actor.session.stepUpAt);
         const current = await getDraft(tx, input.targetId, environment, true);
         if (current.generation !== draft.generation || current.draft_digest !== digest) stale();
         const latest = await tx.queryOne<Revision & { digest: string }>(
           "SELECT * FROM neo_provider_revisions WHERE target_id = $1 ORDER BY revision DESC LIMIT 1", [current.id]);
         if (latest?.digest === digest) throw new ProviderRegistryError("conflict", "This draft is already published.");
         const row = await tx.queryOne<Revision>(`INSERT INTO neo_provider_revisions
-          (target_id, revision, source, schema_version, digest, manifest) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-        [current.id, (latest?.revision ?? 0) + 1, current.draft_source, manifest.schemaVersion, digest, canonicalJsonString(manifest)]);
+          (target_id, revision, source, schema_version, digest, manifest, reason, changed_fields, previous_revision_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+        [current.id, (latest?.revision ?? 0) + 1, current.draft_source, manifest.schemaVersion, digest,
+          canonicalJsonString(manifest), reason, JSON.stringify(changedFields(latest?.manifest ?? null, manifest)), latest?.id ?? null]);
         if (!row) throw new Error("Provider revision insert failed.");
         await tx.execute("UPDATE neo_provider_targets SET generation = generation + 1 WHERE id = $1", [current.id]);
         await insertAuditLogAsync(tx, {
-          actor: { actorType: "admin", actorId: actor.user.id }, action: "provider_registry.published", entityType, entityId: current.id,
-          before: latest ? { revision: latest.revision, digest: revisionView(latest).digest } : null,
-          after: { revision: row.revision, digest: input.expectedDigest, reason, fields: changedFields(latest?.manifest ?? null, manifest) },
+          actor: { actorType: "admin", actorId: actor.user.id }, action: "provider_registry.published",
+          entityType: revisionEntityType, entityId: row.id, before: null, after: null,
         });
         return { ...revisionView(row), generation: current.generation + 1 };
       });
@@ -189,7 +209,13 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
       const target = await getDraft(db, targetId, environment);
       const revisions = await db.query<Revision>(
         "SELECT * FROM neo_provider_revisions WHERE target_id = $1 ORDER BY revision DESC", [targetId]);
-      return { draft: draftView(target), revisions: revisions.map(revisionView), history: await auditLogsForEntity(db, entityType, targetId) };
+      const history = await db.query(`
+        SELECT id, actor_id, action, entity_id, before_snapshot, after_snapshot, created_at FROM audit_logs
+        WHERE (entity_type = $2 AND entity_id = $1)
+          OR (entity_type = $3 AND entity_id IN (SELECT id FROM neo_provider_revisions WHERE target_id = $1))
+        ORDER BY created_at, id`, [targetId, entityType, revisionEntityType]);
+      return { draft: draftView(target), originChanges: originChanges(revisions[0]?.manifest, target.draft_manifest),
+        revisions: revisions.map(revisionView), history };
     },
   };
 }
@@ -197,7 +223,9 @@ export function createProviderRegistry(db: AppDatabase, environment: AppEnv, rul
 // Publication discovers configuration candidates. #501 checks activation and eligibility before dispatch.
 export async function discoverPublishedProviderCandidates(db: AppDatabase, input: {
   environment: AppEnv; region: string; currency: string; capability: ProviderCapabilityRef;
-}) {
+}, rules: ProviderManifestRules = providerRegistryRules) {
+  const policyVersion = rules.resolveCapability?.(input.capability)?.policyVersion;
+  if (!policyVersion) return [];
   const rows = await db.query<Revision & { provider_id: string }>(`
     SELECT revision.*, target.provider_id
     FROM neo_provider_targets target
@@ -207,11 +235,11 @@ export async function discoverPublishedProviderCandidates(db: AppDatabase, input
     WHERE target.environment = $1 AND revision.manifest->'regions' ? $2 AND revision.manifest->'currencies' ? $3
       AND revision.manifest->'operations' @> $4::jsonb
     ORDER BY target.id`,
-  [input.environment, input.region, input.currency, JSON.stringify([{ capability: input.capability, enabled: true }])]);
+  [input.environment, input.region, input.currency, JSON.stringify([{ capability: input.capability, policyRef: policyVersion, enabled: true }])]);
   return rows.map((row) => ({
     ...revisionView(row), providerId: row.provider_id,
-    operations: row.manifest.operations.filter(({ capability, enabled }) =>
-      enabled && capability.name === input.capability.name && capability.version === input.capability.version),
+    operations: row.manifest.operations.filter(({ capability, policyRef, enabled }) =>
+      enabled && policyRef === policyVersion && capability.id === input.capability.id && capability.version === input.capability.version),
   }));
 }
 
@@ -231,8 +259,7 @@ export async function resolveProviderTargetForConnection(db: AppDatabase, input:
     SELECT definition.id AS "providerId", target.id AS "targetId"
     FROM neo_external_connections connection
     JOIN neo_workspaces workspace ON workspace.id = connection.workspace_id
-    JOIN neo_provider_definitions definition ON definition.provider_key = connection.provider
-    JOIN neo_provider_targets target ON target.provider_id = definition.id
-      AND target.target_key = connection.target_ref AND target.environment = workspace.environment
-    WHERE connection.workspace_id = $1 AND connection.id = $2`, [context.workspaceId, input.connectionId]);
+    JOIN neo_provider_targets target ON target.id = connection.registry_target_id AND target.environment = workspace.environment
+    JOIN neo_provider_definitions definition ON definition.id = target.provider_id AND definition.provider_key = connection.provider
+    WHERE connection.workspace_id = $1 AND connection.id = $2 AND connection.status = 'active' AND workspace.status = 'active'`, [context.workspaceId, input.connectionId]);
 }

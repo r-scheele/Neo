@@ -126,7 +126,7 @@ The [registry test](../platform/neo-api/test/provider-registry.test.ts) creates 
 | Sink | Paths scanned | Credential boundary checked by the test |
 | --- | --- | --- |
 | Registry HTTP | `operator JSON responses`, `refusal and failure responses` | Drafts, history, exports and errors redact credentials and credential references. |
-| Registry history | `persisted audit rows` | Audit records store actor, reason and changed field names. |
+| Registry history | `persisted audit rows` | Publication audit records store the actor and revision ID. The revision keeps the reason and changed field names after staff erasure. |
 | Registry discovery and legacy link | `published candidate`, `tenant-scoped connection link` | Discovery returns the redacted manifest. The legacy join returns stable IDs for the authorized workspace. |
 | Registry logs | `observability writer` | Request logs and a database failure are scanned for the same markers. |
 

@@ -8,12 +8,12 @@ export const PROVIDER_MANIFEST_SCHEMA = "neo-provider-manifest-v1";
 const KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 const FIELD = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const VERSION = /^[a-z0-9][a-z0-9._-]*-v[1-9][0-9]*$/;
-const QUALIFIED = /^[a-z0-9][a-z0-9_-]*\.[a-z0-9][a-z0-9_.-]*$/;
+const QUALIFIED = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*$/;
 const ENVIRONMENTS = ["local", "test", "staging", "production"] as const satisfies readonly AppEnv[];
 const CURRENCIES = new Set(Intl.supportedValuesOf("currency"));
 const regionNames = new Intl.DisplayNames("en", { type: "region", fallback: "none" });
 
-export type ProviderCapabilityRef = { name: string; version: VersionedContractId };
+export type ProviderCapabilityRef = { id: `${string}.${string}`; version: VersionedContractId };
 export type ProviderOperation = {
   key: string;
   capability: ProviderCapabilityRef;
@@ -30,7 +30,7 @@ export type ProviderManifest = {
   providerKey: string;
   targetKey: string;
   environment: AppEnv;
-  adapter: { kind: "declarative" } | { kind: "native"; id: string };
+  adapter: { kind: "declarative" | "mcp" } | { kind: "native"; id: string };
   regions: string[];
   currencies: string[];
   auth: { profile: "none" | "bearer" | "oauth2"; scopes: string[]; credentialRef?: string };
@@ -41,7 +41,7 @@ export type ProviderManifest = {
 };
 
 export type ProviderManifestRules = {
-  policyFor: (capability: ProviderCapabilityRef) => string | undefined;
+  resolveCapability?: (reference: ProviderCapabilityRef) => { policyVersion: VersionedContractId } | undefined;
   nativeSupports: (adapterId: string, operationKey: string) => boolean;
   lookup?: ProviderDnsLookup;
 };
@@ -101,9 +101,9 @@ function referenceList(value: unknown, path: string, minimum = 0): string[] {
 }
 
 function readCapability(value: unknown, at: string): ProviderCapabilityRef {
-  const capability = providerObject(value, at, ["name", "version"]);
+  const capability = providerObject(value, at, ["id", "version"]);
   return {
-    name: text(capability.name, `${at}.name`, QUALIFIED),
+    id: text(capability.id, `${at}.id`, QUALIFIED) as ProviderCapabilityRef["id"],
     version: text(capability.version, `${at}.version`, VERSION) as VersionedContractId,
   };
 }
@@ -117,10 +117,10 @@ export function readProviderManifest(value: unknown, rules: ProviderManifestRule
   const targetKey = text(root.targetKey, "manifest.targetKey", KEY);
   const environment = choice(root.environment, "manifest.environment", ENVIRONMENTS);
   const rawAdapter = providerObject(root.adapter, "manifest.adapter", ["kind", "id"]);
-  const kind = choice(rawAdapter.kind, "manifest.adapter.kind", ["declarative", "native"]);
-  let adapter: ProviderManifest["adapter"] = { kind: "declarative" };
-  if (kind === "native") adapter = { kind, id: text(rawAdapter.id, "manifest.adapter.id", VERSION) };
-  else if (Object.hasOwn(rawAdapter, "id")) invalid("manifest.adapter.id", "Only native adapters have a registered identifier.");
+  const kind = choice(rawAdapter.kind, "manifest.adapter.kind", ["declarative", "mcp", "native"]);
+  const adapter: ProviderManifest["adapter"] = kind === "native"
+    ? { kind, id: text(rawAdapter.id, "manifest.adapter.id", VERSION) } : { kind };
+  if (kind !== "native" && Object.hasOwn(rawAdapter, "id")) invalid("manifest.adapter.id", "Only native adapters have a registered identifier.");
 
   const regions = unique(list(root.regions, "manifest.regions", 1, 32, (item, at) => {
     const region = text(item, at, /^[A-Z]{2}$/);
@@ -161,7 +161,7 @@ export function readProviderManifest(value: unknown, rules: ProviderManifestRule
     const key = text(operation.key, `${at}.key`, FIELD);
     if (adapter.kind === "native" && !rules.nativeSupports(adapter.id, key)) invalid(`${at}.key`, "No reviewed native adapter supports this operation.");
     const capability = readCapability(operation.capability, `${at}.capability`);
-    const policy = rules.policyFor(capability);
+    const policy = rules.resolveCapability?.(capability)?.policyVersion;
     if (!policy) invalid(`${at}.capability.version`, "Unknown qualified capability or version.");
     if (operation.policyRef !== policy) invalid(`${at}.policyRef`, "Use the policy owned by this capability.");
     const endpoint = text(operation.endpoint, `${at}.endpoint`, FIELD);

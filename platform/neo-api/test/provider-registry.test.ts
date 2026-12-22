@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { createUser } from "../src/commerce/commerce";
-import { createAppServer } from "../src/entry/dev-server";
+import { webResponseForRequest } from "../src/entry/web";
 import { HOMES_TOOL_REGISTRATION } from "../src/homes/homes-domain";
-import { createNeoExternalConnections } from "../src/neo-core/external-connections";
-import type { ProviderManifest } from "../src/neo-core/provider-manifest";
+import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT } from "../src/neo-core/external-connections";
+import type { ProviderManifest, ProviderManifestRules } from "../src/neo-core/provider-manifest";
 import { providerRegistryRules } from "../src/neo-core/provider-registry-rules";
 import {
   createProviderRegistry, discoverPublishedProviderCandidates, loadPublishedProviderRevision, resolveProviderTargetForConnection,
@@ -18,11 +19,16 @@ import {
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { createObservability } from "../src/shared/observability";
+import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
+import { createUploadStorageFromEnv } from "../src/shared/uploads";
+import type { RuntimeEnv } from "../src/shared/env";
+import { resolveDomainToolAlias, type VersionedContractId } from "../src/shared/platform/domain-tools";
 
-type DraftResponse = { generation: number; digest: string; credentialBound: boolean; manifest: ProviderManifest };
+type DraftResponse = { targetId: string; providerId: string; generation: number; digest: string; credentialBound: boolean; manifest: ProviderManifest };
 type InspectResponse = {
-  revisions: { revision: number }[];
-  history: { action: string; after_snapshot: string }[];
+  revisions: { revision: number; reason: string; changedFields: string[]; previousRevisionId: string | null }[];
+  history: { action: string; actor_id: string; entity_id: string }[];
+  originChanges: { key: string; from: string | null; to: string | null }[];
 };
 type ErrorResponse = { field: string };
 
@@ -41,8 +47,8 @@ const manifest: ProviderManifest = {
   regions: ["NG"], currencies: ["NGN"], auth: { profile: "oauth2", scopes: ["calendar.read"], credentialRef },
   endpoints: [{ key: "api", origin: "https://8.8.8.8" }],
   operations: [{
-    key: "read", capability: { name: "homes.request_listing_location", version: HOMES_TOOL_REGISTRATION.registryVersion },
-    endpoint: "api", scopes: ["calendar.read"], policyRef: "homes.public_homes_entry", enabled: true,
+    key: "read", capability: { id: "homes.request_listing_location", version: "neo-location-v1" },
+    endpoint: "api", scopes: ["calendar.read"], policyRef: "neo-location-policy-v1", enabled: true,
     rename: [{ from: "provider_name", to: "name" }],
   }],
   tariff: "unknown", limits: { requestsPerMinute: 30, timeoutMs: 2000 },
@@ -51,7 +57,34 @@ const manifest: ProviderManifest = {
 test("provider registry authenticates staff, preserves legacy grants, publishes exactly once and exports safely", async () => {
   const db = openTestDatabase();
   const logs: string[] = [];
-  const server = createAppServer({ db, env, observability: createObservability({ write: (line) => logs.push(line) }) });
+  const projectedTools = { ...HOMES_TOOL_REGISTRATION, registryVersion: HOMES_TOOL_REGISTRATION.registryVersion as VersionedContractId };
+  const contract = manifest.operations[0].capability;
+  const directory: ProviderManifestRules = {
+    ...providerRegistryRules,
+    resolveCapability: ({ id, version }) => {
+      if (id !== contract.id || version !== contract.version) return;
+      resolveDomainToolAlias(projectedTools, id, { allowLegacyUnqualified: false });
+      return { policyVersion: "neo-location-policy-v1" };
+    },
+  };
+  const observability = createObservability({ write: (line) => logs.push(line) });
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const startedAt = Date.now();
+    const result = await webResponseForRequest(db, env as RuntimeEnv, request.method, request.url,
+      Buffer.concat(chunks).toString("utf8"), {
+        cookie: request.headers.cookie, contentType: request.headers["content-type"], resolveProviderCapability: directory.resolveCapability,
+      });
+    assert.ok(result);
+    const path = new URL(request.url!, env.APP_URL).pathname;
+    observability.recordHttpRequest({
+      path, requestId: randomUUID(), method: request.method!, status: result.status, durationMs: Date.now() - startedAt,
+    });
+    if (result.operationError) observability.log({ event: "provider.registry.failure", message: result.operationError.message });
+    response.writeHead(result.status, { ...result.headers, "content-type": result.contentType });
+    response.end(result.body);
+  });
   const previousMigrations = await mkdtemp(join(tmpdir(), "neo-registry-500-"));
   let peer: ReturnType<typeof openDatabase> | undefined;
   try {
@@ -68,7 +101,7 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     const credentials = { token: randomBytes(32).toString("hex"), webhookSecret: randomBytes(32).toString("hex") };
     const credentialDigest = createHash("sha256").update(credentials.token).digest("hex");
     const encryptionKey = randomBytes(32);
-    const binding = { provider: manifest.providerKey, targetRef: manifest.targetKey };
+    const binding = { provider: manifest.providerKey, targetRef: "workspace-owned-calendar-account" };
     const externalConnections = createNeoExternalConnections(db, { encryptionKey, fixtures: [
       { ...binding, workspaceId: workspace.id, scopes: ["calendar.read"], credentialDigest, outcome: "awaiting_receipt" },
     ] });
@@ -76,6 +109,14 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       ...binding, scopes: ["calendar.read"], consented: true, credentials,
     });
     const actor = { ...legacyActor, connectionId: connection.id };
+    const queued = await externalConnections.enqueue(legacyActor, {
+      connectionId: connection.id, scope: "calendar.read", subjectId: randomUUID(), idempotencyKey: "legacy-calendar-callback",
+    });
+    await externalConnections.dispatch(legacyActor, { connectionId: connection.id, commandId: queued.id });
+    const rawBody = Buffer.from(JSON.stringify({
+      ...binding, contract: NEO_EXTERNAL_CONTRACT, connectionId: connection.id, commandId: queued.id,
+      generation: connection.generation, eventId: "legacy-synthetic-completion", status: "succeeded",
+    }));
     const legacyRow = await db.queryOne<{ status: string; generation: number; credential_ciphertext: string }>(
       "SELECT status, generation, credential_ciphertext FROM neo_external_connections WHERE id = $1", [connection.id]);
     assert.ok(legacyRow?.credential_ciphertext);
@@ -83,8 +124,13 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     await runMigrations(db);
     assert.match((await db.queryOne<{ server_version: string }>("SHOW server_version"))!.server_version, /^17\./);
 
-    const legacy = await resolveProviderTargetForConnection(db, actor);
-    assert.ok(legacy);
+    const timestamp = String(Date.now());
+    const webhook = { connectionId: connection.id, rawBody, timestamp,
+      signature: createHmac("sha256", Buffer.from(credentials.webhookSecret, "hex")).update(timestamp + ".").update(rawBody).digest("hex"),
+    };
+    assert.equal((await externalConnections.receiveWebhook(webhook)).outcome, "accepted");
+    assert.equal((await externalConnections.receiveWebhook(webhook)).outcome, "duplicate");
+    assert.equal(await resolveProviderTargetForConnection(db, actor), undefined);
     const otherActor = { actorUserId: external.id, workspaceId: foreign.id };
     const foreignLookup = await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: connection.id });
     const missingLookup = await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: randomUUID() });
@@ -93,13 +139,16 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     await assert.rejects(resolveProviderTargetForConnection(db, { ...actor, actorUserId: external.id }));
 
     const staffCookie = async (phone: string, role: "ops_admin" | "super_admin") => {
-      await createUser(db, { phoneNumber: phone, roles: [role] });
+      const user = await createUser(db, { phoneNumber: phone, roles: [role] });
       const challenge = await createAdminAuthChallenge(db, phone);
-      return adminSessionCookie(await verifyAdminAuthChallenge(db, challenge.token), env.AUTH_SESSION_SECRET).split(";")[0];
+      const session = await verifyAdminAuthChallenge(db, challenge.token);
+      return { user, session, cookie: adminSessionCookie(session, env.AUTH_SESSION_SECRET).split(";")[0] };
     };
-    const cookie = await staffCookie("+2348050000003", "super_admin");
-    const competingCookie = await staffCookie("+2348050000004", "super_admin");
-    const opsCookie = await staffCookie("+2348050000005", "ops_admin");
+    const firstAdmin = await staffCookie("+2348050000003", "super_admin");
+    const secondAdmin = await staffCookie("+2348050000004", "super_admin");
+    const { cookie } = firstAdmin;
+    const competingCookie = secondAdmin.cookie;
+    const { cookie: opsCookie } = await staffCookie("+2348050000005", "ops_admin");
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const address = server.address();
@@ -124,7 +173,10 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     await request("", 403, { cookie: null });
     await request("", 403, { cookie: opsCookie });
     const { csrfToken, targets } = await request<{ csrfToken: string; targets: unknown[] }>("", 200);
-    assert.deepEqual(targets, [{ ...legacy, providerKey: manifest.providerKey, targetKey: manifest.targetKey, generation: 0 }]);
+    assert.deepEqual(targets, []);
+    const noDirectory = createProviderRegistry(db, "test");
+    await assert.rejects(noDirectory.validate({ cookie, secret: env.AUTH_SESSION_SECRET }, manifest, "direct"),
+      { field: "manifest.operations.0.capability.version" });
     const select = { environment: "test", region: "NG", currency: "NGN", capability: manifest.operations[0].capability } as const;
     assert.deepEqual(await discoverPublishedProviderCandidates(db, select), []);
 
@@ -145,25 +197,34 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       expectedGeneration: 0, reason: "configuration",
     } })).field, "manifest.auth.credentialRef");
     await request("/draft", 403, { body: { csrfToken: "invalid", source: "import", manifest, expectedGeneration: 0, reason: "configuration" } });
-    assert.equal((await request<InspectResponse>(`/${legacy.targetId}`, 200)).history.length, 0);
+    assert.equal((await request<{ targets: unknown[] }>("", 200)).targets.length, 0);
 
     const save = (candidate: unknown, expectedGeneration: number, source = "direct", status = 200) =>
       request<DraftResponse>("/draft", status, { body: { csrfToken, source, manifest: candidate, expectedGeneration, reason: "configuration" } });
     const imported = await save({ ...manifest, auth: { profile: "oauth2", scopes: ["calendar.read"] } }, 0, "import");
-    const publish = <T = unknown>(draft: DraftResponse, status: number) => request<T>(`/${legacy.targetId}/publish`, status, {
+    const publish = <T = unknown>(draft: DraftResponse, status: number) => request<T>(`/${draft.targetId}/publish`, status, {
       body: { csrfToken, reason: "configuration", expectedGeneration: draft.generation, expectedDigest: draft.digest },
     });
     assert.equal((await publish<ErrorResponse>(imported, 400)).field, "manifest.auth.credentialRef");
     const draft = await save(manifest, imported.generation);
+    const legacy = { targetId: draft.targetId, providerId: draft.providerId };
+    assert.deepEqual((await request<InspectResponse>(`/${legacy.targetId}`, 200)).originChanges,
+      [{ key: "api", from: null, to: "https://8.8.8.8" }]);
     assert.equal(draft.credentialBound, true);
     assert.deepEqual(await discoverPublishedProviderCandidates(db, select), []);
     assert.deepEqual(await save(await request(`/${legacy.targetId}/export`, 200), 0, "import"), draft);
 
     const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
     peer = openDatabase(testPostgresDatabaseUrl(), { schema });
-    const contender = createProviderRegistry(peer, "test");
-    const publisher = createProviderRegistry(db, "test");
+    const contender = createProviderRegistry(peer, "test", directory);
+    const publisher = createProviderRegistry(db, "test", directory);
     const input = { targetId: legacy.targetId, expectedGeneration: draft.generation, expectedDigest: draft.digest, reason: "configuration" } as const;
+    await assert.rejects(noDirectory.publish({ cookie, secret: env.AUTH_SESSION_SECRET }, input),
+      { field: "manifest.operations.0.capability.version" });
+    await db.execute("UPDATE admin_sessions SET step_up_at = $2 WHERE id = $1",
+      [firstAdmin.session.id, new Date(Date.now() - 16 * 60_000).toISOString()]);
+    await publish(draft, 403);
+    await db.execute("UPDATE admin_sessions SET step_up_at = $2 WHERE id = $1", [firstAdmin.session.id, new Date().toISOString()]);
     const race = await Promise.allSettled([
       publisher.publish({ cookie, secret: env.AUTH_SESSION_SECRET }, input),
       contender.publish({ cookie: competingCookie, secret: env.AUTH_SESSION_SECRET }, input),
@@ -175,16 +236,77 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     assert.ok(winner);
     await publish(draft, 409);
     const revisionId = winner.value.revisionId;
+    await assert.rejects(db.execute("UPDATE neo_provider_targets SET environment = 'production' WHERE id = $1", [legacy.targetId]), { code: "55000" });
+    await assert.rejects(db.execute("UPDATE neo_provider_targets SET target_key = 'changed' WHERE id = $1", [legacy.targetId]), { code: "55000" });
+    await assert.rejects(db.execute("UPDATE neo_provider_definitions SET provider_key = 'changed' WHERE id = $1", [legacy.providerId]), { code: "55000" });
+    await assert.rejects(db.execute("DELETE FROM neo_provider_targets WHERE id = $1", [legacy.targetId]), { code: "23503" });
+
+    const foreignBinding = { ...binding, targetRef: "other-workspace-private-account" };
+    const linkedConnections = createNeoExternalConnections(db, { encryptionKey, fixtures: [
+      { ...binding, workspaceId: workspace.id, registryTargetId: legacy.targetId, scopes: ["calendar.read"], credentialDigest, outcome: "awaiting_receipt" },
+      { ...foreignBinding, workspaceId: foreign.id, registryTargetId: legacy.targetId, scopes: ["calendar.read"], credentialDigest, outcome: "awaiting_receipt" },
+    ] });
+    const newWebhookSecret = randomBytes(32).toString("hex");
+    const linked = await linkedConnections.connect(legacyActor, {
+      ...binding, scopes: ["calendar.read"], consented: true, credentials: { ...credentials, webhookSecret: newWebhookSecret },
+      reauthorizeConnectionId: connection.id,
+    });
+    assert.equal(linked.id, connection.id);
+    assert.equal(linked.generation, connection.generation + 1);
+    const foreignConnection = await linkedConnections.connect(otherActor, {
+      ...foreignBinding, scopes: ["calendar.read"], consented: true, credentials,
+    });
+    assert.deepEqual(await resolveProviderTargetForConnection(db, actor), legacy);
+    assert.deepEqual(await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: foreignConnection.id }), legacy);
+    assert.equal(await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: connection.id }), missingLookup);
+    await linkedConnections.revoke(otherActor, foreignConnection.id);
+    assert.equal(await resolveProviderTargetForConnection(db, { ...otherActor, connectionId: foreignConnection.id }), undefined);
+    // Real workspace audit history restricts hard deletion. Exercise the grant cascade with a retention-free fixture.
+    const deletionWorkspaceId = randomUUID();
+    const deletionConnectionId = randomUUID();
+    const deletedAccountKey = "retention-free-private-account";
+    await db.execute(`INSERT INTO neo_workspaces
+      (id, owner_user_id, name, slug, status, country_code, timezone, locale, currency, environment, created_at, updated_at)
+      SELECT $1, owner_user_id, name, $1, status, country_code, timezone, locale, currency, environment, created_at, updated_at
+      FROM neo_workspaces WHERE id = $2`, [deletionWorkspaceId, foreign.id]);
+    await db.execute(`INSERT INTO neo_external_connections
+      (id, workspace_id, provider, target_ref, scopes_json, generation, status, consented_at, updated_at, registry_target_id)
+      SELECT $1, $2, provider, $3, scopes_json, generation, status, consented_at, updated_at, registry_target_id
+      FROM neo_external_connections WHERE id = $4`, [deletionConnectionId, deletionWorkspaceId, deletedAccountKey, foreignConnection.id]);
+    await db.execute("DELETE FROM neo_workspaces WHERE id = $1", [deletionWorkspaceId]);
+    assert.equal(await db.queryOne("SELECT id FROM neo_external_connections WHERE id = $1", [deletionConnectionId]), undefined);
+    assert.equal(await db.queryOne("SELECT id FROM neo_provider_targets WHERE target_key IN ($1, $2, $3)",
+      [binding.targetRef, foreignBinding.targetRef, deletedAccountKey]), undefined);
+    assert.ok(await db.queryOne("SELECT id FROM neo_provider_targets WHERE id = $1", [legacy.targetId]));
+
+    const alternate = await save({
+      ...manifest, providerKey: "synthetic-alternate", auth: { profile: "none", scopes: [] },
+      operations: [{ ...manifest.operations[0], scopes: [] }],
+    }, 0);
+    await publish(alternate, 201);
+    await assert.rejects(db.execute("UPDATE neo_provider_targets SET provider_id = $2 WHERE id = $1", [legacy.targetId, alternate.providerId]),
+      { code: "55000" });
+    assert.deepEqual(await discoverPublishedProviderCandidates(db, select), []);
+    projectedTools.registryVersion = "neo-homes-tools-v999";
+    await request("/validate", 200, { body: { csrfToken, manifest, source: "direct" } });
+    assert.equal((await request<ErrorResponse>("/validate", 400, { body: {
+      csrfToken, source: "direct", manifest: { ...manifest,
+        operations: [{ ...manifest.operations[0], capability: { ...contract, version: projectedTools.registryVersion } }] },
+    } })).field, "manifest.operations.0.capability.version");
+    assert.deepEqual((await discoverPublishedProviderCandidates(db, select, directory)).map(({ providerId }) => providerId).sort(),
+      [legacy.providerId, alternate.providerId].sort());
+
     await assert.rejects(db.execute("UPDATE neo_provider_revisions SET revision = 99 WHERE id = $1", [revisionId]), { code: "55000" });
     await assert.rejects(db.execute("DELETE FROM neo_provider_revisions WHERE id = $1", [revisionId]), { code: "55000" });
     await assert.rejects(db.execute("TRUNCATE neo_provider_revisions"), { code: "55000" });
 
-    const [discovered] = await discoverPublishedProviderCandidates(db, select);
+    const discovered = (await discoverPublishedProviderCandidates(db, select, directory)).find(({ providerId }) => providerId === legacy.providerId);
+    assert.ok(discovered);
     assert.equal(discovered.revisionId, revisionId);
     assert.equal(discovered.providerId, legacy.providerId);
     for (const mismatch of [{ environment: "local" }, { region: "US" }, { currency: "USD" },
       { capability: { ...select.capability, version: "neo-homes-tools-v999" } }] as const) {
-      assert.deepEqual(await discoverPublishedProviderCandidates(db, { ...select, ...mismatch }), []);
+      assert.deepEqual(await discoverPublishedProviderCandidates(db, { ...select, ...mismatch }, directory), []);
     }
     assert.equal(await loadPublishedProviderRevision(db, { revisionId, environment: "local" }), undefined);
     assert.equal((await loadPublishedProviderRevision(db, { revisionId, environment: "test" }))?.manifest.auth.credentialRef, credentialRef);
@@ -198,29 +320,49 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       BEGIN RAISE EXCEPTION 'Synthetic audit write failure'; END;
       $$;
       CREATE TRIGGER fail_synthetic_registry_audit BEFORE INSERT ON audit_logs FOR EACH ROW
-      WHEN (NEW.action = 'provider_registry.published') EXECUTE FUNCTION fail_synthetic_registry_audit();`);
+      WHEN (NEW.action IN ('provider_registry.published', 'provider_registry.draft_saved')) EXECUTE FUNCTION fail_synthetic_registry_audit();`);
+    await save({ ...manifest, providerKey: "synthetic-rollback", auth: { profile: "none", scopes: [] },
+      operations: [{ ...manifest.operations[0], scopes: [] }] }, 0, "direct", 500);
+    assert.equal(await db.queryOne("SELECT id FROM neo_provider_definitions WHERE provider_key = 'synthetic-rollback'"), undefined);
     await publish(secondDraft, 500);
     const rolledBack = await request<InspectResponse>(`/${legacy.targetId}`, 200);
     assert.equal(rolledBack.history.filter(({ action }) => action === "provider_registry.published").length, 1);
     assert.deepEqual(rolledBack.revisions.map(({ revision }) => revision), [1]);
-    assert.equal((await discoverPublishedProviderCandidates(db, select))[0].revisionId, revisionId);
+    assert.equal((await discoverPublishedProviderCandidates(db, select, directory)).find(({ targetId }) => targetId === legacy.targetId)?.revisionId, revisionId);
     await db.execute("DROP TRIGGER fail_synthetic_registry_audit ON audit_logs");
     const second = await publish<{ revision: number }>(secondDraft, 201);
     assert.equal(second.revision, 2);
-    assert.deepEqual(await discoverPublishedProviderCandidates(db, select), []);
+    assert.deepEqual((await discoverPublishedProviderCandidates(db, select, directory)).map(({ providerId }) => providerId), [alternate.providerId]);
     const inspected = await request<InspectResponse>(`/${legacy.targetId}`, 200);
     assert.deepEqual(inspected.revisions.map(({ revision }) => revision), [2, 1]);
     assert.equal(inspected.history.filter(({ action }) => action === "provider_registry.published").length, 2);
-    assert.deepEqual(JSON.parse(inspected.history.at(-1)!.after_snapshot).fields, ["operations"]);
-    assert.deepEqual(await request(`/${legacy.targetId}/export?revision=${revisionId}`, 200), old);
+    assert.deepEqual(inspected.revisions[0].changedFields, ["operations"]);
+    assert.equal(inspected.revisions[0].reason, "configuration");
+    assert.equal(inspected.revisions[0].previousRevisionId, revisionId);
+    const publishedActor = inspected.history.find(({ entity_id }) => entity_id === revisionId)?.actor_id;
+    const erasedAdmin = publishedActor === firstAdmin.user.id ? firstAdmin : secondAdmin;
+    assert.equal(publishedActor, erasedAdmin.user.id);
+    const { request: deletion } = await createPrivacyDeletionRequest(db, {
+      userId: erasedAdmin.user.id, phoneNumber: erasedAdmin.user.phoneNumber,
+    });
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: (erasedAdmin === firstAdmin ? secondAdmin : firstAdmin).user.id },
+      requestId: deletion.id, status: "completed", notes: "Synthetic registry staff erasure.",
+      executionEnabled: true, uploadStorage: createUploadStorageFromEnv({ ...env, PRIVATE_UPLOAD_DIR: previousMigrations } as RuntimeEnv),
+    });
+    assert.equal(completed.status, "completed", JSON.stringify((await privacyFulfilmentTasksForRequest(db, deletion.id))
+      .map(({ category, status, reasonCode }) => ({ category, status, reasonCode }))));
+    const remainingCookie = (erasedAdmin === firstAdmin ? secondAdmin : firstAdmin).cookie;
+    const afterErasure = await request<InspectResponse>(`/${legacy.targetId}`, 200, { cookie: remainingCookie });
+    assert.deepEqual(afterErasure.revisions, inspected.revisions);
+    assert.notEqual(afterErasure.history.find(({ entity_id }) => entity_id === revisionId)?.actor_id, erasedAdmin.user.id);
+    assert.deepEqual(await request(`/${legacy.targetId}/export?revision=${revisionId}`, 200, { cookie: remainingCookie }), old);
     assert.deepEqual(await resolveProviderTargetForConnection(db, actor), legacy);
-    assert.deepEqual(await db.queryOne("SELECT status, generation, credential_ciphertext FROM neo_external_connections WHERE id = $1", [actor.connectionId]),
-      legacyRow);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM neo_provider_definitions"))?.count, 1);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM neo_provider_definitions"))?.count, 2);
     const dnsManifest = { ...manifest, endpoints: [{ key: "api", origin: "https://synthetic.example" }] };
     let addresses = ["8.8.8.8"];
-    const dnsRegistry = createProviderRegistry(db, "test", { ...providerRegistryRules, lookup: async () => addresses });
-    const operator = { cookie, secret: env.AUTH_SESSION_SECRET };
+    const dnsRegistry = createProviderRegistry(db, "test", { ...directory, lookup: async () => addresses });
+    const operator = { cookie: remainingCookie, secret: env.AUTH_SESSION_SECRET };
     const dnsDraft = await dnsRegistry.saveDraft(operator, {
       manifest: dnsManifest, source: "direct", reason: "configuration", expectedGeneration: secondDraft.generation + 1,
     });
@@ -229,9 +371,12 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     await assert.rejects(dnsRegistry.publish(operator, {
       targetId: dnsDraft.targetId, expectedGeneration: dnsDraft.generation, expectedDigest: dnsDraft.digest, reason: "configuration",
     }), { field: "manifest.endpoints.0.origin" });
-    assert.equal((await request<InspectResponse>(`/${legacy.targetId}`, 200)).revisions.length, 2);
+    const changedOrigin = await request<InspectResponse>(`/${legacy.targetId}`, 200, { cookie: remainingCookie });
+    assert.equal(changedOrigin.revisions.length, 2);
+    assert.deepEqual(changedOrigin.originChanges, [{ key: "api", from: "https://8.8.8.8", to: "https://synthetic.example" }]);
 
-    const audit = await db.query("SELECT * FROM audit_logs WHERE entity_type = 'neo_provider_target' AND entity_id = $1", [legacy.targetId]);
+    const audit = await db.query(`SELECT * FROM audit_logs WHERE entity_id = $1
+      OR entity_id IN (SELECT id FROM neo_provider_revisions WHERE target_id = $1)`, [legacy.targetId]);
     assert.equal(audit.filter((row) => row.action === "provider_registry.published").length, 2);
     assert.ok(logs.some((line) => line.includes('"event":"http.request"')));
     const outputs = {
@@ -240,7 +385,7 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       "Registry discovery and legacy link": { "published candidate": discovered, "tenant-scoped connection link": legacy },
       "Registry logs": { "observability writer": logs },
     };
-    const markers = [credentialRef, secret, credentials.token, credentials.webhookSecret,
+    const markers = [credentialRef, secret, credentials.token, credentials.webhookSecret, newWebhookSecret, binding.targetRef, foreignBinding.targetRef,
       credentialDigest, legacyRow.credential_ciphertext, encryptionKey.toString("hex"), encryptionKey.toString("base64"),
       "SELECT synthetic_fixture", "function fixture() {}"];
     for (const [sink, paths] of Object.entries(outputs)) {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validateProviderManifest, type ProviderManifest } from "../src/neo-core/provider-manifest";
 import { providerRegistryRules } from "../src/neo-core/provider-registry-rules";
-import { HOMES_TOOL_REGISTRATION } from "../src/homes/homes-domain";
+
 
 const fixture: ProviderManifest = {
   schemaVersion: "neo-provider-manifest-v1", sourceVersion: "1",
@@ -11,16 +11,23 @@ const fixture: ProviderManifest = {
   auth: { profile: "oauth2", scopes: ["calendar.read"], credentialRef: "operator-secret/test/synthetic-provider/fixture/v1" },
   endpoints: [{ key: "api", origin: "https://synthetic.example" }],
   operations: [{
-    key: "read", capability: { name: "homes.request_listing_location", version: HOMES_TOOL_REGISTRATION.registryVersion },
-    endpoint: "api", scopes: ["calendar.read"], policyRef: "homes.public_homes_entry",
+    key: "read", capability: { id: "homes.request_listing_location", version: "neo-location-v1" },
+    endpoint: "api", scopes: ["calendar.read"], policyRef: "neo-location-policy-v1",
     enabled: true, rename: [{ from: "source", to: "destination" }],
   }],
   tariff: "unknown", limits: { requestsPerMinute: 30, timeoutMs: 2000 },
 };
 
+const contractRules = {
+  ...providerRegistryRules,
+  resolveCapability: ({ id, version }: ProviderManifest["operations"][number]["capability"]) =>
+    id === "homes.request_listing_location" && version === "neo-location-v1"
+      ? { policyVersion: "neo-location-policy-v1" as const } : undefined,
+};
+
 test("manifest rejects unsupported data with field errors before DNS", async () => {
   let lookups = 0;
-  const rules = { ...providerRegistryRules, lookup: async () => { lookups++; return ["8.8.8.8"]; } };
+  const rules = { ...contractRules, lookup: async () => { lookups++; return ["8.8.8.8"]; } };
   const cases: [unknown, string][] = [
     [{ ...fixture, auth: { ...fixture.auth, credentialRef: "synthetic-secret" } }, "manifest.auth.credentialRef"],
     [{ ...fixture, currencies: ["ZZZ"] }, "manifest.currencies.0"],
@@ -40,19 +47,20 @@ test("manifest rejects unsupported data with field errors before DNS", async () 
   assert.equal(lookups, 0);
   await assert.rejects(validateProviderManifest(fixture, rules, { environment: "production" }), { field: "manifest.environment" });
   assert.equal(lookups, 0);
+  await assert.rejects(validateProviderManifest(fixture, providerRegistryRules), { field: "manifest.operations.0.capability.version" });
   assert.deepEqual(await validateProviderManifest(fixture, rules), fixture);
   assert.equal(lookups, 1);
 });
 
 test("manifest requires every resolved address to be public and fails closed on DNS error", async () => {
   for (const results of [[], ["8.8.8.8", "192.168.1.1"], ["2606:4700:4700::1111", "fc00::1"], ["8.8.8.8", "168.63.129.16"]]) {
-    await assert.rejects(validateProviderManifest(fixture, { ...providerRegistryRules, lookup: async () => results }),
+    await assert.rejects(validateProviderManifest(fixture, { ...contractRules, lookup: async () => results }),
       { field: "manifest.endpoints.0.origin" });
   }
   await assert.rejects(validateProviderManifest(fixture, {
-    ...providerRegistryRules, lookup: async () => { throw new Error("synthetic lookup failure"); },
+    ...contractRules, lookup: async () => { throw new Error("synthetic lookup failure"); },
   }), { field: "manifest.endpoints.0.origin" });
   await validateProviderManifest(fixture, {
-    ...providerRegistryRules, lookup: async () => ["8.8.8.8", "2606:4700:4700::1111"],
+    ...contractRules, lookup: async () => ["8.8.8.8", "2606:4700:4700::1111"],
   });
 });

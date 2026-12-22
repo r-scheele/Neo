@@ -92,7 +92,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_provider_definitions", category: "workspace_metadata",
     privacySensitiveFields: [],
-    nonSensitiveFields: ["id", "provider_key", "adapter_kind"],
+    nonSensitiveFields: ["id", "provider_key"],
     retention: { kind: "while_active", note: "Platform catalogue identifiers are retained for historical provider bindings." },
     deletion: { method: "operator_managed", note: "No participant records. Retain identifiers while referenced by a target." },
     legalHold: "not_applicable",
@@ -108,7 +108,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_provider_revisions", category: "workspace_metadata",
     privacySensitiveFields: ["manifest"],
-    nonSensitiveFields: ["id", "target_id", "revision", "source", "schema_version", "digest", "published_at"],
+    nonSensitiveFields: ["id", "target_id", "revision", "source", "schema_version", "digest", "reason", "changed_fields", "previous_revision_id", "published_at"],
     retention: { kind: "while_active", note: "Retain immutable releases for compatibility and reconciliation." },
     deletion: { method: "immutable_audit_minimize", note: "No participant records. Erasure of publication actor identifiers uses the existing platform audit log." },
     legalHold: "not_applicable",
@@ -176,7 +176,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     table: "neo_external_connections", category: "workspace_metadata",
     privacySensitiveFields: ["target_ref", "credential_ciphertext"],
     retention: { kind: "while_active", note: "Connection history stays with its workspace. Revocation and failed authentication clear the encrypted credentials." },
-    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes the connection and its binding." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes the connection, its account key and the registry link. Shared registry targets contain no workspace account key." },
     legalHold: "not_applicable",
   },
   {

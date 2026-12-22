@@ -1,9 +1,10 @@
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
-import { ProviderManifestError, providerObject } from "../neo-core/provider-manifest";
+import { ProviderManifestError, providerObject, type ProviderManifestRules } from "../neo-core/provider-manifest";
 import {
   createProviderRegistry, PROVIDER_CHANGE_REASONS, PROVIDER_MANIFEST_SOURCES, ProviderRegistryError,
 } from "../neo-core/provider-registry";
+import { providerRegistryRules } from "../neo-core/provider-registry-rules";
 import type { WebResponse } from "./web";
 
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -35,8 +36,9 @@ export async function neoProviderRegistryResponse(db: AppDatabase, env: RuntimeE
   cookie?: string;
   csrfToken: (sessionId: string) => string;
   validCsrf: (token: string, sessionId: string) => boolean;
+  resolveCapability?: ProviderManifestRules["resolveCapability"];
 }): Promise<WebResponse> {
-  const registry = createProviderRegistry(db, env.APP_ENV);
+  const registry = createProviderRegistry(db, env.APP_ENV, { ...providerRegistryRules, resolveCapability: input.resolveCapability });
   const operator = { cookie: input.cookie, secret: env.AUTH_SESSION_SECRET };
   const [targetOrAction, action] = input.parts;
   try {
