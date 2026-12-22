@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
+import { createNeoServiceBilling } from "../src/neo-core/service-billing-periods";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import {
@@ -101,6 +102,30 @@ test("local privacy handlers converge idempotently and prove every postcondition
       ) VALUES ($1, $2, 'Home', 'Privacy Buyer', $3, '1 Private Street', 'Lagos', 'Lagos', 'Nigeria', 'Blue gate', 6.45, 3.39, $4, $5)`,
       ["privacy-address-local-complete", buyer.id, buyer.phoneNumber, "2026-07-28T00:00:00.000Z", "2026-07-28T00:00:00.000Z"],
     );
+    const owner = { kind: "person", userId: buyer.id } as const;
+    const billingNow = () => new Date("2026-07-28T00:00:00.000Z");
+    const binding = { environment: "test", provider: "synthetic", account: "mock", recipient: "mock" } as const;
+    const billing = createNeoServiceBilling(db, { clock: billingNow });
+    const terms = { audience: "person", duration: { unit: "day", count: 7 }, timeZone: "Africa/Lagos",
+      capabilities: ["monitor"], renewal: "none", refundPolicy: "synthetic", checkoutHours: 24 };
+    for (const [id, amount, kind] of [["erasure-trial", 0, "trial"], ["erasure-prepaid", 123, "prepaid"]] as const) {
+      await db.execute(
+        `INSERT INTO neo_billing_plan_versions (id,plan_key,version,display_name,limits,amount_minor_units,currency,lifecycle_terms)
+         VALUES ($1,$1,1,'Synthetic privacy fixture','{}',$2,'NGN',$3)`, [id, amount, JSON.stringify({ ...terms, kind })],
+      );
+    }
+    const trial = await billing.confirm(owner, await billing.preview(owner, "trial", { kind: "trial", planId: "erasure-trial" }));
+    const pending = await billing.confirm(owner, await billing.preview(owner, "purchase", { kind: "buy", planId: "erasure-prepaid" }));
+    const personalId = (await db.queryOne<{ personal_owner_id: string }>(
+      "SELECT personal_owner_id FROM neo_billing_invoices WHERE id = $1", [pending.invoiceId],
+    ))!.personal_owner_id;
+    const verifier = createNeoServiceBilling(db, {
+      clock: billingNow, paymentBinding: binding,
+      lookupVerifiedPayment: async () => ({
+        ...binding, invoiceId: pending.invoiceId!, workspaceId: null, personalOwnerId: personalId,
+        chargeId: "mock-erasure-charge", amountMinorUnits: 123, currency: "NGN", collectedAt: billingNow().toISOString(),
+      }),
+    });
     const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
     const admin = await createAdmin(db, "2");
     const storage = memoryStorage();
@@ -136,6 +161,10 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.ok((await db.queryOne(
       "SELECT personal_billing_erased_at FROM users WHERE id = $1", [buyer.id],
     ))?.personal_billing_erased_at);
+    assert.equal((await db.queryOne("SELECT user_id FROM neo_billing_personal_owners WHERE id = $1", [personalId]))?.user_id, null);
+    assert.ok((await db.queryOne("SELECT cancelled_at FROM neo_billing_service_periods WHERE id = $1", [trial.periodId]))?.cancelled_at);
+    assert.ok((await db.queryOne("SELECT revoked_at FROM neo_billing_service_periods WHERE id = $1", [pending.periodId]))?.revoked_at);
+    assert.deepEqual(await verifier.applyVerifiedServicePeriod("mock-in-flight"), { outcome: "reconcile", reason: "fenced" });
     assert.equal(anonymised.email, null);
     assert.equal(anonymised.name, null);
     assert.equal(anonymised.defaultLocation, undefined);

@@ -1,5 +1,3 @@
-ALTER TABLE users ADD COLUMN personal_billing_erased_at TIMESTAMPTZ;
-
 ALTER TABLE neo_billing_plan_versions ADD COLUMN lifecycle_terms JSONB;
 ALTER TABLE neo_billing_plan_versions ADD CHECK (
   lifecycle_terms IS NULL OR (
@@ -49,7 +47,8 @@ ALTER TABLE neo_billing_subscription_events
 ALTER TABLE neo_billing_subscription_events DROP CONSTRAINT neo_billing_subscription_events_kind_check;
 ALTER TABLE neo_billing_subscription_events ADD CHECK (kind IN (
   'start_trial', 'activate', 'change_plan', 'cancel', 'resume', 'overdue', 'renew',
-  'reviewed_change', 'period_activated', 'payment_review', 'renewal_reminder', 'renewal_failed', 'period_expired', 'personal_erasure'
+  'reviewed_change', 'period_activated', 'payment_review', 'payment_review_resolved', 'paid_period_stopped',
+  'renewal_reminder', 'renewal_reminder_dispatch', 'renewal_failed', 'period_expired', 'personal_erasure'
 ));
 
 CREATE TABLE neo_billing_service_periods (
@@ -102,7 +101,7 @@ ALTER TABLE neo_billing_invoices
   ALTER COLUMN period_ends_at DROP NOT NULL,
   ADD COLUMN personal_owner_id TEXT REFERENCES neo_billing_personal_owners(id) ON DELETE RESTRICT,
   ADD COLUMN service_period_id TEXT,
-  ADD COLUMN start_rule TEXT CHECK (start_rule IN ('activation', 'renewal', 'dated')),
+  ADD COLUMN start_rule TEXT CHECK (start_rule IN ('activation', 'renewal')),
   ADD COLUMN valid_until TIMESTAMPTZ,
   ADD CHECK (num_nonnulls(workspace_id, personal_owner_id) = 1),
   ADD CHECK (
@@ -110,7 +109,7 @@ ALTER TABLE neo_billing_invoices
        AND period_starts_at IS NOT NULL AND period_ends_at IS NOT NULL)
     OR (service_period_id IS NOT NULL AND start_rule IS NOT NULL AND valid_until IS NOT NULL AND valid_until > created_at
        AND ((start_rule = 'activation' AND period_starts_at IS NULL AND period_ends_at IS NULL)
-         OR (start_rule IN ('renewal', 'dated') AND period_starts_at IS NOT NULL AND period_ends_at IS NOT NULL)))
+         OR (start_rule = 'renewal' AND period_starts_at IS NOT NULL AND period_ends_at IS NOT NULL)))
   ),
   ADD UNIQUE (personal_owner_id, id),
   ADD UNIQUE (service_period_id),
@@ -170,10 +169,32 @@ $$;
 CREATE TRIGGER neo_billing_subscription_projection BEFORE INSERT OR UPDATE ON neo_workspace_subscriptions
 FOR EACH ROW EXECUTE FUNCTION protect_neo_billing_subscription_projection();
 
+CREATE INDEX idx_neo_billing_review_period ON neo_billing_subscription_events ((state->>'periodId'))
+  WHERE kind = 'payment_review' AND state->>'blocksPayment' = 'true';
+CREATE INDEX idx_neo_billing_review_resolution ON neo_billing_subscription_events ((state->>'reviewOperationId'))
+  WHERE kind = 'payment_review_resolved';
+
+CREATE VIEW neo_open_billing_payment_reviews AS
+SELECT e.workspace_id, e.personal_owner_id, e.operation_key, e.state->>'periodId' AS period_id,
+       e.state->>'invoiceId' AS invoice_id
+FROM neo_billing_subscription_events e
+WHERE e.kind = 'payment_review' AND e.state->>'blocksPayment' = 'true'
+  AND NOT EXISTS (
+    SELECT 1 FROM neo_billing_subscription_events r
+    WHERE r.kind = 'payment_review_resolved' AND r.state->>'reviewOperationId' = e.operation_key
+      AND (r.workspace_id, r.personal_owner_id) IS NOT DISTINCT FROM (e.workspace_id, e.personal_owner_id)
+  );
+
 CREATE FUNCTION protect_neo_billing_period_evidence() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF (NEW.id, NEW.workspace_id, NEW.personal_owner_id, NEW.plan_version_id, NEW.predecessor_id, NEW.purpose, NEW.task_ref)
-    IS DISTINCT FROM (OLD.id, OLD.workspace_id, OLD.personal_owner_id, OLD.plan_version_id, OLD.predecessor_id, OLD.purpose, OLD.task_ref)
+  IF (NEW.id, NEW.workspace_id, NEW.personal_owner_id, NEW.plan_version_id, NEW.predecessor_id, NEW.purpose)
+    IS DISTINCT FROM (OLD.id, OLD.workspace_id, OLD.personal_owner_id, OLD.plan_version_id, OLD.predecessor_id, OLD.purpose)
+    OR (NEW.task_ref IS DISTINCT FROM OLD.task_ref AND NOT (
+      NEW.task_ref IS NULL AND NEW.cancelled_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM neo_billing_personal_owners o JOIN users u ON u.id = o.user_id
+        WHERE o.id = OLD.personal_owner_id AND u.personal_billing_erased_at IS NOT NULL
+      )
+    ))
     OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at)
     OR (OLD.cancelled_at IS NOT NULL AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at > OLD.cancelled_at))
     OR (OLD.starts_at IS NOT NULL
@@ -193,3 +214,5 @@ CREATE TRIGGER neo_billing_periods_no_delete BEFORE DELETE ON neo_billing_servic
 FOR EACH ROW EXECUTE FUNCTION reject_neo_billing_event_mutation();
 CREATE TRIGGER neo_billing_periods_no_truncate BEFORE TRUNCATE ON neo_billing_service_periods
 FOR EACH STATEMENT EXECUTE FUNCTION reject_neo_billing_event_mutation();
+
+ALTER TABLE users ADD COLUMN personal_billing_erased_at TIMESTAMPTZ;

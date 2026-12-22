@@ -144,7 +144,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
         return {
           ...projectSubscription(current, now), plan, usage,
           invoice: invoice && {
-            ...projectInvoice(invoice), paid: receipts!.some(({ disposition }) => disposition === "matched"),
+            ...projectInvoice(invoice), paid: current.lifecycle?.accepted_invoice_id === invoice.id || receipts!.some(({ disposition }) => disposition === "matched"),
             receipts: receipts!.slice(0, 100), moreReceipts: receipts!.length > 100,
           },
         };
@@ -254,7 +254,7 @@ export function createNeoWorkspaceBilling(db: AppDatabase, options: { clock?: ()
   return billing;
 }
 
-export async function hasNeoSandboxBilling(db: AppDatabase, workspaceId: string, clock = () => new Date(), requireEffectiveAccess = false): Promise<boolean> {
+export async function hasNeoSandboxBilling(db: AppDatabase, workspaceId: string, clock = () => new Date()): Promise<boolean> {
   const workspace = await db.queryOne(
     "SELECT 1 FROM neo_workspaces WHERE id = $1 AND environment IN ('local', 'test')", [workspaceId],
   );
@@ -263,7 +263,7 @@ export async function hasNeoSandboxBilling(db: AppDatabase, workspaceId: string,
   const subscription = await readSubscription(db, workspaceId, now);
   // This is the routing predicate. Inactive subscriptions must still route through billing and be denied by the meter.
   const access = subscription && projectSubscription(subscription, now);
-  return Boolean(access && (!requireEffectiveAccess || access.active));
+  return Boolean(access);
 }
 
 export function meterNeoSandboxOperation(db: AppDatabase, input: UsageInput, clock = () => new Date()) {

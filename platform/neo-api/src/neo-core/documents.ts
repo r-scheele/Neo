@@ -115,12 +115,13 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
   }>(
     `SELECT i.amount_minor_units AS amount, i.currency, i.period_starts_at AS starts, i.period_ends_at AS ends,
        p.display_name AS plan, p.lifecycle_terms->'duration' AS term, i.start_rule AS rule, i.valid_until AS "validUntil", EXISTS (
-         SELECT 1 FROM neo_billing_subscription_events e WHERE e.workspace_id = i.workspace_id
-           AND e.kind = 'payment_review' AND e.state->>'invoiceId' = i.id
-       ) AS review, EXISTS (
+         SELECT 1 FROM neo_open_billing_payment_reviews r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
+       ) AS review, (EXISTS (
+         SELECT 1 FROM neo_billing_service_periods b WHERE b.workspace_id = i.workspace_id AND b.accepted_invoice_id = i.id
+       ) OR EXISTS (
          SELECT 1 FROM neo_billing_invoice_receipts r WHERE r.workspace_id = i.workspace_id AND r.invoice_id = i.id
            AND r.disposition = 'matched' AND r.amount_minor_units = i.amount_minor_units AND r.currency = i.currency
-       ) AS paid
+       )) AS paid
      FROM neo_billing_invoices i JOIN neo_billing_plan_versions p ON p.id = i.plan_version_id
      WHERE i.workspace_id = $1 AND i.id = $2`,
     [workspaceId, invoiceId],
@@ -134,10 +135,10 @@ async function invoiceLines(db: AppDatabase, workspaceId: string, invoiceId: str
     lines.push(["Service", `Starts when payment is confirmed, lasts ${count} ${unit}${count === 1 ? "" : "s"}`]);
   }
   if (invoice.rule === "renewal") {
-    lines.push(["Renewal after expiry", "After expiry outside grace, a full period starts when payment is confirmed."]);
+    lines.push(["Renewal after expiry", "After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."]);
   }
   if (invoice.validUntil) lines.push(["Payment valid before", new Date(invoice.validUntil).toISOString()]);
-  const status = invoice.review ? "Payment received. Service has not started. We’re reviewing it." : invoice.paid ? "Paid" : "Unpaid";
+  const status = invoice.paid ? "Paid" : invoice.review ? "Payment received. Service has not started. We’re reviewing it." : "Unpaid";
   return [...lines, ["Invoice amount", money(invoice.amount, invoice.currency)], ["Payment status at generation", status]];
 }
 

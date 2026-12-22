@@ -37,7 +37,7 @@ type Period = {
 type Invoice = {
   id: string; workspace_id: string | null; personal_owner_id: string | null;
   service_period_id: string; plan_version_id: string; amount_minor_units: number; currency: string;
-  created_at: Date; valid_until: Date; start_rule: "activation" | "renewal" | "dated";
+  created_at: Date; valid_until: Date; start_rule: "activation" | "renewal";
   period_starts_at: Date | null; period_ends_at: Date | null;
 };
 type Action =
@@ -48,9 +48,13 @@ type Action =
 
 export type VerifiedBillingPayment = {
   invoiceId: string; workspaceId: string | null; personalOwnerId: string | null;
-  environment: "local" | "test"; provider: string; account: string; chargeId: string;
+  environment: "local" | "test"; provider: string; account: string; recipient: string; chargeId: string;
   amountMinorUnits: number; currency: string; collectedAt: string;
 };
+
+type PaymentReviewReason = "owner_mismatch" | "environment_mismatch" | "payment_binding_mismatch"
+  | "amount_mismatch" | "currency_mismatch" | "fenced" | "charge_already_allocated" | "review_open"
+  | "collection_outside_validity" | "period_superseded" | "legacy_period_active";
 
 type ReviewInput = { operationId: string; action: Action; reviewedAt: string };
 type Reviewed = {
@@ -61,6 +65,8 @@ type Reviewed = {
 };
 
 const HOUR = 3_600_000;
+const COLLECTION_CLOCK_TOLERANCE_MS = 5_000;
+const REMINDER_PROVIDER_TIMEOUT_MS = 10_000;
 const OWNER_FILTER = "(workspace_id = $1 OR personal_owner_id = $2)";
 const OPERATION = /^[A-Za-z0-9_-]{1,100}$/;
 export const NEO_BILLING_REMINDER_COMMAND = "neo_billing_prepaid_reminder";
@@ -95,7 +101,7 @@ function params(key: OwnerKey) {
 
 async function activeUser(tx: AppDatabase, userId: string, lock: boolean) {
   const user = await tx.queryOne(
-    `SELECT id FROM users WHERE id = $1 AND identity_state = 'active' AND personal_billing_erased_at IS NULL${lock ? " FOR UPDATE" : ""}`, [userId],
+    `SELECT id FROM users WHERE id = $1 AND identity_state = 'active' AND personal_billing_erased_at IS NULL${lock ? " FOR NO KEY UPDATE" : ""}`, [userId],
   );
   if (!user) throw new BillingPeriodError("unavailable");
 }
@@ -252,12 +258,15 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
   const expires = new Date(reviewedAt.getTime() + 10 * 60_000);
   if (!OPERATION.test(input.operationId) || !(reviewedAt <= now && now < expires)) throw new BillingPeriodError("review_required");
   const action = normalizedAction(input.action);
-  const period = await currentPeriod(tx, key, now) ?? (action.kind === "cancel" && action.when === "now"
-    ? await tx.queryOne<Period>(
-      `SELECT * FROM neo_billing_service_periods WHERE ${OWNER_FILTER} AND starts_at IS NULL AND revoked_at IS NULL
-       ORDER BY recorded_sequence DESC LIMIT 1`, params(key),
-    )
-    : undefined);
+  const current = await currentPeriod(tx, key, now);
+  const currentAccess = current && servicePeriodAccess(current, now);
+  const cancelPending = action.kind === "cancel" && action.when === "now"
+    && (!currentAccess || currentAccess.state === "expired" || currentAccess.state === "cancelled");
+  const pending = cancelPending ? await tx.queryOne<Period>(
+    `SELECT * FROM neo_billing_service_periods WHERE ${OWNER_FILTER} AND starts_at IS NULL AND revoked_at IS NULL
+     ORDER BY recorded_sequence DESC LIMIT 1`, params(key),
+  ) : undefined;
+  const period = pending ?? current;
   const access = period && servicePeriodAccess(period, now);
   const future = await tx.queryOne<Period>(
     `SELECT * FROM neo_billing_service_periods WHERE ${OWNER_FILTER} AND starts_at > $3
@@ -274,10 +283,18 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
   if (action.kind === "buy" && action.taskRef && plan.lifecycle_terms.kind !== "one_off") throw new BillingPeriodError("conflict");
   if (reviewRequired && action.kind !== "trial" && plan.lifecycle_terms.kind === "trial") throw new BillingPeriodError("conflict");
   if (reviewRequired && future) throw new BillingPeriodError("conflict");
-  if (reviewRequired && action.kind !== "downgrade" && await tx.queryOne(
+  const purpose = purchasePurpose(action.kind);
+  const predecessor = purpose === "renewal" || purpose === "upgrade" ? current?.id : null;
+  if (reviewRequired && await tx.queryOne(
+    `SELECT 1 FROM neo_billing_service_periods p JOIN neo_open_billing_payment_reviews r ON r.period_id = p.id
+     WHERE (p.workspace_id = $1 OR p.personal_owner_id = $2) AND p.starts_at IS NULL
+       AND p.purpose = $3 AND p.predecessor_id IS NOT DISTINCT FROM $4`, [...params(key), purpose, predecessor ?? null],
+  )) throw new BillingPeriodError("conflict");
+  if (reviewRequired && await tx.queryOne(
     `SELECT 1 FROM neo_billing_service_periods p JOIN neo_billing_invoices i ON i.service_period_id = p.id
      WHERE (p.workspace_id = $1 OR p.personal_owner_id = $2) AND p.starts_at IS NULL
-       AND p.revoked_at IS NULL AND i.valid_until > $3`, [...params(key), now],
+       AND p.revoked_at IS NULL AND i.valid_until > $3
+       AND NOT ($4 AND p.purpose = 'renewal')`, [...params(key), now, action.kind === "downgrade" || action.kind === "upgrade"],
   )) throw new BillingPeriodError("conflict");
   if (key.workspaceId && !period && await tx.queryOne(
     `SELECT 1 FROM neo_workspace_subscriptions WHERE workspace_id = $1 AND service_period_id IS NULL
@@ -292,19 +309,22 @@ async function prepareReview(tx: AppDatabase, owner: BillingOwner, key: OwnerKey
     || plan.lifecycle_terms.renewal !== "prepaid" || period.purpose === "trial" || plan.lifecycle_terms.kind === "one_off")) {
     throw new BillingPeriodError("conflict");
   }
+  if (action.kind === "pause" && action.when === "period_end" && access?.state === "paused") throw new BillingPeriodError("conflict");
   if (action.kind === "resume" && !period?.paused_at) throw new BillingPeriodError("conflict");
-  const boundary = action.kind === "renew" || action.kind === "downgrade" ? period?.ends_at : null;
+  const renewalCutoff = period?.grace_ends_at ?? period?.ends_at;
+  const boundary = purpose === "renewal" && renewalCutoff && reviewedAt < renewalCutoff ? period?.ends_at : null;
   const effectiveAt = boundary?.toISOString() ?? ("when" in action && action.when === "period_end" ? period!.ends_at!.toISOString()
     : reviewRequired && action.kind !== "trial" ? null : reviewedAt.toISOString());
   const effect = action.kind === "pause" ? "Paid time keeps running while paused."
     : action.kind === "cancel" ? "Stop access on the reviewed date and stop future renewal now."
     : action.kind === "upgrade" ? "Replace the current service when payment is confirmed. Full price; no automatic credit."
-    : boundary ? "Renew from the paid boundary if collected before that boundary or in grace. After expiry outside grace, a full period starts when payment is confirmed."
+    : boundary ? "Renew from the paid boundary if collected before that boundary or in grace. After expiry outside grace, or if the renewed period has already ended, a full period starts when payment is confirmed."
     : action.kind === "resume" ? "Resume the remaining paid time."
     : action.kind === "trial" ? "Start the reviewed trial." : "Starts when payment is confirmed, for the reviewed duration.";
   const latest = await tx.queryOne<{ sequence: string }>(
     `SELECT recorded_sequence::text AS sequence FROM neo_billing_subscription_events WHERE ${OWNER_FILTER}
-     AND kind <> 'renewal_reminder' ORDER BY recorded_sequence DESC LIMIT 1`, params(key),
+     AND kind NOT IN ('renewal_reminder', 'renewal_reminder_dispatch', 'payment_review', 'payment_review_resolved')
+     ORDER BY recorded_sequence DESC LIMIT 1`, params(key),
   );
   const details = {
     operationId: input.operationId, action, reviewedAt: reviewedAt.toISOString(), expiresAt: expires.toISOString(),
@@ -355,10 +375,14 @@ async function renewalCalendar(tx: AppDatabase, previous: Period, terms: PlanTer
   return { anchor, index, ends };
 }
 
+function purchasePurpose(kind: Action["kind"]): Period["purpose"] {
+  if (kind === "renew" || kind === "downgrade") return "renewal";
+  return kind === "upgrade" || kind === "trial" ? kind : "start";
+}
+
 async function createPeriod(tx: AppDatabase, key: OwnerKey, review: Reviewed, plan: Plan, previous: Period | undefined, now: Date) {
   const id = randomUUID();
-  const action = review.action.kind;
-  const purpose = action === "renew" || action === "downgrade" ? "renewal" : action === "upgrade" || action === "trial" ? action : "start";
+  const purpose = purchasePurpose(review.action.kind);
   const predecessor = purpose === "upgrade" || purpose === "renewal" ? previous!.id : null;
   const trial = purpose === "trial";
   const ends = trial ? billingBoundary(now, 1, plan.lifecycle_terms) : null;
@@ -377,7 +401,7 @@ async function createPeriod(tx: AppDatabase, key: OwnerKey, review: Reviewed, pl
     "SELECT 1 FROM neo_billing_service_periods WHERE predecessor_id = $1 AND purpose = 'renewal' AND starts_at IS NOT NULL",
     [predecessor],
   )) throw new BillingPeriodError("conflict");
-  const priorDates = purpose === "renewal" ? previous! : null;
+  const priorDates = purpose === "renewal" && review.effectiveAt ? previous! : null;
   const proposed = priorDates ? (await renewalCalendar(tx, priorDates, plan.lifecycle_terms)).ends : null;
   const invoice = randomUUID();
   await tx.execute(
@@ -394,8 +418,9 @@ async function createPeriod(tx: AppDatabase, key: OwnerKey, review: Reviewed, pl
 
 type ServiceBillingOptions = {
   clock?: () => Date;
-  environment?: "local" | "test";
+  paymentBinding?: Pick<VerifiedBillingPayment, "environment" | "provider" | "account" | "recipient">;
   lookupVerifiedPayment?: (db: AppDatabase, reference: string) => Promise<VerifiedBillingPayment | undefined>;
+  // #496 resolution must only read the task row: its erasure workflow locks tasks before users.
   validateTaskOwner?: (db: AppDatabase, owner: BillingOwner, taskRef: string) => Promise<boolean>;
   lookupFailedRenewal?: (db: AppDatabase, reference: string) => Promise<{ invoiceId: string; attemptId: string } | undefined>;
 };
@@ -410,14 +435,12 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         const now = clock();
         const period = await currentPeriod(tx, key, now);
         const pending = await tx.queryOne<{ id: string; reviewed: boolean; failed: boolean }>(
-          `SELECT p.id, EXISTS (SELECT 1 FROM neo_billing_subscription_events e
-            WHERE e.kind = 'payment_review' AND e.state->>'periodId' = p.id) AS reviewed,
+          `SELECT p.id, EXISTS (SELECT 1 FROM neo_open_billing_payment_reviews r WHERE r.period_id = p.id) AS reviewed,
             EXISTS (SELECT 1 FROM neo_billing_subscription_events e
               WHERE e.kind = 'renewal_failed' AND e.state->>'periodId' = p.id) AS failed
            FROM neo_billing_service_periods p WHERE (p.workspace_id = $1 OR p.personal_owner_id = $2)
              AND p.starts_at IS NULL
-             AND (p.revoked_at IS NULL OR EXISTS (SELECT 1 FROM neo_billing_subscription_events e
-               WHERE e.kind = 'payment_review' AND e.state->>'periodId' = p.id))
+             AND (p.revoked_at IS NULL OR EXISTS (SELECT 1 FROM neo_open_billing_payment_reviews r WHERE r.period_id = p.id))
            ORDER BY reviewed DESC, p.id LIMIT 1`, params(key),
         );
         const future = await tx.queryOne<{ starts_at: Date }>(
@@ -466,17 +489,21 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
           }
           const date = action.kind === "resume" ? null : "when" in action && action.when === "now" ? now : period!.ends_at;
           const assignment = action.kind === "cancel" ? "cancelled_at = LEAST(cancelled_at, $4)" : "paused_at = $4";
-          await tx.execute(
+          const stopped = await tx.query<Period>(
             `UPDATE neo_billing_service_periods SET ${assignment}
-             WHERE ${OWNER_FILTER} AND (id = $3 OR (starts_at > $5 AND cancelled_at IS NULL))`,
+             WHERE ${OWNER_FILTER} AND (id = $3 OR (starts_at > $5 AND cancelled_at IS NULL)) RETURNING *`,
             [...params(key), period!.id, date, now],
           );
+          if (action.kind === "cancel") {
+            for (const successor of stopped.filter((row) => row.starts_at && row.starts_at > now && row.accepted_invoice_id)) {
+              await event(tx, key, { id: `paid-stop-${successor.id}`, kind: "paid_period_stopped", planId: successor.plan_version_id, now,
+                state: { periodId: successor.id, invoiceId: successor.accepted_invoice_id, chargeId: successor.charge_id,
+                  providerScope: successor.provider_scope, stoppedAt: successor.cancelled_at } });
+            }
+          }
           await revokePending(tx, key, now);
           result = { periodId: period!.id, invoiceId: null };
         } else {
-          if (await tx.queryOne(
-            `SELECT 1 FROM neo_billing_subscription_events WHERE ${OWNER_FILTER} AND kind = 'payment_review' LIMIT 1`, params(key),
-          )) throw new BillingPeriodError("conflict");
           result = await createPeriod(tx, key, review, plan, period, now);
         }
         await event(tx, key, { id: input.operationId, kind: "reviewed_change", planId: plan.id, now,
@@ -496,7 +523,8 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
       return db.transaction(async (tx) => {
         const failure = await options.lookupFailedRenewal?.(tx, reference);
         if (!failure) return false;
-        const invoice = await tx.queryOne<Invoice>("SELECT * FROM neo_billing_invoices WHERE id = $1 AND start_rule = 'renewal'", [failure.invoiceId]);
+        const invoice = await tx.queryOne<Invoice>(`SELECT i.* FROM neo_billing_invoices i JOIN neo_billing_service_periods p ON p.id = i.service_period_id
+           WHERE i.id = $1 AND p.purpose = 'renewal'`, [failure.invoiceId]);
         if (!invoice) return false;
         const key = scope(invoice);
         try {
@@ -518,20 +546,16 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
     async applyVerifiedServicePeriod(reference: string) {
       return db.transaction(async (tx) => {
         const evidence = await options.lookupVerifiedPayment?.(tx, reference);
-        if (!evidence || evidence.environment !== options.environment || !evidence.provider || !evidence.account || !evidence.chargeId) {
-          return { outcome: "refused" } as const;
-        }
+        if (!evidence) return { outcome: "refused", reason: "evidence_unavailable" } as const;
         const invoice = await tx.queryOne<Invoice>("SELECT * FROM neo_billing_invoices WHERE id = $1 AND service_period_id IS NOT NULL", [evidence.invoiceId]);
-        if (!invoice || invoice.workspace_id !== evidence.workspaceId || invoice.personal_owner_id !== evidence.personalOwnerId
-          || invoice.amount_minor_units !== evidence.amountMinorUnits || invoice.currency !== evidence.currency) {
-          return { outcome: "refused" } as const;
-        }
+        // #544 retains the source evidence and disposition when there is no Neo invoice to attach it to.
+        if (!invoice) return { outcome: "reconcile", reason: "invoice_unavailable" } as const;
         const key = scope(invoice);
         const providerScope = JSON.stringify([evidence.environment, evidence.provider, evidence.account]);
         let ownerUnavailable = false;
+        let ownerEnvironment: string | undefined;
         try {
-          const environment = await lockStoredOwner(tx, key);
-          if (environment && environment !== evidence.environment) return { outcome: "refused" } as const;
+          ownerEnvironment = await lockStoredOwner(tx, key);
         } catch (error) {
           if (!(error instanceof BillingPeriodError)) throw error;
           ownerUnavailable = true;
@@ -539,25 +563,43 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
         await tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(["neo-billing-charge", providerScope, evidence.chargeId])]);
         const now = clock();
         const period = (await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE id = $1 FOR UPDATE", [invoice.service_period_id]))!;
+        const reviewId = `payment-review-${digest([providerScope, evidence.chargeId || reference, invoice.id])}`;
+        const markReview = async (reason: PaymentReviewReason, appliesToInvoice = true) => {
+          const stored = await tx.queryOne<{ reason: PaymentReviewReason }>(
+            `SELECT state->>'reason' AS reason FROM neo_billing_subscription_events WHERE ${OWNER_FILTER} AND operation_key = $3`,
+            [...params(key), reviewId],
+          );
+          if (!stored) {
+            await event(tx, key, { id: reviewId, kind: "payment_review", planId: invoice.plan_version_id, now,
+              state: { periodId: period.id, invoiceId: invoice.id, reason, evidenceReference: reference,
+                providerScope, chargeId: evidence.chargeId, amountMinorUnits: evidence.amountMinorUnits, currency: evidence.currency,
+                blocksPayment: appliesToInvoice && !period.starts_at } });
+          }
+          return { outcome: "reconcile", reason: stored?.reason ?? reason } as const;
+        };
+        if (invoice.workspace_id !== evidence.workspaceId || invoice.personal_owner_id !== evidence.personalOwnerId) {
+          return await markReview("owner_mismatch", false);
+        }
+        const binding = options.paymentBinding;
+        if (!binding || evidence.environment !== binding.environment || (ownerEnvironment && ownerEnvironment !== evidence.environment)) {
+          return await markReview("environment_mismatch", false);
+        }
+        if (evidence.provider !== binding.provider || evidence.account !== binding.account || evidence.recipient !== binding.recipient
+          || !binding.provider || !binding.account || !binding.recipient || !evidence.chargeId) return await markReview("payment_binding_mismatch", false);
+        if (invoice.amount_minor_units !== evidence.amountMinorUnits) return await markReview("amount_mismatch");
+        if (invoice.currency !== evidence.currency) return await markReview("currency_mismatch");
         const used = await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE provider_scope = $1 AND charge_id = $2", [providerScope, evidence.chargeId]);
         if (used?.id === period.id && used.accepted_invoice_id === invoice.id) {
           return { outcome: "replay", periodId: used.id, startsAt: used.starts_at!.toISOString(), endsAt: used.ends_at!.toISOString() } as const;
         }
-        const markReview = async (reason: string) => {
-          const id = `payment-review-${digest([providerScope, evidence.chargeId, invoice.id])}`;
-          if (!await priorDecision(tx, key, id)) {
-            await event(tx, key, { id, kind: "payment_review", planId: invoice.plan_version_id, now,
-              state: { periodId: period.id, invoiceId: invoice.id, reason } });
-          }
-          return { outcome: "reconcile", reason } as const;
-        };
         if (ownerUnavailable || period.revoked_at) return await markReview("fenced");
-        if (used || period.accepted_invoice_id) return await markReview("charge_already_allocated");
-        if (await priorDecision(tx, key, `payment-review-${digest([providerScope, evidence.chargeId, invoice.id])}`)) {
-          return { outcome: "reconcile", reason: "review_open" } as const;
-        }
+        if (used || period.accepted_invoice_id) return await markReview("charge_already_allocated", false);
+        if (await priorDecision(tx, key, reviewId)) return await markReview("review_open");
         const collected = new Date(evidence.collectedAt);
-        if (!(collected >= invoice.created_at && collected <= now && collected < invoice.valid_until)) return await markReview("collection_outside_validity");
+        if (!(collected.getTime() >= invoice.created_at.getTime() - COLLECTION_CLOCK_TOLERANCE_MS
+          && collected.getTime() <= now.getTime() + COLLECTION_CLOCK_TOLERANCE_MS && collected < invoice.valid_until)) {
+          return await markReview("collection_outside_validity");
+        }
         const plan = await loadPlan(tx, invoice.plan_version_id);
         const previous = period.predecessor_id
           ? await tx.queryOne<Period>("SELECT * FROM neo_billing_service_periods WHERE id = $1 FOR UPDATE", [period.predecessor_id])
@@ -569,17 +611,16 @@ export function createNeoServiceBilling(db: AppDatabase, options: ServiceBilling
           `SELECT 1 FROM neo_workspace_subscriptions WHERE workspace_id = $1 AND service_period_id IS NULL
            AND status <> 'cancelled' AND period_ends_at > $2`, [key.workspaceId, now],
         )) return await markReview("legacy_period_active");
-        const contiguous = invoice.start_rule === "renewal" && previous
+        const contiguous = invoice.start_rule === "renewal" && previous && invoice.period_ends_at! > now
           && (collected < previous.ends_at! || previous.grace_ends_at && collected < previous.grace_ends_at);
-        const starts = contiguous || invoice.start_rule === "dated" ? invoice.period_starts_at! : now;
+        const starts = contiguous ? invoice.period_starts_at! : now;
         const nextRule = contiguous ? await renewalCalendar(tx, previous, plan.lifecycle_terms) : undefined;
         const anchor = nextRule?.anchor ?? starts;
         const index = nextRule?.index ?? 0;
-        const ends = contiguous || invoice.start_rule === "dated" ? invoice.period_ends_at! : billingBoundary(anchor, 1, plan.lifecycle_terms);
-        if (invoice.start_rule === "dated" && ends <= now) return await markReview("dated_window_closed");
+        const ends = contiguous ? invoice.period_ends_at! : billingBoundary(anchor, 1, plan.lifecycle_terms);
         if (latest && !previous && servicePeriodAccess(latest, now).active && latest.purpose !== "trial") return await markReview("period_superseded");
         if (latest && (period.purpose === "upgrade" || latest.purpose === "trial")) {
-          await tx.execute("UPDATE neo_billing_service_periods SET cancelled_at = $2 WHERE id = $1", [latest.id, starts]);
+          await tx.execute("UPDATE neo_billing_service_periods SET cancelled_at = LEAST(cancelled_at, $2) WHERE id = $1", [latest.id, starts]);
         }
         const grace = plan.lifecycle_terms.graceHours && plan.lifecycle_terms.renewal === "prepaid"
           ? atHour(ends, plan.lifecycle_terms.graceHours) : null;
@@ -639,7 +680,8 @@ async function reminderEligible(tx: AppDatabase, record: NonNullable<Awaited<Ret
   if (!plan.enabled || plan.lifecycle_terms.renewal !== "prepaid" || !plan.lifecycle_terms.reminderHours) return;
   const dueAt = atHour(period.ends_at, -plan.lifecycle_terms.reminderHours);
   if (await tx.queryOne(
-    "SELECT 1 FROM neo_billing_service_periods WHERE predecessor_id = $1 AND starts_at IS NOT NULL", [period.id],
+    `SELECT 1 FROM neo_billing_service_periods p WHERE p.predecessor_id = $1
+      AND (p.starts_at IS NOT NULL OR EXISTS (SELECT 1 FROM neo_open_billing_payment_reviews r WHERE r.period_id = p.id))`, [period.id],
   )) return;
   return { plan, dueAt };
 }
@@ -687,26 +729,33 @@ export async function enqueuePrepaidBillingReminder(db: AppDatabase, periodId: s
 }
 
 // The outbox handler supplies a current consent/binding resolver and the existing idempotent sender.
-// The owner lock stays held through the dispatch decision, so a stopped action cannot start a new send.
+// Commit the last consent check before dispatch. The sender forwards timeoutMs to its provider command context.
 export async function deliverPrepaidBillingReminder<T>(
   db: AppDatabase, payload: { periodId: string; recipientUserId: string; binding: string }, now: Date,
-  recipient: ResolveReminderRecipient, dispatch: (target: ReminderRecipient, key: string) => Promise<T>,
+  recipient: ResolveReminderRecipient, dispatch: (target: ReminderRecipient, key: string, timeoutMs: number) => Promise<T>,
 ) {
-  return db.transaction(async (tx) => {
+  const approved = await db.transaction(async (tx) => {
     const record = await lockReminderScope(tx, payload.periodId);
-    if (!record || !await reminderEligible(tx, record, now)) return { outcome: "suppressed" } as const;
+    if (!record || !await reminderEligible(tx, record, now)) return undefined;
     const id = `reminder-${payload.periodId}`;
     const marker = await tx.queryOne<{ state: { outcome: string } }>(
       `SELECT state FROM neo_billing_subscription_events WHERE ${OWNER_FILTER} AND operation_key = $3 AND kind = 'renewal_reminder'`,
       [...params(record.key), id],
     );
-    if (marker?.state.outcome !== "queued") return { outcome: "suppressed" } as const;
+    if (marker?.state.outcome !== "queued") return undefined;
     const target = await authorizedReminderRecipient(tx, record.key, recipient);
     if (!target || target.userId !== payload.recipientUserId || target.binding !== payload.binding) {
-      return { outcome: "suppressed" } as const;
+      return undefined;
     }
-    return { outcome: "dispatched", result: await dispatch(target, id) } as const;
+    const dispatchId = `dispatch-${id}`;
+    if (!await priorDecision(tx, record.key, dispatchId)) {
+      await event(tx, record.key, { id: dispatchId, kind: "renewal_reminder_dispatch",
+        planId: record.period.plan_version_id, now, state: { periodId: payload.periodId } });
+    }
+    return { target, id };
   });
+  if (!approved) return { outcome: "suppressed" } as const;
+  return { outcome: "dispatched", result: await dispatch(approved.target, approved.id, REMINDER_PROVIDER_TIMEOUT_MS) } as const;
 }
 
 export async function recordBillingPeriodExpiry(db: AppDatabase, periodId: string, now: Date) {
@@ -727,7 +776,7 @@ export async function erasePersonalServiceBilling(db: AppDatabase, userId: strin
     if (owner) {
       const at = new Date(now);
       await tx.execute(
-        `UPDATE neo_billing_service_periods SET cancelled_at = LEAST(cancelled_at, $2),
+        `UPDATE neo_billing_service_periods SET cancelled_at = LEAST(cancelled_at, $2), task_ref = NULL,
            revoked_at = CASE WHEN starts_at IS NULL THEN COALESCE(revoked_at, $2) ELSE revoked_at END WHERE personal_owner_id = $1`,
         [owner.id, at],
       );

@@ -512,7 +512,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     category: "audit",
     privacySensitiveFields: ["personal_owner_id", "provider_scope", "charge_id", "task_ref"],
     retention: { kind: "legal_hold", note: "Retains dates, eligible plan and verified binding for finance reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Erasure stops access and invalidates pending periods while keeping minimized settlement and cancellation history." },
+    deletion: { method: "immutable_audit_minimize", note: "Erasure stops access, invalidates pending periods and clears the task reference while keeping minimized settlement and cancellation history." },
     legalHold: "supported",
   },
   {
@@ -534,9 +534,9 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_billing_subscription_events",
     category: "audit",
-    privacySensitiveFields: ["personal_owner_id"],
+    privacySensitiveFields: ["personal_owner_id", "state"],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains command digests and restricted charge and evidence references without payment credentials or personal contact data." },
     legalHold: "supported",
   },
   {
