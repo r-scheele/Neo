@@ -236,11 +236,15 @@ export async function discoverPublishedProviderCandidates(db: AppDatabase, input
       AND revision.manifest->'operations' @> $4::jsonb
     ORDER BY target.id`,
   [input.environment, input.region, input.currency, JSON.stringify([{ capability: input.capability, policyRef: policyVersion, enabled: true }])]);
-  return rows.map((row) => ({
-    ...revisionView(row), providerId: row.provider_id,
-    operations: row.manifest.operations.filter(({ capability, policyRef, enabled }) =>
-      enabled && policyRef === policyVersion && capability.id === input.capability.id && capability.version === input.capability.version),
-  }));
+  return rows.map((row) => {
+    const { manifest, ...revision } = revisionView(row);
+    const { operations, ...configuration } = manifest;
+    return {
+      ...revision, providerId: row.provider_id, manifest: configuration,
+      operations: operations.filter(({ capability, policyRef, enabled }) =>
+        enabled && policyRef === policyVersion && capability.id === input.capability.id && capability.version === input.capability.version),
+    };
+  });
 }
 
 // Trusted runtime callers may read a pinned revision's reference. They resolve credentials through the secret service.

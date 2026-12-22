@@ -50,11 +50,14 @@ const manifest: ProviderManifest = {
     key: "read", capability: { id: "homes.request_listing_location", version: "neo-location-v1" },
     endpoint: "api", scopes: ["calendar.read"], policyRef: "neo-location-policy-v1", enabled: true,
     rename: [{ from: "provider_name", to: "name" }],
+  }, {
+    key: "disabled", capability: { id: "homes.request_listing_location", version: "neo-location-v1" },
+    endpoint: "api", scopes: ["calendar.read"], policyRef: "neo-location-policy-v1", enabled: false, rename: [],
   }],
   tariff: "unknown", limits: { requestsPerMinute: 30, timeoutMs: 2000 },
 };
 
-test("provider registry authenticates staff, preserves legacy grants, publishes exactly once and exports safely", async () => {
+test("provider registry authenticates staff, preserves legacy grants, publishes exactly once and exports safely", async (t) => {
   const db = openTestDatabase();
   const logs: string[] = [];
   const projectedTools = { ...HOMES_TOOL_REGISTRATION, registryVersion: HOMES_TOOL_REGISTRATION.registryVersion as VersionedContractId };
@@ -181,6 +184,11 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     assert.deepEqual(await discoverPublishedProviderCandidates(db, select), []);
 
     const secret = randomBytes(40).toString("hex");
+    const pastedCredential = "ghp_synthetic_registry_marker";
+    assert.equal((await request<ErrorResponse>("/draft", 400, { body: {
+      csrfToken, source: "direct", manifest: { ...manifest, targetKey: pastedCredential },
+      expectedGeneration: 0, reason: "configuration",
+    } })).field, "manifest.targetKey");
     for (const source of ["direct", "import", "ai"]) {
       for (const [key, value] of [["script", "function fixture() {}"], ["sql", "SELECT synthetic_fixture"], ["shell", "printf synthetic_fixture"]]) {
         const refusal = await request<ErrorResponse>("/draft", 400, { body: {
@@ -302,6 +310,10 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
 
     const discovered = (await discoverPublishedProviderCandidates(db, select, directory)).find(({ providerId }) => providerId === legacy.providerId);
     assert.ok(discovered);
+    await t.test("discovery exposes only the requested enabled operations", () => {
+      assert.equal(Object.hasOwn(discovered.manifest, "operations"), false);
+      assert.deepEqual(discovered.operations.map(({ key }) => key), ["read"]);
+    });
     assert.equal(discovered.revisionId, revisionId);
     assert.equal(discovered.providerId, legacy.providerId);
     for (const mismatch of [{ environment: "local" }, { region: "US" }, { currency: "USD" },
@@ -375,6 +387,27 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
     assert.equal(changedOrigin.revisions.length, 2);
     assert.deepEqual(changedOrigin.originChanges, [{ key: "api", from: "https://8.8.8.8", to: "https://synthetic.example" }]);
 
+    const nextWebhookSecret = randomBytes(32).toString("hex");
+    await t.test("connection refuses unpublished targets and clears an unconfigured link", async () => {
+      const unpublished = await createProviderRegistry(db, "test", directory).saveDraft(operator, {
+        manifest: { ...manifest, targetKey: "unpublished-fixture", auth: { profile: "none", scopes: [] },
+          operations: [{ ...manifest.operations[0], scopes: [] }] },
+        source: "direct", reason: "configuration", expectedGeneration: 0,
+      });
+      const unpublishedConnections = createNeoExternalConnections(db, { encryptionKey, fixtures: [
+        { ...binding, workspaceId: workspace.id, registryTargetId: unpublished.targetId, scopes: ["calendar.read"],
+          credentialDigest, outcome: "awaiting_receipt" },
+      ] });
+      const reauthorize = {
+        ...binding, scopes: ["calendar.read"], consented: true,
+        credentials: { ...credentials, webhookSecret: nextWebhookSecret }, reauthorizeConnectionId: connection.id,
+      };
+      await assert.rejects(unpublishedConnections.connect(legacyActor, reauthorize), { code: "blocked" });
+      assert.deepEqual(await resolveProviderTargetForConnection(db, actor), legacy);
+      await externalConnections.connect(legacyActor, reauthorize);
+      assert.equal(await resolveProviderTargetForConnection(db, actor), undefined);
+    });
+
     const audit = await db.query(`SELECT * FROM audit_logs WHERE entity_id = $1
       OR entity_id IN (SELECT id FROM neo_provider_revisions WHERE target_id = $1)`, [legacy.targetId]);
     assert.equal(audit.filter((row) => row.action === "provider_registry.published").length, 2);
@@ -385,7 +418,7 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
       "Registry discovery and legacy link": { "published candidate": discovered, "tenant-scoped connection link": legacy },
       "Registry logs": { "observability writer": logs },
     };
-    const markers = [credentialRef, secret, credentials.token, credentials.webhookSecret, newWebhookSecret, binding.targetRef, foreignBinding.targetRef,
+    const markers = [credentialRef, secret, pastedCredential, credentials.token, credentials.webhookSecret, newWebhookSecret, nextWebhookSecret, binding.targetRef, foreignBinding.targetRef,
       credentialDigest, legacyRow.credential_ciphertext, encryptionKey.toString("hex"), encryptionKey.toString("base64"),
       "SELECT synthetic_fixture", "function fixture() {}"];
     for (const [sink, paths] of Object.entries(outputs)) {

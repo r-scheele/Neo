@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateProviderManifest, type ProviderManifest } from "../src/neo-core/provider-manifest";
-import { providerRegistryRules } from "../src/neo-core/provider-registry-rules";
+import { ProviderManifestError, validateProviderManifest, type ProviderManifest } from "../src/neo-core/provider-manifest";
+import { providerRegistryRules, resolvePinnedProviderCapability } from "../src/neo-core/provider-registry-rules";
 
 
 const fixture: ProviderManifest = {
@@ -63,4 +63,57 @@ test("manifest requires every resolved address to be public and fails closed on 
   await validateProviderManifest(fixture, {
     ...contractRules, lookup: async () => ["8.8.8.8", "2606:4700:4700::1111"],
   });
+});
+
+test("manifest refuses credential-shaped identifiers without echoing their value", async () => {
+  const key = "ghp_synthetic_fixture";
+  const qualified = `homes.${key}`;
+  const version = `${key}-v1`;
+  const operation = fixture.operations[0];
+  const cases: [unknown, string, string][] = [
+    [{ ...fixture, providerKey: "sk_live_synthetic_fixture" }, "manifest.providerKey", "sk_live_synthetic_fixture"],
+    [{ ...fixture, targetKey: key }, "manifest.targetKey", key],
+    [{ ...fixture, adapter: { kind: "native", id: version } }, "manifest.adapter.id", version],
+    [{ ...fixture, auth: { ...fixture.auth, scopes: [key] } }, "manifest.auth.scopes.0", key],
+    [{ ...fixture, endpoints: [{ ...fixture.endpoints[0], key }] }, "manifest.endpoints.0.key", key],
+    ...([
+      [{ key }, "key", key], [{ endpoint: key }, "endpoint", key], [{ scopes: [key] }, "scopes.0", key],
+      [{ capability: { ...operation.capability, id: qualified } }, "capability.id", qualified],
+      [{ capability: { ...operation.capability, version } }, "capability.version", version],
+      [{ policyRef: version }, "policyRef", version],
+      [{ rename: [{ from: key, to: "name" }] }, "rename.0.from", key],
+      [{ rename: [{ from: "name", to: key }] }, "rename.0.to", key],
+    ] as const).map(([fields, field, value]): [unknown, string, string] =>
+      [{ ...fixture, operations: [{ ...operation, ...fields }] }, `manifest.operations.0.${field}`, value]),
+  ];
+  for (const [manifest, field, value] of cases) {
+    await assert.rejects(validateProviderManifest(manifest, contractRules), (error) => {
+      assert.ok(error instanceof ProviderManifestError);
+      assert.equal(error.field, field);
+      assert.equal(error.message, "Use an identifier without credential material.");
+      assert.ok(!error.message.includes(value));
+      return true;
+    });
+  }
+});
+
+test("pinned resolver translates only a missing #499 contract", async () => {
+  class ContractNotFound extends Error {}
+  const unexpected = new Error("Synthetic directory error");
+  unexpected.name = "CapabilityContractNotFoundError";
+  const capability = fixture.operations[0].capability;
+  const resolveCapability = resolvePinnedProviderCapability({
+    pinned(reference) {
+      if (reference.version === "neo-location-v999") throw new ContractNotFound();
+      if (reference.version === "neo-location-v998") throw unexpected;
+      return { policyVersion: "neo-location-policy-v1" };
+    },
+  }, ContractNotFound);
+  const rules = { ...contractRules, resolveCapability, lookup: async () => ["8.8.8.8"] };
+  assert.deepEqual(await validateProviderManifest(fixture, rules), fixture);
+  assert.equal(resolveCapability({ ...capability, version: "neo-location-v999" }), undefined);
+  await assert.rejects(validateProviderManifest({ ...fixture, operations: [{
+    ...fixture.operations[0], capability: { ...capability, version: "neo-location-v999" },
+  }] }, rules), { field: "manifest.operations.0.capability.version" });
+  assert.throws(() => resolveCapability({ ...capability, version: "neo-location-v998" }), (error) => error === unexpected);
 });

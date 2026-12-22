@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AppEnv } from "../shared/env";
 import type { VersionedContractId } from "../shared/platform/domain-tools";
+import { looksLikeCredential } from "../shared/provider-certification";
 import { canonicalJsonString } from "./application-definition";
 import { parseProviderOrigin, providerOriginIsPublic, resolveProviderAddresses, type ProviderDnsLookup } from "./provider-manifest-egress";
 
@@ -41,6 +42,7 @@ export type ProviderManifest = {
 };
 
 export type ProviderManifestRules = {
+  /** Return undefined for an unknown contract. Unexpected directory errors must propagate. */
   resolveCapability?: (reference: ProviderCapabilityRef) => { policyVersion: VersionedContractId } | undefined;
   nativeSupports: (adapterId: string, operationKey: string) => boolean;
   lookup?: ProviderDnsLookup;
@@ -67,7 +69,9 @@ export function providerObject(value: unknown, path: string, allowed: readonly s
 }
 
 function text(value: unknown, path: string, pattern: RegExp, max = 128): string {
-  if (typeof value !== "string" || value.length > max || !pattern.test(value)) invalid(path, "Invalid identifier.");
+  if (typeof value !== "string" || value.length > max) invalid(path, "Invalid identifier.");
+  if (value.split(".").some(looksLikeCredential)) invalid(path, "Use an identifier without credential material.");
+  if (!pattern.test(value)) invalid(path, "Invalid identifier.");
   return value;
 }
 
@@ -163,7 +167,9 @@ export function readProviderManifest(value: unknown, rules: ProviderManifestRule
     const capability = readCapability(operation.capability, `${at}.capability`);
     const policy = rules.resolveCapability?.(capability)?.policyVersion;
     if (!policy) invalid(`${at}.capability.version`, "Unknown qualified capability or version.");
-    if (operation.policyRef !== policy) invalid(`${at}.policyRef`, "Use the policy owned by this capability.");
+    if (text(operation.policyRef, `${at}.policyRef`, VERSION) !== policy) {
+      invalid(`${at}.policyRef`, "Use the policy owned by this capability.");
+    }
     const endpoint = text(operation.endpoint, `${at}.endpoint`, FIELD);
     if (!endpoints.some((entry) => entry.key === endpoint)) invalid(`${at}.endpoint`, "Endpoint is not declared.");
     const requestedScopes = referenceList(operation.scopes, `${at}.scopes`);
