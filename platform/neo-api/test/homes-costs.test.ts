@@ -15,7 +15,7 @@ test("Homes intake separates stated caps without inventing rent from move timing
   assert.equal(unbound.criteria.maxRentMinorUnits, undefined);
   assert.equal(unbound.criteria.maxUpfrontMinorUnits, undefined);
   assert.equal(unbound.criteria.unresolvedBudgetMinorUnits, undefined);
-  assert.match(String(unbound.budgetNeedsClarification), /₦3,000,000 or ₦4,000,000/);
+  assert.match(String(unbound.budgetQuestion), /₦3,000,000 or ₦4,000,000/);
   for (const timing of ["this month", "within one month"]) {
     const ambiguous = extractHomesFollowUpDemandCriteria(`I need a flat in Jabi, budget ₦3m, ${timing}`, now);
     assert.equal(ambiguous.criteria.maxRentPeriod, undefined);

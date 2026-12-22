@@ -10,6 +10,7 @@ import {
   createOrResumeHomesSearchDraft,
   findHomesSearchDraft,
   getHomesSearchOwned,
+  homesPendingBudget,
   homesSearchMissingFields,
   listHomesSearches,
   setHomesSearchReferenceLocation,
@@ -27,6 +28,7 @@ import type { HomesParticipant } from "../../../platform/neo-api/src/homes/homes
 import {
   extractHomesFollowUpDemandCriteria,
   extractHomesInitialDemandCriteria,
+  homesBudgetQuestion,
   homesLocalValueClarification,
   isHomesDemandIntent,
   type HomesDemandCriteriaExtraction,
@@ -140,9 +142,6 @@ export async function processHomesDemandConversation(
     return response("homes_search_started", demandPrompt(missing[0]), 1, draft.id);
   }
 
-  if (/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body) && draft.unresolvedBudgetMinorUnits) {
-    return response("homes_search_clarification_needed", clarificationPrompt({ criteria: {}, ambiguousRentBudget: { display: formatNaira(draft.unresolvedBudgetMinorUnits) } })!, 0, draft.id);
-  }
   const scope = searchScope(input, participant!, draft);
   if (input.event.messageType === "location" && input.event.location) {
     draft = await setHomesSearchReferenceLocation(db, {
@@ -157,7 +156,8 @@ export async function processHomesDemandConversation(
       return await requestedResults(db, input.tenantId, draft, now, true);
     }
     try {
-      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent" || missing === "maximum upfront cash", budgetMeaning: missing === "maximum upfront cash" ? "upfront" : undefined, unresolvedBudgetMinorUnits: draft.unresolvedBudgetMinorUnits });
+      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent",
+        budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), pendingBudget: await homesPendingBudget(db, draft) });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
         draft = await updateHomesSearch(db, {
@@ -173,7 +173,7 @@ export async function processHomesDemandConversation(
       if (clarification) return response("homes_search_clarification_needed", clarification, captured ? 1 : 0, draft.id);
       if (!captured) {
         const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now, sourceTime);
-        if (!applied) return response("homes_search_answer_invalid", demandPrompt((await homesSearchMissingFields(db, scope))[0]), 0, draft.id);
+        if (!applied) return response("homes_search_answer_invalid", demandPrompt(missing, "I did not find a budget in that message. "), 0, draft.id);
         draft = await getHomesSearchOwned(db, scope);
       }
     } catch (error) {
@@ -182,6 +182,8 @@ export async function processHomesDemandConversation(
   }
 
   const missing = await homesSearchMissingFields(db, scope);
+  const pendingBudget = missing[0] === "maximum rent" ? await homesPendingBudget(db, draft) : undefined;
+  if (pendingBudget) return response("homes_search_clarification_needed", homesBudgetQuestion(pendingBudget), 0, draft.id);
   if (missing.length === 1 && missing[0] === "notification consent") return { ...await requestedResults(db, input.tenantId, draft, now), writes: 1 };
   if (missing.length > 0) return response("homes_search_progress", demandPrompt(missing[0]), 1, draft.id);
   return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now);
@@ -242,12 +244,8 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
 }
 
 function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string | undefined {
-  const questions: string[] = [];
   const localValueQuestion = homesLocalValueClarification(extracted);
-  if (localValueQuestion) return localValueQuestion;
-  if (extracted.ambiguousRentBudget) {
-    questions.push(`Is ${extracted.ambiguousRentBudget.display} your rent limit or your Total package limit? For rent, include monthly or annual, for example “rent ${extracted.ambiguousRentBudget.display} per year”.`);
-  }
+  const questions = localValueQuestion ? [localValueQuestion] : [];
   if (extracted.proximityReference) {
     questions.push(`To use “close to ${extracted.proximityReference}”, please share that place as a WhatsApp location and tell me the maximum distance or travel time you would accept.`);
   }
@@ -256,7 +254,7 @@ function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string |
   return `${saved.length > 0 ? `I saved ${saved.join(", ")}. ` : ""}${questions.join(" ")}`;
 }
 
-function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {
+function demandPrompt(field?: string, unread = ""): WhatsAppOutboundMessagePayload {
   if (field === "move-in date") {
     const body = "When do you need it? You can also type a date.";
     return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
@@ -275,8 +273,7 @@ function demandPrompt(field?: string): WhatsAppOutboundMessagePayload {
   const body = ({
     "apartment type": "What type of apartment do you need? For example: two-bedroom flat.",
     "desired area or reference location": "Which area do you want? You can type a neighbourhood or privately share a WhatsApp reference location.",
-    "maximum rent": "What is your budget? Say rent only with monthly or annual, or Total package for rent and included charges. For example: ₦3.5m rent a year, or ₦4m Total package.",
-    "maximum upfront cash": "What is your Maximum Total package for rent and included charges? For example: ₦4m Total package.",
+    "maximum rent": unread + "What is your budget? Say rent only with monthly or annual, or Total package for rent and included charges. For example: ₦3.5m rent a year, or ₦4m Total package.",
   } as Record<string, string>)[field ?? ""] ?? "Continue your apartment search when ready.";
   return homesReply(body, field ? [] : [{ id: "resume", title: "Continue search" }]);
 }

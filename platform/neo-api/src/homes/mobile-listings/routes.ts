@@ -55,8 +55,11 @@ export function createHomesListingsRouteHandler(
         const text = ctx.url.searchParams.get("text") ?? "";
         if (text.length > 600) throw new HomesListingsError("invalid_request", "Keep your search under 600 characters.", 400);
         const extraction = extractHomesFollowUpDemandCriteria(text, new Date().toISOString());
-        const clarification = homesLocalValueClarification(extraction);
-        if (clarification) {
+        const clarification = /^\W*(?:yes|no)\W*$/i.test(text) ? "Describe the whole search, for example: 2 bedroom in Yaba, budget ₦2m a year."
+          : homesLocalValueClarification(extraction);
+        const { budgetToConfirm } = extraction;
+        // An amount that may not be the budget is asked about, but it does not hide the homes that fit the rest.
+        if (clarification && !budgetToConfirm) {
           ctx.sendJson(200, { listings: [], clarification });
           return true;
         }
@@ -65,18 +68,14 @@ export function createHomesListingsRouteHandler(
           if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);
           extraction.criteria.areaLabel = area;
         }
-        if (extraction.ambiguousRentBudget) {
-          ctx.sendJson(200, { listings: [], clarification: `Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit? Include the rent period if it is rent only.` });
-          return true;
-        }
         const sort = ctx.url.searchParams.get("sort") === "rent_asc" ? "rent_asc" : "newest";
-        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: extraction.criteria, sort });
+        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: { ...extraction.criteria, unresolvedBudgetMinorUnits: undefined }, sort });
         const listings = [];
         for (const listingId of ids) {
           const listing = await getHomesMobilePublishedListing(ctx.db, { tenantId, listingId });
           if (listing) listings.push({ ...listing, media: [] });
         }
-        ctx.sendJson(200, { listings });
+        ctx.sendJson(200, { listings, clarification, ...(budgetToConfirm ? { confirmText: `${text.trim()}, budget ${budgetToConfirm}` } : {}) });
         return true;
       }
       const session = await requireListingsSession(ctx);

@@ -64,11 +64,9 @@ test("delayed Homes turns keep their source-local date and leave ambiguous dates
     const phone = "+2348015550190";
     const started = await turn("I need a studio in Wuse", phone, "approx-start");
     const approximate = await turn("around 2.5m yearly", phone, "approx-budget");
-    assert.match(approximate.message.body ?? "", /exact limit with its period.*2.5m yearly/i);
-    const yes = await turn("yes", phone, "approx-yes");
-    assert.match(yes.message.body ?? "", /what is your budget/i);
+    assert.match(approximate.message.body ?? "", /Is ₦2,500,000 a year your limit/);
     assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units FROM homes_search_subscriptions WHERE id = $1", [started.listingId]), { max_rent_minor_units: null });
-    await turn("2.5m yearly", phone, "exact-budget");
+    await turn("yes", phone, "approx-yes");
     assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units, max_rent_period FROM homes_search_subscriptions WHERE id = $1", [started.listingId]),
       { max_rent_minor_units: 250000000, max_rent_period: "annual" });
   } finally {

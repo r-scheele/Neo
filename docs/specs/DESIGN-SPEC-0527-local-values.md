@@ -25,6 +25,19 @@ recipient verification to #103.
   stated. Treat missing period as unresolved in salary context. Never round
   fractional kobo or infer a payment amount from a bare message. Commerce
   retains its search-only bounds, span and whole-Naira interface.
+- **Which amount is the customer's Homes limit.** Neo saves an amount only on
+  positive evidence: a budget or limit word that governs it, “for” or “at” with
+  the amount, a clause that is only an amount and a period, or a plain answer to
+  Neo's own budget question. In that answer, an amount is set aside only when
+  another word labels that same amount, as in “agency fee 100k”. A fee or
+  landlord named elsewhere in the sentence does not matter. Otherwise Neo keeps
+  the rest of the request and asks, naming the amount: “Is ₦500,000 a year your
+  limit?” The amount stays unresolved until the customer answers. A yes saves
+  it, a no clears it, and a new amount replaces it. If a reply cannot be used,
+  Neo says what was not understood before asking again. A word Neo does not know
+  beside an amount costs one question instead of a guess.
+- **Direction.** A negative before a spending word in the same clause makes a
+  cap. If the direction is unclear, set no minimum.
 - **Dates.** Use the source event time to get the local calendar day in the
   configured IANA zone, defaulting to Africa/Lagos. Interpret numeric dates
   day-first with a full year. For a named date without a year, use its next
@@ -45,11 +58,17 @@ recipient verification to #103.
 
 Country data holds the locale, currency, unit factors, numeric date order,
 IANA zone and phone rules. The parser is pure, with no migration, provider
-calls, or schema changes. Only a reply that looks like a fee attempt can
-leave an unread fee in the listing audit. A correction clears that fee by
-name. If the landlord says they are finished, ask once about the remaining
-unread fees. A second explicit finish completes the fee step. A named fee
-of ₦0 removes that fee. #97 should reuse this contract for transcript
+calls, or schema changes. The search event metadata records the period Neo asked
+about, so a later yes can use it.
+
+A fee message can name several fees. Neo saves every fee with an exact amount,
+and says which ones it saved or removed. It keeps each fee without one and asks
+for them by name. An amount without a name is also kept, and Neo asks what it is
+for. If the landlord says they are finished, warn once about the remaining unread
+fees. A second explicit finish completes the fee step. A new unread fee brings
+the warning back. A named fee of ₦0 removes that fee, and Neo says if it was not
+on the listing. A deposit and a fee of similar name are separate charges, except
+that a caution deposit is the caution fee. #97 should reuse this contract for transcript
 values and supply the original event time on both delivery and replay.
 
 ## Parser inventory
@@ -57,7 +76,7 @@ values and supply the original event time on both delivery and replay.
 | Existing parser | Decision |
 | --- | --- |
 | `commerce-language.ts` `parseNigerianPriceConstraint` and `parseNaira` | Migrate amount interpretation. Preserve match spans and whole-Naira search bounds. |
-| `homes-language.ts` `parseNairaBudget` and `parseMoveWindow` | Migrate budget and local dates. Preserve separate rent and Total package meanings and month windows. Share clarification with mobile capture, browse, and WhatsApp. |
+| `homes-language.ts` `parseNairaBudget` and `parseMoveWindow` | Replace the budget reader with one positive-evidence rule and migrate local dates. Preserve separate rent and Total package meanings and month windows. Share clarification with mobile capture, browse, and WhatsApp. |
 | `catalog.ts` `productTitlePriceRepairs` | Retain the catalogue maintenance reader that compares a trailing title amount with the stored base price. |
 | `homes-rental-costs.ts` `parseRentalAmount` | Migrate conversion. Preserve the structured field's exact amount, precision and zero rules. |
 | `src/entry/web.ts` `parseNairaInput` | Leave with #500. Shared seller form entry is outside this issue's ownership. |
@@ -75,6 +94,7 @@ values and supply the original event time on both delivery and replay.
 | `₦2k` is 200,000 kobo and `like 150k` is approximate with salary period unresolved | “NGN resolves in integer kobo with source and correct qualifier” in `neo-local-values.test.ts` |
 | Friday quote keeps its source date after midnight, and alternatives stay unresolved | “delayed Homes turns keep their source-local date and leave ambiguous dates unset” in `neo-local-values-replay.test.ts`, plus “source-local days and times are stable through Lagos midnight” in `neo-local-values.test.ts` |
 | Equivalent mobile forms converge with partial input and extensions refused | “synthetic mobile inputs normalize without turning partial input into a recipient” in `neo-local-values.test.ts` |
+| Money that is not the customer's budget is never saved as a limit | “messages quoted in reviews four to six, and 150 written before this rule, read as expected” and the R6 conversation tests in `neo-money-evidence.test.ts` |
 | Commerce and Homes entry points retain supported existing behavior | Existing Commerce price, Homes search, cost, mobile and WhatsApp conversation tests, plus the signed isolated Lab text and synthetic transcript fixtures |
 
 ## Build plan

@@ -166,7 +166,7 @@ export async function updateHomesSearch(
   db: AppDatabase,
   input: HomesSearchScope & {
     expectedVersion: number; sourceEventId: string; traceId: string; allowIncompleteCosts?: boolean; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
-    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
+    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number | null; unconfirmedBudgetPeriod?: HomesPendingBudget["unconfirmedPeriod"]; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
     maxDistanceKm?: number; desiredTravelMinutes?: number; travelMode?: HomesSearchSubscription["travelMode"];
     mobilityPreferenceConfirmed?: boolean;
     notificationPreference?: HomesSearchSubscription["notificationPreference"]; notificationConsent?: boolean; expiresAt?: string; now?: string;
@@ -176,7 +176,7 @@ export async function updateHomesSearch(
   if (input.maxRentMinorUnits !== undefined && (!Number.isSafeInteger(input.maxRentMinorUnits) || input.maxRentMinorUnits <= 0)) throw new Error("Homes maximum rent must be positive minor units.");
   if (input.maxRentMinorUnits !== undefined && !input.maxRentPeriod) throw new Error("Homes maximum rent requires monthly or annual period.");
   if (input.maxUpfrontMinorUnits !== undefined && (!Number.isSafeInteger(input.maxUpfrontMinorUnits) || input.maxUpfrontMinorUnits <= 0)) throw new Error("Homes Maximum Total package must be positive minor units.");
-  if (input.unresolvedBudgetMinorUnits !== undefined && (!Number.isSafeInteger(input.unresolvedBudgetMinorUnits) || input.unresolvedBudgetMinorUnits <= 0)) throw new Error("Homes unresolved budget must be positive minor units.");
+  if (typeof input.unresolvedBudgetMinorUnits === "number" && (!Number.isSafeInteger(input.unresolvedBudgetMinorUnits) || input.unresolvedBudgetMinorUnits <= 0)) throw new Error("Homes unresolved budget must be positive minor units.");
   if (input.maxDistanceKm !== undefined && (!Number.isFinite(input.maxDistanceKm) || input.maxDistanceKm <= 0 || input.maxDistanceKm > 500)) throw new Error("Homes maximum distance must be between 0 and 500 km.");
   if (input.desiredTravelMinutes !== undefined && (!Number.isInteger(input.desiredTravelMinutes) || input.desiredTravelMinutes <= 0 || input.desiredTravelMinutes > 600 || !input.travelMode)) throw new Error("Homes travel preference requires bounded minutes and a mode.");
   if (input.moveInStart) validDate(input.moveInStart); if (input.moveInEnd) validDate(input.moveInEnd);
@@ -193,7 +193,7 @@ export async function updateHomesSearch(
         apartment_type = CASE WHEN $1 THEN $2 ELSE apartment_type END,
         area_label = CASE WHEN $3 THEN $4 ELSE area_label END,
         max_rent_minor_units = CASE WHEN $8 AND $9 = 'rent_plus_disclosed_fees' AND $31 AND NOT $5 THEN NULL WHEN $5 THEN $6 ELSE max_rent_minor_units END,
-        currency = CASE WHEN $5 OR $31 OR $33 THEN 'NGN' ELSE currency END,
+        currency = CASE WHEN $5 OR $31 OR $34::bigint IS NOT NULL THEN 'NGN' WHEN $33 AND max_rent_minor_units IS NULL AND max_upfront_minor_units IS NULL THEN NULL ELSE currency END,
         max_rent_period = CASE WHEN $8 AND $9 = 'rent_plus_disclosed_fees' AND $31 AND NOT $5 THEN NULL WHEN $5 THEN $7 ELSE max_rent_period END,
         max_upfront_minor_units = CASE WHEN $8 AND $9 = 'rent_only' THEN NULL WHEN $31 THEN $32 ELSE max_upfront_minor_units END,
         unresolved_budget_minor_units = CASE WHEN $33 THEN $34 WHEN $5 OR $31 THEN NULL ELSE unresolved_budget_minor_units END,
@@ -222,8 +222,20 @@ export async function updateHomesSearch(
         input.unresolvedBudgetMinorUnits !== undefined, input.unresolvedBudgetMinorUnits ?? null,
         input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false],
     );
-    return { fieldsUpdated: true, exactReferenceLocationChanged: false };
+    return { fieldsUpdated: true, exactReferenceLocationChanged: false, ...(input.unresolvedBudgetMinorUnits ? { unconfirmedBudgetPeriod: input.unconfirmedBudgetPeriod ?? null } : {}) };
   });
+}
+
+/** An amount Neo has asked about but not accepted. `unconfirmedPeriod` is set while Neo waits for a yes. */
+export type HomesPendingBudget = { minorUnits: number; unconfirmedPeriod?: "monthly" | "annual" | "unknown" };
+
+export async function homesPendingBudget(db: AppDatabase, search: HomesSearchSubscription): Promise<HomesPendingBudget | undefined> {
+  if (!search.unresolvedBudgetMinorUnits) return undefined;
+  const asked = await db.queryOne<{ period: HomesPendingBudget["unconfirmedPeriod"] | null }>(
+    `SELECT metadata_json::jsonb ->> 'unconfirmedBudgetPeriod' AS period FROM homes_search_events
+     WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = 'search_criteria_updated' AND metadata_json LIKE '%"unconfirmedBudgetPeriod"%'
+     ORDER BY subscription_version DESC LIMIT 1`, [search.tenantId, search.id]);
+  return { minorUnits: search.unresolvedBudgetMinorUnits, ...(asked?.period ? { unconfirmedPeriod: asked.period } : {}) };
 }
 
 export async function setHomesSearchReferenceLocation(

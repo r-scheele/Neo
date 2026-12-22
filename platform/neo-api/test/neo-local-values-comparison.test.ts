@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseNigerianPriceConstraint } from "../src/commerce/commerce-language";
 import { scanLocalValues } from "../src/shared/local-values";
-import { isFeeCompletion, looksLikeFeeAttempt, parseFee, parseRent } from "../../../whatsapp/neo-homes/src/homes-conversation";
+import { isFeeCompletion, parseRent, readListingFees } from "../../../whatsapp/neo-homes/src/homes-conversation";
 import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
 
 // Baseline literals captured from programme/neo-core at 6f107a58.
 // A third value supplies the new expectation and the reason for the change.
+const feeNames = ["Service charge", "Agency fee", "agency", "Legal fee", "Caution fee", "caution deposit"];
 type Comparison = [message: string, before: unknown[], change?: [after: unknown[], reason: string]];
 
 const commerce: Comparison[] = [
@@ -68,7 +69,7 @@ const homes: Comparison[] = [
   ["monthly rent under 150k", [15000000, null, null, null, null]],
   ["annual rent ₦2,500,000.", [250000000, null, null, null, null]],
   ["annual rent ₦2,500,000, Wuse", [250000000, null, null, null, null]],
-  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "Please send the exact limit with its period or Total package, like: ₦2.5m yearly.", null], "Confirm approximate amount first"]],
+  ["annual rent around ₦2.5m", [250000000, null, null, null, null], [[null, null, null, "Is ₦2,500,000 a year your limit? Reply yes, or send your limit, for example ₦2m a year.", 250000000], "Confirm approximate amount first"]],
   ["Today I saw a flat in Wuse, I need one like it", [null, null, null, null, null]],
   ["today", [null, null, null, null, null], [[null, null, "2026-12-31", null, null], "Explicit move-in answer"]],
   ["tomorrow", [null, null, null, null, null], [[null, null, "2027-01-01", null, null], "Relative move-in answer"]],
@@ -89,11 +90,11 @@ test("67 Commerce and Homes messages preserve recorded baseline behavior or docu
       change?.[0] ?? before, change?.[1] ? `${message} (${change[1]})` : message);
   }
   for (const [message, before, change] of homes) {
-    const { criteria, moveDateNeedsClarification, budgetNeedsClarification } =
+    const { criteria, moveDateNeedsClarification, budgetQuestion } =
       extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z");
     assert.deepEqual([
       criteria.maxRentMinorUnits ?? null, criteria.maxUpfrontMinorUnits ?? null,
-      criteria.moveInStart ?? null, moveDateNeedsClarification ?? budgetNeedsClarification ?? null,
+      criteria.moveInStart ?? null, moveDateNeedsClarification ?? budgetQuestion ?? null,
       criteria.unresolvedBudgetMinorUnits ?? null,
     ], change?.[0] ?? before, change?.[1] ? `${message} (${change[1]})` : message);
   }
@@ -139,9 +140,9 @@ const reviewHomes: Comparison[] = [
   ["max 2 people, annual rent under ₦2m",[200000000,null,null,true],[[200000000,null,null,false],"Keep one clear rent amount"]],
   ["2m yearly and 200k agency",[null,null,null,false],[[200000000,null,null,false],"Keep rent separate from the named agency fee"]],
   ["₦2m/₦3m yearly",[null,null,null,true]],
-  ["07112345678 yearly",[null,null,null,false]],
-  ["07212345678 yearly",[null,null,null,false]],
-  ["₦08031234567 yearly",[803123456700,null,null,false],[[null,null,null,false],"Ignore phone-like digits"]],
+  ["07112345678 yearly",[null,null,null,false],[[null,null,null,true],"Say that no amount was found"]],
+  ["07212345678 yearly",[null,null,null,false],[[null,null,null,true],"Say that no amount was found"]],
+  ["₦08031234567 yearly",[803123456700,null,null,false],[[null,null,null,true],"Ignore phone-like digits and say so"]],
   ["2027-01-15.",[null,"2027-01-15",null,false]],
   ["from 2027-01-15.",[null,"2027-01-15",null,false]],
   ["2027-01-15/2027-02-01",[null,"2027-01-15","2027-02-01",false]],
@@ -151,7 +152,7 @@ const reviewHomes: Comparison[] = [
   ["from Saturday 9th January",[null,null,null,false],[[null,null,null,true],"Ask on ambiguity"]],
   ["I called you on Tuesday about a flat",[null,null,null,false]],
   ["call me by Friday about a flat",[null,null,null,false]],
-  ["reference NEO-2026-150k yearly",[null,null,null,false]],
+  ["reference NEO-2026-150k yearly",[null,null,null,false],[[null,null,null,true],"Say that no amount was found"]],
 ];
 
 test("round two review phrases preserve their full price, rent or date", () => {
@@ -160,10 +161,10 @@ test("round two review phrases preserve their full price, rent or date", () => {
     assert.deepEqual([price?.minimumPriceNaira ?? null, price?.maximumPriceNaira ?? null], change?.[0] ?? baseline, message);
   }
   for (const [message, baseline, change] of reviewHomes) {
-    const { criteria, budgetNeedsClarification, moveDateNeedsClarification } =
+    const { criteria, budgetQuestion, moveDateNeedsClarification } =
       extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z", { allowBareBudget: true });
     assert.deepEqual([criteria.maxRentMinorUnits ?? null, criteria.moveInStart ?? null, criteria.moveInEnd ?? null,
-      !!(budgetNeedsClarification || moveDateNeedsClarification)], change?.[0] ?? baseline, message);
+      !!(budgetQuestion || moveDateNeedsClarification)], change?.[0] ?? baseline, message);
   }
 });
 
@@ -182,7 +183,7 @@ test("2700 deterministic combinations keep a clear amount and ignore unlabelled 
       for (const message of before ? [`${budget}${nearby}.`, `${before}, ${budget}.`] : [`${budget}.`]) {
         const capture = extractHomesFollowUpDemandCriteria(message, "2026-12-31T22:30:00Z", { allowBareBudget: true });
         assert.equal(capture.criteria.maxRentMinorUnits, expected, message);
-        assert.equal(capture.budgetNeedsClarification, undefined, message);
+        assert.equal(capture.budgetQuestion, undefined, message);
         assert.equal(parseNigerianPriceConstraint(`rice under 2${nearby}`), undefined, nearby);
         assert.equal(extractHomesFollowUpDemandCriteria(`budget 2 ${period}${nearby}`, "2026-12-31T22:30:00Z",
           { allowBareBudget: true }).criteria.maxRentMinorUnits, undefined, nearby);
@@ -214,7 +215,7 @@ test("round three review messages have positive money evidence and preserve inte
   for (const [message, amount] of home) {
     const result = capture(message);
     assert.equal(result.criteria.maxRentMinorUnits, amount, message);
-    assert.equal(result.budgetNeedsClarification, undefined, message);
+    assert.equal(result.budgetQuestion, undefined, message);
   }
   for (const [message, low, high] of [
     ["1.5-2m yearly", "₦1,500,000", "₦2,000,000"], ["1 to 2m yearly", "₦1,000,000", "₦2,000,000"],
@@ -222,11 +223,11 @@ test("round three review messages have positive money evidence and preserve inte
   ]) {
     const result = capture(message!);
     assert.equal(result.criteria.maxRentMinorUnits, undefined, message);
-    assert.ok(String(result.budgetNeedsClarification).includes(`${low} or ${high}`), message);
+    assert.ok(String(result.budgetQuestion).includes(`${low} or ${high}`), message);
   }
   for (const message of ["above 1m yearly", "not below 1m yearly", "no less than 1m yearly", "more than 1m yearly"]) {
     assert.equal(capture(message).criteria.maxRentMinorUnits, undefined, message);
-    assert.equal(capture(message).budgetNeedsClarification, true, message);
+    assert.match(capture(message).budgetQuestion ?? "", /₦1,000,000 a year sounds like a minimum/, message);
   }
   assert.equal(capture("200000").criteria.unresolvedBudgetMinorUnits, 20000000);
   assert.equal(capture("annual rent ₦3m and ₦4m total upfront").criteria.maxUpfrontMinorUnits, 400000000);
@@ -299,7 +300,7 @@ test("round four everyday messages retain the intended bounds or ask about both 
       const result = extractHomesFollowUpDemandCriteria(message, date, { allowBareBudget: caller === "reply" });
       assert.deepEqual([result.criteria.maxRentMinorUnits ?? null, result.criteria.maxRentPeriod ?? null], expected, message);
       assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
-      assert.equal(result.budgetNeedsClarification, undefined, message);
+      assert.equal(result.budgetQuestion, undefined, message);
     }
   }
   for (const [message, choices] of [
@@ -308,7 +309,7 @@ test("round four everyday messages retain the intended bounds or ask about both 
   ]) {
     const result = extractHomesFollowUpDemandCriteria(message!, date, { allowBareBudget: true });
     assert.equal(result.criteria.maxRentMinorUnits, undefined);
-    assert.ok(String(result.budgetNeedsClarification).includes(choices!), message);
+    assert.ok(String(result.budgetQuestion).includes(choices!), message);
   }
   assert.equal(extractHomesFollowUpDemandCriteria("4000000 total package", date, { allowBareBudget: true }).criteria.maxUpfrontMinorUnits, 400000000);
   for (const [message, expected] of [["1st february", "2027-02-01"], ["15 January 2027", "2027-01-15"]]) {
@@ -323,12 +324,12 @@ test("round five everyday messages distinguish spending limits, listing amounts 
     assert.equal(isFeeCompletion(message), true, message);
   }
   for (const message of ["Thank you!", "Ok noted", "Can I pay the service fee later?", "How do I add photos?"]) {
-    assert.equal(looksLikeFeeAttempt(message), false, message);
+    assert.equal(readListingFees(message, feeNames), undefined, message);
   }
-  assert.equal(parseFee("Agency price is 250k upfront").amountMinorUnits, 25_000_000);
-  assert.equal(parseFee("Service charge 0.").amountMinorUnits, 0);
-  assert.throws(() => parseFee("Legal 2001"), /add ₦/i);
-  assert.equal(parseFee("Legal ₦2001").amountMinorUnits, 200_100);
+  assert.equal(readListingFees("Agency price is 250k upfront", feeNames)?.fees[0]?.amountMinorUnits, 25_000_000);
+  assert.equal(readListingFees("Service charge 0.", feeNames)?.fees[0]?.amountMinorUnits, 0);
+  assert.deepEqual(readListingFees("Legal 2001", feeNames), { fees: [], unread: [{ label: "Legal" }] });
+  assert.equal(readListingFees("Legal ₦2001", feeNames)?.fees[0]?.amountMinorUnits, 200_100);
   for (const [message, amount] of [
     ["asking price is 900k yearly", 90_000_000],
     ["last price na 400k annual", 40_000_000],
@@ -353,10 +354,12 @@ test("round five everyday messages distinguish spending limits, listing amounts 
     ] as const) {
       const result = extractHomesFollowUpDemandCriteria(message, "2026-12-22T12:00:00Z", { allowBareBudget });
       assert.equal(result.criteria.maxRentMinorUnits, amount, message);
-      assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
+      if (amount) assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
+      // Money that is not clearly the limit is only ever asked about.
+      else if (result.criteria.unresolvedBudgetMinorUnits) assert.match(result.budgetQuestion ?? "", /^Is ₦[\d,]+ a (?:month|year) your limit\?/, message);
     }
   }
-  const unresolved = { allowBareBudget: true, unresolvedBudgetMinorUnits: 88_000_000 };
+  const unresolved = { allowBareBudget: true, pendingBudget: { minorUnits: 88_000_000 } };
   const noBudget = extractHomesFollowUpDemandCriteria("I earn 420k monthly but have no budget yet", "2026-12-22T12:00:00Z", unresolved);
   assert.equal(noBudget.criteria.maxRentMinorUnits, undefined);
   const budgetMeaning = extractHomesFollowUpDemandCriteria("I earn 420k monthly but my earlier figure is the annual rent limit", "2026-12-22T12:00:00Z", unresolved);

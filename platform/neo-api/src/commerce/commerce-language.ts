@@ -1,4 +1,4 @@
-import { scanLocalValues, parseLocalMoney } from "../shared/local-values";
+import { scanLocalValues } from "../shared/local-values";
 
 export type NigerianPriceConstraint = {
   minimumPriceNaira?: number;
@@ -10,26 +10,24 @@ export type NigerianPriceConstraint = {
 
 export function parseNigerianPriceConstraint(input: string): NigerianPriceConstraint | undefined {
   let first: NigerianPriceConstraint | undefined;
-  for (const { start, end, range, token, prefix, declared } of scanLocalValues(input, "search").amounts) {
-    if (!prefix && !range) continue;
-    const matchedText = input.slice(start, end);
-    const parsed = parseLocalMoney(range ? `${token} to ${range.token}` : `${prefix} ${token}`, { declaredCurrency: declared || range?.declared });
-    if (!parsed.ok) {
-      if (range && parsed.reason !== "missing_unit") return undefined;
+  for (const { start, end, lead, range, qualifier, money } of scanLocalValues(input, "search").amounts) {
+    if ((!lead && !range) || qualifier === "unclear") continue;
+    if (!money.ok) {
+      if (range && money.reason !== "missing_unit") return undefined;
       continue;
     }
-    const span = { start, end, matchedText };
-    if (parsed.value.qualifier === "range") {
-      const minimumPriceNaira = wholeNaira(parsed.value.minimumMinorUnits);
-      const maximumPriceNaira = wholeNaira(parsed.value.maximumMinorUnits);
+    const span = { start, end, matchedText: input.slice(start, end) };
+    if (money.value.qualifier === "range") {
+      const minimumPriceNaira = wholeNaira(money.value.minimumMinorUnits);
+      const maximumPriceNaira = wholeNaira(money.value.maximumMinorUnits);
       return minimumPriceNaira && maximumPriceNaira ? { ...span, minimumPriceNaira, maximumPriceNaira } : undefined;
     }
-    const price = wholeNaira(parsed.value.minorUnits);
+    const price = wholeNaira(money.value.minorUnits);
     if (price === undefined) continue;
-    const floor = parsed.value.qualifier === "floor";
+    const floor = qualifier === "floor";
     const current = { ...span, ...(floor ? { minimumPriceNaira: price } : { maximumPriceNaira: price }) };
     if (!first) first = current;
-    else if (/^\s*(?:(?:and|but)\s+|,\s*)?$/i.test(input.slice(first.end, start)) && (first.minimumPriceNaira === undefined) === floor) {
+    else if (/^\s*(?:(?:and|but)\s+(?:(?:i|we)\s+)?|,\s*)?$/i.test(input.slice(first.end, start)) && (first.minimumPriceNaira === undefined) === floor) {
       const minimumPriceNaira = floor ? price : first.minimumPriceNaira!;
       const maximumPriceNaira = floor ? first.maximumPriceNaira! : price;
       return minimumPriceNaira <= maximumPriceNaira ? { minimumPriceNaira, maximumPriceNaira, start: first.start, end, matchedText: input.slice(first.start, end) } : undefined;

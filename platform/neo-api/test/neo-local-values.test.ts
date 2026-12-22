@@ -113,7 +113,7 @@ test("owner adapters keep references out of budget fields and preserve exact kob
   assert.equal(parseNigerianPriceConstraint("from ₦30k to ₦0.001"), undefined);
   const now = "2026-12-31T22:30:00Z";
   const ambiguous = extractHomesFollowUpDemandCriteria("2", now, { allowBareBudget: true });
-  assert.equal(ambiguous.budgetNeedsClarification, true);
+  assert.match(ambiguous.budgetQuestion ?? "", /couldn.t read “2” as a Naira amount/);
   assert.deepEqual(ambiguous.criteria, {});
   const exact = extractHomesFollowUpDemandCriteria("annual rent max ₦150,000.12, by Friday", now);
   assert.equal(exact.criteria.maxRentMinorUnits, 15_000_012);

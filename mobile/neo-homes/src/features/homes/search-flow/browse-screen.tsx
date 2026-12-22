@@ -10,7 +10,7 @@ import { formatNairaMinorUnits } from "@/lib/homes/format";
 
 type Listing = { id: string; apartmentType?: string; areaLabel?: string; rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; availabilityDate?: string;
   rentalCosts?: { complete: boolean; totalPackageMinorUnits?: number; charges: { feeTypeId: string; label: string; amountMinorUnits?: number; inclusion: string }[] } };
-type Results = { listings: Listing[]; clarification?: string };
+type Results = { listings: Listing[]; clarification?: string; confirmText?: string };
 
 export default function BrowseScreen() {
   const router = useRouter();
@@ -19,7 +19,8 @@ export default function BrowseScreen() {
   const { isSignedIn } = useLocalAuth();
   const [text, setText] = useState("");
   const [query, setQuery] = useState({ text: "", sort: "newest" });
-  const [results, setResults] = useState<Results>();
+  const [response, setResponse] = useState<{ text: string; data: Results }>();
+  const results = response?.text === query.text ? response.data : undefined;
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [openId, setOpenId] = useState<string>();
@@ -32,7 +33,7 @@ export default function BrowseScreen() {
     setError(undefined);
     setOpenId(undefined);
     apiJson<Results>(`/api/homes/listings/browse?text=${encodeURIComponent(query.text)}&sort=${query.sort}`, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setResults(data); })
+      .then(data => { if (!controller.signal.aborted) setResponse({ text: query.text, data }); })
       .catch(() => { if (!controller.signal.aborted) setError("Could not load available apartments. Please try again."); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => pending.current?.abort();
@@ -40,8 +41,11 @@ export default function BrowseScreen() {
   useFocusEffect(load);
   const search = () => {
     Keyboard.dismiss();
-    if (text.trim() === query.text) load();
-    else setQuery(current => ({ ...current, text: text.trim() }));
+    // Browse keeps no conversation, so a yes repeats the search with the amount as the budget.
+    const next = results?.confirmText && /^\W*(?:yes|yeah|yep)\W*$/i.test(text) ? results.confirmText : text.trim();
+    setText(next);
+    if (next === query.text) load();
+    else setQuery(current => ({ ...current, text: next }));
   };
   return <View className="flex-1 bg-surface" style={{ paddingTop: insets.top + 8 }}><ScrollView className="flex-1" contentContainerClassName="gap-5 px-5 pb-28"
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={loading && !!results} onRefresh={load} />}>

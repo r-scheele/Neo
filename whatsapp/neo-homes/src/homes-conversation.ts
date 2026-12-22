@@ -1,5 +1,5 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
-import { scanLocalValues, parseLocalDate, parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
+import { scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -17,6 +17,7 @@ import {
   findCurrentHomesListing,
   findOpenHomesListing,
   getHomesListingOwned,
+  homesFeeKey,
   listHomesListingFees,
   listHomesListingMedia,
   publishHomesListing,
@@ -33,7 +34,8 @@ import {
   type HomesListingScope,
   type HomesParticipant,
 } from "../../../platform/neo-api/src/homes/homes-listings";
-import { homesAmountChoice, isHomesDemandIntent, isHomesSupplyIntent } from "../../../platform/neo-api/src/homes/homes-language";
+import { isHomesDemandIntent, isHomesSupplyIntent, rentPeriod } from "../../../platform/neo-api/src/homes/homes-language";
+import { listRentalFeeTypes } from "../../../platform/neo-api/src/homes/homes-rental-costs";
 import { homesReply } from "./homes-replies";
 import { captureHomesListingDescription } from "../../../platform/neo-api/src/homes/homes-listing-intake";
 import { isRentalListingDescription, listingRelationshipReply } from "./homes-listing-intake";
@@ -238,8 +240,9 @@ export async function processHomesSupplyConversation(
     }
   }
 
+  let notice = "";
   try {
-    const corrected = await applyCorrection(db, scope, listing, body, input.sourceEventId, input.traceId, now);
+    const corrected = await applyCorrection(db, scope, listing, body, input.sourceEventId, input.traceId, now, (value) => { notice = value; });
     if (corrected) listing = corrected;
     if (input.event.messageType === "location" && input.event.location) {
       listing = await setHomesListingLocation(db, {
@@ -257,18 +260,23 @@ export async function processHomesSupplyConversation(
         return result("homes_listing_media_unavailable", text("Private media capture is unavailable right now. Nothing was saved. Please try again later."), listing.id, 0);
       }
       listing = await saveInboundListingMedia(db, input, scope, listing, now);
-    } else if (!corrected && body && !isResumeIntent(body) && !(await applyCurrentAnswer(db, scope, listing, body, input.sourceEventId, input.traceId, now))) {
-      const field = await currentMissingField(db, scope);
-      return result("homes_listing_answer_invalid", homesReply(invalidAnswerPrompt(field), field === "associated fees" ? [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }] : []), listing.id, 0);
+    } else if (!corrected && body && !isResumeIntent(body)) {
+      const answered = await applyCurrentAnswer(db, scope, listing, body, input.sourceEventId, input.traceId, now);
+      if (!answered) {
+        const field = await currentMissingField(db, scope);
+        return result("homes_listing_answer_invalid", homesReply(invalidAnswerPrompt(field), field === "associated fees" ? feeChoices : []), listing.id, 0);
+      }
+      if (typeof answered === "string") notice = answered;
     } else if (!corrected && body && !isResumeIntent(body)) {
       listing = await getHomesListingOwned(db, scope);
     }
   } catch (error) {
-    return result("homes_listing_input_rejected", text(safeInputError(error)), listing.id, error instanceof SavedFeeClarification ? 1 : 0);
+    return error instanceof SavedFeeClarification ? result("homes_listing_input_rejected", text(error.message), listing.id, 1)
+      : result("homes_listing_input_rejected", text(safeInputError(error)), listing.id, 0);
   }
 
   const missing = await missingFields(db, scope);
-  if (missing.length > 0) return result("homes_listing_progress", nextPrompt(listing, missing), listing.id, 1);
+  if (missing.length > 0) return result("homes_listing_progress", nextPrompt(listing, missing, notice), listing.id, 1);
 
   try {
     const expiresAt = new Date(Date.parse(now) + 15 * 60_000).toISOString();
@@ -309,7 +317,7 @@ async function applyCurrentAnswer(
   sourceEventId: string,
   traceId: string,
   now: string,
-): Promise<boolean> {
+): Promise<boolean | string> {
   const missing = await currentMissingField(db, scope);
   if (missing === "canonical location") {
     await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, areaLabel: body, sourceEventId, traceId, now });
@@ -334,7 +342,7 @@ async function applyCurrentAnswer(
   if (missing === "associated fees") {
     const mutation = { ...scope, expectedVersion: listing.version, sourceEventId, traceId, now };
     if (isFeeCompletion(body)) {
-      const unread = await listHomesUnclearListingFees(db, mutation);
+      const unread = await listHomesUnclearListingFees(db, mutation, await listRentalFeeTypes(db));
       if (unread.length) {
         await recordHomesUnclearListingFee(db, mutation, { finishRequested: unread });
         throw new SavedFeeClarification(`I couldn't read ${unread.join(", ")}. Send the fee again or say No more fees to finish without it.`);
@@ -342,9 +350,7 @@ async function applyCurrentAnswer(
       await updateHomesListingDetails(db, { ...mutation, feesConfirmed: true });
       return true;
     }
-    if (!looksLikeFeeAttempt(body)) return false;
-    await saveListingFee(db, mutation, body);
-    return true;
+    return saveListingFees(db, mutation, body);
   }
   if (missing === "availability date") {
     const availabilityDate = parseDate(body);
@@ -367,6 +373,7 @@ async function applyCorrection(
   sourceEventId: string,
   traceId: string,
   now: string,
+  say: (notice: string) => void,
 ): Promise<HomesListing | undefined> {
   const periodsMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?upfront rent\s+(?:to\s+)?(.+)$/i);
   if (periodsMatch) {
@@ -375,7 +382,11 @@ async function applyCorrection(
     return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentPeriodsDueUpfront: periods, sourceEventId, traceId, now });
   }
   const feeMatch = body.match(/^(?:add|change|update|correct)\s+(?:the\s+)?fee\s+(.+)$/i);
-  if (feeMatch) return saveListingFee(db, { ...scope, expectedVersion: listing.version, sourceEventId, traceId, now }, feeMatch[1]);
+  const savedFees = feeMatch && await saveListingFees(db, { ...scope, expectedVersion: listing.version, sourceEventId, traceId, now }, feeMatch[1]);
+  if (savedFees) {
+    say(savedFees);
+    return getHomesListingOwned(db, scope);
+  }
   const rentMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?rent\s+(?:to\s+)?(.+)$/i);
   if (rentMatch) {
     const rent = parseRent(rentMatch[1]);
@@ -439,9 +450,11 @@ async function currentMissingField(db: AppDatabase, scope: HomesListingScope): P
   return (await missingFields(db, scope))[0] ?? "review";
 }
 
-function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundMessagePayload {
+const feeChoices = [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }];
+
+function nextPrompt(listing: HomesListing, missing: string[], notice = ""): WhatsAppOutboundMessagePayload {
   const field = missing[0] ?? (listing.latitude === undefined ? "canonical location" : "review");
-  const body = ({
+  const body = notice && field === "associated fees" ? `${notice} Add another fee, or choose No more fees.` : `${notice} ${{
     "canonical location": "Share the property's WhatsApp location while you are at the property, or pin it on the map. The exact coordinates stay private.",
     "apartment type": "What type of home is it? For example: two-bedroom flat, self-contained room, or detached house.",
     "rent and period": "What is the rent and period? For example: ₦3,500,000 annual or ₦450,000 monthly.",
@@ -453,8 +466,8 @@ function nextPrompt(listing: HomesListing, missing: string[]): WhatsAppOutboundM
     "interior photo or walkthrough": "Send a private interior photo or short walkthrough video. It will not be echoed back into chat.",
     "exterior or surroundings media": "Now send a private exterior or surroundings photo/video. It will not be echoed back into chat.",
     review: "Review your listing when ready.",
-  }[field] ?? "Continue your listing when ready.");
-  return homesReply(body, field === "associated fees" ? [{ id: "No fees", title: "No fees" }, { id: "No more fees", title: "No more fees" }] : field === "rent periods due upfront" ? [{ id: "unknown", title: "Unknown" }] : field === "review" ? [{ id: "resume", title: "Review listing" }] : []);
+  }[field] ?? "Continue your listing when ready."}`.trim();
+  return homesReply(body, field === "associated fees" ? feeChoices : field === "rent periods due upfront" ? [{ id: "unknown", title: "Unknown" }] : field === "review" ? [{ id: "resume", title: "Review listing" }] : []);
 }
 
 function invalidAnswerPrompt(field: string): string {
@@ -499,7 +512,7 @@ function mediaClassification(event: WhatsAppInboundWebhookEvent, existing: Homes
 }
 
 export function parseRent(value: string): { rentMinorUnits: number; rentPeriod: "monthly" | "annual" } | undefined {
-  const period = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|yearly|annual|annually|per year)\b/i.test(value) ? "annual" : undefined;
+  const period = rentPeriod(value, true);
   const amount = parseListingAmount(value);
   return period && amount ? { rentMinorUnits: amount, rentPeriod: period } : undefined;
 }
@@ -517,59 +530,108 @@ export function isFeeCompletion(value: string): boolean {
   return /^(?:(?:no|none)(?:\s+(?:at all|here))?|no (?:(?:more|other|additional) )?(?:fees?|charges?|extras?)(?: here| at all)?|nothing(?: else| more)?|that(?:['’]s| is) all|(?:all )?done|finished)(?:[, ]+(?:thanks|thank you))?[.!?]*$/i.test(value.trim());
 }
 
-export function looksLikeFeeAttempt(value: string): boolean {
-  return (/\d/.test(value) || (!/\?\s*$/.test(value) && /\b(?:legal|agency|agent|broker|service|maintenance|caution|security|fees?|charges?|deposit)\b/i.test(value)))
-    && !/^(?:can|could|would|do|does|how|what|when|where|which|why|is|are|should)\b/i.test(value.trim());
-}
-
-function listingFeeLabel(value: string): string {
-  return value.replace(/[₦\d].*$/s, "")
-    .replace(/\b(?:monthly|annual|annually|one[ -]time|non[ -]?refundable|refundable|upfront|later)\b/gi, "")
-    .replace(/\s*(?:(?:\bprice(?: is| na| of)?|\bis|\bna|\bNGN|\bN)|[:=-]+)\s*$/i, "").trim();
-}
-
 class SavedFeeClarification extends Error {}
 
-async function saveListingFee(db: AppDatabase, scope: HomesListingScope & {
-  expectedVersion: number; sourceEventId: string; traceId: string; now: string;
-}, body: string): Promise<HomesListing> {
-  let fee: ReturnType<typeof parseFee>;
-  try {
-    fee = parseFee(body);
-  } catch (error) {
-    await recordHomesUnclearListingFee(db, scope, { label: listingFeeLabel(body).replace(/\s+(?:amount pending|unknown(?: yet)?|pending|is negotiable|uncertain)[.!]*$/i, "").slice(0, 100) });
-    throw new SavedFeeClarification(error instanceof Error ? error.message : "I couldn't read the fee.");
-  }
-  return replaceHomesListingFee(db, { ...scope, ...fee, removeIfZero: true });
+type ListingFee = { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number };
+
+const feeAction = "(?:add|include|put|record|change|update)";
+const politeStart = new RegExp(String.raw`^\s*(?:(?:please|pls|abeg|kindly|also|and|then)\s+)*(?:(?:(?:can you|could you|will you|would you|i want to|i(?:['’]d| would) like to|let me)\s+)?${feeAction}\s+)?(?:(?:the|a|an|fee)\s+)*`, "i");
+const question = /^(?:can|could|would|do|does|how|what|when|where|which|why|is|are|should)\b/i;
+const feeTerms = /\b(?:per (?:month|year|annum)|monthly|yearly|annual(?:ly)?|one[ -]?time|non[ -]?refundable|refundable|upfront|included|(?:paid )?separately|later)\b/gi;
+const undecided = /\b(?:(?:amount|is|still|not|yet|to be)\s+)*(?:pending|unknown|negotiable|uncertain|sure|fixed|decided|confirmed|discussed|tbc|tbd)\b.*$/is;
+const connector = /^(?:\W|(?:the|a|for|of|is|na|it|under|about|around)\b)+|(?:[\s:=–—-]|\b(?:is|na|of|at|to|for|price|costs?|about|around|under|NGN|N)\b)+$/gi;
+
+function feeLabel(value: string): string {
+  const tidy = (part: string) => part.replace(undecided, "").replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  const name = tidy(value.replace(/[₦#\d].*$/s, "")) || tidy(value.replace(/^[^₦#\d]*[₦#\d][\d,.]*\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?/i, "").replace(/[₦#\d].*$/s, ""));
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
-export function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number } {
-  const amount = parseListingAmount(value, true);
-  if (amount === undefined) throw new Error("I couldn't read the fee amount. Add ₦ before the exact amount, like: Legal fee ₦100,000.");
-  const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : /\bone[ -]time\b/i.test(value) ? "one_time" : "unknown";
-  const dueTiming = /\b(?:upfront|included)\b/i.test(value) ? "upfront" : /\b(?:later|paid separately)\b/i.test(value) ? "later" : "unknown";
-  const refundable = /\bnon[ -]?refundable\b/i.test(value) ? false : /\brefundable\b/i.test(value) ? true : undefined;
-  const label = listingFeeLabel(value);
-  if (!label) throw new Error("I couldn't read the fee name. Send the name and exact amount, like: Legal fee ₦100,000.");
-  const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
-  const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
-  if (periodMatch && periodsDueUpfront === undefined) throw new Error("I couldn't read how many fee periods are due upfront. Send the fee again with that number.");
-  return { label, amountMinorUnits: amount, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };
+/** Reads every fee in a message. A fee whose amount is not exact is returned as unread, never dropped. `undefined` means the message names no fee. */
+export function readListingFees(body: string, feeNames: string[], unanswered: string[] = []): { fees: ListingFee[]; unread: { label: string; question?: string }[] } | undefined {
+  const aliases = new Set(feeNames.map(name => name.toLowerCase().replace(/\s+(?:fees?|charge|deposit)$/, "").replace(/[^\w /&-]/g, "")).filter(Boolean));
+  const names = [...aliases].join("|");
+  const known = new RegExp(String.raw`\b(?:${names ? `${names}|` : ""}fees?|charges?|deposits?|lev(?:y|ies)|bills?)\b`, "i");
+  const message = body.replace(politeStart, "").replace(/\?\s*$/, "");
+  if (question.test(message)) return undefined;
+  const parts: string[] = [];
+  let separator = "";
+  for (const piece of message.split(/([;\n]|(?<!\d),|,(?!\s*\d)|\+|&|\b(?:and|plus)\b)/i)) {
+    if (/^(?:[;\n,+&]|and|plus)$/i.test(piece)) { separator = piece; continue; }
+    if (!piece.trim()) continue;
+    const spaced = !names || !feeLabel(piece.split(/[₦#\d]/)[0]!) ? piece : piece.replace(new RegExp(String.raw`(\d\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?(?:\s+${feeTerms.source})*)\s+(?=(?:${names})\b)`, "gi"), "$1\n");
+    for (const part of spaced.split("\n").map(value => value.replace(politeStart, "").trim())) {
+      const previous = parts.at(-1), label = feeLabel(part);
+      const compound = `${previous} ${separator} ${label}`.toLowerCase();
+      const reverse = `${label} ${separator} ${previous}`.toLowerCase();
+      const joinsName = !!previous && /^(?:and|&)$/i.test(separator) && !/\d/.test(previous) && feeLabel(previous).length === previous.length
+        && (aliases.has(compound) || aliases.has(reverse) || (!known.test(previous) && !known.test(label)));
+      if (previous !== undefined && (joinsName || !label)) parts[parts.length - 1] = `${previous} ${joinsName ? separator : ""} ${part}`.replace(/\s+/g, " ");
+      else parts.push(part);
+    }
+  }
+  const waiting = unanswered[0];
+  const fees: ListingFee[] = [], unread: { label: string; question?: string }[] = [];
+  for (let part of parts) {
+    let label = feeLabel(part);
+    if (waiting?.startsWith("₦") && part.length === label.length && known.test(label)) part = `${label} ${waiting}`;
+    const waived = /^(?:no|without)\s+(.+)$/i.exec(label);
+    if (waived && !/\d/.test(part) && known.test(label)) { label = waived[1]!; part = `${label} 0`; }
+    if (!/\d/.test(part) && !known.test(part)) continue;
+    let amount: number | undefined, choice: string | undefined;
+    try { if (!/%|\bpercent\b|\beach\b|\d,\s+\d/i.test(part)) amount = parseListingAmount(part, true); } catch (error) { choice = (error as Error).message; }
+    const waitingLabel = waiting && !waiting.startsWith("₦") ? waiting : undefined;
+    const name = label || waitingLabel;
+    const periodMatch = part.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
+    const cadence = rentPeriod(part, true) ?? (/\bone[ -]?time\b/i.test(part) ? "one_time" : "unknown");
+    const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
+    if (periodMatch && periodsDueUpfront === undefined) choice = "How many fee periods are due upfront? Send the fee again with that number.";
+    if (!name || amount === undefined || choice) {
+      unread.push({ label: name ?? (amount === undefined ? part.slice(0, 100) : formatNaira(amount)), ...(choice ? { question: choice } : {}) });
+      continue;
+    }
+    const refundable = /\bnon[ -]?refundable\b/i.test(part) ? false : /\brefundable\b/i.test(part) ? true : undefined;
+    fees.push({ label: name, amountMinorUnits: amount, cadence, dueTiming: /\b(?:upfront|included)\b/i.test(part) ? "upfront" : /\b(?:later|separately)\b/i.test(part) ? "later" : "unknown",
+      ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) });
+  }
+  return fees.length || unread.length ? { fees, unread } : undefined;
+}
+
+async function saveListingFees(db: AppDatabase, scope: HomesListingScope & {
+  expectedVersion: number; sourceEventId: string; traceId: string; now: string;
+}, body: string): Promise<string | false> {
+  const feeTypes = await listRentalFeeTypes(db);
+  const feeNames = feeTypes.filter(type => !type.customNameRequired).flatMap(type => [type.displayName, type.shortName ?? type.displayName, ...type.aliases]);
+  const read = readListingFees(body, feeNames, await listHomesUnclearListingFees(db, scope, feeTypes, "before"));
+  if (!read) return false;
+  const before = new Set((await listHomesListingFees(db, scope)).map(fee => homesFeeKey(fee.label, feeTypes)));
+  const done = read.fees.map(({ label, amountMinorUnits }) => amountMinorUnits ? `Saved ${label} ${formatNaira(amountMinorUnits)}.`
+    : before.has(homesFeeKey(label, feeTypes)) ? `Removed ${label}.` : `${label} is not on this listing.`).join(" ");
+  const unanswered = await db.transaction(async tx => {
+    let { expectedVersion } = scope;
+    for (const [index, fee] of read.fees.entries()) {
+      ({ version: expectedVersion } = await replaceHomesListingFee(tx, { ...scope, ...fee, expectedVersion, removeIfZero: true, feeTypes, sourceEventId: index ? `${scope.sourceEventId}:${index}` : scope.sourceEventId }));
+    }
+    if (read.unread.length) await recordHomesUnclearListingFee(tx, { ...scope, expectedVersion }, { labels: read.unread.map(({ label }) => label) });
+    return listHomesUnclearListingFees(tx, scope, feeTypes, "after");
+  });
+  const first = unanswered[0];
+  if (!first) return done;
+  const choice = read.unread.find(({ label }) => label === first)?.question;
+  throw new SavedFeeClarification([done, choice ?? (first.startsWith("₦") ? `What is ${first} for? Send the fee name and amount, like: Legal fee ${first}.`
+    : `I couldn't read the amount for ${unanswered.join(", ")}. Add ₦ before the exact amount, like: ${first} ₦100,000.`)].filter(Boolean).join(" "));
 }
 
 function parseListingAmount(value: string, allowZero = false): number | undefined {
-  const [amount, extra] = scanLocalValues(value, "listing").amounts;
-  const other = amount?.range ?? extra;
-  if (amount && other) {
-    const range = amount.range && parseLocalMoney(`${amount.token} to ${other.token}`, { declaredCurrency: amount.declared || other.declared });
-    const choices = range && range.ok && range.value.qualifier === "range"
-      ? [range.value.minimumMinorUnits, range.value.maximumMinorUnits].map(formatNaira) : [amount, other].map(homesAmountChoice);
-    throw new Error(`Which listing amount do you mean, ${choices.join(" or ")}?`);
+  const { amounts } = scanLocalValues(value, "listing");
+  const [amount] = amounts;
+  if (!amount) return undefined;
+  if (amount.range || amounts.length > 1) {
+    const choices = amounts.flatMap(({ money }) => !money.ok ? [] : money.value.qualifier === "range" ? [money.value.minimumMinorUnits, money.value.maximumMinorUnits] : [money.value.minorUnits]);
+    throw new Error(`Which listing amount do you mean, ${choices.map(formatNaira).join(" or ")}?`);
   }
-  if (!amount || amount.qualifier !== "exact") return undefined;
-  const parsed = parseLocalMoney(amount.token, { declaredCurrency: amount.declared });
-  return parsed.ok && parsed.value.qualifier === "exact" && (allowZero || parsed.value.minorUnits > 0)
-    ? parsed.value.minorUnits : undefined;
+  return amount.qualifier === "exact" && amount.money.ok && amount.money.value.qualifier === "exact" && (allowZero || amount.money.value.minorUnits > 0)
+    ? amount.money.value.minorUnits : undefined;
 }
 
 function parseDate(value: string): string | undefined {
