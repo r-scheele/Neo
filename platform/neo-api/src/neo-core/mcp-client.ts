@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { Observability } from "../shared/observability";
 import { canonicalJsonString } from "./application-definition";
-import { createMcpWire, McpError, mcpObject, type McpRevision, type McpServerRegistration, type McpTargetScope } from "./mcp-transport";
+import { pruneNeoExternalReceiptKey } from "./external-connections";
+import { boundedJson, createMcpWire, mcpHeaderAnnotations, validateMcpBearer, McpError, mcpObject, type McpRevision, type McpServerRegistration, type McpTargetScope } from "./mcp-transport";
 import { recordNeoWorkspaceAuditEvent } from "./workspace-audit";
 
 type ConnectionBinding = Readonly<{ workspaceId: string; connectionId: string; generation: number }>;
@@ -22,7 +23,7 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     scope: string;
     subjectId: string;
     call: ToolCall;
-  }>) => Promise<boolean>;
+  }>) => Promise<false | { inputSchema: Record<string, unknown> }>;
   /** Load an existing scoped credential. This callback never starts or refreshes authorization. */
   loadBearer?: (registration: McpServerRegistration, binding: ConnectionBinding) => Promise<string | undefined>;
   log?: Observability["log"];
@@ -54,9 +55,13 @@ export function createNeoMcpClient(db: AppDatabase, options: {
   }
 
   function registrationDigest(record: McpServerRegistration): string {
-    // Bind all validated fields, including the endpoint and limits, without persisting their values.
+    // Bind identity and trust, leaving operational bounds outside the persisted fingerprint.
     return createHash("sha256").update(canonicalJsonString({
-      ...record, registryTargetId: record.registryTargetId ?? null,
+      key: record.key, deployment: record.deployment, environment: record.environment,
+      mode: record.mode, provider: record.provider, targetRef: record.targetRef, registryTargetId: record.registryTargetId ?? null,
+      endpoint: record.endpoint, resource: record.resource, metadataOrigins: [...record.metadataOrigins].sort(),
+      issuerOrigins: [...record.issuerOrigins].sort(), clientId: record.clientId, profile: record.profile,
+      allowedRevisions: record.allowedRevisions, toolPolicyRef: record.toolPolicyRef,
     })).digest("hex");
   }
 
@@ -68,10 +73,10 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     }
   }
 
-  function requireNegotiation(row: Connection, record: McpServerRegistration, binding: ConnectionBinding): McpRevision {
+  function requireNegotiation(row: Connection, record: McpServerRegistration): McpRevision {
     const saved = mcpObject(row.mcp_negotiation);
     const revision = record.allowedRevisions[0]!;
-    if (saved?.revision !== revision || saved.generation !== binding.generation
+    if (saved?.revision !== revision
       || saved.registration !== registrationDigest(record)) throw new McpError("version");
     return revision;
   }
@@ -85,7 +90,13 @@ export function createNeoMcpClient(db: AppDatabase, options: {
       if (saved?.generation === binding.generation && saved.registration !== registration) throw new McpError("version");
     }
     await db.transaction(checkBinding);
-    const revision = await wire.negotiate(signal);
+    let revision: McpRevision;
+    try {
+      revision = await wire.negotiate(signal);
+    } catch (error) {
+      await clearRejectedNegotiation(error, record, binding);
+      throw error;
+    }
     await db.transaction(async (tx) => {
       await checkBinding(tx);
       await tx.execute("UPDATE neo_external_connections SET mcp_negotiation = $3::jsonb WHERE workspace_id = $1 AND id = $2",
@@ -94,15 +105,31 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     return revision;
   }
 
+  async function clearRejectedNegotiation(error: unknown, record: McpServerRegistration, binding: ConnectionBinding) {
+    if (!(error instanceof McpError) || !["version", "capability", "session"].includes(error.code)) return;
+    await db.execute(
+      `UPDATE neo_external_connections SET mcp_negotiation = NULL
+       WHERE workspace_id = $1 AND id = $2 AND generation = $3
+       AND mcp_negotiation->>'registration' = $4`,
+      [binding.workspaceId, binding.connectionId, binding.generation, registrationDigest(record)],
+    );
+  }
+
   async function negotiatedRevision(key: string, requestedBinding: ConnectionBinding) {
     const { record, binding } = target(key, requestedBinding);
-    return db.transaction(async (tx) => requireNegotiation(await connection(tx, record, binding), record, binding));
+    return db.transaction(async (tx) => requireNegotiation(await connection(tx, record, binding), record));
   }
 
   async function toolsPage(key: string, requestedBinding: ConnectionBinding, cursor?: string, signal?: AbortSignal) {
     const { record, binding, wire } = target(key, requestedBinding);
-    await db.transaction(async (tx) => requireNegotiation(await connection(tx, record, binding), record, binding));
-    return wire.toolsPage(cursor, await bearerFor(record, binding), signal);
+    await db.transaction(async (tx) => requireNegotiation(await connection(tx, record, binding), record));
+    const bearer = await bearerFor(record, binding);
+    try {
+      return await wire.toolsPage(cursor, bearer, signal);
+    } catch (error) {
+      await clearRejectedNegotiation(error, record, binding);
+      throw error;
+    }
   }
 
   async function dispatch(key: string, requestedBinding: ConnectionBinding, commandId: string, call: ToolCall, signal?: AbortSignal) {
@@ -112,6 +139,7 @@ export function createNeoMcpClient(db: AppDatabase, options: {
       throw new McpError("tool_policy");
     }
     const name = call.name;
+    if (!boundedJson(call.arguments)) throw new McpError("tool_policy");
     let callArguments: string;
     try {
       callArguments = JSON.stringify(call.arguments);
@@ -124,7 +152,7 @@ export function createNeoMcpClient(db: AppDatabase, options: {
 
     async function getCommand(tx: AppDatabase) {
       const row = await connection(tx, record, binding);
-      requireNegotiation(row, record, binding);
+      requireNegotiation(row, record);
       const command = await tx.queryOne<Command>(
         `SELECT scope, subject_id, status FROM neo_external_commands
          WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 FOR UPDATE`,
@@ -139,10 +167,11 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     const approved = await authorizeCall({
       registration: record, binding, commandId, scope: command.scope, subjectId: command.subject_id,
       call: { name, arguments: JSON.parse(callArguments) },
-    }).catch(() => false);
-    if (approved !== true) throw new McpError("tool_policy");
+    }).catch(() => false as const);
+    if (!approved || mcpHeaderAnnotations(approved.inputSchema) !== "none") throw new McpError("tool_policy");
     if (signal?.aborted) throw new McpError("cancelled");
     const bearer = await bearerFor(record, binding);
+    validateMcpBearer(bearer);
     const state = await db.transaction(async (tx) => {
       const current = await getCommand(tx);
       if (current.status !== "queued") return current.status;
@@ -163,14 +192,30 @@ export function createNeoMcpClient(db: AppDatabase, options: {
     } catch (error) {
       const failure = error instanceof McpError ? error : new McpError("transport", "may_have_been_sent");
       if (failure.sendState === "may_have_been_sent") {
+        await clearRejectedNegotiation(failure, record, binding);
         return { state: "unknown" as const, dispatched: true as const, code: failure.code };
       }
-      // The row was claimed before sending. Update only this generation's still-pending row.
-      await db.execute(
-        `UPDATE neo_external_commands SET status = 'failed', updated_at = $5
-         WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 AND status = 'awaiting_receipt'`,
-        [workspaceId, connectionId, generation, commandId, new Date().toISOString()],
-      );
+      await db.transaction(async (tx) => {
+        const workspace = await tx.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]);
+        if (!workspace) return;
+        const row = await tx.queryOne(
+          "SELECT id FROM neo_external_connections WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+          [workspaceId, connectionId],
+        );
+        if (!row) return;
+        const changed = await tx.execute(
+          `UPDATE neo_external_commands SET status = 'queued', updated_at = $5
+           WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND id = $4 AND status = 'awaiting_receipt'`,
+          [workspaceId, connectionId, generation, commandId, new Date().toISOString()],
+        );
+        if (!changed.changes) return;
+        await pruneNeoExternalReceiptKey(tx, workspaceId, connectionId, generation);
+        await recordNeoWorkspaceAuditEvent(tx, {
+          workspaceId, actor: { type: "system" }, action: "neo.external.mcp_dispatch_not_sent",
+          subjectType: "neo_external_connection", subjectId: connectionId, correlationId: commandId,
+          metadata: { generation, code: failure.code },
+        });
+      });
       return { state: "not_sent" as const, dispatched: false as const, code: failure.code };
     }
   }

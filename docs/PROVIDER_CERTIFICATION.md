@@ -110,7 +110,7 @@ Encoded fragments, such as base64 of part of a credential, are not matched.
 
 | Sink | Paths scanned | Credential boundary checked by the tests |
 | --- | --- | --- |
-| Connection entry points | `connect`, `inspect`, `list`, `enqueue`, `dispatch`, `receiveWebhook`, `revoke`, `thrown refusals` | The test scans service results, ignored webhook responses, and thrown refusal messages, properties and JSON. It exercises invalid input, authorization, missing records, conflicts, and blocked operations. |
+| Connection entry points | `connect`, `inspect`, `list`, `enqueue`, `dispatch`, `receiveWebhook`, `revoke`, `listPendingReceipts`, `thrown refusals` | The test scans service results, ignored webhook responses, and thrown refusal messages, properties and JSON. It exercises invalid input, authorization, missing records, conflicts, and blocked operations. |
 | Structured logs and process output | `observability writer`, `stdout`, `stderr` | The test captures structured logs and both process streams, including console output. |
 | Provider health and metrics | `/health/providers` | The provider health response is scanned. The fixture produces no provider metrics. |
 | Workspace audit | `audit events` | The test scans persisted connection audit events. |

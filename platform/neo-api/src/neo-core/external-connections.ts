@@ -134,10 +134,10 @@ async function audit(
   });
 }
 
-async function cancelUnsettled(db: AppDatabase, row: ConnectionRow, now: string) {
+async function cancelQueued(db: AppDatabase, row: ConnectionRow, now: string) {
   await db.execute(
     `UPDATE neo_external_commands SET status = 'cancelled', updated_at = $3
-     WHERE workspace_id = $1 AND connection_id = $2 AND status IN ('queued', 'awaiting_receipt')`,
+     WHERE workspace_id = $1 AND connection_id = $2 AND status = 'queued'`,
     [row.workspace_id, row.id, now],
   );
 }
@@ -155,7 +155,8 @@ function parseEvent(rawBody: Buffer): NeoExternalEvent | undefined {
       || typeof event.connectionId !== "string" || !UUID.test(event.connectionId)
       || typeof event.commandId !== "string" || !UUID.test(event.commandId)
       || typeof event.provider !== "string" || typeof event.targetRef !== "string"
-      || !Number.isSafeInteger(event.generation) || (event.status !== "succeeded" && event.status !== "failed")) return;
+      || !Number.isInteger(event.generation) || event.generation < 1 || event.generation > 2_147_483_647
+      || (event.status !== "succeeded" && event.status !== "failed")) return;
     return event;
   } catch {
     return;
@@ -192,26 +193,63 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
     if (fixture?.workspaceId === workspaceId) return fixture;
   }
 
-  function seal(row: Parameters<typeof credentialAad>[0], credentials: Credentials) {
+  function encrypt(aad: string, value: unknown) {
     const nonce = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", key, nonce);
-    cipher.setAAD(Buffer.from(credentialAad(row)));
-    const encrypted = Buffer.concat([cipher.update(JSON.stringify(credentials)), cipher.final()]);
+    cipher.setAAD(Buffer.from(aad));
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
     return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]).toString("base64");
   }
 
-  function unseal(row: ConnectionRow): Credentials | undefined {
-    if (!row.credential_ciphertext) return;
+  function decrypt(aad: string, ciphertext: string | null): unknown {
+    if (!ciphertext) return;
     try {
-      const envelope = Buffer.from(row.credential_ciphertext, "base64");
+      const envelope = Buffer.from(ciphertext, "base64");
       const decipher = createDecipheriv("aes-256-gcm", key, envelope.subarray(0, 12));
-      decipher.setAAD(Buffer.from(credentialAad(row)));
+      decipher.setAAD(Buffer.from(aad));
       decipher.setAuthTag(envelope.subarray(12, 28));
       const plaintext = Buffer.concat([decipher.update(envelope.subarray(28)), decipher.final()]);
-      return JSON.parse(plaintext.toString("utf8")) as Credentials;
+      return JSON.parse(plaintext.toString("utf8"));
     } catch {
       return;
     }
+  }
+
+  function unseal(row: ConnectionRow): Credentials | undefined {
+    return decrypt(credentialAad(row), row.credential_ciphertext) as Credentials | undefined;
+  }
+
+  function receiptAad(row: ConnectionRow, generation: number) {
+    return JSON.stringify(["neo-external-receipt-v1", row.workspace_id, row.id, row.provider, row.target_ref, generation]);
+  }
+
+  async function retainPendingReceiptKey(tx: AppDatabase, row: ConnectionRow) {
+    const pending = await tx.queryOne(
+      `SELECT id FROM neo_external_commands
+       WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND status = 'awaiting_receipt' LIMIT 1`,
+      [row.workspace_id, row.id, row.generation],
+    );
+    if (!pending || row.status !== "active") return;
+    const secret = unseal(row)?.webhookSecret;
+    if (!secret) throw new NeoExternalError("blocked", "An outstanding command needs its receipt key before changing this connection.");
+    const result = await tx.execute(
+      `UPDATE neo_external_webhook_keys SET receipt_generation = $4, receipt_secret_ciphertext = $5
+       WHERE workspace_id = $1 AND connection_id = $2 AND webhook_key_digest = $3`,
+      [row.workspace_id, row.id, digest(secret), row.generation, encrypt(receiptAad(row, row.generation), secret)],
+    );
+    if (result.changes !== 1) throw new NeoExternalError("blocked", "The receipt key for an outstanding command is unavailable.");
+  }
+
+  async function listPendingReceipts(actor: Actor, connectionId: string) {
+    return db.transaction(async (tx) => {
+      const workspaceId = await requireWorkspace(tx, actor, false);
+      await getConnection(tx, workspaceId, connectionId);
+      return tx.query<{ id: string; generation: number; status: "awaiting_receipt" }>(
+        `SELECT id, generation, status FROM neo_external_commands
+         WHERE workspace_id = $1 AND connection_id = $2 AND status = 'awaiting_receipt' ORDER BY created_at, id`,
+        [workspaceId, connectionId],
+      );
+    });
   }
 
   async function connect(actor: Actor, input: Binding & {
@@ -238,12 +276,13 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         id: existing?.id ?? randomUUID(), workspace_id: workspaceId, provider: input.provider, target_ref: input.targetRef,
         generation: (existing?.generation ?? 0) + 1,
       };
-      const encrypted = seal(row, { token, webhookSecret });
+      if (existing) await retainPendingReceiptKey(tx, existing);
+      const encrypted = encrypt(credentialAad(row), { token, webhookSecret });
       const scopesJson = JSON.stringify([...input.scopes].sort());
       const saved = existing
         ? await tx.queryOne<ConnectionRow>(
           `UPDATE neo_external_connections SET scopes_json = $3, generation = $4, credential_ciphertext = $5,
-             consented_at = $6, updated_at = $6, status = 'active' WHERE workspace_id = $1 AND id = $2 RETURNING *`,
+             consented_at = $6, updated_at = $6, status = 'active', mcp_negotiation = NULL WHERE workspace_id = $1 AND id = $2 RETURNING *`,
           [workspaceId, row.id, scopesJson, row.generation, encrypted, timestamp],
         )
         : await tx.queryOne<ConnectionRow>(
@@ -276,7 +315,7 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         [workspaceId, row.id, digest(webhookSecret)],
       );
       if (!recordedKey) throw new NeoExternalError("invalid_input", "Reauthorization requires a fresh webhook secret.");
-      if (existing) await cancelUnsettled(tx, existing, timestamp);
+      if (existing) await cancelQueued(tx, existing, timestamp);
       await audit(tx, saved, existing ? "reauthorized" : "connected", `${row.id}:${row.generation}`,
         { generation: row.generation, scopeCount: input.scopes.length }, actor.actorUserId);
       return projectConnection(saved);
@@ -313,11 +352,12 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
 
   async function disable(tx: AppDatabase, row: ConnectionRow, status: "revoked" | "reauth_required", actorUserId: string) {
     const timestamp = now().toISOString();
+    await retainPendingReceiptKey(tx, row);
     await tx.execute(
-      "UPDATE neo_external_connections SET status = $3, credential_ciphertext = NULL, updated_at = $4 WHERE workspace_id = $1 AND id = $2",
+      "UPDATE neo_external_connections SET status = $3, credential_ciphertext = NULL, mcp_negotiation = NULL, updated_at = $4 WHERE workspace_id = $1 AND id = $2",
       [row.workspace_id, row.id, status, timestamp],
     );
-    await cancelUnsettled(tx, row, timestamp);
+    await cancelQueued(tx, row, timestamp);
     await audit(tx, row, status, `${row.id}:${row.generation}`, { generation: row.generation }, actorUserId);
   }
 
@@ -339,6 +379,13 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         throw new NeoExternalError("blocked", "The connection has not authorized this scope.");
       }
       const intentKey = digest(input.idempotencyKey);
+      const unresolved = await tx.queryOne(
+        `SELECT id FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2
+         AND generation < $3 AND status = 'awaiting_receipt'
+         AND (idempotency_digest = $4 OR (scope = $5 AND subject_id = $6)) LIMIT 1`,
+        [workspaceId, row.id, row.generation, intentKey, input.scope, input.subjectId],
+      );
+      if (unresolved) throw new NeoExternalError("blocked", "An earlier attempt for this intent is still awaiting a verified receipt.");
       const prior = await tx.queryOne<CommandRow>(
         `SELECT id, scope, subject_id, status FROM neo_external_commands
          WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND idempotency_digest = $4`,
@@ -407,27 +454,34 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
       const target = await tx.queryOne<{ workspace_id: string }>("SELECT workspace_id FROM neo_external_connections WHERE id = $1", [connectionId]);
       if (!target || !await lockSandboxWorkspace(tx, target.workspace_id)) return ignored;
       const row = await getConnection(tx, target.workspace_id, connectionId);
-      const fixture = activeFixture(row);
-      if (!fixture) return ignored;
-      const credentials = unseal(row);
-      if (!credentials || !equalDigest(digest(credentials.token), fixture.credentialDigest)) return ignored;
-      const expected = createHmac("sha256", Buffer.from(credentials.webhookSecret, "hex")).update(timestamp + ".").update(rawBody).digest("hex");
-      if (!equalDigest(signature, expected)) return ignored;
       const event = parseEvent(rawBody);
       if (!event || event.provider !== row.provider || event.targetRef !== row.target_ref
-        || event.connectionId !== row.id || event.generation !== row.generation) return ignored;
+        || event.connectionId !== row.id) return ignored;
+      const retained = await tx.queryOne<{ receipt_secret_ciphertext: string }>(
+        `SELECT receipt_secret_ciphertext FROM neo_external_webhook_keys
+         WHERE workspace_id = $1 AND connection_id = $2 AND receipt_generation = $3`,
+        [row.workspace_id, row.id, event.generation],
+      );
+      const current = event.generation === row.generation ? activeFixture(row) : undefined;
+      const credentials = current ? unseal(row) : undefined;
+      const secret = retained ? decrypt(receiptAad(row, event.generation), retained.receipt_secret_ciphertext)
+        : credentials && current && equalDigest(digest(credentials.token), current.credentialDigest) ? credentials.webhookSecret
+        : undefined;
+      if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return ignored;
+      const expected = createHmac("sha256", Buffer.from(secret, "hex")).update(timestamp + ".").update(rawBody).digest("hex");
+      if (!equalDigest(signature, expected)) return ignored;
       const command = await tx.queryOne<CommandRow>(
         `SELECT id, generation, scope, subject_id, status FROM neo_external_commands
          WHERE workspace_id = $1 AND connection_id = $2 AND id = $3 AND generation = $4`,
         [row.workspace_id, row.id, event.commandId, event.generation],
       );
-      if (!command || !fixture.scopes.includes(command.scope) || !grantedScopes(row).includes(command.scope)) return ignored;
+      if (!command) return ignored;
       const receiptKey = digest(event.eventId);
       const bodyDigest = digest(rawBody);
       const prior = await tx.queryOne<{ body_digest: string }>(
         `SELECT body_digest FROM neo_external_receipts
          WHERE workspace_id = $1 AND connection_id = $2 AND generation = $3 AND event_digest = $4`,
-        [row.workspace_id, row.id, row.generation, receiptKey],
+        [row.workspace_id, row.id, event.generation, receiptKey],
       );
       if (prior) return prior.body_digest === bodyDigest ? { outcome: "duplicate" as const } : ignored;
       if (command.status !== "awaiting_receipt") return ignored;
@@ -436,15 +490,16 @@ export function createNeoExternalConnections(db: AppDatabase, config: {
         `INSERT INTO neo_external_receipts
            (workspace_id, connection_id, generation, command_id, event_digest, body_digest, status, received_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [row.workspace_id, row.id, row.generation, command.id, receiptKey, bodyDigest, event.status, receivedAt],
+        [row.workspace_id, row.id, event.generation, command.id, receiptKey, bodyDigest, event.status, receivedAt],
       );
       await updateCommand(tx, row, command.id, event.status, receivedAt);
-      await audit(tx, row, "command_reconciled", command.id, { status: event.status });
+      await pruneNeoExternalReceiptKey(tx, row.workspace_id, row.id, event.generation);
+      await audit(tx, row, "command_reconciled", command.id, { status: event.status, generation: event.generation });
       return { outcome: "accepted" as const };
     });
   }
 
-  return { connect, inspect, list, revoke, enqueue, dispatch, receiveWebhook };
+  return { connect, inspect, list, listPendingReceipts, revoke, enqueue, dispatch, receiveWebhook };
 }
 
 function dispatchFixture(fixture: NeoExternalFixture, command: NeoExternalCommand, token: string) {
@@ -456,5 +511,16 @@ async function updateCommand(db: AppDatabase, row: ConnectionRow, commandId: str
   await db.execute(
     "UPDATE neo_external_commands SET status = $4, updated_at = $5 WHERE workspace_id = $1 AND connection_id = $2 AND id = $3",
     [row.workspace_id, row.id, commandId, status, now],
+  );
+}
+
+export async function pruneNeoExternalReceiptKey(tx: AppDatabase, workspaceId: string, connectionId: string, generation: number) {
+  await tx.execute(
+    `UPDATE neo_external_webhook_keys SET receipt_generation = NULL, receipt_secret_ciphertext = NULL
+     WHERE workspace_id = $1 AND connection_id = $2 AND receipt_generation = $3
+     AND NOT EXISTS (
+       SELECT 1 FROM neo_external_commands WHERE workspace_id = $1 AND connection_id = $2
+       AND generation = $3 AND status = 'awaiting_receipt'
+     )`, [workspaceId, connectionId, generation],
   );
 }

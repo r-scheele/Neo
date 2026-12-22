@@ -122,12 +122,63 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
   }
 }
 
-function readReply(body: string, contentType: string, id: string): Reply {
+const maxDepth = 48;
+const maxTools = 100;
+const maxToolBytes = 16_384;
+const ignoredNotifications = new Set(["notifications/progress", "notifications/message", "notifications/tools/list_changed"]);
+
+export function boundedJson(value: unknown): boolean {
+  const pending = [{ value, depth: 0 }];
+  let nodes = 0;
+  while (pending.length) {
+    const item = pending.pop()!;
+    if (++nodes > 100_000 || item.depth > maxDepth) return false;
+    if (item.value && typeof item.value === "object") {
+      for (const child of Object.values(item.value)) pending.push({ value: child, depth: item.depth + 1 });
+    }
+  }
+  return true;
+}
+
+export function validateMcpBearer(value: string | undefined): void {
+  if (value !== undefined && (typeof value !== "string" || !/^[A-Za-z0-9._~+/-]+=*$/u.test(value) || value.length > 4096)) {
+    throw new McpError("tool_policy");
+  }
+}
+
+/** Header annotations are supported for discovery only when statically reachable and valid. */
+export function mcpHeaderAnnotations(schema: unknown): "none" | "present" | "invalid" {
+  if (!mcpObject(schema) || !boundedJson(schema)) return "invalid";
+  const pending = [{ value: schema, property: false, reachable: true }];
+  const headers = new Set<string>();
+  while (pending.length) {
+    const { value, property, reachable } = pending.pop()!;
+    if (!value || typeof value !== "object") continue;
+    const object = mcpObject(value);
+    if (object && Object.hasOwn(object, "x-mcp-header")) {
+      const header = object["x-mcp-header"];
+      if (!property || !reachable || typeof header !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(header)
+        || typeof object.type !== "string" || !["string", "integer", "boolean"].includes(object.type) || headers.has(header.toLowerCase())) return "invalid";
+      headers.add(header.toLowerCase());
+    }
+    for (const [key, child] of Object.entries(value)) {
+      const properties = reachable && key === "properties" ? mcpObject(child) : undefined;
+      if (properties) {
+        for (const definition of Object.values(properties)) pending.push({ value: definition, property: true, reachable: true });
+      } else {
+        pending.push({ value: child, property: false, reachable: false });
+      }
+    }
+  }
+  return headers.size ? "present" : "none";
+}
+
+async function readReply(response: Response, maxBytes: number, contentType: string, id: string): Promise<Reply> {
   let reply: Reply | undefined;
-  function parse(text: string): void {
+  function parse(text: string, stream: boolean): void {
     const message = mcpObject(JSON.parse(text));
-    if (message?.jsonrpc !== "2.0") invalid("reply");
-    if (contentType === "text/event-stream" && message.method === "notifications/progress"
+    if (message?.jsonrpc !== "2.0" || !boundedJson(message)) invalid("reply");
+    if (stream && typeof message.method === "string" && ignoredNotifications.has(message.method)
       && !Object.hasOwn(message, "id") && !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) return;
     if (reply || message.id !== id || Object.hasOwn(message, "method")) invalid("reply");
     const result = mcpObject(message.result);
@@ -138,23 +189,51 @@ function readReply(body: string, contentType: string, id: string): Reply {
     else invalid("reply");
   }
   if (contentType === "application/json") {
-    parse(body);
-  } else {
-    let data: string[] = [];
-    for (const line of body.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/gu) ?? []) {
-      const end = /[\r\n]$/u.test(line);
-      if (!end) invalid("reply");
-      const field = line.replace(/\r\n$|[\r\n]$/u, "");
-      if (!field) {
-        if (data.length) parse(data.join("\n"));
-        data = [];
-      } else if (field === "data" || field.startsWith("data:")) {
-        data.push(field.slice(5).replace(/^ /u, ""));
-      }
-    }
-    if (data.length) invalid("reply");
+    parse(await readBody(response, maxBytes), false);
+    return reply ?? invalid("reply");
   }
-  return reply ?? invalid("reply");
+  const reader = response.body?.getReader();
+  if (!reader) invalid("reply");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let line = "";
+  let data: string[] = [];
+  let skipLf = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        decoder.decode();
+        return reply ?? invalid("reply");
+      }
+      bytes += value.byteLength;
+      if (bytes > maxBytes) invalid("response_size");
+      const chunk = decoder.decode(value, { stream: true });
+      for (const char of chunk) {
+        if (skipLf && char === "\n") {
+          skipLf = false;
+          continue;
+        }
+        skipLf = char === "\r";
+        if (char !== "\n" && !skipLf) {
+          line += char;
+          continue;
+        }
+        if (!line) {
+          const event = data.join("\n");
+          if (event) parse(event, true);
+          data = [];
+        } else if (line === "data" || line.startsWith("data:")) {
+          data.push(line.slice(5).replace(/^ /u, ""));
+        }
+        line = "";
+      }
+      // Process the whole chunk for duplicate replies, then close instead of waiting for a server EOF.
+      if (reply) return reply;
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** Internal wire adapter. Callers must use the connection service to dispatch tools. */
@@ -190,8 +269,8 @@ export function createMcpWire(
         headers["Mcp-Method"] = method;
         if (method === "tools/call") headers["Mcp-Name"] = String(params.name);
       }
+      validateMcpBearer(bearer);
       if (bearer !== undefined) {
-        if (!/^[A-Za-z0-9._~+/-]+=*$/u.test(bearer) || bearer.length > 4096) throw new McpError("tool_policy");
         headers.Authorization = `Bearer ${bearer}`;
       }
       const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
@@ -205,20 +284,20 @@ export function createMcpWire(
         if (response.status !== 202 || (await readBody(response, record.maxBytes)) !== "") invalid("reply");
         return;
       }
-      const versionProbeError = method === "server/discover" && response.status === 400;
-      if (response.status !== 200 && !versionProbeError) invalid("status");
+      const modernBadRequest = record.profile === "modern" && response.status === 400;
+      if (response.status !== 200 && !modernBadRequest) invalid("status");
       const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-      if (mediaType !== "application/json" && (versionProbeError || mediaType !== "text/event-stream")) invalid("content_type");
-      const reply = readReply(await readBody(response, record.maxBytes), mediaType, id);
+      if (mediaType !== "application/json" && (modernBadRequest || mediaType !== "text/event-stream")) invalid("content_type");
+      const reply = await readReply(response, record.maxBytes, mediaType, id);
       if (reply.error) {
-        if (method === "server/discover" && reply.error.code === -32022) {
+        if (record.profile === "modern" && reply.error.code === -32022) {
           // This profile has one implemented revision. An error for that revision cannot select a different one.
           invalid("version");
         }
-        invalid("rpc");
+        invalid(modernBadRequest && method !== "server/discover" ? "status" : "rpc");
       }
-      if (versionProbeError) invalid("status");
-      if (record.profile === "modern" && reply.result.resultType !== "complete"
+      if (modernBadRequest) invalid("status");
+      if (record.profile === "modern" && reply.result.resultType !== undefined && reply.result.resultType !== "complete"
         && !(method === "tools/call" && reply.result.resultType === "input_required")) invalid("result_type");
       if (method === "server/discover" || method === "initialize") {
         const { supportedVersions, protocolVersion, capabilities } = reply.result;
@@ -228,6 +307,7 @@ export function createMcpWire(
       }
       if (method === "tools/list" && (!Array.isArray(reply.result.tools)
         || (reply.result.nextCursor !== undefined && typeof reply.result.nextCursor !== "string"))) invalid("reply");
+      if (bearer && JSON.stringify(reply.result).includes(bearer)) invalid("reply");
       return reply.result;
     } catch (error) {
       const safeError = error instanceof McpError ? error
@@ -259,7 +339,11 @@ export function createMcpWire(
     async toolsPage(cursor?: string, bearer?: string, signal?: AbortSignal) {
       const result = await exchange("tools/list", cursor === undefined ? {} : { cursor }, signal, bearer);
       if (!result) invalid("reply");
-      return { tools: result.tools as unknown[], nextCursor: result.nextCursor as string | undefined };
+      const tools = result.tools as unknown[];
+      if (tools.length > maxTools || tools.some((tool) => Buffer.byteLength(JSON.stringify(tool), "utf8") > maxToolBytes)) {
+        invalid("response_size");
+      }
+      return { tools: tools.filter((tool) => mcpHeaderAnnotations(mcpObject(tool)?.inputSchema) !== "invalid"), nextCursor: result.nextCursor as string | undefined };
     },
     async call(name: string, args: Data, bearer?: string, signal?: AbortSignal) {
       return await exchange("tools/call", { name, arguments: args }, signal, bearer) ?? invalid("reply");

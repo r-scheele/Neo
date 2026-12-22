@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import tls from "node:tls";
 import { gzipSync } from "node:zlib";
 
+import { createMcpWire } from "../src/neo-core/mcp-transport";
 import { createGuardedFetch, GuardedHttpsError } from "../src/shared/guarded-https";
 import { buyerCheckoutFlowImage } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow-image";
 import { createBuyerCheckoutFlowSession, processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
@@ -486,6 +487,36 @@ test("checkout image preserves remote and data URI size and type checks", async 
   assert.equal(await dataImage("webp", png), placeholder);
   assert.equal(await dataImage("png", oversized), placeholder);
   assert.equal(lookup.mock.callCount(), 7);
+  await local.assertClosed();
+});
+
+test("MCP negotiation uses guarded DNS, verified TLS and one POST", async (t) => {
+  const lookups = stubDns(t, () => [{ address: PUBLIC_V4, family: 4 }]);
+  let posts = 0;
+  const local = await localServer(t, async (req, res) => {
+    posts++;
+    assert.equal(req.method, "POST");
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    assert.equal(message.method, "server/discover");
+    assert.deepEqual(message.params._meta["io.modelcontextprotocol/clientCapabilities"], {});
+    assert.equal(req.headers.authorization, undefined);
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      jsonrpc: "2.0", id: message.id, result: { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } },
+    }));
+  });
+  const { dial } = localDial(t, local.port);
+  const revision = await createMcpWire({
+    key: "synthetic", revision: 1, deployment: "synthetic", environment: "test", mode: "sandbox",
+    provider: "synthetic", targetRef: "synthetic", endpoint: URL_BASE + "/mcp", resource: URL_BASE + "/mcp",
+    metadataOrigins: [URL_BASE], issuerOrigins: [URL_BASE], clientId: "synthetic", profile: "modern",
+    allowedRevisions: ["2026-07-28"], toolPolicyRef: "synthetic", timeoutMs: 1000, maxBytes: 1024, enabled: true,
+  }).negotiate();
+  assert.equal(revision, "2026-07-28");
+  assert.equal(posts, 1);
+  assert.equal(lookups.mock.callCount(), 1);
+  assert.equal(dial.mock.callCount(), 1);
   await local.assertClosed();
 });
 
