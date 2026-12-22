@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import type { Observability } from "../shared/observability";
-import { requestCorrelationId } from "../shared/request-correlation";
+import { isExecutionTraceId, requestCorrelationId } from "../shared/request-correlation";
 import { readQueueTrace, validQueueTraceLookup } from "../shared/queue-observability";
 import { resolveNeoCoreTenantContext } from "./tenant-isolation";
 
@@ -36,10 +36,12 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
       const requestId = requestCorrelationId();
       let scope: SubmissionScope | undefined;
       let failure: unknown;
+      let rateLimitRule: string | undefined;
       return {
         requestId,
         linkSubmission(submission: SubmissionScope) { scope = submission; },
         recordFailure(error: unknown) { failure = error; },
+        recordRateLimit(rule: string) { rateLimitRule = rule; },
         finish(status: number) {
           observability.log({
             event: "neo_core.operation", operation, requestId, status,
@@ -47,15 +49,29 @@ export function createNeoCoreTelemetry(observability: Observability, correlation
             traceId: submissionTrace(scope) ?? requestId,
             outcome: status < 400 ? "completed" : status < 500 ? "blocked" : "failed",
             durationMs: Math.max(0, Date.now() - startedAt),
-            ...(status >= 500 && errorMetadata(failure)),
+            ...(status >= 500 && operationErrorMetadata(failure)),
+            ...(status === 429 && rateLimitRule ? { rule: rateLimitRule } : {}),
           });
         },
       };
     },
+    scheduledResult(input: {
+      executionTraceId: string; scope?: SubmissionScope; dueAt?: string; startedAt: number; status: string; attempt: number;
+    }) {
+      const requestId = requestCorrelationId();
+      observability.log({
+        event: "neo_core.operation", operation: "scheduled_action", requestId,
+        traceId: submissionTrace(input.scope) ?? requestId,
+        executionTraceId: isExecutionTraceId(input.executionTraceId) ? input.executionTraceId : undefined,
+        outcome: input.status, attempt: input.attempt,
+        overdueMs: input.dueAt ? Math.max(0, input.startedAt - Date.parse(input.dueAt)) : undefined,
+        durationMs: Math.max(0, Date.now() - input.startedAt),
+      });
+    },
   };
 }
 
-function errorMetadata(error: unknown) {
+export function operationErrorMetadata(error: unknown) {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   if (matches(code, ["EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EAI_AGAIN"])) {
     return { errorClass: "SystemError", errorCode: code };
@@ -63,7 +79,13 @@ function errorMetadata(error: unknown) {
   if (matches(code, ["42P01", "P0001", "40001", "40P01", "23505", "23503", "57014", "53200"])) {
     return { errorClass: "DatabaseError", errorCode: code };
   }
-  return { errorClass: "Error", errorCode: "internal_error" };
+  if (error instanceof Error && error.constructor.name.startsWith("Neo") && matches(code, [
+    "invalid_input", "not_found", "forbidden", "conflict", "unavailable", "blocked", "invalid_signature",
+    "invalid_token", "invalid_transition", "integrity_error", "tenant_mismatch", "workspace_inactive",
+    "instance_closed", "capacity_full", "participant_limit", "payment_mismatch", "invalid_payload",
+    "stale_preview", "incompatible_change", "confirmation_required", "invalid_mapping", "retired",
+  ])) return { errorClass: "NeoError", errorCode: code };
+  return { errorClass: error instanceof TypeError ? "TypeError" : "Error", errorCode: "internal_error" };
 }
 
 function matches(code: unknown, known: readonly string[]): code is string {

@@ -20,12 +20,17 @@ export function isExecutionTraceId(value: unknown): value is string {
   return typeof value === "string" && EXECUTION_TRACE_ID.test(value);
 }
 
-const executionTrace = new AsyncLocalStorage<{ kind: "inbox" | "outbox"; tenantId: string; id: string }>();
+const executionTrace = new AsyncLocalStorage<{ kind: "inbox" | "outbox"; tenantId: string; id: string; traceId: string }>();
 
 export function withExecutionTrace<T>(
-  kind: "inbox" | "outbox", source: { tenantId: string; id: string }, run: () => T,
+  kind: "inbox" | "outbox", source: { tenantId: string; id: string; traceId: string }, run: () => T,
 ): T {
-  return executionTrace.run({ kind, tenantId: source.tenantId, id: source.id }, run);
+  return executionTrace.run({ kind, tenantId: source.tenantId, id: source.id, traceId: source.traceId }, run);
+}
+
+export function currentInboxExecutionTrace(tenantId: string, id: string) {
+  const source = executionTrace.getStore();
+  return source?.kind === "inbox" && source.tenantId === tenantId && source.id === id ? source.traceId : undefined;
 }
 
 export function storedExecutionTraceId(traceId: string, rowId: string): string {

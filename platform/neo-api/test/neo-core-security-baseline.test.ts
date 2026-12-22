@@ -50,6 +50,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
       assert.deepEqual(events.slice(-2).map(({ operation: value, status }) => [value, status]), [
         [operation, first.status], [operation, 429],
       ]);
+      assert.equal(events.at(-1)?.rule, rule);
     }
     const buckets = await db.query<{ bucket_key: string }>("SELECT bucket_key FROM rate_limit_buckets");
     assert.equal(buckets.length, routes.length);

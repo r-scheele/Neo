@@ -146,6 +146,15 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     for (const operation of ["submission_status", "payment_checkout"]) {
       assert.ok(spans.some((span) => span.operation === operation && span.status === 200 && span.traceId === captured?.traceId));
     }
+    const deadlineForTelemetry = performance.now() + 4_000;
+    while (!events.some(({ operation }) => operation === "scheduled_action")) {
+      assert.ok(performance.now() < deadlineForTelemetry, "Expected the detached schedule observation.");
+      await delay(25);
+    }
+    const scheduled = events.find(({ operation }) => operation === "scheduled_action");
+    assert.equal(scheduled?.traceId, captured?.traceId);
+    assert.match(String(scheduled?.executionTraceId), /^trace_/);
+    assert.equal(scheduled?.attempt, 1);
     const logOutput = JSON.stringify(events);
     for (const privateValue of [programmeSandboxSecret, placed.workspaceId, placed.submissionId, placed.formToken,
       placed.statusToken, placedCookie, capture.signature, intent.provider_reference, "Tomi Ade", "NEO-ACAD-000101"]) {

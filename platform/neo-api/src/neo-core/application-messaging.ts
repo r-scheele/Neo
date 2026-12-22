@@ -1,9 +1,9 @@
-import { measureProviderCall } from "../shared/observability";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, lockMessageClaim, NEO_APPLICATION_MESSAGE, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
+import { measureProviderCall, providerStatusOutcome } from "../shared/observability";
 import type { ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
 import { StagingWhatsAppDispatchError, type MetaWhatsAppStatusReceipt } from "../shared/whatsapp-provider";
@@ -553,14 +553,10 @@ function beginMessageSend(
       resolve({ status: "reconciling" });
     }, 10_000);
   });
-  let attempt: Promise<AdapterResult>;
-  try {
-    attempt = measureProviderCall("messaging", () => adapter.send({ ...input, signal: controller.signal }));
-  } catch (error) {
-    clearTimeout(timer);
-    return Promise.resolve<AdapterResult>({ status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling" });
-  }
-  return Promise.race([attempt, timeout]).catch((error: unknown): AdapterResult => ({
+  return measureProviderCall("messaging",
+    () => Promise.race([adapter.send({ ...input, signal: controller.signal }), timeout]),
+    (result) => providerStatusOutcome(result.status),
+  ).catch((error: unknown): AdapterResult => ({
     status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling",
   })).finally(() => clearTimeout(timer));
 }

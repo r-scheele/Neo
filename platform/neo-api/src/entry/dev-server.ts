@@ -1,3 +1,4 @@
+import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
@@ -11,7 +12,7 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
@@ -19,7 +20,7 @@ import { releaseExpiredHomesErasureHolds } from "../homes/homes-privacy";
 import { withNeoMonthlyReportOutbox } from "../neo-core/programme-report-schedules";
 import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights";
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
-import { createNeoCoreTelemetry, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
+import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
@@ -48,7 +49,7 @@ import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-pa
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
-import { createObservability, httpTelemetryRoute, measureProviderCall, type Observability, type ProviderEventInput } from "../shared/observability";
+import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
 import { type OperationalClosureInput } from "../shared/operational-closure";
 import { runtimeOperationalClosure } from "../shared/operational-closure-runtime";
 import { operationsConvergenceScannerSnapshot } from "../shared/operations/convergence-scanner";
@@ -118,6 +119,10 @@ const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", window
 const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
 
+function isOpaqueHoldId(id: string): boolean {
+  return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id);
+}
+
 /** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
 export function durableWorkerFailureCode(error: unknown): string {
   const code = typeof error === "object" && error !== null && "code" in error ? (error as { code: unknown }).code : undefined;
@@ -158,19 +163,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);
   const platformTraceTenants = new Set(["neo", HOMES_MOBILE_DEFAULT_TENANT_ID, ...[...whatsappRoutesById.values()].map((route) => route.tenantId)]);
-
-  function measuredWhatsApp(provider: WhatsAppProvider): WhatsAppProvider {
-    return {
-      ...provider,
-      sendMessage: (message) => measureProviderCall("messaging", () => provider.sendMessage(message)),
-      ...(provider.prepareMessageSend && {
-        async prepareMessageSend(message: WhatsAppOutboundMessage) {
-          const send = await provider.prepareMessageSend!(message);
-          return () => measureProviderCall("messaging", send);
-        },
-      }),
-    };
-  }
 
   function stageProvider(provider: WhatsAppProvider, phoneId: string | undefined): WhatsAppProvider {
     const guard = stagingWhatsAppDispatchGuard(env, phoneId);
@@ -230,19 +222,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
   const homesBetaPolicy = homesClosedBetaPolicy(env);
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), staging ? undefined : betaPolicy);
-  const payoutProvider = createCertifiedPayoutProvider(db, {
-    ...rawPayoutProvider,
-    createTransfer: (request) => measureProviderCall("payout", () => rawPayoutProvider.createTransfer(request)),
-  }, providerCertificationGate(env, certificationTargets.payout));
-  const logisticsProvider = createCertifiedLogisticsProvider(db, {
-    ...rawLogisticsProvider,
-    quoteShipment: (request) => measureProviderCall("logistics", () => rawLogisticsProvider.quoteShipment(request)),
-    createShipment: (request) => measureProviderCall("logistics", () => rawLogisticsProvider.createShipment(request)),
-  }, providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
+  const payoutProvider = createCertifiedPayoutProvider(db, observePayoutProvider(rawPayoutProvider), providerCertificationGate(env, certificationTargets.payout));
+  const logisticsProvider = createCertifiedLogisticsProvider(db, observeLogisticsProvider(rawLogisticsProvider), providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
   // Staging WhatsApp keeps the closed-beta tester lane so allowlisted testers get replies before
   // certification. stageProvider still refuses any recipient outside STAGING_ALLOWED_RECIPIENT_PHONES
   // and any production sender before this runs. Other staging provider effects stay certification-only.
-  const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, measuredWhatsApp(rawWhatsAppProvider),
+  const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, observeWhatsAppProvider(rawWhatsAppProvider),
     providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
   const homesSearchHandler = createHomesSearchAgentHandler({
@@ -274,7 +259,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       routeId,
       stageProvider(createCertifiedWhatsAppProvider(
         db,
-        measuredWhatsApp(provider),
+        observeWhatsAppProvider(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
         closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
       ), route?.addressId),
@@ -330,14 +315,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
     ],
   });
-  const paymentProvider = createCertifiedPaymentProvider(db, {
-    ...rawPaymentProvider,
-    initiatePayment: (request) => measureProviderCall("payment", () => rawPaymentProvider.initiatePayment(request)),
-    ...(rawPaymentProvider.createRefund && {
-      createRefund: (request: Parameters<NonNullable<PaymentProvider["createRefund"]>>[0]) =>
-        measureProviderCall("payment", () => rawPaymentProvider.createRefund!(request)),
-    }),
-  }, {
+  const paymentProvider = createCertifiedPaymentProvider(db, observePaymentProvider(rawPaymentProvider), {
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
   }, staging ? undefined : betaPolicy);
@@ -429,7 +407,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
   };
   const workerId = randomUUID();
-  let lastWorkerCheckpoint = 0;
   let workerRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
@@ -437,6 +414,13 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
   let lastIdentityProofPurge = 0;
+  const checkpoint = () => {
+    if (shuttingDown || input.workerEnabled?.() === false) return;
+    telemetryWriter?.checkpoint(workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date().toISOString());
+  };
+  checkpoint();
+  const checkpointInterval = telemetryWriter ? setInterval(checkpoint, 5_000) : undefined;
+  checkpointInterval?.unref();
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
@@ -469,9 +453,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           // Each hold is released on its own; a failing one is named by its opaque ID only.
           await releaseExpiredHomesErasureHolds(db).then((sweep) => {
             if (env.APP_ENV === "test") return;
-            if (sweep.failed.length) console.error("Homes erasure hold releases failed", sweep.failed.length);
+            if (sweep.failed.length) console.error("Homes erasure hold releases failed", sweep.failed.length,
+              sweep.failed.map(({ holdId }) => holdId).filter(isOpaqueHoldId));
             // A hold past its expiry by more than a sweep interval breaks the 90-day promise: count and IDs only.
-            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count);
+            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.filter(isOpaqueHoldId));
           }).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", durableWorkerFailureCode(error));
           });
@@ -490,14 +475,25 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
+          const startedAt = Date.now();
           const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run) : await run();
+          const command = result.outbox;
+          if (command?.commandType === NEO_SCHEDULED_COMMAND) {
+            telemetryWriter?.readAfterCommit(`SELECT action.workspace_id, action.submission_id, action.due_at
+              FROM neo_scheduled_actions action JOIN outbox_commands command
+                ON command.id = action.outbox_id AND command.tenant_id = action.workspace_id
+              WHERE command.id = $1 AND command.tenant_id = $2 AND command.privacy_erased_at IS NULL AND command.trace_id <> '[erased]'`,
+            [command.id, command.tenantId], ([row]) => {
+              const scope = typeof row?.submission_id === "string" && typeof row?.workspace_id === "string"
+                ? { submissionId: row.submission_id, workspaceId: row.workspace_id } : undefined;
+              neoCoreTelemetry.scheduledResult({
+                executionTraceId: command.traceId, scope, dueAt: typeof row?.due_at === "string" ? row.due_at : undefined,
+                startedAt, status: command.status, attempt: command.attempts,
+              });
+            });
+          }
           if (!result.inbox && !result.outbox) break;
-        }
-        const checkpointAt = Date.now();
-        if (checkpointAt - lastWorkerCheckpoint >= 5_000) {
-          lastWorkerCheckpoint = checkpointAt;
-          telemetryWriter?.checkpoint(workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date(checkpointAt).toISOString());
         }
       }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
@@ -623,12 +619,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         secret: neoRateLimitSecret, trustedProxyHops: env.TRUSTED_PROXY_HOPS, resolveSession: resolveNeoSession,
       });
       if (rateLimit) {
-        if (!neoRequest) observability.log({
+        if (neoRequest) neoRequest.recordRateLimit(rateLimit.rule);
+        else observability.log({
           event: "rate_limit.blocked",
           level: "warn",
           method: request.method ?? "UNKNOWN",
           path: logPath,
           requestId,
+          rule: rateLimit.rule,
           status: 429,
         });
         send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), {
@@ -790,7 +788,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const traceId = url.searchParams.get("traceId");
         const tenantId = url.searchParams.get("tenantId") ?? "neo";
         const result = traceId === null
-          ? await queueOperationsHealth(db, env.APP_ENV)
+          ? await queueOperationsHealth(db, env.APP_ENV, undefined, [...platformTraceTenants])
           : await readQueueTrace(db, tenantId, traceId, { requireWorkspace: !platformTraceTenants.has(tenantId) });
         send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }), headers);
         return;
@@ -1083,23 +1081,27 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     } catch (error) {
       const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
       if (neoRequest) neoRequest.recordFailure(error);
-      else observability.log({ event: "http.error", level: "error", path: logPath, requestId, status });
+      else observability.log({ event: "http.error", level: "error", path: logPath, requestId, status, ...operationErrorMetadata(error) });
       send(status, "application/json", JSON.stringify({ ok: false, error: status === 413 ? "Request body too large." : "Request failed." }));
     }
   });
 
-  server.once("close", () => {
-    shuttingDown = true;
-    if (workerInterval) clearInterval(workerInterval);
-    void telemetryWriter?.close().catch(() => undefined);
-  });
   const originalClose = server.close.bind(server);
+  let telemetryShutdown: Promise<void> | undefined;
+  const stopTelemetry = () => {
+    if (checkpointInterval) clearInterval(checkpointInterval);
+    return telemetryShutdown ??= telemetryWriter?.close().catch(() => undefined) ?? Promise.resolve();
+  };
   server.close = ((callback?: (error?: Error) => void) => {
     shuttingDown = true;
     if (workerInterval) clearInterval(workerInterval);
+    if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
       if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
-      originalClose(callback);
+      void stopTelemetry().then(() => {
+        if (server.listening) originalClose(callback);
+        else { server.emit("close"); callback?.(); }
+      });
     };
     closeWhenIdle();
     return server;
@@ -1183,7 +1185,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const shutdown = (signal: string) => {
     console.log(`${signal} received; closing Neo.`);
     if (env.PROCESS_ROLE === "worker") {
-      server.emit("close");
+      server.close();
       process.exitCode = 0;
       return;
     }

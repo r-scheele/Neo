@@ -345,7 +345,7 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
 }
 
 export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: unknown, now: string = new Date().toISOString()): Promise<InboxEvent> {
-  const terminal = event.attempts >= event.maxAttempts || !isTransient(error);
+  const terminal = event.attempts >= event.maxAttempts || !isTransientProviderFailure(error);
   const status: InboxStatus = terminal ? "dead_letter" : "retry";
   const next = terminal ? now : retryAt(event.attempts, now, event.id);
   return await db.transaction(async (transaction) => {
@@ -394,7 +394,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
       return failed;
     });
   }
-  const terminal = command.attempts >= command.maxAttempts || !isTransient(error);
+  const terminal = command.attempts >= command.maxAttempts || !isTransientProviderFailure(error);
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = error instanceof ProviderResponseError ? canonicalJson(error.response) : null;
   return await db.transaction(async (transaction) => {
@@ -608,7 +608,7 @@ async function runScheduledOutbox(
         await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const retryable = isTransient(error) || isRetryablePostgresError(error);
+      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await handler.recordFailure(transaction, failed, now);
@@ -796,12 +796,19 @@ export function isRetryablePostgresError(error: unknown): boolean {
   return code === "40001" || code === "40P01" || code === "55P03";
 }
 
-function isTransient(error: unknown): boolean {
+export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
   return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
 }
+export function isAmbiguousProviderFailure(error: unknown): boolean {
+  if (error instanceof AmbiguousProviderError) return true;
+  if (error instanceof ProviderResponseError || error instanceof TransientProviderError) return false;
+  return error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)
+    || /abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(errorMessage(error));
+}
+
 function retryAt(attempt: number, now: string, seed: string): string {
   const base = Math.min(60_000, 500 * (2 ** Math.max(0, attempt - 1)));
   const jitter = Number.parseInt(sha256(seed).slice(0, 4), 16) % Math.max(1, Math.floor(base / 4));

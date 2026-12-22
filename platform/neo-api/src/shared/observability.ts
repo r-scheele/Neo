@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { isAmbiguousProviderFailure, isTransientProviderFailure, ProviderResponseError } from "./durable-queue";
+
 export type StructuredLogEvent = {
   event: string;
   level?: "info" | "warn" | "error";
@@ -162,7 +164,7 @@ export function queueCapability(commandType: string): (typeof QUEUE_CAPABILITIES
 export type ProviderAttempt = {
   at: string;
   capability: "messaging" | "payment" | "logistics" | "payout";
-  outcome: "succeeded" | "failed" | "uncertain" | "retryable";
+  outcome: "succeeded" | "accepted_pending" | "not_sent" | "retryable_failure" | "final_failure" | "unknown";
   durationMs: number;
 };
 
@@ -172,21 +174,56 @@ export function withProviderObserver<T>(observer: (attempt: ProviderAttempt) => 
   return providerObserver.run(observer, run);
 }
 
-export async function measureProviderCall<T>(capability: ProviderAttempt["capability"], call: () => T | Promise<T>): Promise<T> {
+type ProviderOutcome = ProviderAttempt["outcome"];
+
+export function providerStatusOutcome(status: string): ProviderOutcome {
+  switch (status) {
+    case "succeeded":
+    case "confirmed":
+    case "delivered": return "succeeded";
+    case "accepted":
+    case "pending":
+    case "initiated":
+    case "partially_refunded":
+    case "refunded":
+    case "pickup_scheduled":
+    case "picked_up":
+    case "created":
+    case "booked":
+    case "in_transit": return "accepted_pending";
+    case "retry":
+    case "suppressed":
+    case "skipped":
+    case "cancelled":
+    case "not_found": return "not_sent";
+    case "failed":
+    case "rejected":
+    case "returned":
+    case "expired": return "final_failure";
+    default: return "unknown";
+  }
+}
+
+export async function measureProviderCall<T>(
+  capability: ProviderAttempt["capability"], call: () => T | Promise<T>, classify: (result: T) => ProviderOutcome,
+): Promise<T> {
   const observe = providerObserver.getStore();
   if (!observe) return await call();
   const startedAt = performance.now();
-  let outcome: ProviderAttempt["outcome"] = "failed";
+  let outcome: ProviderOutcome = "unknown";
   try {
     const result = await call();
-    const status = result !== null && typeof result === "object" && "status" in result ? result.status : undefined;
-    outcome = status === "failed" || status === "rejected" ? "failed"
-      : status === "unknown" || status === "reconciling" || status === "pending" ? "uncertain" : "succeeded";
+    try { outcome = classify(result); } catch { /* A measurement cannot change the result. */ }
     return result;
   } catch (error) {
-    const status = error instanceof Error && "status" in error ? error.status : undefined;
-    if (status === 429 || (typeof status === "number" && status >= 500)) outcome = "retryable";
-    else if (error instanceof Error && (error.name === "AbortError" || error.name === "AmbiguousProviderError")) outcome = "uncertain";
+    const status = error instanceof ProviderResponseError ? error.status
+      : error instanceof Error && "status" in error ? error.status : undefined;
+    if (typeof status === "number" && status >= 400) {
+      outcome = [429, 502, 503, 504].includes(status) ? "retryable_failure" : "final_failure";
+    } else {
+      outcome = isAmbiguousProviderFailure(error) ? "unknown"
+        : isTransientProviderFailure(error) ? "retryable_failure" : "final_failure";
+    }
     throw error;
   } finally {
     try { observe({ at: new Date().toISOString(), capability, outcome, durationMs: Math.round(performance.now() - startedAt) }); }

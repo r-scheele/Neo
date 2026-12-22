@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { currentInboxExecutionTrace } from "../request-correlation";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../db";
@@ -177,6 +179,36 @@ export function runRegisteredDomainEvaluation(directory: DomainEvaluationDirecto
   return dispatcher.run();
 }
 
+type ConversationWrite = (sql: string, params: unknown[]) => void;
+const conversationSink = new AsyncLocalStorage<ConversationWrite>();
+const fallbackWriters = new WeakMap<AppDatabase, NonNullable<ReturnType<NonNullable<AppDatabase["openTelemetryPool"]>>>>();
+
+export function withConversationLifecycleSink<T>(write: ConversationWrite, run: () => T): T {
+  return conversationSink.run(write, run);
+}
+
+async function writeConversationLifecycle(db: AppDatabase, sql: string, params: unknown[]) {
+  const sink = conversationSink.getStore();
+  if (sink) {
+    sink(sql, params);
+    return;
+  }
+  // Non-server callers, including replay fixtures, read diagnostics immediately.
+  // Use a separate connection with the same short lock and query deadlines.
+  try {
+    let pool = fallbackWriters.get(db);
+    if (!pool) {
+      pool = db.openTelemetryPool?.();
+      if (!pool) return;
+      pool.on("error", () => console.warn("Conversation telemetry connection failed"));
+      fallbackWriters.set(db, pool);
+    }
+    await pool.query(sql, params);
+  } catch {
+    console.warn("Conversation telemetry write dropped");
+  }
+}
+
 export function createPlatformLifecycleRecorder(
   db: AppDatabase,
   binding: PlatformLifecycleRecorderBinding,
@@ -198,22 +230,28 @@ export function createPlatformLifecycleRecorder(
 
 export async function recordPlatformLifecycleEvent(db: AppDatabase, event: PlatformLifecycleEvent): Promise<void> {
   const { version: _version, ...input } = event;
-  const normalized = lifecycleEvent(input);
-  const eventKey = normalized.eventKey ?? deterministicLifecycleEventKey(normalized);
+  const conversation = input.domain === "commerce" && input.code?.startsWith("conversation.");
+  const traceId = conversation && input.sourceType === "inbox_event" && input.sourceId
+    ? currentInboxExecutionTrace(input.tenantId, input.sourceId) ?? input.traceId : input.traceId;
+  const normalized = lifecycleEvent({ ...input, traceId });
+  // The Commerce caller's event key includes the raw provider event ID.
+  const eventKey = conversation && normalized.sourceType === "inbox_event"
+    ? `inbox:${normalized.sourceId}:${normalized.code}`
+    : normalized.eventKey ?? deterministicLifecycleEventKey(normalized);
   const metadataJson = canonicalJson(normalized.metadata ?? {});
-  await db.execute(
-    `INSERT INTO platform_lifecycle_events (
+  const sql = `INSERT INTO platform_lifecycle_events (
        id, event_key, schema_version, trace_id, tenant_id, domain, stage, outcome,
        actor_id, session_id, execution_id, code, duration_ms, source_type, source_id,
        provider, metadata_schema_version, metadata_json, occurred_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-     ON CONFLICT(tenant_id, domain, event_key) DO NOTHING`,
-    [randomUUID(), eventKey, normalized.version, normalized.traceId, normalized.tenantId, normalized.domain,
+     ON CONFLICT(tenant_id, domain, event_key) DO NOTHING`;
+  const params = [randomUUID(), eventKey, normalized.version, normalized.traceId, normalized.tenantId, normalized.domain,
       normalized.stage, normalized.outcome, normalized.actorId ?? null, normalized.sessionId ?? null,
       normalized.executionId ?? null, normalized.code ?? null, normalized.durationMs ?? null,
       normalized.sourceType ?? null, normalized.sourceId ?? null, normalized.provider ?? null,
-      PLATFORM_LIFECYCLE_METADATA_VERSION, metadataJson, normalized.occurredAt],
-  );
+      PLATFORM_LIFECYCLE_METADATA_VERSION, metadataJson, normalized.occurredAt];
+  if (conversation) await writeConversationLifecycle(db, sql, params);
+  else await db.execute(sql, params);
 }
 
 export async function recordPlatformLifecycleEvents(db: AppDatabase, events: readonly PlatformLifecycleEvent[]): Promise<void> {
