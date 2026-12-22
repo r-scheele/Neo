@@ -300,8 +300,10 @@ test("paid-work guard isolates verified participants and queues one notice acros
     assert.equal(sends, 1);
     const request = await createPrivacyDeletionRequest(db, { userId: actor.id, phoneNumber: phone });
     const admin = await createUser(db, { phoneNumber: "+2348000000089", name: "Synthetic privacy admin", roles: ["ops_admin"] });
+    const unexpectedUpload = async () => assert.fail("This erasure fixture has no private uploads");
     const erased = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id },
-      requestId: request.request.id, status: "completed", notes: "Synthetic paid-work erasure", now: retryAfterWindow.toISOString() });
+      requestId: request.request.id, status: "completed", notes: "Synthetic paid-work erasure", now: retryAfterWindow.toISOString(),
+      uploadStorage: { get: unexpectedUpload, put: unexpectedUpload, remove: unexpectedUpload } });
     assert.equal(erased.status, "completed", JSON.stringify(await privacyFulfilmentTasksForRequest(db, request.request.id)));
     const erasedInbox = () => db.queryOne(`SELECT conversation_key, payload_json, privacy_erased_at, paid_ai_allowed, paid_speech_allowed
       FROM inbox_events WHERE id = $1`, [denied]);
