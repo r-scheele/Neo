@@ -592,9 +592,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         recordingInvalidSignature = false;
       }
     };
-    const callbackAddress = clientIp === peer || (isRemoteDeployedEnv(env) && !env.TRUSTED_PROXY_CIDRS) ? undefined : clientBucket;
+    const callbackBucket = clientIp === peer || (isRemoteDeployedEnv(env) && !env.TRUSTED_PROXY_CIDRS)
+      ? undefined : rateLimitDigest(neoRateLimitSecret, "webhook-body", clientBucket);
     const maxCallbackBytes = url.pathname === "/webhooks/whatsapp" ? MAX_REQUEST_BODY_BYTES : MAX_PROVIDER_CALLBACK_BYTES;
-    const readCallbackBody = (maxBytes = maxCallbackBytes) => readWebhookBody(request, callbackAddress, maxBytes);
+    const readCallbackBody = (maxBytes = maxCallbackBytes) => readWebhookBody(request, callbackBucket, maxBytes);
 
     try {
       const rateLimit = await checkRateLimit(db, request, url, neoOperation, {

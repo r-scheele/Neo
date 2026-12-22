@@ -10,11 +10,11 @@ export function createWebhookBodyReader(timeoutMs = 5000, byteBudget = 64 * 1024
   const perAddress = new Map<string, number>();
   let running = 0;
   let buffered = 0;
-  return async (request: IncomingMessage, address: string | undefined, maxBytes: number): Promise<string> => {
-    const active = address === undefined ? 0 : perAddress.get(address) ?? 0;
+  return async (request: IncomingMessage, bucket: string | undefined, maxBytes: number): Promise<string> => {
+    const active = bucket === undefined ? 0 : perAddress.get(bucket) ?? 0;
     if (running >= 128 || active >= 16) throw new WebhookBodyError(503);
     if (Number(request.headers["content-length"]) > maxBytes) throw new WebhookBodyError(413);
-    if (address !== undefined) perAddress.set(address, active + 1);
+    if (bucket !== undefined) perAddress.set(bucket, active + 1);
     running++;
     let bytes = 0;
     try {
@@ -46,10 +46,10 @@ export function createWebhookBodyReader(timeoutMs = 5000, byteBudget = 64 * 1024
     } finally {
       running--;
       buffered -= bytes;
-      if (address !== undefined) {
-        const remaining = perAddress.get(address)! - 1;
-        if (remaining) perAddress.set(address, remaining);
-        else perAddress.delete(address);
+      if (bucket !== undefined) {
+        const remaining = perAddress.get(bucket)! - 1;
+        if (remaining) perAddress.set(bucket, remaining);
+        else perAddress.delete(bucket);
       }
     }
   };
