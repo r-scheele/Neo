@@ -743,6 +743,18 @@ export const privacyFulfilmentRegistry: readonly PrivacyDomainHandler[] = [
 ];
 
 export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
+  if (!input.executionEnabled) return await fulfilPrivacyRequest(db, input);
+  const { userId, requestId, phoneNumber } = input.subject;
+  const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
+    await stopPersonalNeoTasks(transaction, userId, requestId, input.now, canonicalPhone);
+    return await fulfilPrivacyRequest(transaction, input);
+  };
+  return canonicalParticipantPhoneKeyOf(phoneNumber)
+    ? await withCanonicalParticipantLock(db, phoneNumber, run)
+    : await db.transaction(run);
+}
+
+async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
   const lifecycle = createPlatformLifecycleRecorder(db, {
     traceId: `privacy:${input.subject.requestId}`,
     tenantId: "neo",
@@ -763,12 +775,6 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
       executionEnabled: input.executionEnabled,
     },
   });
-  if (input.executionEnabled) {
-    const { userId, requestId, phoneNumber } = input.subject;
-    const stopTasks = (transaction: AppDatabase) => stopPersonalNeoTasks(transaction, userId, requestId, input.now);
-    if (canonicalParticipantPhoneKeyOf(phoneNumber)) await withCanonicalParticipantLock(db, phoneNumber, stopTasks);
-    else await db.transaction(stopTasks);
-  }
   for (const handler of privacyFulfilmentRegistry) await handler.plan(db, input.subject, input.now);
 
   // Loss of access comes before any category: the linked Homes participant is erased (its
@@ -1016,7 +1022,14 @@ export async function applyPrivacyLegalHold(
     });
   });
   if (hold.category === "conversation_records" && hold.scopeReference.startsWith("neo-tasks:")) {
-    await db.withAdvisoryLock(`privacy-request:${hold.requestId}`, persistHold);
+    await db.withAdvisoryLock(`privacy-request:${hold.requestId}`, async () => {
+      const request = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM privacy_requests WHERE id = $1", [hold.requestId]);
+      if (request && canonicalParticipantPhoneKeyOf(request.phone_number)) {
+        await withCanonicalParticipantLock(db, request.phone_number, persistHold);
+      } else {
+        await persistHold();
+      }
+    });
   } else {
     await persistHold();
   }

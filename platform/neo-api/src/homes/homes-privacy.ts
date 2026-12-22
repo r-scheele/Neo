@@ -1,3 +1,4 @@
+import { eraseHomesOriginNeoTasks } from "../neo-core/task-privacy";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -167,6 +168,12 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       "UPDATE homes_participants SET user_id = NULL, erased_at = $1, updated_at = $1 WHERE id = $2",
       [now, participant.id],
     );
+    if (input.authority.kind === "homes_privacy_request" && canonicalParticipantId) {
+      await eraseHomesOriginNeoTasks(transaction, {
+        participantId: canonicalParticipantId, homesParticipantId: participant.id, tenantId: input.tenantId,
+        requestId: input.authority.requestId, now,
+      });
+    }
     const redacted = phoneKey
       ? (await transaction.queryOne<{ counts: Record<string, number> | string }>(
         "SELECT homes_privacy_redact_participant_history($1, $2, $3, $4) AS counts",

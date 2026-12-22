@@ -28,23 +28,28 @@ type TaskDefinition = {
 };
 type TaskDetails = { purpose: string; definition: TaskDefinition; deadlineAt?: string };
 type TaskAction =
-  | { operation: "start" | "continue" | "reconcile" | "resolve" | "pause" | "resume" | "cancel" | "expire" | "fail" }
+  | { operation: "start" | "continue" | "reconcile" | "resolve" | "pause" | "resume" | "expire" | "fail" }
+  | { operation: "cancel"; reason?: "prerequisite_unsatisfied" }
   | { operation: "wait"; reason: WaitReason }
   | { operation: "edit"; details: TaskDetails }
   | { operation: "complete"; evidenceRef?: string }
   | { operation: "compensate"; evidenceRef: string };
 
-type Owner = { ownerKey: string; actorId: string; participantId?: string; workspaceId?: string };
+type Owner = {
+  ownerKey: string; actorId: string; actorKind: "participant" | "workspace_member"; participantId?: string; workspaceId?: string;
+  originTenantId: string; originDomain: "commerce" | "homes" | "workspace"; originHomesParticipantId?: string;
+};
 type TaskRow = {
   id: string; parent_id: string | null; goal_id: string | null; purpose: string; state: TaskState;
-  state_version: number; deadline_at: string | null; wait_reason: WaitReason | null;
+  state_version: number; execution_epoch: number; deadline_at: string | null; wait_reason: WaitReason | null;
   evidence_ref: string | null; min_successful_children: number | null;
 };
 type TaskEvent = {
   task_id: string; event_key: string; state_version: number; from_state: TaskState | null;
-  to_state: TaskState; operation: string; occurred_at: string; request_fingerprint: string | null;
+  to_state: TaskState; operation: string; reason_code: string | null; actor_kind: string;
+  execution_epoch: number; definition_version: number; occurred_at: string; recorded_at: string; request_fingerprint: string | null;
 };
-type TaskRevision = { id: string; version: number };
+type TaskEpoch = { id: string; epoch: number };
 
 export class NeoTaskError extends Error {
   constructor(readonly code: "forbidden" | "not_found" | "conflict" | "stale" | "invalid", message: string) {
@@ -102,11 +107,13 @@ async function withOwner<T>(
           throw new NeoTaskError("forbidden", "Task access denied.");
         }
         return await action(transaction, {
-          ownerKey: `participant:${participant.userId}`, actorId: participant.userId, participantId: participant.userId,
+          ownerKey: `participant:${participant.userId}`, actorId: participant.userId, actorKind: "participant", participantId: participant.userId,
+          originTenantId: actor.context.tenantId, originDomain: actor.context.domain, originHomesParticipantId: participant.participantId,
         });
       });
     }
-    return await db.transaction((transaction) => transaction.withAdvisoryLock(`neo-tasks:workspace:${actor.workspaceId}`, async () => {
+    return await db.transaction(async (transaction) => {
+      await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR UPDATE", [actor.workspaceId]);
       const context = await resolveNeoCoreTenantContext(transaction, {
         actorUserId: actor.actorUserId, workspaceId: actor.workspaceId,
         permission: write ? "programme.manage" : "programme.read", scope: { type: "workspace", ref: actor.workspaceId },
@@ -114,9 +121,10 @@ async function withOwner<T>(
       if (!await transaction.queryOne("SELECT id FROM users WHERE id = $1 AND identity_state = 'active'", [context.actorUserId])
         || await isTaskOwnerErased(transaction, context.actorUserId)) throw new NeoTaskError("forbidden", "Task access denied.");
       return await action(transaction, {
-        ownerKey: `workspace:${context.workspaceId}`, actorId: context.actorUserId, workspaceId: context.workspaceId,
+        ownerKey: `workspace:${context.workspaceId}`, actorId: context.actorUserId, actorKind: "workspace_member",
+        workspaceId: context.workspaceId, originTenantId: context.workspaceId, originDomain: "workspace",
       });
-    }));
+    });
   } catch (error) {
     if ((error as { code?: string }).code === "23514" || (error as { code?: string }).code === "23503") {
       throw new NeoTaskError("invalid", (error as Error).message);
@@ -129,17 +137,46 @@ async function isTaskOwnerErased(db: AppDatabase, participantId: string): Promis
   return Boolean(await db.queryOne("SELECT participant_id FROM neo_task_erased_participants WHERE participant_id = $1", [participantId]));
 }
 
-async function loadTask(db: AppDatabase, owner: Owner, taskId: string, lock = false): Promise<TaskRow> {
+async function loadTask(db: AppDatabase, owner: Owner, taskId: string): Promise<TaskRow> {
   const row = await db.queryOne<TaskRow>(
-    `SELECT * FROM neo_tasks WHERE owner_key = $1 AND id = $2 ${lock ? "FOR UPDATE" : ""}`,
+    `SELECT * FROM neo_tasks task WHERE owner_key = $1 AND id = $2
+       AND NOT EXISTS (SELECT 1 FROM homes_participants origin
+         WHERE origin.id = task.origin_homes_participant_id AND origin.erased_at IS NOT NULL)`,
     [owner.ownerKey, reference(taskId)],
   );
   if (!row) throw new NeoTaskError("not_found", "Task not found.");
   return row;
 }
 
+async function lockTaskGraph(db: AppDatabase, owner: Owner, taskId: string, cascade: boolean): Promise<TaskRow> {
+  const root = await db.queryOne<{ id: string }>(
+    `WITH RECURSIVE ancestors AS (
+       SELECT id, parent_id FROM neo_tasks WHERE id = $1 AND owner_key = $2
+       UNION ALL SELECT parent.id, parent.parent_id FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
+     )
+     SELECT root.id FROM neo_tasks root JOIN ancestors ON root.id = ancestors.id
+     WHERE root.parent_id IS NULL FOR UPDATE OF root`,
+    [reference(taskId), owner.ownerKey],
+  );
+  const task = await loadTask(db, owner, taskId);
+  if (!root) throw new NeoTaskError("not_found", "Task not found.");
+  if (cascade) {
+    await db.query(
+      `WITH RECURSIVE descendants AS (
+         SELECT id FROM neo_tasks WHERE parent_id = $1
+         UNION ALL SELECT child.id FROM neo_tasks child JOIN descendants parent ON child.parent_id = parent.id
+       )
+       SELECT id FROM neo_tasks WHERE id = $1 OR id IN (SELECT id FROM descendants) ORDER BY id FOR UPDATE`,
+      [task.id],
+    );
+  } else if (root.id !== task.id) {
+    await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1 FOR UPDATE", [task.id]);
+  }
+  return task;
+}
+
 function receipt(event: TaskEvent) {
-  return { id: event.task_id, state: event.to_state, version: event.state_version };
+  return { id: event.task_id, state: event.to_state, version: event.state_version, epoch: event.execution_epoch };
 }
 
 function replay(event: TaskEvent, digest: string) {
@@ -147,15 +184,15 @@ function replay(event: TaskEvent, digest: string) {
   return receipt(event);
 }
 
-async function ancestorRevisions(db: AppDatabase, task: TaskRow): Promise<TaskRevision[]> {
+async function ancestorEpochs(db: AppDatabase, task: TaskRow): Promise<TaskEpoch[]> {
   if (!task.parent_id) return [];
-  return await db.query<TaskRevision>(
+  return await db.query<TaskEpoch>(
     `WITH RECURSIVE ancestors AS (
-       SELECT id, parent_id, state_version, 1 AS distance FROM neo_tasks WHERE id = $1
-       UNION ALL SELECT parent.id, parent.parent_id, parent.state_version, child.distance + 1
+       SELECT id, parent_id, execution_epoch, 1 AS distance FROM neo_tasks WHERE id = $1
+       UNION ALL SELECT parent.id, parent.parent_id, parent.execution_epoch, child.distance + 1
        FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
      )
-     SELECT id, state_version AS version FROM ancestors ORDER BY distance`,
+     SELECT id, execution_epoch AS epoch FROM ancestors ORDER BY distance`,
     [task.parent_id],
   );
 }
@@ -175,14 +212,20 @@ export function createNeoTask(db: AppDatabase, actor: NeoTaskActor, input: TaskD
       "SELECT * FROM neo_task_events WHERE owner_key = $1 AND operation = 'create' AND event_key = $2",
       [owner.ownerKey, eventKey],
     );
-    if (prior) return replay(prior, digest);
+    if (prior) {
+      await loadTask(transaction, owner, prior.task_id);
+      return replay(prior, digest);
+    }
+    if (parent) await lockTaskGraph(transaction, owner, parent, false);
     const id = randomUUID();
     await transaction.execute(
-      `INSERT INTO neo_tasks (id, participant_id, workspace_id, parent_id, goal_id, purpose, min_successful_children,
-        deadline_at, state, state_version, changed_at, operation, actor_id, event_key, request_fingerprint)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'created', 1, $9, 'create', $10, $11, $12)`,
+      `INSERT INTO neo_tasks (id, participant_id, tenant_id, parent_id, goal_id, purpose, min_successful_children,
+        deadline_at, state, state_version, changed_at, event_occurred_at, operation, actor_kind, actor_id, event_key,
+        request_fingerprint, origin_tenant_id, origin_domain, origin_homes_participant_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'created', 1, $9, $9, 'create', $10, $11, $12, $13, $14, $15, $16)`,
       [id, owner.participantId ?? null, owner.workspaceId ?? null, parent, goal, details.purpose,
-        details.minSuccessful, details.deadlineAt, timestamp(now), owner.actorId, eventKey, digest],
+        details.minSuccessful, details.deadlineAt, timestamp(now), owner.actorKind, owner.actorId, eventKey, digest,
+        owner.originTenantId, owner.originDomain, owner.originHomesParticipantId ?? null],
     );
     if (parent && prerequisites.length) {
       await transaction.execute(
@@ -191,7 +234,7 @@ export function createNeoTask(db: AppDatabase, actor: NeoTaskActor, input: TaskD
         [owner.ownerKey, parent, id, prerequisites],
       );
     }
-    return { id, version: 1, state: "created" as const };
+    return { id, version: 1, epoch: 1, state: "created" as const };
   });
 }
 
@@ -199,9 +242,9 @@ export function getNeoTask(db: AppDatabase, actor: NeoTaskActor, taskId: string)
   return withOwner(db, actor, false, async (transaction, owner) => {
     const row = await loadTask(transaction, owner, taskId);
     return {
-      id: row.id, purpose: row.purpose, state: row.state, version: row.state_version,
+      id: row.id, purpose: row.purpose, state: row.state, version: row.state_version, epoch: row.execution_epoch,
       parentId: row.parent_id, goalId: row.goal_id,
-      ancestorRevisions: await ancestorRevisions(transaction, row),
+      ancestorEpochs: await ancestorEpochs(transaction, row),
       deadlineAt: row.deadline_at && new Date(row.deadline_at).toISOString(),
       waitReason: row.wait_reason, evidenceRef: row.evidence_ref,
       definition: {
@@ -217,20 +260,24 @@ export function getNeoTaskHistory(db: AppDatabase, actor: NeoTaskActor, taskId: 
   return withOwner(db, actor, false, async (transaction, owner) => {
     await loadTask(transaction, owner, taskId);
     const events = await transaction.query<TaskEvent>(
-      `SELECT task_id, state_version, from_state, to_state, operation, occurred_at FROM neo_task_events
+      `SELECT task_id, state_version, execution_epoch, definition_version, from_state, to_state, operation, reason_code,
+        actor_kind, occurred_at, recorded_at FROM neo_task_events
        WHERE task_id = $1 AND owner_key = $2 AND ($3::integer IS NULL OR state_version < $3)
        ORDER BY state_version DESC LIMIT 100`,
       [taskId, owner.ownerKey, beforeVersion ?? null],
     );
     return events.map((event) => ({
-      ...receipt(event), fromState: event.from_state, operation: event.operation, at: new Date(event.occurred_at).toISOString(),
+      ...receipt(event), fromState: event.from_state, operation: event.operation, reasonCode: event.reason_code,
+      actorKind: event.actor_kind, definitionVersion: event.definition_version,
+      occurredAt: new Date(event.occurred_at).toISOString(), recordedAt: new Date(event.recorded_at).toISOString(),
     }));
   });
 }
 
 /** Server adapters verify completion, compensation and wait evidence before proposing a transition. */
 export function transitionNeoTask(db: AppDatabase, actor: NeoTaskActor, input: {
-  taskId: string; requestId: string; expectedVersion: number; expectedAncestors?: readonly TaskRevision[]; action: TaskAction;
+  taskId: string; requestId: string; expectedVersion: number; expectedEpoch?: number; expectedAncestorEpochs?: readonly TaskEpoch[];
+  occurredAt?: string; action: TaskAction;
 }, now = new Date().toISOString()) {
   const { action, taskId, expectedVersion } = input;
   if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1 || expectedVersion >= 2147483647) {
@@ -242,40 +289,48 @@ export function transitionNeoTask(db: AppDatabase, actor: NeoTaskActor, input: {
   if (action.operation === "wait" && !Object.hasOwn(waitStates, action.reason)) invalid("Invalid task wait reason.");
   const evidence = action.operation === "complete" || action.operation === "compensate" ? action.evidenceRef : undefined;
   const evidenceRef = evidence === undefined ? null : reference(evidence);
-  const expectedAncestors = input.expectedAncestors?.map(({ id, version }) => ({ id, version }));
-  const digest = fingerprint({ expectedVersion, expectedAncestors, operation: action.operation, details, waitReason, evidenceRef });
+  const expectedAncestorEpochs = input.expectedAncestorEpochs?.map(({ id, epoch }) => ({ id, epoch }));
+  const occurredAt = input.occurredAt === undefined ? null : timestamp(input.occurredAt);
+  const reasonCode = action.operation === "cancel" ? action.reason ?? null : action.operation === "expire" ? "deadline_elapsed" : null;
+  const digest = fingerprint({ expectedVersion, expectedEpoch: input.expectedEpoch, expectedAncestorEpochs,
+    operation: action.operation, details, waitReason, evidenceRef, occurredAt, reasonCode });
   return withOwner(db, actor, true, async (transaction, owner) => {
-    const task = await loadTask(transaction, owner, taskId, true);
+    const cascade = ["cancel", "expire", "fail", "compensate"].includes(action.operation);
+    const task = await lockTaskGraph(transaction, owner, taskId, cascade);
     const prior = await transaction.queryOne<TaskEvent>(
       "SELECT * FROM neo_task_events WHERE task_id = $1 AND owner_key = $2 AND event_key = $3",
       [task.id, owner.ownerKey, eventKey],
     );
     if (prior) return replay(prior, digest);
     if (task.state_version !== expectedVersion) throw new NeoTaskError("stale", "Task version changed. Reload the task.");
-    if (expectedAncestors !== undefined) {
-      const current = await ancestorRevisions(transaction, task);
-      if (current.length !== expectedAncestors.length || current.some(({ id, version }, index) =>
-        id !== expectedAncestors[index]?.id || version !== expectedAncestors[index].version)) {
+    if (input.expectedEpoch !== undefined && task.execution_epoch !== input.expectedEpoch) {
+      throw new NeoTaskError("stale", "Task execution epoch changed. Reload the task.");
+    }
+    if (expectedAncestorEpochs !== undefined) {
+      const current = await ancestorEpochs(transaction, task);
+      if (current.length !== expectedAncestorEpochs.length || current.some(({ id, epoch }, index) =>
+        id !== expectedAncestorEpochs[index]?.id || epoch !== expectedAncestorEpochs[index].epoch)) {
         throw new NeoTaskError("stale", "Task ancestor changed. Reload the task.");
       }
     }
     if (!["start", "continue", "reconcile", "resolve", "pause", "resume", "cancel", "expire", "fail",
       "wait", "edit", "complete", "compensate"].includes(action.operation)) invalid("Invalid task operation.");
-    const event = await transaction.queryOne<{ id: string; state: TaskState; state_version: number }>(
+    const event = await transaction.queryOne<{ id: string; state: TaskState; state_version: number; execution_epoch: number }>(
       `UPDATE neo_tasks SET state = neo_task_next_state(state, $4, $5, paused_from), state_version = state_version + 1,
         paused_from = CASE WHEN $4 = 'pause' THEN state WHEN $4 = 'edit' THEN paused_from END,
         wait_reason = CASE WHEN $4 = 'edit' THEN wait_reason ELSE $6 END,
         evidence_ref = $7, purpose = CASE WHEN $4 = 'edit' THEN $8 ELSE purpose END,
         min_successful_children = CASE WHEN $4 = 'edit' THEN $9 ELSE min_successful_children END,
         deadline_at = CASE WHEN $4 = 'edit' THEN $10 ELSE deadline_at END,
-        changed_at = $11, operation = $4, actor_id = $12, event_key = $13, request_fingerprint = $14
+        changed_at = $11::timestamptz, operation = $4, actor_id = $12, event_key = $13, request_fingerprint = $14,
+        actor_kind = $15, event_occurred_at = COALESCE($16::timestamptz, $11::timestamptz), reason_code = $17
        WHERE id = $1 AND owner_key = $2 AND state_version = $3
-       RETURNING id, state, state_version`,
+       RETURNING id, state, state_version, execution_epoch`,
       [task.id, owner.ownerKey, expectedVersion, action.operation, waitReason ? waitStates[waitReason] : null,
         waitReason, evidenceRef, details?.purpose ?? null, details?.minSuccessful ?? null, details?.deadlineAt ?? null,
-        timestamp(now), owner.actorId, eventKey, digest],
+        timestamp(now), owner.actorId, eventKey, digest, owner.actorKind, occurredAt, reasonCode],
     );
     if (!event) throw new NeoTaskError("stale", "Task version changed. Reload the task.");
-    return { id: event.id, state: event.state, version: event.state_version };
+    return { id: event.id, state: event.state, version: event.state_version, epoch: event.execution_epoch };
   });
 }

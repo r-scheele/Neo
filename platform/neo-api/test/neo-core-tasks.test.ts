@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoTask, getNeoTask, getNeoTaskHistory, transitionNeoTask, type NeoTaskActor } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
+import { receiveInboxEvent } from "../src/shared/durable-queue";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { applyPrivacyLegalHold, createPrivacyDeletionRequest, releasePrivacyLegalHold, reviewPrivacyRequest } from "../src/shared/privacy";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const now = "2026-12-22T09:00:00.000Z";
 const deadlineAt = "2026-12-22T12:00:00.000Z";
@@ -16,8 +20,8 @@ const parent = { purpose: "Synthetic shops", definition: { version: 1, completio
 const owner = participant("+2348019600001");
 const other = participant("+2348019600002");
 
-function participant(phone: string, domain: "commerce" | "homes" = "commerce") {
-  const context = canonicalEntryFromVerifiedRoute({ routeId: `test-${domain}`, tenantId: domain === "commerce" ? "neo" : "neo-homes", domain }, phone)!;
+function participant(phone: string, domain: "commerce" | "homes" = "commerce", inboundEventId?: string) {
+  const context = canonicalEntryFromVerifiedRoute({ routeId: `test-${domain}`, tenantId: domain === "commerce" ? "neo" : "neo-homes", domain }, phone, inboundEventId)!;
   return { kind: "participant" as const, context };
 }
 
@@ -50,7 +54,7 @@ test("verified owners create once and graph links stay inside their owner and si
       await assert.rejects(getNeoTask(db, other, first.id), { code: "not_found" });
       await assert.rejects(getNeoTask(db, { kind: "participant", context: { ...owner.context } }, first.id), { code: "forbidden" });
       await assert.rejects(createNeoTask(db, owner, { ...request, purpose: "Different synthetic request" }, now), { code: "conflict" });
-      await assert.rejects(createNeoTask(db, other, { ...leaf, requestId: "foreign-child", parentId: first.id }, now), { code: "invalid" });
+      await assert.rejects(createNeoTask(db, other, { ...leaf, requestId: "foreign-child", parentId: first.id }, now), { code: "not_found" });
 
       const canonical = (await resolveCanonicalParticipant(db, owner.context))!;
       await db.execute(
@@ -89,6 +93,11 @@ test("verified owners create once and graph links stay inside their owner and si
       const running = await change(db, child, { operation: "start" });
       await change(db, running, { operation: "complete", evidenceRef: "synthetic:check-1" });
       assert.equal((await change(db, dependent, { operation: "start" })).state, "running");
+      const blockedBy = await createNeoTask(db, owner, { ...leaf, requestId: "blocked-by", parentId: first.id }, now);
+      const blocked = await createNeoTask(db, owner, { ...leaf, requestId: "blocked", parentId: first.id, prerequisites: [blockedBy.id] }, now);
+      await assert.rejects(change(db, blocked, { operation: "cancel", reason: "prerequisite_unsatisfied" }), { code: "invalid" });
+      await change(db, blockedBy, { operation: "cancel" });
+      await change(db, blocked, { operation: "cancel", reason: "prerequisite_unsatisfied" });
     } finally {
       await peer.close();
     }
@@ -108,7 +117,7 @@ test("business tasks use the workspace owner and current workspace access", asyn
     await assert.rejects(getNeoTask(db, participant(lead.phoneNumber), task.id), { code: "not_found" });
     await db.execute("UPDATE users SET identity_state = 'erased' WHERE id = $1", [lead.id]);
     await assert.rejects(getNeoTask(db, actor, task.id), { code: "forbidden" });
-    assert.ok(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1 AND workspace_id = $2 AND participant_id IS NULL", [task.id, workspace.id]));
+    assert.ok(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1 AND tenant_id = $2 AND participant_id IS NULL", [task.id, workspace.id]));
   });
 });
 
@@ -119,7 +128,13 @@ test("history is atomic, stale races lose, and terminal stops cascade without re
     const running = await change(db, root, { operation: "start" });
     const childRunning = await change(db, child, { operation: "start" });
     const waiting = await change(db, childRunning, { operation: "wait", reason: "vendor" });
-    const oldAncestors = (await getNeoTask(db, owner, child.id)).ancestorRevisions;
+    const [waitEvent] = await getNeoTaskHistory(db, owner, child.id);
+    assert.equal(waitEvent.reasonCode, "vendor");
+    assert.equal(waitEvent.actorKind, "participant");
+    assert.equal(waitEvent.definitionVersion, 1);
+    assert.equal(waitEvent.occurredAt, now);
+    assert.equal(waitEvent.recordedAt, now);
+    const oldEpochs = (await getNeoTask(db, owner, child.id)).ancestorEpochs;
     const paused = await change(db, running, { operation: "pause" }, "pause-root");
     assert.deepEqual(await change(db, running, { operation: "pause" }, "pause-root"), paused);
     await assert.rejects(change(db, waiting, { operation: "continue" }), { code: "invalid" });
@@ -135,7 +150,7 @@ test("history is atomic, stale races lose, and terminal stops cascade without re
       assert.equal(success.value.state, "paused");
       const resumed = await change(db, success.value, { operation: "resume" });
       await assert.rejects(transitionNeoTask(db, owner, {
-        taskId: child.id, expectedVersion: waiting.version, expectedAncestors: oldAncestors,
+        taskId: child.id, expectedVersion: waiting.version, expectedAncestorEpochs: oldEpochs,
         requestId: "stale-child-wake", action: { operation: "continue" },
       }, now), { code: "stale" });
       await assert.rejects(change(db, resumed, { operation: "expire" }), { code: "invalid" });
@@ -149,6 +164,11 @@ test("history is atomic, stale races lose, and terminal stops cascade without re
         ["expire", "resume", "edit", "pause", "start", "create"]);
       await assert.rejects(db.execute("UPDATE neo_task_events SET operation = 'altered' WHERE task_id = $1", [root.id]), { code: "23514" });
       await assert.rejects(db.execute("UPDATE neo_tasks SET state_version = state_version + 2 WHERE id = $1", [child.id]), { code: "23514" });
+      const effect = await createNeoTask(db, owner, { ...leaf, requestId: "effect-reconcile" }, now);
+      const reconciling = await change(db, await change(db, effect, { operation: "start" }), { operation: "reconcile" });
+      const resumedEffect = await change(db, await change(db, reconciling, { operation: "pause" }), { operation: "resume" });
+      assert.equal(resumedEffect.state, "reconciling");
+      assert.equal(resumedEffect.epoch, reconciling.epoch + 2);
     } finally {
       await peer.close();
     }
@@ -156,21 +176,45 @@ test("history is atomic, stale races lose, and terminal stops cascade without re
 });
 
 test("independent waits preserve partial results and parent completion uses persisted evidence", async () => {
-  await withDb(async (db) => {
+  await withDb(async (db, schema) => {
     const root = await createNeoTask(db, owner, { ...parent, requestId: "collection" }, now);
     const first = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "vendor-a" }, now);
-    const second = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "vendor-b" }, now);
     const running = await change(db, root, { operation: "start" });
+    const second = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "vendor-b" }, now);
     const firstWait = await change(db, await change(db, first, { operation: "start" }), { operation: "wait", reason: "vendor" });
     const secondWait = await change(db, await change(db, second, { operation: "start" }), { operation: "wait", reason: "vendor" });
-    const firstReply = await change(db, firstWait, { operation: "continue" });
+    const captured = await getNeoTask(db, owner, firstWait.id);
+    const parentWait = await change(db, running, { operation: "wait", reason: "vendor" });
+    assert.equal(parentWait.epoch, running.epoch);
+    const firstReply = await transitionNeoTask(db, owner, {
+      taskId: captured.id, expectedVersion: captured.version, expectedEpoch: captured.epoch, expectedAncestorEpochs: captured.ancestorEpochs,
+      action: { operation: "continue" }, requestId: "first-reply",
+    }, now);
+    const parentRunning = await change(db, parentWait, { operation: "continue" });
     await assert.rejects(change(db, firstReply, { operation: "complete" }), { code: "invalid" });
     await change(db, firstReply, { operation: "complete", evidenceRef: "synthetic:quote" });
-    await assert.rejects(change(db, running, { operation: "complete" }), { code: "invalid" });
+    await assert.rejects(change(db, parentRunning, { operation: "complete" }), { code: "invalid" });
     assert.deepEqual((await getNeoTask(db, owner, second.id)).version, secondWait.version);
     await change(db, secondWait, { operation: "cancel" });
-    assert.equal((await change(db, running, { operation: "complete" })).state, "completed");
+    assert.equal((await change(db, parentRunning, { operation: "complete" })).state, "completed");
     assert.equal((await getNeoTask(db, owner, first.id)).evidenceRef, "synthetic:quote");
+    await assert.rejects(createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "after-completion" }, now), { code: "invalid" });
+
+    const racingRoot = await createNeoTask(db, owner, { ...parent, requestId: "attach-race" }, now);
+    const racingParent = await change(db, racingRoot, { operation: "start" });
+    const finished = await createNeoTask(db, owner, { ...leaf, parentId: racingRoot.id, requestId: "ready-child" }, now);
+    await change(db, await change(db, finished, { operation: "start" }), { operation: "complete", evidenceRef: "synthetic:ready" });
+    const peer = openDatabase(testPostgresDatabaseUrl(), { schema });
+    try {
+      const [complete, attach] = await Promise.allSettled([
+        change(db, racingParent, { operation: "complete" }),
+        createNeoTask(peer, owner, { ...leaf, parentId: racingRoot.id, requestId: "competing-attachment" }, now),
+      ]);
+      assert.notEqual(complete.status, attach.status);
+      assert.equal((await getNeoTask(db, owner, racingRoot.id)).state, complete.status === "fulfilled" ? "completed" : "running");
+    } finally {
+      await peer.close();
+    }
   });
 });
 
@@ -204,5 +248,65 @@ test("privacy erasure stops personal tasks before examining holds and deletes ow
     const { request: otherRequest } = await createPrivacyDeletionRequest(db, { userId: otherCanonical.userId, phoneNumber: otherCanonical.canonicalPhone });
     await reviewPrivacyRequest(db, { actor, requestId: otherRequest.id, status: "completed", notes: "Synthetic deletion without a hold", now });
     assert.equal(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1", [unrelated.id]), undefined);
+  });
+});
+
+test("whole-account erasure fences a concurrent verified task create without a Homes link", async () => {
+  await withDb(async (db, schema) => {
+    const canonical = (await resolveCanonicalParticipant(db, owner.context))!;
+    assert.equal(await db.queryOne("SELECT id FROM homes_participants WHERE user_id = $1", [canonical.userId]), undefined);
+    const admin = await createUser(db, { phoneNumber: "+2348019600005", roles: ["ops_admin"] });
+    const { request } = await createPrivacyDeletionRequest(db, { userId: canonical.userId, phoneNumber: canonical.canonicalPhone });
+    const { event } = await receiveInboxEvent(db, {
+      provider: "synthetic", tenantId: "neo", domain: "commerce", eventType: "whatsapp_message",
+      providerEventId: "race", conversationKey: `test-commerce:${canonical.canonicalPhone}`,
+      payload: { fromPhoneNumber: canonical.canonicalPhone }, now,
+    });
+    const oldTurn = participant(canonical.canonicalPhone, "commerce", event.id);
+    const peer = openDatabase(testPostgresDatabaseUrl(), { schema });
+    let attempted: ReturnType<typeof createNeoTask> | undefined;
+    try {
+      await db.withAdvisoryLock(`privacy-request:${request.id}`, () => withCanonicalParticipantLock(db, canonical.canonicalPhone, async (tx) => {
+        attempted = createNeoTask(peer, oldTurn, { ...leaf, requestId: "pre-erasure-turn" }, now);
+        void attempted.catch(() => {});
+        const lockKey = `canonical-participant:${canonical.canonicalPhone}`;
+        let waiting = false;
+        for (let attempt = 0; attempt < 100 && !waiting; attempt++) {
+          waiting = Boolean(await tx.queryOne(
+            `SELECT 1 AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+             AND objid::bigint = (hashtext($1)::bigint & 4294967295)`, [lockKey],
+          ));
+          if (!waiting) await delay(10);
+        }
+        assert.equal(waiting, true, "the other connection must be blocked by the same canonical lock");
+        await reviewPrivacyRequest(tx, {
+          actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "completed", notes: "Synthetic race", now,
+        });
+      }));
+      assert.ok(attempted);
+      await assert.rejects(attempted, { name: "InboundMessageErasedError" });
+      assert.equal(await db.queryOne("SELECT id FROM neo_tasks"), undefined);
+    } finally {
+      await peer.close();
+    }
+  });
+});
+
+test("Homes-only erasure removes a Homes-origin tree, including children attached from Commerce", async () => {
+  await withDb(async (db) => {
+    const homes = participant(owner.context.phoneNumber, "homes");
+    const canonical = (await resolveCanonicalParticipant(db, homes.context))!;
+    assert.ok(canonical.participantId);
+    const root = await createNeoTask(db, homes, { ...parent, requestId: "homes-root" }, now);
+    const child = await createNeoTask(db, owner, { ...leaf, parentId: root.id, requestId: "commerce-child" }, now);
+    const untouched = await createNeoTask(db, owner, { ...leaf, requestId: "commerce-root" }, now);
+    const authority = await homesErasureAuthority(db, "neo-homes", canonical.participantId);
+    await deleteHomesParticipantData(db, {
+      tenantId: "neo-homes", participantId: canonical.participantId, actorId: `participant:${canonical.participantId}`,
+      sourceEventId: "synthetic-homes-erasure", traceId: "synthetic-homes-erasure", authority, now,
+    });
+    await assert.rejects(getNeoTask(db, owner, root.id), { code: "not_found" });
+    await assert.rejects(getNeoTask(db, owner, child.id), { code: "not_found" });
+    assert.equal((await getNeoTask(db, owner, untouched.id)).state, "created");
   });
 });
