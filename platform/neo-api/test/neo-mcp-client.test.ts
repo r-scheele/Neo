@@ -366,7 +366,8 @@ test("authorization, restart, one dispatch, verified reconciliation and credenti
   await assert.rejects(enqueue("new-key-after-drop", subjectId), /outcome is unknown/u);
   await assert.rejects(service.dispatch(alpha.key, binding, queuedSibling.id, call), { code: "intent_unknown" });
   assert.equal(await firstDispatches(), afterDrop);
-  const otherUnknown = await enqueue("guarded-error-unknown");
+  const otherSubject = randomUUID();
+  const otherUnknown = await enqueue("guarded-error-unknown", otherSubject);
   guardUncertain = true;
   assert.deepEqual(await service.dispatch(alpha.key, binding, otherUnknown.id, call),
     { state: "unknown", dispatched: true, code: "transport" });
@@ -421,6 +422,8 @@ test("authorization, restart, one dispatch, verified reconciliation and credenti
   await assert.rejects(external().closeUnknown({ ...actor, actorUserId: randomUUID() }, { connectionId: connected.id, commandId: otherUnknown.id }));
   const closure = await external().closeUnknown(actor, { connectionId: connected.id, commandId: otherUnknown.id });
   assert.equal(closure.resolution, "outcome unknown, resolved by a person");
+  assert.equal((await enqueue("fresh-after-person-close", otherSubject)).status, "queued");
+  assert.equal((await external().listPendingReceipts(actor, connected.id)).some((item) => item.id === otherUnknown.id), false);
   const lateOld = JSON.stringify({ ...JSON.parse(event), eventId: "synthetic-closed-late", commandId: otherUnknown.id });
   const signedOld = createHmac("sha256", Buffer.from(credentials.webhookSecret, "hex")).update(timestamp + "." + lateOld).digest("hex");
   assert.deepEqual(await external().receiveWebhook({ connectionId: connected.id, timestamp, signature: signedOld, rawBody: Buffer.from(lateOld) }),
