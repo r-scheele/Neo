@@ -29,7 +29,7 @@ All enabled callback paths keep their existing authority and idempotency. A veri
 
 Keep GET WhatsApp setup verification under its own address limit. Identity browser returns and OAuth returns, including #283's future return, use their own state checks and throttling. Signed webhook treatment applies only to explicit callback POST routes.
 
-Aim to acknowledge signed WhatsApp and Paystack callbacks within two seconds while the intake limits are occupied. Check both configured and unresolved proxy modes with finite local fixtures. A sustained connection flood can displace a genuine body before signature verification. The application returns a 503 for displaced reads so the provider can retry. Protect the callback paths against larger floods at the network edge.
+Set and verify `TRUSTED_PROXY_CIDRS` before relying on intake protection in production. In single-process local pressure checks with ranges unset, 17 of 172 callbacks (9.9%) were displaced at the read limit and 49 of 172 (28.5%) at the byte limit. No callbacks were displaced with ranges set (173 of 173 accepted in each case). The reader returns 503 to an evicted request. It displaces the oldest eligible unfinished body when it needs space and skips fully arrived bodies. Only four retries succeeded while pressure continued. All remaining callbacks recovered after pressure ended, using shortened test retries. The checks did not cover several web processes, rotating IPv6 addresses or a real proxy. Protect the callback paths against larger floods at the network edge.
 
 ## B. Endpoint and actor limits
 
