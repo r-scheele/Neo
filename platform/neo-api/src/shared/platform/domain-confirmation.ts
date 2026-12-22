@@ -114,14 +114,8 @@ export async function claimDomainConfirmation<TDomain extends string, TAction ex
   registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
   input: { tenantId: string; token: string; actorId: string; subjectId: string; sessionId: string; confirmationEventId: string; now?: string },
 ): Promise<PlatformConfirmation<TDomain, TAction, TPayload>> {
-  const parsed = parseConfirmationToken(input.token);
-  if (!parsed || parsed.domain !== registration.domain) throw new PlatformDomainConfirmationError("invalid_token", "Confirmation token is invalid.");
   const now = input.now ?? new Date().toISOString();
-  const current = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: parsed.id });
-  if (current.actorId !== input.actorId || current.subjectId !== input.subjectId || current.sessionId !== input.sessionId || current.actionType !== parsed.actionType
-    || !safeEqual(current.payloadDigest, parsed.payloadDigest)) {
-    throw new PlatformDomainConfirmationError("binding_mismatch", "Confirmation does not match the exact actor, subject, session, action, and payload.");
-  }
+  const current = await readBoundDomainConfirmation(db, registration, input);
   if (current.status !== "awaiting_confirmation") throw new PlatformDomainConfirmationError("not_open", "Confirmation is no longer open.");
   if (current.expiresAt <= now) {
     await db.execute("UPDATE platform_pending_confirmations SET status = 'expired', updated_at = $1 WHERE id = $2 AND status = 'awaiting_confirmation'", [now, current.id]);
@@ -135,6 +129,21 @@ export async function claimDomainConfirmation<TDomain extends string, TAction ex
   );
   if (Number(changed.changes) !== 1) throw new PlatformDomainConfirmationError("not_open", "Confirmation was already claimed.");
   return await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: current.id });
+}
+
+export async function readBoundDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
+  db: AppDatabase,
+  registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
+  input: { tenantId: string; token: string; actorId: string; subjectId: string; sessionId: string },
+): Promise<PlatformConfirmation<TDomain, TAction, TPayload>> {
+  const parsed = parseConfirmationToken(input.token);
+  if (!parsed || parsed.domain !== registration.domain) throw new PlatformDomainConfirmationError("invalid_token", "Confirmation token is invalid.");
+  const current = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: parsed.id });
+  if (current.actorId !== input.actorId || current.subjectId !== input.subjectId || current.sessionId !== input.sessionId || current.actionType !== parsed.actionType
+    || !safeEqual(current.payloadDigest, parsed.payloadDigest)) {
+    throw new PlatformDomainConfirmationError("binding_mismatch", "Confirmation does not match the exact actor, subject, session, action, and payload.");
+  }
+  return current;
 }
 
 export async function completeDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
