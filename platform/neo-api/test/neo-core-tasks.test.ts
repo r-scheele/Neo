@@ -518,5 +518,23 @@ test("a Homes-origin hold preserves the stopped subtree and an account erase can
     await releasePrivacyLegalHold(db, { actor, holdId: hold.id, notes: "Synthetic release", now });
     await reviewPrivacyRequest(db, { actor, requestId: request.id, status: "completed", notes: "Synthetic completion", now });
     assert.equal(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1", [root.id]), undefined);
+
+    const otherHomes = participant(other.context.phoneNumber, "homes");
+    const otherCanonical = (await resolveCanonicalParticipant(db, otherHomes.context))!;
+    const otherTask = await createNeoTask(db, otherHomes, { ...leaf, requestId: "rejected-hold-task" }, now);
+    const { request: rejectedRequest } = await createPrivacyDeletionRequest(db, {
+      userId: otherCanonical.userId, phoneNumber: otherCanonical.canonicalPhone,
+    });
+    await applyPrivacyLegalHold(db, {
+      requestId: rejectedRequest.id, category: "conversation_records", scopeReference: `neo-tasks:${otherCanonical.userId}`,
+      legalBasis: "Synthetic legal obligation", notes: "Synthetic hold before review", actor, now,
+    });
+    await reviewPrivacyRequest(db, { actor, requestId: rejectedRequest.id, status: "rejected", notes: "Synthetic rejection before erasure", now });
+    const otherAuthority = await homesErasureAuthority(db, "neo-homes", otherCanonical.participantId!);
+    await deleteHomesParticipantData(db, {
+      tenantId: "neo-homes", participantId: otherCanonical.participantId!, actorId: `participant:${otherCanonical.participantId}`,
+      sourceEventId: "rejected-hold-erasure", traceId: "rejected-hold-erasure", authority: otherAuthority, now,
+    });
+    assert.equal(await db.queryOne("SELECT id FROM neo_tasks WHERE id = $1", [otherTask.id]), undefined);
   });
 });

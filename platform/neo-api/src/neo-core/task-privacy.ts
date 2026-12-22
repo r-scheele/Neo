@@ -79,7 +79,7 @@ export async function eraseHomesOriginNeoTasks(db: AppDatabase, input: {
   const held = await db.queryOne(
     `SELECT hold.id FROM privacy_legal_holds hold
      JOIN privacy_requests request ON request.id = hold.privacy_request_id
-     WHERE request.user_id = $1 AND request.request_type = 'deletion'
+     WHERE request.user_id = $1 AND request.request_type = 'deletion' AND request.status <> 'rejected'
        AND hold.category = 'conversation_records' AND hold.scope_reference = $2 AND hold.status = 'active'
        AND (hold.expires_at IS NULL OR hold.expires_at > $3) LIMIT 1`,
     [input.participantId, neoTaskPrivacyReference(input.participantId), input.now],
