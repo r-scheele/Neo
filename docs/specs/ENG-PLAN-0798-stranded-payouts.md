@@ -100,9 +100,14 @@ Each change writes an audit row. Other stranded rows are left for the scan and s
 - **Repeat:** both statements select only rows still wrong, so a second run changes nothing.
 - **Locks:** row locks on the corrected payouts and `ROW EXCLUSIVE` on `payouts` and `audit_logs`, held until the migration commits. No table rewrite, no index and no exclusive table lock. Reads continue. A write to a corrected row waits.
 - **Both releases running:** the old release can write `dispute_held` again after the migration. New readers treat it as `held` permanently, and the next write corrects it. There is no `CHECK` constraint, because it would make the old release fail to record a chargeback.
-- **Rollback:** redeploy the previous build. It reads `held`, and it refuses any second attempt because of the first. No down migration is needed.
+- **Rollback:** keep migration 184 and its audit records. No down migration is needed.
 
-Keep transfer delivery off until every worker runs the new release. Older workers can resend a marked command and do not check earlier attempts at delivery. Transfers are off, so this needs no step now.
+### Rollback sequence
+
+1. Before switching builds, set `PAYOUT_TRANSFERS_ENABLED=false` on web and worker services. Stop the queue consumers and confirm their worker processes have exited before starting the older build. Preserve the outbox, attempt markers, stable transfer keys and recorded provider evidence, including for calls that were in flight.
+2. Before sending traffic to the older build, route `/admin/payout-execution` only to the newer web build or block the route. The older handler can requeue a marked command through its replay action. Keep `PAYOUT_TRANSFERS_ENABLED=false` on the older build. Run older HTTP instances only with `PROCESS_ROLE=web`. Keep older `worker` and `all` instances and any older one-off queue consumers stopped. The transfer flag alone is insufficient because an older worker can reclaim a marked command and record a failure before checking its marker.
+3. Keep the newer payout callback and reconciliation path available with transfers off. Route payout receipts to the newer handler for the configured callback (`/webhooks/payout` or Paystack transfer events on `/webhooks/paystack`). Only newer workers may consume the shared queues, including signed payout receipts. Staff can use the newer page to poll the existing transfer and record an audited resolution supported by evidence.
+4. If the newer reconciliation path is unavailable, leave the marked attempts and receipts intact until it is restored. An unresolved attempt stays uncertain. Restore queue consumption only on the newer build, and keep payout delivery off until every consumer runs it and the existing enablement gates are met.
 
 ## 5. Tests
 
@@ -116,7 +121,7 @@ New file `platform/neo-api/test/payout-stranded.test.ts`, on PostgreSQL with two
 | Stop, reopen, send once | Kill switch, for a seller and a creator. |
 | Order of races | Chargeback against queue, claim, marker, provider call and callback, forced each way. |
 | Staff | Role, note, CSRF, audit, and refusal when anything is uncertain. |
-| Upgrade | Migrate to 176, add rows as the old release writes them, apply 184 twice. |
+| Upgrade | Run every migration numbered below 184 present in the combined candidate, add rows as the old release writes them, then apply 184 twice. The reviewed programme inventory includes `183_neo_firecrawl_reads.sql` as the final migration before 184. |
 | Scan | Finding opens, blocks and resolves. |
 
 Each money rule is also checked by breaking it on purpose in a scratch copy and seeing a test fail.
