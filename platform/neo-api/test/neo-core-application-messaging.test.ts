@@ -480,8 +480,8 @@ test("message enqueue uses the verified recipient, approved template, opt-in, bu
     assert.equal(recovered.reconciliationStatus, "succeeded");
     const trace = await readWorkspaceOperationTrace(db, { ...actor, traceId: failed.traceId });
     assert.equal(trace?.traceId, recovered.traceId);
-    assert.deepEqual(trace?.stages.filter(({ code }) => code === "provider.result").map(({ outcome }) => outcome).sort(),
-      ["completed", "failed"]);
+    assert.deepEqual(trace?.stages.filter(({ kind }) => kind === "provider_result").map(({ status }) => status).sort(),
+      ["delivered", "failed"]);
     assert.doesNotMatch(JSON.stringify(trace), /synthetic-email|failed-after-persistence-error|delivery-after-failure|test-email-/);
     const audits = await db.query<{ before_snapshot: string; after_snapshot: string }>(
       "SELECT before_snapshot, after_snapshot FROM audit_logs WHERE entity_id = $1 AND action LIKE 'outbox.reconciliation_%'", [failed.id],
@@ -688,7 +688,7 @@ test("scheduled actions and document reminders send through the same consented q
     );
     assert.ok(schedule);
     const trace = await readWorkspaceOperationTrace(db, { ...actor, traceId: schedule.trace_id });
-    assert.deepEqual(trace?.stages.filter(({ code }) => code === "queue.completed").map(({ capability }) => capability).sort(),
+    assert.deepEqual(trace?.stages.filter(({ status }) => status === "completed").map(({ capability }) => capability).sort(),
       ["messaging", "schedule"]);
     assert.deepEqual(
       (await listNeoInAppMessages(db, { workspaceId: workspace.id, actorUserId: applicant.id })).map((message) => message.rendered_body).sort(),

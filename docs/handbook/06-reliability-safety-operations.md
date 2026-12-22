@@ -256,7 +256,7 @@ For every operational claim:
 
 ## Observability
 
-Neo records one opaque execution trace through durable queue receipt, child commands, retries, and settlement. An operations admin can open `/admin/operations/queues?traceId=<trace-id>` for a platform trace. Workspace operators with workspace-wide audit permission can open `/workspace/operations/trace?workspaceId=<workspace-id>&traceId=<trace-id>`. Verified programme messaging receipts appear under the matching command's trace. Existing legacy lifecycle evidence and the remaining callback integrations retain their owning workflows.
+Neo records one opaque execution trace through durable queue receipt, child commands, retries, and settlement. An operations admin can open `/admin/operations/queues?traceId=<trace-id>` for a platform trace. Use the registered tenant ID in the optional `tenantId` parameter for a routed trace. Workspace operators with workspace-wide audit permission can open `/workspace/operations/trace?workspaceId=<workspace-id>&traceId=<trace-id>`. Verified programme messaging receipts appear under the matching command's trace. Existing legacy lifecycle evidence and the remaining callback integrations retain their owning workflows.
 
 The remaining operational gaps are reviewed production baselines, an external alert-delivery service, and current exact-target evidence for every enabled provider capability.
 
@@ -267,7 +267,7 @@ Do not interpret a green test suite as proof of production completion, abandonme
 - `/health`: process liveness and conservative capability truth. Each capability reports separately whether its flags are `configured`, the implementation is `enabled`, release-bound scenarios are `tested`, deployment observation is `deployed`, and exact-target provider evidence is `certified`; `status` remains the conservative combined decision;
 - `/ready`: database-backed readiness;
 - `/health/queues`: public database probe;
-- `/admin/operations/queues`: durable counts by queue state, due work, oldest age, expired leases and reconciliation age. A worker is stale after 30 seconds without a successful checkpoint. Provider counts and mean worker attempt duration cover the last hour. These reflect observed attempts and settlements; missing observations indicate unknown availability;
+- `/admin/operations/queues`: durable counts by queue state, oldest age, expired leases and reconciliation age. A worker is stale after 30 seconds without a successful checkpoint. Provider counts and mean call duration cover the latest 60 minute buckets. Skipped work does not count as a call. Missing observations indicate unknown availability;
 - `/health/providers`: safe provider/certification and strict operational-closure view.
 
 Health responses deliberately omit secrets, private evidence, customer data, and provider payloads.

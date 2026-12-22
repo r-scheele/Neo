@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { createPlatformLifecycleRecorder } from "../src/shared/platform/domain-observability";
+import { mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import {
   constants,
   createCipheriv,
@@ -12,7 +13,7 @@ import {
 import { setTimeout as delay } from "node:timers/promises";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -23,10 +24,10 @@ import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { claimNextOutboxCommand, enqueueOutboxCommand, receiveInboxEvent, runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
-import { queueOperationsHealth } from "../src/shared/queue-observability";
+import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../src/shared/queue-observability";
 import { createAppServer } from "../src/entry/dev-server";
 import type { RuntimeEnv } from "../src/shared/env";
-import { createObservability, type ProviderHealthRecord, type StructuredLogEvent } from "../src/shared/observability";
+import { createObservability, measureProviderCall, type ProviderHealthRecord, type StructuredLogEvent } from "../src/shared/observability";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 
 test("provider health records webhook failures and structured logs", async () => {
@@ -159,9 +160,12 @@ test("HTTP request correlation is safe in logs and persists through a duplicate 
       assert.match(secondRequest!, /^req_/);
       assert.notEqual(firstRequest, secondRequest);
       assert.match(persisted!.trace_id, /^trace_/);
-      assert.deepEqual(lifecycle.map((event) => event.trace_id), [persisted!.trace_id]);
-      assert.deepEqual(logs.filter((event) => event.event === "provider.event").map(({ requestId, traceId }) => [requestId, traceId]),
-        [[firstRequest, persisted!.trace_id], [secondRequest, persisted!.trace_id]]);
+      assert.deepEqual(lifecycle, []);
+      assert.equal(first.headers.get("x-neo-execution-trace"), persisted!.trace_id);
+      assert.equal(duplicate.headers.get("x-neo-execution-trace"), persisted!.trace_id);
+      assert.deepEqual(logs.filter((event) => event.event === "provider.event").map(({ requestId }) => requestId),
+        [firstRequest, secondRequest]);
+      assert.equal(JSON.stringify(logs).includes(persisted!.trace_id), false);
       assert.equal((await duplicate.json() as { duplicate: boolean }).duplicate, true);
       assert.equal(unsafe.headers.get("x-request-id")?.startsWith("req_"), true);
       assert.ok(logs.some((event) => event.event === "http.request" && event.requestId === firstRequest));
@@ -317,7 +321,7 @@ test("a durable execution trace survives a failed provider attempt and a worker 
           assert.equal(claimed.traceId, traceId);
           assert.equal(claimed.attempts, 2);
           const throwing = createObservability({ write: () => { throw new Error(privateMarker); } });
-          throwing.recordProviderEvent({ provider: "meta", operation: "webhook.receive", ok: true, traceId });
+          throwing.recordProviderEvent({ provider: "meta", operation: "webhook.receive", ok: true });
           return { providerReference: privateMarker, response: { raw: privateMarker } };
         },
       }, { workerId: "restarted-synthetic-worker", now: later });
@@ -342,11 +346,10 @@ test("a durable execution trace survives a failed provider attempt and a worker 
       const own = await lookup(workspace.id, ownCookie);
       assert.equal(own.status, 200);
       assert.equal(own.headers.get("cache-control"), "private, no-store");
-      const trace = await own.json() as { traceId: string; stages: Array<{ code: string; attempt: number; kind: string; durationMs: number }> };
+      const trace = await own.json() as { traceId: string; stages: Array<{ status: string; attempts: number; kind: string }> };
       assert.equal(trace.traceId, traceId);
-      assert.deepEqual(trace.stages.filter(({ kind }) => kind === "outbox_command").map(({ code, attempt }) => [code, attempt]).sort(), [
-        ["queue.attempted", 1], ["queue.attempted", 2], ["queue.claimed", 1], ["queue.claimed", 2],
-        ["queue.completed", 2], ["queue.queued", 0], ["queue.retry_scheduled", 1],
+      assert.deepEqual(trace.stages.map(({ kind, status, attempts }) => [kind, status, attempts]), [
+        ["inbox_event", "completed", 1], ["outbox_command", "completed", 2],
       ]);
       const blocked = await lookup(workspace.id, foreignCookie);
       const unknown = await lookup(foreign.id, foreignCookie);
@@ -355,12 +358,10 @@ test("a durable execution trace survives a failed provider attempt and a worker 
       assert.deepEqual(await blocked.json(), await unknown.json());
 
       const rows = await db.query("SELECT * FROM platform_lifecycle_events WHERE trace_id = $1", [traceId]);
-      assert.equal(rows.length, trace.stages.length);
+      assert.deepEqual(rows, []);
       const summary = await queueOperationsHealth(db, "test", later);
-      assert.deepEqual(summary.providers.map(({ capability, outcome, count }) => [capability, outcome, count]),
-        [["messaging", "retryable", 1], ["messaging", "succeeded", 1]]);
-      assert.ok(summary.providers.every(({ meanMs }) => Number.isInteger(meanMs) && meanMs >= 0));
-      assert.doesNotMatch(JSON.stringify([rows, trace, summary]), /Synthetic-Private|12025550577|synthetic-token-577|synthetic-reply-577/);
+      assert.deepEqual(summary.providers, [], "a queue settlement is not a measured provider call");
+      assert.doesNotMatch(JSON.stringify([trace, summary]), /Synthetic-Private|12025550577|synthetic-token-577|synthetic-reply-577/);
     } finally {
       await close(server);
     }
@@ -371,6 +372,8 @@ test("a durable execution trace survives a failed provider attempt and a worker 
 
 test("split workers write independent checkpoints and only operations can read queue detail", async () => {
   await withObservabilityDb(async (db) => {
+    await db.execute(`INSERT INTO neo_provider_attempt_minutes VALUES
+      (NOW() - INTERVAL '8 days', 'test', 'messaging', 'succeeded', 1, 1)`);
     const web = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "web" } });
     const first = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "worker" } });
     const second = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "worker" } });
@@ -382,6 +385,7 @@ test("split workers write independent checkpoints and only operations can read q
         await delay(50);
       }
       assert.deepEqual(await db.query("SELECT role, COUNT(*) AS count FROM neo_worker_checkpoints GROUP BY role"), [{ role: "worker", count: 2 }]);
+      assert.deepEqual(await db.query("SELECT 1 FROM neo_provider_attempt_minutes"), []);
       await close(first);
       firstClosed = true;
       await db.execute("UPDATE neo_worker_checkpoints SET checked_at = NOW() - INTERVAL '60 seconds' WHERE instance_id = (SELECT MIN(instance_id::text)::uuid FROM neo_worker_checkpoints)");
@@ -405,7 +409,29 @@ test("split workers write independent checkpoints and only operations can read q
       const summary = await result.json() as Awaited<ReturnType<typeof queueOperationsHealth>>;
       assert.deepEqual(summary.workers.map(({ role, ready, stale }) => ({ role, ready, stale })), [{ role: "worker", ready: 1, stale: 1 }]);
       assert.equal(summary.queues.find(({ kind, status }) => kind === "outbox" && status === "processing")?.expiredLeases, 1);
-      assert.ok(summary.queues.some(({ oldestAgeMs }) => (oldestAgeMs ?? 0) >= Date.parse(now) - Date.parse(past)));
+      assert.ok((summary.oldestOutboxAgeMs ?? 0) >= Date.parse(now) - Date.parse(past));
+      const homes = await receiveInboxEvent(db, {
+        tenantId: "neo-homes", domain: "homes", provider: "meta", eventType: "whatsapp_message",
+        providerEventId: "synthetic-routed-homes-577", conversationKey: "homes-primary:synthetic-577", payload: {},
+      });
+      const url = `${origin}/admin/operations/queues?tenantId=neo-homes&traceId=${homes.event.traceId}`;
+      assert.equal((await fetch(url)).status, 403);
+      const routed = await fetch(url, { headers: { cookie } });
+      assert.equal(routed.status, 200);
+      assert.equal((await routed.json() as { traceId: string }).traceId, homes.event.traceId);
+      const pool = db.openTelemetryPool!();
+      const lock = await pool.connect();
+      try {
+        await lock.query("BEGIN");
+        await lock.query("LOCK TABLE inbox_events IN ACCESS EXCLUSIVE MODE");
+        const boundedRead = await fetch(url, { headers: { cookie }, signal: AbortSignal.timeout(1_800) });
+        assert.equal(boundedRead.status, 500);
+        assert.deepEqual(await boundedRead.json(), { ok: false, error: "Request failed." });
+      } finally {
+        await lock.query("ROLLBACK");
+        lock.release();
+        await pool.end();
+      }
       assert.doesNotMatch(JSON.stringify(summary), /stalled-577|synthetic-stalled/);
     } finally {
       if (!firstClosed) await close(first);
@@ -421,7 +447,7 @@ test("logs and provider health use bounded labels and omit planted private value
   for (let i = 0; i < 100; i++) {
     observability.recordProviderEvent({
       provider: `private-provider-${i}`, operation: `private-operation-${i}`, ok: false,
-      error: new Error("private-name-577"), traceId: "private-token-577", durationMs: 5,
+      error: new Error("private-name-577"), durationMs: 5,
     });
     observability.recordHttpRequest({
       requestId: "private-header-577", path: "/private-name-577?token=private-token-577",
@@ -432,6 +458,163 @@ test("logs and provider health use bounded labels and omit planted private value
     [provider, lastOperation, operationCount]), [["other", "other", 100]]);
   assert.equal(logs.length, 200);
   assert.doesNotMatch(JSON.stringify([logs, observability.providerHealth()]), /private-/);
+});
+
+test("rejected, locked and slow telemetry cannot delay or undo durable sends", async () => {
+  await withObservabilityDb(async (db) => {
+    const writer = createQueueTelemetryWriter(db, () => undefined);
+    const time = new Date().toISOString();
+    let providerCalls = 0;
+    await db.execute(`CREATE FUNCTION reject_r2_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.code = 'queue.completed' THEN RAISE EXCEPTION 'synthetic lifecycle insert refused'; END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER reject_r2_completion BEFORE INSERT ON platform_lifecycle_events
+      FOR EACH ROW EXECUTE FUNCTION reject_r2_completion()`);
+    await db.execute(`CREATE FUNCTION reject_r2_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic telemetry insert refused'; END; $$;
+      CREATE TRIGGER reject_r2_attempt BEFORE INSERT ON neo_provider_attempt_minutes
+      FOR EACH ROW EXECUTE FUNCTION reject_r2_attempt()`);
+    const run = async (suffix: string) => {
+      const command = { commandType: "whatsapp_send" as const, aggregateType: "synthetic", aggregateId: suffix,
+        payload: {}, idempotencyKey: suffix, orderingSequence: 0, provider: "mock", now: time };
+      await enqueueOutboxCommand(db, command);
+      const result = await writer.observePass("test", () =>
+        runDurableWorkerOnce(db, {
+          inbox: () => undefined,
+          outbox: async () => {
+            const accepted = await measureProviderCall("messaging", async () => {
+              providerCalls++;
+              return { providerReference: "synthetic-accepted" };
+            });
+            if (suffix === "healthy-r2") {
+              // The call has finished, but its durable settlement has not.
+              await delay(300);
+              assert.deepEqual(await db.query("SELECT 1 FROM neo_provider_attempt_minutes"), [],
+                "provider measurement must wait for durable settlement");
+            }
+            return accepted;
+          },
+        }, { now: time }));
+      assert.equal(result.outbox?.status, "completed");
+      assert.equal(result.outbox?.attempts, 1);
+    };
+    const waitForDrop = async (count: number) => {
+      const deadline = performance.now() + 2_000;
+      while (writer.dropped() < count) {
+        assert.ok(performance.now() < deadline, "expected the telemetry writer to count a drop");
+        await delay(10);
+      }
+    };
+    try {
+      await run("rejected-r2");
+      await waitForDrop(1);
+      await db.execute("DROP TRIGGER reject_r2_attempt ON neo_provider_attempt_minutes");
+      const pool = db.openTelemetryPool!();
+      const lock = await pool.connect();
+      try {
+        await lock.query("BEGIN");
+        await lock.query("LOCK TABLE neo_provider_attempt_minutes IN ACCESS EXCLUSIVE MODE");
+        await run("locked-r2");
+        await waitForDrop(2);
+        await run("still-locked-r2");
+        await waitForDrop(3);
+      } finally {
+        await lock.query("ROLLBACK");
+        lock.release();
+        await pool.end();
+      }
+      await db.execute(`CREATE FUNCTION slow_r2_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(5); RETURN NEW; END; $$;
+        CREATE TRIGGER slow_r2_attempt BEFORE INSERT ON neo_provider_attempt_minutes
+        FOR EACH ROW EXECUTE FUNCTION slow_r2_attempt()`);
+      await run("slow-r2");
+      await waitForDrop(4);
+      assert.equal(providerCalls, 4);
+      await db.execute("DROP TRIGGER slow_r2_attempt ON neo_provider_attempt_minutes");
+      await run("healthy-r2");
+      await enqueueOutboxCommand(db, {
+        commandType: "whatsapp_send", aggregateType: "synthetic", aggregateId: "suppressed-r2",
+        payload: {}, idempotencyKey: "suppressed-r2", orderingSequence: 0, provider: "mock", now: time,
+      });
+      const skipped = await writer.observePass("test", () => runDurableWorkerOnce(db, {
+        inbox: () => undefined, outbox: () => ({ response: { outcome: "suppressed" } }),
+      }, { now: time }));
+      assert.equal(skipped.outbox?.status, "completed");
+      const deadline = performance.now() + 2_000;
+      for (;;) {
+        const snapshot = await queueOperationsHealth(db, "test", new Date().toISOString());
+        if (snapshot.providers.length) {
+          assert.deepEqual(snapshot.providers.map(({ outcome, count }) => [outcome, count]), [["succeeded", 1]]);
+          break;
+        }
+        assert.ok(performance.now() < deadline, "expected a measured provider call");
+        await delay(10);
+      }
+      assert.equal(providerCalls, 5);
+      const beforeBurst = writer.dropped();
+      const instanceId = randomUUID();
+      for (let index = 0; index < 100; index++) writer.checkpoint(instanceId, "worker", time);
+      assert.equal(writer.dropped() - beforeBurst, 84, "the waiting writes are capped at 16");
+    } finally {
+      await writer.close();
+    }
+  });
+});
+
+test("legacy work keeps its stored trace and only claimed same-tenant work can pass it to a child", async () => {
+  const db = openTestDatabase();
+  const previousMigrations = mkdtempSync(join(tmpdir(), "neo-0577-before-181-"));
+  try {
+    const migrations = resolve("db/migrations");
+    for (const name of readdirSync(migrations).filter((name) => name.endsWith(".sql") && name < "181_")) {
+      symlinkSync(join(migrations, name), join(previousMigrations, name));
+    }
+    await runMigrations(db, previousMigrations);
+    const input = { provider: "mock", eventType: "whatsapp_message" as const, conversationKey: "legacy-synthetic",
+      providerEventId: "legacy-synthetic", payload: {} };
+    const queued = await receiveInboxEvent(db, input);
+    const legacy = "whatsapp:previous_release+/=";
+    await db.execute("UPDATE inbox_events SET trace_id = $1 WHERE id = $2", [legacy, queued.event.id]);
+    const erased = await receiveInboxEvent(db, { ...input, providerEventId: "already-erased-synthetic" });
+    await createPlatformLifecycleRecorder(db, {
+      traceId: erased.event.traceId, tenantId: erased.event.tenantId, domain: erased.event.domain,
+      sourceType: "inbox_event", sourceId: erased.event.id,
+    }).record({ eventKey: "old-already-erased-synthetic", stage: "queue", outcome: "started", occurredAt: new Date().toISOString() });
+    await db.execute("UPDATE inbox_events SET privacy_erased_at = created_at, status = 'dead_letter' WHERE id = $1", [erased.event.id]);
+
+    await runMigrations(db);
+    assert.equal(await readQueueTrace(db, "neo", erased.event.traceId), undefined);
+    assert.deepEqual(await db.query("SELECT trace_id FROM inbox_events WHERE id = $1", [erased.event.id]), [{ trace_id: "[erased]" }]);
+    assert.deepEqual(await db.query("SELECT id FROM platform_lifecycle_events WHERE source_id = $1", [erased.event.id]), []);
+    const command = { provider: "mock", commandType: "whatsapp_send" as const, payload: {}, aggregateId: "upgrade",
+      aggregateType: "synthetic", orderingSequence: 0, traceId: queued.event.traceId };
+    const one = await enqueueOutboxCommand(db, { ...command, idempotencyKey: "untrusted-one", notBefore: "2099-01-01T00:00:00.000Z" });
+    const two = await enqueueOutboxCommand(db, { ...command, idempotencyKey: "untrusted-two", notBefore: "2099-01-01T00:00:00.000Z" });
+    assert.notEqual(one.command.traceId, command.traceId);
+    assert.notEqual(one.command.traceId, two.command.traceId);
+    const result = await runDurableWorkerOnce(db, {
+      inbox: async () => {
+        const child = await enqueueOutboxCommand(db, { ...command, aggregateId: "legacy-child", idempotencyKey: "legacy-child" });
+        assert.equal(child.command.traceId, legacy);
+      },
+      outbox: () => undefined,
+    });
+    assert.equal(result.inbox?.traceId, legacy);
+    assert.equal(result.outbox?.traceId, legacy);
+    assert.deepEqual((await readQueueTrace(db, "neo", legacy))?.stages.map(({ status }) => status), ["completed", "completed"]);
+    const blank = await receiveInboxEvent(db, { ...input, providerEventId: "legacy-empty" });
+    await db.execute("UPDATE inbox_events SET trace_id = '' WHERE id = $1", [blank.event.id]);
+    const fallback = `trace_${blank.event.id}`;
+    assert.equal((await readQueueTrace(db, "neo", fallback))?.stages[0]?.status, "pending");
+    const settled = await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: () => undefined });
+    assert.equal(settled.inbox?.traceId, fallback);
+    assert.equal((await readQueueTrace(db, "neo", fallback))?.stages[0]?.status, "completed");
+  } finally {
+    await db.close();
+    rmSync(previousMigrations, { recursive: true, force: true });
+  }
 });
 
 const testEnv: RuntimeEnv = {

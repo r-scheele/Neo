@@ -1,3 +1,4 @@
+import { readQueueTrace } from "../src/shared/queue-observability";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -179,20 +180,10 @@ test("tenant outbox lease recovery keeps one mock delivery and redacts the corre
 
     assert.deepEqual(providerAttempts, [command.idempotencyKey, command.idempotencyKey]);
     assert.equal(mockDeliveries.size, 1);
-    const events = await db.query<{ code: string; tenant_id: string; trace_id: string; metadata_json: string }>(
-      "SELECT * FROM platform_lifecycle_events WHERE source_id = $1", [command.id],
-    );
-    assert.deepEqual(events.map((event) => event.code).sort(), [
-      "queue.attempted", "queue.claimed", "queue.claimed", "queue.completed", "queue.queued",
-    ]);
-    for (const event of events) {
-      assert.equal(event.tenant_id, manager.workspaceId);
-      assert.equal(event.trace_id, traceId);
-      assert.deepEqual(Object.keys(JSON.parse(event.metadata_json)).sort(), [
-        "attempts", "capability", "maxAttempts", "queueKind", "reconciliationStatus", "status",
-      ]);
-    }
-    const telemetry = JSON.stringify(events);
+    const trace = await readQueueTrace(db, manager.workspaceId, command.traceId);
+    assert.equal(trace?.traceId, command.traceId);
+    assert.deepEqual(trace?.stages.map(({ status, attempts }) => [status, attempts]), [["completed", 2]]);
+    const telemetry = JSON.stringify(trace);
     for (const value of [privateBody, privateResponse, command.idempotencyKey]) {
       assert.equal(telemetry.includes(value), false);
     }

@@ -1,3 +1,4 @@
+import { measureProviderCall } from "../shared/observability";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
@@ -554,7 +555,7 @@ function beginMessageSend(
   });
   let attempt: Promise<AdapterResult>;
   try {
-    attempt = adapter.send({ ...input, signal: controller.signal });
+    attempt = measureProviderCall("messaging", () => adapter.send({ ...input, signal: controller.signal }));
   } catch (error) {
     clearTimeout(timer);
     return Promise.resolve<AdapterResult>({ status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling" });

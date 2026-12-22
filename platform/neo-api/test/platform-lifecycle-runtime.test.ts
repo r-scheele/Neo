@@ -1,3 +1,4 @@
+import { readQueueTrace } from "../src/shared/queue-observability";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -108,21 +109,10 @@ test("inbox lifecycle preserves one trace through retry and completion without r
       outbox: () => undefined,
     }, { workerId: "lifecycle-worker-2", now: "2026-07-28T11:00:01.000Z" });
 
-    const rows = await lifecycleRows(db, "inbox_event", received.event.id);
-    assert.deepEqual(rows.map((row) => row.code).sort(), [
-      "queue.received",
-      "queue.claimed",
-      "queue.attempted",
-      "queue.retry_scheduled",
-      "queue.claimed",
-      "queue.attempted",
-      "queue.completed",
-    ].sort());
-    assert.equal(new Set(rows.map((row) => row.trace_id)).size, 1);
-    assert.equal(rows[0]?.trace_id, received.event.traceId);
-    assert.equal(rows.find((row) => row.code === "queue.completed")?.outcome, "completed");
-    assert.equal(rows.find((row) => row.code === "queue.completed")?.stage, "queue");
-    assert.doesNotMatch(rows.map((row) => row.metadata_json).join(" "), /private buyer request|2348000000002/);
+    const trace = await readQueueTrace(db, received.event.tenantId, received.event.traceId);
+    assert.deepEqual(trace?.stages.map(({ status, attempts }) => [status, attempts]), [["completed", 2]]);
+    assert.doesNotMatch(JSON.stringify(trace), /private buyer request|2348000000002/);
+    assert.deepEqual(await lifecycleRows(db, "inbox_event", received.event.id), []);
   } finally {
     await db.close();
   }
@@ -179,20 +169,11 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
     assert.equal(providerCalls, 2);
     assert.equal(acceptedKeys.size, 1);
     assert.equal((await getOutboxCommand(db, crashCommand.id)).status, "completed");
-    const crashRows = await lifecycleRows(db, "outbox_command", crashCommand.id);
-    assert.deepEqual(crashRows.map((row) => row.code).sort(), [
-      "queue.queued",
-      "queue.claimed",
-      "queue.attempted",
-      "queue.dead_letter",
-      "queue.replayed",
-      "queue.claimed",
-      "queue.attempted",
-      "queue.completed",
-    ].sort());
-    assert.equal(new Set(crashRows.map((row) => row.event_key)).size, crashRows.length);
-    assert.deepEqual(new Set(crashRows.map((row) => row.trace_id)), new Set(["trace_57700000-0000-4000-8000-000000000001"]));
-    assert.doesNotMatch(crashRows.map((row) => row.metadata_json).join(" "), /private delivery update/);
+    const crashTrace = await readQueueTrace(db, crashCommand.tenantId, crashCommand.traceId);
+    // A deliberate replay resets the queue's attempt counter. The provider fixture above counts both calls.
+    assert.deepEqual(crashTrace?.stages.map(({ status, attempts }) => [status, attempts]), [["completed", 1]]);
+    assert.doesNotMatch(JSON.stringify(crashTrace), /private delivery update/);
+    assert.deepEqual(await lifecycleRows(db, "outbox_command", crashCommand.id), []);
 
     const ambiguousCommand = (await enqueueOutboxCommand(db, {
       commandType: "payment_initialize",
@@ -218,17 +199,8 @@ test("outbox lifecycle survives crash and replay and records reconciliation term
       now: "2026-07-28T12:01:01.000Z",
     });
 
-    const reconciliationRows = await lifecycleRows(db, "outbox_command", ambiguousCommand.id);
-    assert.deepEqual(reconciliationRows.map((row) => row.code).sort(), [
-      "queue.queued",
-      "queue.claimed",
-      "queue.attempted",
-      "queue.reconciling",
-      "queue.dead_letter",
-    ].sort());
-    assert.equal(reconciliationRows.find((row) => row.code === "queue.reconciling")?.outcome, "blocked");
-    assert.equal(reconciliationRows.find((row) => row.code === "queue.dead_letter")?.outcome, "failed");
-    assert.deepEqual(new Set(reconciliationRows.map((row) => row.trace_id)), new Set(["trace_57700000-0000-4000-8000-000000000002"]));
+    const reconciled = await readQueueTrace(db, ambiguousCommand.tenantId, ambiguousCommand.traceId);
+    assert.deepEqual(reconciled?.stages.map(({ status, attempts }) => [status, attempts]), [["dead_letter", 1]]);
   } finally {
     await db.close();
   }

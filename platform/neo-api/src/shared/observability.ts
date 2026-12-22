@@ -1,4 +1,4 @@
-import { isExecutionTraceId } from "./request-correlation";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 export type StructuredLogEvent = {
   event: string;
@@ -14,7 +14,6 @@ export type ProviderEventInput = {
   provider: string;
   status?: number;
   durationMs?: number;
-  traceId?: string;
   requestId?: string;
 };
 
@@ -106,7 +105,6 @@ export function createObservability(input: { enabled?: boolean; write?: (line: s
         durationMs,
         environment: bounded(input.environment, ENVIRONMENTS),
         requestId: safeLogRequestId(event.requestId),
-        traceId: isExecutionTraceId(event.traceId) ? event.traceId : undefined,
       });
     },
   };
@@ -161,8 +159,37 @@ export function queueCapability(commandType: string): (typeof QUEUE_CAPABILITIES
   }
 }
 
-export function queueFailureClass(code: string) {
-  if (code === "queue.retry_scheduled") return "retryable";
-  if (code === "queue.reconciling") return "uncertain";
-  return "terminal";
+export type ProviderAttempt = {
+  at: string;
+  capability: "messaging" | "payment" | "logistics" | "payout";
+  outcome: "succeeded" | "failed" | "uncertain" | "retryable";
+  durationMs: number;
+};
+
+const providerObserver = new AsyncLocalStorage<(attempt: ProviderAttempt) => void>();
+
+export function withProviderObserver<T>(observer: (attempt: ProviderAttempt) => void, run: () => T): T {
+  return providerObserver.run(observer, run);
+}
+
+export async function measureProviderCall<T>(capability: ProviderAttempt["capability"], call: () => T | Promise<T>): Promise<T> {
+  const observe = providerObserver.getStore();
+  if (!observe) return await call();
+  const startedAt = performance.now();
+  let outcome: ProviderAttempt["outcome"] = "failed";
+  try {
+    const result = await call();
+    const status = result !== null && typeof result === "object" && "status" in result ? result.status : undefined;
+    outcome = status === "failed" || status === "rejected" ? "failed"
+      : status === "unknown" || status === "reconciling" || status === "pending" ? "uncertain" : "succeeded";
+    return result;
+  } catch (error) {
+    const status = error instanceof Error && "status" in error ? error.status : undefined;
+    if (status === 429 || (typeof status === "number" && status >= 500)) outcome = "retryable";
+    else if (error instanceof Error && (error.name === "AbortError" || error.name === "AmbiguousProviderError")) outcome = "uncertain";
+    throw error;
+  } finally {
+    try { observe({ at: new Date().toISOString(), capability, outcome, durationMs: Math.round(performance.now() - startedAt) }); }
+    catch { /* An observer cannot decide a provider outcome. */ }
+  }
 }

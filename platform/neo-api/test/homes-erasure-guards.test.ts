@@ -1,3 +1,5 @@
+import { createPlatformLifecycleRecorder } from "../src/shared/platform/domain-observability";
+import { readQueueTrace } from "../src/shared/queue-observability";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -206,6 +208,17 @@ test("a Homes message erased after its claim is settled under the conversation l
     const phone = "+2348000074011";
     const draft = await seedParticipant(db, phone, "claimed");
     const { inboxId, unrelatedId } = await seedInbound(db, phone, "claimed");
+    const original = await getInboxEvent(db, inboxId);
+    const note = await enqueueOutboxCommand(db, { tenantId: TENANT, domain: "homes", provider: "mock",
+      commandType: "domain_notification", aggregateType: "synthetic", aggregateId: "r2-erasure-notification",
+      payload: { recipientParticipantId: draft.participant.id }, idempotencyKey: `notification:${draft.participant.id}`, orderingSequence: 0 });
+    for (const [kind, row] of [["inbox_event", original], ["outbox_command", note.command]] as const) {
+      await createPlatformLifecycleRecorder(db, {
+        traceId: row.traceId, tenantId: TENANT, domain: "homes", sourceType: kind, sourceId: row.id,
+      }).record({ eventKey: `old-r2:${row.id}`, stage: "queue", outcome: "started", occurredAt: new Date().toISOString() });
+    }
+    await assert.rejects(db.execute("DELETE FROM platform_lifecycle_events WHERE source_id = $1", [inboxId]), /immutable/);
+    assert.ok(await readQueueTrace(db, TENANT, original.traceId));
     // Erasure commits after the worker claimed the message, before it enters the conversation lock.
     let erased = false;
     const wrapped = new Proxy(db, {
@@ -227,9 +240,21 @@ test("a Homes message erased after its claim is settled under the conversation l
     assert.equal(result.inbox?.id, inboxId);
     assert.deepEqual(await db.queryOne("SELECT status, error_type, payload_json, privacy_erased_at IS NOT NULL AS erased FROM inbox_events WHERE id = $1", [inboxId]),
       { status: "dead_letter", error_type: "privacy_erased", payload_json: "{}", erased: true });
-    const history = await db.query("SELECT * FROM platform_lifecycle_events WHERE source_id = $1", [inboxId]);
-    assert.ok(history.length > 0);
-    assert.doesNotMatch(JSON.stringify(history), /2348000074011|privacyErased|claimed@example/);
+    await createPlatformLifecycleRecorder(db, {
+      traceId: original.traceId, tenantId: TENANT, domain: "homes", sourceType: "inbox_event", sourceId: inboxId,
+    }).record({ eventKey: "synthetic-legacy-late-r2", stage: "queue", outcome: "completed", occurredAt: new Date().toISOString() });
+    assert.deepEqual(await db.query(
+      `SELECT lifecycle.id FROM platform_lifecycle_events lifecycle
+       JOIN inbox_events inbox ON inbox.id = lifecycle.source_id AND inbox.provider_event_id = $1
+       UNION ALL
+       SELECT lifecycle.id FROM platform_lifecycle_events lifecycle
+       JOIN outbox_commands outbox ON outbox.id = lifecycle.source_id AND outbox.idempotency_key = $2`,
+      [original.providerEventId, note.command.idempotencyKey],
+    ), []);
+    assert.equal(await readQueueTrace(db, TENANT, original.traceId), undefined);
+    assert.equal(await readQueueTrace(db, TENANT, note.command.traceId), undefined);
+    assert.deepEqual(await db.query("SELECT trace_id FROM inbox_events WHERE id = $1 UNION ALL SELECT trace_id FROM outbox_commands WHERE id = $2",
+      [inboxId, note.command.id]), [{ trace_id: "[erased]" }, { trace_id: "[erased]" }]);
     // The same pass still delivers the next unrelated reply.
     assert.equal(result.outbox?.id, unrelatedId);
     assert.equal((await getOutboxCommand(db, unrelatedId)).status, "completed");

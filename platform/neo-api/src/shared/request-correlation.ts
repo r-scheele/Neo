@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
+import type { AppDatabase } from "./db";
+
 export const REQUEST_ID_HEADER = "x-request-id";
 
 export function requestCorrelationId(): string {
@@ -18,16 +20,25 @@ export function isExecutionTraceId(value: unknown): value is string {
   return typeof value === "string" && EXECUTION_TRACE_ID.test(value);
 }
 
-const executionTrace = new AsyncLocalStorage<{ tenantId: string; traceId: string }>();
+const executionTrace = new AsyncLocalStorage<{ kind: "inbox" | "outbox"; tenantId: string; id: string }>();
 
-export function withExecutionTrace<T>(source: { tenantId: string; traceId: string }, run: () => T): T {
-  return executionTrace.run({ tenantId: source.tenantId, traceId: source.traceId }, run);
+export function withExecutionTrace<T>(
+  kind: "inbox" | "outbox", source: { tenantId: string; id: string }, run: () => T,
+): T {
+  return executionTrace.run({ kind, tenantId: source.tenantId, id: source.id }, run);
 }
 
-export function queuedExecutionTraceId(tenantId: string, supplied?: string): string {
-  const active = executionTrace.getStore();
-  if (active) {
-    return active.tenantId === tenantId && isExecutionTraceId(active.traceId) ? active.traceId : newExecutionTraceId();
-  }
-  return isExecutionTraceId(supplied) ? supplied : newExecutionTraceId();
+export function storedExecutionTraceId(traceId: string, rowId: string): string {
+  return traceId || `trace_${rowId}`;
+}
+
+export async function queuedExecutionTraceId(db: AppDatabase, tenantId: string): Promise<string> {
+  const parent = executionTrace.getStore();
+  if (!parent || parent.tenantId !== tenantId) return newExecutionTraceId();
+  const table = parent.kind === "inbox" ? "inbox_events" : "outbox_commands";
+  const stored = await db.queryOne<{ trace_id: string }>(
+    `SELECT trace_id FROM ${table} WHERE id = $1 AND tenant_id = $2
+      AND privacy_erased_at IS NULL AND trace_id <> '[erased]'`, [parent.id, tenantId],
+  );
+  return stored ? storedExecutionTraceId(stored.trace_id, parent.id) : newExecutionTraceId();
 }

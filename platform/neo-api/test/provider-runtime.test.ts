@@ -389,10 +389,9 @@ test("a routed Homes message executes the Homes module and never creates Commerc
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);
     const lifecycle = await db.query<{ metadata_json: string }>(
-      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' ORDER BY occurred_at, id",
+      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' AND source_type IN ('inbox_event','outbox_command') ORDER BY occurred_at, id",
     );
-    assert.ok(lifecycle.length > 0);
-    assert.doesNotMatch(JSON.stringify(lifecycle), /homes-primary/);
+    assert.deepEqual(lifecycle, []);
     assert.equal(result.outbox?.traceId, receipt.event.traceId);
   } finally {
     await db.close();

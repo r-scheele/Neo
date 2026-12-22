@@ -11,7 +11,7 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
@@ -48,7 +48,7 @@ import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-pa
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
-import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
+import { createObservability, httpTelemetryRoute, measureProviderCall, type Observability, type ProviderEventInput } from "../shared/observability";
 import { type OperationalClosureInput } from "../shared/operational-closure";
 import { runtimeOperationalClosure } from "../shared/operational-closure-runtime";
 import { operationsConvergenceScannerSnapshot } from "../shared/operations/convergence-scanner";
@@ -93,8 +93,8 @@ import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
 import { databaseTargetSha256 } from "../shared/release-qualification";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
-import { REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
-import { checkpointQueueWorker, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
+import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
+import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
@@ -156,6 +156,22 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
+  const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);
+  const platformTraceTenants = new Set(["neo", HOMES_MOBILE_DEFAULT_TENANT_ID, ...[...whatsappRoutesById.values()].map((route) => route.tenantId)]);
+
+  function measuredWhatsApp(provider: WhatsAppProvider): WhatsAppProvider {
+    return {
+      ...provider,
+      sendMessage: (message) => measureProviderCall("messaging", () => provider.sendMessage(message)),
+      ...(provider.prepareMessageSend && {
+        async prepareMessageSend(message: WhatsAppOutboundMessage) {
+          const send = await provider.prepareMessageSend!(message);
+          return () => measureProviderCall("messaging", send);
+        },
+      }),
+    };
+  }
+
   function stageProvider(provider: WhatsAppProvider, phoneId: string | undefined): WhatsAppProvider {
     const guard = stagingWhatsAppDispatchGuard(env, phoneId);
     if (!guard) return provider;
@@ -164,12 +180,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         guard!(message);
       } catch (error) {
         observability.log({ event: "staging.whatsapp_dispatch_blocked", level: "warn", ...deployment });
-        await recordPlatformLifecycleEvent(db, lifecycleEvent({
-          traceId: message.commandContext?.traceId ?? randomUUID(),
-          tenantId: "neo", domain: "platform", stage: "provider", outcome: "blocked",
-          occurredAt: new Date().toISOString(), provider: "whatsapp",
-          code: "staging_recipient_or_sender_refused", metadata: deployment,
-        })).catch(() => observability.log({ event: "staging.whatsapp_audit_failed", level: "warn" }));
         throw error;
       }
     }
@@ -220,12 +230,19 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
   const homesBetaPolicy = homesClosedBetaPolicy(env);
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), staging ? undefined : betaPolicy);
-  const payoutProvider = createCertifiedPayoutProvider(db, rawPayoutProvider, providerCertificationGate(env, certificationTargets.payout));
-  const logisticsProvider = createCertifiedLogisticsProvider(db, rawLogisticsProvider, providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
+  const payoutProvider = createCertifiedPayoutProvider(db, {
+    ...rawPayoutProvider,
+    createTransfer: (request) => measureProviderCall("payout", () => rawPayoutProvider.createTransfer(request)),
+  }, providerCertificationGate(env, certificationTargets.payout));
+  const logisticsProvider = createCertifiedLogisticsProvider(db, {
+    ...rawLogisticsProvider,
+    quoteShipment: (request) => measureProviderCall("logistics", () => rawLogisticsProvider.quoteShipment(request)),
+    createShipment: (request) => measureProviderCall("logistics", () => rawLogisticsProvider.createShipment(request)),
+  }, providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
   // Staging WhatsApp keeps the closed-beta tester lane so allowlisted testers get replies before
   // certification. stageProvider still refuses any recipient outside STAGING_ALLOWED_RECIPIENT_PHONES
   // and any production sender before this runs. Other staging provider effects stay certification-only.
-  const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, rawWhatsAppProvider,
+  const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, measuredWhatsApp(rawWhatsAppProvider),
     providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
   const homesSearchHandler = createHomesSearchAgentHandler({
@@ -257,7 +274,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       routeId,
       stageProvider(createCertifiedWhatsAppProvider(
         db,
-        provider,
+        measuredWhatsApp(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
         closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
       ), route?.addressId),
@@ -313,7 +330,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       createHomesStaffOperationsHandler({ inspectionTrust: createInspectionTrustStaffPort(db) }),
     ],
   });
-  const paymentProvider = createCertifiedPaymentProvider(db, rawPaymentProvider, {
+  const paymentProvider = createCertifiedPaymentProvider(db, {
+    ...rawPaymentProvider,
+    initiatePayment: (request) => measureProviderCall("payment", () => rawPaymentProvider.initiatePayment(request)),
+    ...(rawPaymentProvider.createRefund && {
+      createRefund: (request: Parameters<NonNullable<PaymentProvider["createRefund"]>>[0]) =>
+        measureProviderCall("payment", () => rawPaymentProvider.createRefund!(request)),
+    }),
+  }, {
     payment: providerCertificationGate(env, certificationTargets.payment),
     refund: providerCertificationGate(env, certificationTargets.refund),
   }, staging ? undefined : betaPolicy);
@@ -426,56 +450,54 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
           lastNeoDocumentCleanup = Date.now();
           await purgeExpiredProfileMemory(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", durableWorkerFailureCode(error));
           });
           const logCleanupFailure = (error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", durableWorkerFailureCode(error));
           };
           await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
           await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", durableWorkerFailureCode(error));
           });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
           lastIdentityProofPurge = Date.now();
+          telemetryWriter?.prune(new Date(lastIdentityProofPurge).toISOString());
           await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Identity proof purge failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Identity proof purge failed", durableWorkerFailureCode(error));
           });
           // Each hold is released on its own; a failing one is named by its opaque ID only.
           await releaseExpiredHomesErasureHolds(db).then((sweep) => {
             if (env.APP_ENV === "test") return;
-            for (const failure of sweep.failed) console.error("Homes erasure hold release failed", failure.holdId, failure.error);
+            if (sweep.failed.length) console.error("Homes erasure hold releases failed", sweep.failed.length);
             // A hold past its expiry by more than a sweep interval breaks the 90-day promise: count and IDs only.
-            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.join(","));
+            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count);
           }).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", durableWorkerFailureCode(error));
           });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
           lastWorkflowDeadlineSweep = Date.now();
           await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", durableWorkerFailureCode(error));
           });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
           lastNeoCampaignSweep = Date.now();
           await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
+            if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
-          const startedAt = Date.now();
-          const result = await runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
-          if (result.outbox?.commandType === NEO_SCHEDULED_COMMAND) {
-            await neoCoreTelemetry.scheduledResult(db, result.outbox, startedAt);
-          }
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
+          const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run) : await run();
           if (!result.inbox && !result.outbox) break;
         }
         const checkpointAt = Date.now();
         if (checkpointAt - lastWorkerCheckpoint >= 5_000) {
-          await checkpointQueueWorker(db, workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date(checkpointAt).toISOString())
-            .then(() => { lastWorkerCheckpoint = checkpointAt; }).catch(() => undefined);
+          lastWorkerCheckpoint = checkpointAt;
+          telemetryWriter?.checkpoint(workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date(checkpointAt).toISOString());
         }
       }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
@@ -504,6 +526,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         ...event, requestId, durationMs: Math.max(0, Date.now() - startedAt),
       });
     };
+    const receiptHeaders = (traceId?: string): Record<string, string> =>
+      isExecutionTraceId(traceId) ? { "X-Neo-Execution-Trace": traceId, "Cache-Control": "no-store" } : {};
     const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
     const resolveNeoSession: NeoProgrammeSessionResolver = (seller) => {
       const session = neoSessions.get(seller) ?? resolveNeoProgrammeSession(db, seller, cookie, env.AUTH_SESSION_SECRET);
@@ -764,9 +788,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           return;
         }
         const traceId = url.searchParams.get("traceId");
+        const tenantId = url.searchParams.get("tenantId") ?? "neo";
         const result = traceId === null
           ? await queueOperationsHealth(db, env.APP_ENV)
-          : await readQueueTrace(db, "neo", traceId);
+          : await readQueueTrace(db, tenantId, traceId, { requireWorkspace: !platformTraceTenants.has(tenantId) });
         send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }), headers);
         return;
       }
@@ -820,11 +845,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
           });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200,
-            traceId: result?.event.traceId });
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
-            : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+            : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result?.event.traceId));
           if (result) queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -894,8 +918,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           ?? headerValue(request.headers["x-neo-payout-signature"]);
         try {
           const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200, traceId: result.event.traceId });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "payout", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -933,8 +957,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const eventType = paystackEventType(rawBody);
           if (eventType.startsWith("transfer.")) {
             const result = await receivePayoutCallback(db, { provider: payoutProvider, rawBody, signature });
-            recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200, traceId: result.event.traceId });
-            send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+            recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack-payout", status: 200 });
+            send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
             queueMicrotask(() => void runWorker());
             return;
           }
@@ -945,8 +969,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           }
 
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200, traceId: result.event.traceId });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "paystack", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -965,8 +989,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = paymentProvider;
           if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200, traceId: result.event.traceId });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -983,8 +1007,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "kwik") throw new WebhookReceiptError(400, "Kwik webhook requires the Kwik logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200, traceId: result.event.traceId });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "kwik", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -1001,8 +1025,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = logisticsProvider;
           if (provider.name !== "sendbox") throw new WebhookReceiptError(400, "Sendbox webhook requires the Sendbox logistics provider.");
           const result = await receiveLogisticsCallback(db, { provider, rawBody, signature });
-          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200, traceId: result.event.traceId });
-          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
+          recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "sendbox", status: 200 });
+          send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result.event.traceId));
           queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
@@ -1064,6 +1088,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     }
   });
 
+  server.once("close", () => {
+    shuttingDown = true;
+    if (workerInterval) clearInterval(workerInterval);
+    void telemetryWriter?.close().catch(() => undefined);
+  });
   const originalClose = server.close.bind(server);
   server.close = ((callback?: (error?: Error) => void) => {
     shuttingDown = true;
