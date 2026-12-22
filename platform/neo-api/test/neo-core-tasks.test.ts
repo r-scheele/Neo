@@ -13,6 +13,7 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
+import { createPlatformLifecycleRecorder } from "../src/shared/platform/domain-observability";
 import { applyPrivacyLegalHold, createPrivacyDeletionRequest, releasePrivacyLegalHold, reviewPrivacyRequest } from "../src/shared/privacy";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 
@@ -721,7 +722,8 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
   const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
   try {
     for (const file of await readdir("db/migrations")) {
-      if (/^\d+_.*\.sql$/.test(file) && Number(file.split("_")[0]) < 175) {
+      // The programme base already has 176. Exercise applying 175 to that populated schema.
+      if (/^\d+_.*\.sql$/.test(file) && Number(file.split("_")[0]) <= 176 && file !== "175_neo_tasks.sql") {
         await copyFile(join("db/migrations", file), join(previous, file));
       }
     }
@@ -736,13 +738,29 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
        VALUES ('previous-task', $1, 'previous', 'conversation_records', 'previous', 'delete',
          'synthetic-subject', 'previous-task', 'blocked', 1, $2, $2, $2)`, [request.id, now],
     );
+    const priorOwner = (await resolveCanonicalParticipant(db, other.context))!;
+    const { request: heldRequest } = await createPrivacyDeletionRequest(db, {
+      userId: priorOwner.userId, phoneNumber: priorOwner.canonicalPhone,
+    });
+    await db.execute("UPDATE privacy_requests SET status = 'fulfilment_blocked' WHERE id = $1", [heldRequest.id]);
+    await createPlatformLifecycleRecorder(db, {
+      traceId: `privacy:${heldRequest.id}`, tenantId: "neo", domain: "commerce",
+      sourceType: "privacy_request", sourceId: heldRequest.id, actorId: priorOwner.userId, executionId: heldRequest.id,
+    }).record({
+      eventKey: `${heldRequest.id}:previous-execution`, stage: "action", outcome: "started",
+      code: "privacy.fulfilment.requested", occurredAt: now, metadata: { executionEnabled: true },
+    });
     await runMigrations(db);
     assert.equal(await db.queryOne("SELECT 1 FROM neo_task_erased_participants WHERE participant_id = $1", [canonical.userId]), undefined);
     await assert.rejects(reviewPrivacyRequest(db, {
       actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "rejected", notes: "Synthetic rejection", now,
     }), /Erasure has already started/);
+    await assert.rejects(reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id }, requestId: heldRequest.id, status: "rejected",
+      notes: "Synthetic rejection after legacy execution with held categories", now,
+    }), /Erasure has already started/);
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM privacy_requests WHERE id = $1", [request.id]))?.status, "fulfilment_blocked");
-    await createNeoTask(db, other, { ...leaf, requestId: "rollback-private-content" }, now);
+    await createNeoTask(db, participant("+2348019600006"), { ...leaf, requestId: "rollback-private-content" }, now);
     await db.transaction(async (tx) => {
       await tx.execute("TRUNCATE TABLE neo_task_evidence, neo_task_events, neo_task_dependencies, neo_tasks");
     });

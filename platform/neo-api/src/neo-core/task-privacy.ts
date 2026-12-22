@@ -41,6 +41,10 @@ export async function hasTaskErasureStarted(db: AppDatabase, participantId: stri
      UNION ALL
      SELECT 1 FROM privacy_fulfilment_tasks WHERE privacy_request_id = $2 AND attempt_count > 0
      UNION ALL
+     SELECT 1 FROM platform_lifecycle_events
+     WHERE tenant_id = 'neo' AND domain = 'commerce' AND source_type = 'privacy_request' AND source_id = $2
+       AND code = 'privacy.fulfilment.requested' AND metadata_json::jsonb @> '{"executionEnabled":true}'
+     UNION ALL
      SELECT 1 FROM neo_tasks task JOIN homes_participants origin ON origin.id = task.origin_homes_participant_id
      WHERE task.participant_id = $1 AND origin.erased_at IS NOT NULL AND EXISTS (
        SELECT 1 FROM privacy_legal_holds WHERE privacy_request_id = $2
