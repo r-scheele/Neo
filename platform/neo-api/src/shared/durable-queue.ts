@@ -1037,9 +1037,16 @@ export function createDurableOutboxEvidenceVerifier(
     if (!marker || !eligible(command, now())) {
       throw new Error("Durable dispatch is not available for evidence lookup.");
     }
-    const observed = await lookup(command, Object.freeze(marker), outcome, reference);
+    let lookupResult: { observed: VerifiedDurableOutboxObservation | undefined } | { error: unknown };
+    try {
+      lookupResult = { observed: await lookup(command, Object.freeze(marker), outcome, reference) };
+    } catch (error) {
+      lookupResult = { error };
+    }
     const current = await getOutboxCommand(db, id);
     if (current.privacyErasedAt) return { status: "erased", outcome: "unknown" } as const;
+    if ("error" in lookupResult) throw lookupResult.error;
+    const { observed } = lookupResult;
     const time = now();
     if (!observed || !isCanonicalQueueInstant(time) || !isCanonicalQueueInstant(observed.observedAt) || observed.observedAt > time
         || !eligible(current, time) || current.domain !== command.domain || current.commandType !== command.commandType

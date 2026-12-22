@@ -1469,7 +1469,12 @@ test("opted-in acknowledgements remain uncertain with or without a dispatch mark
   }
 });
 
-test("a Homes receipt lookup returns erased and unknown if erasure commits while it waits", async () => {
+test("a Homes receipt lookup returns erased and unknown if erasure commits while it waits", async (t) => {
+  await t.test("provider returns a receipt", () => checkHomesReceiptLookupDuringErasure("receipt"));
+  await t.test("provider times out", () => checkHomesReceiptLookupDuringErasure("timeout"));
+});
+
+async function checkHomesReceiptLookupDuringErasure(response: "receipt" | "timeout") {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -1488,6 +1493,7 @@ test("a Homes receipt lookup returns erased and unknown if erasure commits while
       verifyReceipt: async (intent) => {
         entered.resolve();
         await release.promise;
+        if (response === "timeout") throw new Error("Synthetic provider timeout");
         return { outcome: "succeeded", reference, targetId: intent.targetId, revision: intent.revision,
           connectionGeneration: intent.connectionGeneration, idempotencyKey: intent.idempotencyKey, observedAt: start };
       },
@@ -1518,7 +1524,7 @@ test("a Homes receipt lookup returns erased and unknown if erasure commits while
   } finally {
     await db.close();
   }
-});
+}
 
 test("replacement workers preserve the attempt cap for unmarked and marked claims", async () => {
   const db = openTestDatabase();
