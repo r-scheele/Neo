@@ -62,22 +62,7 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    # The serial suite already takes about 88 minutes; leave headroom so it finishes instead of being cancelled.
-    timeout-minutes: 120
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17-alpine
-        env:
-          POSTGRES_USER: neo
-          POSTGRES_PASSWORD: neo
-          POSTGRES_DB: neo_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U neo -d neo_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+    timeout-minutes: 75
     env:
       APP_ENV: test
       APP_URL: http://localhost:3000
@@ -91,6 +76,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+      - name: Start PostgreSQL
+        run: bash ../../.github/scripts/start-ci-postgres.sh
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -104,7 +91,9 @@ jobs:
       - name: Validate canonical WhatsApp Flow assets
         run: npm run test:flows:local
       - name: Run migrations and the full test suite
-        run: npm run db:migrate:postgres && npm test
+        env:
+          NEO_TEST_POSTGRES_WORKERS: "4"
+        run: npm run db:migrate:postgres && npm run test:postgres:sharded
       - name: Run Neo Core acceptance evaluation
         id: neo-core-eval
         if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
@@ -123,20 +112,6 @@ jobs:
     name: WhatsApp Lab browser regression
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17-alpine
-        env:
-          POSTGRES_USER: neo
-          POSTGRES_PASSWORD: neo
-          POSTGRES_DB: neo_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U neo -d neo_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       APP_ENV: test
       POSTGRES_DATABASE_URL: postgresql://neo:neo@127.0.0.1:5432/neo_test
@@ -149,6 +124,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+      - name: Start PostgreSQL
+        run: bash ../../.github/scripts/start-ci-postgres.sh
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
