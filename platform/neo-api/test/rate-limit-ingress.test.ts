@@ -348,6 +348,7 @@ test("a locked invalid counter leaves database capacity for a signed receipt", a
     await db.transaction(async (tx) => {
       await tx.query("SELECT bucket_key FROM rate_limit_buckets FOR UPDATE");
       waiting = invalid();
+      void waiting.catch(() => undefined);
       const deadline = performance.now() + 2000;
       for (;;) {
         await tx.query("SELECT pg_stat_clear_snapshot()");
@@ -358,9 +359,11 @@ test("a locked invalid counter leaves database capacity for a signed receipt", a
         assert.ok(performance.now() < deadline, "invalid counter should wait for the held row lock");
         await delay(10);
       }
-      const flood = await Promise.all(Array.from({ length: 12 }, invalid));
-      assert.ok(flood.every(({ status }) => status === 401));
-      assert.equal((await post(origin, path, callback.raw, { "x-neo-whatsapp-signature": callback.signature })).status, 200);
+      const flood = Promise.allSettled(Array.from({ length: 12 }, invalid));
+      const receipt = await post(origin, path, callback.raw, { "x-neo-whatsapp-signature": callback.signature }).catch(() => undefined);
+      assert.equal(receipt?.status, 200, "a valid callback needs a connection while the invalid bucket is locked");
+      assert.ok((await flood).every((item) => item.status === "fulfilled" && item.value.status === 401),
+        "the extra invalid callbacks should fail without waiting for the locked connection");
     });
     assert.equal((await waiting)?.status, 401);
     assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 1);
