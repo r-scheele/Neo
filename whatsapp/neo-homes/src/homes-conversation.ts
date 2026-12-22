@@ -20,6 +20,8 @@ import {
   listHomesListingFees,
   listHomesListingMedia,
   publishHomesListing,
+  hasHomesUnclearListingFee,
+  recordHomesUnclearListingFee,
   replaceHomesListingFee,
   setHomesListingLocation,
   stageHomesListingPublication,
@@ -31,7 +33,7 @@ import {
   type HomesListingScope,
   type HomesParticipant,
 } from "../../../platform/neo-api/src/homes/homes-listings";
-import { isHomesDemandIntent, isHomesSupplyIntent } from "../../../platform/neo-api/src/homes/homes-language";
+import { homesAmountChoice, isHomesDemandIntent, isHomesSupplyIntent } from "../../../platform/neo-api/src/homes/homes-language";
 import { homesReply } from "./homes-replies";
 import { captureHomesListingDescription } from "../../../platform/neo-api/src/homes/homes-listing-intake";
 import { isRentalListingDescription, listingRelationshipReply } from "./homes-listing-intake";
@@ -262,7 +264,7 @@ export async function processHomesSupplyConversation(
       listing = await getHomesListingOwned(db, scope);
     }
   } catch (error) {
-    return result("homes_listing_input_rejected", text(safeInputError(error)), listing.id, 0);
+    return result("homes_listing_input_rejected", text(safeInputError(error)), listing.id, error instanceof SavedFeeClarification ? 1 : 0);
   }
 
   const missing = await missingFields(db, scope);
@@ -332,12 +334,13 @@ async function applyCurrentAnswer(
   if (missing === "associated fees") {
     const fees = await listHomesListingFees(db, scope);
     if (/^no more fees$/i.test(body.trim()) || (fees.length === 0 && /^no fees$/i.test(body.trim()))) {
+      if (await hasHomesUnclearListingFee(db, scope)) {
+        throw new Error("I still need the last fee's name and exact amount. Please send it again before finishing the fees.");
+      }
       await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, feesConfirmed: true, sourceEventId, traceId, now });
       return true;
     }
-    const fee = parseFee(body);
-    if (!fee) return false;
-    await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId, traceId, now });
+    await saveListingFee(db, { ...scope, expectedVersion: listing.version, sourceEventId, traceId, now }, body);
     return true;
   }
   if (missing === "availability date") {
@@ -369,11 +372,7 @@ async function applyCorrection(
     return await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, rentPeriodsDueUpfront: periods, sourceEventId, traceId, now });
   }
   const feeMatch = body.match(/^(?:add|change|update|correct)\s+(?:the\s+)?fee\s+(.+)$/i);
-  if (feeMatch) {
-    const fee = parseFee(feeMatch[1]);
-    if (!fee) throw new Error("Send a named fee and fixed amount, its cadence, due time and refundability.");
-    return await replaceHomesListingFee(db, { ...scope, expectedVersion: listing.version, ...fee, sourceEventId, traceId, now });
-  }
+  if (feeMatch) return saveListingFee(db, { ...scope, expectedVersion: listing.version, sourceEventId, traceId, now }, feeMatch[1]);
   const rentMatch = body.match(/^(?:change|update|correct)\s+(?:the\s+)?rent\s+(?:to\s+)?(.+)$/i);
   if (rentMatch) {
     const rent = parseRent(rentMatch[1]);
@@ -511,18 +510,33 @@ function parseUpfrontPeriods(value: string, rentPeriod?: "monthly" | "annual"): 
   return Number.isSafeInteger(periods) && periods > 0 && periods <= 24 ? periods : undefined;
 }
 
-function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number } | undefined {
+class SavedFeeClarification extends Error {}
+
+async function saveListingFee(db: AppDatabase, scope: HomesListingScope & {
+  expectedVersion: number; sourceEventId: string; traceId: string; now: string;
+}, body: string): Promise<HomesListing> {
+  let fee: ReturnType<typeof parseFee>;
+  try {
+    fee = parseFee(body);
+  } catch (error) {
+    await recordHomesUnclearListingFee(db, scope);
+    throw new SavedFeeClarification(error instanceof Error ? error.message : "I couldn't read the fee.");
+  }
+  return replaceHomesListingFee(db, { ...scope, ...fee });
+}
+
+function parseFee(value: string): { label: string; amountMinorUnits: number; cadence: "one_time" | "monthly" | "annual" | "unknown"; dueTiming: "upfront" | "later" | "unknown"; refundable?: boolean; periodsDueUpfront?: number } {
   const amount = parseListingAmount(value);
-  if (!amount) return undefined;
+  if (!amount) throw new Error("I couldn't read the fee amount. Send the name and exact amount, like: Legal fee ₦100,000.");
   const cadence = /\b(?:month|monthly|per month)\b/i.test(value) ? "monthly" : /\b(?:year|annual|annually|per year)\b/i.test(value) ? "annual" : /\bone[ -]time\b/i.test(value) ? "one_time" : "unknown";
   const dueTiming = /\b(?:upfront|included)\b/i.test(value) ? "upfront" : /\b(?:later|paid separately)\b/i.test(value) ? "later" : "unknown";
   const refundable = /\bnon[ -]?refundable\b/i.test(value) ? false : /\brefundable\b/i.test(value) ? true : undefined;
   const numberIndex = value.search(/[₦\d]/);
-  const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "").replace(/\b(?:monthly|annual|annually|one[ -]time|non[ -]?refundable|refundable|upfront|later)\b/gi, "").replace(/(?:NGN\s*)?[:=-]*$/i, "").trim();
-  if (!label) return undefined;
+  const label = (numberIndex > 0 ? value.slice(0, numberIndex) : "").replace(/\b(?:monthly|annual|annually|one[ -]time|non[ -]?refundable|refundable|upfront|later)\b/gi, "").replace(/\s*(?:\b(?:NGN|N)|[:=-]+)\s*$/i, "").trim();
+  if (!label) throw new Error("I couldn't read the fee name. Send the name and exact amount, like: Legal fee ₦100,000.");
   const periodMatch = value.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
   const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
-  if (periodMatch && periodsDueUpfront === undefined) return undefined;
+  if (periodMatch && periodsDueUpfront === undefined) throw new Error("I couldn't read how many fee periods are due upfront. Send the fee again with that number.");
   return { label, amountMinorUnits: amount, cadence, dueTiming, ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) };
 }
 
@@ -532,7 +546,7 @@ function parseListingAmount(value: string): number | undefined {
   if (amount && other) {
     const range = amount.range && parseLocalMoney(`${amount.token} to ${other.token}`, { declaredCurrency: amount.declared || other.declared });
     const choices = range && range.ok && range.value.qualifier === "range"
-      ? [range.value.minimumMinorUnits, range.value.maximumMinorUnits].map(formatNaira) : [amount.token, other.token];
+      ? [range.value.minimumMinorUnits, range.value.maximumMinorUnits].map(formatNaira) : [amount, other].map(homesAmountChoice);
     throw new Error(`Which listing amount do you mean, ${choices.join(" or ")}?`);
   }
   if (!amount || amount.qualifier !== "exact") return undefined;

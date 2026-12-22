@@ -104,6 +104,14 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     await turn({ body: "call 08031234567 3.5mil annual" });
     await turn({ body: "1 year upfront" });
     await turn({ body: "Service charge 250,000 annual 1 year included from January 2027 non-refundable" });
+    const unclearFee = await turn({ body: "Legal fee unknown" });
+    assert.match(unclearFee.message.body ?? "", /couldn't read the fee amount/i);
+    assert.equal(unclearFee.writes, 1);
+    const blockedFees = await turn({ body: "No more fees" });
+    assert.match(blockedFees.message.body ?? "", /still need the last fee/i);
+    await turn({ body: "Legal 100000" });
+    assert.deepEqual(await db.queryOne("SELECT amount_minor_units FROM homes_listing_fees WHERE label = $1", ["Legal"]), { amount_minor_units: 10_000_000 });
+    await turn({ body: "add fee Legal 100000 one-time upfront non-refundable" });
     await turn({ body: "Caution deposit ₦50,000, one-time upfront refundable" });
     const feesPrompt = await turn({ body: "No more fees" });
     assert.match(feesPrompt.message.body ?? "", /available/i);
@@ -118,9 +126,9 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     assert.equal(review.outcome, "homes_listing_review_ready");
     assert.equal(review.message.messageType, "interactive");
     assert.ok((review.message.body ?? "").length <= 1024);
-    assert.match(review.message.body ?? "", /Total package: ₦3,800,000/);
+    assert.match(review.message.body ?? "", /Total package: ₦3,900,000/);
     assert.match(review.message.body ?? "", /Caution fee.*refundable/);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees"))?.count, 2);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees"))?.count, 3);
     assert.deepEqual(await db.queryOne("SELECT label, amount_minor_units, upfront_periods FROM homes_listing_fees WHERE label = $1", ["Service charge"]), { label: "Service charge", amount_minor_units: 25_000_000, upfront_periods: 1 });
     assert.doesNotMatch(review.message.body ?? "", /9\.0765|7\.3986|media-walkthrough|homes\//);
     const publishToken = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;

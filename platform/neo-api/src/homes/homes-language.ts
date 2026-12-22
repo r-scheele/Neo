@@ -57,9 +57,11 @@ function extractHomesDemandCriteria(
     result.preferences = [result.preferences, `Close to ${proximity[1].trim()}`].filter(Boolean).join("; ");
   }
 
-  const clauses = body.split(/(?<!\d),|,(?!\d)|;|\bwith\b|\.(?:\s+|$)/i).flatMap((clause) => {
-    const between = scanLocalValues(clause).amounts.find(amount => amount.between && amount.range);
-    return between ? [clause.slice(0, between.end), ...clause.slice(between.end).split(/\band\b/i)] : clause.split(/\band\b/i);
+  const clauses = body.split(/,(?!\s*(?:monthly|yearly|annual(?:ly)?)\b)(?:(?<!\d,)|(?!\d))|;|\bwith\b|\.(?:\s+|$)/i).flatMap((clause) => {
+    const between = scanLocalValues(clause, options.allowBareBudget ? "reply" : undefined).amounts.find(amount => amount.between && amount.range);
+    if (!between) return clause.split(/\band\b/i);
+    const [period, ...rest] = clause.slice(between.end).split(/\band\b/i);
+    return [clause.slice(0, between.end) + period, ...rest];
   });
   let budgetNeedsClarification: true | string | undefined;
   const budgets = clauses.flatMap((clause) => {
@@ -70,20 +72,26 @@ function extractHomesDemandCriteria(
     }
     return budget ? [{ clause, ...budget }] : [];
   });
-  if (options.allowBareBudget && budgets.length > 1) {
-    const upfront = budgets.filter(({ clause }) => /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
+  const complete = budgets.filter(({ clause, cue }) => cue && parseRentPeriod(clause) && !isUpfrontBudget(clause));
+  if (complete.length === 1) {
+    for (let index = budgets.length - 1; index >= 0; index--) {
+      if (budgets[index] !== complete[0] && !isUpfrontBudget(budgets[index]!.clause)) budgets.splice(index, 1);
+    }
+  }
+  if (budgets.length > 1) {
+    const upfront = budgets.filter(({ clause }) => isUpfrontBudget(clause));
     if (budgets.length !== 2 || upfront.length !== 1) {
       budgetNeedsClarification = `Which is your exact limit, ${budgets.map(({ minorUnits }) => formatNaira(minorUnits)).join(" or ")}?`;
       budgets.length = 0;
     }
   }
   if (!budgetNeedsClarification && budgets.length === 0 && options.unresolvedBudgetMinorUnits && (/\b(?:rent|entire|total|all[ -]?in|upfront)\b/i.test(body) || parseRentPeriod(body))) {
-    budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits });
+    budgets.push({ clause: body, minorUnits: options.unresolvedBudgetMinorUnits, cue: false });
   }
   let ambiguousRentBudget: HomesDemandCriteriaExtraction["ambiguousRentBudget"];
   for (const { clause, minorUnits } of budgets) {
     const rentPeriod = parseRentPeriod(clause);
-    const upfrontBudget = (options.budgetMeaning === "upfront" || /\b(?:entire|total|all[ -]?in|upfront)\b/i.test(clause));
+    const upfrontBudget = (options.budgetMeaning === "upfront" || isUpfrontBudget(clause));
     if (upfrontBudget) {
       result.maxUpfrontMinorUnits = minorUnits;
     } else if (rentPeriod) {
@@ -106,7 +114,7 @@ function extractHomesDemandCriteria(
   };
 }
 
-function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnits: number } | string | undefined {
+function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnits: number; cue: boolean } | string | undefined {
   const [first, ...others] = scanLocalValues(clause, allowBareBudget ? "reply" : undefined).amounts;
   if (!first) return undefined;
   if (first.range) {
@@ -116,14 +124,23 @@ function parseNairaBudget(clause: string, allowBareBudget: boolean): { minorUnit
   }
   const parsed = parseLocalMoney(`${first.prefix ?? ""} ${first.token}`, { declaredCurrency: first.declared });
   if (!parsed.ok || parsed.value.qualifier === "range" || parsed.value.qualifier === "floor" || parsed.value.minorUnits === 0) return "clarify";
-  if (others.length) return `Which is your exact limit, ${[first, ...others].map(({ token }) => token).join(" or ")}?`;
+  if (others.length) return `Which is your exact limit, ${[first, ...others].map(homesAmountChoice).join(" or ")}?`;
   if (parsed.value.qualifier === "approximate") return `Please send the exact limit with its period or Total package, like: ${first.token} ${parseRentPeriod(clause) === "monthly" ? "monthly" : parseRentPeriod(clause) === "annual" ? "yearly" : "total package"}.`;
-  return { minorUnits: parsed.value.minorUnits };
+  return { minorUnits: parsed.value.minorUnits, cue: first.cue };
+}
+
+export function homesAmountChoice({ token, declared }: { token: string; declared: boolean }): string {
+  const parsed = parseLocalMoney(token, { declaredCurrency: declared });
+  return parsed.ok && parsed.value.qualifier === "exact" ? formatNaira(parsed.value.minorUnits) : token;
+}
+
+function isUpfrontBudget(clause: string): boolean {
+  return /\b(?:entire|total|all[ -]?in|package)\b/i.test(clause) || (!parseRentPeriod(clause) && /\bupfront\b/i.test(clause));
 }
 
 function parseRentPeriod(value: string): "monthly" | "annual" | undefined {
-  if (/\bmonthly\b|\b(?:per|a)\s+month\b|\/\s*month\b|^\s*month\s*$/i.test(value)) return "monthly";
-  if (/\b(?:yearly|annual|annually)\b|\b(?:per|a)\s+year\b|\/\s*year\b|^\s*year\s*$/i.test(value)) return "annual";
+  if (/\bmonthly\b|\b(?:per|a|every)\s+month\b|\/\s*month\b|^\s*month\s*$/i.test(value)) return "monthly";
+  if (/\b(?:yearly|annual|annually)\b|\b(?:per|a|for an?|every)\s+year\b|\/\s*year\b|^\s*year\s*$/i.test(value)) return "annual";
   return undefined;
 }
 

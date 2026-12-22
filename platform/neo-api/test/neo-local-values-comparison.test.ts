@@ -241,3 +241,78 @@ test("round three review messages have positive money evidence and preserve inte
     assert.deepEqual([price?.minimumPriceNaira ?? null, price?.maximumPriceNaira ?? null], [min, max], message);
   }
 });
+
+test("round four everyday messages retain the intended bounds or ask about both amounts", () => {
+  const date = "2026-12-20T12:00:00Z";
+  const cases = [
+    ["search", "i have 20000 i need shoes", [null, 20000]],
+    ["search", "i have 15,000", [null, 15000]],
+    ["search", "i get 5000 for food", [null, 5000]],
+    ["search", "I have 50000 to buy phone", [null, 50000]],
+    ["search", "I have 3 phones", [null, null]],
+    ["search", "under 99", [null, null]],
+    ["search", "under 100", [null, 100]],
+    ["search", "shoes, it shouldnt be more than 20k", [null, 20000]],
+    ["search", "i no get more than 20k, i need shoes", [null, 20000]],
+    ["search", "shoes, i cant pay more than 20k", [null, 20000]],
+    ["search", "shoes for more than 100 people under 20k", [null, 20000]],
+    ["search", "shoes more than 15k but less than 40k", [15000, 40000]],
+    ["search", "can't go above 20k", [null, 20000]],
+    ["search", "I don't have more than 20k", [null, 20000]],
+    ["search", "won't cost more than 20k", [null, 20000]],
+    ["search", "can't afford more than 20k", [null, 20000]],
+    ["search", "isn't more than 20k", [null, 20000]],
+    ["search", "nothing more than 20k", [null, 20000]],
+    ["search", "between like 15k and 40k", [15000, 40000]],
+    ["search", "between about 20k and 25k", [20000, 25000]],
+    ["search", "around 20k and 25k", [20000, 25000]],
+    ["reply", "annual rent is 2000000", [200000000, "annual"]],
+    ["reply", "annual rent of 2000000", [200000000, "annual"]],
+    ["reply", "2,000,000, annual", [200000000, "annual"]],
+    ["reply", "2000000 (annual)", [200000000, "annual"]],
+    ["reply", "2000000 for a year", [200000000, "annual"]],
+    ["reply", "monthly 80000", [8000000, "monthly"]],
+    ["reply", "50000 every month", [5000000, "monthly"]],
+    ["reply", "2 milion yearly", [200000000, "annual"]],
+    ["reply", "2 millon yearly", [200000000, "annual"]],
+    ["reply", "2 mln yearly", [200000000, "annual"]],
+    ["reply", "i can't pay more than 2m yearly", [200000000, "annual"]],
+    ["reply", "i don't have more than 2m yearly", [200000000, "annual"]],
+    ["reply", "it shouldnt be more than 2m yearly", [200000000, "annual"]],
+    ["reply", "2m yearly 1 year upfront", [200000000, "annual"]],
+    ["reply", "2m yearly for 2 years upfront", [200000000, "annual"]],
+    ["reply", "2m a year paid upfront", [200000000, "annual"]],
+    ["reply", "2m yearly, 2 years upfront", [200000000, "annual"]],
+    ["opening", "my current rent is 700k, budget 1m yearly", [100000000, "annual"]],
+    ["opening", "budget 1m yearly, agency 100k", [100000000, "annual"]],
+    ["opening", "budget 1m yearly, i earn 300k", [100000000, "annual"]],
+    ["opening", "I need a 2 bedroom flat in Yaba, 500m from bus stop, budget 2m yearly", [200000000, "annual"]],
+    ["opening", "I need a 3 bedroom flat in Yaba, 200m from the road", [null, null]],
+    ["opening", "3 bedroom flat in Yaba, 1 year old", [null, null]],
+  ] as const;
+  for (const [caller, message, expected] of cases) {
+    if (caller === "search") {
+      const price = parseNigerianPriceConstraint(message);
+      assert.deepEqual([price?.minimumPriceNaira ?? null, price?.maximumPriceNaira ?? null], expected, message);
+    } else {
+      const result = extractHomesFollowUpDemandCriteria(message, date, { allowBareBudget: caller === "reply" });
+      assert.deepEqual([result.criteria.maxRentMinorUnits ?? null, result.criteria.maxRentPeriod ?? null], expected, message);
+      assert.equal(result.criteria.unresolvedBudgetMinorUnits, undefined, message);
+      assert.equal(result.budgetNeedsClarification, undefined, message);
+    }
+  }
+  for (const [message, choices] of [
+    ["between 1500000 and 2000000 yearly", "₦1,500,000 or ₦2,000,000"],
+    ["800000 or 1000000 yearly", "₦800,000 or ₦1,000,000"],
+  ]) {
+    const result = extractHomesFollowUpDemandCriteria(message!, date, { allowBareBudget: true });
+    assert.equal(result.criteria.maxRentMinorUnits, undefined);
+    assert.ok(String(result.budgetNeedsClarification).includes(choices!), message);
+  }
+  assert.equal(extractHomesFollowUpDemandCriteria("4000000 total package", date, { allowBareBudget: true }).criteria.maxUpfrontMinorUnits, 400000000);
+  for (const [message, expected] of [["1st february", "2027-02-01"], ["15 January 2027", "2027-01-15"]]) {
+    assert.equal(extractHomesFollowUpDemandCriteria(message!, date).criteria.moveInStart, expected);
+  }
+  assert.deepEqual(scanLocalValues("January 2027 monthly").amounts, []);
+  assert.deepEqual(scanLocalValues("3 monthly").amounts, []);
+});

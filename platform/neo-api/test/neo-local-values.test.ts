@@ -37,6 +37,11 @@ test("NGN resolves in integer kobo with source and correct qualifier", () => {
   for (const source of ["₦", "NGN", "k", "max ₦"]) {
     assert.deepEqual(parseLocalMoney(source), { version: 1, source, ok: false, reason: "invalid_amount" });
   }
+  for (const source of ["between like 20k and 25k", "around 20k and 25k"]) {
+    const range = parseLocalMoney(source);
+    assert.ok(range.ok && range.value.qualifier === "range", source);
+    assert.deepEqual([range.value.minimumMinorUnits, range.value.maximumMinorUnits], [2_000_000, 2_500_000]);
+  }
   const monthly = parseLocalMoney("150k per month", { salary: true });
   assert.ok(monthly.ok && monthly.value.period === "month" && !monthly.value.needsPeriod);
   assert.deepEqual(parseLocalMoney("₦2 to 3m"), {

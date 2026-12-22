@@ -802,6 +802,28 @@ function assertMutableDraft(listing: HomesListing, expectedVersion: number): voi
   if (listing.version !== expectedVersion) throw new Error("Homes listing changed. Review the current version before continuing.");
 }
 
+export async function recordHomesUnclearListingFee(
+  db: AppDatabase, scope: HomesListingScope & { expectedVersion: number; sourceEventId: string; traceId: string; now: string },
+): Promise<void> {
+  await mutateDraft(db, scope, "listing_fee_unclear", async (tx, listing, now) => {
+    if (listing.rentalCosts) throw new Error("Review the complete rental costs to change rent or fees.");
+    await tx.execute("UPDATE homes_listings SET fees_confirmed = FALSE, version = version + 1, review_digest = NULL, updated_at = $1 WHERE id = $2", [now, listing.id]);
+    return {};
+  });
+}
+
+export async function hasHomesUnclearListingFee(db: AppDatabase, scope: HomesListingScope): Promise<boolean> {
+  const latest = await db.queryOne<{ event_type: string }>(
+    `SELECT event_type FROM homes_listing_events
+     WHERE tenant_id = $1 AND listing_id = $2 AND owner_participant_id = $3
+       AND event_type IN ('listing_fee_unclear', 'listing_fee_replaced')
+     ORDER BY listing_version DESC, created_at DESC, CASE WHEN event_type = 'listing_fee_unclear' THEN 0 ELSE 1 END
+     LIMIT 1`,
+    [scope.tenantId, scope.listingId, scope.ownerParticipantId],
+  );
+  return latest?.event_type === "listing_fee_unclear";
+}
+
 async function recordListingEvent(
   db: AppDatabase,
   input: {

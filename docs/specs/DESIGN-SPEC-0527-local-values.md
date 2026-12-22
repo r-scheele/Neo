@@ -14,14 +14,18 @@ recipient verification to #103.
 
 - **Money.** Use exact integer kobo and NGN. Recognise currency labels, digit
   groups and decimals, k/m and written thousand/million, and exact, cap, floor,
-  range, and approximate phrases. A bare small number needs an explicit unit
-  unless the input field already declares Naira. Preserve salary period when
+  range, and approximate phrases. Locate phone numbers and dates first. Amount
+  evidence comes from a currency label, shorthand, a bound price cue, an
+  attached period, or an answer to the amount field. Ignore ordinary numbers
+  without that evidence, and ask which amount applies when marked values
+  compete for one field. Preserve salary period when
   stated. Treat missing period as unresolved in salary context. Never round
   fractional kobo or infer a payment amount from a bare message. Commerce
   retains its search-only bounds, span and whole-Naira interface.
 - **Dates.** Use the source event time to get the local calendar day in the
   configured IANA zone, defaulting to Africa/Lagos. Interpret numeric dates
-  day-first with a full year. For “next Friday”, compare the upcoming Friday
+  day-first with a full year. For a named date without a year, use its next
+  occurrence. For “next Friday”, compare the upcoming Friday
   after the source day with Friday of the next calendar week. A bare weekday
   matching the source day can mean that day or a week later. When readings
   differ, return both candidate dates for one clarification. “Friday morning”
@@ -38,7 +42,7 @@ recipient verification to #103.
 
 Country data holds the locale, currency, unit factors, numeric date order,
 IANA zone and phone rules. The parser is pure, with no migration, provider
-calls, or storage changes. #97 should reuse this contract for transcript
+calls, or schema changes. An unread fee attempt is recorded in the existing listing audit before accepting fee completion. #97 should reuse this contract for transcript
 values and supply the original event time on both delivery and replay.
 
 ## Parser inventory
@@ -47,9 +51,10 @@ values and supply the original event time on both delivery and replay.
 | --- | --- |
 | `commerce-language.ts` `parseNigerianPriceConstraint` and `parseNaira` | Migrate amount interpretation. Preserve match spans and whole-Naira search bounds. |
 | `homes-language.ts` `parseNairaBudget` and `parseMoveWindow` | Migrate budget and local dates. Preserve separate rent and Total package meanings and month windows. Share clarification with mobile capture, browse, and WhatsApp. |
+| `catalog.ts` `productTitlePriceRepairs` | Retain the catalogue maintenance reader that compares a trailing title amount with the stored base price. |
 | `homes-rental-costs.ts` `parseRentalAmount` | Migrate conversion. Preserve the structured field's exact amount, precision and zero rules. |
 | `src/entry/web.ts` `parseNairaInput` | Leave with #500. Shared seller form entry is outside this issue's ownership. |
-| WhatsApp `homes-conversation.ts` `parseNaira` and `parseDate` | Migrate rent and fee conversion. Keep the listing availability field's exact calendar-date syntax. |
+| WhatsApp `homes-conversation.ts` `parseNaira` and `parseDate` | Migrate rent and fee conversion. Forwarded listing availability clarification accepts ISO, day-first and named dates. The ordinary availability field still uses YYYY-MM-DD. |
 | WhatsApp `homes-demand-conversation.ts` `parseNaira` | Remove the fallback. The same Homes demand parser handles both the first message and follow-up answers. |
 | WhatsApp `buyer-checkout-flow.ts` `optionalPositiveNaira` | Leave the structured Flow wire field's integer-Naira validation in place. |
 | WhatsApp `commerce-conversation.ts` `parseNairaMinor` | Leave seller entry with the owning session. Commerce search uses the shared adapter through its existing import. |
