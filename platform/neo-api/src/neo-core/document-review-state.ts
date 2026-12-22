@@ -23,15 +23,23 @@ export const neoDocumentReplacementRequested = `(
 export const neoCurrentDocument = `revision.replaced_at IS NULL
   AND (revision.status IN ('awaiting_review', 'accepted', 'rejected') OR ${neoDocumentReplacementRequested})`;
 
+const recoveryForSubmission = `(revision.legacy_copy_satisfied_at >= submission.submitted_at
+  AND revision.status IN ('awaiting_review', 'accepted', 'replacement_requested', 'purge_pending', 'purged'))`;
+
+export const neoExpiredRecoveredDocument = (now: "$3" | "$4") => `(revision.replaced_at IS NULL AND ${recoveryForSubmission}
+  AND submission.status = 'changes_requested' AND revision.valid_until <= ${now})`;
+
 export async function readNeoDocumentCorrections(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string;
 }, formGrantId?: string) {
-  const recovered = `COALESCE(revision.legacy_copy_satisfied_at >= submission.submitted_at
-    AND revision.replaced_at IS NULL AND revision.scan_state = 'accepted'
-    AND revision.status IN ('awaiting_review', 'accepted') AND revision.valid_until > $5
+  const recovery = `COALESCE(${recoveryForSubmission}
+    AND (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)
     AND instance.status = 'open' AND (instance.closes_at IS NULL OR instance.closes_at > $5), FALSE)`;
-  const revisions = await db.query<{ pending: boolean; recovered: boolean }>(
-    `SELECT (revision.replaced_at IS NULL AND NOT ${recovered}) AS pending, ${recovered} AS recovered
+  const recovered = `(${recovery} AND revision.replaced_at IS NULL AND revision.scan_state = 'accepted'
+    AND revision.status IN ('awaiting_review', 'accepted') AND revision.valid_until > $5)`;
+  const revisions = await db.query<{ pending: boolean; recovered: boolean; recovery: boolean }>(
+    `SELECT (revision.replaced_at IS NULL AND NOT COALESCE(${recovered}, FALSE)) AS pending,
+       COALESCE(${recovered}, FALSE) AS recovered, ${recovery} AS recovery
      FROM neo_programme_submissions submission
      JOIN neo_programme_instances instance ON instance.workspace_id = submission.workspace_id AND instance.id = submission.instance_id
      JOIN neo_document_requests request ON request.workspace_id = submission.workspace_id
@@ -43,12 +51,13 @@ export async function readNeoDocumentCorrections(db: AppDatabase, input: {
          SELECT 1 FROM neo_public_registration_starts start WHERE start.workspace_id = submission.workspace_id
            AND start.instance_id = submission.instance_id AND start.submission_id = submission.id AND start.form_grant_id = $4
        ))
-       AND (${recovered} OR (${neoDocumentReplacementRequested} AND
+       AND (${recovery} OR (${neoDocumentReplacementRequested} AND
          (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)))`,
     [input.workspaceId, input.instanceId, input.submissionId, formGrantId ?? null, new Date().toISOString()],
   );
   return revisions.length ? {
     canResubmit: !revisions.some(({ pending }) => pending),
     recovered: revisions.some(({ recovered }) => recovered),
+    recovery: revisions.some(({ recovery }) => recovery),
   } : undefined;
 }

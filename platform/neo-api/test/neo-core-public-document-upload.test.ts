@@ -7,12 +7,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
-import { createMerchant } from "../src/commerce/commerce";
+import { createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { configuredDocumentScanner } from "../src/entry/neo-document-scanner";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
-import { getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
+import { getEligibleNeoDocumentReminder, getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, requestLegacyNeoDocumentCopies, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
+import { readNeoDocumentCorrections } from "../src/neo-core/document-review-state";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
+import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole } from "../src/neo-core/membership";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { openDatabase, runMigrations } from "../src/shared/db";
@@ -74,6 +76,10 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   await runMigrations(db);
   const { actor, programme, join: registrationLink } = await seedPublicDocumentRegistration(db);
   const scanner = resolve("test/neo-core-public-document-scanner.sh");
+  const resetRegistrationWindow = () => db.execute(
+    `UPDATE rate_limit_buckets SET reset_at = $1
+     WHERE bucket_key LIKE 'registration:%' OR bucket_key LIKE 'neo-document-upload:%'`, [new Date(0).toISOString()],
+  );
   const countBlobs = async () => (await readdir(storage, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).length;
   async function applicant(index: number, mayUpload: boolean, whatsappOriginEventId?: string) {
     const entry = await request(await registrationLink(mayUpload));
@@ -498,7 +504,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
   }
 
   // This is a later registration visit. Expire only the loopback registration budget in this test schema.
-  await db.execute("UPDATE rate_limit_buckets SET reset_at = $1 WHERE bucket_key LIKE 'registration:%'", [new Date(0).toISOString()]);
+  await resetRegistrationWindow();
   const stopWithoutScanner = await startSyntheticDocumentServer(schema, storage);
   try {
     const html = await second.view();
@@ -518,20 +524,41 @@ test("normal API startup serves registration uploads and a scoped post-submissio
       const staffSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, staffPhone)).token);
       const staffCookie = sellerSessionCookie(staffSession, secret).split(";")[0]!;
       const listPath = `/seller/programmes/${actor.workspaceId}/${programme.instanceId}/document-checklists/applicants`;
-      for (const [number, finish] of [[6, "applicant"], [7, "staff"]] as const) {
+      const readerPhone = "+2348014700512";
+      const reader = await createUser(db, { phoneNumber: readerPhone, name: "Document reader", roles: ["merchant_owner"] });
+      const role = await createNeoWorkspaceRole(db, { ...actor, key: "document_reader", name: "Document reader", permissions: ["document.read"] });
+      const invite = await createNeoWorkspaceInvitation(db, { ...actor, invitedPhoneNumber: readerPhone, roleKey: role.key,
+        expiresAt: new Date(Date.now() + 60_000).toISOString() });
+      await acceptNeoWorkspaceInvitation(db, { actorUserId: reader.id, token: invite.token });
+      await createMerchant(db, { ownerUserId: reader.id, businessName: "Separate desk", category: "Services", whatsappNumber: readerPhone });
+      const readerSession = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, readerPhone)).token);
+      const readerCookie = sellerSessionCookie(readerSession, secret).split(";")[0]!;
+      for (const [number, finish] of [[6, "applicant"], [7, "staff"], [8, "expired"]] as const) {
         const guest = await applicant(number, true, randomUUID());
         assert.equal((await upload(guest, uploadForm(await guest.view()))).status, 303);
+        if (finish !== "applicant") {
+          assert.equal((await upload(guest, uploadForm(await guest.view(), syntheticPdf, "supporting_letter"))).status, 303);
+        }
         const originalForm = await guest.view();
         assert.equal((await request(guest.path, guest.cookie, postForm(originalForm, "submit"))).status, 303);
+        const field = finish === "staff" ? "supporting_letter" : "school_letter";
         const original = await db.queryOne<{ id: string; storage_key: string; request_id: string }>(
           `SELECT revision.id, revision.storage_key, revision.request_id FROM neo_document_revisions revision
            JOIN neo_document_requests request ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
-           WHERE request.submission_id = $1 AND revision.field_key = 'school_letter'`, [guest.submissionId],
+           WHERE request.submission_id = $1 AND revision.field_key = $2`, [guest.submissionId, field],
         );
         assert.ok(original);
         const doc = { ...guest, requestId: original.request_id, documentId: original.id };
         const resubmitPath = `${listPath}/${guest.submissionId}/${original.request_id}/resubmit`;
         await reviewNeoDocument(db, actor.actorUserId, { ...doc, expectedStatus: "awaiting_review", expectedReviewSequence: 0, decision: "accepted" });
+        if (finish === "staff") {
+          const required = await db.queryOne<{ id: string }>(
+            "SELECT id FROM neo_document_revisions WHERE request_id = $1 AND field_key = 'school_letter'", [original.request_id],
+          );
+          assert.ok(required);
+          await reviewNeoDocument(db, actor.actorUserId, { ...doc, documentId: required.id, expectedStatus: "awaiting_review",
+            expectedReviewSequence: 0, decision: "accepted" });
+        }
         await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [original.id]);
         await localStorage.remove(original.storage_key);
         const confirmedLoss = { documentIds: [original.id], operator: actor.actorUserId, reason: "Synthetic missing original" };
@@ -545,6 +572,49 @@ test("normal API startup serves registration uploads and a scoped post-submissio
           "SELECT status, answers_json FROM neo_programme_submissions WHERE id = $1", [guest.submissionId],
         );
         assert.equal((await application())?.status, "changes_requested");
+        if (finish === "expired") {
+          const supporting = await db.queryOne<{ id: string }>(
+            "SELECT id FROM neo_document_revisions WHERE request_id = $1 AND field_key = 'supporting_letter'", [original.request_id],
+          );
+          assert.ok(supporting);
+          await reviewNeoDocument(db, actor.actorUserId, { ...doc, documentId: supporting.id, expectedStatus: "awaiting_review",
+            expectedReviewSequence: 0, decision: "replacement_requested" });
+          assert.equal((await upload(guest, uploadForm(await guest.view(), syntheticReplacement, "supporting_letter"))).status, 303);
+          const reminder = await db.queryOne<{ id: string }>(
+            "SELECT id FROM neo_document_reminders WHERE revision_id = $1 AND purpose = 'replacement_requested'", [original.id],
+          );
+          assert.ok(reminder, "Recovery schedules a reminder if the original expires before resubmission");
+          assert.equal(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now: new Date().toISOString() }), undefined);
+          const past = new Date(Date.now() - 1_000).toISOString();
+          await db.execute("UPDATE neo_document_revisions SET valid_until = $2, retain_until = $2 WHERE id = $1", [original.id, past]);
+          await db.execute("UPDATE neo_document_reminders SET due_at = $2 WHERE id = $1", [reminder.id, past]);
+          const now = new Date().toISOString();
+          assert.ok(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now }));
+          assert.equal((await readNeoDocumentCorrections(db, guest))?.canResubmit, false);
+          const staff = await request(resubmitPath, staffCookie);
+          assert.equal(staff.status, 200);
+          const staffPage = await staff.text();
+          assert.match(staffPage, /School letter<\/strong> The recovered file expired/);
+          assert.doesNotMatch(staffPage, /Confirm resubmission/);
+          await purgeExpiredNeoDocuments(db, localStorage, { workspaceId: actor.workspaceId, now });
+          assert.deepEqual(await db.queryOne("SELECT status FROM neo_document_revisions WHERE id = $1", [original.id]), { status: "purged" });
+          assert.ok(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now }));
+          const grant = await readNeoWhatsAppRegistrationAccess(db, { ...guest, secret });
+          assert.ok(grant?.formToken, "A reminder can still recover form access after the expired original is purged");
+          const reopened = await resume(guest, grant.formToken, grant.statusToken);
+          assert.equal(cookieFrom(reopened), guest.cookie);
+          const expiredPage = await guest.view();
+          assert.match(expiredPage, /School letter<\/strong> The recovered file expired/);
+          assert.doesNotMatch(expiredPage, /<button>Resubmit application|<button>Submit replacement/);
+          assert.equal(expiredPage.match(/enctype="multipart\/form-data"/g)?.length, 1);
+          assert.equal((await upload(guest, uploadForm(expiredPage, syntheticReplacement))).status, 303);
+          const uploaded = await guest.view();
+          const submitted = await request(guest.path, guest.cookie, postForm(uploaded, "submit"));
+          assert.equal(submitted.status, 303, await submitted.text());
+          assert.equal((await application())?.status, "submitted");
+          assert.notEqual(JSON.parse((await application())!.answers_json).school_letter, original.id);
+          continue;
+        }
         if (finish === "applicant") {
           await db.execute(
             `UPDATE neo_public_access_tokens token SET max_uses = 1, used_count = 1
@@ -564,6 +634,10 @@ test("normal API startup serves registration uploads and a scoped post-submissio
         assert.equal(list.status, 200);
         const listHtml = await list.text();
         assert.ok(listHtml.includes(resubmitPath), "Staff see the recovered application in the complete list");
+        const readerList = await request(`${listPath}?completion=complete&limit=100`, readerCookie);
+        assert.equal(readerList.status, 200, await readerList.clone().text());
+        assert.doesNotMatch(await readerList.text(), new RegExp(resubmitPath), "Document readers without programme.manage see no resubmit link");
+        assert.equal((await request(resubmitPath, readerCookie)).status, 404);
         if (finish === "applicant") {
           const submitted = await request(guest.path, guest.cookie, postForm(applicantPage, "submit"));
           assert.equal(submitted.status, 303, await submitted.text());
@@ -574,15 +648,32 @@ test("normal API startup serves registration uploads and a scoped post-submissio
           const html = await confirmation.text();
           const payload = new URLSearchParams({ csrf: hidden(html, "csrf"), revision: hidden(html, "revision") });
           assert.equal((await request(resubmitPath, staffCookie, new URLSearchParams({ revision: payload.get("revision")! }))).status, 403);
+          const stale = new URLSearchParams(payload);
+          stale.set("revision", String(Number(payload.get("revision")) - 1));
+          assert.equal((await request(resubmitPath, staffCookie, stale)).status, 409);
+          assert.equal((await application())?.status, "changes_requested");
+          await db.execute(`UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL
+            WHERE request_id = $1 AND field_key = 'school_letter'`, [original.request_id]);
+          const waiting = await guest.view();
+          assert.match(waiting, /School letter<\/strong> The file check is still running/);
+          assert.doesNotMatch(waiting, /<button>Resubmit application/);
+          const staffWaiting = await (await request(resubmitPath, staffCookie)).text();
+          assert.match(staffWaiting, /School letter<\/strong> The file check is still running/);
+          assert.doesNotMatch(staffWaiting, /Confirm resubmission/);
+          assert.ok((await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor)).cleared >= 1);
           const submitted = await request(resubmitPath, staffCookie, payload);
           assert.equal(submitted.status, 303, await submitted.text());
         }
         assert.equal((await application())?.status, "submitted");
-        assert.equal(JSON.parse((await application())!.answers_json).school_letter, original.id);
+        assert.equal(JSON.parse((await application())!.answers_json)[field], original.id);
         assert.equal((await request(resubmitPath, staffCookie)).status, 404);
+        await transitionProgrammeSubmissionStatus(db, { ...actor, submissionId: guest.submissionId, to: "changes_requested" });
+        assert.equal(await readNeoDocumentCorrections(db, guest), undefined, "Recovery from before the latest submission is spent");
+        assert.doesNotMatch(await guest.view(), /Resubmit application/);
       }
     });
 
+    await resetRegistrationWindow();
     await t.test("a legacy draft saves both files and can choose whether to omit the pending optional file", async () => {
       const draftGuest = second;
       const supportingUpload = uploadForm(await draftGuest.view(), syntheticPdf, "supporting_letter");
@@ -631,6 +722,10 @@ test("normal API startup serves registration uploads and a scoped post-submissio
       forged.append("omitDocument", String(originalSupporting));
       assert.equal((await request(draftGuest.path, draftGuest.cookie, forged)).status, 400);
       await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [originalSupporting]);
+      await db.execute("UPDATE neo_document_revisions SET status = 'rejected' WHERE id = $1", [originalSupporting]);
+      const rejectedOptional = await draftGuest.view();
+      assert.match(rejectedOptional, /Submit without Supporting letter\. Staff rejected this file\./);
+      assert.doesNotMatch(rejectedOptional, /Supporting letter\. This file has not cleared its check/);
       const submitted = await request(draftGuest.path, draftGuest.cookie, choice);
       assert.equal(submitted.status, 303, await submitted.text());
       const stored = await db.queryOne<{ answers_json: string }>("SELECT answers_json FROM neo_programme_submissions WHERE id = $1", [draftGuest.submissionId]);

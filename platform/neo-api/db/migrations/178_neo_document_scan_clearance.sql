@@ -42,7 +42,6 @@ BEGIN
     NEW.scan_digest := NULL;
     NEW.legacy_scan_retry_at := NULL;
     NEW.legacy_copy_prior_status := NULL;
-    NEW.legacy_copy_satisfied_at := NULL;
     NEW.legacy_loss_confirmed_at := NULL;
     NEW.legacy_recovery_attempted := FALSE;
   END IF;

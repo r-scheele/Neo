@@ -6,7 +6,7 @@ import {
   createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationForm, readNeoPublicRegistrationStatus,
   recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
-import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { getNeoRegistrationDocuments, NeoDocumentCollectionError, neoRequiredDocumentBlockers, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { LEGACY_DOCUMENT_SCAN_REASON, NeoDocumentClearanceError } from "../neo-core/document-clearance";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
@@ -262,12 +262,15 @@ export async function neoPublicRegistrationResponse(
       const optional = optionalDocumentChoices(copy, draft, documents);
       if (draft.replacement) {
         const recovered = draft.replacement.recovered && draft.replacement.canResubmit;
+        const blockers = neoRequiredDocumentBlockers(documents?.items ?? []);
         const recoveredNotice = recovered
           ? `<p>${escapeHtml(copy.web("The original document was found and passed its file check."))}</p>` : "";
         const submitLabel = recovered ? escapeHtml(copy.web("Resubmit application")) : t("submitReplacement");
-        const submit = draft.replacement.canResubmit && (documents?.canUpload || recovered)
+        const submit = !blockers.length && draft.replacement.canResubmit && (documents?.canUpload || recovered)
           ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${submitLabel}</button></form>` : "";
-        return renderPage(200, copy.ui(recovered ? "registration" : "replaceDocuments"), recoveredNotice + documentSection + submit + paymentSection);
+        const blocked = blockers.map(({ fieldKey, label, message }) =>
+          `<p><strong>${escapeHtml(data(documentLabelKey(fieldKey), label))}</strong> ${escapeHtml(copy.web(message))}</p>`).join("");
+        return renderPage(200, copy.ui(recovered ? "registration" : "replaceDocuments"), recoveredNotice + blocked + documentSection + submit + paymentSection);
       }
       const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
       const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
@@ -448,9 +451,11 @@ function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents
     for (const field of section.fields) {
       const id = (row as Record<string, unknown>)[field.key];
       if (field.type !== "file_upload" || field.required || typeof id !== "string") continue;
-      const item = documents.items.find(({ fieldKey, documentId }) => fieldKey === field.key && documentId === id);
+      const item = documents.items.find(({ fieldKey, currentRevisionId }) => fieldKey === field.key && currentRevisionId === id);
       if (!item || item.scan || (item.status !== "awaiting_review" && item.status !== "accepted")) {
-        const text = copy.web("Submit without {label}. This file has not cleared its check.", { label: item?.label ?? field.label });
+        const message = item?.status === "rejected" ? "Submit without {label}. Staff rejected this file."
+          : item?.scan?.state === "check_pending" ? "Submit without {label}. The file check is still running." : "Submit without {label}. This file is unavailable.";
+        const text = copy.web(message, { label: item?.label ?? field.label });
         choices.push(`<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
       }
     }

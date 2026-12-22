@@ -714,7 +714,7 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
     }
     if (member && application.created_by_user_id !== member.actorUserId) {
       const corrections = await readNeoDocumentCorrections(transaction, input);
-      if (!corrections?.recovered || !corrections.canResubmit) {
+      if (!corrections?.recovery || !corrections.canResubmit) {
         throw new NeoProgrammeRuntimeError("not_found", "Programme form not found.");
       }
     }

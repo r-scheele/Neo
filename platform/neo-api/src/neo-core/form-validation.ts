@@ -120,7 +120,7 @@ export function validateNeoFormAnswers(input: {
           const upload = typeof value === "string" ? input.verifiedUploads?.get(value) : undefined;
           if (!upload && input.mode === "draft" && !section.repeatable && input.retainedDraftUploads?.get(key) === value) continue;
           if (!upload || (upload.fieldKey !== undefined && upload.fieldKey !== key)) {
-            throw formError(`${path}.${key}`, "verifiedUpload", "Provide a verified upload for this question.", field);
+            throw formError(`${path}.${key}`, "verifiedUpload", "Provide a verified upload for this question. Check the current document status.", field);
           }
           prepared[key] = { name: upload.name, mimeType: upload.mimeType, sizeBytes: upload.sizeBytes };
           uploadIds.set(key, value as string);

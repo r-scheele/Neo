@@ -30,6 +30,12 @@ test("the executable scanner reports launch failure and kills a stubborn process
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = { contentType: "application/pdf", fileName: "synthetic.pdf", data: Buffer.from("%PDF-1.7\nSynthetic file") };
   assert.equal(await inspectDocument(file, configuredDocumentScanner(join(dir, "missing"))!), "unavailable");
+  await t.test("a scanner that closes stdin cannot clear an incomplete input", async () => {
+    const executable = join(dir, "unread-input");
+    await writeFile(executable, "#!/bin/sh\nexec 0<&-\nprintf 'accepted\\n'\n", { mode: 0o700 });
+    const unreadInput = { ...file, data: Buffer.alloc(2 * 1024 * 1024, 0x20) };
+    assert.equal(await inspectDocument(unreadInput, configuredDocumentScanner(executable)!), "failed");
+  });
 
   const cases = {
     abort: "abort escalates past ignored SIGTERM",

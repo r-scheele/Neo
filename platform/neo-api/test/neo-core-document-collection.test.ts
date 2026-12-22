@@ -983,7 +983,7 @@ test("legacy rescans separate storage verification, results, and operator reques
     await db.execute("UPDATE neo_document_revisions SET scan_state = 'accepted', scan_digest = content_hash, legacy_scan_reason = NULL WHERE id = ANY($1::text[])", [candidates]);
   });
 
-  await t.test("the operator command refuses stale storage and interrupts the scanner group", async () => {
+  await t.test("the operator command refuses stale storage and interrupts the scanner group", async (signals) => {
     await reset();
     const complete = await mkdtemp(join(tmpdir(), "neo-512-complete-"));
     const stale = await mkdtemp(join(tmpdir(), "neo-512-stale-"));
@@ -1012,43 +1012,48 @@ test("legacy rescans separate storage verification, results, and operator reques
       env: { ...env, PRIVATE_UPLOAD_DIR: complete, NEO_DOCUMENT_SCANNER_PATH: join(executable, "not-a-directory") },
     }), /Document inspection is unavailable/);
     assert.equal((await status())?.scan_attempts, 0);
-    await db.execute("UPDATE neo_document_revisions SET legacy_scan_retry_at = NULL WHERE id = $1", [id]);
-    const child = spawn(process.execPath, [...args, "scan", actor.workspaceId], {
-      env: { ...env, PRIVATE_UPLOAD_DIR: complete }, stdio: ["ignore", "ignore", "ignore"],
-    });
-    const exited = once(child, "exit");
-    let pid = 0;
-    try {
-      const deadline = Date.now() + 10_000;
-      while (!pid && Date.now() < deadline && child.exitCode === null) {
-        pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
-        if (!pid) await delay(25);
-      }
-      assert.ok(pid, "The synthetic scanner started");
-      assert.equal(child.kill("SIGHUP"), true);
-      assert.deepEqual(await Promise.race([exited, delay(3_000, "operator did not exit")]), [1, null]);
-      const scannerState = async () => {
+    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
+      await signals.test(signal, async () => {
+        await rm(pidFile, { force: true });
+        await db.execute("UPDATE neo_document_revisions SET legacy_scan_retry_at = NULL WHERE id = $1", [id]);
+        const child = spawn(process.execPath, [...args, "scan", actor.workspaceId], {
+          env: { ...env, PRIVATE_UPLOAD_DIR: complete }, stdio: ["ignore", "ignore", "ignore"],
+        });
+        const exited = once(child, "exit");
+        let pid = 0;
         try {
-          const { stdout } = await promisify(execFile)("/bin/ps", ["-o", "stat=", "-p", String(pid)]);
-          return stdout.trim();
-        } catch (error) {
-          if ((error as { code?: number }).code !== 1) throw error;
-          return "";
+          const deadline = Date.now() + 15_000;
+          while (!pid && Date.now() < deadline && child.exitCode === null) {
+            pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
+            if (!pid) await delay(25);
+          }
+          assert.ok(pid, "The synthetic scanner started");
+          assert.equal(child.kill(signal), true);
+          assert.deepEqual(await Promise.race([exited, delay(3_000, "operator did not exit")]), [1, null]);
+          const scannerState = async () => {
+            try {
+              const { stdout } = await promisify(execFile)("/bin/ps", ["-o", "stat=", "-p", String(pid)]);
+              return stdout.trim();
+            } catch (error) {
+              if ((error as { code?: number }).code !== 1) throw error;
+              return "";
+            }
+          };
+          const stoppedBy = Date.now() + 1_000;
+          let state = await scannerState();
+          while (state && !state.startsWith("Z") && Date.now() < stoppedBy) {
+            await delay(10);
+            state = await scannerState();
+          }
+          assert.ok(!state || state.startsWith("Z"), "The synthetic scanner stopped");
+          assert.equal((await status())?.scan_attempts, 0);
+        } finally {
+          child.kill("SIGTERM");
+          if (pid) {
+            try { process.kill(-pid, "SIGKILL"); } catch { /* The synthetic scanner already stopped. */ }
+          }
         }
-      };
-      const stoppedBy = Date.now() + 1_000;
-      let state = await scannerState();
-      while (state && !state.startsWith("Z") && Date.now() < stoppedBy) {
-        await delay(10);
-        state = await scannerState();
-      }
-      assert.ok(!state || state.startsWith("Z"), "The synthetic scanner stopped");
-      assert.equal((await status())?.scan_attempts, 0);
-    } finally {
-      child.kill("SIGTERM");
-      if (pid) {
-        try { process.kill(-pid, "SIGKILL"); } catch { /* The synthetic scanner already stopped. */ }
-      }
+      });
     }
   });
 
@@ -1160,6 +1165,9 @@ test("legacy rescans separate storage verification, results, and operator reques
     for (const [index, revision] of lost.entries()) await seed(revision, `loss_${index}`, null, at(30 + index));
     const confirm = { operator: actor.actorUserId, reason: "Synthetic bulk loss confirmation" };
     for (const revision of lost) objects.delete(key(revision));
+    await assert.rejects(checkLegacyNeoDocumentStorage(db, storage, actor.workspaceId, {
+      confirmedLoss: { ...confirm, documentIds: lost },
+    }), /Confirm up to ten specific lost documents/);
     await assert.rejects(requestLegacyNeoDocumentCopies(db, storage, {
       ...actor, confirmedLoss: { ...confirm, documentIds: lost.slice(0, 10) }, apply: true,
     }), /Recorded 10 confirmed storage losses.*1 missing.*No copies were requested/);
@@ -1179,6 +1187,46 @@ test("legacy rescans separate storage verification, results, and operator reques
       "SELECT COUNT(*) AS count FROM neo_document_revisions WHERE id = ANY($1::text[]) AND status = 'replacement_requested'", [lost],
     );
     assert.equal(requested?.count, 11);
+  });
+
+  await t.test("a confirmed loss preserves terminal verdicts and a returned original can still be scanned", async () => {
+    await db.execute(`UPDATE neo_document_revisions SET legacy_scan_retry_at = $2
+      WHERE workspace_id = $1 AND legacy_loss_confirmed_at IS NOT NULL`, [actor.workspaceId, at(120)]);
+    const verdicts = ["infected", "unsupported"] as const;
+    const terminal = verdicts.map(() => randomUUID());
+    for (const [index, revision] of terminal.entries()) {
+      await seed(revision, `terminal_${index}`);
+      await db.execute("UPDATE neo_document_revisions SET legacy_scan_reason = $2 WHERE id = $1", [revision, verdicts[index]]);
+      objects.delete(key(revision));
+    }
+    const lost = { operator: actor.actorUserId, reason: "Synthetic confirmed loss", documentIds: terminal };
+    const requested = await requestLegacyNeoDocumentCopies(db, storage, { ...actor, confirmedLoss: lost, apply: true });
+    assert.equal(requested.requested, 2);
+    assert.equal(requested.reasons.infected, 1);
+    assert.equal(requested.reasons.unsupported, 1);
+    for (const revision of terminal) objects.set(key(revision), syntheticPdf);
+    await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, limit: 10 });
+    for (const [index, revision] of terminal.entries()) {
+      assert.deepEqual(await db.queryOne(
+        "SELECT legacy_scan_reason, scan_state, status FROM neo_document_revisions WHERE id = $1", [revision],
+      ), { legacy_scan_reason: verdicts[index], scan_state: null, status: "replacement_requested" });
+    }
+    const returned = randomUUID();
+    await seed(returned, "returned_before_request");
+    objects.delete(key(returned));
+    let reads = 0;
+    const returning = { async get(blobKey: string) {
+      if (blobKey === key(returned) && ++reads === 2) objects.set(blobKey, syntheticPdf);
+      return storage.get(blobKey);
+    } };
+    const result = await requestLegacyNeoDocumentCopies(db, returning, {
+      ...actor, confirmedLoss: { ...lost, documentIds: [returned] }, apply: true,
+    });
+    assert.equal(result.requested, 0);
+    assert.deepEqual(result.skipped, [{ documentId: returned, reason: "rescan_available" }]);
+    await rescanLegacyNeoDocuments(db, { storage, inspect: clean }, { ...actor, limit: 10 });
+    assert.deepEqual(await db.queryOne("SELECT scan_state, status FROM neo_document_revisions WHERE id = $1", [returned]),
+      { scan_state: "accepted", status: "accepted" });
   });
 
 });

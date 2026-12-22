@@ -267,8 +267,8 @@ export async function readNeoRecoveredFormResubmission(db: AppDatabase, actorUse
   await resolveNeoProgrammeTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" },
     { instanceId: input.instanceId });
   const corrections = await readNeoDocumentCorrections(db, input);
-  if (!corrections?.recovered || !corrections.canResubmit) throw unavailable();
-  return { revision: (await readBoundDraft(db, input)).revision };
+  if (!corrections?.recovery) throw unavailable();
+  return { revision: (await readBoundDraft(db, input)).revision, canResubmit: corrections.canResubmit, recovered: corrections.recovered };
 }
 
 export async function resubmitNeoRecoveredForm(db: AppDatabase, actorUserId: string, input: DraftSubmission) {
@@ -284,7 +284,9 @@ async function submitStaffFormDraft(
     }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
-    if (recovered) await readNeoRecoveredFormResubmission(tx, context.actorUserId, input);
+    if (recovered) {
+      if (!(await readNeoRecoveredFormResubmission(tx, context.actorUserId, input)).canResubmit) throw unavailable();
+    }
     else if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
     const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
     return await commitPreparedProgrammeForm(tx, {
