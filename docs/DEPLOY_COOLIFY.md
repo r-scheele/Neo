@@ -66,6 +66,7 @@ NEO_HOMES_SITE_URL=https://homes.withneo.app
 NEO_LEGACY_COMMERCE_SITE_URL=https://shopwithneo.com
 DATABASE_URL=postgresql://neo:change-me@postgres.internal:5432/neo
 AUTH_SESSION_SECRET=
+TRUSTED_PROXY_CIDRS=
 TRUSTED_PROXY_HOPS=
 PROCESS_ROLE=all
 WHATSAPP_DELIVERY_MODE=outbox
@@ -135,11 +136,13 @@ Rollback is configuration-first: set `HOMES_ENABLED=false` and every Homes capab
 `AUTH_SESSION_SECRET` authenticates delivery-address, payment-method, seller-identity, and buyer-checkout Flow tokens. Production requires the published delivery-address and payment-method Flow IDs; it requires the seller-identity Flow ID only when the Dojah NIN provider is enabled. The default-off buyer checkout additionally requires its published ID, encrypted endpoint key, and `WHATSAPP_FLOW_IMAGE_ALLOWED_HOSTS` containing only comma-separated exact product-image hostnames; unlisted, private-network, redirected, oversized, slow, or invalid images become the local Neo placeholder. Rotate the secret only with an explicit session/Flow migration plan because in-flight tokens expire after 15-30 minutes; no Flow ID or asset is published by application startup.
 
 Set `AUTH_SESSION_SECRET` to at least 32 characters when `APP_ENV=production`.
-For Neo Core's anonymous rate limits, `TRUSTED_PROXY_HOPS` defaults to `0` (use
-the direct peer address). Set it to the exact number of trusted proxies only
-when every request passes through that fixed chain and those proxies supply
-`X-Forwarded-For` addresses. Leave it at `0` if clients can reach the app
-directly or via a shorter chain.
+Set `TRUSTED_PROXY_CIDRS` to a comma-separated list of the networks or host
+CIDRs used exclusively by the Coolify proxies. Ensure those proxies supply the
+observed forwarding addresses. Set the ranges first, then verify that two
+different client addresses behind Coolify get separate limit buckets. With no
+explicit ranges, only loopback is trusted and startup logs warn about shared limits.
+An explicit CIDR setting takes precedence over Neo Core's legacy
+`TRUSTED_PROXY_HOPS`. Keep the same `AUTH_SESSION_SECRET` across processes.
 
 When the canonical buyer-checkout asset changes after its configured Meta Flow is already published, run `npm run meta:buyer-checkout:replace -- --confirm-live=production-lagos-1` only from the protected production runtime, replacing the environment with the exact deployed `PROVIDER_CERTIFICATION_ENVIRONMENT`. This explicitly approved Flow-management operation is separate from WhatsApp message-send certification; all runtime sends remain certification or closed-beta-policy gated. It creates or resumes one draft named with the local asset SHA-256 prefix, uploads and validates that exact asset, publishes it, waits for `PUBLISHED` and `AVAILABLE`, and reports the replacement Flow ID plus full asset digest. Update only `META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID` to that returned ID, redeploy the same exact commit, and verify `/ready`, `/health`, and `/health/providers`. The command never edits the existing published Flow and must not be used to activate broader access, Homes, payments, logistics, or public promotion.
 

@@ -2,6 +2,7 @@ import { homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/cl
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../shared/db";
+import { WebhookBodyError } from "../shared/webhook-body";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { HomesProfilePhotoError, prepareProfilePhoto, profilePhotoPath, readProfilePhoto, saveProfilePhoto } from "./homes-profile-photo";
 import { applicationUrl, apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "../shared/env";
@@ -47,6 +48,7 @@ export type HomesMobileRouteContext = {
   readJsonBody: <T = Record<string, unknown>>() => Promise<T>;
   /** Raw request bytes, for provider callbacks that sign the exact body. */
   readRawBody?: () => Promise<string>;
+  callback?: { readBody(maxBytes: number): Promise<string>; rejectInvalidSignature(): Promise<boolean> };
   sendJson: (status: number, payload: unknown) => void;
 };
 
@@ -103,8 +105,9 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     }
     // Signed provider callbacks are not app sessions; their handler verifies
     // the provider signature and answers 503 when no provider is configured.
-    const signedCallback = pathname === "/api/homes/access-passes/webhook" || pathname === "/api/homes/mover-rewards/provider/paystack";
+    const signedCallback = method === "POST" && (pathname === "/api/homes/access-passes/webhook" || pathname === "/api/homes/mover-rewards/provider/paystack");
     const readRawBody = async (): Promise<string> => {
+      if (signedCallback && base.callback) return await base.callback.readBody(64 * 1024);
       if (!pathname.startsWith("/api/homes/auth/") && !signedCallback) await requireSession();
       const bodyLimit = pathname === "/api/homes/me/profile/photo" ? 7 * 1024 * 1024 : /^\/api\/homes\/listings\/draft\/[^/]+\/media$/.test(pathname) ? 28 * 1024 * 1024
         : /^\/api\/homes\/inspection-trust\/requests\/[^/]+\/evidence\/photo$/.test(pathname) ? 8 * 1024 * 1024 : 64 * 1024;
@@ -160,7 +163,8 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       return { ...current, userId: current.userId, staffRole: current.staffRole, staffAuthorizationId };
     };
 
-    const ctx: HomesMobileRouteContext = { ...base, db, env, requireSession, requireStaffSession, readJsonBody, readRawBody, sendJson };
+    const ctx: HomesMobileRouteContext = { ...base, db, env, requireSession, requireStaffSession, readJsonBody, readRawBody, sendJson,
+      callback: signedCallback ? base.callback : undefined };
 
     try {
       if (method === "POST" && pathname === "/api/homes/auth/challenge") {
@@ -218,6 +222,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       }
       return false;
     } catch (error) {
+      if (signedCallback && error instanceof WebhookBodyError) throw error;
       if (error instanceof HomesProfilePhotoError) {
         sendJson(400, { ok: false, error: "invalid_profile_photo", message: error.message });
         return true;

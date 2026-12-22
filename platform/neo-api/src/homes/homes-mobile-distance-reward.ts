@@ -1,5 +1,5 @@
 import { applicationUrl, apiUrl } from "../shared/env";
-import type { PaymentProvider } from "../shared/payments";
+import { verifyPaystackSignature, type PaymentProvider } from "../shared/payments";
 import type { HomesMobileFeatureHandler } from "./homes-mobile-router";
 import { handleHomesDistanceRewardRequest, type HomesDestinationPlace, type HomesDistanceRewardPrincipal } from "./homes-distance-reward-api";
 import { homesRewardEvidenceFromRecords } from "./homes-mover-evidence";
@@ -22,6 +22,10 @@ export function homesMobileDistanceRewardHandler(options: {
     const hasBody = !["GET", "HEAD"].includes(ctx.method);
     const rawBody = hasBody ? await ctx.readRawBody?.() : undefined;
     if (hasBody && rawBody === undefined) throw new Error("The canonical raw request reader is required.");
+    if (ctx.pathname === HOMES_REWARD_PAYSTACK_CALLBACK_PATH && ctx.method === "POST" && options.sandboxPaymentProvider
+      && ctx.env.PAYSTACK_SECRET_KEY && rawBody !== undefined
+      && !verifyPaystackSignature(rawBody, headers.get("x-paystack-signature") ?? undefined, ctx.env.PAYSTACK_SECRET_KEY)
+      && await ctx.callback?.rejectInvalidSignature()) return true;
     const request = new Request(ctx.url, { method: ctx.method, headers, ...(hasBody ? { body: rawBody } : {}) });
     let principal: HomesDistanceRewardPrincipal | null = null;
     if (ctx.pathname !== HOMES_REWARD_PAYSTACK_CALLBACK_PATH) {

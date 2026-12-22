@@ -122,7 +122,15 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     const postCapture = (signature: string) => fetch(origin + "/webhooks/neo-core/paystack", {
       method: "POST", headers: { "x-paystack-signature": signature }, body: capture.body,
     });
-    assert.equal((await postCapture("invalid")).status, 401);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const rejected = await postCapture("invalid");
+      assert.equal(rejected.status, 401);
+      await rejected.arrayBuffer();
+    }
+    const throttled = await postCapture("invalid");
+    assert.equal(throttled.status, 429);
+    assert.ok(Number(throttled.headers.get("retry-after")) > 0);
+    await throttled.arrayBuffer();
     assert.match(await (await request(placed.path, placedCookie)).text(), /NGN 150,000\.00/);
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: false });
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: true });
@@ -135,9 +143,10 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     const spans = events.filter(({ event }) => event === "neo_core.operation");
     const paymentSpans = spans.filter(({ operation }) => operation === "payment_callback");
     assert.deepEqual(paymentSpans.map(({ status, outcome }) => [status, outcome]), [
-      [401, "blocked"], [200, "completed"], [200, "completed"],
+      ...Array.from({ length: 20 }, () => [401, "blocked"]), [429, "blocked"], [200, "completed"], [200, "completed"],
     ]);
-    const [rejected, captured, replayed] = paymentSpans;
+    const [captured, replayed] = paymentSpans.slice(-2);
+    const [rejected] = paymentSpans;
     assert.notEqual(rejected?.traceId, captured?.traceId);
     assert.equal(captured?.traceId, replayed?.traceId);
     assert.match(String(captured?.traceId), /^[a-f0-9]{64}$/);

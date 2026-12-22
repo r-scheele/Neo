@@ -104,6 +104,7 @@ export type RuntimeEnv = {
   PRODUCTION_FORBIDDEN_DB_HOSTS?: string[];
   PRODUCTION_FORBIDDEN_STORAGE_BUCKETS?: string[];
   TRUSTED_PROXY_HOPS?: number;
+  TRUSTED_PROXY_CIDRS?: string;
   AUTH_OTP_PEPPER?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
@@ -376,6 +377,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     DOCS_URL: optionalUrls.DOCS_URL ?? appUrl,
     DATABASE_URL: databaseUrl,
     TRUSTED_PROXY_HOPS: trustedProxyHops,
+    TRUSTED_PROXY_CIDRS: blankToUndefined(source.TRUSTED_PROXY_CIDRS),
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,

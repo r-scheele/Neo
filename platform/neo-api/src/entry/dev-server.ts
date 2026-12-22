@@ -69,8 +69,9 @@ import {
 } from "../shared/provider-certification";
 import { createLogisticsProviderFromEnv, type LogisticsProvider } from "../shared/shipments";
 import type { SellerCatalogImportProvider } from "../commerce/seller-catalog-import";
-import { createRuntimeWorkerHandlers, parseVerifiedPaymentCallback, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "../shared/provider-runtime";
-import { consumeRateLimit, rateLimitClientAddress, type RateLimitRule } from "../shared/rate-limit";
+import { createRuntimeWorkerHandlers, receiveLogisticsCallback, receivePaymentCallback, receivePayoutCallback, receiveWhatsAppCallback, WebhookReceiptError } from "../shared/provider-runtime";
+import { addressBucket, consumeRateLimit, legacyProxyClientIp, proxyRanges, rateLimitDigest, resolveClientIp, socketAddress, sweepExpiredRateLimits, type RateLimitRule } from "../shared/rate-limit";
+import { createWebhookBodyReader, WebhookBodyError } from "../shared/webhook-body";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
@@ -114,6 +115,7 @@ const NEO_UPLOAD_RATE_LIMIT = { max: 45, name: "neo-document-upload", windowMs: 
 const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", windowMs: 60_000 };
 const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
 const WEBHOOK_RATE_LIMIT = { max: 120, name: "webhook", windowMs: 60_000 };
+const INVALID_SIGNATURE_LIMIT = { max: 20, name: "invalid-webhook-signature", windowMs: 60_000 };
 
 /** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
 export function durableWorkerFailureCode(error: unknown): string {
@@ -133,7 +135,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; rateLimitNow?: () => Date; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -186,6 +188,23 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const neoCoreTelemetry = createNeoCoreTelemetry(observability, env.AUTH_SESSION_SECRET);
   const neoRateLimitSecret = env.AUTH_SESSION_SECRET && env.AUTH_SESSION_SECRET.length >= 32
     ? env.AUTH_SESSION_SECRET : randomBytes(32);
+  const rateLimitNow = input.rateLimitNow ?? (() => new Date());
+  let trustedProxyRanges = proxyRanges("");
+  try {
+    trustedProxyRanges = proxyRanges(env.TRUSTED_PROXY_CIDRS);
+  } catch {
+    observability.log({ event: "rate_limit.proxy_config", level: "warn",
+      message: "Invalid TRUSTED_PROXY_CIDRS. Forwarding is disabled and anonymous clients may share a proxy limit." });
+  }
+  const legacyProxyHops = env.TRUSTED_PROXY_CIDRS === undefined ? env.TRUSTED_PROXY_HOPS ?? 0 : 0;
+  if (isRemoteDeployedEnv(env) && env.TRUSTED_PROXY_CIDRS === undefined) {
+    observability.log({ event: "rate_limit.proxy_config", level: "warn",
+      message: "Set TRUSTED_PROXY_CIDRS to verify client addresses behind the proxy. Anonymous clients may share a proxy limit.",
+      legacyNeoCoreProxyHops: legacyProxyHops > 0 });
+  }
+  let warnedProxyFallback = false;
+  let recordingInvalidSignature = false;
+  const readWebhookBody = createWebhookBodyReader();
   const selectInsightHighlights = createNeoInsightSelectorFromEnv(env, observability.log);
   const inspectNeoDocument = input.inspectNeoDocument ?? configuredDocumentScanner(env.NEO_DOCUMENT_SCANNER_PATH);
   const applicationVerification = input.neoApplicationVerification && createNeoApplicationVerificationRoute(db, input.neoApplicationVerification, observability);
@@ -405,6 +424,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
   let lastIdentityProofPurge = 0;
+  let lastRateLimitSweep = 0;
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
@@ -455,6 +475,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", error instanceof Error ? error.name : "UnknownError");
           });
         }
+        if (!shuttingDown && Date.now() - lastRateLimitSweep >= 60_000) {
+          lastRateLimitSweep = Date.now();
+          await sweepExpiredRateLimits(db, rateLimitNow()).catch(() => {
+            observability.log({ event: "rate_limit.sweep_failed", level: "warn" });
+          });
+        }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
@@ -495,6 +521,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       neoSessions.set(seller, session);
       return session;
     };
+    const peer = socketAddress(request);
+    const clientIp = resolveClientIp(request, trustedProxyRanges);
+    if (!warnedProxyFallback && clientIp === peer && request.headers["x-forwarded-for"] !== undefined && isRemoteDeployedEnv(env)) {
+      warnedProxyFallback = true;
+      observability.log({ event: "rate_limit.proxy_fallback", level: "warn",
+        message: "Client address could not be verified. Check TRUSTED_PROXY_CIDRS and proxy forwarding. Anonymous clients may share a proxy limit." });
+    }
+    const clientBucket = addressBucket(clientIp);
     const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
       if (neoRequest) neoRequest.finish(status);
       else observability.recordHttpRequest({
@@ -515,89 +549,52 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       return;
     }
 
-    try {
-      let callbackBody: Promise<string> | undefined;
-      const readCallbackBody = () => callbackBody ??= readBody(request);
-      let programmeCallback: { rawBody: string; signature?: string } | undefined;
-      if (request.method === "POST" && url.pathname === "/webhooks/neo-core/paystack") {
-        if (!programmeSandboxSecret) {
-          send(404, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback is unavailable." }));
-          return;
-        }
-        const rawBody = await readCallbackBody();
-        const signature = headerValue(request.headers["x-paystack-signature"]);
-        // Even the durable rate limiter must wait for a valid signature.
-        if (!verifyPaystackSignature(rawBody, signature, programmeSandboxSecret)) {
-          send(401, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback could not be recorded." }));
-          return;
-        }
-        programmeCallback = { rawBody, signature };
-      }
-      const callbackPath = staging && request.method === "POST" ? url.pathname : "";
-      let callbackProvider = callbackPath.slice("/webhooks/".length);
+    const deny = (rule: string, actorHash: string, retryAfterSeconds: number) => {
+      if (!neoRequest) observability.log({
+        event: "rate_limit.blocked", level: "warn", bucket_namespace: rule,
+        actor_hash: actorHash, retry_after_sec: retryAfterSeconds,
+      });
+      send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), {
+        "Retry-After": String(retryAfterSeconds),
+        "Cache-Control": "private, no-store",
+      });
+    };
+    const rejectInvalidSignature = async (): Promise<boolean> => {
+      // One invalid request may use the DB pool at a time. Others still fail signature verification.
+      if (recordingInvalidSignature) return false;
+      recordingInvalidSignature = true;
       try {
-        if (callbackPath === "/webhooks/whatsapp/flows") {
-          if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY || !env.META_APP_SECRET || !env.AUTH_SESSION_SECRET) {
-            send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));
-            return;
-          }
-          if (!verifyWhatsAppFlowEndpointSignature(await readCallbackBody(), headerValue(request.headers["x-hub-signature-256"]), env.META_APP_SECRET)) {
-            send(432, "text/plain; charset=utf-8", "");
-            return;
-          }
-        } else if (callbackPath === "/webhooks/paystack" || callbackPath === "/webhooks/payout") {
-          const rawBody = await readCallbackBody();
-          const signature = headerValue(request.headers["x-paystack-signature"])
-            ?? (callbackPath === "/webhooks/payout" ? headerValue(request.headers["x-neo-payout-signature"]) : undefined);
-          if (callbackPath === "/webhooks/payout" || paystackEventType(rawBody).startsWith("transfer.")) {
-            callbackProvider = callbackPath === "/webhooks/paystack" ? "paystack-payout" : "payout";
-            if (!payoutProvider.verifyTransferCallback(rawBody, signature)) throw new WebhookReceiptError(401, "Invalid payout webhook signature.");
-          } else {
-            if (paymentProvider.name !== "paystack") throw new WebhookReceiptError(400, "Paystack webhook requires the Paystack payment provider.");
-            parseVerifiedPaymentCallback(paymentProvider, { rawBody, signature });
-          }
-        } else if (callbackPath === "/webhooks/flutterwave") {
-          if (paymentProvider.name !== "flutterwave") throw new WebhookReceiptError(400, "Flutterwave webhook requires the Flutterwave payment provider.");
-          parseVerifiedPaymentCallback(paymentProvider, {
-            rawBody: await readCallbackBody(),
-            signature: headerValue(request.headers["flutterwave-signature"]),
-            legacySignature: headerValue(request.headers["verif-hash"]),
-          });
-        } else if (callbackPath === "/webhooks/kwik" || callbackPath === "/webhooks/sendbox") {
-          const name = callbackPath === "/webhooks/kwik" ? "kwik" : "sendbox";
-          if (logisticsProvider.name !== name) throw new WebhookReceiptError(400, "Logistics webhook does not match the selected provider.");
-          const signature = name === "kwik"
-            ? headerValue(request.headers["x-kwik-signature"]) ?? headerValue(request.headers["x-kwik-webhook-signature"])
-            : url.searchParams.get("token") ?? headerValue(request.headers["x-sendbox-signature"]);
-          if (!logisticsProvider.verifyWebhook?.(await readCallbackBody(), signature)) {
-            throw new WebhookReceiptError(401, "Invalid logistics webhook signature.");
-          }
-        }
-      } catch (error) {
-        if (error instanceof RequestBodyTooLargeError) throw error;
-        const status = error instanceof WebhookReceiptError ? error.status : 400;
-        observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: callbackProvider, status, error });
-        send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed callback." }));
+        const actorHash = rateLimitDigest(neoRateLimitSecret, INVALID_SIGNATURE_LIMIT.name, clientBucket);
+        const decision = await consumeRateLimit(db, `${INVALID_SIGNATURE_LIMIT.name}:${actorHash}:${url.pathname}`, INVALID_SIGNATURE_LIMIT, rateLimitNow());
+        if (decision.allowed) return false;
+        deny(INVALID_SIGNATURE_LIMIT.name, actorHash, decision.retryAfterSeconds);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        recordingInvalidSignature = false;
+      }
+    };
+    const readCallbackBody = (maxBytes = MAX_REQUEST_BODY_BYTES) => readWebhookBody(request, clientBucket, maxBytes);
+
+    try {
+      const rateLimit = await checkRateLimit(db, request, url, neoOperation, {
+        secret: neoRateLimitSecret,
+        address: neoOperation && legacyProxyHops > 0 ? addressBucket(legacyProxyClientIp(request, legacyProxyHops)) : clientBucket,
+        resolveSession: resolveNeoSession, now: rateLimitNow,
+      }).catch((error: unknown) => {
+        neoRequest?.recordFailure(error);
+        if (!neoRequest) observability.log({ event: "rate_limit.counter_unavailable", level: "warn" });
+        return "unavailable" as const;
+      });
+      if (rateLimit === "unavailable") {
+        send(503, "application/json", JSON.stringify({ ok: false, error: "Request limit could not be checked. Please retry." }), {
+          "Retry-After": "1", "Cache-Control": "private, no-store",
+        });
         return;
       }
-      const rateLimit = await checkRateLimit(db, request, url, neoOperation, {
-        secret: neoRateLimitSecret, trustedProxyHops: env.TRUSTED_PROXY_HOPS, resolveSession: resolveNeoSession,
-      });
       if (rateLimit) {
-        if (!neoRequest) observability.log({
-          event: "rate_limit.blocked",
-          level: "warn",
-          method: request.method ?? "UNKNOWN",
-          path: url.pathname,
-          requestId,
-          remoteAddress: request.socket.remoteAddress,
-          rule: rateLimit.rule,
-          status: 429,
-        });
-        send(429, "application/json", JSON.stringify({ ok: false, error: "Too many requests." }), {
-          "Retry-After": String(rateLimit.retryAfterSeconds),
-          ...(neoRequest && { "Cache-Control": "private, no-store" }),
-        });
+        deny(rateLimit.rule, rateLimit.actorHash, rateLimit.retryAfterSeconds);
         return;
       }
 
@@ -626,7 +623,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const publicUrl = publicSiteUrl(env);
 
       if (url.pathname.startsWith("/api/homes") || url.pathname === "/api/auth/session" || url.pathname === "/api/auth/sign-out") {
-        const handled = await homesMobileRouter.handle({ req: request, res: response, url, method: request.method ?? "GET", pathname: url.pathname, db, env });
+        const handled = await homesMobileRouter.handle({ req: request, res: response, url, method: request.method ?? "GET", pathname: url.pathname, db, env,
+          callback: { readBody: readCallbackBody, rejectInvalidSignature } });
         if (handled) return;
         send(404, "application/json", JSON.stringify({ ok: false, error: "homes_route_unavailable" }));
         return;
@@ -785,9 +783,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           if (result) queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed WhatsApp event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
@@ -802,6 +801,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         const rawBody = await readCallbackBody();
         const signature = headerValue(request.headers["x-hub-signature-256"]);
         if (!verifyWhatsAppFlowEndpointSignature(rawBody, signature, env.META_APP_SECRET)) {
+          if (await rejectInvalidSignature()) return;
           send(432, "text/plain; charset=utf-8", "");
           return;
         }
@@ -857,16 +857,28 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "payout", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed payout event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
 
-      if (programmeCallback && programmeSandboxPayments) {
+      if (request.method === "POST" && url.pathname === "/webhooks/neo-core/paystack") {
+        if (!programmeSandboxSecret || !programmeSandboxPayments) {
+          send(404, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback is unavailable." }));
+          return;
+        }
+        const rawBody = await readCallbackBody();
+        const signature = headerValue(request.headers["x-paystack-signature"]);
+        if (!verifyPaystackSignature(rawBody, signature, programmeSandboxSecret)) {
+          if (await rejectInvalidSignature()) return;
+          send(401, "application/json", JSON.stringify({ ok: false, error: "Programme payment callback could not be recorded." }));
+          return;
+        }
         try {
-          const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, programmeCallback);
+          const result = await receiveNeoProgrammePaymentWebhook(db, programmeSandboxPayments, { rawBody, signature });
           const scope = await db.queryOne<{ workspaceId: string; submissionId: string }>(
             'SELECT workspace_id AS "workspaceId", submission_id AS "submissionId" FROM neo_programme_payment_intents WHERE id = $1',
             [result.intentId],
@@ -900,7 +912,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const provider = paymentProvider;
 
           if (provider.name !== "paystack") {
-            throw new Error("Paystack webhook requires the Paystack payment provider.");
+            throw new WebhookReceiptError(400, "Paystack webhook requires the Paystack payment provider.");
           }
 
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature }, rawBody, traceId: requestId });
@@ -908,9 +920,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "paystack", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Paystack event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
@@ -922,15 +935,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
         try {
           const provider = paymentProvider;
-          if (provider.name !== "flutterwave") throw new Error("Flutterwave webhook requires the Flutterwave payment provider.");
+          if (provider.name !== "flutterwave") throw new WebhookReceiptError(400, "Flutterwave webhook requires the Flutterwave payment provider.");
           const result = await receivePaymentCallback(db, { provider, payload: { rawBody, signature, legacySignature }, rawBody, traceId: requestId });
           observability.recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "flutterwave", status: 200 });
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "flutterwave", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Flutterwave event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
@@ -946,9 +960,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "kwik", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Kwik event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
@@ -964,9 +979,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           send(200, "application/json", JSON.stringify({ ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }));
           queueMicrotask(() => void runWorker());
         } catch (error) {
-          const status = error instanceof WebhookReceiptError ? error.status : 400;
+          const status = error instanceof WebhookReceiptError ? error.status : 503;
+          if (status === 401 && await rejectInvalidSignature()) return;
           observability.recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "sendbox", status, error });
-          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Malformed signed Sendbox event." }));
+          send(status, "application/json", JSON.stringify({ ok: false, error: error instanceof WebhookReceiptError ? error.message : "Callback could not be recorded." }));
         }
         return;
       }
@@ -1016,6 +1032,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
       send(200, "text/plain; charset=utf-8", "Neo is running. Check /health or /stores/{store-slug}.\n");
     } catch (error) {
+      if (error instanceof WebhookBodyError) {
+        if (!response.destroyed) {
+          send(error.status, "application/json", JSON.stringify({ ok: false, error: error.message }), {
+            Connection: "close", ...(error.status === 503 && { "Retry-After": "1" }),
+          });
+        }
+        return;
+      }
       const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
       if (neoRequest) neoRequest.recordFailure(error);
       else observability.log({ event: "http.error", error: error instanceof Error ? error.message : String(error), level: "error", path: url.pathname, requestId, status });
@@ -1176,15 +1200,15 @@ async function checkRateLimit(
   request: IncomingMessage,
   url: URL,
   neoOperation: NeoCoreHttpOperation | undefined,
-  neo: { secret: string | Buffer; trustedProxyHops?: number; resolveSession: NeoProgrammeSessionResolver },
-): Promise<{ retryAfterSeconds: number; rule: string } | undefined> {
+  neo: { secret: string | Buffer; address: string; resolveSession: NeoProgrammeSessionResolver; now: () => Date },
+): Promise<{ retryAfterSeconds: number; rule: string; actorHash: string } | undefined> {
   const rule = rateLimitRule(request.method, url.pathname, neoOperation);
 
   if (!rule) {
     return undefined;
   }
 
-  let client = request.socket.remoteAddress ?? "unknown";
+  let identity = ["address", neo.address];
   let path = url.pathname;
   if (neoOperation) {
     let session;
@@ -1194,15 +1218,13 @@ async function checkRateLimit(
     } else if (rule === NEO_UPLOAD_RATE_LIMIT) {
       session = await neo.resolveSession(false) ?? await neo.resolveSession(true);
     }
-    const identity = session
-      ? ["actor", session.actorUserId]
-      : ["address", rateLimitClientAddress(request, neo.trustedProxyHops)];
-    client = createHmac("sha256", neo.secret).update(JSON.stringify(["neo-core-rate-limit-v2", ...identity])).digest("hex");
+    if (session) identity = ["actor", session.actorUserId];
     path = "/neo-core";
   }
-  const key = `${rule.name}:${client}:${request.method ?? "UNKNOWN"}:${path}`;
-  const decision = await consumeRateLimit(db, key, rule);
-  return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name };
+  const actorHash = rateLimitDigest(neo.secret, neoOperation ? "neo-core-rate-limit-v2" : rule.name, ...identity);
+  const key = `${rule.name}:${actorHash}:${request.method ?? "UNKNOWN"}:${path}`;
+  const decision = await consumeRateLimit(db, key, rule, neo.now());
+  return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name, actorHash };
 }
 
 function neoCoreHttpOperation(method: string | undefined, pathname: string): NeoCoreHttpOperation | "malformed_path" | undefined {
@@ -1255,19 +1277,6 @@ function rateLimitRule(method: string | undefined, pathname: string, neoOperatio
     return WEBHOOK_RATE_LIMIT;
   }
 
-  if (method === "POST" && pathname === "/webhooks/whatsapp/flows") return WEBHOOK_RATE_LIMIT;
-
-  if (method === "POST" && (pathname === "/webhooks/paystack" || pathname === "/webhooks/neo-core/paystack")) {
-    return WEBHOOK_RATE_LIMIT;
-  }
-
-  if (method === "POST" && pathname === "/webhooks/payout") return WEBHOOK_RATE_LIMIT;
-
-  if (method === "POST" && pathname === "/webhooks/flutterwave") return WEBHOOK_RATE_LIMIT;
-
-  if (method === "POST" && pathname === "/webhooks/kwik") return WEBHOOK_RATE_LIMIT;
-  if (method === "POST" && pathname === "/webhooks/sendbox") return WEBHOOK_RATE_LIMIT;
-
   return undefined;
 }
 
@@ -1276,9 +1285,12 @@ function headerValue(value: string | string[] | undefined): string | undefined {
 }
 
 function paystackEventType(rawBody: string): string {
-  const parsed = JSON.parse(rawBody) as { event?: unknown };
-  if (typeof parsed.event !== "string" || !parsed.event.trim()) throw new Error("Paystack webhook event type is required.");
-  return parsed.event.trim();
+  try {
+    const parsed = JSON.parse(rawBody) as { event?: unknown } | null;
+    return typeof parsed?.event === "string" ? parsed.event.trim() : "";
+  } catch {
+    return "";
+  }
 }
 
 function whatsappProviderForEnv(env: RuntimeEnv) {
