@@ -4,7 +4,7 @@ import { insertNeoCoreAuditLog, recordNeoWorkspaceAuditEvent } from "./workspace
 import type { AppDatabase } from "../shared/db";
 import { consumeRateLimit, type RateLimitRule } from "../shared/rate-limit";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
-import { readNeoDocumentCorrections } from "./document-review-state";
+import { canSubmitNeoDocumentCorrections, readNeoDocumentCorrections } from "./document-review-state";
 import type { NeoWorkspacePermission } from "./membership";
 import {
   NeoTenantIsolationError,
@@ -251,12 +251,13 @@ async function readReplacementAccess(db: AppDatabase, input: RegistrationFormAcc
   // The original form grant can re-open only a staff-reopened registration with a document correction.
   const corrections = await readNeoDocumentCorrections(db, input, row.correction_form_grant_id ?? row.id);
   if (!corrections) throw invalidToken();
-  const { canResubmit, recovered, recovery } = corrections;
-  return { canResubmit, recovered, recovery };
+  const { canResubmit, recovered, recovery, pendingDocumentIds, expiredDocumentIds } = corrections;
+  return { canResubmit, recovered, recovery, pendingDocumentIds, expiredDocumentIds };
 }
 
 export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string; expectedRevision: number; token: string; allowReplacement?: boolean;
+  omitUncheckedDocuments?: readonly string[];
 }, submit: (transaction: AppDatabase) => Promise<string>) {
   const hash = publicTokenHash(input.token);
   return await db.transaction(async (transaction) => {
@@ -273,7 +274,8 @@ export async function submitWithNeoPublicFormAccess(db: AppDatabase, input: {
     );
     if (receipt) return { submissionId: input.submissionId, status: "submitted" as const, submittedAt: receipt.submitted_at };
     const replacement = await readReplacementAccess(transaction, input, row);
-    if (replacement && (!replacement.canResubmit || (!input.allowReplacement && !replacement.recovered))) throw invalidToken();
+    if (replacement && (!canSubmitNeoDocumentCorrections(replacement, input.omitUncheckedDocuments)
+      || (!input.allowReplacement && !replacement.recovered))) throw invalidToken();
     const submittedAt = await submit(transaction);
     if (!replacement) await consumePublicTokenUse(transaction, row, submittedAt);
     await transaction.execute(

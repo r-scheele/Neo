@@ -278,6 +278,7 @@ export async function resubmitNeoRecoveredForm(db: AppDatabase, actorUserId: str
 async function submitStaffFormDraft(
   db: AppDatabase, actorUserId: string, input: DraftSubmission, recovered: boolean, lookupUploads?: NeoFormUploadLookup,
 ) {
+  if (input.omitUncheckedDocuments?.length) throw new NeoFormDraftError("invalid_input", "Only the applicant can omit a document.");
   return await db.transaction(async (tx) => {
     const context = await resolveNeoProgrammeTenantContext(tx, {
       actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
@@ -309,7 +310,7 @@ export async function submitPublicNeoFormDraft(
     const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
     const submitted = await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,
-      roster, token: input.token,
+      roster, token: input.token, validatedDocumentOmissions: input.omitUncheckedDocuments,
     });
     if (submitted.status !== "submitted" || !submitted.submittedAt) {
       throw new NeoFormDraftError("conflict", "The submission receipt is unavailable.");

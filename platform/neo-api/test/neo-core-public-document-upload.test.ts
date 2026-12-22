@@ -586,12 +586,26 @@ test("normal API startup serves registration uploads and a scoped post-submissio
         const url = new URL(message.split("\n").at(-1)!);
         return url.pathname + url.search;
       };
-      for (const [number, finish] of [[6, "applicant"], [7, "staff"], [8, "expired"]] as const) {
+      const purpose = "document_replacement_requested";
+      const inApp = "synthetic_corrections";
+      await configureNeoMessageChannel(db, { ...actor, channel: "in_app", routeKey: inApp, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
+        new Map([[inApp, { workspaceId: actor.workspaceId, channel: "in_app" }]]));
+      await approveNeoMessageTemplate(db, { ...actor, versionId, channel: "in_app", purpose, capabilityKey: "notifications",
+        body: "Please replace the requested document for {{programme_name}}." });
+      async function bindReminder(guest: Guest, phoneNumber: string) {
+        const recipient = await createUser(db, { phoneNumber, name: "Synthetic applicant", roles: ["buyer"] });
+        await inviteNeoMessageRecipient(db, { ...programme, submissionId: guest.submissionId, recipientUserId: recipient.id });
+        const recipientScope = { workspaceId: actor.workspaceId, actorUserId: recipient.id };
+        await bindNeoMessageRecipient(db, { ...guest, ...recipientScope });
+        await setNeoMessagePreference(db, { ...recipientScope, channel: "in_app", purpose, consented: true });
+        return recipientScope;
+      }
+      for (const [number, finish] of [[6, "applicant"], [7, "staff"], [8, "expired"], [9, "browser"]] as const) {
         const guest = finish === "expired"
           ? await saveApplicant(number, await request(replyLink((await chat("register academy")).reply)))
-          : await applicant(number, true, randomUUID());
+          : await applicant(number, true, finish === "browser" ? undefined : randomUUID());
         assert.equal((await upload(guest, uploadForm(await guest.view()))).status, 303);
-        if (finish !== "applicant") {
+        if (finish === "staff" || finish === "expired") {
           assert.equal((await upload(guest, uploadForm(await guest.view(), syntheticPdf, "supporting_letter"))).status, 303);
         }
         const originalForm = await guest.view();
@@ -659,17 +673,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
               AND token.workspace_id = start.workspace_id AND token.id IN (start.form_grant_id, start.status_grant_id)`, [guest.submissionId, past]);
           assert.equal((await request(guest.path, guest.cookie)).status, 404);
           assert.equal((await resume(guest)).status, 404);
-          const recipient = await createUser(db, { phoneNumber: phone, name: "Synthetic applicant", roles: ["buyer"] });
-          await inviteNeoMessageRecipient(db, { ...programme, submissionId: guest.submissionId, recipientUserId: recipient.id });
-          const recipientScope = { workspaceId: actor.workspaceId, actorUserId: recipient.id };
-          await bindNeoMessageRecipient(db, { ...guest, ...recipientScope });
-          const purpose = "document_replacement_requested";
-          const inApp = "synthetic_corrections";
-          await configureNeoMessageChannel(db, { ...actor, channel: "in_app", routeKey: inApp, enabled: true, currency: "NGN", estimate: 0, limit: 0 },
-            new Map([[inApp, { workspaceId: actor.workspaceId, channel: "in_app" }]]));
-          await approveNeoMessageTemplate(db, { ...actor, versionId, channel: "in_app", purpose, capabilityKey: "notifications",
-            body: "Please replace the requested document for {{programme_name}}." });
-          await setNeoMessagePreference(db, { ...recipientScope, channel: "in_app", purpose, consented: true });
+          const recipientScope = await bindReminder(guest, phone);
           assert.equal(await sweepNeoDocumentMessages(db, { now }), 1);
           const delivery = await db.queryOne<{ outbox_id: string }>(
             "SELECT outbox_id FROM neo_application_messages WHERE submission_id = $1 AND source_id = $2", [guest.submissionId, reminder.id],
@@ -725,25 +729,98 @@ test("normal API startup serves registration uploads and a scoped post-submissio
             [originalGrants.status_grant_id]);
           const secondPage = await (await request(guest.path, secondCookie)).text();
           assert.match(secondPage, /School letter<\/strong> The file expired/);
+          const currentDraft = await recoverNeoFormDraft(db, { ...guest, token: secondCookie.split("=")[1]!.split(".")[0]! });
+          const illegal = new URLSearchParams({ csrf: csrfFor(guest.path, secondCookie), revision: String(currentDraft.revision),
+            action: "submit", omitDocument: firstReplacement });
+          assert.ok([400, 404].includes((await request(guest.path, secondCookie, illegal)).status), "An expired required file cannot be omitted");
+          assert.equal((await application())?.status, "changes_requested");
           assert.equal((await upload(guest, uploadForm(secondPage, syntheticPdf), secondCookie)).status, 303);
           const saved = JSON.parse((await application())!.answers_json);
           assert.notEqual(saved.school_letter, firstReplacement);
+          const staffReady = await (await request(resubmitPath, staffCookie)).text();
+          assert.match(staffReady, /Confirm resubmission/);
+          const staffChoice = new URLSearchParams({ csrf: hidden(staffReady, "csrf"), revision: hidden(staffReady, "revision"),
+            omitDocument: saved.supporting_letter });
           await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL WHERE id = $1", [saved.supporting_letter]);
           const awaitingStaff = await (await request(resubmitPath, staffCookie)).text();
           assert.match(awaitingStaff, /Supporting letter<\/strong> The file is waiting for a check.[\s\S]*The applicant can leave it out/);
           assert.doesNotMatch(awaitingStaff, /Confirm resubmission/);
+          await db.execute(`UPDATE neo_document_revisions SET scan_state = 'accepted', scan_digest = content_hash,
+              valid_until = $2, retain_until = $2 WHERE id = $1`, [saved.supporting_letter, past]);
+          await purgeExpiredNeoDocuments(db, localStorage, { workspaceId: actor.workspaceId, now });
+          assert.deepEqual(await db.queryOne("SELECT status FROM neo_document_revisions WHERE id = $1", [saved.supporting_letter]), { status: "purged" });
+          const expiredOptionalStaff = await (await request(resubmitPath, staffCookie)).text();
+          assert.match(expiredOptionalStaff, /Supporting letter<\/strong> The file expired.[\s\S]*The applicant can leave it out/);
+          assert.doesNotMatch(expiredOptionalStaff, /Confirm resubmission/);
+          assert.equal((await request(resubmitPath, staffCookie, staffChoice)).status, 409);
           const uploaded = await (await request(guest.path, secondCookie)).text();
-          const choice = postForm(uploaded, "submit", { omitDocument: saved.supporting_letter });
+          assert.match(uploaded, /Submit without Supporting letter\. The file expired\./);
+          assert.match(uploaded, /<button>Submit replacement<\/button>/);
+          const submitForm = uploaded.match(/<form\b[^>]*>(?:(?!<\/form>)[\s\S])*name="action" value="submit"[\s\S]*?<\/form>/)?.[0];
+          assert.ok(submitForm);
+          assert.equal((await request(guest.path, secondCookie, postForm(submitForm, "submit"))).status, 404);
+          const choice = postForm(submitForm, "submit", { omitDocument: saved.supporting_letter });
+          choice.append("omitDocument", saved.school_letter);
+          assert.ok([400, 404].includes((await request(guest.path, secondCookie, choice)).status), "Cannot omit the cleared required file");
+          choice.delete("omitDocument");
+          choice.append("omitDocument", saved.supporting_letter);
+          assert.deepEqual(JSON.parse((await application())!.answers_json), saved);
           const submitted = await request(guest.path, secondCookie, choice);
           assert.equal(submitted.status, 303, await submitted.text());
           assert.equal((await request(guest.path, secondCookie, choice)).status, 303);
           assert.equal((await application())?.status, "submitted");
-          assert.equal(JSON.parse((await application())!.answers_json).supporting_letter, undefined);
+          const finalAnswers = JSON.parse((await application())!.answers_json);
+          assert.equal(finalAnswers.supporting_letter, undefined);
+          assert.equal(finalAnswers.school_letter, saved.school_letter);
           assert.deepEqual(await db.queryOne(`SELECT COUNT(*) AS count FROM neo_public_registration_starts
             WHERE workspace_id = $1 AND instance_id = $2 AND programme_grant_id = (
               SELECT programme_grant_id FROM neo_public_registration_starts WHERE submission_id = $3
             )`, [guest.workspaceId, guest.instanceId, guest.submissionId]), { count: 1 });
           assert.doesNotMatch((await chat(resumeCommand)).reply, /https?:\/\//);
+          continue;
+        }
+        if (finish === "browser") {
+          await resetRegistrationWindow();
+          const recipient = await bindReminder(guest, "+2348014700515");
+          const past = new Date(Date.now() - 1_000).toISOString();
+          const now = new Date().toISOString();
+          const expireFile = async (id: string) => {
+            await db.execute("UPDATE neo_document_revisions SET valid_until = $2, retain_until = $2 WHERE id = $1", [id, past]);
+            await purgeExpiredNeoDocuments(db, localStorage, { workspaceId: actor.workspaceId, now });
+            const reminder = await db.queryOne<{ id: string }>(
+              "UPDATE neo_document_reminders SET due_at = $2 WHERE revision_id = $1 AND purpose = 'missing' RETURNING id", [id, past],
+            );
+            assert.ok(reminder);
+            return reminder;
+          };
+          await expireFile(original.id);
+          assert.equal((await resume(guest)).status, 303);
+          const page = await guest.view();
+          assert.match(page, /School letter<\/strong> The file expired/);
+          assert.equal((await upload(guest, uploadForm(page, syntheticReplacement))).status, 303);
+          const replacementId = JSON.parse((await application())!.answers_json).school_letter;
+          const reminder = await expireFile(replacementId);
+          assert.ok(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now }));
+          await sweepNeoDocumentMessages(db, { now });
+          const queued = await db.queryOne<{ outbox_id: string }>(
+            "SELECT outbox_id FROM neo_application_messages WHERE submission_id = $1 AND source_id = $2", [guest.submissionId, reminder.id],
+          );
+          assert.ok(queued);
+          await db.execute(`UPDATE neo_public_access_tokens token SET expires_at = $2, status = 'expired'
+            FROM neo_public_registration_starts start WHERE start.submission_id = $1
+              AND token.workspace_id = start.workspace_id AND token.id IN (start.form_grant_id, start.status_grant_id)`, [guest.submissionId, past]);
+          assert.equal(await getEligibleNeoDocumentReminder(db, { ...guest, reminderId: reminder.id, now }), undefined,
+            "Expired browser grants stop reminder eligibility");
+          await dispatchNeoApplicationMessage(db, await claimCommand((id) => id === queued.outbox_id),
+            undefined, undefined, isNeoProgrammeMessageSourceEligible);
+          assert.deepEqual(await listNeoInAppMessages(db, recipient), []);
+          assert.equal((await request(guest.path, guest.cookie)).status, 404);
+          assert.equal((await resume(guest)).status, 404);
+          const staff = await (await request(resubmitPath, staffCookie)).text();
+          assert.match(staff, /browser registration link is unavailable.*no WhatsApp recovery link/);
+          assert.doesNotMatch(staff, /Confirm resubmission/);
+          assert.match(await (await request(listPath, staffCookie)).text(), /browser registration link is unavailable/);
+          assert.equal((await application())?.status, "changes_requested");
           continue;
         }
         if (finish === "applicant") {

@@ -15,7 +15,7 @@ import {
 } from "./tenant-isolation";
 import { resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import { hasCurrentReviewedNeoDocuments, refreshNeoMissingDocumentReminders } from "./document-collection";
-import { readNeoDocumentCorrections } from "./document-review-state";
+import { canSubmitNeoDocumentCorrections, readNeoDocumentCorrections } from "./document-review-state";
 import { parseProgrammeIsoInstant } from "./programme-iso-instant";
 import { netPaymentForSlot, programmePaymentSlots, readPaymentSlotBalances } from "./programme-payment-balances";
 import { scheduledActionProblem } from "./scheduled-action-rules";
@@ -684,7 +684,7 @@ async function transitionSubmission(
  */
 export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string; roster: ReadonlyArray<Record<string, unknown>>;
-} & ({ actorUserId: string } | { token: string })): Promise<NeoProgrammeSubmissionRecord> {
+} & ({ actorUserId: string } | { token: string; validatedDocumentOmissions?: readonly string[] })): Promise<NeoProgrammeSubmissionRecord> {
   return await db.transaction(async (transaction) => {
     const publicAccess = "token" in input;
     const replacement = publicAccess ? await resolveNeoRegistrationFormAccess(transaction, input) : undefined;
@@ -700,8 +700,11 @@ export async function commitPreparedProgrammeForm(db: AppDatabase, input: {
       [workspaceId, input.instanceId, input.submissionId],
     );
     if (!instance) throw new NeoProgrammeRuntimeError("not_found", "Programme instance not found.");
-    if (publicAccess && replacement && !(await resolveNeoRegistrationFormAccess(transaction, input))?.canResubmit) {
-      throw new NeoProgrammeRuntimeError("invalid_transition", "Replace the requested documents before submitting.");
+    if (publicAccess && replacement) {
+      const current = await resolveNeoRegistrationFormAccess(transaction, input);
+      if (!current || !canSubmitNeoDocumentCorrections(current, input.validatedDocumentOmissions)) {
+        throw new NeoProgrammeRuntimeError("invalid_transition", "Replace the requested documents before submitting.");
+      }
     }
     const application = await transaction.queryOne<{ ready_to_submit: boolean; created_by_user_id: string | null; status: NeoProgrammeSubmissionStatus }>(
       `SELECT f.ready_to_submit, s.created_by_user_id, s.status FROM neo_form_drafts f

@@ -14,7 +14,7 @@ import {
 import {
   compileNeoDocumentPolicy, NeoDocumentPolicyError, projectNeoDocumentRequirements, type NeoDocumentRule,
 } from "./document-policy";
-import { neoCurrentDocument, neoExpiredRecoveredDocument, readNeoDocumentCorrections } from "./document-review-state";
+import { isNeoBrowserCorrectionAccessUnavailable, neoCurrentDocument, neoExpiredRecoveredDocument, readNeoDocumentCorrections } from "./document-review-state";
 import type { NeoFormUploadLookup } from "./form-drafts";
 import { neoDocumentUploadTokenScope, readNeoPublicDocumentUploadReceipt, resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import {
@@ -174,7 +174,10 @@ export async function getNeoDocumentChecklist(db: AppDatabase, actorUserId: stri
     const requirements = await readRequirements(tx, input.workspaceId, facts);
     const fields = await checklist(tx, input, requirements, new Date().toISOString());
     return { versionId: facts.version_id, checklist: fields,
-      ...(options?.forResubmission && { blockers: neoDocumentResubmissionBlockers(fields, JSON.parse(facts.answers_json)) }) };
+      ...(options?.forResubmission && {
+        blockers: neoDocumentResubmissionBlockers(fields, JSON.parse(facts.answers_json)),
+        browserAccessUnavailable: await isNeoBrowserCorrectionAccessUnavailable(tx, input, new Date().toISOString()),
+      }) };
   });
 }
 
@@ -262,7 +265,7 @@ export async function listNeoDocumentsForReview(
 
 type DocumentCompletion = "complete" | "incomplete";
 type ApplicantCompletion = { requestId: string; submissionId: string; completion: DocumentCompletion; canResubmitRecoveredForm?: true;
-  documentBlockers?: ReturnType<typeof neoDocumentResubmissionBlockers> };
+  documentBlockers?: ReturnType<typeof neoDocumentResubmissionBlockers>; browserAccessUnavailable?: true };
 
 export function neoDocumentResubmissionBlockers(fields: readonly {
   fieldKey: string; label: string; required: boolean; expiredRecovery?: true; scan?: { state: string };
@@ -271,7 +274,10 @@ export function neoDocumentResubmissionBlockers(fields: readonly {
   return fields.flatMap(({ fieldKey, label, required, expiredRecovery, scan, documentId, status }) => {
     const included = typeof savedAnswers?.[fieldKey] === "string";
     const staff = savedAnswers !== undefined;
-    if (expiredRecovery) return [{ fieldKey, label, message: "The file expired. A new copy is needed." }];
+    if (expiredRecovery) {
+      if (required) return [{ fieldKey, label, message: "The file expired. A new copy is needed." }];
+      return staff && included ? [{ fieldKey, label, message: "The file expired.", applicantMayOmit: true }] : [];
+    }
     if (required || (staff && included)) {
       const message = scan?.state === "check_pending" ? "The file is waiting for a check."
         : scan?.state === "check_unresolved" ? "The file is unavailable while its check is reviewed."
@@ -356,8 +362,11 @@ export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: st
         const item: ApplicantCompletion = { requestId: row.id, submissionId: row.submission_id, completion };
         if (submission.submission_status === "changes_requested" && submission.form_key && instance.programme_status === "open") {
           const corrections = await readNeoDocumentCorrections(tx, request);
-          if (corrections?.recovery) {
+          if (corrections) {
             const blockers = neoDocumentResubmissionBlockers(fields, JSON.parse(submission.answers_json));
+            if ((!corrections.canResubmit || blockers.length) && await isNeoBrowserCorrectionAccessUnavailable(tx, request, now)) {
+              item.browserAccessUnavailable = true;
+            }
             if (blockers.length) item.documentBlockers = blockers;
             if (canManage === undefined) {
               try {
@@ -369,7 +378,7 @@ export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: st
                 canManage = false;
               }
             }
-            if (canManage && corrections.canResubmit && !blockers.length) item.canResubmitRecoveredForm = true;
+            if (canManage && corrections.recovery && corrections.canResubmit && !blockers.length) item.canResubmitRecoveredForm = true;
           }
         }
         items.push(item);
@@ -1134,6 +1143,8 @@ async function readEligibleDocumentReminder(db: AppDatabase, input: DocumentRemi
   }
   if (reminder.purpose === "expires_soon"
     && (field.documentId !== reminder.revision_id || !["awaiting_review", "accepted"].includes(field.status))) return undefined;
+  if (facts.submission_status === "changes_requested"
+    && await isNeoBrowserCorrectionAccessUnavailable(db, scope, input.now)) return undefined;
   return { ...scope, reminderId: input.reminderId, versionId: facts.version_id, fieldKey: reminder.field_key,
     purpose: expiredCorrection ? "replacement_requested" as const : reminder.purpose, dueAt: reminder.due_at };
 }

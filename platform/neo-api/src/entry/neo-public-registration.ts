@@ -7,6 +7,7 @@ import {
   recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
 import { getNeoRegistrationDocuments, NeoDocumentCollectionError, neoDocumentResubmissionBlockers, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { canSubmitNeoDocumentCorrections } from "../neo-core/document-review-state";
 import { LEGACY_DOCUMENT_SCAN_REASON, NeoDocumentClearanceError } from "../neo-core/document-clearance";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
@@ -259,14 +260,16 @@ export async function neoPublicRegistrationResponse(
       const upload = documents?.canUpload && request.inspect && request.storage
         ? { path: uploadPath, guard: csrf(uploadPath, credential), replacementOnly: status.status === "changes_requested" } : undefined;
       const documentSection = renderDocuments(copy, data, documents, upload, Boolean(documents?.canUpload && !upload));
-      const optional = optionalDocumentChoices(copy, draft, documents);
+      const choices = optionalDocumentChoices(copy, draft, documents);
+      const optional = choices.size ? `<fieldset><legend>${escapeHtml(copy.web("Optional documents"))}</legend>${Array.from(choices.values()).join("")}</fieldset>` : "";
       if (draft.replacement) {
-        const recovered = draft.replacement.recovered && draft.replacement.canResubmit;
+        const canSubmit = canSubmitNeoDocumentCorrections(draft.replacement, [...choices.keys()]);
+        const recovered = draft.replacement.recovered && canSubmit;
         const blockers = neoDocumentResubmissionBlockers(documents?.items ?? []);
         const recoveredNotice = recovered
           ? `<p>${escapeHtml(copy.web("The original document was found and passed its file check."))}</p>` : "";
         const submitLabel = recovered ? escapeHtml(copy.web("Resubmit application")) : t("submitReplacement");
-        const submit = !blockers.length && draft.replacement.canResubmit && (documents?.canUpload || recovered)
+        const submit = !blockers.length && canSubmit && (documents?.canUpload || recovered)
           ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${submitLabel}</button></form>` : "";
         const blocked = blockers.map(({ fieldKey, label, message }) =>
           `<p><strong>${escapeHtml(data(documentLabelKey(fieldKey), label))}</strong> ${escapeHtml(copy.web(message))}</p>`).join("");
@@ -443,8 +446,8 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
 }
 
 function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents) {
-  if (!documents) return "";
-  const choices = [];
+  const choices = new Map<string, string>();
+  if (!documents) return choices;
   for (const section of draft.form.sections) {
     const row = draft.answers[section.key];
     if (!row || Array.isArray(row)) continue;
@@ -454,13 +457,14 @@ function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents
       const item = documents.items.find(({ fieldKey, currentRevisionId }) => fieldKey === field.key && currentRevisionId === id);
       if (!item || item.scan || (item.status !== "awaiting_review" && item.status !== "accepted")) {
         const message = item?.status === "rejected" ? "Submit without {label}. Staff rejected this file."
-          : item?.scan?.state === "check_pending" ? "Submit without {label}. The file is waiting for a check." : "Submit without {label}. This file is unavailable.";
+          : item?.expiredRecovery ? "Submit without {label}. The file expired."
+            : item?.scan?.state === "check_pending" ? "Submit without {label}. The file is waiting for a check." : "Submit without {label}. This file is unavailable.";
         const text = copy.web(message, { label: item?.label ?? field.label });
-        choices.push(`<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
+        choices.set(id, `<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
       }
     }
   }
-  return choices.length ? `<fieldset><legend>${escapeHtml(copy.web("Optional documents"))}</legend>${choices.join("")}</fieldset>` : "";
+  return choices;
 }
 
 function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string, optional: string) {

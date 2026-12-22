@@ -17,6 +17,7 @@ import type { WebResponse } from "./web";
 export type NeoWebCopy = ReturnType<typeof workspaceWebCopy>;
 
 const APPLICANT_DOCUMENTS_PATH = "document-checklists/applicants";
+const BROWSER_CORRECTION_UNAVAILABLE = "The applicant's browser registration link is unavailable. This registration has no WhatsApp recovery link.";
 type ProgrammeRequest = { secret?: string; body?: string; contentType?: string };
 
 export type NeoProgrammePageExport = {
@@ -200,13 +201,14 @@ async function applicantDocumentsResponse(
     const copy = await loadNeoWorkspaceWebCopy(db, scope.workspaceId, copyConfig);
     const t = webText(copy);
     const path = "/" + parts.map(encodeURIComponent).join("/");
-    const rows = items.map(({ submissionId, requestId, completion: status, canResubmitRecoveredForm, documentBlockers }) => {
+    const rows = items.map(({ submissionId, requestId, completion: status, canResubmitRecoveredForm, documentBlockers, browserAccessUnavailable }) => {
       const applicantPath = `${path}/${encodeURIComponent(submissionId)}/${encodeURIComponent(requestId)}`;
       return `<tr><td class="applicant-reference">${escapeHtml(submissionId)}</td><td>${t(status === "complete" ? "Complete" : "Incomplete")}</td>
       <td><a href="${applicantPath}">${t("Export checklist")}</a>
       ${canResubmitRecoveredForm && canConfirm ? `<a href="${applicantPath}/resubmit">${t("Resubmit application")}</a>` : ""}
       ${documentBlockers?.map(({ label, message, applicantMayOmit }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}
-         ${applicantMayOmit ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("") ?? ""}</td></tr>`;
+         ${applicantMayOmit && !browserAccessUnavailable ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("") ?? ""}
+      ${browserAccessUnavailable ? `<p>${t(BROWSER_CORRECTION_UNAVAILABLE)}</p>` : ""}</td></tr>`;
     }).join("");
     const query = new URLSearchParams();
     if (completion) query.set("completion", completion);
@@ -246,15 +248,16 @@ async function recoveredFormResponse(
   const listPath = "/" + parts.slice(0, 6).map(encodeURIComponent).join("/");
   const proof = neoProgrammeFormProof(request.secret, ["neo-recovered-form", scope.workspaceId, scope.instanceId, scope.submissionId, sessionId]);
   try {
-    const { blockers = [] } = await getNeoDocumentChecklist(db, actor.actorUserId, scope, { forResubmission: true });
+    const { blockers = [], browserAccessUnavailable } = await getNeoDocumentChecklist(db, actor.actorUserId, scope, { forResubmission: true });
     const { revision, canResubmit, recovered } = await readNeoRecoveredFormResubmission(db, actor.actorUserId, scope);
     const copy = await loadNeoWorkspaceWebCopy(db, scope.workspaceId, copyConfig);
     const t = webText(copy);
     if (!canResubmit || blockers.length) {
       const details = blockers.map(({ label, message, applicantMayOmit }) => `<p><strong>${escapeHtml(label)}</strong> ${t(message)}
-        ${applicantMayOmit ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("");
+        ${applicantMayOmit && !browserAccessUnavailable ? t("The applicant can leave it out when resubmitting.") : ""}</p>`).join("");
       return programmeHtmlResponse(method === "GET" ? 200 : 409, `<h1>${t("Application documents")}</h1>
         ${details || `<p>${t("There are still documents to replace.")}</p>`}
+        ${browserAccessUnavailable ? `<p>${t(BROWSER_CORRECTION_UNAVAILABLE)}</p>` : ""}
         <a href="${listPath}">${t("Back to applicant documents")}</a>`, copy.localized("web.Application documents", "Application documents"), copy);
     }
     if (method === "POST") {
