@@ -538,6 +538,14 @@ const feeAction = "(?:add|include|put|record|change|update)";
 const politeStart = new RegExp(String.raw`^\s*(?:(?:please|pls|abeg|kindly|also|and|then)\s+)*(?:(?:(?:can you|could you|will you|would you|i want to|i(?:['’]d| would) like to|let me)\s+)?${feeAction}\s+)?(?:(?:the|a|an|fee)\s+)*`, "i");
 const question = /^(?:can|could|would|do|does|how|what|when|where|which|why|is|are|should)\b/i;
 const feeTerms = /\b(?:one[ -]?time|non[ -]?refundable|refundable|upfront|included|(?:paid )?separately|later)\b/gi;
+const feePeriodUnit = String.raw`months?|years?|periods?`;
+const feePeriodCount = new RegExp(String.raw`(?:\b(?:with|for)\s+)?(?<![\w₦#.,-])(\d+)\s*(${feePeriodUnit})\b`, "gi");
+const feePeriodWord = new RegExp(String.raw`\b(?:${feePeriodUnit})\b`, "i");
+
+function maskFeeCounts(value: string): string {
+  return value.replace(feePeriodCount, count => " ".repeat(count.length));
+}
+
 const uncertaintyTail = new RegExp(amountUncertainty.source + ".*$", "is");
 const connector = /^(?:\W|(?:the|a|for|of|is|na|it|under|about|around)\b)+|(?:[\s:=–—-]|\b(?:is|na|of|at|to|for|price|costs?|about|around|under|NGN|N)\b)+$/gi;
 
@@ -549,6 +557,7 @@ function maskPeriods(value: string): string {
 }
 
 function feeLabel(value: string): string {
+  value = maskFeeCounts(value);
   const tidy = (part: string) => maskPeriods(part.replace(uncertaintyTail, "")).replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
   const first = localMoneyTokens(value)[0];
   const written = first && /^[a-z]/i.test(first[0]) && !/\d/.test(first[0]) ? first : undefined;
@@ -564,7 +573,7 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   const feeNoun = String.raw`(?:fees?|charges?|deposits?|lev(?:y|ies)|bills?)`;
   const known = new RegExp(String.raw`\b(?:${names ? `${names}|` : ""}${feeNoun})\b`, "i");
   const terms = String.raw`(?:${feeTerms.source}|${amountUncertainty.source})`;
-  const nextFee = new RegExp(String.raw`^(?:\s*(?:%|percent\b))?(?:\s+${terms})*\s+(?!${terms})(?=${names ? `(?:${names})\\b|` : ""}[a-z][a-z' -]{0,80}\s+${feeNoun}\b)`, "i");
+  const nextFee = new RegExp(String.raw`^(?:\s*(?:%|percent\b))?(?:\s+${terms})*\s+(?!${terms})(?=(${names ? `(?:${names})\\b|` : ""}[a-z][a-z' -]{0,80}\s+${feeNoun}\b))`, "i");
   const message = body.replace(politeStart, "").replace(/\?\s*$/, "");
   if (question.test(message)) return undefined;
 
@@ -583,7 +592,7 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   for (const piece of pieces) {
     if (/^(?:[;\n,+&]|and|plus)$/i.test(piece)) { separator = piece; continue; }
     if (!piece.trim()) continue;
-    const masked = maskPeriods(piece);
+    const masked = maskPeriods(maskFeeCounts(piece));
     const amounts = localMoneyTokens(masked);
     const ends = [...amounts, ...masked.matchAll(new RegExp(amountUncertainty.source, "gi"))];
     const breaks = new Set<number>();
@@ -591,7 +600,8 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
       if (!feeLabel(piece.slice(0, match.index))) continue;
       const end = match.index + match[0].length;
       const gap = nextFee.exec(masked.slice(end));
-      if (gap) breaks.add(end + gap[0].length);
+      // A fragment beginning with an unresolved payment term is not a new fee label.
+      if (gap && !feePeriodWord.test(gap[1]!)) breaks.add(end + gap[0].length);
     }
     let spaced = piece;
     for (const next of [...breaks].sort((a, b) => b - a)) spaced = spaced.slice(0, next) + "\n" + spaced.slice(next);
@@ -610,8 +620,9 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   for (let part of parts) {
     const waived = /^(?:no|without)\s+(.+)$/i.exec(part);
     if (waived && !scanLocalValues(part, "listing").amounts.length && known.test(part) && !amountUncertainty.test(part)) part = `${waived[1]} 0`;
+    const amountText = maskFeeCounts(part);
     let amount: number | undefined, choice: string | undefined;
-    try { if (!/%|\bpercent\b|\beach\b|\d,\s+\d/i.test(maskPeriods(part))) amount = parseListingAmount(part, true); } catch (error) { choice = (error as Error).message; }
+    try { if (!/%|\bpercent\b|\beach\b|\d,\s+\d/i.test(maskPeriods(amountText))) amount = parseListingAmount(amountText, true); } catch (error) { choice = (error as Error).message; }
     const label = feeLabel(part);
     if (waiting?.startsWith("₦") && part.length === label.length && known.test(label)) {
       part = `${label} ${waiting}`;
@@ -620,16 +631,18 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
     if (amount === undefined && !/\d/.test(part) && !known.test(part)) continue;
     const waitingLabel = waiting && !waiting.startsWith("₦") ? waiting : undefined;
     const name = label || waitingLabel;
-    const periodMatch = part.match(/\b(\d+)\s+(months?|years?|periods?)\s+(?:due\s+)?(?:upfront|included)\b/i);
-    const cadence = rentPeriod(part, true) ?? (/\bone[ -]?time\b/i.test(part) ? "one_time" : "unknown");
-    const periodsDueUpfront = periodMatch ? parseUpfrontPeriods(`${periodMatch[1]} ${periodMatch[2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
-    if (periodMatch && periodsDueUpfront === undefined) choice = "How many fee periods are due upfront? Send the fee again with that number.";
+    const counts = [...part.matchAll(feePeriodCount)];
+    const cadence = rentPeriod(amountText, true) ?? (/\bone[ -]?time\b/i.test(part) ? "one_time" : "unknown");
+    const dueTiming = /\b(?:upfront|included)\b/i.test(part) ? "upfront" : /\b(?:later|separately)\b/i.test(part) ? "later" : "unknown";
+    const periodsDueUpfront = counts.length === 1 && dueTiming === "upfront"
+      ? parseUpfrontPeriods(`${counts[0]![1]} ${counts[0]![2]}`, cadence === "monthly" ? "monthly" : "annual") : undefined;
+    if (counts.length && periodsDueUpfront === undefined) choice = "How many fee periods are due upfront? Send the fee again with that number.";
     if (!name || amount === undefined || choice) {
       unread.push({ label: name ?? (amount === undefined ? part.slice(0, 100) : formatNaira(amount)), ...(choice ? { question: choice } : {}) });
       continue;
     }
     const refundable = /\bnon[ -]?refundable\b/i.test(part) ? false : /\brefundable\b/i.test(part) ? true : undefined;
-    fees.push({ label: name, amountMinorUnits: amount, cadence, dueTiming: /\b(?:upfront|included)\b/i.test(part) ? "upfront" : /\b(?:later|separately)\b/i.test(part) ? "later" : "unknown",
+    fees.push({ label: name, amountMinorUnits: amount, cadence, dueTiming,
       ...(periodsDueUpfront !== undefined ? { periodsDueUpfront } : {}), ...(refundable !== undefined ? { refundable } : {}) });
   }
   return fees.length || unread.length ? { fees, unread } : undefined;

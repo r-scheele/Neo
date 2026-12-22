@@ -103,21 +103,23 @@ function readLead(before: string, after = "", search = false) {
   if (!lead || (search && lead.groups!.rent)) return undefined;
   const { approx, cap, floor, over, name } = lead.groups!;
   const sentence = before.slice(0, lead.index).split(/[;.!?\n]/).at(-1)!;
-  const commaParts = sentence.split(",");
-  const clauseParts = commaParts.map((part, index) => {
-    // A parenthetical phrase can contain a conjunction without starting another spending clause.
-    const aside = index > 0 && index < commaParts.length - 1 && !wanting.test(part) && !negation.test(part)
-      && !/^\s*(?:but|and)\b/i.test(part) && !localMoneyTokens(part).length;
-    return aside ? part : part.split(clauseJoin).join("\n");
-  });
-  const parts = clauseParts.join(",").split("\n").at(-1)!.split(",");
-  const nearest = parts.pop()!;
-  const refusal = parts.reverse().find((part) => {
+  const parts = sentence.split(",");
+  const tail = parts.pop()!;
+  const nearest = tail.split(clauseJoin).at(-1)!;
+  // A conjunction inside paired commas does not cut the surrounding clause.
+  // A new clause or a previous amount does end the scope of the refusal.
+  let refusal: string | undefined;
+  for (const fragment of nearest === tail ? parts.reverse() : []) {
+    if (/^\s*(?:but|and)\b/i.test(fragment) || localMoneyTokens(fragment).length) break;
+    const part = fragment.split(clauseJoin).at(-1)!;
     const negative = negation.exec(part);
-    if (!negative || part.match(amountToken) || part.match(writtenToken)) return false;
+    if (!negative) continue;
     const scope = part.slice(negative.index + negative[0].length);
-    return spendingVerb.test(scope) || /\b(?:think|believe|expect|suppose|reckon)\b/i.test(scope);
-  });
+    if (spendingVerb.test(scope) || /\b(?:think|believe|expect|suppose|reckon)\b/i.test(scope)) {
+      refusal = part;
+      break;
+    }
+  }
   // A comma can introduce an aside inside the spending clause. Keep the governing refusal.
   const clause = refusal ? [refusal, nearest].join(",") : nearest;
   const negative = negation.exec(clause);

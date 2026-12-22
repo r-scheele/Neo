@@ -120,8 +120,11 @@ test("R6-1 WhatsApp asks about money that may not be the budget, and yes or no b
   const tentative = homesPhone(db, "+2348015552005");
   await tentative("I need a studio in Wuse. I earned 1.2m");
   await tentative("yes");
-  assert.match((await tentative("I might be able to do yearly")).text, /rent limit or your Total package/);
-  assert.deepEqual(await budgetRow(db, "+2348015552005"), [null, null, null, 120_000_000, "NGN"]);
+  for (const reply of ["I might be able to do yearly", "1.2m yearly if I get a raise", "I might pay 1.2m yearly",
+    "900k yearly unless I lose my job", "1.2m yearly?"]) {
+    assert.match((await tentative(reply)).text, /rent limit or your Total package/, reply);
+    assert.deepEqual(await budgetRow(db, "+2348015552005"), [null, null, null, 120_000_000, "NGN"], reply);
+  }
   assert.match((await tentative("yearly")).text, /When do you need it/);
   assert.deepEqual(await budgetRow(db, "+2348015552005"), [120_000_000, "annual", null, null, "NGN"]);
 }));
@@ -185,7 +188,8 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   await period.capture("yes");
   assert.match((await period.capture("Yes, yearly, but I cannot pay that much")).clarification, /rent limit or your Total package/);
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"]);
-  for (const reply of ["I might be able to do yearly", "I hope I can do yearly", "Yes, yearly if I can"]) {
+  for (const reply of ["I might be able to do yearly", "I hope I can do yearly", "Yes, yearly if I can",
+    "1.2m yearly if I get a raise", "I might pay 1.2m yearly", "900k yearly unless I lose my job", "1.2m yearly?"]) {
     assert.match((await period.capture(reply)).clarification, /rent limit or your Total package/);
     assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"], reply);
   }
@@ -193,6 +197,12 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [120_000_000, "annual", null, null, "NGN"]);
   await period.capture("Budget one million naira yearly");
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [100_000_000, "annual", null, null, "NGN"]);
+
+  const replacementBudget = await mobile(db, "+2348015552206");
+  await replacementBudget.capture("Studio in Wuse, I earned 1.2m");
+  await replacementBudget.capture("yes");
+  assert.equal((await replacementBudget.capture("Make it 950k yearly")).outcome, "capture_applied");
+  assert.deepEqual(await budgetRow(db, "+2348015552206"), [95_000_000, "annual", null, null, "NGN"]);
 
   const description = "studio in Wuse, my last rent was 900k yearly";
   const browsed = await phone.browse(description);
@@ -225,6 +235,9 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   assert.equal(refused.budgetStep, "replace");
   assert.match(refused.clarification, /What is your budget/);
   assert.deepEqual(refused.listings.map((listing: { id: string }) => listing.id).sort(), ["wuse-pricey", "wuse-studio"]);
+  const conditional = await phone.browse(noPeriod, { budgetConfirmation: "no", budgetAnswer: "800k yearly if my salary goes up" });
+  assert.equal(conditional.budgetStep, "replace");
+  assert.deepEqual(conditional.listings.map((listing: { id: string }) => listing.id).sort(), ["wuse-pricey", "wuse-studio"]);
   const newBudget = await phone.browse(noPeriod, { budgetConfirmation: "no", budgetAnswer: "one million naira yearly" });
   assert.equal(newBudget.budgetApplied, true);
   assert.deepEqual(newBudget.listings.map((listing: { id: string }) => listing.id), ["wuse-studio"]);
@@ -327,6 +340,24 @@ test("R6-4 and R6-5 no named fee is lost, merged or removed without telling the 
   assert.deepEqual(await written.fees(), { "Meter fee": 25_000, "Water levy": 15_000 });
   await written.turn("Service charge one hundred and ten thousand naira each month Water levy 17k");
   assert.deepEqual(await written.fees(), { "Meter fee": 25_000, "Water levy": 17_000, "Service charge": 110_000 });
+  const feeTerms = () => db.query("SELECT f.label, f.amount_minor_units, f.cadence, f.due_timing, f.upfront_periods FROM homes_listing_fees f JOIN homes_participants p ON p.id = f.owner_participant_id WHERE p.canonical_phone = $1 AND f.label IN ('Service charge', 'Water levy') ORDER BY f.label", ["+2348015552308"]);
+  const expectedTerms = [
+    { label: "Service charge", amount_minor_units: 11_000_000, cadence: "monthly", due_timing: "upfront", upfront_periods: 2 },
+    { label: "Water levy", amount_minor_units: 1_700_000, cadence: "unknown", due_timing: "unknown", upfront_periods: null },
+  ];
+  for (const [index, reply] of [
+    "Service charge 110k monthly with 2 months upfront Water levy 17k",
+    "Service charge 110k monthly with 2 months upfront; Water levy 17k",
+    "Service charge 2 months upfront one hundred and ten thousand naira each month Water levy 17k",
+  ].entries()) {
+    await written.turn(reply, {}, "fee-upfront-" + index);
+    assert.deepEqual(await written.fees(), { "Meter fee": 25_000, "Water levy": 17_000, "Service charge": 110_000 }, reply);
+    assert.deepEqual(await feeTerms(), expectedTerms, reply);
+    await written.turn(reply, {}, "fee-upfront-" + index);
+    assert.deepEqual(await feeTerms(), expectedTerms, reply);
+  }
+  assert.match((await written.turn("Service charge 120k monthly with 3 months Water levy 17k")).text, /How many fee periods are due upfront/);
+  assert.deepEqual(await feeTerms(), expectedTerms);
   assert.match((await custom.turn("Meter fee 25k not confirmed Water levy 15k")).text, /Saved Water levy ₦15,000\. I couldn't read the amount for Legal fee, Meter fee/);
   assert.deepEqual(await custom.fees(), { "Water levy": 15_000 });
   assert.match((await custom.turn("Meter fee 25k Water levy 15k")).text, /Saved Meter fee ₦25,000\. Saved Water levy ₦15,000/);
@@ -364,6 +395,9 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["Shoes, I do not think I can pay more than 21k", cheap], ["Shoes, I cannot pay more than 21k", cheap],
     ["Shoes, I don’t think, with my budget, I can pay more than 21k", cheap],
     ["Shoes, I don’t think, with my income and budget, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think, given what I have and what I owe, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think, given what I have and what I owe, but I can pay more than 21k", dear],
+    ["Shoes, I can pay more than 21k", dear],
     ["Shoes, under twenty-one thousand naira", cheap],
     ["Shoes, at least 21k and under 40k", ["Canvas Shoes 30k"]],
   ] as const).entries()) {

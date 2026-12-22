@@ -29,6 +29,7 @@ export type HomesDemandContext = {
   allowBareBudget?: boolean;
   /** A limit is already saved, so other money is ignored unless it follows a budget word. */
   budgetKnown?: boolean;
+  replacingBudget?: boolean;
   pendingBudget?: HomesPendingBudget;
 };
 
@@ -83,6 +84,7 @@ export function extractHomesBrowseBudget(text: string, now: string, { budgetConf
     if (!reply || budgetApplied || (!amount && !replacing)) continue;
     const next = extractHomesFollowUpDemandCriteria(reply, now, {
       allowBareBudget: true,
+      replacingBudget: replacing,
       ...(amount ? { pendingBudget: { minorUnits: amount, unconfirmedPeriod: unconfirmedBudgetPeriod } } : {}),
     });
     const { maxRentMinorUnits, maxRentPeriod, maxUpfrontMinorUnits, unresolvedBudgetMinorUnits } = next.criteria;
@@ -144,7 +146,7 @@ const exampleLimit = "for example ₦2m a year";
  * "for" or "at" with the amount, a clause holding just the amount and its period, or a plain answer to
  * Neo's own budget question. Otherwise Neo names the amount and asks.
  */
-function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget: pending }: HomesDemandContext): BudgetReading {
+function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext): BudgetReading {
   const { amounts, text } = scanLocalValues(body, allowBareBudget ? "reply" : undefined);
   const readings = amounts.map((amount, index) => {
     const lead = text.slice(amounts[index - 1]?.end ?? 0, amount.at), following = text.slice(amount.end, amounts[index + 1]?.start);
@@ -182,7 +184,8 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
 
   const agreementStart = agreement.exec(body);
   const denies = /^\W*(?:no|nope|nah|not)\b/i.test(body);
-  const uncertainReply = !!pending && (amountUncertainty.test(body) || /\b(?:if|unless)\b/i.test(body));
+  const uncertainReply = (pending || replacingBudget) && (amountUncertainty.test(body)
+    || /\?\s*$|\b(?:if|unless|provided that|depending on|subject to|(?:i|we)\s+(?:might|may|could|would))\b/i.test(body));
   const negativeReply = !!pending && negation.test(body);
   if (pending) {
     const { minorUnits, unconfirmedPeriod } = pending;
@@ -192,13 +195,13 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
     }
     const replacement = readings.some(({ limit, amount, period, total, values }) => limit && !amount.range
       && (amount.qualifier === "exact" || amount.qualifier === "cap") && (period || total) && values[0] && values[0] !== minorUnits);
-    const qualified = agreementStart && (uncertainReply || negativeReply
+    const qualified = agreementStart && (negativeReply
       || (unconfirmedPeriod && !replacement && !/^[\s.!]*$/.test(body.slice(agreementStart[0].length))));
     const rejectedRestatement = negativeReply && readings.some(({ values }) => values.includes(minorUnits));
-    if (qualified || rejectedRestatement) return unconfirmedPeriod
+    if (uncertainReply || qualified || rejectedRestatement) return unconfirmedPeriod
       ? confirm(minorUnits, unconfirmedPeriod, "I could not tell if that was a yes or a no. ")
       : meaning(minorUnits, "I could not tell which one you meant. ");
-  }
+  } else if (uncertainReply) return ask("What is the most you can spend, " + exampleLimit + "?");
 
   const limits = readings.filter(({ limit }) => limit);
   const exact: typeof limits = [];
@@ -236,7 +239,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
     const { minorUnits } = pending;
     // A period in a longer statement can describe a possibility. Accept a direct choice of meaning.
     const choice = amounts.length ? body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token))).join(", ") : body;
-    if (negativeReply || uncertainReply) return meaning(minorUnits, "I could not tell which one you meant. ");
+    if (negativeReply) return meaning(minorUnits, "I could not tell which one you meant. ");
     const answer = choice.replace(agreement, "").replace(/^[\s,.!?]+|[\s,.!?]+$/g, "")
       .replace(/^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i, "")
       .replace(/\s+please$/i, "").replace(/\s+/g, " ");
