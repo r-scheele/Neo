@@ -44,6 +44,8 @@ The rescan records results and never sends reminders or requests a copy immediat
 
 The opt-in batch saves retry timing in PostgreSQL. Scanner unavailability stops the batch without spending attempts. If a missing or changed original returns after three attempts, it gets one additional scan of the matching bytes. Infected and unsupported verdicts are final for the recorded bytes. A confirmed loss preserves those verdicts and still permits a copy request. Other confirmed originals that return before a copy is requested remain eligible for scanning. A scanner timeout stops its process group, first with SIGTERM and then SIGKILL after a short grace period. The timeout result is recorded after the hard kill is confirmed. #643 owns scanner selection and qualification. A later infected result for a revision already cleared is outside this transition. No owning issue for that lifecycle was identified.
 
+For a WhatsApp registration, the replacement reminder tells the applicant to send `RESUME` with the programme key in the original chat. A fresh signed handoff gives short-lived access to the same correction after the original grants expire. Revoking an original grant stops this access, and a final application decision still ends the correction. An uploaded copy that expires before resubmission reopens the same correction. Staff confirmation requires clearance for every included file. The applicant chooses whether to omit a blocked optional file.
+
 ## Build and acceptance
 
 1. Inventory review checks every row above against actual callers, including raw storage reads. Keep shared entry and durable queue ownership.
