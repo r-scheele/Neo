@@ -111,6 +111,12 @@ function acceptsGzip(header?: string): boolean {
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const MAX_PROVIDER_CALLBACK_BYTES = 512 * 1024;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
+const CREATOR_AUTH_RATE_LIMIT = { ...AUTH_RATE_LIMIT, name: "creator-auth" };
+const ORDER_AUTH_RATE_LIMIT = { ...AUTH_RATE_LIMIT, name: "order-auth" };
+const SELLER_WRITE_RATE_LIMIT = { max: 60, name: "seller-web", windowMs: 60_000 };
+const HOMES_READ_RATE_LIMIT = { max: 120, name: "homes-api-read", windowMs: 60_000 };
+const HOMES_WRITE_RATE_LIMIT = { max: 60, name: "homes-api-write", windowMs: 60_000 };
+const UNRESOLVED_CLAIM_LIMIT = 600;
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
 const NEO_UPLOAD_RATE_LIMIT = { max: 45, name: "neo-document-upload", windowMs: 60_000 };
 const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", windowMs: 60_000 };
@@ -297,6 +303,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     uploadStorage,
     whatsappProvider: homesWhatsAppProvider,
     whatsappRoute: homesRoute,
+    async participantRetryAfter(participantId, method) {
+      const rule = method === "GET" || method === "HEAD" ? HOMES_READ_RATE_LIMIT : HOMES_WRITE_RATE_LIMIT;
+      const actorHash = rateLimitDigest(neoRateLimitSecret, rule.name, "actor", participantId);
+      const decision = await consumeRateLimit(db, `${rule.name}:${actorHash}`, rule, rateLimitNow());
+      if (decision.allowed) return undefined;
+      observability.log({ event: "rate_limit.blocked", level: "warn", bucket_namespace: rule.name,
+        actor_hash: actorHash, retry_after_sec: decision.retryAfterSeconds });
+      return decision.retryAfterSeconds;
+    },
     featureHandlers: [
       homesMobileDistanceRewardHandler({ sandboxPaymentProvider: (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_PAYMENT_PROVIDER === false && env.PAYSTACK_SECRET_KEY?.startsWith("sk_test_")
         ? createHomesRewardSandboxPaymentProvider({ secretKey: env.PAYSTACK_SECRET_KEY }) : undefined }),
@@ -513,9 +528,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const neoRequest = neoOperation && neoCoreTelemetry.request(neoOperation, startedAt);
     const requestId = neoRequest?.requestId
       ?? requestCorrelationId(verification || malformedPath ? undefined : headerValue(request.headers[REQUEST_ID_HEADER]));
+    const webLimitPath = webRateLimitPath(request.method, url.pathname);
     const logPath = malformedPath ? "/invalid-path" : verification
       ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
-      : url.pathname;
+      : webLimitPath ?? url.pathname;
     const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
     const resolveNeoSession: NeoProgrammeSessionResolver = (seller) => {
       const session = neoSessions.get(seller) ?? resolveNeoProgrammeSession(db, seller, cookie, env.AUTH_SESSION_SECRET);
@@ -584,6 +600,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const rateLimit = await checkRateLimit(db, request, url, neoOperation, {
         secret: neoRateLimitSecret,
         address: neoOperation && legacyProxyHops > 0 ? addressBucket(legacyProxyClientIp(request, legacyProxyHops)) : clientBucket,
+        unresolvedProxyBucket: isRemoteDeployedEnv(env) && (clientIp === peer || !env.TRUSTED_PROXY_CIDRS)
+          ? addressBucket(peer) : undefined,
+        webLimitPath,
         resolveSession: resolveNeoSession, now: rateLimitNow,
       }).catch((error: unknown) => {
         neoRequest?.recordFailure(error);
@@ -1210,16 +1229,31 @@ async function checkRateLimit(
   request: IncomingMessage,
   url: URL,
   neoOperation: NeoCoreHttpOperation | undefined,
-  neo: { secret: string | Buffer; address: string; resolveSession: NeoProgrammeSessionResolver; now: () => Date },
+  neo: {
+    secret: string | Buffer; address: string; unresolvedProxyBucket?: string; webLimitPath?: string;
+    resolveSession: NeoProgrammeSessionResolver; now: () => Date;
+  },
 ): Promise<{ retryAfterSeconds: number; rule: string; actorHash: string } | undefined> {
-  const rule = rateLimitRule(request.method, url.pathname, neoOperation);
+  const rule = rateLimitRule(request.method, neo.webLimitPath ?? url.pathname, neoOperation);
 
   if (!rule) {
     return undefined;
   }
 
   let identity = ["address", neo.address];
-  let path = url.pathname;
+  let path = neo.webLimitPath ?? url.pathname;
+  let method = request.method ?? "UNKNOWN";
+  let max = rule.max;
+  if ((rule === CREATOR_AUTH_RATE_LIMIT || rule === ORDER_AUTH_RATE_LIMIT) && neo.unresolvedProxyBucket) {
+    identity = ["address", neo.unresolvedProxyBucket];
+    max = UNRESOLVED_CLAIM_LIMIT;
+  }
+  if (rule === SELLER_WRITE_RATE_LIMIT) {
+    const session = await neo.resolveSession(true);
+    if (!session) return undefined;
+    identity = ["actor", session.actorUserId];
+    method = "write";
+  }
   if (neoOperation) {
     let session;
     if (rule === NEO_REVIEW_RATE_LIMIT || (rule === NEO_DOWNLOAD_RATE_LIMIT && request.headers.authorization === undefined)) {
@@ -1232,8 +1266,8 @@ async function checkRateLimit(
     path = "/neo-core";
   }
   const actorHash = rateLimitDigest(neo.secret, neoOperation ? "neo-core-rate-limit-v2" : rule.name, ...identity);
-  const key = `${rule.name}:${actorHash}:${request.method ?? "UNKNOWN"}:${path}`;
-  const decision = await consumeRateLimit(db, key, rule, neo.now());
+  const key = `${rule.name}:${actorHash}:${method}:${path}`;
+  const decision = await consumeRateLimit(db, key, { ...rule, max }, neo.now());
   return decision.allowed ? undefined : { retryAfterSeconds: decision.retryAfterSeconds, rule: rule.name, actorHash };
 }
 
@@ -1270,6 +1304,28 @@ function neoCoreHttpOperation(method: string | undefined, pathname: string): Neo
   return undefined;
 }
 
+/** Match the same decoded path components as the web dispatcher. */
+function webRateLimitPath(method: string | undefined, pathname: string): string | undefined {
+  let parts: string[];
+  try {
+    parts = pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return undefined;
+  }
+  const [root, leaf, action] = parts;
+  if (parts.length === 2 && (root === "creator" || root === "seller" || root === "admin")
+    && ((method === "POST" && leaf === "claim") || (method === "GET" && leaf === "verify"))) {
+    return `/${root}/${leaf}`;
+  }
+  if (root === "orders") {
+    // The current claim form posts to /orders/:ref itself.
+    if (method === "POST" && parts.length === 2) return "/orders/:ref/claim";
+    if (method === "GET" && parts.length === 3 && action === "verify") return "/orders/:ref/verify";
+  }
+  if (root === "seller" && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") return "/seller";
+  return undefined;
+}
+
 function rateLimitRule(method: string | undefined, pathname: string, neoOperation?: NeoCoreHttpOperation): RateLimitRule | undefined {
   if (neoOperation === "document_upload") return NEO_UPLOAD_RATE_LIMIT;
   if (neoOperation === "document_download") return NEO_DOWNLOAD_RATE_LIMIT;
@@ -1280,6 +1336,10 @@ function rateLimitRule(method: string | undefined, pathname: string, neoOperatio
   if ((method === "POST" && (pathname === "/seller/claim" || pathname === "/admin/claim")) || (method === "GET" && (pathname === "/seller/verify" || pathname === "/admin/verify"))) {
     return AUTH_RATE_LIMIT;
   }
+
+  if ((pathname === "/creator/claim" && method === "POST") || (pathname === "/creator/verify" && method === "GET")) return CREATOR_AUTH_RATE_LIMIT;
+  if ((pathname === "/orders/:ref/claim" && method === "POST") || (pathname === "/orders/:ref/verify" && method === "GET")) return ORDER_AUTH_RATE_LIMIT;
+  if (pathname === "/seller" && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") return SELLER_WRITE_RATE_LIMIT;
 
   // Signed POST callbacks must reach durable receipt and return their signature/payload result;
   // the GET verification surface remains rate-limited against unauthenticated probing.
