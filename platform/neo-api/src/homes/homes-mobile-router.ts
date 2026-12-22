@@ -144,23 +144,11 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
     }
     let session: HomesMobileSession | undefined;
     let staffAuthorizationId: string | undefined;
-    let checkedActorLimit: Promise<void> | undefined;
-    const checkActorLimit = (current: HomesMobileSession) => checkedActorLimit ??= (async () => {
-      let retryAfter: number | undefined;
-      try {
-        retryAfter = await input.participantRetryAfter?.(current.participantId, method);
-      } catch {
-        res.setHeader("Retry-After", "1");
-        throw new HomesMobileRequestError(503, "limit_unavailable", "Request limit could not be checked. Please retry.");
-      }
-      if (retryAfter !== undefined) {
-        res.setHeader("Retry-After", String(retryAfter));
-        throw new HomesMobileRequestError(429, "rate_limited", "Too many requests. Please retry shortly.");
-      }
-    })();
+    let ordinarySession: ReturnType<typeof resolveHomesMobileSession> | undefined;
+    const resolveSession = () => ordinarySession ??= resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
     const requireSession = async (): Promise<HomesMobileSession> => {
       if (!session) {
-        const ordinary = await resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
+        const ordinary = await resolveSession();
         // Staff scope comes only from a verified explicit staff proof bound to this session.
         const credential = ordinary ? homesStaffProofFromRequest(req) : undefined;
         const staff = ordinary && credential ? await verifyHomesStaffAuthorization(db, { credential, session: ordinary }) : undefined;
@@ -169,7 +157,6 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       }
       if (!session) throw new HomesMobileRequestError(401, "unauthenticated", "Sign in with your WhatsApp number to continue.");
       await requireHomesAdmission(db, env, session.canonicalPhone);
-      await checkActorLimit(session);
       return session;
     };
     const requireStaffSession = async (): Promise<HomesMobileSession & { userId: string; staffRole: HomesStaffRole; staffAuthorizationId: string }> => {
@@ -192,14 +179,30 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         await handleVerify(ctx, input, res);
         return true;
       }
-      if (method === "GET" && (pathname === "/api/homes/auth/session" || pathname === "/api/auth/session")) {
-        await handleSession(ctx);
+      if (method === "POST" && (pathname === "/api/homes/auth/sign-out" || pathname === "/api/auth/sign-out")) {
+        await handleSignOut(ctx, res, await resolveSession());
         return true;
       }
-      if (method === "POST" && (pathname === "/api/homes/auth/sign-out" || pathname === "/api/auth/sign-out")) {
-        const current = await resolveHomesMobileSession(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, token });
-        if (current) await checkActorLimit(current);
-        await handleSignOut(ctx, res, current);
+      if (token && !signedCallback && input.participantRetryAfter) {
+        const current = await resolveSession();
+        if (current) {
+          let retryAfter: number | undefined;
+          try {
+            retryAfter = await input.participantRetryAfter(current.participantId, method);
+          } catch {
+            res.setHeader("Retry-After", "1");
+            sendJson(503, { ok: false, error: "limit_unavailable", message: "Request limit could not be checked. Please retry." });
+            return true;
+          }
+          if (retryAfter !== undefined) {
+            res.setHeader("Retry-After", String(retryAfter));
+            sendJson(429, { ok: false, error: "rate_limited", message: "Too many requests. Please retry shortly." });
+            return true;
+          }
+        }
+      }
+      if (method === "GET" && (pathname === "/api/homes/auth/session" || pathname === "/api/auth/session")) {
+        await handleSession(ctx);
         return true;
       }
       if (method === "POST" && pathname === "/api/homes/staff/handoff") {

@@ -8,7 +8,7 @@ import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallen
 import { createAppServer } from "../src/entry/dev-server";
 import { createHomesMobileAuthChallenge, verifyHomesMobileChallengeAndCreateSession } from "../src/homes/homes-mobile-auth";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { claimNextInboxEvent, failInboxEvent, getInboxEvent, TransientProviderError } from "../src/shared/durable-queue";
+import { claimNextInboxEvent, completeInboxEvent, failInboxEvent, getInboxEvent, TransientProviderError } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { CHANNEL_ROUTE_SCHEMA_VERSION, createChannelRouteDirectory } from "../src/shared/platform/channel-routing";
@@ -120,7 +120,15 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
     const second = await mobileSession("+2348000000072");
     const mobileHeaders = (token: string) => ({ authorization: `Bearer ${token}`, "x-participant-id": second.session.participantId,
       "x-forwarded-for": "192.0.2.180", "content-type": "application/json" });
-    const read = (token: string) => app.send("/api/homes/me", { headers: mobileHeaders(token) });
+    const read = (token: string, path = "/api/homes/me") => app.send(path, { headers: mobileHeaders(token) });
+    const homesPaths = [
+      "/api/homes/listings", "/api/homes/listings/browse",
+      "/api/homes/searches", "/api/homes/search-agent",
+      "/api/homes/connections/session", "/api/homes/interests", "/api/homes/introductions",
+      "/api/homes/notifications", "/api/homes/privacy", "/api/homes/staff-operations",
+      "/api/homes/me", "/api/homes/auth/session", "/api/homes/areas",
+      "/api/homes/rental-costs", "/api/homes/inspection-trust/requests", "/api/homes/workplace",
+    ];
     const write = (token: string) => app.send("/api/homes/me/profile", { method: "PATCH", headers: mobileHeaders(token), body: "{}" });
     assert.equal((await read(first.token)).status, 200);
     assert.equal((await read("synthetic-unverified")).status, 401);
@@ -131,6 +139,11 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
     const blockedRead = await read(first.token);
     assert.equal(blockedRead.status, 429);
     assert.equal(blockedRead.retryAfter, "60");
+    for (const path of homesPaths) {
+      const refused = await read(first.token, path);
+      assert.equal(refused.status, 429, path);
+      assert.equal(refused.retryAfter, "60", path);
+    }
     assert.equal((await read(second.token)).status, 200);
 
     assert.notEqual((await write(first.token)).status, 429);
@@ -148,6 +161,7 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
     await cap("seller-web", 60);
     assert.equal((await form(owner, "/%73eller/catalogue")).retryAfter, "60");
     assert.equal((await form(other)).status, 403);
+    assert.ok(app.logs.some((row) => row.event === "http.request" && row.path === "/seller/catalogue" && row.status === 429));
     assert.equal((await form("synthetic_fake_seller=ab")).status, 403);
 
     const auth = await app.send("/api/homes/auth/challenge", {
@@ -155,8 +169,19 @@ test("Homes and seller limits use verified actors and send Retry-After", async (
     });
     assert.equal(auth.status, 429);
     assert.ok(Number(auth.retryAfter) > 1 && Number(auth.retryAfter) <= 60);
+    const signOut = (token: string) => app.send("/api/homes/auth/sign-out", { method: "POST", headers: mobileHeaders(token) });
+    assert.equal((await signOut(first.token)).status, 200, "sign-out remains available over the limit");
+    const expired = await mobileSession("+2348000000085");
+    await db.execute("UPDATE homes_mobile_sessions SET expires_at=$1 WHERE id=$2", [fixedTime.toISOString(), expired.session.sessionId]);
     await db.execute("ALTER TABLE rate_limit_buckets RENAME TO synthetic_unavailable_rate_limits");
-    assert.equal((await read(second.token)).status, 503);
+    for (const path of homesPaths) {
+      assert.equal((await read(second.token, path)).status, 503, path);
+    }
+    for (const path of ["/api/homes/me", "/api/homes/searches", "/api/homes/notifications", "/api/homes/staff-operations"]) {
+      assert.equal((await app.send(path)).status, 401, path);
+      assert.equal((await read(expired.token, path)).status, 401, path);
+    }
+    assert.equal((await signOut(second.token)).status, 200, "sign-out remains available when the counter is down");
     assert.equal((await form(other)).status, 503);
   } finally {
     await app.close();
@@ -181,31 +206,69 @@ test("paid-work guard isolates verified participants and queues one notice acros
   const phone = "+2348000000075";
   const other = "+2348000000076";
   try {
-    async function receipt(fromPhoneNumber: string, messageType: "text" | "audio", routed = true) {
-      const eventId = `synthetic-message-${fromPhoneNumber === phone ? "first" : "second"}-${messageType}-${routed}`;
+    let receiptSequence = 0;
+    async function receipt(fromPhoneNumber: string, messageType: "text" | "audio", routed = true, now = fixedTime) {
+      const eventId = `synthetic-message-${++receiptSequence}`;
       const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber, messageType,
         body: "Synthetic message", channelAddress: { businessAccountId: "synthetic-account",
           phoneNumberId: messageType === "audio" ? "synthetic-speech-address" : "synthetic-address" } });
       const received = await receiveWhatsAppCallback(db, { rawBody, signature: createMockWhatsAppSignature(rawBody),
-        provider: mockWhatsAppProvider, channelRoutes: routed ? routes : undefined, environment: "test", now: fixedTime.toISOString() });
+        provider: mockWhatsAppProvider, channelRoutes: routed ? routes : undefined, environment: "test", now: now.toISOString() });
       assert.equal(await allowWhatsAppPaidWork(db, { inboxEventId: received.event.id, kind: "ai", secret, now: fixedTime }), false);
-      assert.equal((await claimNextInboxEvent(db, "synthetic-worker", { now: fixedTime.toISOString() }))?.id, received.event.id);
+      assert.equal((await claimNextInboxEvent(db, "synthetic-worker", { now: now.toISOString() }))?.id, received.event.id);
       return received.event.id;
     }
-    const aText = await receipt(phone, "text");
-    const bText = await receipt(other, "text");
-    const unrouted = await receipt(other, "audio", false);
-    const aAudio = await receipt(phone, "audio");
     const run = (inboxEventId: string, kind: "ai" | "speech" = "ai", now = fixedTime) =>
       allowWhatsAppPaidWork(db, { inboxEventId, kind, secret, now });
+    const complete = (id: string) => completeInboxEvent(db, id, undefined, fixedTime.toISOString());
+    async function retry(id: string, when: Date) {
+      const settled = await failInboxEvent(db, await getInboxEvent(db, id), new TransientProviderError("Synthetic retry"), when.toISOString());
+      const afterBackoff = new Date(Date.parse(settled.nextAttemptAt) + 1);
+      assert.equal((await claimNextInboxEvent(db, "replacement-worker", { now: afterBackoff.toISOString() }))?.id, id);
+      return afterBackoff;
+    }
+    const aText = await receipt(phone, "text");
+    const unrouted = await receipt(other, "audio", false);
     assert.equal(await run(unrouted, "speech"), false);
+    await complete(unrouted);
     assert.equal(await run(aText, "speech"), false);
+    assert.ok((await Promise.all(Array.from({ length: 15 }, () => run(aText)))).every(Boolean));
+    // Leave the first worker's claim unfinished and reclaim it after lease expiry.
+    const retryTime = new Date(fixedTime.getTime() + 30_001);
+    assert.equal((await claimNextInboxEvent(db, "replacement-after-crash", { now: retryTime.toISOString() }))?.id, aText);
+    assert.equal(await run(aText, "ai", retryTime), true);
+    assert.equal((await db.queryOne("SELECT request_count FROM rate_limit_buckets WHERE bucket_key LIKE 'whatsapp-ai:%'"))?.request_count, 1);
+    await complete(aText);
 
-    const ai = await Promise.all(Array.from({ length: 15 }, () => run(aText)));
-    assert.equal(ai.filter(Boolean).length, 10);
-    assert.equal(await run(bText), true);
-    const speech = await Promise.all(Array.from({ length: 8 }, () => run(aAudio, "speech")));
-    assert.equal(speech.filter(Boolean).length, 5);
+    for (let index = 0; index < 9; index++) {
+      const id = await receipt(phone, "text", true, retryTime);
+      assert.equal(await run(id, "ai", retryTime), true);
+      await complete(id);
+    }
+    const denied = await receipt(phone, "text", true, retryTime);
+    await db.execute(`CREATE FUNCTION reject_test_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic outbox failure'; END; $$;
+      CREATE TRIGGER reject_test_notice BEFORE INSERT ON outbox_commands
+      FOR EACH ROW EXECUTE FUNCTION reject_test_notice();`);
+    await assert.rejects(run(denied, "ai", retryTime), /synthetic outbox failure/);
+    assert.equal((await db.queryOne("SELECT paid_ai_allowed FROM inbox_events WHERE id=$1", [denied]))?.paid_ai_allowed, null);
+    assert.equal((await db.queryOne("SELECT request_count FROM rate_limit_buckets WHERE bucket_key LIKE 'whatsapp-ai:%'"))?.request_count, 10);
+    await db.execute("DROP TRIGGER reject_test_notice ON outbox_commands");
+    assert.ok((await Promise.all(Array.from({ length: 5 }, () => run(denied, "ai", retryTime)))).every((allowed) => !allowed));
+
+    for (let index = 0; index < 6; index++) {
+      const id = await receipt(phone, "audio", true, retryTime);
+      assert.equal(await run(id, "speech", retryTime), index < 5);
+      await complete(id);
+    }
+    const bText = await receipt(other, "text", true, retryTime);
+    assert.equal(await run(bText, "ai", retryTime), true);
+    await complete(bText);
+    const nextWindow = new Date(retryTime.getTime() + 60_000);
+    const retryAfterWindow = await retry(denied, nextWindow);
+    assert.equal(await run(denied, "ai", retryAfterWindow), false);
+    await complete(denied);
+
     const notices = await db.query<{ canonical_payload_json: string; idempotency_key: string }>("SELECT canonical_payload_json, idempotency_key FROM outbox_commands");
     assert.equal(notices.length, 1);
     assert.equal(JSON.parse(notices[0]!.canonical_payload_json).message.toPhoneNumber, phone);
@@ -214,17 +277,16 @@ test("paid-work guard isolates verified participants and queues one notice acros
     const keys = await db.query<{ bucket_key: string }>("SELECT bucket_key FROM rate_limit_buckets");
     assert.ok(keys.every(({ bucket_key }) => /^whatsapp-(?:ai|speech|paid-notice):[a-f0-9]{64}$/.test(bucket_key)));
 
-    const nextWindow = new Date(fixedTime.getTime() + 60_000);
-    assert.equal(await run(aText, "ai", nextWindow), true);
-    await sweepExpiredRateLimits(db, nextWindow);
-    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 1);
+    await sweepExpiredRateLimits(db, retryAfterWindow);
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM rate_limit_buckets"))?.count, 0);
+    const newEvent = await receipt(phone, "text", true, retryAfterWindow);
     await db.execute("ALTER TABLE rate_limit_buckets RENAME TO synthetic_unavailable_rate_limits");
-    const failure = await run(bText, "ai", nextWindow).then(
+    const failure = await run(newEvent, "ai", retryAfterWindow).then(
       () => assert.fail("paid work must stop when the rate-limit table is unavailable"),
       (error: unknown) => error,
     );
     assert.ok(failure instanceof TransientProviderError);
-    const retried = await failInboxEvent(db, await getInboxEvent(db, bText), failure, nextWindow.toISOString());
+    const retried = await failInboxEvent(db, await getInboxEvent(db, newEvent), failure, retryAfterWindow.toISOString());
     assert.equal(retried.status, "retry");
   } finally {
     await db.close();

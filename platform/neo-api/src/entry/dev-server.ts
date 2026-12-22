@@ -531,7 +531,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     const webLimitPath = webRateLimitPath(request.method, url.pathname);
     const logPath = malformedPath ? "/invalid-path" : verification
       ? `/${verification[1]}/programmes/:instanceId/applications/:submissionId/verification${verification[4] ? "/:requestId" : ""}`
-      : webLimitPath ?? url.pathname;
+      : webLimitPath === "/seller" ? sellerWriteLogPath(url.pathname) : webLimitPath ?? url.pathname;
     const neoSessions = new Map<boolean, ReturnType<NeoProgrammeSessionResolver>>();
     const resolveNeoSession: NeoProgrammeSessionResolver = (seller) => {
       const session = neoSessions.get(seller) ?? resolveNeoProgrammeSession(db, seller, cookie, env.AUTH_SESSION_SECRET);
@@ -1325,6 +1325,12 @@ function webRateLimitPath(method: string | undefined, pathname: string): string 
   }
   if (root === "seller" && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") return "/seller";
   return undefined;
+}
+
+function sellerWriteLogPath(pathname: string): string {
+  const page = pathname.split("/").filter(Boolean)[1];
+  const pages = ["catalogue", "orders", "customers", "handoff", "payouts", "payout-verification", "payout-account"];
+  return page && pages.includes(page) ? `/seller/${page}` : "/seller";
 }
 
 function rateLimitRule(method: string | undefined, pathname: string, neoOperation?: NeoCoreHttpOperation): RateLimitRule | undefined {
