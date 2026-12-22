@@ -20,6 +20,7 @@ import {
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
 import type { WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import { homesContactVisible, readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
 
 export type HomesMatch = {
   id: string; tenantId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number;
@@ -656,7 +657,7 @@ if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(prev
 const delivery = await send(preview.message);
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }
-export type HomesIntroductionContacts = { toPhoneNumber: string; otherPhoneNumber: string };
+export type HomesIntroductionContacts = { toPhoneNumber: string; otherPhoneNumber: string | null };
 export async function dispatchHomesIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, send: (contacts: HomesIntroductionContacts) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
 const suppressed = { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
 // Erasure revokes disclosure and erases the participant under row locks; sharing those rows for
@@ -677,8 +678,10 @@ const other = people.find((person) => person.id === otherId);
 if (!recipient || !other || recipient.erased_at !== null || other.erased_at !== null
   || recipient.canonical_phone.startsWith("deleted:") || other.canonical_phone.startsWith("deleted:")
   || (command.payload.toPhoneNumber !== undefined && command.payload.toPhoneNumber !== recipient.canonical_phone)) return suppressed;
-const delivery = await send({ toPhoneNumber: recipient.canonical_phone, otherPhoneNumber: other.canonical_phone });
-return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+const settings = await readHomesPrivacySettings(db, { tenantId: command.tenantId, participantId: other.id });
+const visible = homesContactVisible({ introduced: true, contactVisibleAfterIntroduction: settings.contactVisibleAfterIntroduction });
+const delivery = await send({ toPhoneNumber: recipient.canonical_phone, otherPhoneNumber: visible ? other.canonical_phone : null });
+return { providerReference: delivery.providerMessageId, ...(visible ? { response: delivery.rawPayload } : {}) };
 });
 }
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
