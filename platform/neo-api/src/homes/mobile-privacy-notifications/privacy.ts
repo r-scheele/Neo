@@ -56,18 +56,25 @@ export async function updateHomesPrivacySettings(
     now?: string;
   },
 ): Promise<HomesPrivacySettings> {
-  const now = input.now ?? new Date().toISOString();
-  const current = await readHomesPrivacySettings(db, input);
-  const exactLocationVisible = input.exactLocationVisible ?? current.exactLocationVisible;
-  const contactVisibleAfterIntroduction = input.contactVisibleAfterIntroduction ?? current.contactVisibleAfterIntroduction;
-  await db.execute(
-    `INSERT INTO homes_mobile_privacy_settings (tenant_id, participant_id, exact_location_visible, contact_visible_after_introduction, updated_at)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (tenant_id, participant_id) DO UPDATE SET exact_location_visible = EXCLUDED.exact_location_visible,
-       contact_visible_after_introduction = EXCLUDED.contact_visible_after_introduction, updated_at = EXCLUDED.updated_at`,
-    [input.tenantId, input.participantId, exactLocationVisible, contactVisibleAfterIntroduction, now],
-  );
-  return { exactLocationVisible, contactVisibleAfterIntroduction, updatedAt: now };
+  return await db.transaction(async (transaction) => {
+    const participant = await transaction.queryOne(
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+      [input.tenantId, input.participantId],
+    );
+    if (!participant) throw new Error("Homes participant is unavailable.");
+    const now = input.now ?? new Date().toISOString();
+    const current = await readHomesPrivacySettings(transaction, input);
+    const exactLocationVisible = input.exactLocationVisible ?? current.exactLocationVisible;
+    const contactVisibleAfterIntroduction = input.contactVisibleAfterIntroduction ?? current.contactVisibleAfterIntroduction;
+    await transaction.execute(
+      `INSERT INTO homes_mobile_privacy_settings (tenant_id, participant_id, exact_location_visible, contact_visible_after_introduction, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (tenant_id, participant_id) DO UPDATE SET exact_location_visible = EXCLUDED.exact_location_visible,
+         contact_visible_after_introduction = EXCLUDED.contact_visible_after_introduction, updated_at = EXCLUDED.updated_at`,
+      [input.tenantId, input.participantId, exactLocationVisible, contactVisibleAfterIntroduction, now],
+    );
+    return { exactLocationVisible, contactVisibleAfterIntroduction, updatedAt: now };
+  });
 }
 
 /**

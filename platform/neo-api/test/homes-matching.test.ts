@@ -5,9 +5,9 @@ import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
-import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
+import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, queueHomesIntroductionNotifications, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
@@ -24,6 +24,8 @@ import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-
 import { findHomesRequestedListings } from "../src/homes/homes-matching";
 import { updateHomesNotificationPreference } from "../src/homes/mobile-privacy-notifications/notifications";
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
+import { updateHomesPrivacySettings } from "../src/homes/mobile-privacy-notifications/privacy";
+import { readHomesConnectionContact } from "../src/homes/mobile-connections/projections";
 
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createUser } from "../src/commerce/commerce";
@@ -649,6 +651,111 @@ test("MV-07 an ambiguous Homes alert stays pending while its exact command enter
     assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts"))?.status, "pending");
   } finally { await db.close(); }
 });
+
+for (const change of ["before queueing", "during the first send"] as const) {
+  test(`WhatsApp introduction respects contact privacy changed ${change}`, async (context) => {
+    context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T14:10:00Z") });
+    const db = openTestDatabase();
+    const tenantId = "neo-homes";
+    const routeId = "homes-primary";
+    const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" };
+    const listerPhone = "+2348000000081"; // Synthetic fixture numbers.
+    const seekerPhone = "+2348000000082";
+    try {
+      await runMigrations(db);
+      const listing = await seedListing(db, listerPhone, "Gwarinpa, Abuja", 9.0765, 7.3986);
+      const search = await seedSearch(db, seekerPhone, "Gwarinpa, Abuja", 4_000_000_00, true);
+      const { eligible: [match] } = await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, routeId, channelAddress, sourceEventId: "privacy-match", traceId: "privacy-match" });
+      assert.ok(match);
+      const seeker = { tenantId, participantId: search.participantId, conversationIdentity: `${routeId}:${seekerPhone}`, displayName: null };
+      const lister = { ...seeker, participantId: match.listerParticipantId, conversationIdentity: `${routeId}:${listerPhone}` };
+      const interest = await stageHomesInterest(db, { ...seeker, matchId: match.id, seekerParticipantId: seeker.participantId, actorId: seekerPhone, sourceEventId: "privacy-interest", traceId: "privacy-interest", expiresAt: "2026-08-03T14:30:00Z" });
+      await confirmHomesInterest(db, { ...seeker, interestId: interest.interestId, seekerParticipantId: seeker.participantId, actorId: seekerPhone, token: interest.token, confirmationEventId: "privacy-interest-confirm", traceId: "privacy-interest-confirm" });
+      const consentInput = { ...lister, matchId: match.id, interestId: interest.interestId, listerParticipantId: lister.participantId, actorId: listerPhone };
+      const consent = await stageHomesListerConsent(db, { ...consentInput, expiresAt: "2026-08-03T14:30:00Z" });
+      const { introductionId } = await confirmHomesListerConsent(db, { ...consentInput, token: consent.token, confirmationEventId: "privacy-consent-confirm", traceId: "privacy-consent-confirm" });
+      const hide = (tx: AppDatabase) => updateHomesPrivacySettings(tx, { ...lister, contactVisibleAfterIntroduction: false });
+      if (change === "before queueing") await hide(db);
+      const [toSeeker, toLister] = await queueHomesIntroductionNotifications(db, { tenantId, introductionId, routeId, channelAddress, traceId: "privacy-intro" });
+      assert.ok(toSeeker && toLister);
+      const command = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, toSeeker);
+      assert.equal(command.payload.kind, "introduction");
+      assert.equal(command.payload.otherPhoneNumber, listerPhone, "the command uses the previous release's format");
+
+      if (change === "during the first send") {
+        assert.equal((await readHomesConnectionContact(db, seeker, lister.participantId)).canonicalPhone, listerPhone);
+        let entered!: (message: WhatsAppOutboundMessage) => void;
+        let release!: () => void;
+        const started = new Promise<WhatsAppOutboundMessage>(resolve => { entered = resolve; });
+        const released = new Promise<void>(resolve => { release = resolve; });
+        const inFlight = deliverHomesDomainNotification(db, command, {
+          ...mockWhatsAppProvider,
+          async sendMessage(message) {
+            entered(message);
+            await released;
+            return { providerMessageId: "synthetic-first-attempt" };
+          },
+        });
+        let writing: Promise<unknown> | undefined;
+        try {
+          const message = await Promise.race([started, inFlight.then(() => assert.fail("send never started"))]);
+          assert.ok(message.body?.includes(listerPhone), "the missing settings row defaults to visible");
+          let writerStarted!: (pid: number) => void;
+          const writer = new Promise<number>(resolve => { writerStarted = resolve; });
+          let written = false;
+          writing = db.transaction(async tx => {
+            writerStarted((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
+            await hide(tx);
+          }).then(() => { written = true; });
+          const pid = await Promise.race([writer, writing.then(() => assert.fail("settings write never started"))]);
+          let blocked = false;
+          const deadline = performance.now() + 5000;
+          while (!written && performance.now() < deadline) {
+            blocked = (await db.queryOne<{ blocked: boolean }>("SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked", [pid]))!.blocked;
+            if (blocked) break;
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          assert.equal(blocked, true, "the first settings write must wait for the send");
+        } finally {
+          release();
+          await Promise.all([inFlight, writing]);
+        }
+        // Model the unsettled claim left by a worker crash after that first send.
+        await db.execute("UPDATE outbox_commands SET status='processing', attempts=1, lease_owner='first-worker', lease_expires_at=$1 WHERE id=$2", ["2026-08-03T14:10:30.000Z", toSeeker]);
+        context.mock.timers.setTime(Date.parse("2026-08-03T14:11:00Z"));
+      }
+
+      assert.equal((await readHomesConnectionContact(db, seeker, lister.participantId)).canonicalPhone, null);
+      assert.equal((await readHomesConnectionContact(db, lister, seeker.participantId)).canonicalPhone, seekerPhone);
+      const sent: WhatsAppOutboundMessage[] = [];
+      const provider: WhatsAppProvider = {
+        ...mockWhatsAppProvider,
+        sendMessage(message) {
+          sent.push(message);
+          return { providerMessageId: `synthetic-intro-${sent.length}`, rawPayload: message.toPhoneNumber === seekerPhone ? { echo: listerPhone } : { accepted: true } };
+        },
+      };
+      for (let index = 0; index < 3; index++) {
+        await runDurableWorkerOnce(db, {
+          inbox: async () => undefined,
+          outbox: async queued => queued.id === toSeeker || queued.id === toLister
+            ? await deliverHomesDomainNotification(db, queued as OutboxCommand<HomesDomainNotificationCommandPayload>, provider)
+            : { providerReference: "synthetic-match-alert" },
+        }, { workerId: "privacy-intro-worker" });
+      }
+      assert.equal(sent.length, 2);
+      const hidden = sent.find(message => message.toPhoneNumber === seekerPhone);
+      assert.equal(hidden?.body, "Your Neo Homes introduction is complete. The other person has chosen to keep their WhatsApp number private.");
+      assert.ok(!JSON.stringify(hidden).includes(listerPhone));
+      assert.ok(sent.find(message => message.toPhoneNumber === listerPhone)?.body?.includes(seekerPhone));
+      const settled = await db.queryOne<{ status: string; attempts: number; response_json: string | null }>("SELECT status, attempts, response_json FROM outbox_commands WHERE id=$1", [toSeeker]);
+      assert.deepEqual(settled, { status: "completed", attempts: change === "before queueing" ? 1 : 2, response_json: null });
+      const lifecycle = await db.query("SELECT metadata_json FROM platform_lifecycle_events WHERE source_type='outbox_command' AND source_id=$1", [toSeeker]);
+      assert.ok(lifecycle.length > 0);
+      assert.ok(!JSON.stringify(lifecycle).includes(listerPhone));
+    } finally { await db.close(); }
+  });
+}
 
 test("MV-05 the interest and mutual-consent introduction loop completes through Homes WhatsApp actions", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
