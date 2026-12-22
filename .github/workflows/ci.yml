@@ -62,7 +62,69 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    # The serial suite already takes about 88 minutes; leave headroom so it finishes instead of being cancelled.
+    # Leave headroom while calibrating the PostgreSQL worker count.
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:17-alpine
+        env:
+          POSTGRES_USER: neo
+          POSTGRES_PASSWORD: neo
+          POSTGRES_DB: neo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U neo -d neo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: test
+      APP_URL: http://localhost:3000
+      POSTGRES_DATABASE_URL: postgresql://neo:neo@127.0.0.1:5432/neo_test
+      MOCK_WHATSAPP_PROVIDER: "true"
+      MOCK_PAYMENT_PROVIDER: "true"
+      MOCK_LOGISTICS_PROVIDER: "true"
+      MOCK_AI_PROVIDER: "true"
+      MOCK_IDENTITY_PROVIDER: "true"
+      MOCK_UPLOAD_PROVIDER: "true"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: platform/neo-api/package-lock.json
+      - name: Install media tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install dependencies
+        run: npm ci
+      - name: Validate canonical WhatsApp Flow assets
+        run: npm run test:flows:local
+      - name: Run migrations and the full test suite
+        env:
+          NEO_TEST_POSTGRES_WORKERS: "4"
+        run: npm run db:migrate:postgres && npm run test:postgres:sharded
+      - name: Run Neo Core acceptance evaluation
+        id: neo-core-eval
+        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
+        env:
+          NEO_TEST_POSTGRES_URL: ${{ env.POSTGRES_DATABASE_URL }}
+        run: npm run ai:eval:neo-core
+      - name: Upload Neo Core evaluation report
+        if: ${{ !cancelled() && (steps.neo-core-eval.outcome == 'success' || steps.neo-core-eval.outcome == 'failure') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: neo-core-eval-v1
+          path: platform/neo-api/artifacts/neo-core-eval-v1.json
+          if-no-files-found: error
+
+  serial-baseline:
+    name: Serial baseline (temporary)
+    if: ${{ github.head_ref == 'ab/ci-0733-parallel-postgres-suite' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     services:
       postgres:
@@ -105,19 +167,6 @@ jobs:
         run: npm run test:flows:local
       - name: Run migrations and the full test suite
         run: npm run db:migrate:postgres && npm test
-      - name: Run Neo Core acceptance evaluation
-        id: neo-core-eval
-        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
-        env:
-          NEO_TEST_POSTGRES_URL: ${{ env.POSTGRES_DATABASE_URL }}
-        run: npm run ai:eval:neo-core
-      - name: Upload Neo Core evaluation report
-        if: ${{ !cancelled() && (steps.neo-core-eval.outcome == 'success' || steps.neo-core-eval.outcome == 'failure') }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: neo-core-eval-v1
-          path: platform/neo-api/artifacts/neo-core-eval-v1.json
-          if-no-files-found: error
 
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
