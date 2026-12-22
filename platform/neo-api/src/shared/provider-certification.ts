@@ -530,8 +530,8 @@ function safeIdentifier(value: string, label: string, maxLength: number): string
   return normalized;
 }
 
-function looksLikeCredential(value: string): boolean {
-  return /^Bearer\b|^sk_(?:live|test)|^FLWSECK|^EA[A-Za-z0-9]{20,}/i.test(value);
+export function looksLikeCredential(value: string): boolean {
+  return /^(?:Bearer\b|sk_(?:live|test)|FLWSECK|EA[A-Za-z0-9]{20,}|gh[pousr]_|github_pat_|xox[abprs]-)/i.test(value);
 }
 
 function requiredText(value: string, label: string, maxLength: number): string {
