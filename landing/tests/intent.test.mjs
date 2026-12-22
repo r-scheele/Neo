@@ -4,22 +4,21 @@ import test from "node:test";
 import { CAPABILITIES } from "../city/config.js";
 import { MAX_INPUT, extractSlots, normalise, routeIntent } from "../city/intent.js";
 
-const expectMatch = (input, capability, district) => {
+const expectMatch = (input, capability) => {
   const result = routeIntent(input);
   assert.equal(result.kind, "match", `${input} → ${JSON.stringify(result)}`);
   assert.equal(result.capability, capability, `${input} → ${result.capability}`);
-  if (district) assert.equal(result.district, district, input);
   return result;
 };
 
-test("routes every section 28 example to its district", () => {
-  expectMatch("Find me a house", "homes", "homes");
-  expectMatch("I want to sell clothes", "sell", "shopping");
-  expectMatch("I want to organise a football competition", "competition", "stadium");
-  expectMatch("I run a school", "academy", "academy");
-  expectMatch("I want to organise a trip", "travel", "travel");
-  expectMatch("I want to collect payments", "payments", "business");
-  expectMatch("I want to sell tickets", "events", "events");
+test("routes every section 28 example", () => {
+  expectMatch("Find me a house", "homes");
+  expectMatch("I want to sell clothes", "sell");
+  expectMatch("I want to organise a football competition", "competition");
+  expectMatch("I run a school", "academy");
+  expectMatch("I want to organise a trip", "travel");
+  expectMatch("I want to collect payments", "payments");
+  expectMatch("I want to sell tickets", "events");
 });
 
 test("routes the conversation examples from the WhatsApp demonstration", () => {
@@ -34,7 +33,7 @@ test("routes the conversation examples from the WhatsApp demonstration", () => {
   expectMatch("I want to organise a football competition for 32 teams. Each team should register 18 players and pay ₦100,000.", "competition");
   expectMatch("I'm starting a training academy for 200 students. Each student will pay ₦150,000 in three instalments.", "academy");
   expectMatch("I'm organising a group trip to Zanzibar for 40 people. I want everyone to upload their documents and pay in instalments.", "travel");
-  expectMatch("I want every new client to complete an onboarding form, submit their documents and receive a confirmation after my team approves them.", "onboarding", "business");
+  expectMatch("I want every new client to complete an onboarding form, submit their documents and receive a confirmation after my team approves them.", "onboarding");
 });
 
 test("understands common Nigerian expressions, Pidgin and chat shorthand", () => {
@@ -78,7 +77,7 @@ test("asks a question instead of guessing when a request is vague", () => {
 });
 
 test("routes a generic registration to the registration builder, which asks who registers", () => {
-  expectMatch("create a registration form", "registration", "stadium");
+  expectMatch("create a registration form", "registration");
   expectMatch("I need a sign up form", "registration");
 });
 

@@ -1,9 +1,8 @@
 # Neo status animation (Rive)
 
-`neo-status.riv` is the small animated status mark on the city landing page: a central
-node inside an orbit ring, standing for the Neo landmark that coordinates a city. It is
-an original abstract drawing, not the Neo logo. `../rive-status.js` plays it; the page
-keeps its CSS indicator whenever that module rejects.
+`neo-status.riv` is the small animated status mark in the landing page conversation: a
+central node inside an orbit ring. It is an original abstract drawing, not the Neo logo. `../rive-status.js` plays it; the page
+keeps the Neo mark whenever that module rejects.
 
 ## Status of the built file
 
@@ -11,7 +10,7 @@ The source in `src/` compiles and every state renders in the Rive CLI's headless
 renderer. **`neo-status.riv` has not been written yet**: Rive CLI 1.15.0 only saves a
 `.riv` from `--publish`, and `--publish` needs a signed-in Rive account (`rive login`),
 even for a file with no scripts. Until it exists, `/assets/landing/city/rive/neo-status.riv`
-is a 404, `mountRiveStatus()` rejects, and the page shows its CSS indicator.
+is a 404, `mountRiveStatus()` rejects, and the page shows the Neo mark.
 
 ## Contract
 
@@ -41,8 +40,8 @@ transition is instant and goes to a still pose: the same timeline at `speed="0"`
 | completed | node and ring turn green, a burst ring expands, a check draws on; plays once and holds | `#1b7748` |
 | error | node and ring turn red, one shake; plays once and holds | `#b3261e` |
 
-Colours follow the landing page's design system (Neo teal for activity, the WhatsApp green
-for completion). Before this file is published (issue #201), the idle and waiting loops
+The blue (`#126b8e`) and green above come from an earlier design of the page. Recolour them to
+the page's ink (`--ink`) and green (`--palm`) before publishing. Before this file is published (issue #201), the idle and waiting loops
 should become still poses: the page avoids motion that repeats without a reason, and the
 indicator only needs to move while Neo is doing something.
 

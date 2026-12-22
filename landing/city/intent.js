@@ -1,11 +1,9 @@
-// Deterministic intent router for the Neo city (section 28).
+// Deterministic intent router for the Neo landing page (section 28).
 //
 // Runs entirely in the visitor's browser. Typed text is never sent to a server,
 // an analytics sink or a model, and is never placed in a URL. The router only
 // returns capability ids, a confidence label, extracted demo slots and the short
 // phrases that triggered the match so the interface can explain itself.
-
-import { CAPABILITIES } from "./config.js";
 
 export const MAX_INPUT = 280;
 
@@ -211,7 +209,7 @@ export function extractSlots(text) {
  * Route a visitor request to a capability.
  *
  * @returns {{kind: "empty"|"greeting"|"match"|"ambiguous"|"unsupported"|"none",
- *   capability?: string, district?: string, entry?: string, confidence?: "high"|"medium",
+ *   capability?: string, entry?: string, confidence?: "high"|"medium",
  *   options?: string[], prompt?: string, topic?: string, slots: object, matched: string[]}}
  */
 export function routeIntent(input) {
@@ -243,7 +241,7 @@ export function routeIntent(input) {
       scores[bonus.give] += bonus.w;
     }
   }
-  // Shop and sell share a district; a request that only names a product is a purchase.
+  // Shop and sell overlap; a request that only names a product is a purchase.
   if ((scores.shop ?? 0) > 0 && (scores.sell ?? 0) > 0 && (scores.sell ?? 0) < 2) delete scores.sell;
   if ((scores.registration ?? 0) > 0 && Object.keys(scores).some((key) => key !== "registration" && scores[key] >= 3)) delete scores.registration;
 
@@ -266,7 +264,6 @@ export function routeIntent(input) {
     return {
       kind: "match",
       capability,
-      district: CAPABILITIES[capability].district,
       entry,
       confidence: best[1] >= 3 && (!second || best[1] - second[1] >= 1.5) ? "high" : "medium",
       slots,

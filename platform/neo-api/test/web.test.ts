@@ -319,7 +319,7 @@ test("parent page uses one Neo number while Commerce and Homes keep their produc
     const font = await webResponseForRequest(db, testEnv, "GET", "/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2");
     assert.equal(font?.status, 200);
     assert.equal(font?.contentType, "font/woff2");
-    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/poster.jpg"))?.status, 200);
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/og-neo-city.jpg"))?.status, 200);
     // The parent page never links to product subdomains or a product-specific number.
     assert.doesNotMatch(landingHtml, /__[A-Z_]+__|href="\/(?:commerce|homes)"|2349165853918/);
     assert.doesNotMatch(landingHtml, /wa\.me\//);
@@ -356,7 +356,17 @@ test("parent page uses one Neo number while Commerce and Homes keep their produc
     assert.equal(runtime?.status, 200);
     assert.equal(runtime?.contentType, "text/javascript; charset=utf-8");
     assert.equal(runtime?.headers?.["X-Content-Type-Options"], "nosniff");
+    const versionMatch = landingHtml.match(/\/assets\/landing\/city\/main\.js\?v=([0-9a-f]{10})/);
+    assert.ok(versionMatch, "parent page must version main.js to prevent cached script skew");
+    const versionedRuntime = await webResponseForRequest(db, testEnv, "GET", versionMatch[0]);
+    assert.equal(versionedRuntime?.status, 200);
+    assert.equal(versionedRuntime?.headers?.["Cache-Control"], "public, max-age=31536000, immutable");
+    const versionedBody = String(versionedRuntime?.body);
+    assert.match(versionedBody, new RegExp(`from "\\./config\\.js\\?v=${versionMatch[1]}"`));
+    assert.match(versionedBody, new RegExp(`from "\\./chat\\.js\\?v=${versionMatch[1]}"`));
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", `/assets/landing/city/config.js?v=${versionMatch[1]}`))?.headers?.["Cache-Control"], "public, max-age=31536000, immutable");
     assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/rive/src/neo-status.rml"))?.status, 404);
+    assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/rive/README.md"))?.status, 404);
     assert.equal((await webResponseForRequest(db, testEnv, "GET", "/assets/landing/city/../landing-parent.html"))?.status, 404);
 
     assert.equal(commerce?.status, 200);

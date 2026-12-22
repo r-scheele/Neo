@@ -4,23 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Neo | Get things done on WhatsApp</title>
-  <meta name="description" content="Neo is one WhatsApp number for everyday tasks in Nigeria. Find a flat or sell what you make on WhatsApp today, and see how schools, clubs and event organisers could collect fees.">
-  <meta name="theme-color" content="#f3eee5">
+  <meta name="description" content="Find a flat, shop, sell or track a delivery in Nigeria by messaging Neo on WhatsApp.">
+  <meta name="theme-color" content="#ffffff">
   <meta name="color-scheme" content="light">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Neo">
   <meta property="og:title" content="Neo | Get things done on WhatsApp">
-  <meta property="og:description" content="Find a flat or sell what you make on WhatsApp today, and see how schools, clubs and event organisers could collect fees. One number for all of it.">
+  <meta property="og:description" content="Find a flat, shop, sell or track a delivery. Message Neo.">
   <meta property="og:image" content="__NEO_PARENT_ORIGIN__/assets/landing/city/og-neo-city.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="A model of a Nigerian city in late-afternoon light: a market, a housing estate, a school and a stadium around a roundabout with the Neo N monument.">
+  <meta property="og:image:alt" content="Neo. Get things done on WhatsApp.">
   <meta property="og:url" content="__NEO_PARENT_SITE_URL__">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="__NEO_PARENT_SITE_URL__">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
   <link rel="preload" href="/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" as="image" href="/assets/landing/city/poster.jpg" fetchpriority="high">
   <link rel="modulepreload" href="/assets/landing/city/main.js">
   <script type="application/ld+json">
   {
@@ -44,11 +43,11 @@
       {
         "@type": "FAQPage",
         "mainEntity": [
-          { "@type": "Question", "name": "What is Neo?", "acceptedAnswer": { "@type": "Answer", "text": "Neo is an assistant you message on WhatsApp. You say what you need in your own words and Neo replies with the right options, lists or forms in the chat." } },
-          { "@type": "Question", "name": "Do I need to download an app?", "acceptedAnswer": { "@type": "Answer", "text": "No. Neo works in WhatsApp. When a task needs more space, like a list of everyone who has paid, Neo sends a link that opens in your browser." } },
-          { "@type": "Question", "name": "What can I use today?", "acceptedAnswer": { "@type": "Answer", "text": "Shopping, selling, finding a home and delivery updates are in beta on WhatsApp. Registrations, school fees, group trips, events, payment collection and client onboarding are previews on this page and are not on WhatsApp yet." } },
-          { "@type": "Question", "name": "Who sees my phone number?", "acceptedAnswer": { "@type": "Answer", "text": "When you look for a home, your number and the agent's are shared only when both people agree, for example after you both agree to an inspection. Neo doesn't show your number on public listings." } },
-          { "@type": "Question", "name": "Is the conversation on this page real?", "acceptedAnswer": { "@type": "Answer", "text": "No. It uses sample names and figures to show how Neo works. What you type stays in your browser. Nothing is sent to WhatsApp and no money moves." } }
+          { "@type": "Question", "name": "What is Neo?", "acceptedAnswer": { "@type": "Answer", "text": "An assistant you message on WhatsApp. Say what you need in your own words." } },
+          { "@type": "Question", "name": "What works today?", "acceptedAnswer": { "@type": "Answer", "text": "Shopping, selling, homes and tracking Neo orders, in beta. Everything else here is a preview." } },
+          { "@type": "Question", "name": "Do I need an app?", "acceptedAnswer": { "@type": "Answer", "text": "No. Neo works in WhatsApp." } },
+          { "@type": "Question", "name": "Who sees my number?", "acceptedAnswer": { "@type": "Answer", "text": "When you look for a home, your number and the agent's are shared only when both people agree." } },
+          { "@type": "Question", "name": "Are the chats on this page real?", "acceptedAnswer": { "@type": "Answer", "text": "No. They use sample names and figures. Nothing is sent or charged." } }
         ]
       }
     ]
@@ -63,343 +62,235 @@
     }
 
     :root {
-      --paper: #f3eee5;
-      --sheet: #fffdf9;
-      --ink: #272735;
-      --muted: #595864;
-      --rule: #d9d1c3;
-      --teal: #126b8e;
-      --teal-deep: #0d5470;
-      --wa: #1b7748;
-      --wa-deep: #135c37;
-      --you: #dcedd5;
+      --ground: #ffffff;
+      --surface: #f4f4f2;
+      --ink: #18191c;
+      --muted: #54585a;
+      --rule: #e2e3df;
+      --palm: #17633f;         /* the one accent: WhatsApp actions and what is live */
+      --palm-deep: #104a2f;
+      --you: #d9f1cf;
       --font: "Familjen Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      --header: 3.5rem;
-      --band: 36svh;
+      --header: 4rem;
       --gutter: 1.25rem;
-      --page: 76rem;
-      --s1: 0.25rem; --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem; --s7: 3rem; --s8: 4.5rem; --s9: 7rem;
-      --radius: 10px;
+      --page: 88rem;
+      --s1: 0.25rem; --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem; --s7: 3rem; --s8: 5rem; --s9: 9rem;
+      --r1: 8px; --r2: 16px;
+      --press: 150ms cubic-bezier(0.23, 1, 0.32, 1);
     }
-    @media (min-width: 48em) { :root { --gutter: 2rem; } }
+    @media (min-width: 48em) { :root { --gutter: clamp(2rem, 3.8vw, 4rem); } }
 
     *, *::before, *::after { box-sizing: border-box; }
-    html { scroll-padding-top: calc(var(--header) + var(--s4)); -webkit-text-size-adjust: 100%; }
-    body {
-      margin: 0;
-      background: var(--paper);
-      color: var(--ink);
-      font: 400 1.0625rem/1.55 var(--font);
-      font-kerning: normal;
-      -webkit-font-smoothing: antialiased;
-    }
+    html { scrollbar-gutter: stable; scroll-padding-top: calc(var(--header) + var(--s4)); -webkit-text-size-adjust: 100%; scrollbar-color: #9aa098 var(--surface); }
+    body { margin: 0; background: var(--ground); color: var(--ink); font: 400 1.0625rem/1.5 var(--font); font-kerning: normal; -webkit-font-smoothing: antialiased; }
+    ::selection { background: var(--you); color: var(--ink); }
     h1, h2, h3, h4, p, ul, ol, figure, blockquote, dl, dd { margin: 0; }
     ul, ol { padding: 0; list-style: none; }
     h1, h2, h3, h4 { text-wrap: balance; }
-    h1, h2 { font-weight: 400; }
+    h1, h2 { font-weight: 410; letter-spacing: -0.025em; }
     h3, h4 { font-weight: 600; }
     p { text-wrap: pretty; }
-    img, canvas { display: block; max-width: 100%; }
+    img { display: block; max-width: 100%; }
     button, input { font: inherit; color: inherit; }
-    a { color: var(--teal); text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
-    a:hover { color: var(--teal-deep); }
-    :focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; border-radius: 4px; }
+    button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+    a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+    :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: var(--r1); box-shadow: 0 0 0 3px #fff; }
     .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    .fine { font-size: 0.875rem; line-height: 1.45; color: var(--muted); }
-    .skip { position: absolute; left: var(--s4); top: -4rem; z-index: 60; background: var(--ink); color: var(--paper); padding: var(--s2) var(--s4); border-radius: 6px; }
+    .fine { font-size: 0.9375rem; line-height: 1.45; color: var(--muted); }
+    .skip { position: absolute; left: var(--s4); top: -4rem; z-index: 60; background: var(--ink); color: #fff; padding: var(--s2) var(--s4); border-radius: var(--r1); }
     .skip:focus { top: var(--s2); }
     .wrap { width: min(100% - 2 * var(--gutter), var(--page)); margin-inline: auto; }
 
     /* ---------------------------------------------------------------- actions */
     .button {
-      display: inline-flex; align-items: center; justify-content: center; gap: var(--s2);
-      min-height: 2.75rem; padding: 0 1.1rem; border: 1.5px solid transparent; border-radius: 8px;
-      font-weight: 600; font-size: 1rem; line-height: 1; text-decoration: none; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; justify-content: center; gap: 0.6rem; max-width: 100%;
+      min-height: 3.25rem; padding: 0.5rem 1.4rem; border: 0; border-radius: var(--r1); background: var(--ink); color: #fff;
+      font-weight: 590; font-size: 1.0625rem; line-height: 1.2; text-decoration: none; cursor: pointer;
+      transition: background-color var(--press), transform var(--press);
     }
-    .button-wa { background: var(--wa); color: #fff; }
-    .button-wa:hover { background: var(--wa-deep); color: #fff; }
-    .button-line { border-color: var(--ink); background: transparent; color: var(--ink); }
-    .button-line:hover { background: var(--ink); color: var(--paper); }
-    .button[disabled] { opacity: 0.45; cursor: default; }
-    .button-line[disabled]:hover { background: transparent; color: var(--ink); }
-    .wa-icon { width: 1.15rem; height: 1.15rem; flex: none; }
+    .button:active, .chip:active, .ask-field button:active, .choice:active { transform: scale(0.97); }
+    .button-wa { background: var(--palm); }
+    .button[disabled] { opacity: 0.4; cursor: default; transform: none; }
+    .wa-icon { width: 1.3rem; height: 1.3rem; flex: none; }
     .text-button {
-      display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0; border: 0; background: none;
-      color: var(--teal); font-weight: 600; cursor: pointer;
-      text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 0.22em;
+      display: inline-flex; align-items: center; min-width: 2.75rem; min-height: 2.75rem; padding: 0; border: 0; background: none;
+      font-weight: 590; cursor: pointer; text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 0.25em;
     }
-    .text-button:hover { color: var(--teal-deep); }
-    .badge { font-size: 0.875rem; font-weight: 600; color: var(--muted); white-space: nowrap; }
-    .badge-beta, .badge-available { color: var(--wa-deep); }
+    .badge { font-size: 0.9375rem; font-weight: 500; white-space: nowrap; color: var(--muted); }
+    /* Green always means you can do it on WhatsApp now. */
+    .badge-beta, .badge-available { color: var(--palm); font-weight: 600; }
+    @media (hover: hover) {
+      .button:hover:not([disabled]) { background: #34363b; }
+      .button-wa:hover:not([disabled]) { background: var(--palm-deep); }
+      a:hover { text-decoration-thickness: 2px; }
+    }
 
     /* ---------------------------------------------------------------- header */
-    .site-header { position: sticky; top: 0; z-index: 30; height: var(--header); background: var(--paper); border-bottom: 1px solid var(--rule); }
+    .site-header { position: sticky; top: 0; z-index: 30; height: var(--header); background: var(--ground); }
     .site-header .wrap { height: 100%; display: flex; align-items: center; gap: var(--s6); }
-    .brand { display: inline-flex; align-items: center; gap: var(--s2); color: var(--ink); text-decoration: none; font-weight: 700; font-size: 1.25rem; }
-    .brand:hover { color: var(--ink); }
-    .brand img { width: 28px; height: 28px; }
-    .site-nav { display: none; gap: var(--s5); margin-right: auto; }
-    .site-nav a { color: var(--ink); text-decoration: none; font-size: 0.9375rem; }
-    .site-nav a:hover { text-decoration: underline; color: var(--ink); }
-    .header-cta { margin-left: auto; min-height: 2.5rem; padding: 0 0.9rem; font-size: 0.9375rem; }
+    .brand { display: inline-flex; align-items: center; gap: 0.55rem; min-height: 2.75rem; text-decoration: none; font-weight: 680; font-size: 1.625rem; letter-spacing: -0.025em; }
+    .brand img { width: 30px; height: 30px; }
+    .site-nav { display: none; gap: var(--s6); margin-left: auto; font-weight: 460; }
+    .site-nav a { display: inline-flex; align-items: center; min-height: 2.75rem; text-decoration: none; }
+    .site-nav a:hover { text-decoration: underline; }
+    .header-cta { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; min-width: 0; margin-left: auto; font-weight: 590; line-height: 1.1; text-decoration: none; }
+    .header-cta:hover { text-decoration: underline; }
+    @media (max-width: 47.99em) { .site-header .wrap { gap: var(--s2); } .header-cta .wa-icon { flex: 0 1 1.3rem; min-width: 0; } }
     @media (min-width: 48em) {
       .site-nav { display: flex; }
       .header-cta { margin-left: 0; }
     }
 
-    /* ---------------------------------------------------------------- stage: the city beside the story */
-    .stage { position: relative; display: flex; flex-direction: column; }
-    .stage-visual {
-      position: sticky; top: var(--header); z-index: 5; height: var(--band);
-      display: flex; flex-direction: column; background: var(--paper);
-    }
-    .city-frame { position: relative; flex: 1; min-height: 0; overflow: hidden; }
-    .poster, .city-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-    .poster { object-fit: cover; }
-    .city-canvas { opacity: 0; touch-action: pan-y; }
-    .city-live .city-canvas { opacity: 1; transition: opacity 400ms ease-out; }
-    .city-live .poster { visibility: hidden; }
-    .city-markers { position: absolute; inset: 0; pointer-events: none; }
-    .marker {
-      position: absolute; left: 0; top: 0; width: 2rem; height: 2rem; margin: -1rem 0 0 -1rem; padding: 0;
-      border: 0; background: none; cursor: pointer; pointer-events: auto;
-    }
-    .marker::before {
-      content: ""; position: absolute; left: 50%; top: 50%; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px;
-      border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 2px var(--paper);
-    }
-    .marker-label {
-      position: absolute; left: 50%; bottom: calc(50% + 0.75rem); transform: translateX(-50%);
-      padding: 0.3rem 0.55rem; border-radius: 4px; background: var(--ink); color: var(--paper);
-      font-size: 0.8125rem; font-weight: 600; line-height: 1.2; white-space: nowrap; visibility: hidden;
-    }
-    .marker-label::after { content: ""; position: absolute; left: 50%; top: 100%; width: 1.5px; height: 0.55rem; background: var(--ink); }
-    .marker.is-active .marker-label { visibility: visible; }
-    .marker[hidden] { display: none; }
-    .view-toggle {
-      position: absolute; right: var(--s3); top: var(--s3); min-height: 2.25rem; padding: 0 var(--s3);
-      border: 1px solid var(--rule); border-radius: 6px; background: var(--paper); color: var(--muted);
-      font-size: 0.8125rem; cursor: pointer;
-    }
-    .view-toggle:hover { color: var(--ink); border-color: var(--ink); }
-    html:not(.js) .view-toggle, html:not(.js) .places { visibility: hidden; }
+    /* ---------------------------------------------------------------- opening: the words are the picture */
+    .hero { padding-block: var(--s7) var(--s7); }
+    .hero h1 { max-width: 8em; font-size: min(15vw, 6.5rem); line-height: 0.98; letter-spacing: -0.035em; }
+    .lede { margin-top: var(--s5); max-width: 20rem; font-size: 1.25rem; line-height: 1.4; text-wrap: balance; }
+    .hero .button { margin-top: var(--s5); }
 
-    .places { border-block: 1px solid var(--rule); background: var(--paper); }
-    /* Positioned so the visually hidden place names stay inside the scrolling list. */
-    .places ul { position: relative; display: flex; gap: var(--s1) var(--s5); overflow-x: auto; padding: 0 var(--gutter); scrollbar-width: none; }
-    .places ul::-webkit-scrollbar { display: none; }
-    .places button {
-      display: inline-flex; align-items: baseline; gap: var(--s2); min-height: 2.75rem; padding: 0; border: 0; background: none;
-      color: var(--muted); font-size: 0.9375rem; white-space: nowrap; cursor: pointer;
-    }
-    .places button:hover, .places button[aria-current="true"] { color: var(--ink); }
-    .places button[aria-current="true"] .task { text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 0.3em; text-decoration-color: var(--teal); }
-    .places .place { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-
-    .story { position: relative; z-index: 1; }
-    .story > * { padding-inline: var(--gutter); }
-
-    /* The headline and the lede sit above the city, like a title over the thing it names. */
-    .hero { padding: var(--s6) var(--gutter) var(--s5); }
-    .hero h1 { font-size: clamp(2.5rem, 1.7rem + 3vw, 4.25rem); line-height: 1.04; letter-spacing: -0.015em; max-width: 12ch; }
-    .lede { margin-top: var(--s3); max-width: 33rem; font-size: 1.1875rem; line-height: 1.5; color: var(--muted); }
-
-    .ask { padding-block: var(--s5) var(--s7); max-width: 34rem; }
+    .ask { margin-top: var(--s7); max-width: 36rem; }
     .ask label { display: block; margin-bottom: var(--s2); font-weight: 600; }
-    .ask-field { display: flex; align-items: stretch; background: var(--sheet); border: 1.5px solid var(--ink); border-radius: 12px; }
-    .ask-field:focus-within { outline: 2px solid var(--teal); outline-offset: 2px; }
-    .ask-field input { flex: 1; min-width: 0; padding: 0.9rem 1rem; border: 0; background: none; font-size: 1.0625rem; }
-    .ask-field input:focus { outline: none; }
-    .ask-field input::placeholder { color: #807e88; }
-    .ask-field button { margin: 5px; padding: 0 1.1rem; border: 0; border-radius: 8px; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }
-    .ask-field button:hover { background: #3a3a4c; }
-    .examples { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--s4); margin-top: var(--s3); }
-    .examples > span { color: var(--muted); font-size: 0.9375rem; }
-    .example {
-      min-height: 2.5rem; padding: 0; border: 0; background: none; color: var(--ink); font-size: 0.9375rem; cursor: pointer; text-align: left;
-      text-decoration: underline; text-decoration-color: var(--rule); text-decoration-thickness: 1.5px; text-underline-offset: 0.25em;
-    }
-    .example:hover { text-decoration-color: var(--teal); }
+    .ask-field { display: flex; align-items: stretch; background: var(--ground); border: 1px solid #8a8d8a; border-radius: var(--r1); }
+    .ask-field:has(input:focus) { outline: 2px solid var(--ink); outline-offset: 2px; }
+    .ask-field input { flex: 1; min-width: 0; padding: 0.95rem 0 0.95rem 1rem; border: 0; background: none; }
+    .ask-field input:focus { outline: none; box-shadow: none; }
+    .ask-field input::placeholder { color: #63686a; opacity: 1; }
+    .ask-field button { min-height: 2.75rem; padding: 0 1rem; border: 0; border-radius: var(--r1); background: none; color: var(--ink); font-weight: 590; cursor: pointer; transition: background-color var(--press), transform var(--press); }
+    /* Suggestions, once the visitor is in the field and until there is an answer. */
+    .examples { display: none; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
+    .js .ask:focus-within .examples { display: flex; }
+    @media (max-width: 63.99em) { .js .ask.was-used .examples { display: flex; } }
+    .js .ask:has(.intent-result:not(:empty)) .examples { display: none; }
+    .chip { flex: none; max-width: 100%; min-height: 2.75rem; padding: 0 0.85rem; border: 0; border-radius: var(--r1); background: var(--surface); text-align: left; cursor: pointer; transition: background-color var(--press), transform var(--press); }
+    .intent-result { scroll-margin-block: calc(var(--header) + var(--s4)) var(--s4); }
     .intent-result:not(:empty) { margin-top: var(--s3); }
-    .intent-line { font-size: 0.9375rem; }
-    .intent-line .why { color: var(--muted); }
     .intent-options { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s2); }
-    .privacy-note { margin-top: var(--s4); }
+    .privacy-note { display: none; margin-top: var(--s3); font-size: 0.875rem; }
+    .js .ask:is(:focus-within, .was-used) .privacy-note { display: block; }
+    @media (hover: hover) {
+      .chip:hover { background: #e9e9e6; }
+      .ask-field button:hover { text-decoration: underline; }
+    }
 
-    .chapter { padding-block: var(--s7); scroll-margin-top: calc(var(--header) + var(--band) + var(--s4)); }
-    .chapter h2, .section h2 { font-size: clamp(1.875rem, 1.4rem + 1.6vw, 2.75rem); line-height: 1.08; letter-spacing: -0.01em; max-width: 20ch; }
-    .chapter > p, .section-intro { margin-top: var(--s3); max-width: 33rem; color: var(--muted); }
-    .excerpt { display: grid; gap: var(--s2); margin-top: var(--s5); max-width: 31rem; }
-    .excerpt figcaption { margin-top: var(--s1); }
-    .msg { max-width: 88%; padding: 0.6rem 0.85rem; border-radius: 12px; font-size: 1rem; line-height: 1.45; }
+    /* Phones held sideways: the action stays on the first screen. */
+    @media (max-width: 63.99em) and (max-height: 32em) {
+      .hero { padding-top: var(--s4); }
+      .hero h1 { font-size: min(11vw, 20svh); }
+      .lede { max-width: none; margin-top: var(--s3); }
+      .hero .button { margin-top: var(--s4); }
+    }
+
+    /* ---------------------------------------------------------------- what works today: one row each */
+    .uses { display: grid; gap: var(--s7); padding-block: var(--s7); }
+    .use h2 { font-size: clamp(2.5rem, 1.6rem + 3.2vw, 5rem); line-height: 1; }
+    .use > div > p:first-child { margin-top: var(--s3); max-width: 24rem; color: var(--muted); font-size: 1.25rem; line-height: 1.4; }
+    .try { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s4); margin-top: var(--s2); }
+    .msg { max-width: 90%; padding: 0.6rem 0.85rem; border-radius: var(--r2); line-height: 1.4; }
     .msg-you { justify-self: end; background: var(--you); border-bottom-right-radius: 4px; }
-    .msg-neo { justify-self: start; background: var(--sheet); border-bottom-left-radius: 4px; box-shadow: 0 1px 0 rgba(39, 39, 53, 0.08); }
-    .chapter > .try { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s4); margin-top: var(--s3); color: inherit; }
 
     @media (min-width: 64em) {
-      .stage { display: grid; grid-template-columns: minmax(28rem, 5fr) 7fr; align-items: start; }
-      /* Percentages here resolve against the page width without the scrollbar, so the story lines up with .wrap. */
-      .stage { padding-left: max(var(--gutter), calc((100% - var(--page)) / 2)); }
-      .story { grid-column: 1; grid-row: 1; }
-      .story > * { padding-inline: 0 var(--s7); }
-      .stage-visual { grid-column: 2; grid-row: 1; height: calc(100svh - var(--header)); padding: var(--s4) var(--gutter) var(--gutter) 0; }
-      /* On a wide screen the city is a framed window, the one picture on the page. */
-      .city-frame { border: 1px solid var(--rule); border-radius: 14px; }
-      .hero {
-        display: grid; grid-template-columns: minmax(28rem, 5fr) 7fr; align-items: start;
-        padding: var(--s8) 0 var(--s6) max(var(--gutter), calc((100% - var(--page)) / 2));
-      }
-      .hero h1 { max-width: 14ch; padding-right: var(--s6); }
-      .lede { grid-column: 2; margin: 0; padding: 0.7rem var(--gutter) 0 0; }
-      /* Over half the window tall, so the overview holds while the observer's centre band (main.js) is on it. */
-      .ask { min-height: 50svh; padding-block: var(--s6) var(--s8); }
-      .chapter { scroll-margin-top: var(--header); min-height: 72svh; display: flex; flex-direction: column; justify-content: center; padding-block: var(--s8); }
-      /* The last chapter fills the window, so the city is still whole when the visitor reaches it. */
-      .chapter:last-child { min-height: calc(100svh - var(--header)); }
-      /* A row above the frame, like a toolbar: in view at load and never over the city or its markers. */
-      .places { order: -1; padding-bottom: var(--s2); border: 0; background: none; }
-      .places ul { flex-wrap: wrap; padding: 0; overflow: visible; }
-      .places button { min-height: 2.25rem; }
+      /* Everything on the page hangs from two lines: the left edge and the middle. */
+      .hero, .use { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--s7); }
+      .hero { padding-block: clamp(3rem, 9svh, 7rem) var(--s7); }
+      .hero h1 { grid-column: 1 / -1; font-size: min(10.4vw, 21svh, 11rem); line-height: 0.94; letter-spacing: -0.045em; margin-left: -0.05em; }
+      .hero > div { margin-top: clamp(2.5rem, 9svh, 6rem); }
+      .hero .lede { margin-top: 0; }
+      /* Room for the suggestions and the answer, so opening them moves nothing. */
+      .ask { min-height: 18rem; }
+      .uses { gap: var(--s8); padding-block: var(--s7); }
+      .use > div > p:first-child { margin-top: 0.35rem; }
     }
 
-    /* ---------------------------------------------------------------- sections after the city */
+    /* ---------------------------------------------------------------- sections */
     .section { padding-block: var(--s8); }
+    .section h2 { max-width: 18ch; font-size: clamp(2rem, 1.6rem + 1.9vw, 3.25rem); line-height: 1.04; }
     @media (min-width: 64em) { .section { padding-block: var(--s9); } }
 
-    .benefits { display: grid; gap: 0 var(--s6); margin-top: var(--s6); max-width: 52rem; }
-    .benefits li { padding-block: var(--s3); border-top: 1px solid var(--rule); font-size: 1.125rem; }
-    @media (min-width: 48em) { .benefits { grid-template-columns: 1fr 1fr; } }
-
-    .platform { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s5); margin-top: var(--s8); }
-    .platform-label { font-weight: 600; margin-bottom: var(--s2); }
-    .platform-tabs { display: flex; gap: var(--s1) var(--s5); overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--rule); }
-    .platform-tabs button {
-      flex: none; min-height: 2.75rem; padding: 0; border: 0; border-bottom: 2px solid transparent; background: none;
-      color: var(--muted); font-size: 0.9375rem; text-align: left; cursor: pointer; white-space: nowrap;
-    }
+    .platform-tabs { display: flex; gap: var(--s5); margin: var(--s7) calc(-1 * var(--gutter)) 0; padding: 4px var(--gutter); overflow-x: auto; scrollbar-width: none; }
+    .platform-tabs::-webkit-scrollbar { display: none; }
+    .platform-tabs button { flex: none; min-width: 2.75rem; min-height: 2.75rem; padding: 0; text-align: left; border: 0; background: none; color: var(--muted); white-space: nowrap; cursor: pointer; }
     .platform-tabs button:hover { color: var(--ink); }
-    .platform-tabs button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-color: var(--teal); }
-    .platform-view { display: grid; gap: var(--s5); align-content: start; }
-    .pb-chat { display: grid; gap: var(--s2); max-width: 34rem; }
-    .pb-flow { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); font-size: 0.9375rem; color: var(--muted); }
-    .pb-flow li + li::before { content: "→"; margin-right: var(--s2); color: #a9a196; }
-    .pb-foot { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s4); }
+    .platform-tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }
+    .platform-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s6); margin-top: var(--s6); }
+    .platform-view .msg { justify-self: start; align-self: start; font-size: 1.25rem; }
+    .platform-view .msg-dashboard { display: grid; align-content: start; gap: var(--s4); }
+    .platform-view .stats { display: flex; flex-wrap: wrap; gap: var(--s5) clamp(2rem, 4vw, 4rem); }
+    .platform-view .stats strong { font-size: clamp(1.5rem, 1.1rem + 2.2vw, 3.25rem); line-height: 1.05; letter-spacing: -0.025em; font-weight: 410; }
+    .platform-view .stats span { font-size: 1rem; }
+    .platform-view .msg-dashboard ul:empty { display: none; }
+    .pb-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s4); }
     @media (min-width: 64em) {
-      .platform { grid-template-columns: 15rem minmax(0, 1fr); gap: var(--s7); }
-      .platform-tabs { flex-direction: column; overflow: visible; border-bottom: 0; border-left: 1px solid var(--rule); }
-      .platform-tabs button { min-height: 2.5rem; padding-left: var(--s4); border-bottom: 0; border-left: 2px solid transparent; margin-left: -1px; }
-      .platform-view { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: var(--s6); }
-      .platform-view .pb-chat, .platform-view .pb-flow, .platform-view .pb-foot { grid-column: 1; }
-      .platform-view .msg-dashboard { grid-column: 2; grid-row: 1 / span 3; }
+      .platform-tabs { flex-wrap: wrap; margin-inline: 0; padding-inline: 0; overflow: visible; }
+      .platform-view { grid-template-columns: 1fr 1fr; column-gap: var(--s7); min-height: 9rem; align-content: start; }
+      .pb-foot { grid-column: 1 / -1; }
     }
 
-    .builder { display: grid; gap: var(--s6); }
-    .builder blockquote { margin-top: var(--s5); max-width: 30rem; padding: 0.6rem 0.85rem; border-radius: 12px 12px 4px 12px; background: var(--you); font-size: 1.0625rem; }
-    .builder-steps { display: grid; margin-top: var(--s5); }
-    .builder-steps button {
-      display: flex; gap: var(--s3); align-items: baseline; width: 100%; min-height: 2.5rem; padding: 0; border: 0; background: none;
-      color: var(--muted); text-align: left; cursor: pointer;
-    }
-    .builder-steps .n { width: 1.5rem; font-variant-numeric: tabular-nums; }
-    .builder-steps .done button { color: var(--ink); }
-    .builder-steps .active button { color: var(--ink); font-weight: 600; }
-    .builder-steps .active .n { color: var(--teal); }
-    .builder-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s5); margin-top: var(--s5); }
-    .builder-output { display: grid; gap: var(--s3); align-content: start; }
-    .b-block { padding: var(--s4) var(--s5); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); }
-    .b-title { font-weight: 600; margin-bottom: var(--s2); }
-    .b-note { margin-top: var(--s2); font-size: 0.9375rem; color: var(--muted); }
-    .b-tree { display: grid; gap: var(--s1); font-size: 0.9375rem; }
-    .b-field { display: flex; align-items: center; justify-content: space-between; gap: var(--s4); font-size: 0.9375rem; }
-    .b-field input { width: 8rem; padding: 0.45rem 0.6rem; border: 1px solid var(--rule); border-radius: 6px; background: #fff; font-variant-numeric: tabular-nums; }
-    .b-fake { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
-    .b-fake span { padding: 0.35rem 0.6rem; border: 1px solid var(--rule); border-radius: 6px; font-size: 0.875rem; color: var(--muted); background: #fff; }
-    .b-toggle { display: flex; align-items: center; gap: var(--s2); min-height: 2.25rem; font-size: 0.9375rem; }
-    .b-toggle input { width: 1.1rem; height: 1.1rem; accent-color: var(--teal); }
-    .b-flow { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); margin-top: var(--s2); font-size: 0.9375rem; color: var(--muted); }
-    .b-flow li + li::before { content: "→"; margin-right: var(--s2); color: #a9a196; }
-    .b-link { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: baseline; }
-    .b-link code { font: inherit; font-weight: 600; }
-    .b-link span { font-size: 0.875rem; color: var(--muted); }
-    @media (min-width: 64em) { .builder { grid-template-columns: 5fr 6fr; gap: var(--s8); } }
-
-    .final-grid { display: grid; gap: var(--s8); }
-    .works h3 { font-size: 1.25rem; }
-    .works > .fine { margin-top: var(--s2); }
-    .works-lists { display: grid; gap: var(--s5); margin-top: var(--s5); }
-    .works h4 { font-size: 1rem; }
-    .works ul { margin-top: var(--s2); }
-    .works li { padding-block: var(--s2); border-top: 1px solid var(--rule); }
-    @media (min-width: 48em) { .works-lists { grid-template-columns: 1fr 1fr; gap: var(--s6); } }
-    @media (min-width: 64em) { .final-grid { grid-template-columns: 5fr 6fr; align-items: start; } }
-
-    .faq { margin-top: var(--s6); max-width: 46rem; border-bottom: 1px solid var(--rule); }
-    /* Title on the left, content on the right: the same split as the headline and the lede. */
-    @media (min-width: 64em) {
-      .split { display: grid; grid-template-columns: 5fr 7fr; align-items: start; }
-      .split > :not(h2) { grid-column: 2; }
-      .split > .platform { grid-column: 1 / -1; }
-      .split .faq, .split .section-intro { margin-top: 0; }
-    }
+    .questions { padding-top: 0; }
+    .questions .wrap { display: grid; gap: var(--s5); }
     .faq details { border-top: 1px solid var(--rule); }
-    .faq summary {
-      display: flex; justify-content: space-between; gap: var(--s4); padding-block: var(--s4); cursor: pointer;
-      font-size: 1.125rem; font-weight: 600; list-style: none;
-    }
+    .faq details:last-child { border-bottom: 1px solid var(--rule); }
+    .faq summary { position: relative; padding: var(--s4) 3rem var(--s4) 0; cursor: pointer; font-size: 1.125rem; font-weight: 400; line-height: 1.35; list-style: none; }
     .faq summary::-webkit-details-marker { display: none; }
-    .faq summary::after { content: "+"; font-weight: 400; color: var(--muted); }
-    .faq details[open] summary::after { content: "−"; }
-    .faq details p { padding-bottom: var(--s5); max-width: 40rem; color: var(--muted); }
+    .faq summary::before, .faq summary::after { content: ""; position: absolute; right: 0.5rem; top: calc(50% - 1px); width: 0.85rem; height: 1.5px; background: var(--ink); transition: transform var(--press); }
+    .faq summary::after { transform: rotate(90deg); }
+    .faq details[open] summary::after { transform: none; }
+    .faq details p { padding-bottom: var(--s5); max-width: 42rem; color: var(--muted); }
+    @media (min-width: 64em) { .questions .wrap { grid-template-columns: 1fr 1fr; column-gap: var(--s7); } }
 
-    .final h2 { font-size: clamp(2rem, 1.5rem + 2vw, 3.25rem); line-height: 1.05; }
-    .final .button { margin-top: var(--s5); min-height: 3rem; padding-inline: 1.35rem; font-size: 1.0625rem; }
+    .final { padding-top: 0; }
+    .final h2 { font-size: clamp(2.375rem, 1.5rem + 4.2vw, 6rem); line-height: 1; }
+    .final .button { margin-top: var(--s5); }
     .chat-note { margin-top: var(--s3); }
 
-    .site-footer { padding-block: var(--s6); border-top: 1px solid var(--rule); font-size: 0.875rem; color: var(--muted); }
-    .site-footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s3) var(--s6); }
-    .site-footer nav { display: flex; flex-wrap: wrap; gap: var(--s4); }
-    .site-footer a { color: var(--muted); }
+    .site-footer { padding-block: var(--s6); color: var(--muted); }
+    .site-footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s3) var(--s6); }
+    .site-footer nav { display: flex; flex-wrap: wrap; gap: 0 var(--s5); }
+    .site-footer a { display: inline-flex; align-items: center; min-width: 2.75rem; min-height: 2.75rem; }
     .site-footer a:hover { color: var(--ink); }
 
     /* ---------------------------------------------------------------- conversation panel */
+    /* A sheet from the bottom on phones, a card on the right where there is room. */
+    /* The colour is the dimmed page: it fills the space the scrollbar leaves. */
+    html:has(.neo-panel[open]) { overflow: hidden; background: #a3a3a4; }
     .neo-panel {
-      position: fixed; z-index: 40; left: 0; right: 0; bottom: 0; top: calc(var(--header) + var(--band));
-      display: flex; flex-direction: column; background: var(--sheet); border-top: 1px solid var(--rule);
-      border-radius: 14px 14px 0 0; box-shadow: 0 -8px 24px rgba(39, 39, 53, 0.1);
-      visibility: hidden; opacity: 0; transform: translateY(1.5rem);
-      transition: transform 220ms ease-out, opacity 180ms ease-out, visibility 0s 220ms;
+      position: fixed; inset: auto 0 0; width: 100%; max-width: none; height: calc(100dvh - var(--header)); max-height: none; margin: 0; padding: 0;
+      flex-direction: column; border: 0; border-radius: 20px 20px 0 0; background: var(--ground); color: var(--ink);
+      overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
+      opacity: 0; transform: translateY(1.5rem);
+      transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1), opacity 180ms ease-out, display 220ms allow-discrete, overlay 220ms allow-discrete;
     }
-    .neo-panel[data-open] { visibility: visible; opacity: 1; transform: none; transition: transform 220ms ease-out, opacity 180ms ease-out; }
-    @media (min-width: 64em) {
-      /* A side sheet exactly over the story column (same sums as .stage), so the city stays in view beside it. */
-      .neo-panel {
-        --story-left: max(var(--gutter), calc((100% - var(--page)) / 2));
-        top: var(--header); right: auto; width: calc(var(--story-left) + max(28rem, (100% - var(--story-left)) * 5 / 12));
-        padding-left: calc(var(--story-left) - var(--s4));
-        border-top: 0; border-right: 1px solid var(--rule); border-radius: 0; box-shadow: none;
-        transform: translateX(-1rem);
-      }
+    .neo-panel > * { flex-shrink: 0; }
+    .neo-panel[open] { display: flex; opacity: 1; transform: none; }
+    .neo-panel::backdrop { background: rgba(24, 25, 28, 0.4); opacity: 0; transition: opacity 180ms ease-out, display 220ms allow-discrete, overlay 220ms allow-discrete; }
+    .neo-panel[open]::backdrop { opacity: 1; }
+    @starting-style {
+      .neo-panel[open] { opacity: 0; transform: translateY(1.5rem); }
+      .neo-panel[open]::backdrop { opacity: 0; }
     }
-    .panel-head { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s3) var(--s3) var(--s4); border-bottom: 1px solid var(--rule); }
-    .panel-head > div { flex: 1; min-width: 0; }
-    .panel-head h2 { font-size: 1.0625rem; line-height: 1.25; }
-    .panel-head h2:focus { outline: none; }
-    .panel-sub { display: flex; flex-wrap: wrap; column-gap: var(--s2); font-size: 0.8125rem; color: var(--muted); }
-    .panel-sub .badge { font-size: 0.8125rem; }
-    .avatar { position: relative; width: 2.25rem; height: 2.25rem; flex: none; }
+    @media (min-width: 48em) and (min-height: 32.01em) {
+      .neo-panel { inset: var(--s4) var(--s4) var(--s4) auto; width: min(31rem, calc(100vw - 2 * var(--s4))); height: auto; border-radius: var(--r2); }
+    }
+    .panel-head { display: flex; align-items: center; gap: 12px; padding: var(--s3) 12px var(--s3) 16px; border-bottom: 1px solid var(--rule); }
+    .panel-head > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .panel-head h2 { font-size: 1.125rem; font-weight: 600; letter-spacing: 0; line-height: 1.25; }
+    .panel-head h2:focus { outline: none; box-shadow: none; }
+    .panel-sub { display: flex; flex-wrap: wrap; column-gap: var(--s2); font-size: 0.875rem; color: var(--muted); }
+    .panel-sub .badge { font-size: 0.875rem; white-space: normal; }
+    .avatar { position: relative; width: 36px; height: 36px; flex: none; }
     .avatar canvas, .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; }
     .avatar canvas { display: none; }
     .has-rive .avatar canvas { display: block; }
     .has-rive .avatar img { display: none; }
-    .icon-button { width: 2.75rem; height: 2.75rem; flex: none; display: grid; place-items: center; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; }
-    .icon-button:hover { background: var(--paper); color: var(--ink); }
-    .icon-button svg { width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
+    .icon-button { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; }
+    .icon-button:hover { background: var(--surface); color: var(--ink); }
+    .icon-button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
 
-    .chat-log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4); background: var(--paper); overscroll-behavior: contain; }
-    .chat-log:focus { outline: none; }
-    .bubble { max-width: min(90%, 34rem); padding: 0.55rem 0.8rem; border-radius: 12px; font-size: 0.9375rem; line-height: 1.45; }
+    .chat-log { flex: 1 0 min(9rem, 24svh); min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4); background: var(--surface); }
+    .chat-log:focus { outline: none; box-shadow: none; }
+    /* A short conversation sits by the reply box, as it does in WhatsApp. */
+    .chat-log::before { content: ""; margin-top: auto; }
+    .bubble { max-width: min(90%, 34rem); padding: 0.55rem 0.8rem; border-radius: 12px; font-size: 1rem; line-height: 1.42; }
     .bubble.from-user { align-self: flex-end; background: var(--you); border-bottom-right-radius: 4px; }
-    .bubble.from-neo { align-self: flex-start; background: var(--sheet); border-bottom-left-radius: 4px; box-shadow: 0 1px 0 rgba(39, 39, 53, 0.08); }
+    .bubble.from-neo { align-self: flex-start; background: var(--ground); border-bottom-left-radius: 4px; box-shadow: 0 1px 0 rgba(24, 25, 28, 0.08); }
     .bubble:has(.msg-products) { max-width: 100%; }
     .msg-card { display: grid; gap: var(--s2); }
     .card-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s2); font-weight: 600; }
@@ -408,23 +299,22 @@
       display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--s3); width: 100%; min-height: 2.75rem; padding: var(--s2) 0;
       border: 0; border-top: 1px solid var(--rule); background: none; text-align: left; cursor: pointer;
     }
-    .row-button strong { font-weight: 600; color: var(--teal); }
+    .row-button strong { font-weight: 600; color: var(--palm); }
     .row-button span { color: var(--muted); font-size: 0.875rem; }
     .msg-form dl div, .msg-dashboard li { display: flex; justify-content: space-between; gap: var(--s3); padding-block: 0.3rem; border-top: 1px solid var(--rule); }
     .msg-form dt, .msg-dashboard li span:first-child { color: var(--muted); }
     .msg-form dd, .msg-dashboard li span:last-child { text-align: right; }
     .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
     .stats strong { display: block; font-size: 1.25rem; font-weight: 600; font-variant-numeric: tabular-nums; }
-    .stats span { font-size: 0.8125rem; color: var(--muted); }
-    .platform-view .msg-dashboard { align-self: start; padding: var(--s4) var(--s5); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); }
+    .stats span { font-size: 0.875rem; color: var(--muted); }
     .msg-builder ol { display: grid; gap: var(--s1); }
     .msg-builder li { display: grid; padding-block: 0.3rem; border-top: 1px solid var(--rule); }
     .msg-builder li span { font-size: 0.875rem; color: var(--muted); }
-    .msg-products { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: var(--s2); }
-    .product { display: grid; gap: 0.1rem; padding: var(--s2); border: 1px solid var(--rule); border-radius: 8px; background: #fff; text-align: left; font-size: 0.875rem; }
+    .msg-products { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(8.5rem, 100%), 1fr)); gap: var(--s2); }
+    .product { display: grid; gap: 0.1rem; padding: var(--s2); border: 1px solid var(--rule); border-radius: 8px; background: #fff; text-align: left; font-size: 0.875rem; overflow-wrap: anywhere; }
     button.product { cursor: pointer; }
-    button.product:hover { border-color: var(--teal); }
-    .product-art { display: grid; place-items: center; height: 4rem; margin-bottom: var(--s1); border-radius: 6px; background: var(--tone, var(--paper)); }
+    button.product:hover { border-color: var(--palm); }
+    .product-art { display: grid; place-items: center; height: 4rem; margin-bottom: var(--s1); border-radius: 6px; background: var(--tone, var(--surface)); }
     .product-icon { width: 2rem; height: 2rem; fill: none; stroke: var(--ink); stroke-width: 1.25; opacity: 0.55; }
     .product-shop, .product-stock { color: var(--muted); }
     .product-price { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -435,50 +325,54 @@
     .t-done { color: var(--ink); }
     .t-done .t-dot { background: var(--ink); border-color: var(--ink); }
     .t-active { color: var(--ink); font-weight: 600; }
-    .t-active .t-dot { border-color: var(--teal); background: var(--teal); }
+    .t-active .t-dot { border-color: var(--palm); background: var(--palm); }
     .msg-link { display: grid; }
     .msg-link code { font: inherit; font-weight: 600; }
-    .msg-link span { font-size: 0.8125rem; color: var(--muted); }
+    .msg-link span { font-size: 0.875rem; color: var(--muted); }
     .msg-status { display: flex; gap: var(--s2); align-items: flex-start; font-weight: 600; }
-    .status-icon { width: 1.1rem; height: 1.1rem; flex: none; margin-top: 0.15rem; fill: none; stroke: var(--wa); stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
+    .status-icon { width: 1.1rem; height: 1.1rem; flex: none; margin-top: 0.15rem; fill: none; stroke: var(--palm); stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
     .msg-done .button { justify-self: start; }
-    .ghost-button { justify-self: start; min-height: 2.75rem; padding: 0; border: 0; background: none; color: var(--teal); font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 0.2em; }
+    .ghost-button { justify-self: start; min-height: 2.75rem; padding: 0; border: 0; background: none; color: var(--palm); font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 0.2em; }
 
-    .chat-choices { display: flex; flex-wrap: wrap; gap: var(--s2); padding: 0 var(--s4); background: var(--paper); }
+    .chat-choices { display: flex; flex-wrap: wrap; gap: var(--s2); padding: 0 var(--s4); background: var(--surface); }
     .chat-choices:not(:empty) { padding-block: var(--s1) var(--s3); }
     .choice {
-      min-height: 2.75rem; padding: 0 0.9rem; border: 1.5px solid var(--teal); border-radius: 8px; background: var(--sheet);
-      color: var(--teal); font-weight: 600; font-size: 0.9375rem; cursor: pointer;
+      max-width: 100%; min-height: 2.75rem; padding: 0 0.9rem; border: 1.5px solid var(--palm); border-radius: 8px; background: var(--ground);
+      color: var(--palm); font-weight: 600; font-size: 0.9375rem; cursor: pointer;
     }
-    .choice:hover { background: var(--teal); color: #fff; }
+    .choice-option { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.15rem var(--s2); padding-block: 0.45rem; text-align: left; }
+    .choice-option .badge { font-size: 0.8125rem; font-weight: 500; color: var(--muted); }
+    .choice-option .badge-beta, .choice-option .badge-available { color: var(--palm); font-weight: 600; }
+    .choice:hover { background: var(--palm); color: #fff; }
+    .choice-option:hover .badge { color: #fff; }
     .chat-compose { display: flex; gap: var(--s2); padding: var(--s3) var(--s4); border-top: 1px solid var(--rule); }
     .chat-compose input { flex: 1; min-width: 0; min-height: 2.75rem; padding: 0 var(--s4); border: 1px solid var(--rule); border-radius: 22px; background: #fff; }
-    .chat-compose button { width: 2.75rem; height: 2.75rem; flex: none; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--wa); color: #fff; cursor: pointer; }
+    .chat-compose button { width: 2.75rem; height: 2.75rem; flex: none; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--palm); color: #fff; cursor: pointer; }
     .chat-compose svg { width: 1.2rem; height: 1.2rem; fill: currentColor; }
     .chat-cta { padding: 0 var(--s4) var(--s3); }
-    .wa-link, .wa-link:hover { color: var(--wa-deep); }
+    .wa-link, .wa-link:hover { color: var(--palm); }
     .wa-link { display: inline-flex; align-items: center; min-height: 2.75rem; font-weight: 600; }
     .chat-cta .fine { padding-top: var(--s2); }
 
-    /* Short desktop windows: a shorter headline row leaves more of the first screen to the city. */
-    @media (min-width: 64em) and (max-height: 47.5em) {
-      .hero { padding-block: var(--s6) var(--s5); }
+    /* Short phones: replies in one row leave the room to the messages. */
+    @media (max-width: 63.99em) and (max-height: 44em) {
+      .panel-head { padding-block: var(--s1); }
+      .chat-choices { flex-wrap: nowrap; overflow-x: auto; }
+      .chat-choices .choice { flex: none; }
+      .chat-cta { padding-bottom: 0; }
     }
-    /* Phones held sideways: the city scrolls with the page instead of holding most of the screen. */
+    /* Phones held sideways: the conversation takes the whole screen. */
     @media (max-width: 63.99em) and (max-height: 32em) {
-      :root { --band: 0px; }
-      .stage-visual { position: relative; top: 0; height: 75svh; }
+      .neo-panel { height: 100dvh; border-radius: 0; }
+      .panel-head { padding-block: 0; }
+      .chat-compose { padding-block: var(--s1); }
     }
-
-    /* Poster capture: the city alone, filling the window (see docs/NEO_LANDING_CITY.md). */
-    .capture .site-header, .capture .hero, .capture .story, .capture .places, .capture .view-toggle, .capture .city-markers, .capture main ~ *, .capture .section { display: none !important; }
-    .capture .stage-visual { position: fixed; inset: 0; height: auto; padding: 0; }
-    .capture .city-frame { border: 0; border-radius: 0; }
 
     @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
+      *, *::before, *::after, *::backdrop { transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
     }
   </style>
+  <noscript><style>.ask, .try .text-button { display: none; }</style></noscript>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -490,7 +384,7 @@
         <a href="#business">For business</a>
         <a href="#faqs">Questions</a>
       </nav>
-      <a class="button button-wa header-cta" href="__NEO_CHAT_HREF__" data-wa="" data-placement="header" data-hero-cta="whatsapp">
+      <a class="header-cta" href="__NEO_CHAT_HREF__" data-wa="" data-placement="header" data-hero-cta="whatsapp">
         <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
         Message Neo
       </a>
@@ -498,202 +392,90 @@
   </header>
 
   <main id="main">
-    <section class="intro" id="top" aria-labelledby="hero-title">
-      <div class="hero">
-        <h1 id="hero-title">Get things done on WhatsApp.</h1>
-        <p class="lede">Neo is one WhatsApp number for everyday tasks in Nigeria. Find a flat or sell what you make today, and see how schools, clubs and event organisers could collect fees.</p>
+    <section class="hero wrap" id="top" aria-labelledby="hero-title">
+      <h1 id="hero-title">Get things done on WhatsApp.</h1>
+      <div>
+        <p class="lede">Find a flat, shop, sell or track a delivery.</p>
+        <a class="button button-wa" href="__NEO_CHAT_HREF__" data-wa="" data-placement="hero" data-hero-cta="whatsapp">
+          <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
+          Message Neo
+        </a>
       </div>
-      <div class="stage">
-        <div class="stage-visual">
-          <div class="city-frame">
-            <img class="poster" src="/assets/landing/city/poster.jpg" alt="" width="1200" height="1028" decoding="async" fetchpriority="high">
-            <canvas class="city-canvas" id="city-canvas" aria-hidden="true"></canvas>
-            <!-- Pointer shortcuts on the map. Keyboard and screen-reader users reach the same places from the list of places. -->
-            <div class="city-markers" id="city-markers" aria-hidden="true"></div>
-            <button type="button" class="view-toggle" id="mode-toggle">Show a still image</button>
+      <div class="ask">
+        <form id="intent-form" role="search" aria-label="Ask Neo">
+          <label for="intent-input">Try it here</label>
+          <div class="ask-field">
+            <input id="intent-input" type="text" maxlength="280" autocomplete="off" enterkeyhint="go" placeholder="What do you need today?" aria-describedby="ask-note">
+            <button type="submit">Ask</button>
           </div>
-          <nav class="places" aria-label="Places in the city">
-            <ul>
-              <li><button type="button" data-district="homes"><span class="place">Palm Grove Estate</span><span class="task">Find a home</span></button></li>
-              <li><button type="button" data-district="shopping"><span class="place">Central Market</span><span class="task">Shop or sell</span></button></li>
-              <li><button type="button" data-district="stadium"><span class="place">Unity Stadium</span><span class="task">Run a competition</span></button></li>
-              <li><button type="button" data-district="academy"><span class="place">Bright Minds Academy</span><span class="task">Collect school fees</span></button></li>
-              <li><button type="button" data-district="travel"><span class="place">Lagoon Motor Park</span><span class="task">Plan a group trip</span></button></li>
-              <li><button type="button" data-district="events"><span class="place">Harmony Event Centre</span><span class="task">Sell event tickets</span></button></li>
-              <li><button type="button" data-district="business"><span class="place">Marina Offices</span><span class="task">Collect payments</span></button></li>
-              <li><button type="button" data-district="logistics"><span class="place">Wharf Road Depot</span><span class="task">Track a delivery</span></button></li>
-            </ul>
-          </nav>
+        </form>
+        <div class="examples" role="group" aria-label="Examples">
+          <button type="button" class="chip" data-example="Find a flat in Abuja">Find a flat in Abuja</button>
+          <button type="button" class="chip" data-example="I sell clothes">I sell clothes</button>
+          <button type="button" class="chip" data-example="Collect school fees">Collect school fees</button>
+          <button type="button" class="chip" data-example="Register teams for a football tournament">Register teams for a football tournament</button>
         </div>
-
-        <div class="story">
-          <div class="ask" data-intent-area data-scene="meet" data-focus="none">
-            <form id="intent-form" role="search" aria-label="Ask Neo">
-              <label for="intent-input">Try it here</label>
-              <div class="ask-field">
-                <input id="intent-input" type="text" maxlength="280" autocomplete="off" enterkeyhint="go" placeholder="What do you need today?">
-                <button type="submit">Ask Neo</button>
-              </div>
-            </form>
-            <p class="examples"><span>For example:</span>
-              <button type="button" class="example" data-example="Find a flat in Abuja">Find a flat in Abuja</button>
-              <button type="button" class="example" data-example="I sell clothes">I sell clothes</button>
-              <button type="button" class="example" data-example="Collect school fees">Collect school fees</button>
-              <button type="button" class="example" data-example="Register teams for a football tournament">Register teams for a football tournament</button>
-            </p>
-            <div class="intent-result" id="intent-result" data-intent-result aria-live="polite"></div>
-            <p class="fine privacy-note">This preview runs in your browser and nothing you type is sent anywhere. To use Neo for real, <a href="__NEO_CHAT_HREF__" data-wa="" data-placement="hero">message it on WhatsApp</a>.</p>
-          </div>
-
-          <section class="chapter" id="homes" data-scene="everyday" data-focus="homes" aria-labelledby="homes-title">
-            <h2 id="homes-title">Find a flat without driving round Abuja.</h2>
-            <p>Tell Neo the area, the number of rooms and your budget. It shows what fits and asks the agent for an inspection, then reminds you the evening before. The agent gets your number only after you both agree to meet.</p>
-            <figure class="excerpt">
-              <p class="msg msg-you">I'm looking for a two-bedroom flat in Gwarinpa. My budget is ₦4 million.</p>
-              <p class="msg msg-neo">Furnished or unfurnished? I'll show you what's available in Gwarinpa for ₦4 million a year or less.</p>
-              <figcaption class="fine">Sample conversation</figcaption>
-            </figure>
-            <p class="try"><button type="button" class="text-button" data-demo="homes">Try this conversation</button><span data-status-for="homes"><span class="badge badge-beta">On WhatsApp, in beta</span></span></p>
-          </section>
-
-          <section class="chapter" id="selling" data-scene="business" data-focus="shopping" aria-labelledby="selling-title">
-            <h2 id="selling-title">Your customers already use WhatsApp. Sell to them there.</h2>
-            <p>Send Neo a photo and a price and it becomes a product in your shop. Customers order and pay in the chat, and you can ask how the day is going.</p>
-            <figure class="excerpt">
-              <p class="msg msg-you">How many orders did I get today?</p>
-              <p class="msg msg-neo">Nine orders, ₦166,500 paid. Three are waiting to be packed.</p>
-              <figcaption class="fine">Sample conversation</figcaption>
-            </figure>
-            <p class="try"><button type="button" class="text-button" data-demo="sell">Try this conversation</button><span data-status-for="sell"><span class="badge badge-beta">On WhatsApp, in beta</span></span></p>
-          </section>
-
-          <section class="chapter" id="competition" data-scene="create" data-focus="stadium" aria-labelledby="competition-title">
-            <h2 id="competition-title">Collect registration fees and see who has paid.</h2>
-            <p>Describe your tournament once. Neo prepares the team form, collects each player's details and ID, checks every payment and tells you who still owes.</p>
-            <figure class="excerpt">
-              <p class="msg msg-you">Which teams haven't paid?</p>
-              <p class="msg msg-neo">4 teams have registered but haven't paid: Ajegunle United, Yaba Warriors, Ikorodu City and Mushin Stars. Should I remind their captains?</p>
-              <figcaption class="fine">Sample conversation</figcaption>
-            </figure>
-            <p class="try"><button type="button" class="text-button" data-demo="competition">Try this conversation</button><span data-status-for="competition"><span class="badge badge-preview">Preview only</span></span></p>
-          </section>
-
-          <section class="chapter" id="school" data-scene="create" data-focus="academy" aria-labelledby="school-title">
-            <h2 id="school-title">School fees in instalments, without chasing parents.</h2>
-            <p>Neo keeps one record per student, sends receipts to parents and reminds them before each instalment is due.</p>
-            <figure class="excerpt">
-              <p class="msg msg-you">Send a reminder to students whose second instalment is due.</p>
-              <p class="msg msg-neo">36 parents still owe the second instalment of ₦50,000, due 15 April. I'll send each of them their balance. Send now?</p>
-              <figcaption class="fine">Sample conversation</figcaption>
-            </figure>
-            <p class="try"><button type="button" class="text-button" data-demo="academy">Try this conversation</button><span data-status-for="academy"><span class="badge badge-preview">Preview only</span></span></p>
-          </section>
-
-          <section class="chapter" id="trip" data-scene="create" data-focus="travel" aria-labelledby="trip-title">
-            <h2 id="trip-title">Know who is ready before the bus leaves.</h2>
-            <p>Travellers sign up, upload their documents and pay in instalments. You see who is missing what.</p>
-            <figure class="excerpt">
-              <p class="msg msg-you">Show me everyone who hasn't submitted their passport.</p>
-              <p class="msg msg-neo">7 of the 31 travellers who have signed up haven't sent their passport data page yet, including Kunle B. and Amina D. Should I remind them?</p>
-              <figcaption class="fine">Sample conversation</figcaption>
-            </figure>
-            <p class="try"><button type="button" class="text-button" data-demo="travel">Try this conversation</button><span data-status-for="travel"><span class="badge badge-preview">Preview only</span></span></p>
-          </section>
-        </div>
+        <div class="intent-result" id="intent-result" aria-live="polite"></div>
+        <p class="fine privacy-note" id="ask-note">A preview. Nothing you type is sent.</p>
       </div>
     </section>
+
+    <div class="uses wrap">
+      <section class="use" id="homes" aria-labelledby="homes-title">
+        <h2 id="homes-title">Find a flat.</h2>
+        <div>
+          <p>Tell Neo the area and your budget.</p>
+          <p class="try"><button type="button" class="text-button" data-demo="homes">Try it</button><span data-status-for="homes"><span class="badge badge-beta">In beta</span></span></p>
+        </div>
+      </section>
+      <section class="use" id="selling" aria-labelledby="selling-title">
+        <h2 id="selling-title">Sell in chat.</h2>
+        <div>
+          <p>Send a photo and a price. It goes in your shop.</p>
+          <p class="try"><button type="button" class="text-button" data-demo="sell">Try it</button><span data-status-for="sell"><span class="badge badge-beta">In beta</span></span></p>
+        </div>
+      </section>
+      <section class="use" id="delivery" aria-labelledby="delivery-title">
+        <h2 id="delivery-title">Track a delivery.</h2>
+        <div>
+          <p>Ask where your Neo order is.</p>
+          <p class="try"><button type="button" class="text-button" data-demo="delivery">Try it</button><span data-status-for="delivery"><span class="badge badge-beta">In beta</span></span></p>
+        </div>
+      </section>
+    </div>
 
     <section class="section" id="business" aria-labelledby="business-title">
-      <div class="wrap split">
-        <h2 id="business-title">Handle fees, forms and reminders in one chat.</h2>
-        <p class="section-intro">Behind the chat, Neo uses the same tools for shops, schools, clubs, agents and organisers, arranged for each kind of work. Selling and property listings are on WhatsApp in beta; the rest is a preview.</p>
-        <ul class="benefits">
-          <li>Create a registration form</li>
-          <li>See who has paid</li>
-          <li>Send reminders automatically</li>
-          <li>Collect documents and ID</li>
-          <li>Come back later and continue where you stopped</li>
-        </ul>
-        <div class="platform" id="platform-demo">
-          <div>
-            <p class="platform-label" id="platform-label">Pick your kind of work</p>
-            <div class="platform-tabs" role="tablist" aria-labelledby="platform-label" data-business-tabs></div>
-          </div>
-          <div class="platform-view" id="platform-view" role="tabpanel" data-business-view>
-            <p class="fine">Shops, estate agents, schools, sports competitions, travel agents, event organisers, professional firms and associations get the same tools, arranged for their work.</p>
-          </div>
+      <div class="wrap" id="platform-demo">
+        <h2 id="business-title">Run your business by chat.</h2>
+        <div class="platform-tabs" role="tablist" aria-label="Kind of work" data-business-tabs></div>
+        <div class="platform-view" id="platform-view" role="tabpanel" data-business-view>
+          <p class="fine">Shops and property, in beta. Schools, sports, travel, events, services and clubs, preview only.</p>
         </div>
       </div>
     </section>
 
-    <section class="section" id="generate" aria-labelledby="generate-title">
-      <div class="wrap builder" id="builder">
-        <div>
-          <h2 id="generate-title">Tell Neo what you need. Review what it creates.</h2>
-          <p class="section-intro">This is how Neo could set up your tournament from that one message, for you to check before anyone sees it. Change the numbers and the preview follows.</p>
-          <blockquote>I want to register 32 football teams, collect their players' details and receive ₦100,000 from each team.</blockquote>
-          <ol class="builder-steps" data-builder-steps></ol>
-          <div class="builder-controls">
-            <button type="button" class="button button-line" data-builder-next>Next step</button>
-            <button type="button" class="text-button" data-builder-reset>Start over</button>
-          </div>
-          <p class="visually-hidden" aria-live="polite" data-builder-live></p>
-        </div>
-        <div class="builder-output" data-builder-output>
-          <div class="b-block"><p class="b-title">Lagos Community Cup</p><p class="b-note">Team details, a section for each player, documents, payment, approval, a link to share and a dashboard.</p></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="faqs" aria-labelledby="faq-title">
-      <div class="wrap split">
+    <section class="section questions" id="faqs" aria-labelledby="faq-title">
+      <div class="wrap">
         <h2 id="faq-title">Questions</h2>
         <div class="faq">
-          <details><summary>What is Neo?</summary><p>Neo is an assistant you message on WhatsApp. You say what you need in your own words and Neo replies with the right options, lists or forms in the chat.</p></details>
-          <details><summary>Do I need to download an app?</summary><p>No. Neo works in WhatsApp. When a task needs more space, like a list of everyone who has paid, Neo sends a link that opens in your browser.</p></details>
-          <details><summary>What can I use today?</summary><p>Shopping, selling, finding a home and delivery updates are in beta on WhatsApp. Registrations, school fees, group trips, events, payment collection and client onboarding are previews on this page and are not on WhatsApp yet.</p></details>
-          <details><summary>Who sees my phone number?</summary><p>When you look for a home, your number and the agent's are shared only when both people agree, for example after you both agree to an inspection. Neo doesn't show your number on public listings.</p></details>
-          <details><summary>Is the conversation on this page real?</summary><p>No. It uses sample names and figures to show how Neo works. What you type stays in your browser. Nothing is sent to WhatsApp and no money moves.</p></details>
+          <details><summary>What is Neo?</summary><p>An assistant you message on WhatsApp. Say what you need in your own words.</p></details>
+          <details><summary>What works today?</summary><p>Shopping, selling, homes and tracking Neo orders, in beta. Everything else here is a preview.</p></details>
+          <details><summary>Do I need an app?</summary><p>No. Neo works in WhatsApp.</p></details>
+          <details><summary>Who sees my number?</summary><p>When you look for a home, your number and the agent's are shared only when both people agree.</p></details>
+          <details><summary>Are the chats on this page real?</summary><p>No. They use sample names and figures. Nothing is sent or charged.</p></details>
         </div>
       </div>
     </section>
 
     <section class="section final" id="start" aria-labelledby="start-title">
-      <div class="wrap final-grid">
+      <div class="wrap">
         <div>
-          <h2 id="start-title">Start with a message.</h2>
-          <p class="section-intro">Say hello to Neo on WhatsApp and tell it what you need. It's the same number for everything.</p>
+          <h2 id="start-title">Say hello to Neo.</h2>
           <a class="button button-wa" href="__NEO_CHAT_HREF__" data-wa="" data-placement="final" data-hero-cta="whatsapp">
             <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
-            Message Neo on WhatsApp
+            Message Neo
           </a>
           __NEO_CHAT_NOTE__
-        </div>
-        <div class="works" id="availability">
-          <h3 id="availability-title">What works today</h3>
-          <p class="fine">Neo is in beta. The previews on this page use sample data, and nothing in them is sent or charged.</p>
-          <div class="works-lists">
-            <div>
-              <h4>On WhatsApp now, in beta</h4>
-              <ul>
-                <li>Shopping and ordering</li>
-                <li>Selling from your chat</li>
-                <li>Finding a flat or house</li>
-                <li>Delivery updates for Neo orders</li>
-              </ul>
-            </div>
-            <div>
-              <h4>Preview only, not on WhatsApp yet</h4>
-              <ul>
-                <li>Registrations and competitions</li>
-                <li>School and academy fees</li>
-                <li>Group trips</li>
-                <li>Collecting payments and dues</li>
-                <li>Client onboarding</li>
-                <li>Event tickets and check-in</li>
-              </ul>
-            </div>
-          </div>
         </div>
       </div>
     </section>
@@ -701,21 +483,21 @@
 
   <footer class="site-footer">
     <div class="wrap">
-      <p>Neo is a product of Neo Commerce Labs Ltd.</p>
+      <p>Neo Commerce Labs Ltd</p>
       <nav aria-label="Legal">
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
         <a href="/data-deletion">Data deletion</a>
-        <a href="__NEO_DOCS_URL__">Documentation</a>
+        <a href="__NEO_DOCS_URL__">Docs</a>
       </nav>
     </div>
   </footer>
 
-  <aside class="neo-panel" id="neo-panel" aria-labelledby="panel-title" aria-hidden="true" inert>
+  <dialog class="neo-panel" id="neo-panel" aria-labelledby="panel-title">
     <div class="panel-head">
       <span class="avatar"><canvas data-rive-status width="96" height="96" aria-hidden="true"></canvas><img src="/assets/brand/neo/neo-mark.png" alt="" width="36" height="36"></span>
       <div>
-        <h2 id="panel-title" tabindex="-1"><span data-chat-title>Neo</span></h2>
+        <h2 id="panel-title" tabindex="-1" autofocus><span data-chat-title>Neo</span></h2>
         <p class="panel-sub"><span data-chat-badge></span><span>Sample data. Nothing is sent or charged.</span></p>
       </div>
       <button type="button" class="icon-button" data-chat-activities aria-label="Everything you've started"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
@@ -729,7 +511,7 @@
       <button type="submit" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg></button>
     </form>
     <div class="chat-cta" data-chat-cta></div>
-  </aside>
+  </dialog>
 
   <script type="application/json" id="neo-config">__NEO_CONFIG_JSON__</script>
   <script type="module" src="/assets/landing/city/main.js"></script>

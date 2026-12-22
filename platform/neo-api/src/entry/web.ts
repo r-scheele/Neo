@@ -1,5 +1,5 @@
 import { homesPhotoResponse } from "../homes/homes-photos";
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -297,7 +297,7 @@ const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
   ".avif": "image/avif",
 };
 /** Every servable file of the Neo city landing page, read once at start-up. Sources and notes are not served. */
-const LANDING_CITY_ASSETS = loadLandingCityAssets();
+const { assets: LANDING_CITY_ASSETS, version: LANDING_CITY_ASSET_VERSION } = loadLandingCityAssets();
 const LANDING_CITY_RIVE_READY = LANDING_CITY_ASSETS.has("/assets/landing/city/rive/neo-status.riv");
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
@@ -514,11 +514,15 @@ export async function webResponseForRequest(
 
   const cityAsset = method === "GET" ? LANDING_CITY_ASSETS.get(url.pathname) : undefined;
   if (cityAsset) {
+    const immutable = cityAsset.versioned && url.searchParams.get("v") === LANDING_CITY_ASSET_VERSION;
     return {
       status: 200,
       contentType: cityAsset.contentType,
       body: cityAsset.body,
-      headers: { "Cache-Control": cityAsset.cacheControl, "X-Content-Type-Options": "nosniff" },
+      headers: {
+        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : cityAsset.cacheControl,
+        "X-Content-Type-Options": "nosniff",
+      },
     };
   }
 
@@ -736,11 +740,15 @@ export async function webResponseForRequest(
   return notFoundResponse("That Neo page does not exist yet.");
 }
 
-function loadLandingCityAssets(): Map<string, { body: Buffer; contentType: string; cacheControl: string }> {
-  const assets = new Map<string, { body: Buffer; contentType: string; cacheControl: string }>();
-  if (!existsSync(LANDING_CITY_ROOT)) return assets;
+function loadLandingCityAssets(): {
+  assets: Map<string, { body: Buffer; contentType: string; cacheControl: string; versioned: boolean }>;
+  version: string;
+} {
+  const assets = new Map<string, { body: Buffer; contentType: string; cacheControl: string; versioned: boolean }>();
+  if (!existsSync(LANDING_CITY_ROOT)) return { assets, version: "0" };
+  const rawFiles: Array<{ urlPath: string; prefix: string; extension: string; body: Buffer; contentType: string }> = [];
   const walk = (directory: string, prefix: string) => {
-    for (const name of readdirSync(directory)) {
+    for (const name of readdirSync(directory).sort()) {
       if (name.startsWith(".") || name === "src") continue;
       const path = resolve(directory, name);
       if (statSync(path).isDirectory()) {
@@ -750,13 +758,38 @@ function loadLandingCityAssets(): Map<string, { body: Buffer; contentType: strin
       const extension = name.slice(name.lastIndexOf(".")).toLowerCase();
       const contentType = LANDING_CITY_CONTENT_TYPES[extension];
       if (!contentType) continue;
-      // Modules are not content-hashed, so keep their cache short; media and the runtime change rarely.
-      const cacheControl = extension === ".js" ? "public, max-age=300, stale-while-revalidate=86400" : "public, max-age=86400";
-      assets.set(`/assets/landing/city/${prefix}${name}`, { body: readFileSync(path), contentType, cacheControl });
+      rawFiles.push({
+        urlPath: `/assets/landing/city/${prefix}${name}`,
+        prefix,
+        extension,
+        body: readFileSync(path),
+        contentType,
+      });
     }
   };
   walk(LANDING_CITY_ROOT, "");
-  return assets;
+  const hash = createHash("sha256");
+  for (const file of rawFiles) {
+    if (file.extension === ".js" && !file.prefix.startsWith("vendor/")) {
+      hash.update(file.urlPath).update("\0").update(file.body).update("\0");
+    }
+  }
+  const version = hash.digest("hex").slice(0, 10);
+  for (const file of rawFiles) {
+    const versioned = file.extension === ".js" && !file.prefix.startsWith("vendor/");
+    const body = versioned
+      ? Buffer.from(
+          file.body
+            .toString("utf8")
+            .replace(/(from\s*["']|import\(\s*["'])(\.\/[\w.-]+\.js)(["'])/g, `$1$2?v=${version}$3`),
+          "utf8",
+        )
+      : file.body;
+    // Versioned module URLs receive immutable caching; unversioned .js URLs revalidate quickly.
+    const cacheControl = file.extension === ".js" ? "public, max-age=60, must-revalidate" : "public, max-age=86400";
+    assets.set(file.urlPath, { body, contentType: file.contentType, cacheControl, versioned });
+  }
+  return { assets, version };
 }
 
 function seedCatalogueAsset(pathname: string): WebResponse | undefined {
@@ -5827,7 +5860,8 @@ function parentLandingPage(env: RuntimeEnv): string {
     .replaceAll("__NEO_CHAT_HREF__", escapeHtml(chatHref))
     .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="fine chat-note">WhatsApp chat with Neo isn\'t open in this environment yet. The previews on this page still work.</p>')
     .replace("__NEO_CONFIG_JSON__", configJson)
-    .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
+    .replaceAll("__NEO_DOCS_URL__", documentationPath(env))
+    .replaceAll("/assets/landing/city/main.js", `/assets/landing/city/main.js?v=${LANDING_CITY_ASSET_VERSION}`);
 }
 
 function homesLandingPage(env: RuntimeEnv): string {
