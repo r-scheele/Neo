@@ -1230,6 +1230,7 @@ test("operator closes unknown, late references are retained and promote reconcil
     assert.equal(failedAttempt?.id, failedId);
     const failedClaim = original;
     const failureProof = await binding.verifyReceipt(failedId, "failure-receipt", "failed");
+    assert.ok("verified" in failureProof);
     const failed = await resolveOutboxReconciliation(db, failedId, {
       outcome: "failed", actor, providerReference: "failure-receipt", evidence: failureProof, note: "Provider returned failure",
     });
