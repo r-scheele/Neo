@@ -179,7 +179,11 @@ test("the seller HTTP route applies only canonical verified sandbox receipts to 
   assert.equal((await apply(booking.id, intent.id, outsiderCookie)).status, 404);
   assert.equal((await receive(capture.body, "wrong-signature")).status, 401);
   assert.deepEqual(await db.query("SELECT intent_id FROM neo_programme_payment_receipts"), []);
-  assert.deepEqual(await db.query("SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE '%/webhooks/neo-core/paystack'"), []);
+  const callbackCounters = await db.query<{ bucket_key: string }>(
+    "SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE '%/webhooks/neo-core/paystack'",
+  );
+  assert.equal(callbackCounters.length, 1);
+  assert.match(callbackCounters[0]!.bucket_key, /^invalid-webhook-signature:[0-9a-f]{64}:\/webhooks\/neo-core\/paystack$/);
   assert.equal((await apply(booking.id, intent.id, cookie)).status, 409);
   assert.equal((await receive(capture.body, capture.signature)).status, 200);
   assert.deepEqual(await (await receive(capture.body, capture.signature)).json(), { ok: true, duplicate: true });

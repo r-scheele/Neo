@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
+import { homesContactVisible } from "../mobile-privacy-notifications/privacy";
 import { publicHomesAreaLabel } from "../homes-listings";
 import { homesCostBreakdown, type HomesCostFee } from "../homes-costs";
 import type {
@@ -252,7 +253,9 @@ export async function readHomesConnectionContact(db: AppDatabase, scope: HomesCo
     FROM homes_participants p LEFT JOIN homes_mobile_privacy_settings privacy ON privacy.tenant_id = p.tenant_id AND privacy.participant_id = p.id
     WHERE p.tenant_id = $1 AND p.id = $2 AND p.erased_at IS NULL`, [scope.tenantId, ownerParticipantId, scope.participantId]);
   const isOwner = scope.participantId === ownerParticipantId;
-  const visible = !!owner && (isOwner || scope.authorizedStaff === true || (owner.introduced && owner.contact_visible));
+  const visible = !!owner && homesContactVisible({
+    owner: isOwner, staff: scope.authorizedStaff, introduced: owner.introduced, contactVisibleAfterIntroduction: owner.contact_visible,
+  });
   return { visible, canonicalPhone: visible ? owner!.canonical_phone : null,
     basis: !visible ? "not_authorized" : isOwner ? "owner" : scope.authorizedStaff ? "staff" : "completed_introduction" };
 }

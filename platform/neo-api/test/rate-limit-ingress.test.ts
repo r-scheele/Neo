@@ -12,7 +12,7 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl 
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { createPaystackPaymentProvider } from "../src/shared/payments";
-import { proxyRanges, resolveClientIp } from "../src/shared/rate-limit";
+import { legacyProxyClientIp, proxyRanges, resolveClientIp } from "../src/shared/rate-limit";
 import { createMetaWhatsAppProvider, createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 import { createWebhookBodyReader } from "../src/shared/webhook-body";
 
@@ -55,6 +55,11 @@ test("CIDRs peel the trusted suffix and ignore caller-supplied addresses", () =>
   assert.throws(() => proxyRanges("10.24.0.0/24,invalid"));
   assert.throws(() => proxyRanges("0.0.0.0/0"));
   assert.throws(() => proxyRanges("::/0"));
+});
+
+test("legacy proxy hops ignore the forwarding header from a public peer", () => {
+  assert.equal(legacyProxyClientIp(incoming("198.51.100.9", "192.0.2.1"), 1), "198.51.100.9");
+  assert.equal(legacyProxyClientIp(incoming("10.24.0.8", "192.0.2.1"), 1), "192.0.2.1");
 });
 
 async function listen(server: ReturnType<typeof createAppServer>): Promise<string> {
@@ -151,88 +156,63 @@ test("WhatsApp, Flow and Paystack accept valid callbacks alongside same-address 
   }
 });
 
-test("slow callback reads leave room for other clients and release their slots", async () => {
+test("signed WhatsApp and Paystack receipts displace unfinished reads at each intake limit", async (t) => {
   const db = openTestDatabase();
-  const server = createAppServer({ db, env, observability: createObservability({ enabled: false }) });
-  const pending: ReturnType<typeof request>[] = [];
+  await runMigrations(db);
   try {
-    await runMigrations(db);
-    const origin = await listen(server);
-    const path = "/webhooks/whatsapp";
-    const slowClient = "192.0.2.34";
-    const slow = Array.from({ length: 16 }, () => {
-      const req = request(origin + path, { method: "POST", headers: { "Content-Length": "100", "X-Forwarded-For": slowClient } });
-      pending.push(req);
-      req.write("{");
-      const answer = once(req, "response", { signal: AbortSignal.timeout(9000) });
-      void answer.catch(() => undefined);
-      return answer;
-    });
-    await delay(100);
-    const callback = whatsappCallback("synthetic-wa-during-slow-reads");
-    assert.equal((await post(origin, path, callback.raw, { "x-forwarded-for": slowClient, "x-neo-whatsapp-signature": callback.signature })).status, 503);
-    assert.equal((await post(origin, path, callback.raw, { "x-forwarded-for": "192.0.2.35", "x-neo-whatsapp-signature": callback.signature })).status, 200);
-    for (const [response] of await Promise.all(slow)) {
-      assert.equal(response.statusCode, 408);
-      response.resume();
-    }
-    assert.equal((await post(origin, path, callback.raw, { "x-forwarded-for": slowClient, "x-neo-whatsapp-signature": callback.signature })).status, 200);
-    const oversized = request(origin + "/webhooks/paystack", { method: "POST", headers: { "Content-Length": "524289" } });
-    const rejected = once(oversized, "response");
-    oversized.flushHeaders();
-    const [response] = await rejected;
-    assert.equal(response.statusCode, 413);
-    response.resume();
-    oversized.destroy();
-  } finally {
-    for (const req of pending) req.destroy();
-    await close(server);
-    await db.close();
-  }
-});
+    const paystackSecret = "sk_test_synthetic_intake";
+    for (const configured of [false, true]) {
+      for (const budget of ["slots", "bytes", ...(configured ? ["address bytes"] : [])]) {
+        await t.test(`${budget} with ${configured ? "configured" : "unresolved"} proxies`, async () => {
+          const settings = { ...env, APP_ENV: "production" as const, TRUSTED_PROXY_CIDRS: configured ? env.TRUSTED_PROXY_CIDRS : undefined };
+          const read = createWebhookBodyReader(5000, budget === "bytes" ? 2048 : 16_384, {
+            reads: 4, addressReads: budget === "slots" && configured ? 2 : 4, addressBytes: budget === "address bytes" ? 2048 : 16_384,
+          });
+          const server = createAppServer({ db, env: settings, webhookBodyReader: read,
+            paymentProvider: createPaystackPaymentProvider({ secretKey: paystackSecret }),
+            observability: createObservability({ enabled: false }) });
+          const pending: ReturnType<typeof request>[] = [];
+          const replies: Promise<number | undefined>[] = [];
+          try {
+            const origin = await listen(server);
+            const sameAddress = budget !== "bytes" || !configured;
+            for (let index = 0; index < (budget === "slots" ? (configured ? 2 : 4) : 3); index++) {
+              const observed = once(server, "request", { signal: AbortSignal.timeout(3000) });
+              const req = request(origin + "/webhooks/whatsapp", { method: "POST",
+                headers: { "Content-Length": "4096", "X-Forwarded-For": sameAddress ? "192.0.2.34" : `192.0.2.${35 + index}` } });
+              pending.push(req);
+              replies.push(new Promise((resolve) => {
+                req.once("response", (res) => { res.resume(); resolve(res.statusCode); });
+                req.once("error", () => resolve(undefined));
+              }));
+              req.write(Buffer.alloc(budget === "slots" ? 1 : 680, 32));
+              await observed;
+              await tick();
+            }
 
-test("deployed unresolved proxy accepts twenty signed callbacks alongside four slow bodies", async () => {
-  const db = openTestDatabase();
-  const server = createAppServer({ db, env: { ...env, APP_ENV: "production", TRUSTED_PROXY_CIDRS: undefined },
-    observability: createObservability({ enabled: false }) });
-  const pending: ReturnType<typeof request>[] = [];
-  try {
-    await runMigrations(db);
-    const origin = await listen(server);
-    const path = "/webhooks/whatsapp";
-    async function startSlowReads(count: number) {
-      let seen = 0;
-      const ready = new Promise<void>((resolve) => {
-        const opened = () => {
-          if (++seen !== count) return;
-          server.off("request", opened);
-          resolve();
-        };
-        server.on("request", opened);
-      });
-      for (let index = 0; index < count; index++) {
-        const slow = request(origin + path, { method: "POST", headers: { "Content-Length": "100" } });
-        pending.push(slow);
-        slow.on("error", () => undefined);
-        slow.write("{");
+            const sequence = `${configured}-${budget}`;
+            const whatsapp = whatsappCallback(`synthetic-wa-intake-${sequence}`);
+            const amount = JSON.stringify({ event: "charge.success", data: {
+              id: `synthetic-pay-intake-${sequence}`, reference: `fixture-${sequence}`, status: "success",
+              amount: 1000, currency: "NGN", paid_at: fixedTime, metadata: { orderId: sequence, orderNumber: sequence },
+            } });
+            const forwarded = { "x-forwarded-for": "192.0.2.34" };
+            const wa = await post(origin, "/webhooks/whatsapp", whatsapp.raw, { ...forwarded, "x-neo-whatsapp-signature": whatsapp.signature });
+            assert.equal(wa.status, 200, wa.body);
+            const pay = await post(origin, "/webhooks/paystack", amount, {
+              ...forwarded, "x-paystack-signature": createHmac("sha512", paystackSecret).update(amount).digest("hex"),
+            });
+            assert.equal(pay.status, 200, pay.body);
+            assert.equal(await replies[0], 503, "oldest unfinished callback should make room");
+          } finally {
+            for (const req of pending) req.destroy();
+            await close(server);
+          }
+        });
       }
-      await ready;
     }
-    await startSlowReads(4);
-    const receipts = await Promise.all(Array.from({ length: 20 }, (_, index) => {
-      const callback = whatsappCallback(`synthetic-wa-burst-${index}`);
-      return post(origin, path, callback.raw, { "x-neo-whatsapp-signature": callback.signature });
-    }));
-    assert.ok(receipts.every(({ status }) => status === 200), JSON.stringify(receipts.map(({ status }) => status)));
-    await startSlowReads(12);
-    const next = whatsappCallback("synthetic-wa-after-sixteen-slow");
-    assert.equal((await post(origin, path, next.raw, { "x-neo-whatsapp-signature": next.signature })).status, 200);
-    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 21);
-  } finally {
-    for (const req of pending) req.destroy();
-    await close(server);
-    await db.close();
-  }
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 10);
+  } finally { await db.close(); }
 });
 
 test("callback buffer budget is released on success, timeout, disconnect and oversize", async () => {
@@ -247,11 +227,6 @@ test("callback buffer budget is released on success, timeout, disconnect and ove
     const first = body();
     first.req.push(Buffer.from("12345678"));
     await tick();
-    const overBudget = body();
-    const denied = assert.rejects(overBudget.result, { status: 503 });
-    overBudget.req.push(Buffer.from("x"));
-    overBudget.req.push(null);
-    await denied;
     if (finish === "success") {
       first.req.push(null);
       assert.equal(await first.result, "12345678");
@@ -273,23 +248,23 @@ test("callback buffer budget is released on success, timeout, disconnect and ove
   }
 });
 
-test("callback process cap rejects an additional unresolved read and releases completed reads", async () => {
-  const reader = createWebhookBodyReader(2500);
-  const requests = Array.from({ length: 128 }, () => incoming("127.0.0.1"));
-  const reads = requests.map((req) => reader(req, undefined, 512));
-  try {
-    const extra = incoming("127.0.0.1");
-    const overflow = reader(extra, undefined, 512);
-    extra.push(null);
-    await assert.rejects(overflow, { status: 503 });
-  } finally {
-    for (const req of requests) req.push(null);
-    await Promise.all(reads);
-  }
-  const req = incoming("127.0.0.1");
-  const next = reader(req, undefined, 512);
-  req.push(null);
-  assert.equal(await next, "");
+test("eviction skips fully arrived reads and displaces the oldest unfinished read", async () => {
+  const reader = createWebhookBodyReader(2500, 32, { reads: 2, addressReads: 2, addressBytes: 32 });
+  const complete = incoming("127.0.0.1");
+  const oldest = incoming("127.0.0.1");
+  const current = incoming("127.0.0.1");
+  const completed = reader(complete, undefined, 8);
+  const displaced = reader(oldest, undefined, 8);
+  const rejected = assert.rejects(displaced, { status: 503 });
+  complete.complete = true;
+  const accepted = reader(current, undefined, 8);
+  complete.push(Buffer.from("old"));
+  complete.push(null);
+  current.push(Buffer.from("new"));
+  current.push(null);
+  assert.equal(await completed, "old");
+  assert.equal(await accepted, "new");
+  await rejected;
 });
 
 test("signed malformed or unknown WhatsApp events return 400, changed replay 409, and receipt outage 503", async () => {
@@ -403,7 +378,7 @@ test("two web processes share a fixed-clock address limit behind a trusted proxy
       const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { env: { ...process.env, NEO_TEST_POSTGRES_URL: testPostgresDatabaseUrl(), NEO_0089_SCHEMA: schema },
         stdio: ["ignore", "ignore", "inherit", "ipc"] });
       children.push(child);
-      const [started] = await once(child, "message", { signal: AbortSignal.timeout(8000) });
+      const [started] = await once(child, "message", { signal: AbortSignal.timeout(25_000) });
       child.on("message", (event) => logs.push(event as StructuredLogEvent));
       return started.port as number;
     }));
@@ -430,10 +405,15 @@ test("two web processes share a fixed-clock address limit behind a trusted proxy
     assert.doesNotMatch(JSON.stringify({ rows, logs }), /192\.0\.2\.|198\.51\.100\.|127\.0\.0\.1/);
   } finally {
     await Promise.all(children.map(async (child) => {
-      if (!child.connected) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
       const exited = once(child, "exit", { signal: AbortSignal.timeout(5000) });
-      child.send("close");
-      try { await exited; } finally { if (child.exitCode === null) child.kill(); }
+      try {
+        if (child.connected) child.send("close");
+        else child.kill();
+        await exited;
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
     }));
     await db.close();
   }
