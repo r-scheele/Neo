@@ -95,6 +95,35 @@ const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|d
 const clauseJoin = /\b(?:but|and|abeg|please|pls)\b/i;
 const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "i");
 
+const suspendedSpending = new RegExp(String.raw`\b(?:think|believe|expect|suppose|reckon|can|could|will|fit|cannot|${spending})\s*$`, "i");
+const spendingContinuation = new RegExp(String.raw`^\s*(?:(?:(?:i|we)\s+)?(?:can|could|will|fit|cannot)\s+)?${spending}\b|^\s*(?:more than|less than|above|over|beyond|under|below|at least|at most)\b`, "i");
+
+function searchMoneyScope(value: string): string {
+  const blank = (start: number, end: number) => {
+    value = value.slice(0, start) + " ".repeat(end - start) + value.slice(end);
+  };
+  // Balanced parentheses are side context. Keep offsets for the original price span.
+  let opening = 0, depth = 0;
+  for (const mark of value.matchAll(/[()]/g)) {
+    if (mark[0] === "(") {
+      if (depth++ === 0) opening = mark.index;
+    } else if (depth && --depth === 0) blank(opening, mark.index + 1);
+  }
+  if (depth) blank(opening, value.length);
+
+  const commas = [-1, ...Array.from(value.matchAll(/(?<!\d),|,(?!\d)/g), match => match.index), value.length];
+  for (let index = 1; index < commas.length - 2; index++) {
+    const open = commas[index]!, close = commas[index + 1]!;
+    const left = value.slice(commas[index - 1]! + 1, open);
+    const middle = value.slice(open + 1, close);
+    const right = value.slice(close + 1, commas[index + 2]);
+    // Join the two pieces of a spending expression before looking for amounts.
+    if (suspendedSpending.test(left) && spendingContinuation.test(right)
+      && !/^\s*(?:and|but)\b/i.test(middle) && !spendingContinuation.test(middle)) blank(open, close + 1);
+  }
+  return value;
+}
+
 type Qualifier = "exact" | "cap" | "floor" | "approximate";
 
 /** Reads the words that lead into an amount. A minimum needs clear support; an unclear direction is dropped by the caller. */
@@ -154,10 +183,11 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
     .replace(/(?<!\d)(?:\+?234[ .-]?|0)(?:70|71|72|80|81|90|91)(?:[ .-]?\d){8}(?!\d)/g, mask);
   const dates = [...searchable.matchAll(numericDate)].map(match => match[0]);
   if (namedDate.test(searchable)) dates.push(searchable.trim().replace(/[.!?]$/, ""));
-  const text = searchable.replace(numericDate, mask).replace(namedDate, mask);
+  const undated = searchable.replace(numericDate, mask).replace(namedDate, mask);
+  const text = search ? searchMoneyScope(undated) : undated;
   const found = localMoneyTokens(text).flatMap(match => {
     const token = match[0], at = match.index, end = at + token.length;
-    const before = text.slice(Math.max(0, at - 80), at), after = text.slice(end);
+    const before = text.slice(search ? 0 : Math.max(0, at - 80), at), after = text.slice(end);
     const lead = readLead(before, after, search);
     if (!lead && /[\w.#]$|\d,$/.test(before) && !/\d\s?[a-z]*\s+to$/i.test(before)) return [];
     const { labelled, multiplier, digits } = moneyParts(token, nigeria);

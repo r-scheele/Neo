@@ -1,5 +1,5 @@
 import { formatNaira } from "./homes-costs";
-import { amountUncertainty, localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
+import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
 
 export type HomesInitialDemandCriteria = Partial<Pick<
@@ -141,6 +141,52 @@ function hasOwnLabel(text: string, allowLocation = false): boolean {
 type BudgetReading = { amounts: ReturnType<typeof scanLocalValues>["amounts"]; budget: HomesInitialDemandCriteria; question?: string };
 const exampleLimit = "for example ₦2m a year";
 
+const budgetCommitment = /^(?:(?:please|abeg)\s+)?(?:(?:make|keep|put) (?:it|e|am)|(?:set|change|update|raise|lower|increase|reduce) (?:(?:(?:my|the) )?(?:rent|budget|limit)|it) to|(?:(?:i|we)\s+(?:can|will|fit)|(?:i|we)['’]ll) (?:pay|spend|afford|do|offer|manage))\b\s*/i;
+const budgetCeiling = /\b(?:under|below|up to|at most|max(?:imum)?|(?:make (?:it|e|am) )?no pass|(?:not|no|nothing) (?:more than|above|over)|not exceeding)$/i;
+const budgetLabel = /^(?:(?:my|our|the) )?(?:budget|limit|max(?:imum)?)$/i;
+const earlierBudget = /^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i;
+
+function stripBudgetPeriod(text: string): string {
+  const span = localPeriod(text);
+  return span ? text.slice(0, span.start) + text.slice(span.end) : text.replace(/\b(?:month|year)\b/i, "");
+}
+
+function readBudgetAnswer(body: string, amounts: BudgetReading["amounts"]) {
+  const amount = amounts.length === 1 ? amounts[0] : undefined;
+  if (amounts.length && (!amount || !amount.money.ok || amount.range || !/^(?:exact|cap)$/.test(amount.qualifier)
+    || amount.money.value.qualifier === "range" || !amount.money.value.minorUnits)) return undefined;
+  let answer = amount ? `${body.slice(0, amount.at)} @ ${body.slice(amount.end)}` : body;
+  answer = answer.trim().replace(/[\s.!]+$/, "").replace(/\s+please$/i, "").replace(agreement, "").replace(/^[\s,]+/, "");
+  // A separately stated income can accompany a direct reference to the figure already pending.
+  let value = amount?.money.ok && amount.money.value.qualifier !== "range" ? amount.money.value.minorUnits : undefined;
+  const [income, choice, extra] = answer.split(/\s+but\s+/i);
+  if (value && !extra && choice && earlierBudget.test(choice) && /^(?:i|we) earn\s+@$/i.test(stripBudgetPeriod(income!).trim())) {
+    answer = choice;
+    value = undefined;
+  }
+  answer = answer.replace(earlierBudget, "");
+  const period = rentPeriod(answer, true);
+  const terms = period ? stripBudgetPeriod(answer) : answer;
+  const clean = (part: string) => part.trim().replace(/[\s,]+/g, " ").trim();
+  if (!value) {
+    const label = clean(terms);
+    if (packageAnswer.test(label) && !period) return { total: true };
+    if (!label || rentAnswer.test(label)) return { period, rentOnly: !!label };
+    return undefined;
+  }
+
+  const [left, right, unparsed] = terms.split("@");
+  if (unparsed !== undefined) return undefined;
+  const prefix = clean(left!).replace(budgetCommitment, "").replace(budgetCeiling, "")
+    .replace(/\s+(?:is|of|at|to|:)\s*$/i, "").replace(/:\s*$/, "").trim();
+  const suffix = clean(right ?? "");
+  const total = [prefix, suffix].some(label => packageAnswer.test(label));
+  const rentOnly = [prefix, suffix].some(label => rentAnswer.test(label));
+  if (total && (period || rentOnly)) return undefined;
+  if (![prefix, suffix].every(label => !label || budgetLabel.test(label) || rentAnswer.test(label) || packageAnswer.test(label))) return undefined;
+  return { value, period, total, rentOnly };
+}
+
 /**
  * An amount is the customer's limit only on positive evidence: a budget or limit word that governs it,
  * "for" or "at" with the amount, a clause holding just the amount and its period, or a plain answer to
@@ -148,6 +194,38 @@ const exampleLimit = "for example ₦2m a year";
  */
 function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext): BudgetReading {
   const { amounts, text } = scanLocalValues(body, allowBareBudget ? "reply" : undefined);
+  const ask = (question: string, budget: HomesInitialDemandCriteria = {}) => ({ amounts, budget, question });
+  const confirm = (minorUnits: number, period: HomesPendingBudget["unconfirmedPeriod"] = "unknown", prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits, unconfirmedPeriod: period }),
+    { unresolvedBudgetMinorUnits: minorUnits, unconfirmedBudgetPeriod: period });
+  const meaning = (minorUnits: number, prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits }), { unresolvedBudgetMinorUnits: minorUnits });
+
+  if (pending || replacingBudget) {
+    const { minorUnits, unconfirmedPeriod } = pending ?? {};
+    const reply = body.trim().replace(/[\s.!]+$/, "");
+    if (minorUnits && /^(?:no|nope|nah)(?:,?\s+(?:thanks|thank you))?$/i.test(reply)) {
+      return ask(budgetKnown ? "Okay, your saved limit has not changed."
+        : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
+    }
+    if (minorUnits && unconfirmedPeriod && agreement.exec(reply)?.[0].trim() === reply) {
+      return unconfirmedPeriod === "unknown" ? meaning(minorUnits) : { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: unconfirmedPeriod } };
+    }
+
+    // An exact amount is not a confirmation unless the whole reply states a budget.
+    const answer = readBudgetAnswer(body, amounts);
+    const value = answer?.value ?? (!unconfirmedPeriod ? minorUnits : undefined);
+    if (answer && value) {
+      if (answer.total) return { amounts, budget: { maxUpfrontMinorUnits: value } };
+      if (answer.period) return { amounts, budget: { maxRentMinorUnits: value, maxRentPeriod: answer.period } };
+      if (answer.value) return meaning(value);
+      if (answer.rentOnly) return ask(`Is that ${budgetAmount(value)} rent a month or a year?`);
+    }
+    if (minorUnits) return unconfirmedPeriod
+      ? confirm(minorUnits, unconfirmedPeriod, amounts.length
+        ? "I still can't tell what that amount is for. " : "I could not tell if that was a yes or a no. ")
+      : meaning(minorUnits, "I could not tell which one you meant. ");
+    return ask("What is the most you can spend, " + exampleLimit + "?");
+  }
+
   const readings = amounts.map((amount, index) => {
     const lead = text.slice(amounts[index - 1]?.end ?? 0, amount.at), following = text.slice(amount.end, amounts[index + 1]?.start);
     const [left = "", prior] = lead.split(clauseBreak).reverse(), right = following.split(clauseBreak)[0]!, beside = `${left}|${right}`;
@@ -176,32 +254,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
   });
   readings.forEach((reading, index) => { reading.limit ||= reading.alternative && readings[index - 1]!.limit; });
 
-  const ask = (question: string, budget: HomesInitialDemandCriteria = {}) => ({ amounts, budget, question });
-  const confirm = (minorUnits: number, period: HomesPendingBudget["unconfirmedPeriod"] = "unknown", prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits, unconfirmedPeriod: period }),
-    { unresolvedBudgetMinorUnits: minorUnits, unconfirmedBudgetPeriod: period });
-  const meaning = (minorUnits: number, prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits }), { unresolvedBudgetMinorUnits: minorUnits });
   const choose = (from: typeof readings) => [...new Set(from.flatMap(({ values }) => values))].map(value => formatNaira(value)).join(" or ");
-
-  const agreementStart = agreement.exec(body);
-  const denies = /^\W*(?:no|nope|nah|not)\b/i.test(body);
-  const uncertainReply = (pending || replacingBudget) && (amountUncertainty.test(body)
-    || /\?\s*$|\b(?:if|unless|provided that|depending on|subject to|(?:i|we)\s+(?:might|may|could|would))\b/i.test(body));
-  const negativeReply = !!pending && negation.test(body);
-  if (pending) {
-    const { minorUnits, unconfirmedPeriod } = pending;
-    if (denies && !amounts.length) {
-      return ask(budgetKnown ? "Okay, your saved limit has not changed."
-        : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
-    }
-    const replacement = readings.some(({ limit, amount, period, total, values }) => limit && !amount.range
-      && (amount.qualifier === "exact" || amount.qualifier === "cap") && (period || total) && values[0] && values[0] !== minorUnits);
-    const qualified = agreementStart && (negativeReply
-      || (unconfirmedPeriod && !replacement && !/^[\s.!]*$/.test(body.slice(agreementStart[0].length))));
-    const rejectedRestatement = negativeReply && readings.some(({ values }) => values.includes(minorUnits));
-    if (uncertainReply || qualified || rejectedRestatement) return unconfirmedPeriod
-      ? confirm(minorUnits, unconfirmedPeriod, "I could not tell if that was a yes or a no. ")
-      : meaning(minorUnits, "I could not tell which one you meant. ");
-  } else if (uncertainReply) return ask("What is the most you can spend, " + exampleLimit + "?");
 
   const limits = readings.filter(({ limit }) => limit);
   const exact: typeof limits = [];
@@ -228,30 +281,6 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     return { amounts, ...question, budget: { ...budget, ...question?.budget } };
   }
 
-  if (pending?.unconfirmedPeriod && !amounts.length) {
-    const { minorUnits, unconfirmedPeriod } = pending;
-    if (agreementStart) return unconfirmedPeriod === "unknown" ? meaning(minorUnits)
-      : { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: unconfirmedPeriod } };
-    return confirm(minorUnits, unconfirmedPeriod, "I could not tell if that was a yes or a no. ");
-  }
-
-  if (pending && !pending.unconfirmedPeriod) {
-    const { minorUnits } = pending;
-    // A period in a longer statement can describe a possibility. Accept a direct choice of meaning.
-    const choice = amounts.length ? body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token))).join(", ") : body;
-    if (negativeReply) return meaning(minorUnits, "I could not tell which one you meant. ");
-    const answer = choice.replace(agreement, "").replace(/^[\s,.!?]+|[\s,.!?]+$/g, "")
-      .replace(/^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i, "")
-      .replace(/\s+please$/i, "").replace(/\s+/g, " ");
-    if (packageAnswer.test(answer)) return { amounts, budget: { maxUpfrontMinorUnits: minorUnits } };
-    const period = rentPeriod(answer, true);
-    const span = localPeriod(answer);
-    const label = (span ? answer.slice(0, span.start) + answer.slice(span.end) : answer.replace(/\b(?:month|year)\b/i, "")).trim().replace(/\s+/g, " ");
-    if (period && (!label || rentAnswer.test(label))) return { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: period } };
-    if (rentAnswer.test(answer)) return ask(`Is that ${budgetAmount(minorUnits)} rent a month or a year?`);
-    if (allowBareBudget) return meaning(minorUnits, "I could not tell which one you meant. ");
-  }
-
   const other = readings.filter(({ amount }) => !budgetKnown || allowBareBudget || (amount.evidence && /\b(?:budget|limit)\b/i.test(body.slice(0, amount.at))));
   const [first] = other, unread = other.find(({ values }) => !values[0]);
   if (!first) return { amounts, budget: {} };
@@ -263,7 +292,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
   if (first.refused || first.amount.qualifier === "unclear") {
     return ask(`What is the most you can spend, ${exampleLimit}?`);
   }
-  return confirm(first.values[0]!, first.period, pending?.unconfirmedPeriod && pending.minorUnits === first.values[0] ? "I still can't tell what that amount is for. " : "");
+  return confirm(first.values[0]!, first.period);
 }
 
 export function homesBudgetQuestion({ minorUnits, unconfirmedPeriod }: HomesPendingBudget): string {

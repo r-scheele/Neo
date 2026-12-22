@@ -80,6 +80,14 @@ async function budgetRow(db: AppDatabase, phone: string) {
   return [row?.rent, row?.period, row?.total, row?.asked, row?.currency];
 }
 
+const qualifiedBudgetReplies = [
+  "900k yearly, assuming I get a raise",
+  "1.2m yearly, as long as I keep my job",
+  "900k yearly assuming I get a raise",
+  "1.2m yearly as long as I keep my job",
+  "900k yearly (once my contract is renewed)",
+];
+
 test("R6-1 WhatsApp asks about money that may not be the budget, and yes or no both work", () => withDb(async db => {
   const yes = homesPhone(db, "+2348015552001");
   const opening = await yes("I need a studio in Wuse, I dey pay 500k yearly for my present place");
@@ -121,7 +129,7 @@ test("R6-1 WhatsApp asks about money that may not be the budget, and yes or no b
   await tentative("I need a studio in Wuse. I earned 1.2m");
   await tentative("yes");
   for (const reply of ["I might be able to do yearly", "1.2m yearly if I get a raise", "I might pay 1.2m yearly",
-    "900k yearly unless I lose my job", "1.2m yearly?"]) {
+    "900k yearly unless I lose my job", "1.2m yearly?", ...qualifiedBudgetReplies]) {
     assert.match((await tentative(reply)).text, /rent limit or your Total package/, reply);
     assert.deepEqual(await budgetRow(db, "+2348015552005"), [null, null, null, 120_000_000, "NGN"], reply);
   }
@@ -189,7 +197,7 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   assert.match((await period.capture("Yes, yearly, but I cannot pay that much")).clarification, /rent limit or your Total package/);
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"]);
   for (const reply of ["I might be able to do yearly", "I hope I can do yearly", "Yes, yearly if I can",
-    "1.2m yearly if I get a raise", "I might pay 1.2m yearly", "900k yearly unless I lose my job", "1.2m yearly?"]) {
+    "1.2m yearly if I get a raise", "I might pay 1.2m yearly", "900k yearly unless I lose my job", "1.2m yearly?", ...qualifiedBudgetReplies]) {
     assert.match((await period.capture(reply)).clarification, /rent limit or your Total package/);
     assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"], reply);
   }
@@ -235,7 +243,7 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   assert.equal(refused.budgetStep, "replace");
   assert.match(refused.clarification, /What is your budget/);
   assert.deepEqual(refused.listings.map((listing: { id: string }) => listing.id).sort(), ["wuse-pricey", "wuse-studio"]);
-  const conditional = await phone.browse(noPeriod, { budgetConfirmation: "no", budgetAnswer: "800k yearly if my salary goes up" });
+  const conditional = await phone.browse(noPeriod, { budgetConfirmation: "no", budgetAnswer: "800k yearly, assuming I get a raise" });
   assert.equal(conditional.budgetStep, "replace");
   assert.deepEqual(conditional.listings.map((listing: { id: string }) => listing.id).sort(), ["wuse-pricey", "wuse-studio"]);
   const newBudget = await phone.browse(noPeriod, { budgetConfirmation: "no", budgetAnswer: "one million naira yearly" });
@@ -396,6 +404,10 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["Shoes, I don’t think, with my budget, I can pay more than 21k", cheap],
     ["Shoes, I don’t think, with my income and budget, I can pay more than 21k", cheap],
     ["Shoes, I don’t think, given what I have and what I owe, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think (given what I have and what I owe) I can pay more than 21k", cheap],
+    ["Shoes, I don’t think, with only 20k left, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think (with only 20k left and debt (including rent)) I can pay more than 21k", cheap],
+    ["Shoes, I can pay, given I still have 20k set aside, more than 21k", dear],
     ["Shoes, I don’t think, given what I have and what I owe, but I can pay more than 21k", dear],
     ["Shoes, I can pay more than 21k", dear],
     ["Shoes, under twenty-one thousand naira", cheap],
