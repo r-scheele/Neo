@@ -56,8 +56,9 @@ export function createHomesListingsRouteHandler(
         if (text.length > 600) throw new HomesListingsError("invalid_request", "Keep your search under 600 characters.", 400);
         const confirmation = ctx.url.searchParams.get("budgetConfirmation") ?? "";
         const answer = ctx.url.searchParams.get("budgetAnswer") ?? "";
-        if (confirmation.length > 600 || answer.length > 600) throw new HomesListingsError("invalid_request", "Keep your budget reply under 600 characters.", 400);
-        const browse = extractHomesBrowseBudget(text, new Date().toISOString(), { budgetConfirmation: confirmation, budgetAnswer: answer });
+        const meaning = ctx.url.searchParams.get("budgetMeaning") ?? "";
+        if ([confirmation, answer, meaning].some(reply => reply.length > 600)) throw new HomesListingsError("invalid_request", "Keep your budget reply under 600 characters.", 400);
+        const browse = extractHomesBrowseBudget(text, new Date().toISOString(), { budgetConfirmation: confirmation, budgetAnswer: answer, budgetMeaning: meaning });
         const clarification = /^\W*(?:yes|no)\W*$/i.test(text) ? "Describe the whole search, for example: 2 bedroom in Yaba, budget ₦2m a year."
           : homesLocalValueClarification(browse.extraction);
         if (clarification && !browse.budgetStep) {

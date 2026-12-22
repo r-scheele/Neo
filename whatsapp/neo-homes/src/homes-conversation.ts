@@ -1,5 +1,5 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
-import { amountUncertainty, localPeriod, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
+import { amountUncertainty, localMoneyTokens, localPeriod, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -550,8 +550,9 @@ function maskPeriods(value: string): string {
 
 function feeLabel(value: string): string {
   const tidy = (part: string) => maskPeriods(part.replace(uncertaintyTail, "")).replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
-  const written = /\d/.test(value) ? undefined : scanLocalValues(value, "listing").amounts[0];
-  const name = written ? tidy(value.slice(0, written.at)) || tidy(value.slice(written.end))
+  const first = localMoneyTokens(value)[0];
+  const written = first && /^[a-z]/i.test(first[0]) && !/\d/.test(first[0]) ? first : undefined;
+  const name = written ? tidy(value.slice(0, written.index)) || tidy(value.slice(written.index + written[0].length))
     : tidy(value.replace(/[₦#\d].*$/s, "")) || tidy(value.replace(/^[^₦#\d]*[₦#\d][\d,.]*\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?/i, "").replace(/[₦#\d].*$/s, ""));
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
@@ -563,26 +564,42 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
   const feeNoun = String.raw`(?:fees?|charges?|deposits?|lev(?:y|ies)|bills?)`;
   const known = new RegExp(String.raw`\b(?:${names ? `${names}|` : ""}${feeNoun})\b`, "i");
   const terms = String.raw`(?:${feeTerms.source}|${amountUncertainty.source})`;
-  const adjacent = new RegExp(String.raw`(?:\d\s*(?:%|(?:percent|naira|thousand|million|k|m)\b)?|${amountUncertainty.source})(?:\s+${terms})*\s+(?!${terms})(?=${names ? `(?:${names})\\b|` : ""}[a-z][a-z' -]{0,80}\s+${feeNoun}\b)`, "gi");
+  const nextFee = new RegExp(String.raw`^(?:\s*(?:%|percent\b))?(?:\s+${terms})*\s+(?!${terms})(?=${names ? `(?:${names})\\b|` : ""}[a-z][a-z' -]{0,80}\s+${feeNoun}\b)`, "i");
   const message = body.replace(politeStart, "").replace(/\?\s*$/, "");
   if (question.test(message)) return undefined;
+
+  const tokens = localMoneyTokens(message);
+  const pieces: string[] = [];
+  let start = 0;
+  for (const match of message.matchAll(/[;\n]|(?<!\d),|,(?!\s*\d)|\+|&|\b(?:and|plus)\b/gi)) {
+    if (tokens.some(token => token.index < match.index && match.index < token.index + token[0].length)) continue;
+    pieces.push(message.slice(start, match.index), match[0]);
+    start = match.index + match[0].length;
+  }
+  pieces.push(message.slice(start));
+
   const parts: string[] = [];
   let separator = "";
-  for (const piece of message.split(/([;\n]|(?<!\d),|,(?!\s*\d)|\+|&|\b(?:and|plus)\b)/i)) {
+  for (const piece of pieces) {
     if (/^(?:[;\n,+&]|and|plus)$/i.test(piece)) { separator = piece; continue; }
     if (!piece.trim()) continue;
-    let spaced = piece;
-    if (feeLabel(piece.split(/[₦#\d]/)[0]!)) {
-      for (const match of [...maskPeriods(piece).matchAll(adjacent)].reverse()) {
-        const next = match.index + match[0].length;
-        spaced = spaced.slice(0, next) + "\n" + spaced.slice(next);
-      }
+    const masked = maskPeriods(piece);
+    const amounts = localMoneyTokens(masked);
+    const ends = [...amounts, ...masked.matchAll(new RegExp(amountUncertainty.source, "gi"))];
+    const breaks = new Set<number>();
+    for (const match of ends) {
+      if (!feeLabel(piece.slice(0, match.index))) continue;
+      const end = match.index + match[0].length;
+      const gap = nextFee.exec(masked.slice(end));
+      if (gap) breaks.add(end + gap[0].length);
     }
+    let spaced = piece;
+    for (const next of [...breaks].sort((a, b) => b - a)) spaced = spaced.slice(0, next) + "\n" + spaced.slice(next);
     for (const part of spaced.split("\n").map(value => value.replace(politeStart, "").trim())) {
       const previous = parts.at(-1), label = feeLabel(part);
       const compound = `${previous} ${separator} ${label}`.toLowerCase();
       const reverse = `${label} ${separator} ${previous}`.toLowerCase();
-      const joinsName = !!previous && /^(?:and|&)$/i.test(separator) && !/\d/.test(previous) && feeLabel(previous).length === previous.length
+      const joinsName = !!previous && /^(?:and|&)$/i.test(separator) && !localMoneyTokens(previous).length && feeLabel(previous).length === previous.length
         && (aliases.has(compound) || aliases.has(reverse) || (!known.test(previous) && !known.test(label)));
       if (previous !== undefined && (joinsName || !label)) parts[parts.length - 1] = `${previous} ${joinsName ? separator : ""} ${part}`.replace(/\s+/g, " ");
       else parts.push(part);

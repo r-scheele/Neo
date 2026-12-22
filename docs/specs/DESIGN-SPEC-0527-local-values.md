@@ -37,7 +37,8 @@ recipient verification to #103.
   reply leaves the amount pending at either the amount or the period question.
   Browse keeps the original description and filters. It sends budget replies
   separately for both browsing and saving a draft. A no leaves the other
-  results visible and asks for a new budget.
+  results visible and asks for a new budget. When the replacement has no
+  period, Neo keeps that amount pending and asks what it covers.
 - **Direction.** A negative before a spending word in the same clause makes a
   cap. If the direction is unclear, set no minimum.
 - **Dates.** Use the source event time to get the local calendar day in the

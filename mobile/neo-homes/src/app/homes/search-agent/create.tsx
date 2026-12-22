@@ -44,7 +44,7 @@ function parseAmount(text: string): number | null | "invalid" {
  */
 export default function CreateSearchScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ searchId?: string | string[]; description?: string; budgetConfirmation?: string; budgetAnswer?: string }>();
+  const params = useLocalSearchParams<{ searchId?: string | string[]; description?: string; budgetConfirmation?: string; budgetAnswer?: string; budgetMeaning?: string }>();
   const searchId = typeof params.searchId === "string" ? params.searchId : Array.isArray(params.searchId) ? params.searchId[0] : undefined;
   const agent = useSearchAgent({ onNavigate: (route) => router.push(route as never) });
 
@@ -149,7 +149,7 @@ export default function CreateSearchScreen() {
     setCapturing(true);
     try {
       const budgetReplies = description.trim() === params.description
-        ? { budgetConfirmation: params.budgetConfirmation, budgetAnswer: params.budgetAnswer }
+        ? { budgetConfirmation: params.budgetConfirmation, budgetAnswer: params.budgetAnswer, budgetMeaning: params.budgetMeaning }
         : undefined;
       await agent.capture(description.trim(), budgetReplies);
     } finally {

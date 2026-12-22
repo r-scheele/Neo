@@ -39,7 +39,7 @@ function cardsOf(payload: SearchAgentResponse): HomesGenerativeCard[] {
   return (payload.cards ?? []).map((card) => parseGenerativeCard(card)).filter((card): card is HomesGenerativeCard => !!card);
 }
 
-export type BrowseBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string };
+export type BrowseBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string; budgetMeaning?: string };
 
 export const searchAgentApi = {
   async bootstrap(): Promise<SearchAgentResponse> {

@@ -41,8 +41,9 @@ test('browse carries budget replies separately from the original description', a
   const description = 'Studio in Wuse; I earned 1.2m. '.padEnd(600, 'x');
   const question = 'Is ₦1,200,000 your limit?';
   const meaning = 'Is it rent per year or Total package?';
-  const screen = browse(({ text, budgetConfirmation, budgetAnswer }) => {
+  const screen = browse(({ text, budgetConfirmation, budgetAnswer, budgetMeaning }) => {
     if (text !== description) return { listings: [] };
+    if (budgetAnswer === '800k' && !budgetMeaning) return { listings: [], clarification: meaning, budgetStep: 'meaning' };
     if (budgetAnswer) return { listings: [], budgetApplied: true };
     if (budgetConfirmation?.toLowerCase() === 'no') return { listings: [], clarification: 'What is your budget?', budgetStep: 'replace' };
     return budgetConfirmation
@@ -63,8 +64,14 @@ test('browse carries budget replies separately from the original description', a
   await screen.submit(description);
   await screen.submit('No', true);
   assert.equal(screen.shown(), 'What is your budget?');
-  await screen.submit('one million naira yearly', true);
-  assert.deepEqual(screen.requests.at(-1), { text: description, sort: 'newest', budgetConfirmation: 'no', budgetAnswer: 'one million naira yearly' });
+  await screen.submit('800k', true);
+  assert.equal(screen.shown(), meaning);
+  await screen.submit('yearly', true);
+  assert.deepEqual(screen.requests.at(-1), { text: description, sort: 'newest', budgetConfirmation: 'no', budgetAnswer: '800k', budgetMeaning: 'yearly' });
+  screen.save();
+  assert.deepEqual(screen.navigations.at(-1), { pathname: '/homes/search-agent/create', params: {
+    description, budgetConfirmation: 'no', budgetAnswer: '800k', budgetMeaning: 'yearly',
+  } });
   await screen.submit('Duplex in Maitama');
   assert.deepEqual(screen.requests.at(-1), { text: 'Duplex in Maitama', sort: 'newest' });
 });

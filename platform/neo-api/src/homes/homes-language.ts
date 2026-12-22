@@ -70,15 +70,15 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   };
 }
 
-export type HomesBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string };
+export type HomesBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string; budgetMeaning?: string };
 
 /** Replay Browse's bounded budget replies against the same original description for browsing and capture. */
-export function extractHomesBrowseBudget(text: string, now: string, { budgetConfirmation, budgetAnswer }: HomesBudgetReplies) {
+export function extractHomesBrowseBudget(text: string, now: string, { budgetConfirmation, budgetAnswer, budgetMeaning }: HomesBudgetReplies) {
   const original = extractHomesFollowUpDemandCriteria(text, now);
   const extraction = { ...original, criteria: { ...original.criteria } };
   let budgetApplied = false;
   let replacing = false;
-  for (const reply of [budgetConfirmation, budgetAnswer]) {
+  for (const reply of [budgetConfirmation, budgetAnswer, budgetMeaning]) {
     const { unresolvedBudgetMinorUnits: amount, unconfirmedBudgetPeriod } = extraction.criteria;
     if (!reply || budgetApplied || (!amount && !replacing)) continue;
     const next = extractHomesFollowUpDemandCriteria(reply, now, {
@@ -92,16 +92,17 @@ export function extractHomesBrowseBudget(text: string, now: string, { budgetConf
       Object.assign(extraction.criteria, { unresolvedBudgetMinorUnits: null, unconfirmedBudgetPeriod: undefined });
       extraction.budgetQuestion = undefined;
       budgetApplied = true;
+    } else if (unresolvedBudgetMinorUnits) {
+      replacing = false;
+      extraction.criteria.unresolvedBudgetMinorUnits = unresolvedBudgetMinorUnits;
+      extraction.criteria.unconfirmedBudgetPeriod = next.criteria.unconfirmedBudgetPeriod;
+      extraction.budgetQuestion = next.budgetQuestion;
     } else if (replacing || unresolvedBudgetMinorUnits === null) {
       replacing = true;
       Object.assign(extraction.criteria, { unresolvedBudgetMinorUnits: null, unconfirmedBudgetPeriod: undefined });
       extraction.budgetQuestion = "What is your budget? Include the rent period or say Total package, for example ₦2m a year.";
     } else if (next.budgetQuestion) {
       extraction.budgetQuestion = next.budgetQuestion;
-      if (unresolvedBudgetMinorUnits) {
-        extraction.criteria.unresolvedBudgetMinorUnits = unresolvedBudgetMinorUnits;
-        extraction.criteria.unconfirmedBudgetPeriod = next.criteria.unconfirmedBudgetPeriod;
-      }
     }
   }
   const budgetStep = budgetApplied ? undefined : replacing ? "replace"
@@ -119,6 +120,8 @@ const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go
   + String.raw`|ok|okay|yes|yeah|sure|alright|fine|abeg|please|pls|just|only|o|sir|ma|maybe|around|about|roughly|approximately|exactly|strictly|more|less|above|below|under|over|beyond|than|up|from|most|least|max|maximum|exceed(?:ing)?|pass|suppose|between|within`
   + String.raw`|(?:current\s+)?(?:budget|limit)|rent|rental|price|amount|figure|range|total|entire|whole|all[ -]?in|package|(?:paid )?upfront|naira|month|year|new|for now|earlier|flat|apartment|house|home|studio|duplex|bungalow|bedrooms?)\b`, "gi");
 const agreement = /^\s*(?:yes|yeah|yep|yea|yh|correct|right|exactly|sure|ok(?:ay)?|na so|it is|that(?:['’]?s| is) (?:right|correct|it))\b/i;
+const packageAnswer = /^(?:(?:my|the) )?(?:total(?: package)?|(?:entire|whole) budget|all[ -]?in|package|upfront)(?: limit)?$/i;
+const rentAnswer = /^(?:(?:my|the) )?rent(?: limit)?$/i;
 const dwelling = /\b(?:(?:one|two|three|four|five|\d+)[- ]*bed(?:room)?s?(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|flat|apartment|house|home|duplex|bungalow|studio|self[- ]?con\w*|place|room|something|somewhere)\b/i;
 /** A home the customer already has, as in "my flat" or "I rent a flat". */
 const ownHome = new RegExp(String.raw`\b(?:my|our|(?:i|we)\s+(?:have|rent)(?:\s+(?:an?|the))?)\s+${dwelling.source}|\b(?:i|we)\s+rent(?:\s+(?:for|at))?\s*\|`, "i");
@@ -231,12 +234,18 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, pendingBudget:
 
   if (pending && !pending.unconfirmedPeriod) {
     const { minorUnits } = pending;
-    const answer = !amounts.length ? body : body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token))).join(", ");
-    if (negativeReply || uncertainReply || /or/i.test(answer) || hasOwnLabel(answer)) return meaning(minorUnits, "I could not tell which one you meant. ");
-    if (/\b(?:entire|total|all[ -]?in|package|upfront)\b/i.test(answer)) return { amounts, budget: { maxUpfrontMinorUnits: minorUnits } };
+    // A period in a longer statement can describe a possibility. Accept a direct choice of meaning.
+    const choice = amounts.length ? body.split(clauseBreak).filter(part => !amounts.some(({ token }) => part.includes(token))).join(", ") : body;
+    if (negativeReply || uncertainReply) return meaning(minorUnits, "I could not tell which one you meant. ");
+    const answer = choice.replace(agreement, "").replace(/^[\s,.!?]+|[\s,.!?]+$/g, "")
+      .replace(/^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i, "")
+      .replace(/\s+please$/i, "").replace(/\s+/g, " ");
+    if (packageAnswer.test(answer)) return { amounts, budget: { maxUpfrontMinorUnits: minorUnits } };
     const period = rentPeriod(answer, true);
-    if (period) return { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: period } };
-    if (/\brent\b/i.test(answer)) return ask(`Is that ${budgetAmount(minorUnits)} rent a month or a year?`);
+    const span = localPeriod(answer);
+    const label = (span ? answer.slice(0, span.start) + answer.slice(span.end) : answer.replace(/\b(?:month|year)\b/i, "")).trim().replace(/\s+/g, " ");
+    if (period && (!label || rentAnswer.test(label))) return { amounts, budget: { maxRentMinorUnits: minorUnits, maxRentPeriod: period } };
+    if (rentAnswer.test(answer)) return ask(`Is that ${budgetAmount(minorUnits)} rent a month or a year?`);
     if (allowBareBudget) return meaning(minorUnits, "I could not tell which one you meant. ");
   }
 

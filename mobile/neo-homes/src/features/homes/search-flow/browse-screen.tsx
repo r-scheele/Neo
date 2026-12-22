@@ -7,12 +7,13 @@ import { Alert, Button, IconButton, Skeleton, Text, TextField } from "@/componen
 import { useLocalAuth } from "@/lib/auth/local-session";
 import { apiJson } from "@/lib/local-api";
 import { formatNairaMinorUnits } from "@/lib/homes/format";
+import type { BrowseBudgetReplies } from "@/features/homes/search-agent/api";
 
 type Listing = { id: string; apartmentType?: string; areaLabel?: string; rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; availabilityDate?: string;
   rentalCosts?: { complete: boolean; totalPackageMinorUnits?: number; charges: { feeTypeId: string; label: string; amountMinorUnits?: number; inclusion: string }[] } };
 type Results = { listings: Listing[]; clarification?: string; budgetStep?: "confirm" | "meaning" | "replace"; budgetApplied?: boolean };
 
-type BrowseQuery = { text: string; sort: string; budgetConfirmation?: string; budgetAnswer?: string };
+type BrowseQuery = { text: string; sort: string } & BrowseBudgetReplies;
 
 export default function BrowseScreen() {
   const router = useRouter();
@@ -38,6 +39,7 @@ export default function BrowseScreen() {
     const params = new URLSearchParams({ text: query.text, sort: query.sort });
     if (query.budgetConfirmation) params.set("budgetConfirmation", query.budgetConfirmation);
     if (query.budgetAnswer) params.set("budgetAnswer", query.budgetAnswer);
+    if (query.budgetMeaning) params.set("budgetMeaning", query.budgetMeaning);
     apiJson<Results>(`/api/homes/listings/browse?${params}`, { signal: controller.signal })
       .then(data => { if (!controller.signal.aborted) setResponse({ query, data }); })
       .catch(() => { if (!controller.signal.aborted) setError("Could not load available apartments. Please try again."); })
@@ -59,7 +61,9 @@ export default function BrowseScreen() {
     Keyboard.dismiss();
     setAnswer("");
     if (results.budgetStep === "replace") {
-      setQuery({ ...query, budgetConfirmation: "no", budgetAnswer: reply });
+      setQuery({ text: query.text, sort: query.sort, budgetConfirmation: "no", budgetAnswer: reply });
+    } else if (query.budgetConfirmation && query.budgetAnswer) {
+      setQuery({ ...query, budgetMeaning: reply });
     } else if (results.budgetStep === "confirm" || !query.budgetConfirmation) {
       setQuery({ text: query.text, sort: query.sort, budgetConfirmation: reply });
     } else {
@@ -98,7 +102,8 @@ export default function BrowseScreen() {
       {openId === listing.id ? <View className="gap-2">{listing.rentalCosts?.charges.map((charge, index) => <Text key={`${charge.feeTypeId}:${index}`} variant="caption">{charge.label}: {charge.amountMinorUnits === undefined ? "Not confirmed" : formatNairaMinorUnits(charge.amountMinorUnits)}, {charge.inclusion === "included" ? "included in Total package" : charge.inclusion === "separate" ? "paid separately" : "inclusion not confirmed"}</Text>)}<Text variant="caption" tone="muted">Supplier-reported terms. Confirm all charges before paying. Addresses and contacts stay private.</Text></View> : null}
     </View>)}
     <Button title="Save a request and enable matching alerts" variant="secondary" style={{ height: "auto", minHeight: 56, paddingVertical: 12 }} onPress={() => router.push(isSignedIn ? { pathname: "/homes/search-agent/create", params: { description: query.text,
-      ...(results?.budgetApplied ? { budgetConfirmation: query.budgetConfirmation, budgetAnswer: query.budgetAnswer } : {}) } } : "/sign-in")} />
+      ...(results?.budgetApplied ? { budgetConfirmation: query.budgetConfirmation, budgetAnswer: query.budgetAnswer,
+        ...(query.budgetMeaning ? { budgetMeaning: query.budgetMeaning } : {}) } : {}) } } : "/sign-in")} />
     {isSignedIn ? <View className="gap-3"><Button title="My searches" variant="secondary" size="sm" onPress={() => router.push("/homes/search-agent/searches")} /><Button title="My matches" variant="secondary" size="sm" onPress={() => router.push("/homes/search-agent/matches")} /></View> : null}
   </ScrollView></View>;
 }

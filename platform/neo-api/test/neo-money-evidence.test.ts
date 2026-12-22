@@ -116,6 +116,14 @@ test("R6-1 WhatsApp asks about money that may not be the budget, and yes or no b
   assert.deepEqual(await budgetRow(db, "+2348015552003"), [null, null, null, 500_000_000, "NGN"]);
   await unknown("total package");
   assert.deepEqual(await budgetRow(db, "+2348015552003"), [null, null, 500_000_000, null, "NGN"]);
+
+  const tentative = homesPhone(db, "+2348015552005");
+  await tentative("I need a studio in Wuse. I earned 1.2m");
+  await tentative("yes");
+  assert.match((await tentative("I might be able to do yearly")).text, /rent limit or your Total package/);
+  assert.deepEqual(await budgetRow(db, "+2348015552005"), [null, null, null, 120_000_000, "NGN"]);
+  assert.match((await tentative("yearly")).text, /When do you need it/);
+  assert.deepEqual(await budgetRow(db, "+2348015552005"), [120_000_000, "annual", null, null, "NGN"]);
 }));
 
 test("R6-2 WhatsApp keeps a real budget answer that also mentions fees", () => withDb(async db => {
@@ -177,6 +185,10 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   await period.capture("yes");
   assert.match((await period.capture("Yes, yearly, but I cannot pay that much")).clarification, /rent limit or your Total package/);
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"]);
+  for (const reply of ["I might be able to do yearly", "I hope I can do yearly", "Yes, yearly if I can"]) {
+    assert.match((await period.capture(reply)).clarification, /rent limit or your Total package/);
+    assert.deepEqual(await budgetRow(db, "+2348015552204"), [null, null, null, 120_000_000, "NGN"], reply);
+  }
   assert.equal((await period.capture("yearly")).clarification, undefined);
   assert.deepEqual(await budgetRow(db, "+2348015552204"), [120_000_000, "annual", null, null, "NGN"]);
   await period.capture("Budget one million naira yearly");
@@ -226,11 +238,20 @@ test("R6-1 and R6-2 mobile capture and browse name the amount and accept a yes",
   const longBudget = await phone.browse(long, yes);
   assert.equal(longBudget.budgetApplied, true);
   assert.deepEqual(longBudget.listings.map((listing: { id: string }) => listing.id), ["wuse-studio"]);
+  const replacement = { budgetConfirmation: "no", budgetAnswer: "800k" };
+  const missingPeriod = await phone.browse(long, replacement);
+  assert.equal(missingPeriod.budgetStep, "meaning");
+  assert.match(missingPeriod.clarification, /₦800k your rent limit or your Total package/);
+  assert.deepEqual(missingPeriod.listings.map((listing: { id: string }) => listing.id).sort(), ["wuse-pricey", "wuse-studio"]);
+  const splitReply = { ...replacement, budgetMeaning: "yearly" };
+  const applied = await phone.browse(long, splitReply);
+  assert.equal(applied.budgetApplied, true);
+  assert.deepEqual(applied.listings.map((listing: { id: string }) => listing.id), ["wuse-studio"]);
   const save = await mobile(db, "+2348015552205");
-  assert.equal((await save.capture(long, yes)).outcome, "capture_applied");
-  assert.deepEqual(await db.queryOne(`SELECT area_label, apartment_type, max_rent_minor_units, max_rent_period, unresolved_budget_minor_units
+  assert.equal((await save.capture(long, splitReply)).outcome, "capture_applied");
+  assert.deepEqual(await db.queryOne(`SELECT area_label, apartment_type, max_rent_minor_units, max_rent_period, unresolved_budget_minor_units, notification_consent
     FROM homes_search_subscriptions WHERE participant_id = (SELECT id FROM homes_participants WHERE canonical_phone = $1)`, ["+2348015552205"]),
-  { area_label: "Wuse", apartment_type: "Studio", max_rent_minor_units: 90_000_000, max_rent_period: "annual", unresolved_budget_minor_units: null });
+  { area_label: "Wuse", apartment_type: "Studio", max_rent_minor_units: 80_000_000, max_rent_period: "annual", unresolved_budget_minor_units: null, notification_consent: false });
 }));
 
 async function listerAtFees(db: AppDatabase, phone: string) {
@@ -301,6 +322,11 @@ test("R6-4 and R6-5 no named fee is lost, merged or removed without telling the 
   assert.match((await custom.turn("Legal fee not confirmed 100k")).text, /couldn't read the amount for Legal fee/);
   assert.match((await custom.turn("Legal fee 100k or so")).text, /couldn't read the amount for Legal fee/);
   assert.deepEqual(await custom.fees(), {});
+  const written = await listerAtFees(db, "+2348015552308");
+  await written.turn("Meter fee twenty-five thousand naira Water levy fifteen thousand naira");
+  assert.deepEqual(await written.fees(), { "Meter fee": 25_000, "Water levy": 15_000 });
+  await written.turn("Service charge one hundred and ten thousand naira each month Water levy 17k");
+  assert.deepEqual(await written.fees(), { "Meter fee": 25_000, "Water levy": 17_000, "Service charge": 110_000 });
   assert.match((await custom.turn("Meter fee 25k not confirmed Water levy 15k")).text, /Saved Water levy ₦15,000\. I couldn't read the amount for Legal fee, Meter fee/);
   assert.deepEqual(await custom.fees(), { "Water levy": 15_000 });
   assert.match((await custom.turn("Meter fee 25k Water levy 15k")).text, /Saved Meter fee ₦25,000\. Saved Water levy ₦15,000/);
@@ -337,6 +363,7 @@ test("R6-3 a Commerce conversation reads a refusal to spend as a limit, never as
     ["shoes. It should not be above 20k", cheap], ["i don't want shoes above 20k", cheap], ["shoes, i don't mind spending above 20k", dear],
     ["Shoes, I do not think I can pay more than 21k", cheap], ["Shoes, I cannot pay more than 21k", cheap],
     ["Shoes, I don’t think, with my budget, I can pay more than 21k", cheap],
+    ["Shoes, I don’t think, with my income and budget, I can pay more than 21k", cheap],
     ["Shoes, under twenty-one thousand naira", cheap],
     ["Shoes, at least 21k and under 40k", ["Canvas Shoes 30k"]],
   ] as const).entries()) {

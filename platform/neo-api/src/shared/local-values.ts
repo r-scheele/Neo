@@ -77,6 +77,10 @@ const smallWritten = `(?:${numberWords.join("|")})`;
 const underHundred = `(?:${smallWritten}|(?:${tensWords.filter(Boolean).join("|")})(?:[- ](?:${numberWords.slice(1, 10).join("|")}))?)`;
 const writtenToken = new RegExp(String.raw`\b(?:(?:${numberWords.slice(1, 10).join("|")})\s+hundred(?:\s+(?:and\s+)?${underHundred})?|${underHundred})\s+(?:(?:thousand|millions?)(?:\s+naira)?|naira)\b`, "gi");
 const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|\.\d|(?<=\d),\d)/gi;
+export function localMoneyTokens(text: string) {
+  return [...text.matchAll(amountToken), ...text.matchAll(writtenToken)].sort((a, b) => a.index - b.index);
+}
+
 const months = "january february march april may june july august september october november december".split(" ");
 const numericDate = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
 const namedDate = new RegExp(String.raw`^\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:${months.join("|")})(?:\s+\d{4})?\s*[.!?]?\s*$`, "i");
@@ -88,7 +92,7 @@ export const amountUncertainty = /\b(?:pending|unknown|negotiable|uncertain|unsu
 const spending = String.raw`(?:pay|spend|go|afford|buy|exceed)(?:ing)?`;
 const wanting = new RegExp(String.raw`\b(?:${spending}|cost|get|have|want|need|take|be|do|suppose|show|send)\b`, "i");
 const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|show|send|me|us|it|even|anything)\b)*$`, "i");
-const clauseStart = /[;.!?\n]|\b(?:but|and|abeg|please|pls)\b/i;
+const clauseJoin = /\b(?:but|and|abeg|please|pls)\b/i;
 const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "i");
 
 type Qualifier = "exact" | "cap" | "floor" | "approximate";
@@ -98,8 +102,15 @@ function readLead(before: string, after = "", search = false) {
   const lead = moneyLead.exec(before);
   if (!lead || (search && lead.groups!.rent)) return undefined;
   const { approx, cap, floor, over, name } = lead.groups!;
-  const sentence = before.slice(0, lead.index).split(clauseStart).at(-1)!;
-  const parts = sentence.split(",");
+  const sentence = before.slice(0, lead.index).split(/[;.!?\n]/).at(-1)!;
+  const commaParts = sentence.split(",");
+  const clauseParts = commaParts.map((part, index) => {
+    // A parenthetical phrase can contain a conjunction without starting another spending clause.
+    const aside = index > 0 && index < commaParts.length - 1 && !wanting.test(part) && !negation.test(part)
+      && !/^\s*(?:but|and)\b/i.test(part) && !localMoneyTokens(part).length;
+    return aside ? part : part.split(clauseJoin).join("\n");
+  });
+  const parts = clauseParts.join(",").split("\n").at(-1)!.split(",");
   const nearest = parts.pop()!;
   const refusal = parts.reverse().find((part) => {
     const negative = negation.exec(part);
@@ -142,7 +153,7 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
   const dates = [...searchable.matchAll(numericDate)].map(match => match[0]);
   if (namedDate.test(searchable)) dates.push(searchable.trim().replace(/[.!?]$/, ""));
   const text = searchable.replace(numericDate, mask).replace(namedDate, mask);
-  const found = [...text.matchAll(amountToken), ...text.matchAll(writtenToken)].sort((a, b) => a.index - b.index).flatMap(match => {
+  const found = localMoneyTokens(text).flatMap(match => {
     const token = match[0], at = match.index, end = at + token.length;
     const before = text.slice(Math.max(0, at - 80), at), after = text.slice(end);
     const lead = readLead(before, after, search);
