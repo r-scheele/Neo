@@ -47,6 +47,8 @@
 
    If an original file returns, run the scan against the corrected storage. The copy preview reports a returned file as available for scanning unless it already has an infected or unsupported verdict. Those verdicts stay final, and a copy can be requested whether the original bytes are present or missing. A clean scan of the exact original bytes can restore the preceding review status and withdraw the latest system request and reminder while the original is current. Staff decisions take precedence. That recovered file satisfies the request on a reopened application. The applicant can resubmit from the registration page or authorized staff can choose **Resubmit application** in Applicant documents and confirm. The application stays in changes requested until one of them resubmits. If the recovered original expires first, its correction is outstanding again and the reminder opens the upload form, including after the expired bytes are purged.
 
+   The expiry reminder for a WhatsApp registration directs the applicant to request a fresh `RESUME` link from the same chat and programme. The link and correction credentials expire after ten minutes. They can only access the existing correction and cannot restore a revoked registration. If the next copy expires, the same reminder and handoff flow applies until resubmission. Staff confirmation names included files awaiting clearance and tells staff when the applicant can leave out an optional file.
+
 4. A matched original that returns after three attempts gets one extra scan. To manually retry exhausted files after fixing the scanner or storage problem, stop the batch and list the exhausted revisions. Run the storage check again before restarting.
 
    ```sql
