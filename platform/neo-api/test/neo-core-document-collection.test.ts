@@ -17,7 +17,7 @@ import {
 import {
   exportNeoDocumentChecklist, getEligibleNeoDocumentReminder, getNeoDocumentChecklist, getPublicNeoDocumentChecklist,
   handoffNeoDocumentReminder, listDueNeoDocumentReminders, listNeoDocumentsForReview, lookupNeoFormDocuments,
-  openNeoDocumentRequest, purgeExpiredNeoDocuments, readNeoDocumentForReviewer, readPublicNeoDocument, reviewNeoDocument,
+  openNeoDocumentRequest, purgeExpiredNeoDocuments, readNeoDocumentForReviewer, readPublicNeoDocument, rescanLegacyNeoDocuments, reviewNeoDocument,
   sealNeoDocumentPolicy, uploadPublicNeoDocument,
 } from "../src/neo-core/document-collection";
 import { createNeoFormDraft, saveNeoFormDraft, savePublicNeoFormDraft, submitNeoFormDraft, submitPublicNeoFormDraft } from "../src/neo-core/form-drafts";
@@ -502,12 +502,38 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef), { state: "legacy" });
     await assert.rejects(uploadPublicNeoDocument(db, upload, services), { state: "legacy" });
     assert.equal(readCount, readsBeforeLegacy);
-    assert.equal((await getNeoDocumentChecklist(db, owner.id, request)).checklist[0]?.status, "replacement_requested");
+    const legacy = (await getNeoDocumentChecklist(db, owner.id, request)).checklist[0];
+    assert.equal(legacy?.status, "accepted");
+    assert.deepEqual(legacy?.scan, { state: "check_pending" });
+    assert.equal(legacy?.documentId, firstDocument.documentId);
+    assert.equal(legacy?.reviewSequence, 0);
     assert.equal((await lookupNeoFormDocuments(db, request)).has(firstDocument.documentId), false);
+    await assert.rejects(approveJunior(), /Accept the current submitted documents/);
     await assert.rejects(reviewNeoDocument(db, owner.id, {
       ...request, documentId: firstDocument.documentId, expectedStatus: "accepted", expectedReviewSequence: 0, decision: "accepted",
     }), { state: "legacy" });
-    await db.execute("UPDATE neo_document_revisions SET status = 'awaiting_review', scan_state = 'accepted', scan_digest = content_hash, scan_attempts = 1 WHERE id = $1", [firstDocument.documentId]);
+    const legacyStart = new Date();
+    const rescanScope = { workspaceId: workspace.id, now: legacyStart.toISOString() };
+    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage, inspect: async () => "unavailable" }, rescanScope),
+      { cleared: 0, newCopyNeeded: 0, pending: 1 });
+    assert.deepEqual(await rescanLegacyNeoDocuments(concurrentDb, services, rescanScope), { cleared: 0, newCopyNeeded: 0, pending: 0 });
+    await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef), { state: "legacy" });
+    const retry = { ...rescanScope, now: new Date(legacyStart.getTime() + 300_001).toISOString() };
+    let cleanScans = 0;
+    const synthetic = { storage, inspect: async () => {
+      cleanScans++;
+      return "accepted" as const;
+    } };
+    const concurrentRescans = await Promise.all([
+      rescanLegacyNeoDocuments(db, synthetic, retry),
+      rescanLegacyNeoDocuments(concurrentDb, synthetic, retry),
+    ]);
+    assert.equal(cleanScans, 1);
+    assert.equal(concurrentRescans.reduce((total, item) => total + item.cleared, 0), 1);
+    assert.deepEqual((await readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef)).data, file.data);
+    await assert.rejects(db.execute("UPDATE neo_document_revisions SET scan_state = 'infected', scan_digest = NULL WHERE id = $1",
+      [firstDocument.documentId]), { code: "23514" });
+    await db.execute("UPDATE neo_document_revisions SET status = 'awaiting_review' WHERE id = $1", [firstDocument.documentId]);
     const temporaryReadLink = await issueNeoPublicAccessToken(db, {
       ...manager, scopeType: "document_request", scopeRef: request.requestId, capabilities: ["document.download_own"],
       expiresAt: new Date(Date.now() + 120_000).toISOString(),
@@ -583,6 +609,19 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     } as const;
     await reviewNeoDocument(db, owner.id, acceptDecision);
     assert.equal((await approveJunior()).submissionStatus, "approved");
+    await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0 WHERE id = $1", [firstDocument.documentId]);
+    files.delete(objectKey);
+    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage, inspect: async () => assert.fail("Missing files cannot reach the scanner") },
+      { workspaceId: workspace.id }), { cleared: 0, newCopyNeeded: 1, pending: 0 });
+    const finalized = (await getNeoDocumentChecklist(db, owner.id, request)).checklist[0];
+    assert.equal(finalized?.status, "accepted");
+    assert.equal(finalized?.reviewSequence, 2);
+    assert.equal(finalized?.scan, undefined);
+    assert.equal((await approveJunior()).submissionStatus, "approved");
+    await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, publicFileRef), { state: "new_copy_needed" });
+    files.set(objectKey, file.data);
+    await db.execute("UPDATE neo_document_revisions SET scan_state = 'accepted', scan_digest = content_hash, legacy_scan_reason = NULL WHERE id = $1",
+      [firstDocument.documentId]);
     const replacementDecision = {
       ...request, documentId: firstDocument.documentId, expectedStatus: "accepted", expectedReviewSequence: 2,
       decision: "replacement_requested",

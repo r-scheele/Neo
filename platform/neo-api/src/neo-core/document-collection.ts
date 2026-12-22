@@ -8,6 +8,7 @@ import { loadNeoApplicationDefinitionVersion, type NeoApplicationDefinitionVersi
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
 import {
   documentDigest, inspectDocument, MAX_DOCUMENT_SCAN_ATTEMPTS, NeoDocumentClearanceError,
+  type LegacyDocumentScanReason,
   requireDocumentClearance, type NeoDocumentInspection, type RecordedClearance,
 } from "./document-clearance";
 import {
@@ -54,6 +55,14 @@ type DocumentRevision = Omit<DocumentRevisionSummary, "status"> & RecordedCleara
   uploaded_by_token_id: string | null;
   display_name: string | null; content_type: string | null; size_bytes: number | null; replaced_at: string | null;
 };
+const FINAL_SUBMISSION_STATUSES = ["approved", "rejected", "withdrawn"];
+type LegacyScanFields = Pick<RecordedClearance, "scan_state" | "legacy_scan_reason">;
+function legacyScanStatus(row: LegacyScanFields & { status: FileStatus }) {
+  if (row.legacy_scan_reason) return { state: "new_copy_needed" as const, reason: row.legacy_scan_reason };
+  if (row.scan_state === null && row.status !== "replacement_requested") return { state: "check_pending" as const };
+  return undefined;
+}
+
 const DAY_MS = 86_400_000;
 const MAX_DOCUMENT_BYTES = 50_000_000;
 const STAGING_GRACE_MS = 15 * 60_000;
@@ -210,23 +219,33 @@ export async function listNeoDocumentsForReview(
     if (!instance) throw unavailable();
     await authorizeDocumentReviewer(tx, actorUserId, input.workspaceId, instance.definition_id, "document.review");
     const rows = await tx.query<{
-      id: string; request_id: string; submission_id: string; field_key: string; created_at: string; valid_until: string; review_sequence: number;
+      id: string; request_id: string; submission_id: string; field_key: string; created_at: string; valid_until: string;
+      status: FileStatus; review_sequence: number; scan_state: RecordedClearance["scan_state"]; legacy_scan_reason: LegacyDocumentScanReason | null;
     }>(
       `SELECT revision.id, request.id AS request_id, request.submission_id,
-         revision.field_key, revision.created_at, revision.valid_until, revision.review_sequence
+         revision.field_key, revision.created_at, revision.valid_until, revision.review_sequence, revision.status,
+         revision.scan_state, revision.legacy_scan_reason
        FROM neo_document_requests request
+       JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id AND submission.id = request.submission_id
        JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
        WHERE request.workspace_id = $1 AND request.instance_id = $2 AND revision.id > $3
-         AND revision.status = 'awaiting_review' AND revision.replaced_at IS NULL AND revision.valid_until > $4
+         AND (revision.status = 'awaiting_review'
+           OR (revision.status IN ('accepted', 'replacement_requested') AND revision.scan_state IS NULL
+             AND submission.status <> ALL($6::text[])))
+         AND revision.replaced_at IS NULL AND revision.valid_until > $4
        ORDER BY revision.id LIMIT $5`,
-      [input.workspaceId, input.instanceId, input.after ?? "", new Date().toISOString(), limit + 1],
+      [input.workspaceId, input.instanceId, input.after ?? "", new Date().toISOString(), limit + 1, FINAL_SUBMISSION_STATUSES],
     );
     const page = rows.slice(0, limit);
     return {
-      items: page.map((row) => ({
-        documentId: row.id, requestId: row.request_id, submissionId: row.submission_id,
-        fieldKey: row.field_key, receivedAt: row.created_at, validUntil: row.valid_until, reviewSequence: row.review_sequence,
-      })),
+      items: page.map((row) => {
+        const scan = legacyScanStatus(row);
+        return {
+          documentId: row.id, requestId: row.request_id, submissionId: row.submission_id,
+          fieldKey: row.field_key, receivedAt: row.created_at, validUntil: row.valid_until,
+          status: row.status, reviewSequence: row.review_sequence, ...(scan && { scan }),
+        };
+      }),
       nextCursor: rows.length > limit ? page.at(-1)?.id : undefined,
     };
   });
@@ -301,7 +320,7 @@ export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: st
       const submission = await loadDocumentSubmission(tx, request, false);
       const requirements = projectDocumentRequirements(policy, submission);
       const fields = await checklist(tx, request, requirements, now);
-      const completion = fields.some(({ required, status }) => required && status !== "accepted") ? "incomplete" : "complete";
+      const completion = fields.some(({ required, status, scan }) => required && (status !== "accepted" || scan)) ? "incomplete" : "complete";
       if (input.completion === undefined || input.completion === completion) {
         items.push({ requestId: row.id, submissionId: row.submission_id, completion });
       }
@@ -317,8 +336,8 @@ export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: s
       input.requestId, { fieldCount: view.checklist.length });
     return {
       requestId: input.requestId, submissionId: input.submissionId, versionId: view.versionId,
-      documents: view.checklist.map(({ fieldKey, label, required, status, documentId, validUntil }) => ({
-        fieldKey, label, required, status, ...(documentId ? { documentId, validUntil } : {}),
+      documents: view.checklist.map(({ fieldKey, label, required, status, documentId, validUntil, scan }) => ({
+        fieldKey, label, required, status, ...(documentId ? { documentId, validUntil } : {}), ...(scan && { scan }),
       })),
     };
   });
@@ -327,11 +346,16 @@ export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: s
 async function checklist(
   db: AppDatabase, input: RequestRef, requirements: ReturnType<typeof projectNeoDocumentRequirements>, now: string,
 ) {
-  const files = await db.query<Omit<DocumentRevisionSummary, "valid_until"> & { valid_until: string | null }>(
-    `SELECT revision.id, revision.field_key, revision.review_sequence,
-       CASE WHEN revision.status IN ('purge_pending', 'purged') OR revision.scan_state IS DISTINCT FROM 'accepted' THEN 'replacement_requested' ELSE revision.status END AS status,
-       CASE WHEN revision.status NOT IN ('purge_pending', 'purged') AND revision.scan_state = 'accepted' THEN revision.valid_until END AS valid_until
+  const files = await db.query<Omit<DocumentRevisionSummary, "valid_until"> & LegacyScanFields & {
+    valid_until: string | null; submission_status: string;
+  }>(
+    `SELECT revision.id, revision.field_key, revision.review_sequence, revision.scan_state, revision.legacy_scan_reason,
+       submission.status AS submission_status,
+       CASE WHEN revision.status IN ('purge_pending', 'purged') THEN 'replacement_requested' ELSE revision.status END AS status,
+       CASE WHEN revision.status NOT IN ('purge_pending', 'purged') THEN revision.valid_until END AS valid_until
      FROM neo_document_revisions revision
+     JOIN neo_document_requests request ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
+     JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id AND submission.id = request.submission_id
      WHERE revision.workspace_id = $1 AND revision.request_id = $2 AND ${neoCurrentDocument}`,
     [input.workspaceId, input.requestId],
   );
@@ -339,11 +363,14 @@ async function checklist(
   return requirements.filter(({ applicable }) => applicable).map((requirement) => {
     const file = byField.get(requirement.fieldKey);
     const available = file?.valid_until && file.valid_until > now;
+    const scan = file && !FINAL_SUBMISSION_STATUSES.includes(file.submission_status)
+      && (available || file.legacy_scan_reason) ? legacyScanStatus(file) : undefined;
     return {
       fieldKey: requirement.fieldKey, label: requirement.label, required: requirement.required,
       allowedMimeTypes: requirement.allowedMimeTypes, maxFileSizeBytes: requirement.maxFileSizeBytes,
       status: file && (available || file.status === "replacement_requested") ? file.status : "missing" as const,
       ...(file ? { currentRevisionId: file.id } : {}),
+      ...(scan && { scan }),
       ...(available ? { documentId: file.id, validUntil: file.valid_until, reviewSequence: file.review_sequence } : {}),
     };
   });
@@ -708,8 +735,7 @@ async function storeDocumentOnce(storage: UploadStorage, key: string, file: Inco
 
 async function confirmCurrentDocument(db: AppDatabase, input: Upload, facts: SubmissionDocumentFacts) {
   const current = await db.queryOne<{ id: string; replacement_requested: boolean }>(
-    `SELECT revision.id, (revision.status IN ('replacement_requested', 'purge_pending', 'purged')
-       OR revision.scan_state IS DISTINCT FROM 'accepted') AS replacement_requested
+    `SELECT revision.id, revision.status IN ('replacement_requested', 'purge_pending', 'purged') AS replacement_requested
      FROM neo_document_revisions revision
      WHERE revision.workspace_id = $1 AND revision.request_id = $2 AND revision.field_key = $3
        AND ${neoCurrentDocument} FOR UPDATE OF revision`,
@@ -931,7 +957,7 @@ export async function purgeExpiredNeoDocuments(
             `UPDATE neo_document_revisions SET status = 'purged', purged_at = $1, storage_key = NULL,
                display_name = NULL, content_type = NULL, size_bytes = NULL, content_hash = NULL, cleanup_not_before = NULL,
                operation_key = NULL, uploaded_by_token_id = NULL, capacity_reserved = FALSE,
-               scan_state = NULL, scan_attempts = 0, scan_digest = NULL
+               scan_state = NULL, scan_attempts = 0, scan_digest = NULL, legacy_scan_retry_at = NULL
              WHERE workspace_id = $2 AND id = $3 AND status = 'purge_pending'`,
             [expires, workspaceId, id],
           );
@@ -1061,4 +1087,108 @@ export async function handoffNeoDocumentReminder(
       [input.now, input.workspaceId, input.reminderId]);
     return true;
   });
+}
+
+const LEGACY_SCAN_RETRY_MS = 5 * 60_000;
+
+export async function rescanLegacyNeoDocuments(
+  db: AppDatabase, services: { storage: UploadStorage; inspect: NeoDocumentInspection },
+  input: { workspaceId: string; limit?: number; now?: string },
+) {
+  const now = new Date(input.now ?? Date.now()).toISOString();
+  const limit = input.limit ?? 5;
+  if (!input.workspaceId || !Number.isInteger(limit) || limit < 1 || limit > 10) {
+    throw new NeoDocumentCollectionError("conflict", "Supply a workspace and a scan batch size from 1 to 10.");
+  }
+  const eligible = `revision.scan_state IS NULL AND revision.legacy_scan_reason IS NULL
+    AND revision.scan_attempts < $3 AND revision.valid_until > $2 AND revision.retain_until > $2
+    AND (revision.legacy_scan_retry_at IS NULL OR revision.legacy_scan_retry_at <= $2)
+    AND revision.status IN ('awaiting_review', 'accepted', 'rejected', 'replacement_requested')`;
+  const base = [input.workspaceId, now, MAX_DOCUMENT_SCAN_ATTEMPTS];
+  const candidates = await db.query<{ id: string }>(
+    `SELECT revision.id FROM neo_document_revisions revision
+     JOIN neo_workspaces workspace ON workspace.id = revision.workspace_id AND workspace.status = 'active'
+     WHERE revision.workspace_id = $1 AND ${eligible}
+     ORDER BY revision.legacy_scan_retry_at NULLS FIRST, revision.id LIMIT $4`, [...base, limit],
+  );
+  const counts = { cleared: 0, newCopyNeeded: 0, pending: 0 };
+  const retryAt = new Date(Date.parse(now) + LEGACY_SCAN_RETRY_MS).toISOString();
+  for (const { id } of candidates) {
+    await db.withAdvisoryLock(`neo-document-blob:${id}`, async () => {
+      // Save the attempt before external I/O so a crashed worker cannot retry indefinitely.
+      const claimed = await db.queryOne<DocumentRevision & { instance_id: string; submission_id: string; request_id: string }>(
+        `UPDATE neo_document_revisions revision
+         SET scan_attempts = scan_attempts + 1, legacy_scan_retry_at = $5
+         FROM neo_document_requests request, neo_workspaces workspace
+         WHERE revision.workspace_id = $1 AND revision.id = $4 AND ${eligible}
+           AND request.workspace_id = revision.workspace_id AND request.id = revision.request_id
+           AND workspace.id = revision.workspace_id AND workspace.status = 'active'
+         RETURNING revision.*, request.instance_id, request.submission_id`, [...base, id, retryAt],
+      );
+      if (!claimed?.storage_key || !claimed.content_hash) return;
+      const key = assertNeoCoreTenantStorageKey({ tenantId: input.workspaceId }, claimed.storage_key);
+      const inspect = await inspectLegacyDocument(services, key, claimed);
+      if (inspect === "pending") {
+        counts.pending++;
+        return;
+      }
+      const scope = {
+        workspaceId: input.workspaceId, requestId: claimed.request_id, instanceId: claimed.instance_id, submissionId: claimed.submission_id,
+      };
+      const saved = await db.transaction(async (tx) => {
+        const facts = await loadSubmissionFacts(tx, scope, true);
+        const current = await loadDocumentRevision(tx, scope, id, true);
+        const finishedAt = input.now ? now : new Date().toISOString();
+        if (current.scan_state !== null || current.legacy_scan_reason || current.storage_key !== key
+          || current.content_hash !== claimed.content_hash || current.valid_until <= finishedAt
+          || ["staging", "purge_pending", "purged"].includes(current.status)) return false;
+        const accepted = inspect === "accepted";
+        const requestCopy = !accepted && !current.replaced_at && !FINAL_SUBMISSION_STATUSES.includes(facts.submission_status)
+          && current.status !== "replacement_requested";
+        await tx.execute(
+          `UPDATE neo_document_revisions SET scan_state = $4, scan_digest = $5, legacy_scan_reason = $6, legacy_scan_retry_at = NULL,
+             status = CASE WHEN $7 THEN 'replacement_requested' ELSE status END,
+             review_sequence = review_sequence + CASE WHEN $7 THEN 1 ELSE 0 END
+           WHERE workspace_id = $1 AND request_id = $2 AND id = $3`,
+          [scope.workspaceId, scope.requestId, id, accepted ? "accepted" : null, accepted ? claimed.content_hash : null,
+            accepted ? null : inspect, requestCopy],
+        );
+        if (requestCopy) {
+          const sequence = current.review_sequence + 1;
+          await tx.execute(
+            `INSERT INTO neo_document_review_events (id, workspace_id, request_id, revision_id, decision, review_sequence, recorded_at)
+             VALUES ($1, $2, $3, $4, 'replacement_requested', $5, $6)`,
+            [randomUUID(), scope.workspaceId, scope.requestId, id, sequence, finishedAt],
+          );
+          await reserveDocumentReminder(tx, scope, current.field_key, "replacement_requested", finishedAt, id, sequence);
+        }
+        await auditDocument(tx, scope.workspaceId, { type: "system" }, "neo.document.legacy_scan_resolved", id,
+          { requestId: scope.requestId, result: inspect, replacementRequested: requestCopy });
+        return true;
+      });
+      if (saved) counts[inspect === "accepted" ? "cleared" : "newCopyNeeded"]++;
+    });
+  }
+  return counts;
+}
+
+async function inspectLegacyDocument(
+  services: { storage: UploadStorage; inspect: NeoDocumentInspection }, key: string, revision: DocumentRevision,
+): Promise<"accepted" | "pending" | LegacyDocumentScanReason> {
+  try {
+    const data = Buffer.from(await services.storage.get(key));
+    if (documentDigest(data) !== revision.content_hash) return "changed";
+    if (!data.length || data.length > MAX_DOCUMENT_BYTES || !revision.content_type || !revision.display_name
+      || !looksLikeContentType(data, revision.content_type)) return "unsupported";
+    const result = await inspectDocument({ data, contentType: revision.content_type, fileName: revision.display_name }, services.inspect);
+    if (result === "accepted") {
+      return documentDigest(await services.storage.get(key)) === revision.content_hash ? "accepted" : "changed";
+    }
+    if (result === "rejected" || result === "infected") return "infected";
+    return result === "unsupported" ? "unsupported" : "pending";
+  } catch (error) {
+    const details = error as { code?: string; name?: string };
+    if (details.code === "ENOENT" || details.name === "NoSuchKey" || details.name === "NotFound") return "missing";
+    return "pending";
+  }
 }

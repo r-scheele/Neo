@@ -4,6 +4,15 @@ import type { IncomingUploadFile } from "../shared/uploads";
 export type DocumentScanState = "pending" | "accepted" | "rejected" | "infected" | "unsupported" | "failed" | "timed_out" | "unavailable";
 export type NeoDocumentInspection = (file: Readonly<IncomingUploadFile>, signal: AbortSignal) => Promise<DocumentScanState>;
 
+export type LegacyDocumentScanReason = "infected" | "unsupported" | "missing" | "changed";
+
+export const LEGACY_DOCUMENT_SCAN_REASON: Record<LegacyDocumentScanReason, string> = {
+  infected: "The file did not pass its safety check.",
+  unsupported: "The file type or contents cannot be checked.",
+  missing: "The stored file could not be found.",
+  changed: "The stored file has changed since it was uploaded.",
+};
+
 export const MAX_DOCUMENT_SCAN_ATTEMPTS = 3;
 const DOCUMENT_SCAN_TIMEOUT_MS = 8_000;
 const nonCleanMessages = {
@@ -14,10 +23,11 @@ const nonCleanMessages = {
   failed: "The file check failed. Retry the upload.",
   timed_out: "The file check timed out. Retry the upload.",
   unavailable: "Document inspection is unavailable. Try again later.",
-  legacy: "This file has no recorded scan clearance. Upload a fresh copy.",
+  legacy: "The file check is pending.",
+  new_copy_needed: "A new copy of this file is needed.",
   exhausted: "The file check could not be completed. Start a new upload.",
   changed: "The stored file no longer matches the scan result. Upload a fresh copy.",
-} satisfies Record<Exclude<DocumentScanState, "accepted"> | "legacy" | "exhausted" | "changed", string>;
+} satisfies Record<Exclude<DocumentScanState, "accepted"> | "legacy" | "exhausted" | "changed" | "new_copy_needed", string>;
 
 export class NeoDocumentClearanceError extends Error {
   readonly code: "invalid_file" | "unavailable";
@@ -36,12 +46,19 @@ export type RecordedClearance = {
   scan_state: DocumentScanState | null;
   scan_digest: string | null;
   content_hash: string | null;
+  legacy_scan_reason: LegacyDocumentScanReason | null;
 };
 
 export function requireDocumentClearance(revision: RecordedClearance): string {
+  if (revision.legacy_scan_reason) throw new NeoDocumentClearanceError("new_copy_needed");
   if (revision.scan_state !== "accepted") throw new NeoDocumentClearanceError(revision.scan_state ?? "legacy");
   if (!revision.scan_digest || revision.scan_digest !== revision.content_hash) throw new NeoDocumentClearanceError("legacy");
   return revision.scan_digest;
+}
+
+export function isDocumentScanState(value: string): value is DocumentScanState {
+  return value === "accepted" || value === "pending" || value === "rejected" || value === "infected"
+    || value === "unsupported" || value === "failed" || value === "timed_out" || value === "unavailable";
 }
 
 export async function inspectDocument(
@@ -57,19 +74,7 @@ export async function inspectDocument(
       }, timeoutMs);
     });
     const state = await Promise.race([inspect({ ...file, data: Buffer.from(file.data) }, controller.signal), timeout]);
-    switch (state) {
-      case "accepted":
-      case "pending":
-      case "rejected":
-      case "infected":
-      case "unsupported":
-      case "failed":
-      case "timed_out":
-      case "unavailable":
-        return state;
-      default:
-        return "failed";
-    }
+    return isDocumentScanState(state) ? state : "failed";
   } catch {
     return "failed";
   } finally {

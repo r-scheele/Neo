@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { configuredDocumentScanner } from "../src/entry/neo-document-scanner";
 import { neoPublicRegistrationResponse } from "../src/entry/neo-public-registration";
-import { openNeoDocumentRequest, purgeExpiredNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
+import { getNeoDocumentChecklist, listNeoDocumentApplicants, openNeoDocumentRequest, purgeExpiredNeoDocuments, rescanLegacyNeoDocuments, reviewNeoDocument } from "../src/neo-core/document-collection";
 import { createPublicNeoFormDraft, recoverNeoFormDraft } from "../src/neo-core/form-drafts";
 import { transitionProgrammeInstanceStatus, transitionProgrammeSubmissionStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken, readNeoWhatsAppRegistrationAccess, revokeNeoPublicAccessToken } from "../src/neo-core/public-access";
@@ -165,6 +166,13 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     const failed = await upload(first, failureUpload);
     assert.equal(failed.status, 503);
     assert.match(await failed.text(), /The file check failed/);
+    for (const [marker, expected] of [["infected", /unsafe content was detected/], ["unsupported", /file type or contents cannot be checked/]] as const) {
+      const sent = uploadForm(html, Buffer.from(`%PDF-1.7\nSynthetic scanner ${marker}.`));
+      sent.set("uploadOperation", `scanner-${marker}`);
+      const response = await upload(first, sent);
+      assert.equal(response.status, 400);
+      assert.match(await response.text(), expected);
+    }
     assert.equal(await countBlobs(), 0);
     t.diagnostic("Scanner rejection returned 400; scanner process failure returned 503; both stored zero blobs.");
 
@@ -196,8 +204,30 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     const firstSubmission = postForm(await first.view(), "submit");
     assert.equal((await request(first.path, first.cookie, firstSubmission)).status, 303);
     assert.equal((await request(first.path, first.cookie, firstSubmission)).status, 303);
-    await reviewNeoDocument(db, actor.actorUserId, { ...review, decision: "replacement_requested" });
-    assert.match(await first.view(), /Registration status[\s\S]*Replacement requested/);
+    await reviewNeoDocument(db, actor.actorUserId, { ...review, decision: "accepted" });
+    await db.execute("UPDATE neo_document_revisions SET scan_state = NULL, scan_digest = NULL, scan_attempts = 0 WHERE id = $1", [review.documentId]);
+    const pendingScanPage = await first.view();
+    assert.match(pendingScanPage, /File check pending. No new copy is needed right now/);
+    assert.doesNotMatch(pendingScanPage, uploadControls);
+    assert.equal((await registerAccess())?.formToken, null);
+    const staffView = (await getNeoDocumentChecklist(db, actor.actorUserId, review)).checklist[0];
+    assert.equal(staffView?.status, "accepted");
+    assert.equal(staffView?.documentId, review.documentId);
+    assert.equal(staffView?.reviewSequence, 1);
+    assert.deepEqual(staffView?.scan, { state: "check_pending" });
+    const applicantList = await listNeoDocumentApplicants(db, actor.actorUserId, first);
+    assert.equal(applicantList.items.find(({ submissionId }) => submissionId === first.submissionId)?.completion, "incomplete");
+    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: async () => "unsupported" }, actor),
+      { cleared: 0, newCopyNeeded: 1, pending: 0 });
+    assert.deepEqual(await rescanLegacyNeoDocuments(db, { storage: localStorage, inspect: configuredDocumentScanner(scanner)! }, actor),
+      { cleared: 0, newCopyNeeded: 0, pending: 0 });
+    const replacementEvent = await db.queryOne(
+      "SELECT reviewer_user_id, decision, review_sequence FROM neo_document_review_events WHERE revision_id = $1 AND review_sequence = 2",
+      [review.documentId],
+    );
+    assert.deepEqual(replacementEvent, { reviewer_user_id: null, decision: "replacement_requested", review_sequence: 2 });
+    assert.ok(await db.queryOne("SELECT id FROM neo_document_reminders WHERE revision_id = $1 AND review_sequence = 2", [review.documentId]));
+    assert.match(await first.view(), /Registration status[\s\S]*New copy needed[\s\S]*The file type or contents cannot be checked/);
     assert.equal((await upload(first, firstUpload)).status, 403);
     assert.doesNotMatch(await first.view(), uploadControls);
 
@@ -211,7 +241,7 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     const renewed = cookieFrom(await resume(first, fresh.formToken, fresh.statusToken));
     assert.equal(renewed, first.cookie);
     const replacementPage = await first.view();
-    assert.match(replacementPage, /Replace requested documents[\s\S]*School letter<\/legend><p>Replacement requested/);
+    assert.match(replacementPage, /Replace requested documents[\s\S]*School letter<\/legend><p>New copy needed/);
     assert.equal(replacementPage.match(/enctype="multipart\/form-data"/g)?.length, 1);
     assert.doesNotMatch(replacementPage, /Save draft|Submit replacement|Ada Bello/);
     const otherField = uploadForm(replacementPage, syntheticReplacement);
@@ -222,14 +252,14 @@ test("normal API startup serves registration uploads and a scoped post-submissio
     stale.delete("currentDocument");
     assert.equal((await upload(first, stale)).status, 409);
     const expiredStatusPage = await (await request(first.path, statusCookie)).text();
-    assert.match(expiredStatusPage, /Registration status[\s\S]*School letter<\/legend><p>Replacement requested/);
+    assert.match(expiredStatusPage, /Registration status[\s\S]*School letter<\/legend><p>New copy needed/);
     assert.doesNotMatch(expiredStatusPage, uploadControls);
     assert.equal((await upload(first, scopedUpload(first.path, statusCookie, uploadForm(replacementPage)), statusCookie)).status, 403);
     const rejectedReplacement = uploadForm(replacementPage, Buffer.from("%PDF-1.7\nRejected replacement."));
     rejectedReplacement.set("uploadOperation", "scanner-reject-replacement");
     assert.equal((await upload(first, rejectedReplacement)).status, 400);
     assert.equal(await countBlobs(), 1);
-    assert.match(await first.view(), /School letter<\/legend><p>Replacement requested/);
+    assert.match(await first.view(), /School letter<\/legend><p>New copy needed/);
     const replacement = uploadForm(replacementPage, syntheticReplacement);
     await transitionProgrammeInstanceStatus(db, { ...programme, to: "paused" });
     assert.equal((await upload(first, replacement)).status, 403);

@@ -1,9 +1,7 @@
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
-import { execFile } from "node:child_process";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
@@ -24,6 +22,7 @@ import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
+import { configuredDocumentScanner } from "./neo-document-scanner";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
@@ -1036,22 +1035,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   }) as typeof server.close;
 
   return server;
-}
-
-function configuredDocumentScanner(executable?: string): NeoDocumentInspection | undefined {
-  if (!executable || !isAbsolute(executable)) return undefined;
-  return ({ data }) => new Promise((resolve, reject) => {
-    const child = execFile(executable, [], { timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 1024, env: {} }, (error, stdout) => {
-      const verdict = stdout.trim();
-      if (error || (verdict !== "accepted" && verdict !== "rejected")) {
-        reject(new Error("Document inspection is unavailable."));
-      } else {
-        resolve(verdict);
-      }
-    });
-    child.stdin?.on("error", reject);
-    child.stdin?.end(data);
-  });
 }
 
 function requestHostname(request: IncomingMessage): string {

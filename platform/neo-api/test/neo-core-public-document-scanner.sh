@@ -11,5 +11,9 @@ Synthetic replacement school letter.
   '%PDF-1.7
 Synthetic scanner failure.')
     exit 2 ;;
+  '%PDF-1.7
+Synthetic scanner infected.') echo infected ;;
+  '%PDF-1.7
+Synthetic scanner unsupported.') echo unsupported ;;
   *) echo rejected ;;
 esac
