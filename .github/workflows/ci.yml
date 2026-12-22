@@ -62,8 +62,7 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     runs-on: ubuntu-latest
-    # Leave headroom while calibrating the PostgreSQL worker count.
-    timeout-minutes: 120
+    timeout-minutes: 75
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:17-alpine
@@ -133,66 +132,6 @@ jobs:
           name: neo-core-eval-v1
           path: platform/neo-api/artifacts/neo-core-eval-v1.json
           if-no-files-found: error
-
-  serial-baseline:
-    name: Serial baseline (temporary)
-    if: ${{ github.head_ref == 'ab/ci-0733-parallel-postgres-suite' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17-alpine
-        env:
-          POSTGRES_USER: neo
-          POSTGRES_PASSWORD: neo
-          POSTGRES_DB: neo_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U neo -d neo_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      APP_ENV: test
-      APP_URL: http://localhost:3000
-      POSTGRES_DATABASE_URL: postgresql://neo:neo@127.0.0.1:5432/neo_test
-      MOCK_WHATSAPP_PROVIDER: "true"
-      MOCK_PAYMENT_PROVIDER: "true"
-      MOCK_LOGISTICS_PROVIDER: "true"
-      MOCK_AI_PROVIDER: "true"
-      MOCK_IDENTITY_PROVIDER: "true"
-      MOCK_UPLOAD_PROVIDER: "true"
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: platform/neo-api/package-lock.json
-      - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Install dependencies
-        run: npm ci
-      - name: Configure PostgreSQL lock capacity
-        env:
-          POSTGRES_SERVICE: ${{ job.services.postgres.id }}
-        run: |
-          docker exec "$POSTGRES_SERVICE" psql -U neo -d neo_test -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
-          docker restart "$POSTGRES_SERVICE"
-          for attempt in {1..30}; do
-            if docker exec "$POSTGRES_SERVICE" pg_isready -h 127.0.0.1 -U neo -d neo_test; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
-      - name: Validate canonical WhatsApp Flow assets
-        run: npm run test:flows:local
-      - name: Run migrations and the full test suite
-        run: npm run db:migrate:postgres && npm test
 
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
