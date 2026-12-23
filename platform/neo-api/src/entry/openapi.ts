@@ -152,10 +152,10 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
         get: {
           operationId: "getQueueHealth",
           tags: ["Operations"],
-          summary: "Inspect durable inbox and outbox counts",
-          description: "Returns counts by queue state and the oldest unfinished timestamps. It does not return payloads or customer data.",
+          summary: "Check durable queue database access",
+          description: "The public probe checks database access. Queue counts and worker details require an operations admin session at /admin/operations/queues.",
           responses: {
-            "200": jsonResponse("Public-safe durable queue snapshot.", "QueueHealthResponse"),
+            "200": jsonResponse("The queue database can be reached.", "OkResponse"),
             "500": sharedError("InternalError"),
           },
         },
@@ -383,21 +383,9 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
             lastOperation: { type: "string" },
             lastStatus: { type: "integer" },
             lastError: { type: "string" },
+            lastDurationMs: { type: "integer", minimum: 0 },
           },
         },
-        QueueHealthResponse: {
-          type: "object",
-          additionalProperties: false,
-          required: ["ok", "inbox", "outbox"],
-          properties: {
-            ok: { type: "boolean", const: true },
-            inbox: { $ref: "#/components/schemas/QueueCounts" },
-            outbox: { $ref: "#/components/schemas/QueueCounts" },
-            oldestInboxAt: { type: "string", format: "date-time" },
-            oldestOutboxAt: { type: "string", format: "date-time" },
-          },
-        },
-        QueueCounts: { type: "object", additionalProperties: { type: "integer", minimum: 0 } },
         WebhookAcknowledgement: {
           type: "object",
           additionalProperties: false,

@@ -10,6 +10,7 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
+import { readQueueTrace } from "../src/shared/queue-observability";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { type AppDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
 import {
@@ -727,11 +728,15 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     }
     const worker = { inbox: () => undefined, outbox: binding.dispatch };
     const sent = (await runDurableWorkerOnce(db, worker, { now: start })).outbox;
-    assert.equal(sent?.id, items[0].id);
-    assert.equal(sent?.providerReference, "synthetic-private-reference");
+    assert.ok(sent);
+    assert.equal(sent.id, items[0].id);
+    assert.equal(sent.providerReference, "synthetic-private-reference");
     assert.equal(calls, 1);
+    const trace = await readQueueTrace(db, tenantId, sent.traceId);
+    assert.equal(trace?.traceId, sent.traceId);
+    assert.deepEqual(trace.stages.map(({ kind, status }) => [kind, status]), [["outbox_command", "reconciling"]]);
+    assert.doesNotMatch(JSON.stringify(trace), /synthetic-private|2348010499001/);
     await db.execute("UPDATE outbox_commands SET command_type = $1, aggregate_type = $1 WHERE id = $2", [testDispatchType, items[0].id]);
-    assert.ok(await db.queryOne("SELECT id FROM platform_lifecycle_events WHERE source_id = $1", [items[0].id]));
     assert.equal(await db.queryOne(
       "SELECT id FROM platform_lifecycle_events WHERE source_id = $1 AND provider IS NOT NULL", [items[0].id],
     ), undefined, "No private target is written to the immutable lifecycle history");
@@ -774,6 +779,7 @@ test("Homes erasure clears provider data and preserves a redacted uncertain atte
     }
     assert.deepEqual(await binding.verifyReceipt(items[0].id, "synthetic-private-reference", "succeeded"),
       { status: "erased", outcome: "unknown" });
+    assert.equal(await readQueueTrace(db, tenantId, sent.traceId), undefined);
     assert.ok(!(await db.queryOne(
       "SELECT id FROM platform_lifecycle_events WHERE source_id = $1 AND provider IS NOT NULL", [items[0].id],
     )));

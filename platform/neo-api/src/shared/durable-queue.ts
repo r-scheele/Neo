@@ -4,8 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { createPlatformLifecycleRecorder, type PlatformLifecycleOutcome, type PlatformLifecycleStage } from "./platform/domain-observability";
-import { safeRequestId } from "./request-correlation";
+import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
@@ -114,7 +113,7 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
       );
       if (!receipt) throw new Error("Inbox receipt sequence is unavailable.");
       const id = randomUUID();
-      const traceId = safeRequestId(input.traceId) ?? `inbox:${id}`;
+      const traceId = newExecutionTraceId();
       await transaction.execute(
         `INSERT INTO inbox_events (
           id, tenant_id, domain, event_contract_version, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
@@ -125,11 +124,6 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
           input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, traceId, now, now],
       );
       const event = await getInboxEvent<T, TEventType>(transaction, id);
-      await recordInboxQueueLifecycle(transaction, event, {
-        code: "queue.received",
-        outcome: "completed",
-        occurredAt: now,
-      });
       return { event, duplicate: false };
     });
   } catch (error) {
@@ -175,7 +169,7 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
       [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
         input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
         required(input.idempotencyKey, "Outbox idempotency key"), sequenceRow.next, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
-        notBefore, input.traceId ?? randomUUID(), now, now],
+        notBefore, await queuedExecutionTraceId(transaction, input.tenantId ?? "neo"), now, now],
     );
     if (Number(inserted.changes) !== 1) {
       const stored = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
@@ -183,11 +177,6 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
       return { command: mapOutbox(stored) as OutboxCommand<T, TCommandType>, duplicate: true };
     }
     const command = await getOutboxCommand<T, TCommandType>(transaction, id);
-    await recordOutboxQueueLifecycle(transaction, command, {
-      code: "queue.queued",
-      outcome: "completed",
-      occurredAt: now,
-    });
     return { command, duplicate: false };
   });
 }
@@ -226,11 +215,6 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
       );
       if (!claimed) return undefined;
       const event = mapInbox(claimed);
-      await recordInboxQueueLifecycle(transaction, event, {
-        code: "queue.claimed",
-        outcome: "started",
-        occurredAt: now,
-      });
       return event;
     }
     const row = await transaction.queryOne<InboxRow>(
@@ -250,11 +234,6 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
     );
     if (Number(result.changes) !== 1) return undefined;
     const event = await getInboxEvent(transaction, row.id);
-    await recordInboxQueueLifecycle(transaction, event, {
-      code: "queue.claimed",
-      outcome: "started",
-      occurredAt: now,
-    });
     return event;
   });
 }
@@ -314,11 +293,6 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       if (usesDurableOutboxDispatch(command) && command.expiredFinalClaim) {
         return failOutboxCommand(transaction, command, new DurableOutboxPreDispatchError("stale"), now);
       }
-      await recordOutboxQueueLifecycle(transaction, command, {
-        code: "queue.claimed",
-        outcome: "started",
-        occurredAt: now,
-      });
       return command;
     }
     const row = await transaction.queryOne<OutboxRow>(
@@ -356,11 +330,6 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
     if (durable && expiredFinalClaim) {
       return failOutboxCommand(transaction, command, new DurableOutboxPreDispatchError("stale"), now);
     }
-    await recordOutboxQueueLifecycle(transaction, command, {
-      code: "queue.claimed",
-      outcome: "started",
-      occurredAt: now,
-    });
     return expiredFinalClaim ? { ...command, expiredFinalClaim: true } : command;
   });
 }
@@ -378,11 +347,6 @@ export async function completeInboxEvent(db: AppDatabase, id: string, result?: u
       throw new Error("Inbox event is not claimed for completion.");
     }
     const event = await getInboxEvent(transaction, id);
-    await recordInboxQueueLifecycle(transaction, event, {
-      code: "queue.completed",
-      outcome: "completed",
-      occurredAt: now,
-    });
     return event;
   });
 }
@@ -427,17 +391,12 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is not claimable for completion.");
     const command = await getOutboxCommand(transaction, id);
-    await recordOutboxQueueLifecycle(transaction, command, {
-      code: "queue.completed",
-      outcome: "completed",
-      occurredAt: now,
-    });
     return command;
   });
 }
 
 export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: unknown, now: string = new Date().toISOString()): Promise<InboxEvent> {
-  const terminal = event.attempts >= event.maxAttempts || !isTransient(error);
+  const terminal = event.attempts >= event.maxAttempts || !isTransientProviderFailure(error);
   const status: InboxStatus = terminal ? "dead_letter" : "retry";
   const next = terminal ? now : retryAt(event.attempts, now, event.id);
   return await db.transaction(async (transaction) => {
@@ -452,12 +411,6 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
       throw new Error("Inbox event is not claimed for failure.");
     }
     const failed = await getInboxEvent(transaction, event.id);
-    await recordInboxQueueLifecycle(transaction, failed, {
-      code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
-      outcome: terminal ? "failed" : "blocked",
-      occurredAt: now,
-      errorType: errorName(error),
-    });
     return failed;
   });
 }
@@ -485,12 +438,6 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
         throw new Error("Outbox command is not claimed for reconciliation.");
       }
       const failed = await getOutboxCommand(transaction, command.id);
-      await recordOutboxQueueLifecycle(transaction, failed, {
-        code: "queue.reconciling",
-        outcome: "blocked",
-        occurredAt: now,
-        errorType: error.name,
-      });
       if (command.commandType === NEO_APPLICATION_MESSAGE) {
         const receipt = await transaction.queryOne<{ provider_reference: string; status: "delivered" | "failed" }>(
           `SELECT provider_reference, status FROM neo_application_messages
@@ -507,7 +454,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     });
   }
   const preDispatch = error instanceof DurableOutboxPreDispatchError ? error : undefined;
-  const retryable = durable ? preDispatch?.retryable === true : isTransient(error);
+  const retryable = durable ? preDispatch?.retryable === true : isTransientProviderFailure(error);
   const terminal = command.attempts >= command.maxAttempts || !retryable;
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = durable
@@ -538,12 +485,6 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
       throw new Error("Outbox command is not claimed for failure.");
     }
     const failed = await getOutboxCommand(transaction, command.id);
-    await recordOutboxQueueLifecycle(transaction, failed, {
-      code: terminal ? "queue.dead_letter" : "queue.retry_scheduled",
-      outcome: terminal ? "failed" : "blocked",
-      occurredAt: now,
-      errorType: failureName,
-    });
     return failed;
   });
 }
@@ -566,11 +507,6 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
       throw new Error("Outbox command is not claimed for deferral.");
     }
     const deferred = await getOutboxCommand(transaction, command.id);
-    await recordOutboxQueueLifecycle(transaction, deferred, {
-      code: "queue.deferred",
-      outcome: "blocked",
-      occurredAt: now,
-    });
     return deferred;
   });
 }
@@ -616,16 +552,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
   if (inbox) {
     try {
-      await recordInboxQueueLifecycle(db, inbox, {
-        code: "queue.attempted",
-        outcome: "started",
-        occurredAt: options.now ?? inbox.updatedAt,
-        stage: "provider",
-      });
       // Erasure may have emptied the event after the claim. Under the conversation lock the
       // handler sees the row as it is now, so an erased message is settled without a reply.
       const result = await db.withAdvisoryLock(`conversation:${inbox.conversationKey}`, async () =>
-        await inboxEventPrivacyErased(db, inbox.id) ? { outcome: "privacy_erased" } : await handlers.inbox(inbox));
+        await inboxEventPrivacyErased(db, inbox.id) ? { outcome: "privacy_erased" } : await withExecutionTrace("inbox", inbox, () => handlers.inbox(inbox)));
       options.afterHandler?.("inbox", inbox.id);
       const outcome = typeof result === "object" && result && "outcome" in result ? String((result as { outcome: unknown }).outcome) : "processed";
       await completeInboxEvent(db, inbox.id, result, options.now, outcome);
@@ -643,15 +573,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       void renewDurableOutboxClaim(db, outbox, options.clock?.()).catch(() => undefined);
     }, 10_000) : undefined;
     try {
-      await recordOutboxQueueLifecycle(db, outbox, {
-        code: "queue.attempted",
-        outcome: "started",
-        occurredAt: options.now ?? outbox.updatedAt,
-        stage: "provider",
-      });
-      const result = outbox.commandType === NEO_BROWSER_STEP && handlers.browserStep
-        ? await handlers.browserStep.execute(outbox)
-        : await handlers.outbox(outbox);
+      const result = await withExecutionTrace("outbox", outbox, () =>
+        outbox.commandType === NEO_BROWSER_STEP && handlers.browserStep
+          ? handlers.browserStep.execute(outbox)
+          : handlers.outbox(outbox));
       try {
         if (usesDurableOutboxDispatch(outbox) && result?.providerReference) {
           const recorded = await recordDurableOutboxDispatchReference(db, outbox, result.providerReference);
@@ -908,8 +833,7 @@ async function runScheduledOutbox(
         await handler.recordFailure(transaction, failed, now);
         return;
       }
-      await recordOutboxQueueLifecycle(transaction, command, { code: "queue.attempted", outcome: "started", occurredAt: now });
-      const response = await handler.execute(transaction, command, now);
+      const response = await withExecutionTrace("outbox", command, () => handler.execute(transaction, command, now));
       const finishedAt = clock();
       if (!await renewScheduledClaim(transaction, command, finishedAt)) throw new Error("Scheduled work lease expired.");
       await completeOutboxCommand(transaction, command.id, { response, now: finishedAt });
@@ -923,7 +847,7 @@ async function runScheduledOutbox(
         await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const retryable = isTransient(error) || isRetryablePostgresError(error);
+      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await handler.recordFailure(transaction, failed, now);
@@ -953,12 +877,6 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
     if (Number(changed.changes) !== 1) throw new Error("Inbox event is no longer available for replay.");
     const after = await getInboxEvent(transaction, id);
     await insertAuditLogAsync(transaction, { actor, action: "inbox.replayed", entityType: "inbox_event", entityId: id, before, after });
-    await recordInboxQueueLifecycle(transaction, after, {
-      code: "queue.replayed",
-      outcome: "started",
-      occurredAt: now,
-      stage: "replay",
-    });
     return after;
   });
 }
@@ -983,12 +901,6 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for replay.");
     const after = await getOutboxCommand(transaction, id);
     await insertAuditLogAsync(transaction, { actor, action: "outbox.replayed", entityType: "outbox_command", entityId: id, before, after });
-    await recordOutboxQueueLifecycle(transaction, after, {
-      code: "queue.replayed",
-      outcome: "started",
-      occurredAt: now,
-      stage: "replay",
-    });
     return after;
   });
 }
@@ -1248,28 +1160,25 @@ export async function resolveOutboxReconciliation(
         },
       } : snapshot(after),
     });
-    await recordOutboxQueueLifecycle(transaction, after, {
-      code: input.outcome === "succeeded" ? "queue.reconciled" : "queue.dead_letter",
-      outcome: input.outcome === "succeeded" ? "completed" : "failed",
-      occurredAt: now,
-      stage: "replay",
-      errorType: input.outcome === "failed" ? "ReconciliationFailed" : undefined,
-    });
     return after;
   });
 }
 
 export async function queueSnapshot(db: AppDatabase): Promise<{ inbox: Record<string, number>; outbox: Record<string, number>; oldestInboxAt?: string; oldestOutboxAt?: string }> {
-  const [inboxRows, outboxRows, oldestInbox, oldestOutbox] = await Promise.all([
-    db.query<{ status: string; count: number }>("SELECT status, COUNT(*) AS count FROM inbox_events GROUP BY status"),
-    db.query<{ status: string; count: number }>("SELECT status, COUNT(*) AS count FROM outbox_commands GROUP BY status"),
-    db.queryOne<{ value: string | null }>("SELECT MIN(created_at) AS value FROM inbox_events WHERE status NOT IN ('completed', 'dead_letter')"),
-    db.queryOne<{ value: string | null }>(`SELECT MIN(created_at) AS value FROM outbox_commands WHERE status NOT IN ('completed', 'dead_letter', 'cancelled')
-       AND (NOT (command_type = ANY($1::text[])) OR privacy_erased_at IS NULL)`, [DURABLE_DISPATCH_COMMAND_TYPES]),
-  ]);
-  const inbox = Object.fromEntries(inboxRows.map((row) => [row.status, row.count]));
-  const outbox = Object.fromEntries(outboxRows.map((row) => [row.status, row.count]));
-  return { inbox, outbox, oldestInboxAt: oldestInbox?.value ?? undefined, oldestOutboxAt: oldestOutbox?.value ?? undefined };
+  const counts = await db.query<{ kind: "inbox" | "outbox"; status: string; count: number }>(
+    `SELECT 'inbox' AS kind, status, COUNT(*) AS count FROM inbox_events GROUP BY status
+     UNION ALL SELECT 'outbox', status, COUNT(*) FROM outbox_commands GROUP BY status`,
+  );
+  const oldest = await db.queryOne<{ inbox: string | null; outbox: string | null }>(
+    `SELECT (SELECT MIN(created_at) FROM inbox_events WHERE status NOT IN ('completed','dead_letter')) AS inbox,
+       (SELECT MIN(created_at) FROM outbox_commands WHERE status NOT IN ('completed','dead_letter','cancelled')
+           AND (NOT (command_type = ANY($1::text[])) OR privacy_erased_at IS NULL)) AS outbox`,
+    [DURABLE_DISPATCH_COMMAND_TYPES],
+  );
+  const countFor = (kind: "inbox" | "outbox") => Object.fromEntries(
+    counts.filter((row) => row.kind === kind).map((row) => [row.status, row.count]),
+  );
+  return { inbox: countFor("inbox"), outbox: countFor("outbox"), oldestInboxAt: oldest?.inbox ?? undefined, oldestOutboxAt: oldest?.outbox ?? undefined };
 }
 
 export async function getInboxEvent<T = unknown, TEventType extends string = InboxEventType>(db: AppDatabase, id: string): Promise<InboxEvent<T, TEventType>> {
@@ -1288,7 +1197,7 @@ function mapInbox(row: InboxRow): InboxEvent {
   return { id: row.id, tenantId: row.tenant_id, domain: row.domain, eventContractVersion: row.event_contract_version,
     provider: row.provider, eventType: row.event_type as InboxEventType, providerEventId: row.provider_event_id,
     conversationKey: row.conversation_key, occurredAt: row.occurred_at, providerSequence: row.provider_sequence ?? undefined,
-    receiptOrder: row.receipt_order, traceId: row.trace_id, payload: JSON.parse(row.payload_json), payloadHash: row.payload_hash, status: row.status,
+    receiptOrder: row.receipt_order, traceId: storedExecutionTraceId(row.trace_id, row.id), payload: JSON.parse(row.payload_json), payloadHash: row.payload_hash, status: row.status,
     attempts: row.attempts, maxAttempts: row.max_attempts, nextAttemptAt: row.next_attempt_at, leaseOwner: row.lease_owner ?? undefined,
     leaseExpiresAt: row.lease_expires_at ?? undefined, errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined,
     result: row.result_json ? JSON.parse(row.result_json) : undefined, completedAt: row.completed_at ?? undefined,
@@ -1305,96 +1214,9 @@ function mapOutbox(row: OutboxRow): OutboxCommand {
     leaseExpiresAt: row.lease_expires_at ?? undefined, providerReference: row.provider_reference ?? undefined,
     response: row.response_json ? JSON.parse(row.response_json) : undefined, reconciliationStatus: row.reconciliation_status,
     ...(row.privacy_erased_at && DURABLE_DISPATCH_COMMAND_TYPES.includes(row.command_type) ? { privacyErasedAt: row.privacy_erased_at } : {}),
-    errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined, traceId: row.trace_id,
+    errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined, traceId: storedExecutionTraceId(row.trace_id, row.id),
     completedAt: row.completed_at ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
     ...(row.lease_exhausted ? { expiredFinalClaim: true } : {}) };
-}
-
-type QueueLifecycleInput = {
-  code: string;
-  outcome: PlatformLifecycleOutcome;
-  occurredAt: string;
-  stage?: PlatformLifecycleStage;
-  errorType?: string;
-};
-
-async function recordInboxQueueLifecycle(db: AppDatabase, event: InboxEvent<unknown, string>, input: QueueLifecycleInput): Promise<void> {
-  const recorder = createPlatformLifecycleRecorder(db, {
-    traceId: event.traceId,
-    tenantId: event.tenantId,
-    domain: event.domain,
-    sourceType: "inbox_event",
-    sourceId: event.id,
-    provider: event.provider,
-  });
-  await recorder.record({
-    eventKey: queueLifecycleEventKey("inbox", event.id, input.code, event.attempts, input.occurredAt),
-    stage: input.stage ?? "queue",
-    outcome: input.outcome,
-    occurredAt: input.occurredAt,
-    code: input.code,
-    metadata: {
-      queueKind: "inbox",
-      eventType: event.eventType,
-      status: event.status,
-      attempts: event.attempts,
-      maxAttempts: event.maxAttempts,
-      ...(queueRouteId(event.payload) ? { routeId: queueRouteId(event.payload) } : {}),
-      ...(input.errorType ? { errorType: input.errorType } : {}),
-    },
-  });
-}
-
-async function recordOutboxQueueLifecycle(db: AppDatabase, command: OutboxCommand<unknown, string>, input: QueueLifecycleInput): Promise<void> {
-  const recorder = createPlatformLifecycleRecorder(db, {
-    traceId: command.traceId,
-    tenantId: command.tenantId,
-    domain: command.domain,
-    sourceType: "outbox_command",
-    sourceId: command.id,
-    provider: usesDurableOutboxDispatch(command) ? undefined : command.provider,
-  });
-  await recorder.record({
-    eventKey: queueLifecycleEventKey("outbox", command.id, input.code, command.attempts, input.occurredAt),
-    stage: input.stage ?? "queue",
-    outcome: input.outcome,
-    occurredAt: input.occurredAt,
-    code: input.code,
-    metadata: {
-      queueKind: "outbox",
-      commandType: command.commandType,
-      status: command.status,
-      attempts: command.attempts,
-      maxAttempts: command.maxAttempts,
-      reconciliationStatus: command.reconciliationStatus,
-      ...(queueRouteId(command.payload) ? { routeId: queueRouteId(command.payload) } : {}),
-      ...(input.errorType ? { errorType: input.errorType } : {}),
-    },
-  });
-}
-
-function queueLifecycleEventKey(kind: "inbox" | "outbox", id: string, code: string, attempts: number, occurredAt: string): string {
-  return `${kind}:${id}:${code}:${attempts}:${occurredAt}`;
-}
-
-function queueRouteId(payload: unknown): string | undefined {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-  const record = payload as Record<string, unknown>;
-  if (typeof record.routeId === "string" && record.routeId.trim()) return record.routeId;
-  const channelRoute = record.channelRoute;
-  if (channelRoute && typeof channelRoute === "object" && !Array.isArray(channelRoute)) {
-    const routeId = (channelRoute as Record<string, unknown>).routeId;
-    if (typeof routeId === "string" && routeId.trim()) return routeId;
-  }
-  const message = record.message;
-  if (message && typeof message === "object" && !Array.isArray(message)) {
-    const channelAddress = (message as Record<string, unknown>).channelAddress;
-    if (channelAddress && typeof channelAddress === "object" && !Array.isArray(channelAddress)) {
-      const routeId = (channelAddress as Record<string, unknown>).routeId;
-      if (typeof routeId === "string" && routeId.trim()) return routeId;
-    }
-  }
-  return undefined;
 }
 
 function canonicalJson(value: unknown): string { return JSON.stringify(canonicalValue(value)); }
@@ -1415,12 +1237,19 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
   return isRetryablePostgresError(error) || code === "08006" || code === "57P01" || code === "53300" || code === "57014";
 }
 
-function isTransient(error: unknown): boolean {
+export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
   return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
 }
+export function isAmbiguousProviderFailure(error: unknown): boolean {
+  if (error instanceof AmbiguousProviderError) return true;
+  if (error instanceof ProviderResponseError || error instanceof TransientProviderError) return false;
+  return error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)
+    || /abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(errorMessage(error));
+}
+
 function retryAt(attempt: number, now: string, seed: string): string {
   const base = Math.min(60_000, 500 * (2 ** Math.max(0, attempt - 1)));
   const jitter = Number.parseInt(sha256(seed).slice(0, 4), 16) % Math.max(1, Math.floor(base / 4));

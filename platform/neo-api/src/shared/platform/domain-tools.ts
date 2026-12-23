@@ -1,6 +1,20 @@
+import type { AppDatabase } from "../db";
+import { refuseExternalContentAction } from "./security-refusal";
+
 export type VersionedContractId = `${string}-v${number}`;
 
 export type PlatformToolKind = "read" | "action";
+
+/** Resolve a choice from this turn's server-owned map. Execute it through the existing domain authorization path. */
+export async function resolvePlannerChoice<T extends object>(db: AppDatabase, input: {
+  eventId: string;
+  choices: ReadonlyMap<string, T>;
+  proposal: unknown;
+}) {
+  const choice = typeof input.proposal === "string" ? input.choices.get(input.proposal) : undefined;
+  if (!choice) return await refuseExternalContentAction(db, input.eventId, { event: "unauthorized_tool_blocked", reason: "choice_outside_scope" });
+  return { allowed: true as const, choice };
+}
 
 export type DomainToolDefinition<
   TToolName extends string,

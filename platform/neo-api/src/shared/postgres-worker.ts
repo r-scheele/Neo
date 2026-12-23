@@ -49,6 +49,9 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       finally { await admin.end(); }
     }
     pool = new Pool({ connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
+    // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
+    pool.on("connect", (client) => client.on("error", () => {}));
+    pool.on("error", () => {});
     await pool.query("SELECT 1");
     return {};
   }
