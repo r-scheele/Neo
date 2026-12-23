@@ -581,7 +581,8 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
-    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY,
+      { secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType });
   }
 
   if (parts[0] === "seller") {
@@ -607,7 +608,8 @@ export async function webResponseForRequest(
       });
     }
     if (parts[1] === "programmes") {
-      return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
+      return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY,
+        { secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType });
     }
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
