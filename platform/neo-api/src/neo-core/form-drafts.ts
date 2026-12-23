@@ -6,8 +6,9 @@ import {
   lookupNeoFormDocuments, openPublicRegistrationDocumentRequest, refreshNeoMissingDocumentReminders, uploadNeoRegistrationDocument,
   type NeoDocumentInspection, type PublicNeoDocumentUpload,
 } from "./document-collection";
+import { readNeoDocumentCorrections } from "./document-review-state";
 import type { UploadStorage } from "../shared/uploads";
-import { numberedNeoFormFields, projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
+import { NeoFormValidationError, numberedNeoFormFields, projectNeoForm, validateNeoFormAnswers, type NeoVerifiedFormUpload } from "./form-validation";
 import {
   commitPreparedProgrammeForm, createStaffProgrammeFormApplication, createPublicProgrammeApplication, NEO_PROGRAMME_LIFECYCLE_ACTIONS,
   type NeoProgrammeInstanceStatus, type NeoProgrammeSubmissionStatus,
@@ -191,10 +192,8 @@ export function uploadPublicNeoFormDocument(
     for (const section of form.sections) {
       if (section.repeatable) continue;
       const row = answers[section.key] as Record<string, unknown>;
-      for (const field of section.fields.filter(({ type }) => type === "file_upload")) {
-        const previous = row[field.key];
-        if (field.key === input.fieldKey) row[field.key] = documentId;
-        else if (typeof previous === "string" && !uploads.has(previous)) delete row[field.key];
+      if (section.fields.some(({ key, type }) => key === input.fieldKey && type === "file_upload")) {
+        row[input.fieldKey] = documentId;
       }
     }
     const saved = await saveFormRevision(tx, { ...input, expectedRevision: draft.revision, answers }, draft, async () => uploads);
@@ -218,15 +217,23 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
   const form = projectNeoForm(compiled.definition, draft.form_key);
   const retainedIdentifiers = new Map<string, string | null>();
-  const previous = draft.submitted_at ? JSON.parse(draft.answers_json) as Record<string, unknown> : {};
+  const previous = JSON.parse(draft.answers_json) as Record<string, unknown>;
+  const retainedDraftUploads = new Map<string, string>();
+  for (const section of form.sections) {
+    if (section.repeatable) continue;
+    for (const field of section.fields) {
+      const value = previous[field.key];
+      if (field.type === "file_upload" && typeof value === "string") retainedDraftUploads.set(field.key, value);
+    }
+  }
   for (const { key } of numberedNeoFormFields(form)) {
-    const value = previous[key];
+    const value = draft.submitted_at ? previous[key] : undefined;
     retainedIdentifiers.set(key, typeof value === "string" && value ? value : null);
   }
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, answers: input.answers, mode: "draft",
     verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
-    retainedIdentifiers,
+    retainedIdentifiers, retainedDraftUploads,
   });
   const stored: Record<string, unknown> = Object.create(null);
   const repeated: Record<string, unknown> = Object.create(null);
@@ -250,16 +257,38 @@ async function saveFormRevision(tx: AppDatabase, input: DraftUpdate, draft: Bind
   return { versionId: draft.version_id, revision: draft.revision + 1, status: draft.status, answers };
 }
 
-type DraftSubmission = DraftRef & { expectedRevision: number };
+type DraftSubmission = DraftRef & { expectedRevision: number; omitUncheckedDocuments?: readonly string[] };
 
 export async function submitNeoFormDraft(db: AppDatabase, actorUserId: string, input: DraftSubmission, lookupUploads?: NeoFormUploadLookup) {
+  return await submitStaffFormDraft(db, actorUserId, input, false, lookupUploads);
+}
+
+export async function readNeoRecoveredFormResubmission(db: AppDatabase, actorUserId: string, input: DraftRef) {
+  await resolveNeoProgrammeTenantContext(db, { actorUserId, workspaceId: input.workspaceId, permission: "programme.manage" },
+    { instanceId: input.instanceId });
+  const corrections = await readNeoDocumentCorrections(db, input);
+  if (!corrections?.recovery) throw unavailable();
+  return { revision: (await readBoundDraft(db, input)).revision, canResubmit: corrections.canResubmit, recovered: corrections.recovered };
+}
+
+export async function resubmitNeoRecoveredForm(db: AppDatabase, actorUserId: string, input: DraftSubmission) {
+  return await submitStaffFormDraft(db, actorUserId, input, true);
+}
+
+async function submitStaffFormDraft(
+  db: AppDatabase, actorUserId: string, input: DraftSubmission, recovered: boolean, lookupUploads?: NeoFormUploadLookup,
+) {
+  if (input.omitUncheckedDocuments?.length) throw new NeoFormDraftError("invalid_input", "Only the applicant can omit a document.");
   return await db.transaction(async (tx) => {
     const context = await resolveNeoProgrammeTenantContext(tx, {
       actorUserId, workspaceId: input.workspaceId, permission: "programme.manage",
     }, { instanceId: input.instanceId });
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
-    if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
+    if (recovered) {
+      if (!(await readNeoRecoveredFormResubmission(tx, context.actorUserId, input)).canResubmit) throw unavailable();
+    }
+    else if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
     const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
     return await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,
@@ -281,7 +310,7 @@ export async function submitPublicNeoFormDraft(
     const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
     const submitted = await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,
-      roster, token: input.token,
+      roster, token: input.token, validatedDocumentOmissions: input.omitUncheckedDocuments,
     });
     if (submitted.status !== "submitted" || !submitted.submittedAt) {
       throw new NeoFormDraftError("conflict", "The submission receipt is unavailable.");
@@ -325,12 +354,28 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
     } while (used.has(value.toLowerCase()));
     stored[key] = value;
   }
+  const verifiedUploads = await verifiedFormUploads(tx, input, lookupUploads);
+  const omit = new Set(input.omitUncheckedDocuments ?? []);
+  const omitted = omit.size;
+  for (const section of form.sections) {
+    if (section.repeatable) continue;
+    for (const field of section.fields) {
+      const value = stored[field.key];
+      if (field.type === "file_upload" && !field.required && typeof value === "string"
+        && omit.has(value) && !verifiedUploads.has(value)) {
+        delete stored[field.key];
+        omit.delete(value);
+      }
+    }
+  }
+  if (omit.size) throw new NeoFormValidationError("form", "Review the latest document status before submitting.", {
+    reason: "documentChoiceChanged", template: "Review the latest document status before submitting.",
+  });
   const answers = validateNeoFormAnswers({
     definition: compiled.definition, formKey: draft.form_key, mode: "submit",
-    answers: unpackSections(form, stored),
-    verifiedUploads: await verifiedFormUploads(tx, input, lookupUploads),
+    answers: unpackSections(form, stored), verifiedUploads,
   });
-  if (pending.length) {
+  if (pending.length || omitted) {
     await tx.execute(
       "UPDATE neo_programme_submissions SET answers_json = $4 WHERE workspace_id = $1 AND instance_id = $2 AND id = $3",
       [...scope, JSON.stringify(stored)],
