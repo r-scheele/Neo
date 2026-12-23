@@ -16,7 +16,10 @@ import {
   declineHomesMatch,
 } from "../homes-matching";
 import {
+  extractHomesBrowseBudget,
   extractHomesFollowUpDemandCriteria,
+  homesLocalValueClarification,
+  type HomesBudgetReplies,
   type HomesInitialDemandCriteria,
 } from "../homes-language";
 import {
@@ -26,10 +29,12 @@ import {
 import {
   confirmHomesSearchAction,
   createOrResumeHomesSearchDraft,
+  homesPendingBudget,
   homesSearchMissingFields,
   listHomesSearches,
   stageHomesSearchAction,
   updateHomesSearch,
+  type HomesPendingBudget,
   type HomesSearchAction,
   type HomesSearchScope,
   type HomesSearchSubscription,
@@ -58,7 +63,7 @@ export type HomesSearchPlannerResult = {
 
 export type HomesSearchPlanner = {
   name: string;
-  capture(input: { text: string; now: string; search?: HomesSearchSubscription; missingFields: string[] }): Promise<HomesSearchPlannerResult>;
+  capture(input: { text: string; now: string; search?: HomesSearchSubscription; pendingBudget?: HomesPendingBudget; budgetReplies?: HomesBudgetReplies; missingFields: string[] }): Promise<HomesSearchPlannerResult>;
 };
 
 /**
@@ -69,16 +74,14 @@ export type HomesSearchPlanner = {
 export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
   name: "homes_canonical_capture",
   async capture(input) {
-    const missing = input.missingFields[0];
-    const extraction = extractHomesFollowUpDemandCriteria(input.text, input.now, {
-      allowBareBudget: missing === "maximum rent" || missing === "maximum upfront cash",
-      budgetMeaning: missing === "maximum upfront cash" ? "upfront" : undefined,
-      unresolvedBudgetMinorUnits: input.search?.unresolvedBudgetMinorUnits,
+    const extraction = input.budgetReplies ? extractHomesBrowseBudget(input.text, input.now, input.budgetReplies).extraction : extractHomesFollowUpDemandCriteria(input.text, input.now, {
+      allowBareBudget: input.missingFields[0] === "maximum rent",
+      budgetKnown: !!(input.search?.maxRentMinorUnits || input.search?.maxUpfrontMinorUnits),
+      pendingBudget: input.pendingBudget,
     });
     const questions: string[] = [];
-    if (extraction.ambiguousRentBudget) {
-      questions.push(`Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit?`);
-    }
+    const localValueQuestion = homesLocalValueClarification(extraction);
+    if (localValueQuestion) questions.push(localValueQuestion);
     if (extraction.proximityReference) {
       questions.push(`To use "close to ${extraction.proximityReference}", share that place on the map and set a maximum distance.`);
     }
@@ -523,7 +526,7 @@ export type HomesSearchAgentCommand =
   | { type: "consent_alerts"; searchId: string; expectedVersion: number; payload: { consent: boolean; notificationPreference?: "standard" | "instant" } }
   | { type: "stage_action"; searchId: string; expectedVersion: number; action: HomesSearchAction }
   | { type: "confirm_action"; searchId: string; action: HomesSearchAction; confirmationId: string }
-  | { type: "capture_text"; text: string; searchId?: string; expectedVersion?: number }
+  | { type: "capture_text"; text: string; budgetReplies?: HomesBudgetReplies; searchId?: string; expectedVersion?: number }
   | { type: "decline_match"; matchId: string };
 
 export type HomesSearchAgentCommandResult = {
@@ -638,7 +641,8 @@ export async function runHomesSearchAgentCommand(
       try { plannerResult = await agent.planner.capture({
         text: command.text,
         now: new Date().toISOString(),
-        ...(draft ? { search: structuredClone(draft) } : {}),
+        budgetReplies: command.budgetReplies,
+        ...(draft ? { search: structuredClone(draft), pendingBudget: await homesPendingBudget(db, draft) } : {}),
         missingFields: [...missing],
       }); } catch {
         return { outcome: "capture_failed", planner: { source: agent.planner.name, status: "error", message: "Neo could not capture that description. Use the structured controls." } };
@@ -716,6 +720,7 @@ function validateCapturedCriteria(input: HomesInitialDemandCriteria): HomesIniti
   for (const key of ["maxRentMinorUnits", "maxUpfrontMinorUnits", "unresolvedBudgetMinorUnits"]) {
     const value = source[key];
     if (value === undefined) continue;
+    if (key === "unresolvedBudgetMinorUnits" && value === null) { result[key] = null; continue; }
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > Number.MAX_SAFE_INTEGER / 12) throw new HomesSearchAgentError(502, "invalid_capture", "Neo returned an invalid budget. Use the structured controls.");
     result[key] = value;
   }
@@ -723,5 +728,6 @@ function validateCapturedCriteria(input: HomesInitialDemandCriteria): HomesIniti
     if (source.maxRentPeriod !== "monthly" && source.maxRentPeriod !== "annual") throw new HomesSearchAgentError(502, "invalid_capture", "Neo returned an invalid rent period.");
     result.maxRentPeriod = source.maxRentPeriod;
   }
+  if (["monthly", "annual", "unknown"].includes(String(source.unconfirmedBudgetPeriod))) result.unconfirmedBudgetPeriod = source.unconfirmedBudgetPeriod;
   return result as HomesInitialDemandCriteria;
 }
