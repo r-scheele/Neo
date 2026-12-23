@@ -52,8 +52,9 @@ test("Paystack transfer initiation requires a terminal status to prove rejection
   t.mock.method(globalThis, "fetch", async () => responses.shift());
   const provider = createPaystackPayoutProvider({ secretKey: "sk_live_test", baseUrl: "https://paystack.example" });
   const request = { amount: 50_000, currency: "NGN", idempotencyKey: "payout:one:transfer:v1", ownerId: "merchant-1", ownerType: "merchant", recipientReference: "RCP_verified", traceId: "trace-1" } as const;
-  await assert.rejects(() => provider.createTransfer(request),
-    (error: unknown) => error instanceof Error && !(error instanceof PayoutTransferRejectedError) && error.message === "Reference already exists");
+  await assert.rejects(() => provider.createTransfer(request), (error: unknown) =>
+    error instanceof Error && !(error instanceof PayoutTransferRejectedError)
+      && error.message === "Reference already exists" && "status" in error && error.status === 409);
   await assert.rejects(() => provider.createTransfer(request), PayoutTransferRejectedError);
 });
 

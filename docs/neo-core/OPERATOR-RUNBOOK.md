@@ -29,7 +29,7 @@ See [Workspace isolation tests](../../platform/neo-api/test/neo-core-tenant-isol
 ## 3. Stop, restart and check the queue
 
 1. Pause local test clients, callbacks and job producers. Record the running commit, roles, database identity, queue counts by status and the oldest outstanding inbox and outbox timestamps. For a stuck item record its synthetic ID, attempt count, next attempt time, lease expiry and trace ID. Prefer the HTTP queue summary. The `queue:ops` CLI runs migrations before every command, including `inspect`. Its `show-inbox` and `show-outbox` commands can print payloads and responses. Use the CLI only against the verified synthetic database and keep raw output private.
-2. Stop the exact processes you started, using the local supervisor or the foreground process. The HTTP shutdown path stops polling and waits for its current worker loop. At this revision the worker-only signal handler emits `close` directly and skips the poll timer cleanup in `server.close()`. Verify the worker PID has actually exited. If it is still alive, keep work paused and have its local supervisor stop that owned process before proceeding. Treat any interrupted item as unfinished until its lease and outcome have been checked.
+2. Stop the exact processes you started, using the local supervisor or the foreground process. The shutdown path stops polling, waits for the active work, and tries to save a stopped checkpoint. Verify that the worker PID exited. Treat any interrupted item as unfinished until its lease and outcome have been checked.
 3. Recheck the database identity. Start the HTTP app first with explicit `PROCESS_ROLE=web`, `HOST=127.0.0.1` and the reserved port using `npm run dev` from `platform/neo-api`. Web, worker and all-in-one startup run migrations. Keep other starters stopped until the first startup succeeds. Check the loopback endpoints, using the actual reserved port:
 
    | Endpoint | What to check |
@@ -37,11 +37,29 @@ See [Workspace isolation tests](../../platform/neo-api/test/neo-core-tenant-isol
    | `GET /health` | HTTP 200, `ok: true`, the expected `appEnv` and `mockProvidersEnabled: true`. |
    | `GET /ready` | HTTP 200 and `ok: true`. This checks a database query. Use the identity query for the target. |
    | `GET /health/providers` | Provider configuration is mock. Check the mock flags separately for NIN and uploads. |
-   | `GET /health/queues` | Counts and oldest outstanding timestamps agree with the checkpoint or with explained changes. Record retries, dead letters and reconciling items. |
+   | `GET /health/queues` | HTTP 200 and `ok: true` confirm database reachability. |
+   | `GET /admin/operations/queues` | As a platform operations administrator, compare queue counts and age, expired leases, reconciliation age, worker checkpoints and provider outcomes. |
 
 4. Start one `PROCESS_ROLE=worker` process with the same revision, database and mock settings. It has no HTTP listener. Confirm its work through queue status and a known eligible synthetic item. Check that it completes with one expected mock effect and a stable idempotency key. Confirm counts across two readings and resume local producers only after the results match expectations. `PROCESS_ROLE=all` combines HTTP and polling. If using it locally, stop both split-role processes before switching.
 
 See [Server roles, health and shutdown](../../platform/neo-api/src/entry/dev-server.ts), [queue CLI](../../platform/neo-api/scripts/queue-ops.ts), and [queue snapshot and claims](../../platform/neo-api/src/shared/durable-queue.ts).
+
+### Follow a trace
+
+Use `tenantId` and `traceId` on the admin queue endpoint to follow the inbox,
+outbox and provider result. The admin summary includes up to five oldest
+outstanding and five most recently dead-lettered trace examples. Workspace
+operators use `GET /workspace/operations/trace` with `workspaceId` and `traceId`
+for their own workspace. Keep these links in restricted operational records.
+
+Check each section's status and `asOf` before using its figures. The queue,
+worker and provider reads can fail independently. An active checkpoint
+becomes stale after 30 seconds without an update. A stopped checkpoint records
+a clean exit. Provider figures cover the current and previous 59 minute
+buckets. `degraded` means one or more samples were lost and counted.
+`out_of_date` means checkpoint freshness could not be confirmed.
+`accepted_pending` and `unknown` require checking the owning queue or
+reconciliation record before replay.
 
 ### Decide whether to replay
 

@@ -90,6 +90,24 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_worker_checkpoints", category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["instance_id", "role", "checked_at", "stopped_at", "dropped"],
+    retention: { kind: "fixed_days", days: 7, note: "Periodic privacy cleanup removes expired process checkpoints." },
+    deletion: { method: "operator_managed", note: "Process-only checkpoint. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+    participantErasure: { notPersonal: ["instance_id", "role", "checked_at", "stopped_at", "dropped"] },
+  },
+  {
+    table: "neo_provider_attempt_minutes", category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["minute", "environment", "capability", "outcome", "attempts", "elapsed_ms"],
+    retention: { kind: "fixed_days", days: 7, note: "Periodic privacy cleanup removes expired minute totals." },
+    deletion: { method: "operator_managed", note: "Aggregate counters without any link to a person, trace or workspace." },
+    legalHold: "not_applicable",
+    participantErasure: { notPersonal: ["minute", "environment", "capability", "outcome", "attempts", "elapsed_ms"] },
+  },
+  {
     table: "neo_firecrawl_reads",
     category: "workspace_metadata",
     privacySensitiveFields: ["participant_user_id", "request_json", "result_json", "cursor", "source_addresses"],

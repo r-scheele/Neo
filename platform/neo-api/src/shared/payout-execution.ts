@@ -11,6 +11,7 @@ import { ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlement
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder, withAdvisoryLocks } from "../commerce/orders";
+import { withProviderFailureDisposition } from "./observability";
 import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
 import { getPayment } from "./payments";
 import { PayoutTransferRejectedError, type PayoutProvider } from "./payout-provider";
@@ -291,7 +292,7 @@ async function deliverPayoutTransferCommandLocked(
     }, async () => {
       await markProviderCallStarted(db, attempt.id);
       calling = true;
-      return await input.provider.createTransfer({
+      return await withProviderFailureDisposition(payoutFailureDisposition, () => input.provider.createTransfer({
         amount: command.payload.amount,
         currency: command.payload.currency,
         idempotencyKey: command.idempotencyKey,
@@ -299,13 +300,14 @@ async function deliverPayoutTransferCommandLocked(
         ownerType: command.payload.ownerType,
         recipientReference,
         traceId: command.traceId,
-      });
+      }));
     });
   } catch (error) {
     if (!calling) return await stopBeforeCall(error);
     if (error instanceof PayoutTransferRejectedError) {
       await failPayoutTransferAttempt(db, attempt.id, error.message);
-      throw error;
+      // The queue otherwise infers retries from words in the provider's message.
+      throw new PayoutTransferRejectedError("The payout provider rejected the transfer.");
     }
     return await reconcile(error, attempt);
   }
@@ -574,4 +576,8 @@ function mapAttempt(row: PayoutTransferAttemptRow): PayoutTransferAttempt {
 
 function formatMinorUnits(amount: number, currency: Currency): string {
   return new Intl.NumberFormat("en-NG", { style: "currency", currency }).format(amount / 100);
+}
+
+function payoutFailureDisposition(error: unknown) {
+  return error instanceof PayoutTransferRejectedError ? "final_failure" : "unknown";
 }

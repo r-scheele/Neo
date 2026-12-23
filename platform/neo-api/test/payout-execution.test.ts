@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
@@ -18,7 +20,9 @@ import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commer
 import { operationsConvergenceCases, runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { getPayoutTransferAttempt, queuePayoutTransfer } from "../src/shared/payout-execution";
 import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually } from "../src/shared/payout-reconciliation";
-import { createMockPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
+import { createMockPayoutProvider, createPaystackPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
+import { observePayoutProvider } from "../src/shared/provider-operations";
+import { createQueueTelemetryWriter } from "../src/shared/queue-observability";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
 import { creatorPayoutForOrder, getPayout, payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { createRuntimeWorkerHandlers, receivePayoutCallback, reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
@@ -329,15 +333,105 @@ test("fails closed for the kill switch, missing fee evidence, recipient replacem
   });
 
   await withExecutablePayout(async (db, fixture) => {
-    const rejectedProvider = createMockPayoutProvider({ transfer() { throw new PayoutTransferRejectedError("Provider rejected the recipient."); } });
+    const rejection = "Provider rejected the recipient after its verification timed out.";
+    const rejectedProvider = createMockPayoutProvider({ transfer() { throw new PayoutTransferRejectedError(rejection); } });
     const queued = await queuePayoutTransfer(db, { actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider: rejectedProvider, transfersEnabled: true });
     const result = await runDurableWorkerOnce(db, handlers(db, rejectedProvider), { workerId: "rejection-worker" });
     assert.equal(result.outbox?.status, "dead_letter");
     assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).status, "failed");
+    assert.equal((await getPayoutTransferAttempt(db, queued.attempt.id)).failureReason, rejection);
     assert.equal((await getPayout(db, fixture.payoutId)).status, "failed");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer'"))?.count, 0);
   });
 });
+
+for (const terminal of [false, true]) {
+  test(terminal ? "Paystack terminal payout rejection is final in saved telemetry"
+    : "Paystack payout HTTP 429 stays unknown and marked recovery does not call the provider again", async () => {
+    await withExecutablePayout(async (db, fixture) => {
+      const paths: Array<string | undefined> = [];
+      let reference: string | undefined;
+      const fake = createServer(async (request, response) => {
+        paths.push(request.url);
+        if (request.url === "/transfer" && request.method === "POST") {
+          let body = "";
+          for await (const chunk of request) body += String(chunk);
+          reference = JSON.parse(body).reference;
+          response.writeHead(terminal ? 200 : 429, { "content-type": "application/json" })
+            .end(JSON.stringify(terminal ? { status: true, data: { reference, status: "failed" } }
+              : { status: false, message: "Rate limit" }));
+        } else if (reference && request.url === `/transfer/verify/${reference}`) {
+          response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            status: true, data: { reference, status: "success", amount: queuedAmount, currency: "NGN" },
+          }));
+        } else {
+          response.writeHead(404).end();
+        }
+      });
+      let queuedAmount: number;
+      await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
+      const writer = createQueueTelemetryWriter(db, () => undefined);
+      try {
+        const address = fake.address();
+        assert.ok(address && typeof address !== "string");
+        const transport = createPaystackPayoutProvider({ baseUrl: `http://127.0.0.1:${address.port}`, secretKey: "synthetic" });
+        const provider = {
+          ...fixture.provider,
+          ...observePayoutProvider({ ...fixture.provider, createTransfer: transport.createTransfer, getTransferStatus: transport.getTransferStatus }),
+        };
+        const queued = await queuePayoutTransfer(db, {
+          actor: { actorType: "user", actorId: fixture.ownerId }, payoutId: fixture.payoutId, provider, transfersEnabled: true,
+        });
+        queuedAmount = queued.attempt.amount;
+        const run = (now?: string) => writer.observePass("test",
+          () => runDurableWorkerOnce(db, handlers(db, provider), { now }), (pass) => pass.outbox);
+        const first = await run();
+        const attempt = await getPayoutTransferAttempt(db, queued.attempt.id);
+        assert.ok(attempt.startedAt);
+        assert.equal(first.outbox?.status, terminal ? "dead_letter" : "reconciling");
+        assert.equal(attempt.status, terminal ? "failed" : "reconciling");
+        assert.equal((await getPayout(db, fixture.payoutId)).status, terminal ? "failed" : "processing");
+        const paidJournals = () => db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payout_transfer'");
+        assert.equal((await paidJournals())?.count, 0);
+        assert.equal((await run()).outbox, undefined);
+        if (!terminal) {
+          const expired = new Date(Date.now() - 60_000).toISOString();
+          for (const status of ["retry", "processing"]) {
+            await db.execute("UPDATE payout_transfer_attempts SET status = 'processing' WHERE id = $1", [attempt.id]);
+            await db.execute("UPDATE outbox_commands SET status = $1, next_attempt_at = $2, lease_expires_at = $2 WHERE id = $3",
+              [status, expired, queued.command.id]);
+            assert.equal((await run()).outbox?.status, "reconciling");
+            const recovered = await getPayoutTransferAttempt(db, attempt.id);
+            assert.equal(recovered.status, "reconciling");
+            assert.equal(recovered.startedAt, attempt.startedAt);
+          }
+        }
+        assert.deepEqual(paths, ["/transfer"]);
+        const deadline = performance.now() + 6_000;
+        const samples = () => db.query("SELECT outcome, attempts FROM neo_provider_attempt_minutes");
+        let rows = await samples();
+        while (rows.length === 0 && performance.now() < deadline) {
+          await delay(30);
+          rows = await samples();
+        }
+        assert.deepEqual(rows, [{ outcome: terminal ? "final_failure" : "unknown", attempts: 1 }]);
+        if (!terminal) {
+          const poll = await pollPayoutTransferAttempt(db, {
+            actor: { actorType: "admin", actorId: fixture.adminId }, attemptId: attempt.id, provider, note: "Read the original transfer reference.",
+          });
+          assert.equal(poll.evidence.providerStatus, "succeeded");
+          assert.deepEqual(paths, ["/transfer", `/transfer/verify/${reference}`]);
+          assert.equal((await getPayoutTransferAttempt(db, attempt.id)).status, "paid");
+          assert.equal((await getOutboxCommand(db, queued.command.id)).status, "completed");
+          assert.equal((await paidJournals())?.count, 1);
+        }
+      } finally {
+        await writer.close();
+        await new Promise<void>((resolve, reject) => fake.close((error) => error ? reject(error) : resolve()));
+      }
+    });
+  });
+}
 
 test("executes a funded creator commission and queues a creator-specific owner notification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neo-creator-payout-execution-"));
