@@ -16,6 +16,7 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl,
 import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
+import { readQueueTrace } from "../src/shared/queue-observability";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
@@ -246,9 +247,14 @@ test("FC-1 refuses HTTP redirects and unusual POST outcomes without resending or
     assert.equal(calls[mode]!.authorization, `Bearer ${SECRET}`);
     assert.equal(completed.outbox?.status, "completed");
     assert.doesNotMatch(JSON.stringify(completed.outbox), /synthetic-firecrawl-test-key|apples cost 12/);
-    const events = await db.query("SELECT * FROM platform_lifecycle_events WHERE trace_id=$1", [completed.outbox?.traceId]);
-    assert.ok(events.length > 0);
-    assert.doesNotMatch(JSON.stringify(events), /synthetic-firecrawl-test-key|apples cost 12/);
+    const traceId = completed.outbox.traceId;
+    const trace = await readQueueTrace(db, workspace.workspaceId, traceId, { requireWorkspace: true });
+    assert.ok(trace, "the settled Firecrawl command must be visible in the durable trace");
+    assert.equal(trace.traceId, traceId);
+    assert.ok(trace.stages.some(({ kind, status, attempts }) =>
+      kind === "outbox_command" && status === "completed" && attempts === 1));
+    const events = await db.query("SELECT * FROM platform_lifecycle_events WHERE trace_id=$1", [traceId]);
+    assert.doesNotMatch(JSON.stringify({ trace, events }), /synthetic-firecrawl-test-key|apples cost 12/);
   }
 });
 
