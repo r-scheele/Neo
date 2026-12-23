@@ -299,6 +299,33 @@ test("MV-MOB-03B the existing budget interface persists either meaning without l
   } finally { await db.close(); }
 });
 
+test("Homes capture keeps clear search wording and leaves a location-qualified budget pending", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    for (const [index, [text, apartment, amount]] of ([
+      ["Please, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.", "2 bedroom", 300_000_000],
+      ["I need a furnished 2 bedroom around Gwarinpa, nothing pass ₦3m.", "2 bedroom", 300_000_000],
+      ["I need a studio in Gwarinpa once approved, nothing pass ₦3m.", "studio", 400_000_000],
+    ] as const).entries()) {
+      const session = await sessionFor(db, "+234800000045" + index);
+      const call = harness(db, session);
+      const created = await call("POST", "/api/homes/search-agent/searches");
+      const searchId = (cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string }).searchId;
+      const readBudget = () => db.queryOne("SELECT area_label, apartment_type, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [searchId]);
+      await call("POST", "/api/homes/search-agent/capture", { text: "I need 2 bedroom around Gwarinpa, nothing pass ₦4m." });
+      const captured = await call("POST", "/api/homes/search-agent/capture", { text });
+      const pending = { area_label: "Gwarinpa", apartment_type: apartment, max_rent_minor_units: null,
+        max_upfront_minor_units: null, unresolved_budget_minor_units: amount, notification_consent: false };
+      assert.equal(captured.payload.outcome, "capture_clarification_needed");
+      assert.deepEqual(await readBudget(), pending, text);
+      const confirmed = await call("POST", "/api/homes/search-agent/capture", { text: "Total upfront" });
+      assert.equal(confirmed.payload.outcome, "capture_applied");
+      assert.deepEqual(await readBudget(), { ...pending, max_upfront_minor_units: amount, unresolved_budget_minor_units: null }, text);
+    }
+  } finally { await db.close(); }
+});
+
 test("budget subtitles and match explanations keep legacy Total package meaning", () => {
   const search: HomesSearchSubscription = { id: "legacy-package", tenantId: "neo-homes", participantId: "seeker", conversationIdentity: "homes-primary:seeker", sourceRouteId: "homes-primary", sourceEventId: "captured",
     status: "active", maxRentMinorUnits: 100000000, maxRentPeriod: "annual", feeTreatment: "rent_plus_disclosed_fees", mobilityPreferenceConfirmed: true, notificationConsent: false,
