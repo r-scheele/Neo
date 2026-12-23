@@ -529,7 +529,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
-    table: "neo_document_revisions", category: "workspace_metadata", privacySensitiveFields: ["display_name", "storage_key", "content_hash", "operation_key", "uploaded_by_token_id"],
+    table: "neo_document_revisions", category: "workspace_metadata", privacySensitiveFields: ["display_name", "storage_key", "content_hash", "scan_digest", "operation_key", "uploaded_by_token_id"],
     retention: { kind: "while_active", note: "The sealed policy sets the file's validity and deletion dates. The revision retains a minimal history record after removal." },
     deletion: { method: "cascade_on_workspace_delete", note: "Remove private bytes before deleting the request or workspace records." },
     legalHold: "supported",
