@@ -13,7 +13,7 @@ import {
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
 import type { IncomingUploadFile, UploadStorage } from "../shared/uploads";
-import type { RentalCostBreakdown } from "./homes-rental-costs";
+import type { RentalCostBreakdown, RentalFeeType } from "./homes-rental-costs";
 import { formatNaira, homesCostBreakdown } from "./homes-costs";
 
 export type HomesListingStatus = "draft" | "review" | "published" | "expired" | "withdrawn" | "rejected";
@@ -387,6 +387,8 @@ export async function replaceHomesListingFee(
     expectedVersion: number;
     label: string;
     amountMinorUnits: number;
+    removeIfZero?: boolean;
+    feeTypes?: readonly RentalFeeType[];
     cadence: HomesListingFee["cadence"];
     dueTiming?: HomesListingFee["dueTiming"];
     refundable?: boolean;
@@ -402,23 +404,31 @@ export async function replaceHomesListingFee(
   if (input.periodsDueUpfront !== undefined && (!Number.isSafeInteger(input.periodsDueUpfront) || input.periodsDueUpfront < 0 || input.periodsDueUpfront > 24)) throw new Error("Homes included fee periods must be between 0 and 24.");
   return await mutateDraft(db, input, "listing_fee_replaced", async (transaction, listing, now) => {
     const currentFees = await listHomesListingFees(transaction, input);
-    const nextFees = [...currentFees.filter((fee) => fee.label !== label), { ...input, label, dueTiming: input.dueTiming ?? "unknown" }];
-    if (homesCostBreakdown({ ...listing, feesConfirmed: false }, nextFees).lines.join("\n").length > 400) throw new Error("Homes fee detail exceeds the safe WhatsApp review size. This listing must stay private until a fuller review is available.");
-    await transaction.execute(
-      `INSERT INTO homes_listing_fees (
-         id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, due_timing, refundable, upfront_periods, source_event_id, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'NGN', $7, $11, $12, $13, $8, $9, $10)
-       ON CONFLICT (tenant_id, listing_id, label) DO UPDATE SET
-         amount_minor_units = EXCLUDED.amount_minor_units, cadence = EXCLUDED.cadence,
-         due_timing = EXCLUDED.due_timing, refundable = EXCLUDED.refundable, upfront_periods = EXCLUDED.upfront_periods,
-         source_event_id = EXCLUDED.source_event_id, updated_at = EXCLUDED.updated_at`,
-      [randomUUID(), input.tenantId, listing.id, input.ownerParticipantId, label, input.amountMinorUnits, input.cadence, input.sourceEventId, now, now, input.dueTiming ?? "unknown", input.refundable ?? null, input.periodsDueUpfront ?? null],
-    );
+    const removesFee = input.removeIfZero && input.amountMinorUnits === 0;
+    if (removesFee) {
+      const key = homesFeeKey(label, input.feeTypes);
+      for (const fee of currentFees.filter((fee) => homesFeeKey(fee.label, input.feeTypes) === key)) {
+        await transaction.execute("DELETE FROM homes_listing_fees WHERE id = $1 AND tenant_id = $2 AND listing_id = $3", [fee.id, input.tenantId, listing.id]);
+      }
+    } else {
+      const nextFees = [...currentFees.filter((fee) => fee.label !== label), { ...input, label, dueTiming: input.dueTiming ?? "unknown" }];
+      if (homesCostBreakdown({ ...listing, feesConfirmed: false }, nextFees).lines.join("\n").length > 400) throw new Error("Homes fee detail exceeds the safe WhatsApp review size. This listing must stay private until a fuller review is available.");
+      await transaction.execute(
+        `INSERT INTO homes_listing_fees (
+           id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, due_timing, refundable, upfront_periods, source_event_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'NGN', $7, $11, $12, $13, $8, $9, $10)
+         ON CONFLICT (tenant_id, listing_id, label) DO UPDATE SET
+           amount_minor_units = EXCLUDED.amount_minor_units, cadence = EXCLUDED.cadence,
+           due_timing = EXCLUDED.due_timing, refundable = EXCLUDED.refundable, upfront_periods = EXCLUDED.upfront_periods,
+           source_event_id = EXCLUDED.source_event_id, updated_at = EXCLUDED.updated_at`,
+        [randomUUID(), input.tenantId, listing.id, input.ownerParticipantId, label, input.amountMinorUnits, input.cadence, input.sourceEventId, now, now, input.dueTiming ?? "unknown", input.refundable ?? null, input.periodsDueUpfront ?? null],
+      );
+    }
     await transaction.execute(
       "UPDATE homes_listings SET fees_confirmed = $3, status = 'draft', review_digest = NULL, version = version + 1, updated_at = $1 WHERE id = $2",
       [now, listing.id, false],
     );
-    return { feeLabel: label, amountRecorded: true, cadence: input.cadence };
+    return { feeLabel: label, answers: formatNaira(input.amountMinorUnits), amountRecorded: !removesFee, cadence: input.cadence };
   });
 }
 
@@ -800,6 +810,62 @@ async function lockOwnedListing(db: AppDatabase, scope: HomesListingScope): Prom
 function assertMutableDraft(listing: HomesListing, expectedVersion: number): void {
   if (listing.status !== "draft" && listing.status !== "review") throw new Error(`Homes listing in ${listing.status} state cannot be edited.`);
   if (listing.version !== expectedVersion) throw new Error("Homes listing changed. Review the current version before continuing.");
+}
+
+/** A deposit keeps its own identity unless the fee catalogue lists it as an alias. */
+export function homesFeeKey(label: string, feeTypes: readonly RentalFeeType[] = []): string {
+  const normalize = (value: string) => value.toLowerCase().trim().replace(/\s+(?:fees?|charges?|price)$/, "");
+  const normalized = normalize(label);
+  const type = feeTypes.find(({ customNameRequired, displayName, shortName, aliases }) =>
+    !customNameRequired && [displayName, shortName ?? displayName, ...aliases].some(name => normalize(name) === normalized));
+  return type ? `type:${type.id}` : `label:${normalized}`;
+}
+
+export async function recordHomesUnclearListingFee(
+  db: AppDatabase,
+  scope: HomesListingScope & { expectedVersion: number; sourceEventId: string; traceId: string; now: string },
+  detail: { labels?: string[]; finishRequested?: string[] },
+): Promise<void> {
+  await mutateDraft(db, scope, detail.finishRequested ? "listing_fee_finish_requested" : "listing_fee_unclear", async (tx, listing, now) => {
+    if (listing.rentalCosts) throw new Error("Review the complete rental costs to change rent or fees.");
+    await tx.execute("UPDATE homes_listings SET fees_confirmed = FALSE, status = 'draft', version = version + 1, review_digest = NULL, updated_at = $1 WHERE id = $2", [now, listing.id]);
+    return { unreadLabels: detail.labels ?? detail.finishRequested };
+  });
+}
+
+/**
+ * Fees the lister named without a readable amount, before or after this message. At the finish step, one warning lets
+ * them finish without those fees, until another unread fee arrives.
+ */
+export async function listHomesUnclearListingFees(db: AppDatabase, scope: HomesListingScope & { sourceEventId: string }, feeTypes: readonly RentalFeeType[], view: "before" | "after" | "finish" = "finish"): Promise<string[]> {
+  const events = await db.query<{ event_type: string; fee_label: string | null; answers: string | null; source_event_id: string; unread_labels: string[] | null }>(
+    `SELECT event_type, source_event_id, metadata_json::jsonb->>'feeLabel' AS fee_label, metadata_json::jsonb->>'answers' AS answers, metadata_json::jsonb->'unreadLabels' AS unread_labels
+     FROM homes_listing_events
+     WHERE tenant_id = $1 AND listing_id = $2 AND owner_participant_id = $3
+       AND (event_type IN ('listing_fee_unclear', 'listing_fee_replaced', 'listing_fee_finish_requested')
+         OR (event_type = 'listing_details_updated' AND metadata_json::jsonb->>'feesConfirmed' = 'true'))
+     ORDER BY listing_version, created_at`,
+    [scope.tenantId, scope.listingId, scope.ownerParticipantId],
+  );
+  const pending = new Map<string, string>();
+  let warned = false;
+  for (const event of events) {
+    if (view === "before" && event.source_event_id === scope.sourceEventId) break;
+    if (event.event_type === "listing_fee_finish_requested") {
+      if (view === "finish" && event.source_event_id === scope.sourceEventId) return event.unread_labels ?? [];
+      warned = true;
+    } else if (event.event_type === "listing_fee_unclear") {
+      for (const label of event.unread_labels ?? [event.fee_label || "the unnamed fee"]) pending.set(homesFeeKey(label, feeTypes), label);
+      warned = false;
+    } else if (event.event_type === "listing_fee_replaced") {
+      pending.delete(homesFeeKey(event.fee_label ?? "", feeTypes));
+      pending.delete(homesFeeKey(event.answers ?? "", feeTypes));
+    } else {
+      pending.clear();
+      warned = false;
+    }
+  }
+  return warned && view === "finish" ? [] : [...pending.values()];
 }
 
 async function recordListingEvent(

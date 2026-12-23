@@ -3,7 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { UploadStorage } from "../../shared/uploads";
 import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes-mobile-auth";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { extractHomesFollowUpDemandCriteria } from "../homes-language";
+import { extractHomesBrowseBudget, homesLocalValueClarification } from "../homes-language";
 import { findHomesRequestedListings } from "../homes-matching";
 import { homesListingDraftReviewCard, homesListingMissingFieldsCard } from "./cards";
 import {
@@ -54,24 +54,30 @@ export function createHomesListingsRouteHandler(
         const tenantId = session?.tenantId ?? HOMES_MOBILE_DEFAULT_TENANT_ID;
         const text = ctx.url.searchParams.get("text") ?? "";
         if (text.length > 600) throw new HomesListingsError("invalid_request", "Keep your search under 600 characters.", 400);
-        const extraction = extractHomesFollowUpDemandCriteria(text, new Date().toISOString());
-        if (text.trim() && Object.keys(extraction.criteria).length === 0) {
-          const area = publicHomesAreaLabel(text.trim());
-          if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);
-          extraction.criteria.areaLabel = area;
-        }
-        if (extraction.ambiguousRentBudget) {
-          ctx.sendJson(200, { listings: [], clarification: `Is ${extraction.ambiguousRentBudget.display} your rent limit or your Total package limit? Include the rent period if it is rent only.` });
+        const confirmation = ctx.url.searchParams.get("budgetConfirmation") ?? "";
+        const answer = ctx.url.searchParams.get("budgetAnswer") ?? "";
+        const meaning = ctx.url.searchParams.get("budgetMeaning") ?? "";
+        if ([confirmation, answer, meaning].some(reply => reply.length > 600)) throw new HomesListingsError("invalid_request", "Keep your budget reply under 600 characters.", 400);
+        const browse = extractHomesBrowseBudget(text, new Date().toISOString(), { budgetConfirmation: confirmation, budgetAnswer: answer, budgetMeaning: meaning });
+        const clarification = /^\W*(?:yes|no)\W*$/i.test(text) ? "Describe the whole search, for example: 2 bedroom in Yaba, budget ₦2m a year."
+          : homesLocalValueClarification(browse.extraction);
+        if (clarification && !browse.budgetStep) {
+          ctx.sendJson(200, { listings: [], clarification });
           return true;
         }
+        if (text.trim() && Object.keys(browse.original.criteria).length === 0) {
+          const area = publicHomesAreaLabel(text.trim());
+          if (!area) throw new HomesListingsError("invalid_request", "Search by neighbourhood, not an exact private address.", 400);
+          browse.extraction.criteria.areaLabel = area;
+        }
         const sort = ctx.url.searchParams.get("sort") === "rent_asc" ? "rent_asc" : "newest";
-        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: extraction.criteria, sort });
+        const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: { ...browse.extraction.criteria, unresolvedBudgetMinorUnits: undefined }, sort });
         const listings = [];
         for (const listingId of ids) {
           const listing = await getHomesMobilePublishedListing(ctx.db, { tenantId, listingId });
           if (listing) listings.push({ ...listing, media: [] });
         }
-        ctx.sendJson(200, { listings });
+        ctx.sendJson(200, { listings, clarification, budgetStep: browse.budgetStep, budgetApplied: browse.budgetApplied });
         return true;
       }
       const session = await requireListingsSession(ctx);
