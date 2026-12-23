@@ -47,8 +47,12 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const directArea = body.match(/\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))/i);
   const proximity = body.match(/\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=\s*(?:[,.!?;]|\band\b|\bwithin\b|$))/i);
   const fallbackArea = directArea ? undefined : proximity;
-  const area = directArea?.[1] ?? fallbackArea?.[1];
-  const { budget, question, amounts } = readBudget(body, context);
+  const areaMatch = directArea ?? fallbackArea;
+  const area = areaMatch?.[1];
+  const searchTermsEnd = apartment
+    ? Math.max((apartment.index ?? 0) + apartment[0].length, areaMatch ? (areaMatch.index ?? 0) + areaMatch[0].length : 0)
+    : undefined;
+  const { budget, question, amounts } = readBudget(body, context, searchTermsEnd);
   if (area) {
     const start = body.indexOf(area, directArea?.index ?? fallbackArea!.index);
     const amount = amounts.find(({ at }) => at > start && at < start + area.length);
@@ -122,7 +126,7 @@ const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go
   + String.raw`|ok|okay|yes|yeah|sure|alright|fine|abeg|please|pls|just|only|o|sir|ma|maybe|around|about|roughly|approximately|exactly|strictly|more|less|above|below|under|over|beyond|than|up|from|most|least|max|maximum|exceed(?:ing)?|pass|suppose|between|within`
   + String.raw`|(?:current\s+)?(?:budget|limit)|rent|rental|price|amount|figure|range|total|entire|whole|all[ -]?in|package|(?:paid )?upfront|naira|month|year|new|for now|earlier|flat|apartment|house|home|studio|duplex|bungalow|bedrooms?)\b`, "gi");
 const agreement = /^\s*(?:yes|yeah|yep|yea|yh|correct|right|exactly|sure|ok(?:ay)?|na so|it is|that(?:['’]?s| is) (?:right|correct|it))\b/i;
-const packageAnswer = /^(?:(?:my|the) )?(?:total(?: package)?|(?:entire|whole) budget|all[ -]?in|package|upfront)(?: limit)?$/i;
+const packageAnswer = /^(?:(?:my|the) )?(?:total(?: package| upfront)?|(?:entire|whole) budget|all[ -]?in|package|upfront)(?: limit)?$/i;
 const rentAnswer = /^(?:(?:my|the) )?rent(?: limit)?$/i;
 const dwelling = /\b(?:(?:one|two|three|four|five|\d+)[- ]*bed(?:room)?s?(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|flat|apartment|house|home|duplex|bungalow|studio|self[- ]?con\w*|place|room|something|somewhere)\b/i;
 /** A home the customer already has, as in "my flat" or "I rent a flat". */
@@ -142,7 +146,7 @@ type BudgetReading = { amounts: ReturnType<typeof scanLocalValues>["amounts"]; b
 const exampleLimit = "for example ₦2m a year";
 
 const budgetCommitment = /^(?:(?:please|abeg)\s+)?(?:(?:make|keep|put) (?:it|e|am)|(?:set|change|update|raise|lower|increase|reduce) (?:(?:(?:my|the) )?(?:rent|budget|limit)|it) to|(?:(?:i|we)\s+(?:can|will|fit)|(?:i|we)['’]ll) (?:pay|spend|afford|do|offer|manage))\b\s*/i;
-const budgetCeiling = /\b(?:under|below|up to|at most|max(?:imum)?|(?:make (?:it|e|am) )?no pass|(?:not|no|nothing) (?:more than|above|over)|not exceeding)$/i;
+const budgetCeiling = /\b(?:under|below|up to|at most|max(?:imum)?|(?:make (?:it|e|am) )?no pass|nothing pass|(?:not|no|nothing) (?:more than|above|over)|not exceeding)$/i;
 const budgetLabel = /^(?:(?:my|our|the) )?(?:budget|limit|max(?:imum)?)$/i;
 const earlierBudget = /^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i;
 
@@ -192,7 +196,7 @@ function readBudgetAnswer(body: string, amounts: BudgetReading["amounts"]) {
  * "for" or "at" with the amount, a clause holding just the amount and its period, or a plain answer to
  * Neo's own budget question. Otherwise Neo names the amount and asks.
  */
-function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext): BudgetReading {
+function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext, searchTermsEnd?: number): BudgetReading {
   const { amounts, text } = scanLocalValues(body, allowBareBudget ? "reply" : undefined);
   const ask = (question: string, budget: HomesInitialDemandCriteria = {}) => ({ amounts, budget, question });
   const confirm = (minorUnits: number, period: HomesPendingBudget["unconfirmedPeriod"] = "unknown", prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits, unconfirmedPeriod: period }),
@@ -218,6 +222,15 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
       if (answer.period) return { amounts, budget: { maxRentMinorUnits: value, maxRentPeriod: answer.period } };
       if (answer.value) return meaning(value);
       if (answer.rentOnly) return ask(`Is that ${budgetAmount(value)} rent a month or a year?`);
+    }
+    // A fresh description with its own budget can replace the pending amount without confirming its meaning.
+    const [candidate, other] = amounts;
+    if (minorUnits && !other && candidate?.lead && searchTermsEnd !== undefined && candidate.start >= searchTermsEnd
+      && /^[\s,;]*(?:(?:my|our|the)\s+)?$/i.test(body.slice(searchTermsEnd, candidate.start))
+      && isHomesDemandIntent(body.slice(0, searchTermsEnd))) {
+      const { start, at, end } = candidate;
+      const fresh = readBudgetAnswer(body.slice(start), [{ ...candidate, start: 0, at: at - start, end: end - start }]);
+      if (fresh?.value && !fresh.period && !fresh.total) return meaning(fresh.value);
     }
     if (minorUnits) return unconfirmedPeriod
       ? confirm(minorUnits, unconfirmedPeriod, amounts.length

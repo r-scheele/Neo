@@ -228,6 +228,22 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const criteriaCard = cardOf(captured.payload.screen, "search_criteria_card");
     assert.equal((criteriaCard?.data as { apartmentType?: string }).apartmentType, "2 bedroom");
     assert.equal((criteriaCard?.data as { areaLabel?: string }).areaLabel, "Gwarinpa");
+    assert.deepEqual(await db.queryOne(
+      "SELECT apartment_type, area_label, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions WHERE id = $1", [searchId],
+    ), {
+      apartment_type: "2 bedroom", area_label: "Gwarinpa", max_rent_minor_units: null,
+      max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000,
+    });
+
+    const conditional = await call("POST", "/api/homes/search-agent/capture", {
+      text: "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise.",
+    });
+    assert.match(String(conditional.payload.clarification), /₦4m your rent limit/);
+
+    const someoneElsesBudget = await call("POST", "/api/homes/search-agent/capture", {
+      text: "I need 2 bedroom around Gwarinpa, my sister’s budget is ₦3m.",
+    });
+    assert.match(String(someoneElsesBudget.payload.clarification), /₦4m your rent limit/);
 
     const budget = await call("POST", `/api/homes/search-agent/searches/${searchId}/budget`, { maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual" });
     assert.equal(budget.status, 200);
