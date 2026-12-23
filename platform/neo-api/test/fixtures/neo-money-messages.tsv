@@ -1,0 +1,305 @@
+opening	ask:500000:annual	I dey pay 500k yearly for my present place
+opening	ask:500000:annual	I'm paying 500k yearly now
+opening	ask:900000:annual	My previous apartment was 900k yearly
+opening	ask:900000:annual	My last rent was 900k yearly
+opening	ask:900000:annual	Where I stay now is 900k yearly
+opening	ask:300000:monthly	They pay me 300k monthly
+opening	ask:300000:monthly	I get paid 300k monthly
+opening	ask:300000:monthly	My pay is 300k monthly
+opening	ask:60000:monthly	my allowance is 60k monthly
+opening	ask:80000:monthly	Transport takes 80k monthly
+opening	ask:80000:monthly	My loan repayment is 80k monthly
+opening	ask:20000:monthly	NEPA bill should not pass 20k monthly
+opening	rent:2000000:annual	I need a 2 bedroom flat in Yaba, 500m from bus stop, budget 2m yearly
+opening	none	I need a 3 bedroom flat in Yaba, 200m from the road
+opening	rent:1000000:annual	my current rent is 700k, budget 1m yearly
+opening	rent:1000000:annual	budget 1m yearly, agency 100k
+opening	rent:1000000:annual	budget 1m yearly, i earn 300k
+opening	rent:2000000:annual	budget 2 milion yearly
+opening	none	I need a flat in Yaba within 500m of the school
+opening	rent:1000000:annual	budget 1,000,000 (1m) yearly
+reply	rent:1200000:annual	Make it 1.2m yearly
+reply	rent:1500000:annual	make e no pass 1.5m yearly
+reply	rent:2000000:annual	make e no pass 2m yearly
+reply	rent:2000000:annual	2m yearly no agent fee
+reply	rent:2000000:annual	2m yearly direct from landlord
+reply	rent:900000:annual	900k yearly not including fees
+reply	rent:900000:annual	900k yearly plus service charge
+reply	rent:2000000:annual	annual rent is 2000000
+reply	rent:2000000:annual	annual rent of 2000000
+reply	rent:80000:monthly	monthly 80000
+reply	rent:50000:monthly	50000 every month
+reply	which:1500000,2000000	between 1500000 and 2000000 yearly
+reply	which:800000,1000000	800000 or 1000000 yearly
+reply	total:4000000	4000000 total package
+reply	rent:2000000:annual	i can't pay more than 2m yearly
+reply	rent:2000000:annual	i don't have more than 2m yearly
+reply	rent:2000000:annual	it shouldnt be more than 2m yearly
+reply	rent:2000000:annual	2 milion yearly
+reply	rent:2000000:annual	2 millon yearly
+reply	rent:2000000:annual	2 millions yearly
+reply	rent:2000000:annual	2 miliion yearly
+reply	rent:2000000:annual	2m yearly 1 year upfront
+reply	rent:2000000:annual	2m yearly for 2 years upfront
+reply	rent:2000000:annual	2m a year paid upfront
+reply	rent:2000000:annual	2m yearly, 2 years upfront
+reply	rent:80000:monthly	80000 monthly
+reply	rent:2000000:annual	2m/yr
+reply	rent:2000000:annual	2m per annum
+reply	meaning:2000000	N2m
+reply	which:800000,1000000 | which:1000000,800000000	800-1m yearly
+reply	ask:2500000:annual	about 2.5m yearly
+search	:20000	i am not ready to spend more than 20k
+search	:20000	i'm not going to pay more than 20k
+search	:20000	i no go spend more than 20k
+search	:20000	not willing to pay more than 20k
+search	:20000	i won't be able to pay more than 20k
+search	:20000	i dont plan to spend more than 20k
+search	:20000	It should not be above 20k
+search	:20000	i don't want shoes above 20k
+search	:20000	shoes, it shouldnt be more than 20k
+search	:20000	i no get more than 20k, i need shoes
+search	:20000	shoes, i cant pay more than 20k
+search	:20000	shoes for more than 100 people under 20k
+search	15000:40000	shoes more than 15k but less than 40k
+search	:20000	nothing more than 20k
+search	:20000	i don't have more than 20k
+search	:20000	shoes that won't cost more than 20k
+search	:20000	can't afford more than 20k
+search	:20000	isn't more than 20k
+search	:20000	can't go above 20k
+search	:20000	not above 20k
+search	:20000	under N20,000
+search	:30000	budget: 30k
+search	:20000	i have 20000 i need shoes
+search	:15000	i have 15,000
+search	:5000	i get 5000 for food
+search	:50000	I have 50000 to buy phone
+search	:20000	I have 20k
+search	:	I have 3 phones
+search	15000:40000	Between like 15k and 40k
+search	20000:25000	Between about 20k and 25k
+search	20000:25000	around 20k and 25k
+search	20000:	no fake abeg i want original shoes above 20k
+search	15000:40000	min 15k max 40k
+search	:	2010 to 2015
+search	:	under 50
+search	:	budget 50
+fee	Agency fee=200000	Agency fee 200000 one-time upfront non-refundable
+fee	Agency fee=200000	Agency fee 200,000 one-time upfront non-refundable
+fee	Agency=200000	Agency 200000
+fee	Caution fee=200000	Caution fee 200000 refundable
+fee	Legal=100000	Legal 100000
+fee	Service charge=200000	Service charge annual 200000
+fee	Legal=100000	fee Legal 100000 one-time
+fee	finish	none
+fee	finish	no
+fee	finish	done
+fee	finish	that's all
+fee	none	ok
+fee	none	thanks
+fee	finish	No more fees.
+fee	finish	No fees
+fee	Service charge=0	Service charge 0
+fee	Agency=200000	agency price 200k
+fee	unread:Legal	Legal 2000
+fee	Agency=100000	Agency 100,000naira
+fee	unread:Agency fee	Agency fee unknown
+fee	Agency=200000;Legal=100000	Agency 200k and legal 100k
+fee	unread:Agency;unread:Legal	Agency 10% legal 10%
+fee	Security deposit=200000	Security deposit 200k refundable
+fee	Security fee=0	Security fee 0
+fee	Security fee=5000	Security fee 5k monthly
+fee	unread:Security deposit	Security deposit
+fee	Legal fee=100000	can you add legal fee 100k
+rent	2000000:annual	2,000,000, annual
+rent	2000000:annual	2000000 (annual)
+rent	2000000:annual	2000000 for a year
+rent	80000:monthly	monthly 80000
+rent	2000000:annual	annual rent is 2000000
+rent	2000000:annual	2 milion annual
+rent	2000000:annual	price is 2m annual
+rent	2000000:annual	asking price 2m annual
+rent	2000000:annual	last price 2m annual
+rent	2000000:annual	price na 2m annual
+rent	2000000:annual	2m per annum
+rent	none	about 2m annual
+opening	ask:350000:monthly	I make 350k monthly as a nurse and need a flat in Yaba
+opening	ask:400000:annual	School fees for my children is 400k yearly
+opening	ask:50000:monthly	My ajo contribution is 50k monthly
+opening	ask:100000:monthly	My brother sends me 100k every month
+opening	ask:60000:monthly	We spend 60k monthly on fuel
+opening	ask:250000:monthly	Dem dey pay me 250k per month
+opening	ask:700000:annual	My shop rent na 700k yearly
+opening	ask:1200000:annual	The landlord increased it to 1.2m yearly
+opening	ask:900000:annual	The last tenant paid 900k yearly
+opening	ask:20000:monthly	Gym subscription 20k monthly
+opening	ask:40000:monthly	Diesel should not pass 40k monthly
+opening	ask:80000:monthly	My wife's allowance is max 80k monthly
+opening	ask:100000:annual	Car insurance under 100k yearly
+opening	ask:300000:annual	Pension of 300k yearly
+opening	ask:90000:monthly	Feeding budget is 90k monthly
+opening	ask:600000:annual	I stay in Surulere now at 600k yearly
+opening	ask:850000:annual	Got my old place for 850k a year
+opening	ask:30000:monthly	Internet must not exceed 30k monthly
+opening	ask:500000:annual	My office pays 500k yearly for my accommodation
+opening	ask:45000:monthly	Cleaner collects 45k monthly
+opening	ask:750000:annual	My flatmate and I were paying 750k yearly
+opening	ask:200000:monthly	My small business brings 200k monthly
+opening	ask:1500000:annual	My people contribute 1.5m yearly
+opening	ask:120000:monthly	Hospital bills reach 120k monthly these days
+opening	rent:800000:annual	I need a 2 bedroom flat in Ikeja for 800k yearly
+opening	rent:1800000:annual	Looking for a 3 bedroom flat in Lekki at 1.8m yearly
+opening	rent:900000:annual	900k yearly
+opening	rent:650000:annual	Self contain in Akoka, 650k yearly, next month
+opening	rent:1000000:annual	I want a studio in Yaba not more than 1m yearly
+opening	rent:150000:monthly	Find me a one bedroom flat in Garki, budget 150k monthly
+opening	rent:2200000:annual	My limit is 2.2m a year for a duplex in Gwarinpa
+opening	rent:1300000:annual	We can afford 1.3m yearly
+opening	rent:3000000:annual	House in Jabi, rent no go pass 3m yearly
+opening	rent:1100000:annual	My current rent is 700k yearly but my new budget is 1.1m yearly
+opening	rent:950000:annual	I earn 400k monthly, looking for a flat in Surulere, max 950k yearly
+opening	total:2500000	Two bedroom flat in Wuse, total package 2.5m
+opening	meaning:1700000	I need a 2 bedroom in Kubwa under 1.7m
+opening	none	I need a flat in Yaba with 24 hours light
+opening	none	I have 2 kids and 1 dog, need a bungalow in Enugu
+opening	none	3 bedroom flat in Ibadan 800m from the express
+opening	which:1200000,1500000	I need a flat in Yaba for 1.2m to 1.5m yearly
+opening	which:900000,1000000	Budget 900k or 1m yearly
+opening	ask:2000000:annual	Annual rent around 2m
+opening	ask:5000000:none	I sold my land for 5m
+opening	ask:70000:monthly	I dey save 70k monthly to rent my own flat
+reply	rent:1400000:annual	Let's go with 1.4m yearly
+reply	rent:1600000:annual	make am 1.6m yearly
+reply	rent:900000:annual	abeg no pass 900k yearly
+reply	rent:2000000:annual	2m yearly but the agent must not add anything
+reply	rent:1200000:annual	1.2m yearly without agency
+reply	rent:750000:annual	750k yearly, landlord should live elsewhere
+reply	rent:3000000:annual	3m yearly excluding service charge
+reply	rent:500000:annual	I fit pay 500k yearly
+reply	rent:1000000:annual	1m yearly if there is no caution fee
+reply	rent:80000:monthly	80k monthly
+reply	rent:2500000:annual	maximum of 2.5m per annum
+reply	rent:850000:annual	850k yearly because agents charge too much
+reply	rent:1900000:annual	1.9m yearly and agency fee 190k
+reply	rent:700000:annual	my salary is 200k monthly so 700k yearly
+reply	rent:1100000:annual	Rent should be 1.1m yearly
+reply	rent:1300000:annual	I am ready to pay 1.3m yearly
+reply	rent:600000:annual	600,000 naira per year
+reply	rent:2000000:annual	not above 2m yearly please
+reply	total:4500000	4.5m total package
+reply	total:3200000	3.2m all in including agency and legal
+reply	meaning:1500000	1.5m
+reply	meaning:2300000 | ask:2300000:none	about to say 2.3m max
+reply	ask:100000:none | none	agency fee 100k
+reply	ask:180000:monthly | none	my salary is 180k monthly
+reply	ask:50000:annual | none	legal charge of 50k yearly
+reply	ask:220000:monthly | none	my husband gives me 220k monthly
+reply	ask:800000:annual | none	800k yearly was my last rent
+reply	ask:300000:monthly | none	300k monthly is what I earn
+reply	which:1000000,1200000	between 1m and 1.2m yearly
+reply	ask:2000000:annual	around 2m yearly
+reply	none	I am not sure yet
+reply	none	what do people pay there?
+reply	question	at least 1m yearly
+reply	question	I can't afford 2m yearly
+reply	rent:400000:annual | which:400000,600000	My budget is 400k yearly, not 600k yearly
+search	:22000	My wife won't let me spend more than 22k on shoes
+search	:25000	I'm not about to spend over 25k for a bag
+search	:45000	get me a phone without going above 45k
+search	:12000	I will never pay more than 12k for slippers
+search	:60000	we are not able to go above 60k
+search	:15000	I no dey buy anything above 15k
+search	:18000	it must not cost more than 18k
+search	:35000	I don't have the strength to pay more than 35k
+search	:9000 | :	I refuse to pay more than 9k
+search	: | :30000	above 30k is too much for me, show me bags
+search	: | :50000	if it is more than 50k forget it
+search	:28000	perfume, don't exceed 28k
+search	:40000	the price shouldn't go over 40k
+search	:16000	I'm not trying to spend above 16k
+search	:70000	I cannot be paying above 70k for wig
+search	:55000	my husband said no spending above 55k
+search	20000:	I don't mind spending more than 20k for original
+search	50000:	show me phones above 50k
+search	10000:	not fake ones, I need watches above 10k
+search	30000:	no wahala, laptops above 30k
+search	25000:	at least 25k perfume
+search	15000:30000	above 15k but not more than 30k
+search	8000:20000	between 8k and 20k
+search	:7000	gown under 7k
+search	:100000	max 100k generator
+search	:33000	I have 33k for sneakers
+search	:14000	budget na 14k
+search	:	I need 3 bags of rice
+search	:	size 45 sneakers
+search	:	party for 200 people
+search	:	1995 vintage jacket
+search	:	iphone 14 pro max
+search	:	my shop is 500m from the market
+search	5000:	not less than 5k
+search	:21000	e no suppose pass 21k
+fee	Agency=200000;Legal=100000	Agency 200k, legal 100k
+fee	Agency=200000;Legal=100000;Caution=50000	Agency 200k and legal 100k and caution 50k
+fee	Agency fee=150000	please add agency fee 150k
+fee	legal fee=80000	could you include legal fee 80k
+fee	Borehole levy=30000	Borehole levy 30k
+fee	Agency fee=200000;unread:Legal fee	Agency fee 200k, legal fee not sure
+fee	unread:Agency;unread:Legal	Agency 5% and legal 5%
+fee	unread:Caution fee	Caution fee to be confirmed
+fee	Service charge=250000	Service charge 250,000 annual non-refundable
+fee	Security deposit=300000	Security deposit 300k refundable
+fee	Agency=100000;Service charge=60000	100k agency and 60k service charge
+fee	Generator levy=20000;Waste bill=5000	Generator levy 20k monthly, waste bill 5k monthly
+fee	Legal and agreement=120000	Legal and agreement 120k one-time
+fee	finish	No more fees
+fee	finish	that's all thanks
+fee	none	When can people come and see it?
+fee	none	ok thank you
+fee	none	Can I pay the legal fee later?
+fee	unread:Agency	Agency 100k or 150k
+fee	unread:₦200,000	200k
+fee	Agency fee=0	Agency fee 0
+fee	Legal fee=90000	I want to add Legal fee ₦90,000 one-time upfront
+fee	Agency=200000;Caution=100000	Agency 200k upfront, caution 100k refundable
+fee	Painting=45000	Painting 45k
+rent	1200000:annual	1.2m per annum
+rent	90000:monthly	90k per month
+rent	2000000:annual	two bedroom goes for 2m yearly
+rent	1500000:annual	1.5m p.a.
+rent	700000:annual	700k every year
+rent	none	under 900k yearly
+rent	none	1m to 1.2m yearly
+rent	none	850k
+rent	450000:annual	I collect 450000 yearly
+rent	3000000:annual	₦3,000,000 / year
+opening	ask:35000:monthly	Medication costs me 35k monthly
+fee	unread:Legal	Legal 3,5k
+fee	unread:Legal	Legal 3, 5k
+fee	Legal=3500	Legal 3,500
+fee	Agency=200000;unread:Legal	Agency 200k,Legal 3,5k
+fee	Legal=200000;unread:Agency	Agency and Legal 200k
+fee	Legal=100000;Agency=20000	Legal 100k refundable agency 20k
+opening	ask:2000000:annual	Current place, 2m yearly
+opening	meaning:2000000	Budget 2m yearly or monthly
+opening	meaning:2000000	2m yearly or 2m monthly
+search	20000:25000	20k to25k
+search	:	max 5,00
+fee	none	Can you explain the agency fee?
+reply	rent:800000:annual	Abeg make the rent no pass 800k yearly
+reply	rent:1500000:annual	I'll pay 1.5m yearly
+search	:20000	I’m unable to pay more than 20k
+search	:20000	do not show me shoes above 20k
+search	:20000	refuse to pay more than 20k
+search	:5000	i dont have money, shoes above 5k no
+opening	ask:200000:monthly	I can pay 200k monthly in fees
+opening	ask:2000000:annual	Make it 2m yearly
+rent	none	2m per year or per month
+opening	rent:2000000:annual	2 bedroom Yaba, current budget is 2m yearly
+reply	ask:20000:monthly	My monthly cost is 20k
+reply	ask:500000:annual	I rent for 500k yearly
+search	10000:20000	shoes more than 10k but i no fit pay pass 20k
+search	20000:	dont show me anything below 20k
+search	30000:	No replicas, I can pay more than 30k
+search	20000:40000	I cannot pay more than 40k, above 20k
+search	20000:30000	Shoes from twenty thousand to thirty thousand naira

@@ -220,10 +220,32 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
     assert.deepEqual(await db.queryOne("SELECT area_label, max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
       { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000 });
     await turn("Help");
+    const budgetRow = () => db.queryOne("SELECT area_label, max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions");
+    for (const body of ["If I get a raise, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.",
+      "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise.",
+      "I need a two-bedroom flat in Gwarinpa once approved, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending approval, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending loan approval, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending bank approval, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending mortgage pre-approval, nothing pass ₦3m",
+      "I need a studio in Gwarinpa pending my bank's final loan approval, nothing pass ₦3m",
+      "I need a studio in Gwarinpa pending my mortgage being approved, nothing pass ₦3m",
+      "I need a studio in Gwarinpa pending final loan sign-off, nothing pass ₦3m",
+      "I need a studio in Gwarinpa pending final, written loan approval, nothing pass ₦3m",
+      "I need a studio in Gwarinpa; nothing pass ₦3m. Only when my bank approves the loan.",
+      "I need a studio in Gwarinpa; nothing pass ₦3m. I can only pay that if the bank approves my loan.",
+      "I need a studio in Gwarinpa; nothing pass ₦3m. That would be my sister’s limit.",
+      "I need a studio in Gwarinpa; nothing pass ₦3m. My sister can spend that on her own flat.",
+      "I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m."]) {
+      const conditional = await turn(body);
+      assert.deepEqual(await budgetRow(), { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null,
+        unresolved_budget_minor_units: 400_000_000, notification_consent: false }, body);
+      assert.match(conditional.message.body ?? "", /₦4m your rent limit/);
+    }
     const consent = await turn("Total upfront");
     assert.match(consent.message.body ?? "", /notify you/i);
-    assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions"),
-      { max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 400_000_000, unresolved_budget_minor_units: null });
+    assert.deepEqual(await budgetRow(),
+      { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: 400_000_000, unresolved_budget_minor_units: null, notification_consent: false });
     const reviewed = await turn("Notify me");
     assert.equal(reviewed.outcome, "homes_search_review_ready");
     assert.match(reviewed.message.body ?? "", /Maximum Total package: ₦4,000,000/);
