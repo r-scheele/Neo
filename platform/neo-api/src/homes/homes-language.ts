@@ -44,8 +44,8 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
-  const directArea = body.match(/\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))/i);
-  const proximity = body.match(/\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=\s*(?:[,.!?;]|\band\b|\bwithin\b|$))/i);
+  const directArea = body.match(directLocation);
+  const proximity = body.match(proximityLocation);
   const area = locationSpan(directArea ?? proximity);
   const proximityReference = directArea ? locationSpan(proximity)?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
@@ -132,17 +132,19 @@ const wantedHome = new RegExp(String.raw`^.*\b(?:need|want|find|looking for|sear
 const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:and|but|so|because|since|while|though|if|plus|then|where|with(?!\s*$))\b/i;
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
 
+// Stop the location before the condition without consuming it from the budget reply.
+const locationCondition = String.raw`(?:\s*,\s*|\s+)(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending\s+(?:[a-z][a-z'’-]*\s+)*(?:pre[ -]?)?approval|after\s+(?:approval|(?:[a-z][a-z'’-]*\s+)*approved))\b`;
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;]|\band\b|\bwithin\b|$))`, "i");
+
 type LocationSpan = { label: string; start: number; end: number };
-const locationCondition = /(?:\s*,\s*|\s+)(?=(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?:\s+[a-z][a-z'-]*){0,3}\s+approval|after\s+(?:approval|(?:[a-z][a-z'-]*\s+)*approved))\b)/i;
 
 function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined {
   if (!match) return undefined;
   const raw = match[1]!;
-  // Keep the condition in the original reply so the budget reader still sees it.
-  const condition = raw.search(locationCondition);
-  const label = (condition === -1 ? raw : raw.slice(0, condition)).trimEnd();
+  const label = raw.trimEnd();
   const start = match.index ?? 0;
-  return label ? { label, start, end: start + match[0].length - (raw.length - label.length) } : undefined;
+  return { label, start, end: start + match[0].length - (raw.length - label.length) };
 }
 
 const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:(?:un)?furnished\s+)?$/i;

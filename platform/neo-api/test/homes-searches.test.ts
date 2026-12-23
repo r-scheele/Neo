@@ -227,6 +227,8 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
       "I need a studio in Gwarinpa pending approval, nothing pass ₦3m.",
       "I need a studio in Gwarinpa pending loan approval, nothing pass ₦3m.",
       "I need a studio in Gwarinpa pending bank approval, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending mortgage pre-approval, nothing pass ₦3m",
+      "I need a studio in Gwarinpa pending my bank's final loan approval, nothing pass ₦3m",
       "I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m."]) {
       const conditional = await turn(body);
       assert.deepEqual(await budgetRow(), { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null,

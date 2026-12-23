@@ -311,9 +311,12 @@ test("Homes capture keeps clear search wording and leaves a location-qualified b
       ["I need a studio in Gwarinpa pending approval, nothing pass ₦3m.", "studio", 400_000_000],
       ["I need a studio in Gwarinpa pending loan approval, nothing pass ₦3m.", "studio", 400_000_000],
       ["I need a studio in Gwarinpa pending bank approval, nothing pass ₦3m.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my bank's final loan approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my bank’s final mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
       ["I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m.", "studio", 400_000_000],
     ] as const).entries()) {
-      const session = await sessionFor(db, "+234800000045" + index);
+      const session = await sessionFor(db, `+23480000004${50 + index}`);
       const call = harness(db, session);
       const created = await call("POST", "/api/homes/search-agent/searches");
       const searchId = (cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string }).searchId;
