@@ -211,7 +211,10 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
           if (done) return;
           resetIdle();
           const status = incoming.statusCode ?? 0;
-          if (status >= 300 && status < 400) return fail("redirect");
+          const hasConditionalValidator = request.headers.has("if-none-match") || request.headers.has("if-modified-since");
+          const conditionalNotModified = status === 304 && hasConditionalValidator
+            && (request.method === "GET" || request.method === "HEAD");
+          if (status >= 300 && status < 400 && !conditionalNotModified) return fail("redirect");
           const encoding = incoming.headers["content-encoding"];
           if (encoding !== undefined && encoding.trim().toLowerCase() !== "identity") return fail("encoding");
           if (Number(incoming.headers["content-length"]) > maxResponseBytes) return fail("response_size");
@@ -220,7 +223,7 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
           const responseHeaders = new Headers();
           const raw = incoming.rawHeaders;
           for (let i = 0; i < raw.length; i += 2) responseHeaders.append(raw[i]!, raw[i + 1]!);
-          const noBody = request.method === "HEAD" || status === 204 || status === 205;
+          const noBody = request.method === "HEAD" || status === 204 || status === 205 || status === 304;
           let responseBytes = 0;
           const stream = noBody ? null : new ReadableStream<Uint8Array>({
             start(controller) {
