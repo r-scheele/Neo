@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -37,6 +38,8 @@ import { listHomesListingReports, listHomesReportReasons, submitHomesListingRepo
 import { authorizeHomesNotificationTarget } from "../src/homes/mobile-privacy-notifications/targets";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
 import type { HomesMobilePrivacyRouteContext, HomesMobilePrivacySession } from "../src/homes/mobile-privacy-notifications/types";
+
+import { withHomesCapabilityDispatchGate } from "../src/shared/platform/homes-capability-dispatch";
 
 const TENANT = "neo-homes";
 const NOW = "2026-10-21T10:00:00.000Z";
@@ -350,9 +353,10 @@ test("Homes privacy requests delete a search and record what the information del
     assert.equal(replay.confirmationToken, opened.confirmationToken);
     assert.doesNotMatch(opened.reviewSummary ?? "", /9\.0765|7\.3981/);
 
-    const completed = await confirmHomesPrivacyRequest(db, {
+    const deleteSearch = AsyncLocalStorage.bind(() => confirmHomesPrivacyRequest(db, {
       tenantId: TENANT, participantId: participant, requestId: opened.request.id, confirmationEventId: "privacy-search-1-confirm", now: NOW,
-    });
+    }));
+    const completed = await withHomesCapabilityDispatchGate(db, TENANT, [participant], deleteSearch);
     assert.equal(completed.status, "completed");
     const searchRow = await db.queryOne<{ status: string; notification_consent: boolean; area_label: string | null }>(
       "SELECT status, notification_consent, area_label FROM homes_search_subscriptions WHERE id = $1", [search.id],
@@ -386,6 +390,49 @@ test("Homes privacy requests delete a search and record what the information del
 
     const requests = await listHomesPrivacyRequests(db, { tenantId: TENANT, participantId: participant });
     assert.equal(requests.length, 2);
+  } finally { await db.close(); }
+});
+
+test("ten confirmations share an erasure wait without occupying the PostgreSQL pool", { timeout: 60_000 }, async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const participant = await seedParticipant(db, "+2348000000925");
+    const { request } = await createHomesPrivacyRequest(db, {
+      tenantId: TENANT, participantId: participant, requestType: "homes_information_deletion", sourceEventId: "shared-erasure", now: NOW,
+    });
+    let observed = 0;
+    let allRead!: () => void;
+    const read = new Promise<void>((done) => { allRead = done; });
+    const watched = new Proxy(db, {
+      get(target, key) {
+        if (key === "queryOne") return async (sql: string, params?: unknown[]) => {
+          const result = await target.queryOne(sql, params);
+          if (sql.includes("FROM homes_privacy_requests WHERE id")) {
+            if (++observed === 10) allRead();
+          }
+          return result;
+        };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const confirm = AsyncLocalStorage.bind((requestId: string, event: string) => confirmHomesPrivacyRequest(watched, {
+      tenantId: TENANT, participantId: participant, requestId, confirmationEventId: event, now: NOW,
+    }));
+    let pending: Promise<Awaited<ReturnType<typeof confirmHomesPrivacyRequest>>[]> | undefined;
+    await withHomesCapabilityDispatchGate(db, TENANT, [participant], async () => {
+      await assert.rejects(() => confirm("wrong-request", "unknown"), /not available/);
+      observed = 0;
+      pending = Promise.all(Array.from({ length: 10 }, (_, index) => confirm(request.id, `tap-${index}`)));
+      await read;
+      assert.deepEqual(await watched.queryOne("SELECT 1 AS ready"), { ready: 1 });
+    });
+    const results = await pending;
+    assert.equal(results?.length, 10);
+    const first = results?.[0];
+    assert.equal(first?.status, "completed_with_retained_records");
+    assert.ok(results?.every((result) => result === first), "All concurrent confirmations use the same erasure result");
   } finally { await db.close(); }
 });
 

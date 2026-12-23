@@ -1,6 +1,7 @@
 import type { AppDatabase } from "../shared/db";
 import { handoffNeoApplicationMessages, type NeoMessageSourceEligibility } from "./application-messaging";
 import { getEligibleNeoDocumentReminder, handoffNeoDocumentReminder, listDueNeoDocumentReminders } from "./document-collection";
+import { readNeoDocumentCorrections } from "./document-review-state";
 import { isNeoScheduledMessageEligible, type NeoScheduledMessageHandoff } from "./scheduled-actions";
 
 export async function handoffNeoScheduledMessage(db: AppDatabase, action: NeoScheduledMessageHandoff, allowQueue: () => Promise<boolean>): Promise<boolean> {
@@ -20,7 +21,20 @@ export const isNeoProgrammeMessageSourceEligible: NeoMessageSourceEligibility = 
   const reminder = await getEligibleNeoDocumentReminder(db, {
     workspaceId: source.workspaceId, instanceId: source.instanceId, reminderId: source.id, now: source.now,
   });
-  return reminder?.submissionId === source.submissionId;
+  if (reminder?.submissionId !== source.submissionId) return false;
+  if (reminder.purpose !== "replacement_requested" || !await readNeoDocumentCorrections(db, source)) return true;
+  const origin = await db.queryOne<{ command: string }>(
+    `SELECT event.payload_json::jsonb ->> 'body' AS command
+     FROM neo_public_registration_starts start
+     JOIN inbox_events event ON event.tenant_id = start.workspace_id AND event.id = start.whatsapp_origin_event_id
+     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = $3
+       AND event.domain = 'neo-registration' AND event.event_type = 'whatsapp_message'`,
+    [source.workspaceId, source.instanceId, source.submissionId],
+  );
+  const programmeKey = /^(?:register|resume) ([a-z][a-z0-9_-]{0,63})$/i.exec(origin?.command ?? "")?.[1];
+  return programmeKey ? {
+    instruction: `In the Neo WhatsApp chat where you registered, send RESUME ${programmeKey} to get a fresh link to replace your document.`,
+  } : true;
 };
 
 export async function sweepNeoDocumentMessages(db: AppDatabase, input: { now: string; limit?: number }): Promise<number> {
