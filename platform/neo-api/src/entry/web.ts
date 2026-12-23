@@ -151,7 +151,7 @@ import {
 } from "../shared/finance/reconciliation";
 import { creatorPayoutsForCreator, payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem, type PayoutRecord } from "../commerce/payouts";
 import { payoutTransferAttemptsForOwner, queuePayoutTransfer, type PayoutTransferAttempt } from "../shared/payout-execution";
-import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer, type PayoutReconciliationEvidence, type PayoutProviderBalanceSnapshot } from "../shared/payout-reconciliation";
+import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, reopenPayoutTransfer, resolvePayoutTransferManually } from "../shared/payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider } from "../shared/payout-provider";
 import {
   activePayoutRecipientForOwner,
@@ -1043,7 +1043,7 @@ async function adminWebResponse(
       const note = form.get("note") ?? "";
       const attemptId = form.get("attemptId") ?? "";
       if (action === "poll") await pollPayoutTransferAttempt(db, { actor, provider, attemptId, note });
-      else if (action === "replay") await safelyReplayPayoutTransfer(db, { actor, attemptId, note });
+      else if (action === "reopen") await reopenPayoutTransfer(db, { actor, payoutId: form.get("payoutId") ?? "", note });
       else if (action === "resolve_paid") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "paid", note, providerReference: form.get("providerReference") ?? undefined, manualException: form.get("manualException") === "true" });
       else if (action === "resolve_failed") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "failed", note, providerReference: form.get("providerReference") ?? undefined });
       else if (action === "refresh_balance") await refreshPayoutProviderBalance(db, { actor, provider });
@@ -3353,9 +3353,9 @@ function parseSellerEarningsFilter(value: string | null): SellerEarningsFilter |
 }
 
 export function renderCreatorPayoutsPage(page: CreatorPayoutsPage, error?: string, csrfToken?: string): string {
-  const attemptByPayout = new Map(page.attempts.map((attempt) => [attempt.payoutId, attempt]));
   const items = page.payouts.length ? page.payouts.map((payout) => {
-    const attempt = attemptByPayout.get(payout.id);
+    const attempts = page.attempts.filter((candidate) => candidate.payoutId === payout.id);
+    const attempt = attempts.find((candidate) => !candidate.neverSent);
     const canQueue = page.transfersEnabled && page.eligibility?.status === "eligible" && page.recipient?.status === "active" && payout.status === "eligible" && !attempt;
     return `<article class="seller-panel"><div class="section-head"><div><h2>${formatPrice(payout.amount, payout.currency)}</h2><p>${escapeHtml(payout.reason ?? "Creator commission")}</p></div><span class="order-status">${escapeHtml(titleCase(attempt?.status ?? payout.status))}</span></div>${canQueue ? `<form method="post" action="/creator/payouts">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><button class="primary" type="submit">Send through payout provider</button></form>` : ""}</article>`;
   }).join("") : `<p class="empty">No creator commissions are ready for payout tracking yet.</p>`;
@@ -4664,7 +4664,7 @@ function renderAdminFinancialReconciliationPage(
 }
 
 function renderAdminPayoutExecutionPage(
-  page: { attempts: PayoutTransferAttempt[]; evidence: PayoutReconciliationEvidence[]; balances: PayoutProviderBalanceSnapshot[] },
+  page: Awaited<ReturnType<typeof payoutReconciliationOperationsPage>>,
   session: AdminSessionContext,
   error?: string,
   csrfToken?: string,
@@ -4674,9 +4674,10 @@ function renderAdminPayoutExecutionPage(
     <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout execution</h1><p class="lede">Signed callbacks, provider polling, and audited resolution converge ambiguous transfers without blind retry.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-panel"><div class="section-head"><div><h2>Provider balance evidence</h2><p>Latest immutable snapshots; these do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Refresh balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
+    ${page.stopped.length ? `<section class="seller-panel"><h2>Stopped payouts</h2><p>Allowing a new attempt does not send money. The payout returns to the normal checks, and its owner must confirm it again.</p>${page.stopped.map(({ payout, canReopen }) => `<article><h3>${escapeHtml(titleCase(payout.recipientType))} · payout ${escapeHtml(payout.id)} · ${escapeHtml(titleCase(payout.status))}</h3><p>${escapeHtml(payout.reason ?? "No reason recorded.")}</p>${canReopen ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><label>Reason for a new attempt <textarea name="note" rows="2" required></textarea></label><button class="secondary" name="action" value="reopen" type="submit">Allow a new attempt</button></form>` : `<p class="muted">The provider may have received this transfer, so it cannot be sent again. Resolve it with provider evidence below.</p>`}</article>`).join("")}</section>` : ""}
     ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
       ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}
-      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button>${attempt.status === "reconciling" ? `<button class="secondary" name="action" value="replay" type="submit">Replay after not-found</button>` : ""}<button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
+      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button><button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
     ${page.evidence.some((item) => !item.attemptId) ? `<section class="seller-panel"><h2>Unmatched provider events</h2>${page.evidence.filter((item) => !item.attemptId).map((item) => `<p>${escapeHtml(item.provider)} · ${escapeHtml(item.providerEventId ?? "unknown event")} · ${escapeHtml(item.note)}</p>`).join("")}</section>` : ""}
   </section></main>`);
 }
@@ -5152,7 +5153,7 @@ function sellerPayoutItemForConfirmation(page: SellerPayoutsPage, payoutId: stri
   if (page.eligibility?.status !== "eligible" || !page.eligibility.recipientId) throw new Error(page.eligibility?.reason ?? "Complete protected payout verification first.");
   if (!page.recipient || page.recipient.status !== "active" || page.recipient.id !== page.eligibility.recipientId) throw new Error("An active verified payout recipient is required.");
   if (item.payout.status !== "eligible" || item.payout.amount <= 0) throw new Error("Only an eligible balance can enter payout review.");
-  if (page.attempts.some((attempt) => attempt.payoutId === payoutId)) throw new Error("This payout already has a transfer status. View that status instead of requesting it again.");
+  if (page.attempts.some((attempt) => attempt.payoutId === payoutId && !attempt.neverSent)) throw new Error("This payout already has a transfer status. View that status instead of requesting it again.");
   if (page.attempts.some((attempt) => ["queued", "processing", "reconciling"].includes(attempt.status))) throw new Error("Another payout is already being checked. Do not request it again.");
   return item;
 }
@@ -5243,7 +5244,7 @@ function payoutItemCard(item: PayoutLedgerItem, page: SellerPayoutsPage, csrfTok
           <h2>${escapeHtml(item.order.orderNumber)}</h2>
           <p>${formatNairaSymbol(item.payout.amount)} · ${escapeHtml(item.order.items[0]?.titleSnapshot ?? "Order payout")}</p>
         </div>
-        <span class="order-status">${escapeHtml(titleCase(attempt?.status ?? item.payout.status))}</span>
+        <span class="order-status">${escapeHtml(titleCase(attempt && !attempt.neverSent ? attempt.status : item.payout.status))}</span>
       </div>
       <div class="order-status-strip">
         <span>Order: ${escapeHtml(titleCase(item.order.status))}</span>

@@ -27,7 +27,7 @@ A restart, transport reset or expired lease after the marker sends the attempt t
 An attempt is **never sent** only when all of these hold. One SQL expression in `payout-execution.ts` decides it for every caller.
 
 - It is `failed` or `cancelled`, with no `started_at` and no provider reference.
-- Its immutable events hold no `processing`, `reconciling` or `paid` row, no provider actor and no provider reference.
+- Its immutable events hold no `processing`, `reconciling` or `paid` row, no provider actor and no provider reference. A `cancelled` event may name a provider: that is the payment provider that reported the chargeback.
 - Its evidence holds only `not_found` polls or a staff `failed` note without a reference.
 - Its command holds no provider reference or response.
 

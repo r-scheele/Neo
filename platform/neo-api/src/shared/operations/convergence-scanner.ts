@@ -506,6 +506,30 @@ async function detectFindings(
     });
   }
 
+  // Every correct change ends the attempt and the payout together, so this needs no waiting period.
+  const abandonedPayouts = await db.query<{ id: string; updated_at: string; attempts: number }>(
+    `SELECT payout.id, payout.updated_at,
+            (SELECT COUNT(*) FROM payout_transfer_attempts attempt WHERE attempt.payout_id = payout.id) AS attempts
+     FROM payouts payout
+     WHERE payout.status = 'processing' AND NOT EXISTS (
+       SELECT 1 FROM payout_transfer_attempts attempt
+       WHERE attempt.payout_id = payout.id AND attempt.status IN ('queued', 'processing', 'reconciling'))
+     ORDER BY payout.updated_at, payout.id LIMIT 500`,
+  );
+  for (const row of abandonedPayouts) {
+    findings.push({
+      detector: "partial_effect",
+      sourceType: "payout",
+      sourceId: row.id,
+      severity: "critical",
+      summary: `Payout ${row.id} is processing with no active transfer attempt.`,
+      evidence: { attempts: Number(row.attempts), updatedAt: row.updated_at },
+      dependentEffect: "payout_transfer",
+      scopeType: "payout",
+      scopeId: row.id,
+    });
+  }
+
   const adjustmentAttempts = await db.query<{
     id: string; order_id: string; provider: string; status: string; adjustment_type: string; updated_at: string;
   }>(

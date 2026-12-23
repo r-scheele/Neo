@@ -218,7 +218,9 @@ export function createPaystackPayoutProvider(config: { secretKey: string; baseUr
     const payload = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: T } | undefined;
     if (!response.ok || !payload?.status || payload.data === undefined) {
       const message = payload?.message ?? `Paystack payout request failed (${response.status}).`;
-      const error = response.status >= 400 && response.status < 500 ? new PayoutTransferRejectedError(message) : new Error(message);
+      // For transfer initiation, only a returned terminal transfer status proves rejection.
+      const error = path !== "/transfer" && response.status >= 400 && response.status < 500
+        ? new PayoutTransferRejectedError(message) : new Error(message);
       throw Object.assign(error, { status: response.status });
     }
     return payload.data;
