@@ -6,7 +6,9 @@ import {
   createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationForm, readNeoPublicRegistrationStatus,
   recoverNeoFormDraft, savePublicNeoFormDraft, submitPublicNeoFormDraft, uploadPublicNeoFormDocument,
 } from "../neo-core/form-drafts";
-import { getNeoRegistrationDocuments, NeoDocumentCollectionError, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { getNeoRegistrationDocuments, NeoDocumentCollectionError, neoDocumentResubmissionBlockers, type NeoDocumentInspection } from "../neo-core/document-collection";
+import { canSubmitNeoDocumentCorrections } from "../neo-core/document-review-state";
+import { LEGACY_DOCUMENT_SCAN_REASON, NeoDocumentClearanceError } from "../neo-core/document-clearance";
 import { NeoFormValidationError } from "../neo-core/form-validation";
 import { NeoProgrammeRuntimeError, type NeoProgrammeSubmissionStatus } from "../neo-core/programme-runtime";
 import { NeoProgrammePaymentError, readPublicNeoProgrammePayments, startPublicNeoProgrammeSandboxCheckout } from "../neo-core/programme-payment-intents";
@@ -230,20 +232,17 @@ export async function neoPublicRegistrationResponse(
           ...documentScope, requestId: documents.requestId, formToken, fieldKey, operationKey,
           expectedRevisionId: revision ?? undefined,
           file: { fileName: file.name, contentType: file.type, data: Buffer.from(await file.arrayBuffer()) },
-        }, {
-          storage,
-          async inspect(file) {
-            try {
-              return await inspect(file);
-            } catch {
-              throw new NeoDocumentCollectionError("unavailable", "Document inspection is unavailable.");
-            }
-          },
-        });
+        }, { storage, inspect });
       } catch (error) {
         if (error instanceof NeoBillingEntitlementError) {
           return renderPage(409, copy.ui("uploadUnavailable"),
             `<p role="alert">${t("contactOrganiserToUpload")}</p>${returnLink(path)}`);
+        }
+        if (error instanceof NeoDocumentClearanceError) {
+          const refused = error.code === "invalid_file";
+          const response = renderPage(refused ? 400 : 503, copy.ui(refused ? "uploadFailed" : "uploadUnavailable"),
+            `<p role="alert">${t("uploadError", { detail: copy.web(error.message) })}</p>${returnLink(path)}`);
+          return refused ? response : { ...response, operationError: error };
         }
         if (error instanceof NeoDocumentCollectionError && error.code === "unavailable") {
           return { ...uploadUnavailable(path), operationError: error };
@@ -261,15 +260,25 @@ export async function neoPublicRegistrationResponse(
       const upload = documents?.canUpload && request.inspect && request.storage
         ? { path: uploadPath, guard: csrf(uploadPath, credential), replacementOnly: status.status === "changes_requested" } : undefined;
       const documentSection = renderDocuments(copy, data, documents, upload, Boolean(documents?.canUpload && !upload));
+      const choices = optionalDocumentChoices(copy, draft, documents);
+      const optional = choices.size ? `<fieldset><legend>${escapeHtml(copy.web("Optional documents"))}</legend>${Array.from(choices.values()).join("")}</fieldset>` : "";
       if (draft.replacement) {
-        const submit = draft.replacement.canResubmit && documents?.canUpload
-          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}<button>${t("submitReplacement")}</button></form>` : "";
-        return renderPage(200, copy.ui("replaceDocuments"), documentSection + submit + paymentSection);
+        const canSubmit = canSubmitNeoDocumentCorrections(draft.replacement, [...choices.keys()]);
+        const recovered = draft.replacement.recovered && canSubmit;
+        const blockers = neoDocumentResubmissionBlockers(documents?.items ?? []);
+        const recoveredNotice = recovered
+          ? `<p>${escapeHtml(copy.web("The original document was found and passed its file check."))}</p>` : "";
+        const submitLabel = recovered ? escapeHtml(copy.web("Resubmit application")) : t("submitReplacement");
+        const submit = !blockers.length && canSubmit && (documents?.canUpload || recovered)
+          ? `<form method="post" action="${path}">${guard}${hidden("action", "submit")}${optional}<button>${submitLabel}</button></form>` : "";
+        const blocked = blockers.map(({ fieldKey, label, message }) =>
+          `<p><strong>${escapeHtml(data(documentLabelKey(fieldKey), label))}</strong> ${escapeHtml(copy.web(message))}</p>`).join("");
+        return renderPage(200, copy.ui(recovered ? "registration" : "replaceDocuments"), recoveredNotice + blocked + documentSection + submit + paymentSection);
       }
       const formText = (key: string, fallback: string) => data(`form.${draft.form.formKey}.${key}`, fallback);
       const error = validationError ? `<div role="alert" tabindex="-1" autofocus><h2>${t("checkAnswers")}</h2><p>${t("answersNotSaved")} ${validationDetail(validationError, draft.form.formKey)}</p></div>` : "";
       return renderPage(validationError ? 400 : 200, formText("title", draft.form.title),
-        error + renderDraft(copy, formText, draft, path, guard, documentSection) + paymentSection);
+        error + renderDraft(copy, formText, draft, path, guard, documentSection, optional) + paymentSection);
     }
     if (isCheckout) {
       const provider = request.programmeSandboxPayments;
@@ -292,10 +301,12 @@ export async function neoPublicRegistrationResponse(
       const expectedRevision = Number(form.get("revision"));
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return renderPage(400, copy.ui("registration"), returnLink(path, t("latestRevision")));
       if (form.get("action") === "submit") {
+        const omitUncheckedDocuments = form.getAll("omitDocument");
+        if (omitUncheckedDocuments.length > 50 || omitUncheckedDocuments.some((id) => !ID.test(id))) return forbidden();
         try {
           await db.transaction(async (tx) => {
             const documents = await getNeoRegistrationDocuments(tx, { ...documentScope, allowExhausted: true });
-            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision, allowReplacement: documents?.canUpload });
+            await submitPublicNeoFormDraft(tx, { ...scope, token: formToken, expectedRevision, omitUncheckedDocuments, allowReplacement: documents?.canUpload });
             await enqueueNeoRegistrationConfirmation(tx, scope);
           });
         } catch (error) {
@@ -414,7 +425,15 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
       const rawLabel = data(documentLabelKey(item.fieldKey), item.label);
       const max = Math.min(item.maxFileSizeBytes, MAX_BROWSER_DOCUMENT_BYTES);
       const formats = item.allowedMimeTypes.map((type) => DOCUMENT_FORMAT[type as keyof typeof DOCUMENT_FORMAT] ?? type);
-      return `<fieldset><legend>${escapeHtml(rawLabel)}</legend><p>${escapeHtml(copy.text(`status.document.${item.status}`, DOCUMENT_STATUS[item.status]))}${item.required ? ` · ${t("required")}` : ""}</p>
+      const status = item.scan?.state ?? item.status;
+      const pendingLabel = upload && !upload.replacementOnly
+        ? "File check pending. You can upload a fresh copy to continue." : "File check pending.";
+      const label = status === "check_pending" ? pendingLabel
+        : status === "check_unresolved" ? "File unavailable while we review the check."
+          : status === "new_copy_needed" ? "New copy needed" : DOCUMENT_STATUS[status];
+      const reason = item.scan?.state === "new_copy_needed" ? copy.web(LEGACY_DOCUMENT_SCAN_REASON[item.scan.reason]) : undefined;
+      return `<fieldset><legend>${escapeHtml(rawLabel)}</legend><p>${escapeHtml(copy.text(`status.document.${status}`, label))}${item.required ? ` · ${t("required")}` : ""}</p>
+        ${reason ? `<p>${escapeHtml(reason)}</p>` : ""}
         ${upload && (!upload.replacementOnly || item.status === "replacement_requested") ? `<form method="post" action="${upload.path}" enctype="multipart/form-data">
           ${upload.guard}${hidden("field", item.fieldKey)}${hidden("uploadOperation", randomUUID())}
           ${item.currentRevisionId ? hidden("currentDocument", item.currentRevisionId) : ""}
@@ -426,7 +445,29 @@ function renderDocuments(copy: Copy, data: DataCopy, documents?: Documents,
     }).join("")}</section>`;
 }
 
-function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string) {
+function optionalDocumentChoices(copy: Copy, draft: Draft, documents?: Documents) {
+  const choices = new Map<string, string>();
+  if (!documents) return choices;
+  for (const section of draft.form.sections) {
+    const row = draft.answers[section.key];
+    if (!row || Array.isArray(row)) continue;
+    for (const field of section.fields) {
+      const id = (row as Record<string, unknown>)[field.key];
+      if (field.type !== "file_upload" || field.required || typeof id !== "string") continue;
+      const item = documents.items.find(({ fieldKey, currentRevisionId }) => fieldKey === field.key && currentRevisionId === id);
+      if (!item || item.scan || (item.status !== "awaiting_review" && item.status !== "accepted")) {
+        const message = item?.status === "rejected" ? "Submit without {label}. Staff rejected this file."
+          : item?.expiredRecovery ? "Submit without {label}. The file expired."
+            : item?.scan?.state === "check_pending" ? "Submit without {label}. The file is waiting for a check." : "Submit without {label}. This file is unavailable.";
+        const text = copy.web(message, { label: item?.label ?? field.label });
+        choices.set(id, `<label><input type="checkbox" name="omitDocument" value="${escapeHtml(id)}"> ${escapeHtml(text)}</label>`);
+      }
+    }
+  }
+  return choices;
+}
+
+function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, guard: string, documents: string, optional: string) {
   const t = escapedUi(copy);
   const sections = draft.form.sections
     .filter(({ fields }) => fields.some(({ type }) => type !== "file_upload"))
@@ -446,7 +487,7 @@ function renderDraft(copy: Copy, data: DataCopy, draft: Draft, path: string, gua
   return `${description ? `<p>${escapeHtml(description)}</p>` : ""}<p id="save-help">${t("saveHelp")}</p>
     <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "save")}${fields}<button>${t("saveDraft")}</button></form>
     ${documents}
-    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "submit")}<button>${t("submitSavedDraft")}</button></form>`;
+    <form method="post" action="${path}" aria-describedby="save-help">${guard}${hidden("action", "submit")}${optional}<button>${t("submitSavedDraft")}</button></form>`;
 }
 
 function renderField(copy: Copy, data: DataCopy, field: NeoFieldDefinition, name: string, value: unknown): string {
