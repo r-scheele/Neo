@@ -1,3 +1,4 @@
+import { withExecutionTrace } from "../shared/request-correlation";
 import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "../shared/audit";
@@ -332,16 +333,16 @@ export async function processPaymentAdjustmentEvent(
       message: "A provider adjustment exceeded unpaid settlement and created a visible owner recovery balance.",
       details: { provider: input.provider, providerCaseReference: input.event.providerCaseReference, negativeBalances: ledger.negativeBalances },
     });
-    let notificationProvider = input.notificationProvider;
-    let notificationTraceId = `payment-adjustment:${input.event.eventId}`;
-    if (attempt?.outboxCommandId) {
-      const refundCommand = await getOutboxCommand<PaymentRefundCommandPayload>(transaction, attempt.outboxCommandId);
-      notificationProvider = refundCommand.payload.notificationProvider ?? notificationProvider;
-      notificationTraceId = refundCommand.traceId;
+    const refundCommand = attempt?.outboxCommandId
+      ? await getOutboxCommand<PaymentRefundCommandPayload>(transaction, attempt.outboxCommandId) : undefined;
+    const notificationProvider = refundCommand?.payload.notificationProvider ?? input.notificationProvider;
+    if (notificationProvider) {
+      const queue = () => queueAdjustmentNotifications(transaction, {
+        order, payment, event: input.event, isFullyRefunded: cumulative === payment.amount, provider: notificationProvider,
+      });
+      if (refundCommand) await withExecutionTrace("outbox", refundCommand, queue);
+      else await queue();
     }
-    if (notificationProvider) await queueAdjustmentNotifications(transaction, {
-      order, payment, event: input.event, isFullyRefunded: cumulative === payment.amount, provider: notificationProvider, traceId: notificationTraceId,
-    });
     await insertAuditLogAsync(transaction, { actor, action: `payment.${input.event.adjustmentType}_applied`, entityType: "payment", entityId: payment.id,
       before: { payment, order }, after: { payment: await getPayment(transaction, payment.id), order: await getOrder(transaction, order.id), owners, journalTransactionId: ledger.transaction.id, negativeBalances: ledger.negativeBalances } });
     return { outcome: "applied", payment: await getPayment(transaction, payment.id), order: await getOrder(transaction, order.id) };
@@ -483,7 +484,7 @@ async function createOperationsAlert(db: AppDatabase, input: { type: string; ent
 
 async function queueAdjustmentNotifications(
   db: AppDatabase,
-  input: { order: OrderRecord; payment: PaymentRecord; event: PaymentAdjustmentWebhookEvent; isFullyRefunded: boolean; provider: string; traceId: string },
+  input: { order: OrderRecord; payment: PaymentRecord; event: PaymentAdjustmentWebhookEvent; isFullyRefunded: boolean; provider: string },
 ) {
   const buyer = await getUser(db, input.order.buyerId);
   const merchant = await getMerchant(db, input.order.merchantId);
@@ -503,7 +504,6 @@ async function queueAdjustmentNotifications(
       idempotencyKey: `payment-adjustment:${input.event.eventId}:notice:${recipient}`,
       orderingSequence: recipient === buyer.phoneNumber ? 0 : 1,
       provider: input.provider,
-      traceId: input.traceId,
     });
   }
 }
