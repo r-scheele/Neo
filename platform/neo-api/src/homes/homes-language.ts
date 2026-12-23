@@ -176,7 +176,7 @@ const budgetLabel = /^(?:(?:my|our|the) )?(?:budget|limit|max(?:imum)?)$/i;
 const earlierBudget = /^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i;
 const budgetSentenceBreak = /[;!?\r\n]|\.(?=\s|$)/;
 const budgetLeadGap = /^[\s,;]*(?:(?:my|our|the)\s+)?$/i;
-const completedApproval = /^(?:(?:i|we) (?:already )?have (?:bank|loan|mortgage) approval|(?:my|our|the) bank (?:already )?(?:gave approval|approved (?:my|our|the) (?:loan|mortgage))|(?:my|our|the) (?:loan|mortgage) (?:already has approval|is (?:already )?approved))$/i;
+const completedApproval = /^(?:(?:i|we) (?:already )?have (?:bank|loan|mortgage) approval|(?:my|our|the) bank (?:(?:already )?gave approval|(?:has )?(?:already )?approved (?:my|our|the) (?:loan|mortgage))|(?:my|our|the) (?:loan|mortgage) (?:already has approval|is (?:already )?approved))$/i;
 const pendingViewing = /^,?\s*pending (?:a|the) viewing(?:,?\s+but\s+(.+))?$/i;
 const moveInNote = /^(?:i|we) (?:can|will) move in (?:on|by|from) (.+)$/i;
 const amountExplanation = /^\W*(?:(?:and|but|because)\s+)?(?:(?:that|this|it|which)(?:['’]?s| is| was)|where (?:i|we))\b([^,.;!?\n]*)/i;
