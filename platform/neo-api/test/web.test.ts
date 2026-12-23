@@ -2920,14 +2920,27 @@ test("seller orders inbox processes a paid order through the HTTP server", async
   });
 });
 
-test("concurrent dispatch confirmations book the provider exactly once", async () => {
+test("concurrent dispatch confirmations book the provider exactly once", async (t) => {
   await withWebDbAsync(async (db) => {
     const { fixture, checkout } = await createPaidCheckoutFixture(db);
+    function deferred() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => { resolve = done; });
+      return { promise, resolve };
+    }
+
+    const bookingStarted = deferred();
+    const releaseBooking = deferred();
     let bookingCalls = 0;
     const provider: LogisticsProvider = {
       name: "mock",
       quoteShipment: (request) => ({ providerReference: "concurrent-quote", fee: 250_000, currency: request.currency, promisedDeliveryWindow: "Today" }),
-      async createShipment(request) { bookingCalls += 1; await new Promise((resolve) => setTimeout(resolve, 20)); return { providerReference: "concurrent-booking", trackingNumber: "MOCK-CONCURRENT", status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow }; },
+      async createShipment(request) {
+        bookingCalls += 1;
+        bookingStarted.resolve();
+        await releaseBooking.promise;
+        return { providerReference: "concurrent-booking", trackingNumber: "MOCK-CONCURRENT", status: "booked", quotedFee: request.quote.fee, promisedDeliveryWindow: request.quote.promisedDeliveryWindow };
+      },
       parseTrackingWebhook: () => { throw new Error("Not used"); },
     };
     const server = createAppServer({ db, env: testEnv, logisticsProvider: provider });
@@ -2958,13 +2971,51 @@ test("concurrent dispatch confirmations book the provider exactly once", async (
       const dispatchPage = await fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { headers: { cookie } });
       const dispatchToken = (await dispatchPage.text()).match(/name="dispatchToken" value="([^"]+)"/)?.[1];
       assert.ok(dispatchToken);
-      const confirm = () => fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch", dispatchToken }), redirect: "manual" });
-      const [first, second] = await Promise.all([confirm(), confirm()]);
+      const signal = AbortSignal.timeout(15_000);
+      const confirm = () => fetch(`${baseUrl}/seller/orders/${checkout.order.orderNumber}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, intent: "confirm_dispatch", dispatchToken }), redirect: "manual", signal });
+      const firstConfirmation = confirm();
+      await Promise.race([
+        bookingStarted.promise,
+        firstConfirmation.then((response) => assert.fail(`First confirmation returned ${response.status} before booking started.`)),
+      ]);
+
+      const secondBookingLookup = deferred();
+      const queryOne = db.queryOne.bind(db);
+      let readBookingQuote = false;
+      let sawMissingShipment = false;
+      let startedSeparateBooking = false;
+      const bookingLookup = t.mock.method(db, "queryOne", async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        // A new booking begins by reading the order again.
+        if (sawMissingShipment && sql === "SELECT * FROM orders WHERE id = $1" && params?.[0] === checkout.order.id) {
+          startedSeparateBooking = true;
+        }
+        const row = await queryOne<T>(sql, params);
+        if (sql === "SELECT * FROM shipment_quotes WHERE id = $1" && row?.order_id === checkout.order.id) {
+          readBookingQuote = true;
+        } else if (readBookingQuote && sql === "SELECT * FROM shipments WHERE order_id = $1" && params?.[0] === checkout.order.id && !row) {
+          // Let the second confirmation join the in-flight booking after its last database read.
+          sawMissingShipment = true;
+          setImmediate(secondBookingLookup.resolve);
+        }
+        return row;
+      });
+
+      const secondConfirmation = confirm();
+      await Promise.race([
+        secondBookingLookup.promise,
+        secondConfirmation.then((response) => assert.fail(`Second confirmation returned ${response.status} before reaching the booking.`)),
+      ]);
+      bookingLookup.mock.restore();
+      assert.equal(startedSeparateBooking, false, "Second confirmation started a separate booking.");
+      releaseBooking.resolve();
+
+      const [first, second] = await Promise.all([firstConfirmation, secondConfirmation]);
       assert.equal(first.status, 303);
       assert.equal(second.status, 303);
       assert.equal(bookingCalls, 1);
       assert.equal((await shipmentForOrder(db, checkout.order.id))?.trackingNumber, "MOCK-CONCURRENT");
     } finally {
+      releaseBooking.resolve();
       await close(server);
     }
   });
