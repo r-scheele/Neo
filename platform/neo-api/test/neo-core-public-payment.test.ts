@@ -128,7 +128,9 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     assert.deepEqual(await (await postCapture(capture.signature)).json(), { ok: true, duplicate: true });
     const paid = await (await request(placed.path, placedCookie)).text();
     const deadline = performance.now() + 8_000;
-    while (!events.some(({ operation }) => operation === "scheduled_action")) {
+    while (!await db.queryOne(`SELECT 1 FROM neo_scheduled_actions action
+      JOIN outbox_commands command ON command.id = action.outbox_id AND command.tenant_id = action.workspace_id
+      WHERE action.submission_id = $1 AND command.status = 'completed'`, [placed.submissionId])) {
       assert.ok(performance.now() < deadline, "expected a settled scheduled action");
       await delay(25);
     }
@@ -144,12 +146,15 @@ test("bound public checkout verifies payment evidence and denies invalid actions
     for (const operation of ["submission_status", "payment_checkout"]) {
       assert.ok(spans.some((span) => span.operation === operation && span.status === 200 && span.traceId === captured?.traceId));
     }
-    const scheduled = spans.filter(({ operation }) => operation === "scheduled_action");
-    assert.equal(scheduled.length, 1);
-    assert.equal(scheduled[0]?.traceId, captured?.traceId);
-    assert.equal(scheduled[0]?.outcome, "completed");
-    assert.equal(scheduled[0]?.attempt, 1);
-    assert.ok(typeof scheduled[0]?.overdueMs === "number" && scheduled[0].overdueMs >= 0);
+    const deadlineForTelemetry = performance.now() + 4_000;
+    while (!events.some(({ operation }) => operation === "scheduled_action")) {
+      assert.ok(performance.now() < deadlineForTelemetry, "Expected the detached schedule observation.");
+      await delay(25);
+    }
+    const scheduled = events.find(({ operation }) => operation === "scheduled_action");
+    assert.equal(scheduled?.traceId, captured?.traceId);
+    assert.match(String(scheduled?.executionTraceId), /^trace_/);
+    assert.equal(scheduled?.attempt, 1);
     const logOutput = JSON.stringify(events);
     for (const privateValue of [programmeSandboxSecret, placed.workspaceId, placed.submissionId, placed.formToken,
       placed.statusToken, placedCookie, capture.signature, intent.provider_reference, "Tomi Ade", "NEO-ACAD-000101"]) {

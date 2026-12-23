@@ -8,6 +8,7 @@ import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPo
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
 import { hasNeoSandboxBilling, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
+import { FIRECRAWL_DOMAIN, registerFirecrawlQueue } from "../neo-core/firecrawl-reads";
 import { requireWhatsAppMessageAllowance } from "./whatsapp-message-allowance";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
@@ -22,7 +23,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -231,7 +232,7 @@ export async function deliverWhatsAppOutboxCommand(
     });
   } catch (error) {
     if (error instanceof ProviderResponseError) throw error;
-    if (isAmbiguousNetworkFailure(error)) {
+    if (isAmbiguousProviderFailure(error)) {
       throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
     }
     throw error;
@@ -900,7 +901,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       },
     },
   });
-  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...(dependencies.domainQueueRegistrations ?? []));
+  const extraQueues = dependencies.domainQueueRegistrations ?? [];
+  const firecrawlQueues = extraQueues.some(({ domain }) => domain === FIRECRAWL_DOMAIN) ? [] : [registerFirecrawlQueue()];
+  const queueDirectory = createDomainQueueDirectory(commerceQueue, homesQueue, ...extraQueues, ...firecrawlQueues);
   return {
     async inbox(event: InboxEvent) {
       // A claimed event can be erased before its handler runs; its claim copy still holds the
@@ -972,10 +975,6 @@ function sha256(value: string): string { return createHash("sha256").update(valu
 function safeMalformedMessage(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : "";
   return /requires|unsupported|malformed|invalid/i.test(message) ? fallback : fallback;
-}
-
-function isAmbiguousNetworkFailure(error: unknown): boolean {
-  return /abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(error instanceof Error ? error.message : String(error));
 }
 
 function requireObject(value: unknown, label: string): Record<string, unknown> {

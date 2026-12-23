@@ -133,17 +133,11 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
   const graphApiBaseUrl = (optional(config.graphApiBaseUrl) ?? DEFAULT_META_GRAPH_API_BASE_URL).replace(/\/$/, "");
   const requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_META_REQUEST_TIMEOUT_MS;
 
-  return {
-    name: "meta",
-    verifyWebhookSignature(rawBody, signature) {
-      return verifyHmacSha256Signature(appSecret, rawBody, signature);
-    },
-    parseInboundWebhook(rawBody) {
-      return parseMetaInboundWebhook(rawBody);
-    },
-    async sendMessage(message) {
-      config.beforeDispatch?.(message);
-      const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
+  async function prepareMessageSend(message: WhatsAppOutboundMessage) {
+    config.beforeDispatch?.(message);
+    const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
+    const body = JSON.stringify(metaOutboundPayload(message));
+    return async () => {
       const response = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
         {
@@ -153,12 +147,11 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
             authorization: `Bearer ${accessToken}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(metaOutboundPayload(message)),
+          body,
         },
         message.commandContext?.timeoutMs ?? requestTimeoutMs,
       );
       const payload = await responseJsonOrText(response);
-
       if (!response.ok) {
         throw new ProviderResponseError(
           `Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`,
@@ -166,11 +159,24 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
           response.status,
         );
       }
-
       return {
         providerMessageId: required(metaMessageId(payload), "Meta WhatsApp message id"),
         rawPayload: payload,
       };
+    };
+  }
+
+  return {
+    name: "meta",
+    verifyWebhookSignature(rawBody, signature) {
+      return verifyHmacSha256Signature(appSecret, rawBody, signature);
+    },
+    parseInboundWebhook(rawBody) {
+      return parseMetaInboundWebhook(rawBody);
+    },
+    prepareMessageSend,
+    async sendMessage(message) {
+      return await (await prepareMessageSend(message))();
     },
     async downloadMedia(media, options) {
       const maximumBytes = options?.maxBytes ?? 5_000_000;

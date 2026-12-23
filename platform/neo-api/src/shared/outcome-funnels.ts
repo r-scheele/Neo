@@ -27,6 +27,8 @@ export type OutcomeTrace = {
   finalState?: string;
 };
 
+type AnonymousConversationStage = "plan" | "policy" | "tool" | "response";
+
 export type OutcomeFunnelReport = {
   version: typeof OUTCOME_FUNNEL_REPORT_VERSION;
   from: string;
@@ -44,6 +46,7 @@ export type OutcomeFunnelReport = {
   supportHandoffs: number;
   noResultRecoveries: number;
   contractViolations: number;
+  anonymousStageTotals: Partial<Record<AnonymousConversationStage, number>>;
   scenarioResults: Array<{ scenarioId: string; completed: number; blocked: number; failed: number; abandoned: number }>;
   traces: OutcomeTrace[];
 };
@@ -106,7 +109,16 @@ export function buildOutcomeFunnelReport(
     throw new Error("Outcome funnel requires valid report and abandonment windows.");
   }
   const grouped = new Map<string, OutcomeLifecycleObservation[]>();
+  const anonymousStageTotals: OutcomeFunnelReport["anonymousStageTotals"] = {};
   for (const observation of observations) {
+    // Erasure gives each retained row an independent ID, never a shared journey ID.
+    if (observation.traceId.startsWith("erased:")) {
+      const stage = observation.stage;
+      if (stage === "plan" || stage === "policy" || stage === "tool" || stage === "response") {
+        anonymousStageTotals[stage] = (anonymousStageTotals[stage] ?? 0) + 1;
+      }
+      continue;
+    }
     const list = grouped.get(observation.traceId) ?? [];
     list.push(observation);
     grouped.set(observation.traceId, list);
@@ -218,6 +230,7 @@ export function buildOutcomeFunnelReport(
     supportHandoffs: traces.filter((trace) => /support/i.test(trace.finalState ?? "")).length,
     noResultRecoveries,
     contractViolations,
+    anonymousStageTotals,
     scenarioResults: [...scenarioMap.values()].sort((left, right) => left.scenarioId.localeCompare(right.scenarioId)),
     traces,
   };

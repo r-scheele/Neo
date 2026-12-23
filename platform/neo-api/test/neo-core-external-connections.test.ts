@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
 import { createUser } from "../src/commerce/commerce";
@@ -539,7 +540,7 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     }
 
     const certification = readFileSync(new URL("../../../docs/PROVIDER_CERTIFICATION.md", import.meta.url), "utf8");
-    const table = certification.split("### Connection credential coverage\n")[1]?.split(/^## /m)[0] ?? "";
+    const table = certification.split("### Connection credential coverage\n")[1]?.split(/^#{2,3} /m)[0] ?? "";
     const documented = table.split("\n").filter((line) => line.trimStart().startsWith("|")).slice(2)
       .map((line) => line.split("|").slice(1, 3).map((cell) => cell.trim()));
     const scanned = Object.entries(outputs).map(([sink, paths]) =>
@@ -564,7 +565,18 @@ test("new external connection consumers require explicit leakage coverage", () =
       if (!file.isFile() || !/\.[cm]?[jt]sx?$/.test(file.name) || file.parentPath.split("/").includes("test")) continue;
       const path = join(file.parentPath, file.name);
       if (path.endsWith("/neo-core/external-connections.ts") || path.endsWith("/neo-core/data-classification.ts")) continue;
-      assert.equal(references.test(readFileSync(path, "utf8")), false, `Add credential leakage coverage for ${path}`);
+      const sourceText = readFileSync(path, "utf8");
+      const registry = fileURLToPath(new URL("platform/neo-api/src/neo-core/provider-registry.ts", root));
+      let uncovered = sourceText;
+      if (path === registry) {
+        // The registry integration test uses an encrypted legacy connection and scans this projection.
+        const joins = [...sourceText.matchAll(/`\s*SELECT ([^\n]+)\n\s+FROM neo_external_connections connection\b[^`]+`/g)];
+        assert.deepEqual(joins.map((match) => match[1]), ['definition.id AS "providerId", target.id AS "targetId"']);
+        assert.doesNotMatch(joins[0][0], /credential|token|ciphertext|webhook|secret|(?<!provider_|target_)key/i);
+        assert.match(joins[0][0], /WHERE connection\.workspace_id = \$1 AND connection\.id = \$2/);
+        uncovered = sourceText.replace(joins[0][0], "");
+      }
+      assert.equal(references.test(uncovered), false, `Add credential leakage coverage for ${path}`);
     }
   }
 });
