@@ -41,6 +41,7 @@ export type DomainToolRegistration<
   adapterVersion: VersionedContractId;
   registryVersion: VersionedContractId;
   tools: Record<TToolName, DomainToolDefinition<TToolName, TAuthorization, TConfirmation, TIdempotency>>;
+  aliases?: Readonly<Partial<Record<`${TDomain}.${string}`, TToolName>>>;
 };
 
 export type CompiledDomainToolStep<
@@ -73,8 +74,12 @@ export class PlatformContractError extends Error {
 const VERSIONED_CONTRACT_ID = /^[a-z0-9][a-z0-9._-]*-v[1-9][0-9]*$/;
 const DOMAIN_ID = /^[a-z0-9][a-z0-9._-]*$/;
 
+export function isVersionedContractId(value: string): value is VersionedContractId {
+  return VERSIONED_CONTRACT_ID.test(value);
+}
+
 function assertVersionedContractId(value: string, field: string): asserts value is VersionedContractId {
-  if (!VERSIONED_CONTRACT_ID.test(value)) {
+  if (!isVersionedContractId(value)) {
     throw new PlatformContractError(
       "invalid_contract_version",
       `${field} must be a stable versioned contract identifier ending in -v<number>.`,
@@ -99,6 +104,14 @@ export function defineDomainToolRegistration<
   assertVersionedContractId(registration.registryVersion, "registryVersion");
 
   const registeredTools = new Set(Object.keys(registration.tools));
+  const prefix = `${registration.domain}.`;
+  for (const [alias, target] of Object.entries(registration.aliases ?? {})) {
+    const name = alias.slice(prefix.length);
+    if (!alias.startsWith(prefix) || !DOMAIN_ID.test(name) || registeredTools.has(name)
+        || typeof target !== "string" || !registeredTools.has(target)) {
+      throw new PlatformContractError("unknown_tool", "Tool aliases must name a registered tool without shadowing a qualified name.");
+    }
+  }
   for (const [toolName, definition] of Object.entries(registration.tools) as Array<[
     TToolName,
     DomainToolDefinition<TToolName, TAuthorization, TConfirmation, TIdempotency>,
@@ -144,7 +157,7 @@ export function compileDomainToolPlan<
       );
     }
     const definition = registration.tools[tool];
-    if (!definition) {
+    if (!Object.hasOwn(registration.tools, tool) || !definition) {
       throw new PlatformContractError(
         "unknown_tool",
         `Tool ${tool} is not registered for domain ${registration.domain}.`,
@@ -170,18 +183,22 @@ export function qualifiedDomainToolName<TDomain extends string, TToolName extend
   registration: Pick<DomainToolRegistration<TDomain, TToolName, string, string, string>, "domain" | "tools">,
   tool: TToolName,
 ): `${TDomain}.${TToolName}` {
-  if (!registration.tools[tool]) throw new PlatformContractError("unknown_tool", `Tool ${tool} is not registered for domain ${registration.domain}.`);
+  if (!Object.hasOwn(registration.tools, tool)) throw new PlatformContractError("unknown_tool", `Tool ${tool} is not registered for domain ${registration.domain}.`);
   return `${registration.domain}.${tool}`;
 }
 
 export function resolveDomainToolAlias<TDomain extends string, TToolName extends string>(
-  registration: Pick<DomainToolRegistration<TDomain, TToolName, string, string, string>, "domain" | "tools">,
+  registration: Pick<DomainToolRegistration<TDomain, TToolName, string, string, string>, "domain" | "tools" | "aliases">,
   value: string,
   options: { allowLegacyUnqualified: boolean },
 ): TToolName {
   const prefix = `${registration.domain}.`;
-  const candidate = value.startsWith(prefix) ? value.slice(prefix.length) : options.allowLegacyUnqualified ? value : "";
-  if (!candidate || !registration.tools[candidate as TToolName]) {
+  const qualified = value.startsWith(prefix) ? value : options.allowLegacyUnqualified ? `${prefix}${value}` : "";
+  const alias = qualified as `${TDomain}.${string}`;
+  const candidate = registration.aliases && Object.hasOwn(registration.aliases, alias)
+    ? registration.aliases[alias]
+    : qualified.slice(prefix.length);
+  if (!candidate || !Object.hasOwn(registration.tools, candidate)) {
     throw new PlatformContractError("unknown_tool", `Tool alias ${value} is not registered for domain ${registration.domain}.`);
   }
   return candidate as TToolName;

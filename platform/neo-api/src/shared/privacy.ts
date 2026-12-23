@@ -5,6 +5,7 @@ import { hasTaskErasureStarted } from "../neo-core/task-privacy";
 import { getUser } from "../commerce/commerce";
 import type { AppDatabase } from "./db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "./identity";
+import { withHomesCapabilityDispatchGate } from "./platform/homes-capability-dispatch";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 import type { UploadStorage } from "./uploads";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
@@ -159,7 +160,7 @@ export async function reviewPrivacyRequest(
   const notes = input.notes.trim();
   if (!notes) throw new Error("Review notes are required.");
 
-  return await db.withAdvisoryLock(`privacy-request:${input.requestId}`, async () => await db.transaction(async (transaction) => {
+  const review = () => db.withAdvisoryLock(`privacy-request:${input.requestId}`, async () => await db.transaction(async (transaction) => {
     const before = await getPrivacyRequest(transaction, input.requestId);
     if (input.status === "rejected") {
       const assertRejectable = async (db: AppDatabase) => {
@@ -246,6 +247,13 @@ export async function reviewPrivacyRequest(
 
     return after;
   }));
+  if (input.status !== "completed" || input.executionEnabled === false) return review();
+  const participant = await db.queryOne<{ id: string; tenant_id: string }>(
+    `SELECT participant.id, participant.tenant_id FROM homes_participants participant
+     JOIN privacy_requests request ON request.user_id = participant.user_id
+     WHERE request.id = $1 AND participant.erased_at IS NULL`, [input.requestId],
+  );
+  return participant ? withHomesCapabilityDispatchGate(db, participant.tenant_id, [participant.id], review) : review();
 }
 
 function privacyRequestAuditSnapshot(request: PrivacyRequestRecord): Record<string, unknown> {
