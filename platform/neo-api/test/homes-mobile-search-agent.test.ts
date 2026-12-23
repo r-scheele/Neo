@@ -228,17 +228,21 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const criteriaCard = cardOf(captured.payload.screen, "search_criteria_card");
     assert.equal((criteriaCard?.data as { apartmentType?: string }).apartmentType, "2 bedroom");
     assert.equal((criteriaCard?.data as { areaLabel?: string }).areaLabel, "Gwarinpa");
-    assert.deepEqual(await db.queryOne(
-      "SELECT apartment_type, area_label, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units FROM homes_search_subscriptions WHERE id = $1", [searchId],
-    ), {
+    const budgetRow = () => db.queryOne(
+      "SELECT apartment_type, area_label, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [searchId],
+    );
+    const pending = {
       apartment_type: "2 bedroom", area_label: "Gwarinpa", max_rent_minor_units: null,
-      max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000,
-    });
+      max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000, notification_consent: false,
+    };
+    assert.deepEqual(await budgetRow(), pending);
 
-    const conditional = await call("POST", "/api/homes/search-agent/capture", {
-      text: "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise.",
-    });
-    assert.match(String(conditional.payload.clarification), /₦4m your rent limit/);
+    for (const text of ["If I get a raise, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.",
+      "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise."]) {
+      const conditional = await call("POST", "/api/homes/search-agent/capture", { text });
+      assert.deepEqual(await budgetRow(), pending, text);
+      assert.match(String(conditional.payload.clarification), /₦4m your rent limit/);
+    }
 
     const someoneElsesBudget = await call("POST", "/api/homes/search-agent/capture", {
       text: "I need 2 bedroom around Gwarinpa, my sister’s budget is ₦3m.",

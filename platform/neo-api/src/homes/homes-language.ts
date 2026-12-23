@@ -47,11 +47,9 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const directArea = body.match(/\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))/i);
   const proximity = body.match(/\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=\s*(?:[,.!?;]|\band\b|\bwithin\b|$))/i);
   const fallbackArea = directArea ? undefined : proximity;
-  const areaMatch = directArea ?? fallbackArea;
+  const areaMatch = directArea ?? fallbackArea ?? null;
   const area = areaMatch?.[1];
-  const searchTermsEnd = apartment
-    ? Math.max((apartment.index ?? 0) + apartment[0].length, areaMatch ? (areaMatch.index ?? 0) + areaMatch[0].length : 0)
-    : undefined;
+  const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, areaMatch) : undefined;
   const { budget, question, amounts } = readBudget(body, context, searchTermsEnd);
   if (area) {
     const start = body.indexOf(area, directArea?.index ?? fallbackArea!.index);
@@ -134,6 +132,19 @@ const ownHome = new RegExp(String.raw`\b(?:my|our|(?:i|we)\s+(?:have|rent)(?:\s+
 const wantedHome = new RegExp(String.raw`^.*\b(?:need|want|find|looking for|search(?:ing)? for|get me|show me|to rent)\b(?=.*${dwelling.source})`, "i");
 const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:and|but|so|because|since|while|though|if|plus|then|where|with(?!\s*$))\b/i;
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
+
+const directSearchLead = /^\s*(?:please\s+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?$/i;
+
+function directSearchTermsEnd(body: string, apartment: RegExpMatchArray | null, area: RegExpMatchArray | null): number | undefined {
+  if (!apartment || !directSearchLead.test(body.slice(0, apartment.index))) return undefined;
+  const apartmentEnd = (apartment.index ?? 0) + apartment[0].length;
+  if (!area) return apartmentEnd;
+  const areaStart = area.index ?? 0;
+  // Keep the location adjacent to the request, without treating a following clause as part of the place.
+  if (areaStart < apartmentEnd || !/^[\s,]*$/.test(body.slice(apartmentEnd, areaStart))
+    || clauseBreak.test(area[1]!) || /\b(?:i|we|you|he|she|they|it)\s+\w/i.test(area[1]!)) return undefined;
+  return areaStart + area[0].length;
+}
 
 function hasOwnLabel(text: string, allowLocation = false): boolean {
   let rest = text;
@@ -226,8 +237,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     // A fresh description with its own budget can replace the pending amount without confirming its meaning.
     const [candidate, other] = amounts;
     if (minorUnits && !other && candidate?.lead && searchTermsEnd !== undefined && candidate.start >= searchTermsEnd
-      && /^[\s,;]*(?:(?:my|our|the)\s+)?$/i.test(body.slice(searchTermsEnd, candidate.start))
-      && isHomesDemandIntent(body.slice(0, searchTermsEnd))) {
+      && /^[\s,;]*(?:(?:my|our|the)\s+)?$/i.test(body.slice(searchTermsEnd, candidate.start))) {
       const { start, at, end } = candidate;
       const fresh = readBudgetAnswer(body.slice(start), [{ ...candidate, start: 0, at: at - start, end: end - start }]);
       if (fresh?.value && !fresh.period && !fresh.total) return meaning(fresh.value);
