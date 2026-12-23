@@ -133,7 +133,7 @@ const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:a
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
 
 type LocationSpan = { label: string; start: number; end: number };
-const locationCondition = /(?:\s*,\s*|\s+)(?=(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending\s+approval|after\s+(?:approval|(?:[a-z][a-z'-]*\s+)*approved))\b)/i;
+const locationCondition = /(?:\s*,\s*|\s+)(?=(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?:\s+[a-z][a-z'-]*){0,3}\s+approval|after\s+(?:approval|(?:[a-z][a-z'-]*\s+)*approved))\b)/i;
 
 function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined {
   if (!match) return undefined;
