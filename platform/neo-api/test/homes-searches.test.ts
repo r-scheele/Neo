@@ -223,7 +223,9 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
     const budgetRow = () => db.queryOne("SELECT area_label, max_rent_minor_units, max_rent_period, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions");
     for (const body of ["If I get a raise, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.",
       "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise.",
-      "I need a two-bedroom flat in Gwarinpa once approved, nothing pass ₦3m."]) {
+      "I need a two-bedroom flat in Gwarinpa once approved, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa pending approval, nothing pass ₦3m.",
+      "I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m."]) {
       const conditional = await turn(body);
       assert.deepEqual(await budgetRow(), { area_label: "Gwarinpa", max_rent_minor_units: null, max_rent_period: null, max_upfront_minor_units: null,
         unresolved_budget_minor_units: 400_000_000, notification_consent: false }, body);

@@ -133,17 +133,19 @@ const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:a
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
 
 type LocationSpan = { label: string; start: number; end: number };
+const locationCondition = /(?:\s*,\s*|\s+)(?=(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending\s+approval|after\s+(?:approval|(?:[a-z][a-z'-]*\s+)*approved))\b)/i;
 
 function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined {
   if (!match) return undefined;
   const raw = match[1]!;
   // Keep the condition in the original reply so the budget reader still sees it.
-  const label = raw.split(/(?:\s*,\s*|\s+)(?=(?:if|unless|once|assuming|provided|as long as|subject to|depending on)\b)/i, 1)[0]!.trimEnd();
+  const condition = raw.search(locationCondition);
+  const label = (condition === -1 ? raw : raw.slice(0, condition)).trimEnd();
   const start = match.index ?? 0;
   return label ? { label, start, end: start + match[0].length - (raw.length - label.length) } : undefined;
 }
 
-const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:furnished\s+)?$/i;
+const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:(?:un)?furnished\s+)?$/i;
 
 function directSearchTermsEnd(body: string, apartment: RegExpMatchArray | null, area: LocationSpan | undefined): number | undefined {
   if (!apartment || !directSearchLead.test(body.slice(0, apartment.index))) return undefined;
