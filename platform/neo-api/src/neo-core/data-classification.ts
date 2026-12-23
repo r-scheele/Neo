@@ -90,6 +90,46 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_tasks", category: "workspace_metadata",
+    privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
+    nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],
+    retention: { kind: "while_active", note: "Keep the task and its terminal outcome for owner history until erasure or workspace deletion." },
+    deletion: { method: "participant_erase", note: "Stop personal tasks at erasure. Remove the graph and owned data unless the task inventory is under an active hold." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_dependencies", category: "workspace_metadata",
+    privacySensitiveFields: ["owner_key", "parent_id", "task_id", "prerequisite_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep with the owning task graph." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_events", category: "audit",
+    privacySensitiveFields: ["task_id", "owner_key", "actor_id", "event_key", "request_fingerprint", "evidence_ref"],
+    nonSensitiveFields: ["state_version", "execution_epoch", "definition_version", "operation", "reason_code", "from_state", "to_state", "actor_kind", "occurred_at", "recorded_at", "deadline_at", "min_successful_children", "evidence_kind"],
+    retention: { kind: "while_active", note: "Keep with the owning task. History contains no task text or provider payload." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_evidence", category: "audit",
+    privacySensitiveFields: ["task_id", "id", "effect_id", "unknown_fact_id", "ancestor_epochs"],
+    nonSensitiveFields: ["kind", "execution_epoch", "occurred_at", "received_at", "provider_occurred_at", "wait_version", "consumed_version"],
+    retention: { kind: "while_active", note: "Keep verified fact references with their task." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_erased_participants", category: "identity",
+    privacySensitiveFields: ["participant_id", "privacy_request_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep the execution revocation while the canonical identity row remains." },
+    deletion: { method: "revoke_and_expire", note: "Keep only the opaque ID during erasure and remove it if that identity is physically deleted." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_worker_checkpoints", category: "audit",
     privacySensitiveFields: [],
     nonSensitiveFields: ["instance_id", "role", "checked_at", "stopped_at", "dropped"],

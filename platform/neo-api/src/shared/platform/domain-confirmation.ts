@@ -4,7 +4,7 @@ import type { AppDatabase } from "../db";
 import type { VersionedContractId } from "./domain-tools";
 
 export const DOMAIN_CONFIRMATION_REGISTRATION_VERSION = "neo-domain-confirmation-registration-v1" as const;
-export type PlatformConfirmationStatus = "awaiting_confirmation" | "executing" | "completed" | "cancelled" | "expired" | "invalidated";
+export type PlatformConfirmationStatus = "awaiting_confirmation" | "executing" | "completed" | "cancelled" | "rejected" | "expired" | "invalidated";
 
 export type DomainConfirmationCodec<TPayload> = {
   payloadSchemaVersion: VersionedContractId;
@@ -123,7 +123,7 @@ export async function claimDomainConfirmation<TDomain extends string, TAction ex
   }
   const confirmationDigest = digest([input.confirmationEventId, current.payloadDigest, current.idempotencyKey].join("\n"));
   const changed = await db.execute(
-    `UPDATE platform_pending_confirmations SET status = 'executing', confirmation_event_id = $1, confirmation_digest = $2, updated_at = $3
+    `UPDATE platform_pending_confirmations SET status = 'executing', confirmation_event_id = $1, confirmation_digest = $2, claimed_at = $3::text::timestamptz, updated_at = $3
      WHERE id = $4 AND tenant_id = $5 AND domain = $6 AND status = 'awaiting_confirmation'`,
     [input.confirmationEventId, confirmationDigest, now, current.id, input.tenantId, registration.domain],
   );
