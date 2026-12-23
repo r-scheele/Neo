@@ -38,6 +38,9 @@ import { mockPaymentProvider } from "../src/shared/payments";
 import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 
+import { capabilityReference, defineProviderCapability } from "../src/shared/platform/domain-capability-contract";
+import { bindProviderCapability } from "../src/shared/platform/domain-capability-provider";
+
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
 
@@ -864,6 +867,98 @@ test("introduction dispatch and erasure take their locks in one order and never 
     assert.equal(await erasure, "committed");
     assert.ok((await db.queryOne<{ erased_at: string | null }>("SELECT erased_at FROM homes_participants WHERE id = $1", [pair.lister]))?.erased_at);
   } finally { await worker.close(); await db.close(); }
+});
+
+test("a Homes capability and a real introduction use the same participant lock order", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const now = "2026-08-03T14:07:00.000Z";
+    await db.execute(
+      `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at)
+       VALUES ('synthetic-z', 'neo-homes', '+2348000000081', 'whatsapp', $1, $1),
+              ('synthetic-a', 'neo-homes', '+2348000000082', 'whatsapp', $1, $1)`, [now],
+    );
+    const pair = await introducePair(db);
+    const [actorId, subjectId] = [pair.seeker, pair.lister].sort();
+    const locked: string[] = [];
+    let observe = false;
+    let introducedLockRequested!: () => void;
+    const introductionWaiting = new Promise<void>((done) => { introducedLockRequested = done; });
+    let notifyFirst!: () => void;
+    let releaseFirst!: () => void;
+    const firstLocked = new Promise<void>((done) => { notifyFirst = done; });
+    const admitted = new Promise<void>((done) => { releaseFirst = done; });
+    const watched = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return <T>(action: (tx: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }) =>
+          target.transaction(() => action(watched as AppDatabase), options);
+        if (key === "query") return async (sql: string, params?: unknown[]) => {
+          if (/\bFROM\s+homes_participants\b/i.test(sql) && /\bORDER\s+BY\s+id(?:\s+LIMIT\s+2)?\s+FOR\s+SHARE\b/i.test(sql)) {
+            introducedLockRequested();
+          }
+          return target.query(sql, params);
+        };
+        if (key === "queryOne") return async (sql: string, params?: unknown[]) => {
+          const row = await target.queryOne(sql, params);
+          if (observe && sql.includes("AND canonical_phone = $3 FOR UPDATE")) {
+            locked.push(String(params?.[1]));
+            if (locked.length === 1) {
+              notifyFirst();
+              await admitted;
+            }
+          }
+          return row;
+        };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const contract = defineProviderCapability({
+      id: "homes.synthetic_introduction", ownerDomain: "homes", version: "intro-v1", effect: "consequential",
+      policyVersion: "intro-policy-v1", resultSchemaVersion: "intro-result-v1", permissions: ["homes.synthetic"],
+      input: capabilityReference, output: capabilityReference,
+    });
+    let dispatches = 0;
+    const capability = bindProviderCapability(watched, contract, {
+      contract, owner: "homes", targetId: "synthetic-intro", providerState: "test", adapterVersion: "intro-v1",
+      connectionGeneration: 1, dispatchTimeoutMs: 45_000,
+      invoke: async () => { dispatches++; return { status: "dispatched", reference: "synthetic-capability-reference" }; },
+    }, async () => "allowed", { clock: () => new Date(now) });
+    const request = {
+      tenantId: "neo-homes", actorId: `participant:${actorId}`, subjectId, sessionId: "session",
+      purpose: "synthetic-introduction-lock-check", revision: "1", idempotencyKey: "intro-lock", input: "test",
+    };
+    const reviewed = await capability.review(request, { summary: "Synthetic capability", expiresAt: "2026-08-03T14:10:00.000Z" });
+    assert.equal(reviewed.status, "review");
+    const queued = await capability.execute(request, { approval: { ...reviewed, eventId: "approval" } });
+    assert.equal(queued.status, "queued");
+    const introductionId = pair.ids[0]!;
+    await db.execute("UPDATE outbox_commands SET next_attempt_at = '2099-01-01T00:00:00.000Z' WHERE id NOT IN ($1,$2)",
+      [introductionId, queued.commandId]);
+    await db.execute("UPDATE outbox_commands SET next_attempt_at = $1, priority = 0 WHERE id = $2", [now, queued.commandId]);
+    await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [now, introductionId]);
+    const provider = heldProvider();
+    provider.release();
+    observe = true;
+    const action = runDurableWorkerOnce(db, { inbox: () => undefined, outbox: capability.dispatch }, { now, workerId: "capability" });
+    let introduction: ReturnType<typeof runDurableWorkerOnce> | undefined;
+    try {
+      await Promise.race([firstLocked, action.then(() => assert.fail("Capability did not take its first participant lock"))]);
+      introduction = runDurableWorkerOnce(db, {
+        inbox: () => undefined, outbox: (command) => deliverHomesDomainNotification(watched, command as OutboxCommand<HomesDomainNotificationCommandPayload>, provider.provider),
+      }, { now, workerId: "introduction" });
+      await Promise.race([introductionWaiting, introduction.then(() => assert.fail("Introduction did not request its participant locks"))]);
+    } finally {
+      releaseFirst();
+      await Promise.all([action, introduction]);
+    }
+    assert.deepEqual(locked, [actorId, subjectId]);
+    assert.equal((await action).outbox?.providerReference, "synthetic-capability-reference");
+    assert.equal((await introduction)?.outbox?.status, "completed");
+    assert.equal(dispatches, 1);
+    assert.equal(provider.sent.length, 1);
+  } finally { await db.close(); }
 });
 
 test("an erasure that commits between a send and its settlement never crashes the worker", async (context) => {

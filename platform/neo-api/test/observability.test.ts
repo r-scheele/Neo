@@ -382,7 +382,15 @@ test("split workers write independent checkpoints and only operations can read q
     const web = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "web" } });
     const first = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "worker" } });
     let secondEnabled = true;
-    const second = createAppServer({ db, env: { ...testEnv, PROCESS_ROLE: "worker" }, workerEnabled: () => secondEnabled });
+    let secondRunning = false;
+    let onSecondIdle: (() => void) | undefined;
+    const second = createAppServer({
+      db, env: { ...testEnv, PROCESS_ROLE: "worker" }, workerEnabled: () => secondEnabled,
+      onWorkerStateChange(running) {
+        secondRunning = running;
+        if (!running) onSecondIdle?.();
+      },
+    });
     let firstClosed = false;
     try {
       const [origin] = await Promise.all([listen(web), listen(first), listen(second)]);
@@ -399,6 +407,8 @@ test("split workers write independent checkpoints and only operations can read q
       // A killed process has the same old checkpoint but no clean shutdown marker.
       await db.execute("UPDATE neo_worker_checkpoints SET stopped_at = NULL, checked_at = NOW() - INTERVAL '60 seconds' WHERE stopped_at IS NOT NULL");
       secondEnabled = false;
+      // An in-flight pass can still reclaim the expired lease.
+      if (secondRunning) await new Promise<void>((resolve) => { onSecondIdle = resolve; });
       const past = new Date(Date.now() - 120_000).toISOString();
       const now = new Date().toISOString();
       await enqueueOutboxCommand(db, {

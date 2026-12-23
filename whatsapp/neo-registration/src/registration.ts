@@ -3,7 +3,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import { NeoApplicationLifecycleError } from "../../../platform/neo-api/src/neo-core/application-lifecycle";
 import { createPublicNeoFormDraft, NeoFormDraftError, readNeoPublicRegistrationStatus } from "../../../platform/neo-api/src/neo-core/form-drafts";
 import { NeoProgrammeRuntimeError } from "../../../platform/neo-api/src/neo-core/programme-runtime";
-import { NeoPublicAccessError, readNeoWhatsAppRegistrationAccess } from "../../../platform/neo-api/src/neo-core/public-access";
+import { NeoPublicAccessError, readNeoWhatsAppCorrectionAccess, readNeoWhatsAppRegistrationAccess } from "../../../platform/neo-api/src/neo-core/public-access";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { AmbiguousProviderError, completeOutboxCommand, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, ProviderResponseError, TemporaryRegistrationRejection, resolveOutboxReconciliation, TransientProviderError, type InboxEvent, type OutboxCommand } from "../../../platform/neo-api/src/shared/durable-queue";
 import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
@@ -146,7 +146,7 @@ function handoffProof(secret: string, scope: Scope, commandId: string) {
   return digest(secret, "registration-web-handoff-v1", scope.workspaceId, scope.instanceId, scope.submissionId, commandId);
 }
 
-export async function exchangeNeoWhatsAppRegistration(db: AppDatabase, scope: Scope, code: string, secret: string) {
+export async function exchangeNeoWhatsAppRegistration(db: AppDatabase, scope: Scope, code: string, secret: string, issueCorrection = true) {
   const parsed = CODE.exec(code);
   if (!parsed) return undefined;
   const id = parsed[1]!;
@@ -161,10 +161,28 @@ export async function exchangeNeoWhatsAppRegistration(db: AppDatabase, scope: Sc
     || Date.now() >= Date.parse(command.createdAt) + LINK_MS) return undefined;
   const source = await findSource(db, command.payload.sourceId);
   if (!source || source.event.tenantId !== scope.workspaceId || source.event.provider !== command.provider) return undefined;
-  const access = await readNeoWhatsAppRegistrationAccess(db, { ...scope, secret, operationKey: participantKey(secret, source.event, source.route) });
-  if (!access) return undefined;
   const statusOnly = command.payload.statusOnly === true;
-  return { ...access, statusOnly, formToken: statusOnly ? null : access.formToken };
+  const credentials = { ...scope, secret, operationKey: participantKey(secret, source.event, source.route) };
+  const access = await readChatRegistrationAccess(db, credentials);
+  if (access && (statusOnly || access.formToken)) return { ...access, statusOnly, formToken: statusOnly ? null : access.formToken };
+  if (!statusOnly) {
+    const correction = await readNeoWhatsAppCorrectionAccess(db, {
+      ...credentials, handoff: { commandId: id, expiresAt: new Date(Date.parse(command.createdAt) + LINK_MS).toISOString(), issue: issueCorrection },
+    });
+    if (correction?.statusToken) return { ...correction, statusToken: correction.statusToken, statusOnly };
+  }
+  return access ? { ...access, statusOnly } : undefined;
+}
+
+async function readChatRegistrationAccess(db: AppDatabase, input: Parameters<typeof readNeoWhatsAppRegistrationAccess>[1]) {
+  try {
+    return await readNeoWhatsAppRegistrationAccess(db, input);
+  } catch (error) {
+    if (!(error instanceof NeoPublicAccessError && error.code === "invalid_token")) throw error;
+    const correction = await readNeoWhatsAppCorrectionAccess(db, input);
+    if (!correction) throw error;
+    return undefined;
+  }
 }
 
 export function createNeoRegistrationQueue(input: {
@@ -247,15 +265,18 @@ export function createNeoRegistrationQueue(input: {
         const operationKey = participantKey(input.secret, event, route);
         try {
           return await db.transaction(async (tx) => {
-            const existing = await readNeoWhatsAppRegistrationAccess(tx, { ...scope, operationKey, secret: input.secret });
-            const registration = existing ?? (match[1]?.toLowerCase() === "register"
+            const credentials = { ...scope, operationKey, secret: input.secret };
+            const statusOnly = match[1]?.toLowerCase() === "status";
+            const existing = await readChatRegistrationAccess(tx, credentials);
+            const correction = !statusOnly && !existing?.formToken ? await readNeoWhatsAppCorrectionAccess(tx, credentials) : undefined;
+            const registration = correction ?? existing ?? (match[1]?.toLowerCase() === "register"
               ? await createPublicNeoFormDraft(tx, { ...scope, pageKey: programme.pageKey, formKey: programme.formKey,
                 token: programme.programmeToken, operationKey, secret: input.secret, whatsappOriginEventId: event.id })
               : undefined);
             if (!registration) return await reply({ kind: "unavailable", sourceId: event.id }, tx);
-            await readNeoPublicRegistrationStatus(tx, { ...scope, submissionId: registration.submissionId, token: registration.statusToken });
+            if (registration.statusToken) await readNeoPublicRegistrationStatus(tx, { ...scope, submissionId: registration.submissionId, token: registration.statusToken });
             return await reply({ kind: "link", sourceId: event.id, instanceId: scope.instanceId, submissionId: registration.submissionId,
-              statusOnly: match[1]?.toLowerCase() === "status" }, tx);
+              statusOnly }, tx);
           });
         } catch (error) {
           if (!unavailableError(error)) throw error;
@@ -301,7 +322,7 @@ export function createNeoRegistrationQueue(input: {
           const scope = { workspaceId: command.tenantId, instanceId, submissionId };
           code = `${command.id}.${handoffProof(input.secret, scope, command.id)}`;
           try {
-            if (!await exchangeNeoWhatsAppRegistration(db, scope, code, input.secret)) return skipped;
+            if (!await exchangeNeoWhatsAppRegistration(db, scope, code, input.secret, false)) return skipped;
             const url = new URL(`/register/${scope.workspaceId}/${instanceId}/draft/${submissionId}/whatsapp`, origin);
             url.searchParams.set("handoff", code);
             const instruction = command.payload.statusOnly ? "Check your registration status." : "Open your registration to continue or check its status.";

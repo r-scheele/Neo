@@ -1,10 +1,11 @@
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
+import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, stopPersonalNeoTasks } from "../neo-core/task-privacy";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { isCanonicalHomesPhone } from "./identity";
+import { canonicalParticipantPhoneKeyOf, isCanonicalHomesPhone, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
@@ -245,11 +246,19 @@ const conversationHandler = defineHandler({
             OR position($2 in COALESCE(response_json, '')) > 0) AS count`,
       [subject.userId, subject.phoneNumber],
     );
-    return Number(row?.count ?? 0) > 0
+    const inventory: PrivacyInventoryItem[] = Number(row?.count ?? 0) > 0
       ? [{ operation: "anonymise", subjectReference: `user:${subject.userId}` }]
       : [];
+    if (await hasPersonalNeoTasks(db, subject.userId)) {
+      inventory.push({ operation: "delete", subjectReference: neoTaskPrivacyReference(subject.userId) });
+    }
+    return inventory;
   },
-  async execute(db, { subject }) {
+  async execute(db, { subject, task }) {
+    if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
+      await erasePersonalNeoTasks(db, subject.userId);
+      return;
+    }
     await db.execute(
       `DELETE FROM whatsapp_webhook_events
        WHERE message_event_id IN (
@@ -283,7 +292,10 @@ const conversationHandler = defineHandler({
     );
     await db.execute("DELETE FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [subject.userId, subject.phoneNumber]);
   },
-  async postcondition(db, { subject }) {
+  async postcondition(db, { subject, task }) {
+    if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
+      return outcomeForCount(Number(await hasPersonalNeoTasks(db, subject.userId)));
+    }
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
@@ -731,6 +743,18 @@ export const privacyFulfilmentRegistry: readonly PrivacyDomainHandler[] = [
 ];
 
 export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
+  if (!input.executionEnabled) return await fulfilPrivacyRequest(db, input);
+  const { userId, requestId, phoneNumber } = input.subject;
+  const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
+    await stopPersonalNeoTasks(transaction, userId, requestId, input.now, canonicalPhone);
+    return await fulfilPrivacyRequest(transaction, input);
+  };
+  return canonicalParticipantPhoneKeyOf(phoneNumber)
+    ? await withCanonicalParticipantLock(db, phoneNumber, run)
+    : await db.transaction(run);
+}
+
+async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
   const lifecycle = createPlatformLifecycleRecorder(db, {
     traceId: `privacy:${input.subject.requestId}`,
     tenantId: "neo",
@@ -971,7 +995,7 @@ export async function applyPrivacyLegalHold(
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     createdAt: now,
   };
-  await db.transaction(async (transaction) => {
+  const persistHold = () => db.transaction(async (transaction) => {
     await transaction.execute(
       `INSERT INTO privacy_legal_holds (
         id, privacy_request_id, category, policy_version, legal_basis, scope_reference, status,
@@ -997,6 +1021,18 @@ export async function applyPrivacyLegalHold(
       after: hold,
     });
   });
+  if (hold.category === "conversation_records" && hold.scopeReference.startsWith("neo-tasks:")) {
+    await db.withAdvisoryLock(`privacy-request:${hold.requestId}`, async () => {
+      const request = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM privacy_requests WHERE id = $1", [hold.requestId]);
+      if (request && canonicalParticipantPhoneKeyOf(request.phone_number)) {
+        await withCanonicalParticipantLock(db, request.phone_number, persistHold);
+      } else {
+        await persistHold();
+      }
+    });
+  } else {
+    await persistHold();
+  }
   return hold;
 }
 
