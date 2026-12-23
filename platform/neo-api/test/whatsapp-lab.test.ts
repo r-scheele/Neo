@@ -273,7 +273,7 @@ test("WhatsApp Lab scenario, reset, evidence filters, and faults operate through
     { failure: "queue_retry", status: "armed" },
     { failure: "queue_retry", status: "consumed" },
   ]);
-  assert.equal(afterFailure.lifecycle.some((event) => event.code === "queue.retry_scheduled"), true);
+  assert.equal(afterFailure.queues.outbox.retry, 1);
 
   const reset = await post("/api/reset", {});
   assert.equal(reset.response.status, 200, JSON.stringify(reset.payload));

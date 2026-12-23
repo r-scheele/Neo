@@ -11,6 +11,7 @@ import { ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlement
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder } from "../commerce/orders";
+import { withProviderFailureDisposition } from "./observability";
 import { executeOperationalEffect } from "./operations/convergence-scanner";
 import { getPayment } from "./payments";
 import { PayoutTransferRejectedError, type PayoutProvider } from "./payout-provider";
@@ -195,6 +196,7 @@ async function deliverPayoutTransferCommandLocked(
     recipientId: command.payload.recipientId,
   });
   let providerResult: { providerReference: string; status: "pending" | "succeeded" };
+  const failureDisposition = (error: unknown) => payoutFailureDisposition(command, error);
   try {
     providerResult = await executeOperationalEffect(db, {
       effectType: "payout_transfer",
@@ -203,7 +205,7 @@ async function deliverPayoutTransferCommandLocked(
         { scopeType: "currency", scopeId: command.payload.currency },
         { scopeType: "owner_currency", scopeId: `${command.payload.ownerType}:${command.payload.ownerId}:${command.payload.currency}` },
       ],
-    }, async () => await input.provider.createTransfer({
+    }, () => withProviderFailureDisposition(failureDisposition, () => input.provider.createTransfer({
         amount: command.payload.amount,
         currency: command.payload.currency,
         idempotencyKey: command.idempotencyKey,
@@ -211,13 +213,13 @@ async function deliverPayoutTransferCommandLocked(
         ownerType: command.payload.ownerType,
         recipientReference,
         traceId: command.traceId,
-      }));
+    })));
   } catch (error) {
     if (error instanceof AmbiguousProviderError) {
       await markPayoutTransferReconciling(db, attempt.id, error.message, error.providerReference);
       throw error;
     }
-    if (error instanceof PayoutTransferRejectedError || command.attempts >= command.maxAttempts || !isTransientProviderFailure(error)) {
+    if (failureDisposition(error) === "final_failure") {
       await failPayoutTransferAttempt(db, attempt.id, error instanceof Error ? error.message : String(error));
     }
     throw error;
@@ -452,4 +454,10 @@ function formatMinorUnits(amount: number, currency: Currency): string {
 
 function isTransientProviderFailure(error: unknown): boolean {
   return /timeout|timed out|temporar|rate limit|429|502|503|504|ECONNRESET|ENOTFOUND|network/i.test(error instanceof Error ? error.message : String(error));
+}
+
+function payoutFailureDisposition(command: OutboxCommand<PayoutTransferCommandPayload>, error: unknown) {
+  if (error instanceof AmbiguousProviderError) return "unknown";
+  return error instanceof PayoutTransferRejectedError || command.attempts >= command.maxAttempts || !isTransientProviderFailure(error)
+    ? "final_failure" : "retryable_failure";
 }

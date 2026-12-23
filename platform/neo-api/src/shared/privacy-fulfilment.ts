@@ -271,7 +271,7 @@ const conversationHandler = defineHandler({
     await db.execute(
       `UPDATE outbox_commands
        SET canonical_payload_json = '{}', response_json = CASE WHEN response_json IS NULL THEN NULL ELSE '{}' END,
-           error_message = NULL,
+           error_message = NULL, trace_id = '[erased]',
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
@@ -282,7 +282,7 @@ const conversationHandler = defineHandler({
     await db.execute(
       `UPDATE inbox_events
        SET conversation_key = 'deleted:' || $1 || ':' || receipt_order,
-           payload_json = '{}',
+           trace_id = '[erased]', payload_json = '{}',
            payload_hash = '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
            result_json = CASE WHEN result_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL

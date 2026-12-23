@@ -527,7 +527,7 @@ async function revokeHomesAccess(
   counts.outboxCommands = await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
-       aggregate_id = 'erased:' || id, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
+       aggregate_id = 'erased:' || id, trace_id = '[erased]',
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
@@ -554,11 +554,11 @@ async function revokeHomesAccess(
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
   counts.inboxEvents = await count(
     `UPDATE inbox_events SET privacy_erased_at = $1, conversation_key = 'erased:' || id, payload_json = '{}', result_json = NULL,
-       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
+       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = '[erased]',
        status = CASE WHEN status IN ('completed', 'dead_letter') THEN status ELSE 'dead_letter' END,
        error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,
-    [now, tenantId, keys, pattern],
+    [now, tenantId, keys],
   );
   // Reviewed WhatsApp, app and staff actions keep their outcome, not the person. One the
   // participant acted in, or whose actor or session names the number, loses actor, session,
