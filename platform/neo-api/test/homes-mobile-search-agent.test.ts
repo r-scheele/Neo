@@ -314,6 +314,13 @@ test("Homes capture keeps clear search wording and leaves a location-qualified b
       ["I need a studio in Gwarinpa pending mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
       ["I need a studio in Gwarinpa pending my bank's final loan approval, nothing pass ₦3m", "studio", 400_000_000],
       ["I need a studio in Gwarinpa pending my bank’s final mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my mortgage being approved, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending final loan sign-off, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending final, written loan approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending a viewing but I already have bank approval. Nothing pass ₦3m", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa pending a viewing\nMy bank already gave approval.\nNothing pass ₦3m", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. My loan already has approval.", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m\nOnly if my mortgage goes through.", "studio", 400_000_000],
       ["I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m.", "studio", 400_000_000],
     ] as const).entries()) {
       const session = await sessionFor(db, `+23480000004${50 + index}`);

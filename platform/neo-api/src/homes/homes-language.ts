@@ -133,9 +133,10 @@ const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:a
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
 
 // Stop the location before the condition without consuming it from the budget reply.
-const locationCondition = String.raw`(?:\s*,\s*|\s+)(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending\s+(?:[a-z][a-z'’-]*\s+)*(?:pre[ -]?)?approval|after\s+(?:approval|(?:[a-z][a-z'’-]*\s+)*approved))\b`;
-const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
-const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;]|\band\b|\bwithin\b|$))`, "i");
+const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?=[ \t]+[a-z])|after[ \t]+(?:approval|(?:(?!(?:and|but)\b)[a-z][a-z'’-]*[ \t]+)*approved))\b`;
+const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;\r\n]|\band\b|\bwithin\b|$))`, "i");
 
 type LocationSpan = { label: string; start: number; end: number };
 
@@ -173,6 +174,10 @@ const budgetCommitment = /^(?:(?:please|abeg)\s+)?(?:(?:make|keep|put) (?:it|e|a
 const budgetCeiling = /\b(?:under|below|up to|at most|max(?:imum)?|(?:make (?:it|e|am) )?no pass|nothing pass|(?:not|no|nothing) (?:more than|above|over)|not exceeding)$/i;
 const budgetLabel = /^(?:(?:my|our|the) )?(?:budget|limit|max(?:imum)?)$/i;
 const earlierBudget = /^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i;
+const budgetSentenceBreak = /[;!?\r\n]|\.(?=\s|$)/;
+const budgetLeadGap = /^[\s,;]*(?:(?:my|our|the)\s+)?$/i;
+const continuedCondition = new RegExp(String.raw`^\s*(?:(?:and|but)\s+)?(?:only\s+)?${conditionLead}`, "i");
+const amountExplanation = /^\W*(?:(?:and|but|because)\s+)?(?:(?:that|this|it|which)(?:['’]?s| is| was)|where (?:i|we))\b([^,.;!?\n]*)/i;
 
 function stripBudgetPeriod(text: string): string {
   const span = localPeriod(text);
@@ -249,11 +254,17 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     }
     // A fresh description with its own budget can replace the pending amount without confirming its meaning.
     const [candidate, other] = amounts;
-    if (minorUnits && !other && candidate?.lead && searchTermsEnd !== undefined && candidate.start >= searchTermsEnd
-      && /^[\s,;]*(?:(?:my|our|the)\s+)?$/i.test(body.slice(searchTermsEnd, candidate.start))) {
+    if (minorUnits && !other && candidate?.lead && searchTermsEnd !== undefined && candidate.start >= searchTermsEnd) {
       const { start, at, end } = candidate;
-      const fresh = readBudgetAnswer(body.slice(start), [{ ...candidate, start: 0, at: at - start, end: end - start }]);
-      if (fresh?.value && !fresh.period && !fresh.total) return meaning(fresh.value);
+      const before = body.slice(searchTermsEnd, start);
+      const [suffix, ...later] = body.slice(end).split(budgetSentenceBreak);
+      const standaloneCap = candidate.qualifier === "cap" && budgetLeadGap.test(before.split(budgetSentenceBreak).at(-1)!)
+        && !later.some(sentence => continuedCondition.test(sentence) || amountExplanation.test(sentence));
+      if (standaloneCap || budgetLeadGap.test(before)) {
+        const text = standaloneCap ? body.slice(start, end) + suffix : body.slice(start);
+        const fresh = readBudgetAnswer(text, [{ ...candidate, start: 0, at: at - start, end: end - start }]);
+        if (fresh?.value && !fresh.period && !fresh.total) return meaning(fresh.value);
+      }
     }
     if (minorUnits) return unconfirmedPeriod
       ? confirm(minorUnits, unconfirmedPeriod, amounts.length
@@ -272,7 +283,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     const alone = /^\W*(?:(?:annual|monthly|yearly)\s+)?(?:rent(?:\s+of)?)?\W*$/i.test(left);
     const bare = left.replace(/\b(?:for|at)\s*$/i, "");
     // The amount belongs to something else when the clause before or after it says so: "My salary, 300k monthly" or "500k yearly, that is my salary".
-    const explained = /^\W*(?:(?:and|but|because)\s+)?(?:(?:that|this|it|which)(?:['’]?s| is| was)|where (?:i|we))\b([^,.;!?\n]*)/i.exec(following.slice(right.length))?.[1];
+    const explained = amountExplanation.exec(following.slice(right.length))?.[1];
     const introduced = !governed && alone && !!prior && !wantedHome.test(prior) && hasOwnLabel(prior.replace(dwelling, "|"), dwelling.test(prior));
     const refused = (amount.qualifier === "exact" && negation.test(left)) || /\b(?:not|never|\w+n['’]?t)\s+(?:be\s+)?(?:my|our|the)\s+(?:budget|limit|max)/i.test(right);
     const amountTail = right.split(requirementBreak)[0]!;
