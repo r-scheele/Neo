@@ -49,7 +49,7 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const area = locationSpan(directArea ?? proximity);
   const proximityReference = directArea ? locationSpan(proximity)?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
-  const { budget, question, amounts } = readBudget(body, context, searchTermsEnd);
+  const { budget, question, amounts } = readBudget(body, context, searchTermsEnd, now);
   if (area) {
     const start = area.end - area.label.length;
     const amount = amounts.find(({ at }) => at > start && at < area.end);
@@ -176,8 +176,24 @@ const budgetLabel = /^(?:(?:my|our|the) )?(?:budget|limit|max(?:imum)?)$/i;
 const earlierBudget = /^(?:(?:my|our|the) (?:earlier|previous) (?:figure|amount)|that|it) is\s+/i;
 const budgetSentenceBreak = /[;!?\r\n]|\.(?=\s|$)/;
 const budgetLeadGap = /^[\s,;]*(?:(?:my|our|the)\s+)?$/i;
-const continuedCondition = new RegExp(String.raw`^\s*(?:(?:and|but)\s+)?(?:only\s+)?${conditionLead}`, "i");
+const completedApproval = /^(?:(?:i|we) (?:already )?have (?:bank|loan|mortgage) approval|(?:my|our|the) bank (?:already )?(?:gave approval|approved (?:my|our|the) (?:loan|mortgage))|(?:my|our|the) (?:loan|mortgage) (?:already has approval|is (?:already )?approved))$/i;
+const pendingViewing = /^,?\s*pending (?:a|the) viewing(?:,?\s+but\s+(.+))?$/i;
+const moveInNote = /^(?:i|we) (?:can|will) move in (?:on|by|from) (.+)$/i;
 const amountExplanation = /^\W*(?:(?:and|but|because)\s+)?(?:(?:that|this|it|which)(?:['’]?s| is| was)|where (?:i|we))\b([^,.;!?\n]*)/i;
+
+function hasIndependentBudgetNotes(earlier: string[], later: string[], now: string | undefined): boolean {
+  const [first = "", ...rest] = earlier;
+  const viewing = pendingViewing.exec(first.trim());
+  const before = [viewing ? viewing[1] ?? "" : first, ...rest].map(note => note.trim());
+  if (viewing && !before.some(note => completedApproval.test(note))) return false;
+
+  // Ignore only statements with their own clear purpose. Other text may qualify the cap.
+  return [...before, ...later.map(note => note.trim())].every(note => {
+    if (!note || completedApproval.test(note)) return true;
+    const date = moveInNote.exec(note)?.[1];
+    return date !== undefined && parseLocalDate(date, { clock: () => now ? new Date(now) : undefined }).ok;
+  });
+}
 
 function stripBudgetPeriod(text: string): string {
   const span = localPeriod(text);
@@ -225,7 +241,7 @@ function readBudgetAnswer(body: string, amounts: BudgetReading["amounts"]) {
  * "for" or "at" with the amount, a clause holding just the amount and its period, or a plain answer to
  * Neo's own budget question. Otherwise Neo names the amount and asks.
  */
-function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext, searchTermsEnd?: number): BudgetReading {
+function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudget, pendingBudget: pending }: HomesDemandContext, searchTermsEnd: number | undefined, now: string | undefined): BudgetReading {
   const { amounts, text } = scanLocalValues(body, allowBareBudget ? "reply" : undefined);
   const ask = (question: string, budget: HomesInitialDemandCriteria = {}) => ({ amounts, budget, question });
   const confirm = (minorUnits: number, period: HomesPendingBudget["unconfirmedPeriod"] = "unknown", prefix = "") => ask(prefix + homesBudgetQuestion({ minorUnits, unconfirmedPeriod: period }),
@@ -257,9 +273,10 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     if (minorUnits && !other && candidate?.lead && searchTermsEnd !== undefined && candidate.start >= searchTermsEnd) {
       const { start, at, end } = candidate;
       const before = body.slice(searchTermsEnd, start);
+      const earlier = before.split(budgetSentenceBreak);
+      const gap = earlier.pop()!;
       const [suffix, ...later] = body.slice(end).split(budgetSentenceBreak);
-      const standaloneCap = candidate.qualifier === "cap" && budgetLeadGap.test(before.split(budgetSentenceBreak).at(-1)!)
-        && !later.some(sentence => continuedCondition.test(sentence) || amountExplanation.test(sentence));
+      const standaloneCap = candidate.qualifier === "cap" && budgetLeadGap.test(gap) && hasIndependentBudgetNotes(earlier, later, now);
       if (standaloneCap || budgetLeadGap.test(before)) {
         const text = standaloneCap ? body.slice(start, end) + suffix : body.slice(start);
         const fresh = readBudgetAnswer(text, [{ ...candidate, start: 0, at: at - start, end: end - start }]);
