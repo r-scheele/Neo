@@ -20,6 +20,7 @@ import {
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
 import type { WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import { readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
 
 export type HomesMatch = {
   id: string; tenantId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number;
@@ -655,11 +656,38 @@ if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(prev
 const delivery = await send(preview.message);
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }
-export async function dispatchHomesIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, send: () => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
-const introduction = await db.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT status, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [command.payload.introductionId, command.tenantId]);
-if (!introduction || introduction.status !== "introduced" || ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(command.payload.recipientParticipantId)) return { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
-const delivery = await send();
-return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
+export async function dispatchHomesIntroductionNotification(
+  db: AppDatabase,
+  command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>,
+  send: (otherPhoneNumber: string | null) => ReturnType<WhatsAppProvider["sendMessage"]>,
+): Promise<{ providerReference: string; response?: unknown }> {
+  const { tenantId, payload } = command;
+  const suppressed = { providerReference: `homes-introduction:${payload.introductionId}:suppressed` };
+  return await db.transaction(async (transaction) => {
+    const introduction = await transaction.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string }>(
+      "SELECT status, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2",
+      [payload.introductionId, tenantId],
+    );
+    if (!introduction || introduction.status !== "introduced" ||
+        ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(payload.recipientParticipantId)) return suppressed;
+    const numberOwnerId = payload.recipientParticipantId === introduction.seeker_participant_id
+      ? introduction.lister_participant_id : introduction.seeker_participant_id;
+
+    // Hold the owner's lock through the send to order it with settings changes and deletion.
+    const owner = await transaction.queryOne(
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%' FOR SHARE",
+      [tenantId, numberOwnerId],
+    );
+    if (!owner) return suppressed;
+    const { contactVisibleAfterIntroduction } = await readHomesPrivacySettings(transaction, { tenantId, participantId: numberOwnerId });
+    const recipient = await transaction.queryOne(
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%'",
+      [tenantId, payload.recipientParticipantId],
+    );
+    if (!recipient) return suppressed;
+    const delivery = await send(contactVisibleAfterIntroduction ? payload.otherPhoneNumber : null);
+    return { providerReference: delivery.providerMessageId, ...(contactVisibleAfterIntroduction ? { response: delivery.rawPayload } : {}) };
+  });
 }
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
 function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: row.tenant_id, listingId: row.listing_id, listingVersion: row.listing_version, subscriptionId: row.subscription_id, subscriptionVersion: row.subscription_version, seekerParticipantId: row.seeker_participant_id, listerParticipantId: row.lister_participant_id, status: row.status, eligibilityDigest: row.eligibility_digest, reasons: JSON.parse(row.reason_json) as string[], annualTotalMinorUnits: Number(row.annual_total_minor_units), ...(row.distance_km !== null ? { distanceKm: Number(row.distance_km), distanceEvidenceType: "great_circle" as const } : {}), ...(row.travel_evidence_id ? { travelEvidenceId: row.travel_evidence_id } : {}), createdAt: row.created_at, updatedAt: row.updated_at }; }
