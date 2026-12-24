@@ -174,6 +174,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     fixture: lifecycleFixture,
     ...(input.fixtureClock ? { clock: input.fixtureClock } : {}),
   }) : undefined;
+  // The selection listener is owned by the server; a start failure leaves the bounded poll in place.
+  const selectionListener = managedReminderRuntime?.start().catch(() => undefined);
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);
   const platformTraceTenants = new Set(["neo", HOMES_MOBILE_DEFAULT_TENANT_ID, ...[...whatsappRoutesById.values()].map((route) => route.tenantId)]);
@@ -1133,7 +1135,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
       if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
-      void stopTelemetry().then(() => {
+      const stopSelection = selectionListener?.then((close) => close?.()).catch(() => undefined);
+      void Promise.all([stopTelemetry(), stopSelection]).then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }
       });

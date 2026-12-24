@@ -77,6 +77,11 @@ export type ProviderCapabilityBinding<TInput> = Readonly<{
   dispatchTimeoutMs: number;
   /** Static binding-lookup pin (revision + operation). The fence is bound per approval and command. */
   registryPin?: { revisionId: string; operationKey: string };
+  /**
+   * Lock and re-read current registry authority for a managed intent, inside the caller's transaction and before
+   * the confirmation or outbox lock. `mark` is an already approved command; the others admit new work.
+   */
+  admit?(transaction: AppDatabase, intent: Readonly<CapabilityIntent<TInput>>, stage: "review" | "confirm" | "mark"): Promise<boolean>;
   invoke(intent: Readonly<CapabilityIntent<TInput>>, control: ProviderCallControl): Promise<ProviderCapabilityReply>;
 }>;
 
@@ -168,7 +173,7 @@ export function bindProviderCapability<TInput, TOutput>(
 ) {
   const contract = defineProviderCapability(definition);
   const reference = Object.freeze({ id: contract.id, version: contract.version });
-  const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs, registryPin } = adapter;
+  const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs, registryPin, admit } = adapter;
   const [domain, tool] = contract.id.split(".");
   const registeredOwner = supportedOwners.get(contract.ownerDomain);
   if (!registeredOwner || contract.ownerDomain !== domain || registeredOwner !== owner) {
@@ -362,6 +367,7 @@ export function bindProviderCapability<TInput, TOutput>(
     }
     try {
       return await db.transaction(async (tx) => {
+        if (admit && !await admit(tx, structuredClone(intent), "review")) return failed("policy_denied");
         await lockHomesParticipants(tx, intent);
         const decision = await checkPolicy(tx, intent);
         if (decision !== "allowed") return failed(decision);
@@ -408,6 +414,8 @@ export function bindProviderCapability<TInput, TOutput>(
 
     try {
       return await db.transaction(async (tx) => {
+        // Authority locks come first; a completed replay below creates no work and so does not depend on them.
+        const admitted = !admit || await admit(tx, structuredClone(intent), "confirm");
         await lockHomesParticipants(tx, intent);
         // Serialize repeat events for this approval before loading the approved terms.
         await tx.queryOne(
@@ -419,7 +427,10 @@ export function bindProviderCapability<TInput, TOutput>(
             || !isDeepStrictEqual(saved.payload, { ...intent, approvalExpiresAt: saved.expiresAt }) || saved.idempotencyKey !== intent.idempotencyKey
             || saved.actorId !== intent.actorId || saved.subjectId !== intent.subjectId || saved.sessionId !== intent.sessionId
             || approval.token !== domainConfirmationToken(saved)) return failed("policy_denied");
-        if (saved.status === "completed" && saved.confirmationEventId === approval.eventId) return saved.result as Queued;
+        if (saved.status === "completed" && saved.confirmationEventId === approval.eventId) {
+          return admit && now() >= saved.expiresAt ? failed("stale") : saved.result as Queued;
+        }
+        if (!admitted) return failed("policy_denied");
 
         const decision = await checkPolicy(tx, intent);
         if (decision !== "allowed") return failed(decision);
@@ -582,25 +593,38 @@ export function bindProviderCapability<TInput, TOutput>(
     const deadline = new Date(Date.parse(startedAt) + dispatchTimeoutMs).toISOString();
     let intent: CapabilityIntent<TInput> | undefined;
     let leaseExpiresAt: string | undefined;
-    const marked = await markDurableOutboxDispatchStarted(db, command, now(), deadline, {
-      clock: now,
-      lockScope: async () => undefined,
-      prepare: async (tx, current) => {
-        const saved = await loadAttempt(tx, current);
-        const decision = await checkPolicy(tx, saved.payload);
-        if (decision !== "allowed") {
-          throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
-        }
-        const time = now();
-        if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
-          throw new CapabilityValidationError("stale");
-        }
-        checkQuote(saved.payload, time);
-        intent = saved.payload;
-        leaseExpiresAt = current.leaseExpiresAt;
-      },
-    });
-    if (!marked || !intent || !leaseExpiresAt) throw new CapabilityValidationError("stale");
+    let marked: boolean;
+    try {
+      marked = await markDurableOutboxDispatchStarted(db, command, now(), deadline, {
+        clock: now,
+        lockScope: async (tx) => {
+          if (!admit) return;
+          const saved = await loadAttempt(tx, await getOutboxCommand(tx, command.id));
+          if (!await admit(tx, saved.payload, "mark")) throw new DurableOutboxPreDispatchError("policy_denied");
+        },
+        prepare: async (tx, current) => {
+          const saved = await loadAttempt(tx, current);
+          const decision = await checkPolicy(tx, saved.payload);
+          if (decision !== "allowed") {
+            throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
+          }
+          const time = now();
+          if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
+            throw new CapabilityValidationError("stale");
+          }
+          checkQuote(saved.payload, time);
+          intent = saved.payload;
+          leaseExpiresAt = current.leaseExpiresAt;
+        },
+      });
+    } catch (error) {
+      // Nothing started: a refusal here is a known unsent command, not an ambiguous provider outcome.
+      if (error instanceof PlatformDomainConfirmationError) throw new DurableOutboxPreDispatchError("policy_denied");
+      if (error instanceof CapabilityValidationError) throw new DurableOutboxPreDispatchError(error.code);
+      if (isRetryableDurablePreDispatchDatabaseError(error)) throw new DurableOutboxPreDispatchError("retryable_pre_dispatch", true);
+      throw error;
+    }
+    if (!marked || !intent || !leaseExpiresAt) throw new DurableOutboxPreDispatchError("stale");
     const pin = intent.registryPin;
     if (!pin || pin.operationKey !== registryPin.operationKey) throw new CapabilityValidationError("unsupported");
     const originalAttempt = command.leaseOwner;

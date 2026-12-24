@@ -13,7 +13,7 @@ import { insertFixtureAttemptStart, readFixtureAttemptReceipt } from "./provider
 import { fixtureExecutionGeneration, fixtureOperatorRecoveryPermits, fixtureRecoveryPermits } from "./provider-fixture-authority";
 import { createFixtureReceiptSigner } from "./provider-fixture-receipt";
 import {
-  createProviderSelectionResolver, executeManagedFixtureRead,
+  checkManagedStartAuthority, createProviderSelectionResolver, executeManagedFixtureRead,
   runManagedStartGuard, type ManagedStartAuthority, type ProviderSelectionScope,
 } from "./provider-registry";
 import { PROVIDER_LIFECYCLE_FIXTURE, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "./provider-registry-rules";
@@ -58,6 +58,19 @@ function composeReminderBinding(
     owner: "workspace",
     dispatchTimeoutMs: 30_000,
     registryPin: { revisionId: selection.revisionId, operationKey: "reminder_create" },
+    async admit(transaction, intent, stage) {
+      const pin = intent.registryPin;
+      if (!pin || pin.operationKey !== "reminder_create") return false;
+      const check = await checkManagedStartAuthority(transaction, deps.environment, {
+        processEnabled: providerLifecycleFixtureFor(db, deps.environment, deps.fixture)?.enabled === true,
+        authority: { targetId: intent.targetId, revisionId: pin.revisionId, operation: "reminder_create", fence: pin.revocationFence },
+        now: clock(), continuation: stage === "mark",
+        lockAuthority: async (tx) => await fixtureExecutionGeneration(tx, {
+          environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
+        }) === intent.connectionGeneration,
+      });
+      return check.permitted;
+    },
     async invoke() {
       throw new CapabilityValidationError("unsupported");
     },
@@ -84,6 +97,8 @@ function composeReminderBinding(
 }
 
 export type ManagedReminderRuntime = {
+  /** Start the selection invalidation listener; the returned function closes it. Polling covers a lost listener. */
+  start(): Promise<() => Promise<void>>;
   reviewReminder(scope: ManagedReminderScope, input: { title: string; dueAt: string }, display: { summary: string; expiresAt: string }): Promise<unknown>;
   confirmReminder(scope: ManagedReminderScope, input: { title: string; dueAt: string }, approval: { id: string; token: string; eventId: string }): Promise<unknown>;
   dispatchReminder(command: OutboxCommand): Promise<{ providerReference: string; response: unknown } | void>;
@@ -193,6 +208,11 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     return { attemptId: guard.attemptId };
   };
 
+  async function dispatch(command: OutboxCommand<unknown, string>) {
+    await deps.pause?.("before_mark");
+    return await bindingForCommand(command).dispatchManaged(command, dispatchStart);
+  }
+
   const workspaceQueue = defineDomainQueueRegistration({
     schemaVersion: "neo-domain-queue-registration-v1",
     domain: "neo-workspace",
@@ -201,12 +221,13 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     inbox: {},
     outbox: {
       [NEO_PROVIDER_CAPABILITY]: async (_database, command) => {
-        return await bindingForCommand(command).dispatchManaged(command, dispatchStart);
+        return await dispatch(command);
       },
     },
   });
 
   return {
+    start: () => resolver.start(),
     async reviewReminder(scope, input, display) {
       const selected = await selectReminder(scope);
       if (!selected) return { status: "refused", denial: "selection_unavailable" };
@@ -217,9 +238,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
       if (!selected) return { status: "refused", denial: "selection_unavailable" };
       return await selected.binding.execute(reminderRequest(scope, input, selected.selection), { approval });
     },
-    async dispatchReminder(command) {
-      return await bindingForCommand(command).dispatchManaged(command, dispatchStart);
-    },
+    dispatchReminder: dispatch,
     readCalendar(scope) {
       return executeManagedFixtureRead({
         db, environment: deps.environment, fixture: deps.fixture, clock,
