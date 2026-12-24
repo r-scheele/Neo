@@ -1,0 +1,905 @@
+{
+  "schemaVersion": 1,
+  "model": "neo-operating-cost-model-v1",
+  "asOf": "2026-12-24",
+  "notes": [
+    "All monetary totals are reproducible scenario estimates from the labelled inputs below, not production cost claims.",
+    "No measured production usage or revenue data has been published by #415, #517, #712 or #713 as of 2026-12-24; documented list prices are paired with hypothetical usage assumptions.",
+    "No replacement savings, margin forecast or launch price is claimed here; #713 owns approved margin forecasting and #415/#517 own measured attribution.",
+    "Inputs labelled documented cite the official public rate page observed on source.date. Inputs labelled hypothetical must be replaced with measured evidence before decisions."
+  ],
+  "scenarios": [100, 1000, 10000, 100000, 1000000],
+  "fx": {
+    "ngnPerUsd": {
+      "label": "NGN per USD conversion rate",
+      "value": 1600,
+      "unit": "NGN per USD",
+      "basis": "hypothetical",
+      "note": "Configurable with --ngn-rate. No dated official CBN rate was verified in this change; override before using the NGN columns for decisions."
+    }
+  },
+  "inputs": {
+    "cf_workers_paid_plan_monthly_usd": {
+      "label": "Cloudflare Workers Paid minimum monthly charge",
+      "value": 5,
+      "unit": "USD per account-month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Workers Pricing",
+        "url": "https://developers.cloudflare.com/workers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "workers_paid_plan_count": {
+      "label": "Workers Paid accounts",
+      "value": 1,
+      "unit": "account-months",
+      "basis": "hypothetical",
+      "note": "Assumes one Workers Paid account; no deployment inventory was measured."
+    },
+    "api_requests_per_customer_month": {
+      "label": "API/worker requests per active customer",
+      "value": 120,
+      "unit": "requests per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical baseline of 4 requests per customer-day; replace with #517/#713 telemetry."
+    },
+    "cf_workers_included_requests_month": {
+      "label": "Cloudflare Workers included requests",
+      "value": 10000000,
+      "unit": "requests per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Workers Pricing",
+        "url": "https://developers.cloudflare.com/workers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "cf_workers_extra_requests_usd_per_million": {
+      "label": "Cloudflare Workers additional requests",
+      "value": 0.3,
+      "unit": "USD per additional million requests",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Workers Pricing",
+        "url": "https://developers.cloudflare.com/workers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "api_cpu_ms_per_customer_month": {
+      "label": "API/worker CPU time per active customer",
+      "value": 2400,
+      "unit": "CPU milliseconds per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical 120 requests x 20 CPU ms per request; replace with measured request CPU time."
+    },
+    "cf_workers_included_cpu_ms_month": {
+      "label": "Cloudflare Workers included CPU time",
+      "value": 30000000,
+      "unit": "CPU milliseconds per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Workers Pricing",
+        "url": "https://developers.cloudflare.com/workers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "cf_workers_extra_cpu_usd_per_million_ms": {
+      "label": "Cloudflare Workers additional CPU time",
+      "value": 0.02,
+      "unit": "USD per additional million CPU milliseconds",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Workers Pricing",
+        "url": "https://developers.cloudflare.com/workers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "supabase_pro_plan_monthly_usd": {
+      "label": "Supabase Pro plan monthly price (includes Micro compute credit and one project)",
+      "value": 25,
+      "unit": "USD per project-month",
+      "basis": "documented",
+      "source": {
+        "title": "Supabase Pricing",
+        "url": "https://supabase.com/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "Pro includes $10/month compute credit covering one Micro instance, 8 GB disk and 100,000 MAU per project."
+    },
+    "supabase_pro_project_count": {
+      "label": "Supabase Pro projects",
+      "value": 1,
+      "unit": "projects",
+      "basis": "hypothetical",
+      "note": "Assumes one Pro database project; no deployment inventory was measured."
+    },
+    "postgres_disk_gb_per_customer_month": {
+      "label": "PostgreSQL stored data per active customer",
+      "value": 0.03,
+      "unit": "GB-month per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical 30 MB average per active customer; replace with measured database growth."
+    },
+    "supabase_included_disk_gb": {
+      "label": "Supabase Pro included disk per project",
+      "value": 8,
+      "unit": "GB per project",
+      "basis": "documented",
+      "source": {
+        "title": "Supabase Pricing",
+        "url": "https://supabase.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "supabase_extra_disk_usd_per_gb_month": {
+      "label": "Supabase additional disk",
+      "value": 0.125,
+      "unit": "USD per GB-month",
+      "basis": "documented",
+      "source": {
+        "title": "Supabase Pricing",
+        "url": "https://supabase.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "object_storage_gb_per_customer_month": {
+      "label": "Object storage per active customer",
+      "value": 0.05,
+      "unit": "GB-month per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical 50 MB average media/evidence storage per active customer; replace with measured storage."
+    },
+    "r2_included_storage_gb_month": {
+      "label": "Cloudflare R2 included Standard storage",
+      "value": 10,
+      "unit": "GB-month per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "r2_standard_storage_usd_per_gb_month": {
+      "label": "Cloudflare R2 Standard storage rate",
+      "value": 0.0185,
+      "unit": "USD per GB-month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      },
+      "note": "Published next Standard rate effective 2027-01-01; existing pay-as-you-go subscriptions keep $0.015/GB-month until 2027-03-15 per the source page."
+    },
+    "storage_class_a_ops_per_customer_month": {
+      "label": "R2 Class A operations per active customer",
+      "value": 5,
+      "unit": "operations per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical uploads/writes; replace with measured object-store operations."
+    },
+    "r2_included_class_a_ops_month": {
+      "label": "R2 included Class A operations",
+      "value": 1000000,
+      "unit": "operations per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "r2_class_a_usd_per_million_ops": {
+      "label": "R2 Class A operation rate",
+      "value": 4.5,
+      "unit": "USD per million requests",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "storage_class_b_ops_per_customer_month": {
+      "label": "R2 Class B operations per active customer",
+      "value": 50,
+      "unit": "operations per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical reads/downloads; replace with measured object-store operations."
+    },
+    "r2_included_class_b_ops_month": {
+      "label": "R2 included Class B operations",
+      "value": 10000000,
+      "unit": "operations per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "r2_class_b_usd_per_million_ops": {
+      "label": "R2 Class B operation rate",
+      "value": 0.36,
+      "unit": "USD per million requests",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 Pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "network_egress_gb_per_customer_month": {
+      "label": "Network egress per active customer",
+      "value": 0.03,
+      "unit": "GB per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical 30 MB egress per active customer-month; replace with measured egress."
+    },
+    "supabase_included_egress_gb": {
+      "label": "Supabase Pro included egress",
+      "value": 250,
+      "unit": "GB per project-month",
+      "basis": "documented",
+      "source": {
+        "title": "Supabase Pricing",
+        "url": "https://supabase.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "supabase_extra_egress_usd_per_gb": {
+      "label": "Supabase additional egress",
+      "value": 0.09,
+      "unit": "USD per GB",
+      "basis": "documented",
+      "source": {
+        "title": "Supabase Pricing",
+        "url": "https://supabase.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "ai_input_tokens_per_customer_month": {
+      "label": "AI input tokens per active customer",
+      "value": 15000,
+      "unit": "input tokens per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical: 10 AI-consuming turns/month x 1,500 input tokens, assuming half of 20 monthly turns take the deterministic fast path; replace with #517/#415/#712/#713 telemetry."
+    },
+    "deepseek_flash_peak_input_usd_per_million_tokens": {
+      "label": "DeepSeek Flash peak input cache-miss rate",
+      "value": 0.3,
+      "unit": "USD per million input tokens",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "Model DeepSeek-V4.1-Flash-1214 peak cache-miss rate; off-peak rate is half."
+    },
+    "ai_output_tokens_per_customer_month": {
+      "label": "AI output tokens per active customer",
+      "value": 3000,
+      "unit": "output tokens per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical: 10 AI-consuming turns/month x 300 output tokens; replace with telemetry."
+    },
+    "deepseek_flash_peak_output_usd_per_million_tokens": {
+      "label": "DeepSeek Flash peak output rate",
+      "value": 1.2,
+      "unit": "USD per million output tokens",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "Model DeepSeek-V4.1-Flash-1214 peak output rate; off-peak rate is half."
+    },
+    "browser_gib_hours_per_customer_month": {
+      "label": "Browser worker memory per active customer",
+      "value": 0.05,
+      "unit": "GiB-hours per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical ~3 browser minutes at 1 GiB per active customer-month; #171/#529 fixture benchmark is not recorded."
+    },
+    "cf_containers_included_gib_hours_month": {
+      "label": "Cloudflare Containers included memory",
+      "value": 25,
+      "unit": "GiB-hours per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Containers Pricing",
+        "url": "https://developers.cloudflare.com/containers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "cf_containers_extra_gib_second_usd": {
+      "label": "Cloudflare Containers additional memory",
+      "value": 0.0000025,
+      "unit": "USD per GiB-second",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Containers Pricing",
+        "url": "https://developers.cloudflare.com/containers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "browser_vcpu_seconds_per_customer_month": {
+      "label": "Browser worker active CPU per active customer",
+      "value": 60,
+      "unit": "vCPU-seconds per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical active CPU only (provisioned memory is the line above); replace with #171/#529 fixture evidence."
+    },
+    "cf_containers_included_vcpu_seconds_month": {
+      "label": "Cloudflare Containers included vCPU time",
+      "value": 22500,
+      "unit": "vCPU-seconds per month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Containers Pricing",
+        "url": "https://developers.cloudflare.com/containers/platform/pricing/",
+        "date": "2026-12-24"
+      },
+      "note": "375 vCPU-minutes/month converted to seconds."
+    },
+    "cf_containers_extra_vcpu_second_usd": {
+      "label": "Cloudflare Containers additional active vCPU",
+      "value": 0.00002,
+      "unit": "USD per vCPU-second",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Containers Pricing",
+        "url": "https://developers.cloudflare.com/containers/platform/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "web_retrieval_paid_requests_per_customer_month": {
+      "label": "Hosted web retrieval requests per active customer",
+      "value": 0,
+      "unit": "requests per active customer-month",
+      "basis": "hypothetical",
+      "note": "Zero while hosted retrieval remains disabled pending #694 and local bounded reads carry no provider fee; enter only an approved, dated tariff and volume."
+    },
+    "deepseek_search_fetch_usd_per_thousand_requests": {
+      "label": "DeepSeek Search/Fetch list rate",
+      "value": 0.75,
+      "unit": "USD per 1,000 successful requests",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "Documented external reference rate only; no hosted provider usage is modeled until #694 approval."
+    },
+    "ocr_pages_per_customer_month": {
+      "label": "OCR pages per active customer",
+      "value": 0.1,
+      "unit": "pages per active customer-month",
+      "basis": "hypothetical",
+      "note": "OCR is not in the production path; #642 fixture benchmark and real page volume are unmeasured."
+    },
+    "deepseek_ocr_usd_per_thousand_pages": {
+      "label": "DeepSeek file parsing/OCR list rate",
+      "value": 0.225,
+      "unit": "USD per 1,000 pages",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "voice_tts_chars_per_customer_month": {
+      "label": "Text-to-speech characters per active customer",
+      "value": 20,
+      "unit": "characters per active customer-month",
+      "basis": "hypothetical",
+      "note": "Voice is not a production path here; volume and latency remain unmeasured."
+    },
+    "deepseek_tts_usd_per_10000_chars": {
+      "label": "DeepSeek text-to-speech list rate",
+      "value": 0.45,
+      "unit": "USD per 10,000 characters",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "List price shown on the source page (limited-time half-price promotion not used)."
+    },
+    "voice_asr_minutes_per_customer_month": {
+      "label": "Speech-to-text audio per active customer",
+      "value": 0.5,
+      "unit": "audio minutes per active customer-month",
+      "basis": "hypothetical",
+      "note": "Voice is not a production path here; volume and latency remain unmeasured."
+    },
+    "deepseek_asr_usd_per_hour": {
+      "label": "DeepSeek speech-to-text list rate",
+      "value": 0.116,
+      "unit": "USD per hour of audio",
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek Models & Pricing",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "List price shown on the source page (limited-time half-price promotion not used)."
+    },
+    "messages_per_customer_month": {
+      "label": "WhatsApp messages per active customer",
+      "value": 20,
+      "unit": "messages per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical message volume; no #517/#713 telemetry is published."
+    },
+    "messaging_fee_usd_per_message": {
+      "label": "Messaging provider fee per message",
+      "value": 0.02,
+      "unit": "USD per message",
+      "basis": "hypothetical",
+      "note": "Placeholder until the official Meta/Twilio Nigeria rate card is verified and provider commercial terms are recorded; not a production quote."
+    },
+    "paystack_local_percent": {
+      "label": "Paystack Nigeria local transaction percentage fee",
+      "value": 0.015,
+      "unit": "fraction of transaction value",
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Pricing (Nigeria)",
+        "url": "https://paystack.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_local_fixed_ngn": {
+      "label": "Paystack Nigeria local transaction fixed fee",
+      "value": 100,
+      "unit": "NGN per local transaction",
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Pricing (Nigeria)",
+        "url": "https://paystack.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_local_fee_cap_ngn": {
+      "label": "Paystack Nigeria local transaction fee cap",
+      "value": 2000,
+      "unit": "NGN per transaction",
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Pricing (Nigeria)",
+        "url": "https://paystack.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_local_fixed_waiver_threshold_ngn": {
+      "label": "Paystack fixed fee waiver threshold",
+      "value": 2500,
+      "unit": "NGN transaction value",
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Pricing (Nigeria)",
+        "url": "https://paystack.com/pricing",
+        "date": "2026-12-24"
+      },
+      "note": "NGN 100 fee is waived for transactions under NGN 2,500 per the source page."
+    },
+    "orders_per_customer_month": {
+      "label": "Paid orders per active customer",
+      "value": 0.2,
+      "unit": "orders per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical order frequency; no #415/#713 cohort data is published."
+    },
+    "average_order_value_ngn": {
+      "label": "Average paid order value",
+      "value": 15000,
+      "unit": "NGN per order",
+      "basis": "hypothetical",
+      "note": "Hypothetical basket value for fee modeling only; not a price or revenue claim."
+    },
+    "external_provider_requests_per_customer_month": {
+      "label": "External provider requests per active customer",
+      "value": 0.2,
+      "unit": "requests per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical maps/logistics/identity provider volume; no signed provider rate card or measured #517 usage is recorded."
+    },
+    "external_provider_fee_usd_per_request": {
+      "label": "External provider fee per request",
+      "value": 0.1,
+      "unit": "USD per request",
+      "basis": "hypothetical",
+      "note": "Placeholder only; replace with signed provider contract rates and measured usage."
+    },
+    "monitoring_log_gb_per_customer_month": {
+      "label": "Observability ingestion per active customer",
+      "value": 0.0002,
+      "unit": "GB per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical ~200 KB logs/traces per active customer-month; replace with measured telemetry volume."
+    },
+    "cf_observability_included_ingestion_gb_month": {
+      "label": "Cloudflare Observability Paid included ingestion",
+      "value": 50,
+      "unit": "GB per billing cycle",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Observability Pricing",
+        "url": "https://developers.cloudflare.com/observability/pricing/",
+        "date": "2026-12-24"
+      },
+      "note": "Pricing effective 2026-12-01; Paid observability is attached to the Workers Paid account counted under compute."
+    },
+    "cf_observability_extra_ingestion_usd_per_gb": {
+      "label": "Cloudflare Observability additional ingestion",
+      "value": 0.25,
+      "unit": "USD per GB",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Observability Pricing",
+        "url": "https://developers.cloudflare.com/observability/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "monitoring_stored_gb_month_per_customer": {
+      "label": "Observability stored logs per active customer",
+      "value": 0.00005,
+      "unit": "GB-month per active customer-month",
+      "basis": "hypothetical",
+      "note": "Hypothetical retained log volume; replace with measured ingestion and retention."
+    },
+    "cf_observability_included_storage_gb_month": {
+      "label": "Cloudflare Observability Paid included storage",
+      "value": 10,
+      "unit": "GB-month per billing cycle",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Observability Pricing",
+        "url": "https://developers.cloudflare.com/observability/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "cf_observability_extra_storage_usd_per_gb_month": {
+      "label": "Cloudflare Observability additional storage",
+      "value": 0.1,
+      "unit": "USD per GB-month",
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare Observability Pricing",
+        "url": "https://developers.cloudflare.com/observability/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "retry_failure_overhead_share": {
+      "label": "Retry and failure overhead share",
+      "value": 0.12,
+      "unit": "fraction of variable upstream category cost",
+      "basis": "hypothetical",
+      "note": "Applies to variable costs of compute, PostgreSQL, storage, network, AI inference, browser, web retrieval, documents/OCR, voice, messaging and external providers; excludes payments and monitoring. Replace with #517 measured retries/failures."
+    },
+    "peak_capacity_headroom_share": {
+      "label": "Peak capacity headroom share",
+      "value": 0.25,
+      "unit": "fraction of compute + PostgreSQL total",
+      "basis": "hypothetical",
+      "note": "Adds reserve capacity headroom on compute and PostgreSQL; replace with measured peak-to-average load and provisioned capacity."
+    }
+  },
+  "categories": [
+    {
+      "id": "compute",
+      "label": "Compute (API and workers)",
+      "lines": [
+        {
+          "id": "workers-paid-plan",
+          "label": "Workers Paid base plan",
+          "kind": "fixed",
+          "rateInput": "cf_workers_paid_plan_monthly_usd",
+          "input": "workers_paid_plan_count"
+        },
+        {
+          "id": "workers-extra-requests",
+          "label": "Workers requests above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_workers_extra_requests_usd_per_million",
+          "input": "api_requests_per_customer_month",
+          "includedInput": "cf_workers_included_requests_month",
+          "divisor": 1000000
+        },
+        {
+          "id": "workers-extra-cpu",
+          "label": "Workers CPU time above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_workers_extra_cpu_usd_per_million_ms",
+          "input": "api_cpu_ms_per_customer_month",
+          "includedInput": "cf_workers_included_cpu_ms_month",
+          "divisor": 1000000
+        }
+      ]
+    },
+    {
+      "id": "postgresql",
+      "label": "PostgreSQL",
+      "lines": [
+        {
+          "id": "supabase-pro-plan",
+          "label": "Supabase Pro plan (one project with Micro compute credit)",
+          "kind": "fixed",
+          "rateInput": "supabase_pro_plan_monthly_usd",
+          "input": "supabase_pro_project_count"
+        },
+        {
+          "id": "supabase-extra-disk",
+          "label": "PostgreSQL disk above included allowance",
+          "kind": "overage",
+          "rateInput": "supabase_extra_disk_usd_per_gb_month",
+          "input": "postgres_disk_gb_per_customer_month",
+          "includedInput": "supabase_included_disk_gb",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "storage",
+      "label": "Object storage",
+      "lines": [
+        {
+          "id": "r2-storage",
+          "label": "R2 Standard storage above included allowance",
+          "kind": "overage",
+          "rateInput": "r2_standard_storage_usd_per_gb_month",
+          "input": "object_storage_gb_per_customer_month",
+          "includedInput": "r2_included_storage_gb_month",
+          "divisor": 1
+        },
+        {
+          "id": "r2-class-a",
+          "label": "R2 Class A operations above included allowance",
+          "kind": "overage",
+          "rateInput": "r2_class_a_usd_per_million_ops",
+          "input": "storage_class_a_ops_per_customer_month",
+          "includedInput": "r2_included_class_a_ops_month",
+          "divisor": 1000000
+        },
+        {
+          "id": "r2-class-b",
+          "label": "R2 Class B operations above included allowance",
+          "kind": "overage",
+          "rateInput": "r2_class_b_usd_per_million_ops",
+          "input": "storage_class_b_ops_per_customer_month",
+          "includedInput": "r2_included_class_b_ops_month",
+          "divisor": 1000000
+        }
+      ]
+    },
+    {
+      "id": "network",
+      "label": "Network egress",
+      "lines": [
+        {
+          "id": "supabase-egress",
+          "label": "Network egress above included allowance",
+          "kind": "overage",
+          "rateInput": "supabase_extra_egress_usd_per_gb",
+          "input": "network_egress_gb_per_customer_month",
+          "includedInput": "supabase_included_egress_gb",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "ai-inference",
+      "label": "AI inference",
+      "lines": [
+        {
+          "id": "deepseek-input-tokens",
+          "label": "DeepSeek Flash input tokens (peak cache-miss)",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_flash_peak_input_usd_per_million_tokens",
+          "input": "ai_input_tokens_per_customer_month",
+          "divisor": 1000000
+        },
+        {
+          "id": "deepseek-output-tokens",
+          "label": "DeepSeek Flash output tokens",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_flash_peak_output_usd_per_million_tokens",
+          "input": "ai_output_tokens_per_customer_month",
+          "divisor": 1000000
+        }
+      ]
+    },
+    {
+      "id": "browser",
+      "label": "Browser sessions",
+      "lines": [
+        {
+          "id": "containers-browser-memory",
+          "label": "Isolated browser memory above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_containers_extra_gib_second_usd",
+          "input": "browser_gib_hours_per_customer_month",
+          "includedInput": "cf_containers_included_gib_hours_month",
+          "divisor": 3600
+        },
+        {
+          "id": "containers-browser-vcpu",
+          "label": "Isolated browser active vCPU above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_containers_extra_vcpu_second_usd",
+          "input": "browser_vcpu_seconds_per_customer_month",
+          "includedInput": "cf_containers_included_vcpu_seconds_month",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "web-retrieval",
+      "label": "Web retrieval",
+      "lines": [
+        {
+          "id": "hosted-web-retrieval",
+          "label": "Hosted search/fetch requests (disabled pending #694)",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_search_fetch_usd_per_thousand_requests",
+          "input": "web_retrieval_paid_requests_per_customer_month",
+          "divisor": 1000
+        }
+      ]
+    },
+    {
+      "id": "documents-ocr",
+      "label": "Documents and OCR",
+      "lines": [
+        {
+          "id": "deepseek-ocr-pages",
+          "label": "Document parsing/OCR pages",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_ocr_usd_per_thousand_pages",
+          "input": "ocr_pages_per_customer_month",
+          "divisor": 1000
+        }
+      ]
+    },
+    {
+      "id": "voice",
+      "label": "Voice",
+      "lines": [
+        {
+          "id": "deepseek-tts",
+          "label": "Text-to-speech characters",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_tts_usd_per_10000_chars",
+          "input": "voice_tts_chars_per_customer_month",
+          "divisor": 10000
+        },
+        {
+          "id": "deepseek-asr",
+          "label": "Speech-to-text audio hours",
+          "kind": "perCustomer",
+          "rateInput": "deepseek_asr_usd_per_hour",
+          "input": "voice_asr_minutes_per_customer_month",
+          "divisor": 60
+        }
+      ]
+    },
+    {
+      "id": "messaging",
+      "label": "Messaging",
+      "lines": [
+        {
+          "id": "whatsapp-messages",
+          "label": "Messaging provider messages",
+          "kind": "perCustomer",
+          "rateInput": "messaging_fee_usd_per_message",
+          "input": "messages_per_customer_month",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "payments",
+      "label": "Payments",
+      "lines": [
+        {
+          "id": "paystack-local-card-fees",
+          "label": "Paystack local card fees (NGN-denominated)",
+          "kind": "paymentFee",
+          "percentInput": "paystack_local_percent",
+          "fixedInput": "paystack_local_fixed_ngn",
+          "capInput": "paystack_local_fee_cap_ngn",
+          "waiverThresholdInput": "paystack_local_fixed_waiver_threshold_ngn",
+          "averageOrderValueInput": "average_order_value_ngn",
+          "ordersPerCustomerInput": "orders_per_customer_month",
+          "note": "Assumes 100% local NGN transactions (hypothetical); international 3.9% + NGN 100 is documented but not modeled."
+        }
+      ]
+    },
+    {
+      "id": "external-providers",
+      "label": "External providers",
+      "lines": [
+        {
+          "id": "external-provider-requests",
+          "label": "Maps/logistics/identity provider requests",
+          "kind": "perCustomer",
+          "rateInput": "external_provider_fee_usd_per_request",
+          "input": "external_provider_requests_per_customer_month",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "monitoring",
+      "label": "Monitoring and observability",
+      "lines": [
+        {
+          "id": "observability-ingestion",
+          "label": "Observability ingestion above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_observability_extra_ingestion_usd_per_gb",
+          "input": "monitoring_log_gb_per_customer_month",
+          "includedInput": "cf_observability_included_ingestion_gb_month",
+          "divisor": 1
+        },
+        {
+          "id": "observability-storage",
+          "label": "Observability storage above included allowance",
+          "kind": "overage",
+          "rateInput": "cf_observability_extra_storage_usd_per_gb_month",
+          "input": "monitoring_stored_gb_month_per_customer",
+          "includedInput": "cf_observability_included_storage_gb_month",
+          "divisor": 1
+        }
+      ]
+    },
+    {
+      "id": "retries-failures",
+      "label": "Retries and failures",
+      "lines": [
+        {
+          "id": "retry-failure-overhead",
+          "label": "Retry/failure overhead on variable upstream usage",
+          "kind": "categoryShare",
+          "categories": [
+            "compute",
+            "postgresql",
+            "storage",
+            "network",
+            "ai-inference",
+            "browser",
+            "web-retrieval",
+            "documents-ocr",
+            "voice",
+            "messaging",
+            "external-providers"
+          ],
+          "shareInput": "retry_failure_overhead_share",
+          "costPart": "variable"
+        }
+      ]
+    },
+    {
+      "id": "peak-capacity",
+      "label": "Peak capacity",
+      "lines": [
+        {
+          "id": "peak-capacity-headroom",
+          "label": "Reserved peak capacity headroom on compute and PostgreSQL",
+          "kind": "categoryShare",
+          "categories": ["compute", "postgresql"],
+          "shareInput": "peak_capacity_headroom_share",
+          "costPart": "total"
+        }
+      ]
+    }
+  ]
+}
