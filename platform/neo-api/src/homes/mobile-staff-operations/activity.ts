@@ -30,7 +30,7 @@ const CATEGORY_QUERIES: Record<Exclude<StaffActivityCategory, "staff">, { sql: s
   search: {
     sql: `SELECT events.id, events.event_type, 'homes_search' AS subject_type, events.subscription_id AS subject_id,
                 events.actor_id, events.source_event_id, events.metadata_json, events.created_at
-         FROM homes_search_events events WHERE events.tenant_id = $1`,
+         FROM homes_search_events events WHERE events.tenant_id = $1 AND events.event_type NOT IN ('search_offer_rendered', 'search_offer_retired')`,
     subjectExpression: "events.subscription_id",
   },
   connection: {

@@ -33,9 +33,10 @@ import {
   isHomesDemandIntent,
   type HomesDemandCriteriaExtraction,
 } from "../../../platform/neo-api/src/homes/homes-language";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
+  normalizeReplyText,
   offerIdFromControlId,
   renderPresentation,
   resolveOfferReply,
@@ -48,6 +49,10 @@ import {
 /** The one demand choice step wired through the shared presentation engine. */
 const MOVE_IN_DATE_OFFER_PURPOSE = "homes:search:set-move-in";
 const MOVE_IN_DATE_OFFER_TTL_MS = 15 * 60_000;
+const OFFER_RENDERED_EVENT = "search_offer_rendered";
+const OFFER_RETIRED_EVENT = "search_offer_retired";
+/** Ordinal replies ("1st", "the 2nd", "the third one") resolve to a position and must not on this step. */
+const ORDINAL_REPLY = /^(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)(?:\s+(?:one|option|choice|item))?$/;
 
 export async function processHomesDemandConversation(
   db: AppDatabase,
@@ -62,12 +67,11 @@ export async function processHomesDemandConversation(
   const sourceTime = input.event.occurredAt ?? input.now;
   let participant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
   let draft = participant ? await findHomesSearchDraft(db, { tenantId: input.tenantId, participantId: participant.id, conversationIdentity: input.conversationIdentity }) : undefined;
-  // Resolve an engine-rendered presentation offer first, before any other handling, so a
-  // matched tap or typed reply (number, ordinal, exact label) performs no planner/model work
-  // and a stale/expired/foreign tap is answered accurately without changing anything.
+  // Resolve an engine-rendered presentation offer before any other handling, so a matched
+  // typed reply (number or exact label) performs no planner/model work; ordinals and anything
+  // else fall through to today's behaviour (a tap is intercepted earlier, in the entry handler).
   if (draft && participant) {
-    const offered = await resolveHomesSearchOfferReply(db, { tenantId: input.tenantId, event: input.event }, participant, draft, now);
-    if (offered.kind === "recovery") return offered.result;
+    const offered = await resolveHomesSearchOfferReply(db, { tenantId: input.tenantId, sourceEventId: input.sourceEventId, traceId: input.traceId, event: input.event }, participant, draft, now);
     if (offered.kind === "matched") body = offered.label;
   }
   const actionFromToken = searchActionToken(body);
@@ -331,8 +335,8 @@ async function renderDemandPrompt(
   now: string,
   unread = "",
 ): Promise<WhatsAppOutboundMessagePayload> {
-  if (field !== "move-in date") return demandPrompt(field, unread);
-  const offerId = randomUUID();
+  if (field !== "move-in date" || draft.status !== "draft") return demandPrompt(field, unread);
+  const offerId = offerIdFor(input.sourceEventId);
   const expiresAt = new Date(Date.parse(now) + MOVE_IN_DATE_OFFER_TTL_MS).toISOString();
   const rendered = renderPresentation(
     moveInDateInteraction({ participant: participant.id, workspace: input.tenantId, goal: draft.id }, String(draft.version), expiresAt),
@@ -354,6 +358,11 @@ async function renderDemandPrompt(
   return interactiveWithBody(rendered.payload);
 }
 
+/** A worker retry with the same sourceEventId renders the same offer, so either delivered copy's buttons work. */
+function offerIdFor(sourceEventId: string): string {
+  return createHash("sha256").update(`homes-search-offer:${sourceEventId}`).digest("hex").slice(0, 32);
+}
+
 /** The channel also carries an interactive body at the top level (as `homesReply` does) for its consumers and tests. */
 function interactiveWithBody(payload: WhatsAppOutboundMessagePayload): WhatsAppOutboundMessagePayload {
   if (payload.messageType === "interactive" && payload.body === undefined && payload.interactive?.body) {
@@ -369,23 +378,42 @@ async function storeHomesSearchOffer(
 ): Promise<void> {
   await db.execute(
     `INSERT INTO homes_search_events (id, tenant_id, subscription_id, participant_id, actor_id, event_type, from_status, to_status, subscription_version, source_event_id, trace_id, metadata_json, created_at)
-     VALUES ($1, $2, $3, $4, $5, 'search_offer_rendered', NULL, NULL, $6, $7, $8, $9, $10)
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9, $10, $11)
      ON CONFLICT (tenant_id, subscription_id, source_event_id, event_type) DO NOTHING`,
-    [randomUUID(), input.tenantId, input.subscriptionId, input.participantId, input.actorId, input.version, input.sourceEventId, input.traceId, JSON.stringify(input.offer), input.now],
+    [randomUUID(), input.tenantId, input.subscriptionId, input.participantId, input.actorId, OFFER_RENDERED_EVENT, input.version, input.sourceEventId, input.traceId, JSON.stringify(input.offer), input.now],
   );
 }
 
-/** Reads the latest offer rendered for the draft; undefined when none exists or it is unparsable. */
-async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string }): Promise<PresentationOffer | undefined> {
-  const row = await db.queryOne<{ metadata_json: string }>(
-    `SELECT metadata_json FROM homes_search_events
-     WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = 'search_offer_rendered'
-     ORDER BY created_at DESC, subscription_version DESC, id DESC LIMIT 1`,
-    [input.tenantId, input.subscriptionId],
+/** Retires the current offer once a later reply answers anything other than the offered choices. */
+async function retireHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string; participantId: string; actorId: string; sourceEventId: string; traceId: string; offerId: string; version: number; now: string }): Promise<void> {
+  await db.execute(
+    `INSERT INTO homes_search_events (id, tenant_id, subscription_id, participant_id, actor_id, event_type, from_status, to_status, subscription_version, source_event_id, trace_id, metadata_json, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9, $10, $11)
+     ON CONFLICT (tenant_id, subscription_id, source_event_id, event_type) DO NOTHING`,
+    [randomUUID(), input.tenantId, input.subscriptionId, input.participantId, input.actorId, OFFER_RETIRED_EVENT, input.version, `${input.sourceEventId}:retire:${input.offerId}`, input.traceId, JSON.stringify({ offerId: input.offerId }), input.now],
   );
-  if (!row) return undefined;
+}
+
+/** Reads the draft's current offer; undefined when none exists, it was retired, or it is unparsable. */
+async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string }): Promise<PresentationOffer | undefined> {
+  const rendered = await db.queryOne<{ metadata_json: string; created_at: string; id: string }>(
+    `SELECT metadata_json, created_at, id FROM homes_search_events
+     WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [input.tenantId, input.subscriptionId, OFFER_RENDERED_EVENT],
+  );
+  if (!rendered) return undefined;
+  const retired = await db.queryOne<{ created_at: string; id: string }>(
+    `SELECT created_at, id FROM homes_search_events
+     WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [input.tenantId, input.subscriptionId, OFFER_RETIRED_EVENT],
+  );
+  if (retired && retired.created_at > rendered.created_at) {
+    return undefined;
+  }
   try {
-    return JSON.parse(row.metadata_json) as PresentationOffer;
+    return JSON.parse(rendered.metadata_json) as PresentationOffer;
   } catch {
     return undefined;
   }
@@ -393,17 +421,17 @@ async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; 
 
 type HomesSearchOfferResolution =
   | { kind: "matched"; label: string }
-  | { kind: "recovery"; result: HomesSupplyConversationResult }
   | { kind: "none" };
 
 /**
- * Resolves the latest draft offer against the inbound reply. A resolved choice is handed back as
- * its canonical label so the existing version-checked write path applies it; a rejected tap returns
- * an accurate recovery reply; a rejected or unrecognised typed reply falls through unchanged.
+ * Resolves the latest draft offer against a typed reply. A resolved choice is handed back as its
+ * canonical label so the existing version-checked write path applies it; ordinals never resolve;
+ * any other reply retires the offer and falls through unchanged (a tap is intercepted earlier, in
+ * `processHomesConversation`).
  */
 async function resolveHomesSearchOfferReply(
   db: AppDatabase,
-  input: { tenantId: string; event: WhatsAppInboundWebhookEvent },
+  input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent },
   participant: HomesParticipant,
   draft: HomesSearchSubscription,
   now: string,
@@ -412,8 +440,10 @@ async function resolveHomesSearchOfferReply(
   if (!offer) return { kind: "none" };
 
   const body = input.event.body?.trim() ?? "";
-  const isTap = input.event.messageType === "interactive" && offerIdFromControlId(body) !== undefined;
-  const resolution = resolveOfferReply(offer, isTap ? { tappedId: body } : { text: body }, {
+  // Ordinals ("1st", "the 2nd", "the third one") keep today's behaviour on this step.
+  if (input.event.messageType !== "interactive" && ORDINAL_REPLY.test(normalizeReplyText(body))) return { kind: "none" };
+
+  const resolution = resolveOfferReply(offer, { text: body }, {
     participant: participant.id,
     workspace: input.tenantId,
     goal: draft.id,
@@ -423,12 +453,56 @@ async function resolveHomesSearchOfferReply(
   });
 
   if (resolution.status === "resolved") return { kind: "matched", label: resolution.choice.label };
-  if (resolution.status === "paginate") return { kind: "none" };
-  if (isTap) return { kind: "recovery", result: rejectedOfferReply(resolution.reason, draft.id) };
+  // A reply that asks anything else retires the offer so a later "1"/"the first" cannot pick today.
+  await retireHomesSearchOffer(db, {
+    tenantId: input.tenantId, subscriptionId: draft.id, participantId: participant.id, actorId: input.event.fromPhoneNumber,
+    sourceEventId: input.sourceEventId, traceId: input.traceId, offerId: offer.offerId, version: draft.version, now,
+  });
   return { kind: "none" };
 }
 
-function rejectedOfferReply(reason: RejectionReason, subscriptionId: string): HomesSupplyConversationResult {
+/** Input shape shared by the demand handler and the tap interception. */
+export type HomesDemandInput = {
+  tenantId: string; conversationIdentity: string; routeId: string; sourceEventId: string; traceId: string;
+  event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean };
+  canonical?: CanonicalParticipantContext;
+};
+
+/**
+ * Consumes an engine-rendered offer tap before any vertical routing, with or without a draft: a
+ * resolvable tap is applied through the demand flow; a stale/foreign/expired tap replies accurately
+ * and writes nothing; a replayed tap continues as a replay instead of reporting a change.
+ */
+export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandInput): Promise<HomesSupplyConversationResult | undefined> {
+  const now = input.now ?? new Date().toISOString();
+  const body = input.event.body?.trim() ?? "";
+  const offerId = input.event.messageType === "interactive" ? offerIdFromControlId(body) : undefined;
+  if (offerId === undefined) return undefined;
+
+  const participant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
+  const draft = participant ? await findHomesSearchDraft(db, { tenantId: input.tenantId, participantId: participant.id, conversationIdentity: input.conversationIdentity }) : undefined;
+  if (!participant || !draft || draft.status !== "draft") return rejectedOfferReply("unknown_id");
+
+  const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  if (!offer || offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
+
+  // A replayed tap event (its criteria write already exists) continues as a replay.
+  const replayed = await db.queryOne<{ id: string }>(
+    "SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND source_event_id = $3 LIMIT 1",
+    [input.tenantId, draft.id, `${input.sourceEventId}:criteria`],
+  );
+  if (replayed) return await processHomesDemandConversation(db, { ...input, event: { ...input.event, body: "resume" } });
+
+  const resolution = resolveOfferReply(offer, { tappedId: body }, {
+    participant: participant.id, workspace: input.tenantId, goal: draft.id,
+    subjectVersion: String(draft.version), currentOfferId: offer.offerId, now,
+  });
+  if (resolution.status === "resolved") return await processHomesDemandConversation(db, { ...input, event: { ...input.event, body: resolution.choice.label } });
+  if (resolution.status === "paginate") return undefined;
+  return rejectedOfferReply(resolution.reason);
+}
+
+function rejectedOfferReply(reason: RejectionReason, subscriptionId?: string): HomesSupplyConversationResult {
   return response("homes_search_offer_rejected",
     homesReply(`${rejectionNotice(reason)} Nothing was changed.`, [{ id: "resume", title: "Continue search" }]),
     0, subscriptionId);
