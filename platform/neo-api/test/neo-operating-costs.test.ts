@@ -363,3 +363,62 @@ test("M2 an unpriced completion can replay and later settle with a verified amou
   assert.equal(actual.state, "actual");
   assert.equal(actual.amount_minor, "30.000000000000000000");
 });
+
+const repair = (provider: string): CostInput => ({ ...key, environment: "test", provider, category: "read",
+  sourceOperationId: provider, attemptId: "one", capability: "discovery", disposition: "overhead", occurredAt: date,
+  quantity: "2", outcome: "success", evidence: "actual" });
+const ngn = (minorPerUnit: string) => ({ currency: "NGN", tiers: [{ from: "0", minorPerUnit }] });
+
+test("N2 a receipt first seen on an unpriced revision still settles once the rate loads", async () => {
+  const input = repair("n2-receipt");
+  await recordCost(db, { ...input, quantity: null, outcome: "unknown", evidence: "pending" });
+  const done = { ...input, receiptRef: "n2-receipt-line" };
+  assert.equal((await recordCost(db, done, true)).state, "missing");
+  const owner = await workspace("+2348030517030");
+  const message = { ...owner, provider: "meta", market: "YY", occurredAt: date, sourceOperationId: "n2-wa", attemptId: "one",
+    category: "utility" as const, volumeAccount: "n2-wa", outcome: "success" as const };
+  await recordWhatsAppCost(db, { ...message, billing: "unknown", outcome: "unknown" });
+  const billable = { ...message, billing: "billable" as const, receiptRef: "n2-wa-line" };
+  assert.equal((await recordWhatsAppCost(db, billable)).state, "missing");
+  await addRate("n2-receipt-rate", { provider: "n2-receipt", category: "read" }, date, ngn("5"));
+  await addRate("n2-wa-rate", { provider: "meta", product: "whatsapp", model: "", operation: "send", market: "YY",
+    category: "utility", unit: "message" }, date, ngn("25"));
+  const actual = await recordCost(db, done, true);
+  assert.equal(actual.amount_minor, "10.000000000000000000");
+  assert.equal((await recordCost(db, done, true)).id, actual.id);
+  const sent = await recordWhatsAppCost(db, billable);
+  assert.equal(sent.amount_minor, "25.000000000000000000");
+  assert.equal((await recordWhatsAppCost(db, billable)).id, sent.id);
+});
+
+test("N2 one reconciliation reference can report a charge unpriced and then actual", async () => {
+  const observed = { currency: "NGN", amountMinor: "9" };
+  const first = { ...repair("n2-reference"), reconciliationRef: "n2-line" };
+  assert.equal((await recordCost(db, first)).state, "missing");
+  const priced = await recordCost(db, { ...first, observed }, true);
+  assert.equal(priced.amount_minor, "9.000000000000000000");
+  assert.equal((await recordCost(db, { ...first, observed }, true)).id, priced.id);
+
+  const later = { ...repair("n2-reference-later"), reconciliationRef: "n2-later-line" };
+  await recordCost(db, { ...later, reconciliationRef: undefined, quantity: null, outcome: "unknown", evidence: "pending" });
+  assert.equal((await recordCost(db, later, true)).state, "missing");
+  assert.equal((await recordCost(db, { ...later, observed }, true)).amount_minor, "9.000000000000000000");
+});
+
+test("N2 a final result replaces an unknown estimate and closes its hold", async () => {
+  const { input, enable } = await reviewBudget("031");
+  await enable();
+  await reserveOperatingCost(db, input);
+  const estimate = await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: "1", evidence: "estimated",
+    observed: { currency: "NGN", amountMinor: "50" } });
+  assert.equal(estimate.state, "estimated");
+  const actual = await settleOperatingCost(db, { ...input, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "20" } });
+  assert.equal(actual.amount_minor, "20.000000000000000000");
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_reservations WHERE workspace_id=$1 AND settled_at IS NULL", [input.workspaceId]), undefined);
+  // A finished estimate only changes through an explicit adjustment.
+  const done = { ...input, attemptId: "completed-estimate", outcome: "success" as const, quantity: "1", evidence: "estimated" as const,
+    observed: { currency: "NGN", amountMinor: "5" } };
+  const completed = await settleOperatingCost(db, done);
+  assert.equal((await settleOperatingCost(db, { ...done, evidence: "actual", observed: { currency: "NGN", amountMinor: "6" } })).id, completed.id);
+});

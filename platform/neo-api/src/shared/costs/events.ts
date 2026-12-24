@@ -92,12 +92,14 @@ function inputKey(input: CostAttempt) {
   return [input.environment, costScopeKey(input), input.sourceOperationId, input.attemptId, input.category];
 }
 
+type CurrentCost = CostEvent & { root_id: string; outcome: CostInput["outcome"] };
+
 export function findCurrentCost(db: AppDatabase, input: CostAttempt) {
-  return db.queryOne<CostEvent & { root_id: string }>(`SELECT ${eventFields},root_id FROM neo_current_cost_events
+  return db.queryOne<CurrentCost>(`SELECT ${eventFields},root_id,outcome FROM neo_current_cost_events
     WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5`, inputKey(input));
 }
 
-function costEventFields({ root_id: _rootId, ...event }: CostEvent & { root_id: string }): CostEvent {
+function costEventFields({ root_id: _rootId, outcome: _outcome, ...event }: CurrentCost): CostEvent {
   return event;
 }
 
@@ -108,6 +110,11 @@ async function fx(db: AppDatabase, currency: string | null, date: Date) {
     on: result?.effective_on ?? null, estimated: result?.confidence === "estimated" };
 }
 
+/**
+ * Appends the first observation of a charge line, or settles one that is still open. A line is open while its
+ * amount is unknown, or while it holds an estimate for an unknown outcome. A completed estimate is final here
+ * and changes only through adjustCost.
+ */
 export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = false) {
   validateReferences(input.sourceOperationId, input.attemptId, input.category, input.capability, input.budgetCategory, input.provider, input.product,
     input.model, input.operation, input.market, input.unit, input.activityId, input.conversationId, input.correlationId,
@@ -119,15 +126,19 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
   if (!input.workspaceId && !input.participantId && input.disposition !== "overhead") throw new Error("A direct cost requires an owner.");
   return db.transaction(async (tx) => {
     await lockCostScope(tx, input);
-    const matchingReceipt = await findReceipt(tx, input);
+    const references = await findReferences(tx, input);
     const latest = await findCurrentCost(tx, input);
     const rootId = latest?.root_id;
     const current = latest ? costEventFields(latest) : undefined;
-    const terminalEvidence = input.outcome !== "unknown" && input.evidence !== "pending";
-    const canResolve = current && current.amount_minor === null && terminalEvidence && (resolveUnpriced || current.state === "pending");
-    if (matchingReceipt && (!canResolve || matchingReceipt.id !== rootId || matchingReceipt.revision !== 0)) {
-      return matchingReceipt.id === rootId && current ? current : matchingReceipt;
+    const otherCharge = references.find((match) => match.root_id !== rootId);
+    if (otherCharge) {
+      return (await tx.queryOne<CostEvent>(`SELECT ${eventFields} FROM neo_current_cost_events WHERE root_id=$1`,
+        [otherCharge.root_id]))!;
     }
+    const terminalEvidence = input.outcome !== "unknown" && input.evidence !== "pending";
+    const interimEstimate = latest?.outcome === "unknown" && latest.amount_minor !== null && latest.state !== "adjusted";
+    const canResolve = current && terminalEvidence
+      && (current.amount_minor === null ? resolveUnpriced || current.state === "pending" : interimEstimate);
     if (current && !canResolve) return current;
     const prior = canResolve ? await tx.queryOne<{ occurred_at: string | Date; same_measurement: boolean }>(
       `SELECT root.occurred_at,
@@ -139,7 +150,11 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
         current.id, input.quantity, input.outcome]) : undefined;
     if (canResolve && !prior) throw new Error("Operating cost settlement does not match the original scope.");
     const occurredAt = prior ? new Date(prior.occurred_at) : input.occurredAt;
-    const reconciliationRef = input.reconciliationRef ?? (canResolve ? `settlement:${rootId}:${current.revision + 1}` : undefined);
+    // Earlier revisions keep their references; a settlement repeating one takes a derived reference.
+    const usedReference = references.some((match) => match.reconciliation_ref === input.reconciliationRef);
+    const usedReceipt = references.some((match) => match.receipt_ref === input.receiptRef);
+    const reconciliationRef = (usedReference ? undefined : input.reconciliationRef)
+      ?? (canResolve ? `settlement:${rootId}:${current.revision + 1}` : undefined);
 
     const rate = await findCostRate(tx, { ...input, operation: input.priceOperation ?? input.operation }, occurredAt);
     const quantity = input.quantity;
@@ -161,6 +176,8 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
     const conversion = await fx(tx, currency, occurredAt);
     if (current?.state === "missing" && amount === null && prior?.same_measurement) return current;
+    // Later evidence without a price never erases a known amount.
+    if (current && current.amount_minor !== null && amount === null) return current;
     const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
@@ -175,14 +192,15 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       input.retry ?? false, input.capability, input.provider, input.product, input.model ?? "", input.operation, input.market,
       input.category, input.unit, quantity, free, currency, amount, rate?.id ?? null, conversion.id, conversion.ratio,
       conversion.on, occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
-      matchingReceipt ? null : input.receiptRef ?? null, reconciliationRef ?? null, rootId ?? null, current ? current.revision + 1 : 0,
+      usedReceipt ? null : input.receiptRef ?? null, reconciliationRef ?? null, rootId ?? null, current ? current.revision + 1 : 0,
       input.budgetCategory ?? input.category, input.avoidedNgnMinor ?? null]))!;
   });
 }
 
-async function findReceipt(db: AppDatabase, input: CostInput) {
-  if (!input.receiptRef && !input.reconciliationRef) return;
-  return db.queryOne<CostEvent>(`SELECT ${eventFields} FROM neo_cost_events
+async function findReferences(db: AppDatabase, input: CostInput) {
+  if (!input.receiptRef && !input.reconciliationRef) return [];
+  return db.query<{ root_id: string; receipt_ref: string | null; reconciliation_ref: string | null }>(`
+    SELECT coalesce(corrects_id,id) AS root_id,receipt_ref,reconciliation_ref FROM neo_cost_events
     WHERE environment=$1 AND scope_key=$2 AND provider=$3 AND category=$4
       AND (receipt_ref=$5 OR reconciliation_ref=$6)`,
   [input.environment, costScopeKey(input), input.provider, input.category,
