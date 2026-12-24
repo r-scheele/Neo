@@ -20,6 +20,7 @@ import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights"
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
+import { neoTaskWakeOutbox, sweepNeoTaskWakes } from "../neo-core/task-wakes";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
@@ -412,6 +413,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let lastNeoDocumentCleanup = 0;
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
+  let lastTaskWakeSweep = 0;
   let lastIdentityProofPurge = 0;
   const checkpoint = () => {
     if (shuttingDown || input.workerEnabled?.() === false) return;
@@ -472,10 +474,19 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
+        if (env.NEO_TASK_WAKE_PRODUCTION_ENABLED && !shuttingDown && input.workerEnabled?.() !== false
+          && Date.now() - lastTaskWakeSweep >= 1_000) {
+          lastTaskWakeSweep = Date.now();
+          await sweepNeoTaskWakes(db).then(({ failures }) => {
+            if (failures && env.APP_ENV !== "test") console.error("Neo task wake sweeps failed", failures);
+          }).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo task wake sweep failed", durableWorkerFailureCode(error));
+          });
+        }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, taskWakeOutbox: neoTaskWakeOutbox }, { workerId });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {

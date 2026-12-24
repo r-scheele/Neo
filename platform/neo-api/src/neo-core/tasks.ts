@@ -152,7 +152,8 @@ function mapTaskError(error: unknown): never {
   if (code === "23514" || code === "23503") {
     const detail = (error as Error).message;
     console.warn("Neo task constraint refused", { code, detail });
-    const expected = ["Task nesting may contain at most 20 levels", "Settle timely task completion before retrying expiry"];
+    const expected = ["Task nesting may contain at most 20 levels", "Settle timely task completion before retrying expiry",
+      "Settle timely task wake signal before retrying expiry"];
     throw new NeoTaskError("invalid", expected.includes(detail) ? detail : "Task operation is not allowed.");
   }
   throw error;
@@ -178,18 +179,18 @@ async function loadTask(db: AppDatabase, owner: Owner, taskId: string): Promise<
   return row;
 }
 
-async function lockTaskGraph(db: AppDatabase, owner: Owner, taskId: string, cascade: boolean): Promise<TaskRow> {
+async function lockTaskGraph(db: AppDatabase, owner: Owner, taskId: string, cascade: boolean, skipLocked = false): Promise<TaskRow> {
   const root = await db.queryOne<{ id: string }>(
     `WITH RECURSIVE ancestors AS (
        SELECT id, parent_id FROM neo_tasks WHERE id = $1 AND owner_key = $2
        UNION ALL SELECT parent.id, parent.parent_id FROM neo_tasks parent JOIN ancestors child ON parent.id = child.parent_id
      )
      SELECT root.id FROM neo_tasks root JOIN ancestors ON root.id = ancestors.id
-     WHERE root.parent_id IS NULL FOR UPDATE OF root`,
+     WHERE root.parent_id IS NULL FOR UPDATE OF root${skipLocked ? " SKIP LOCKED" : ""}`,
     [reference(taskId), owner.ownerKey],
   );
   const task = await loadTask(db, owner, taskId);
-  if (!root) throw new NeoTaskError("not_found", "Task not found.");
+  if (!root) throw new NeoTaskError(skipLocked ? "conflict" : "not_found", "Task graph is unavailable.");
   if (cascade) {
     await db.query(
       `WITH RECURSIVE descendants AS (
@@ -325,12 +326,63 @@ export async function settleNeoTask(db: AppDatabase, input: TransitionRequest & 
     invalid("Invalid worker task operation.");
   }
   if (!Array.isArray(input.expectedAncestorEpochs)) invalid("Worker settlement requires the task ancestor fence.");
-  const task = await db.queryOne<TaskRow>("SELECT * FROM neo_tasks WHERE id = $1", [reference(input.taskId)]);
+  return withStoredTaskOwner(db, input.taskId, ["expire", "reconcile", "resolve"].includes(input.action.operation),
+    (transaction, owner) => applyTaskTransition(transaction, owner, input, timestamp(now), true));
+}
+
+/** Wake work shares the task service's owner and graph locks before taking wake and queue locks. */
+export function withNeoTaskWakeScope<T>(
+  db: AppDatabase, taskId: string, actor: NeoTaskActor | undefined,
+  action: (transaction: AppDatabase, scope: {
+    task: TaskRow; ancestors: TaskEpoch[]; canWake: boolean;
+    transition: (requestId: string, action: AdapterAction, now: string) => ReturnType<typeof applyTaskTransition>;
+  }) => Promise<T>,
+  options: { skipLocked?: boolean; cascade?: boolean; allowWorkspaceExpiry?: boolean } = {},
+) {
+  const allowWorkspaceExpiry = !actor && options.allowWorkspaceExpiry === true;
+  const locked = async (transaction: AppDatabase, owner: Owner) => {
+    const checkWorkspaceWake = allowWorkspaceExpiry && owner.workspaceId !== undefined;
+    const member = checkWorkspaceWake ? await transaction.queryOne(
+      `SELECT member.id FROM neo_workspace_members member JOIN neo_workspace_roles role
+         ON role.id = member.role_id AND role.workspace_id = member.workspace_id
+       WHERE member.workspace_id = $1 AND member.user_id = $2 AND member.status = 'active'
+       FOR SHARE OF member, role`, [owner.workspaceId, owner.actorId],
+    ) : undefined;
+    const liveUser = member && await transaction.queryOne(
+      "SELECT id FROM users WHERE id = $1 AND identity_state = 'active' FOR SHARE", [owner.actorId],
+    );
+    const task = await lockTaskGraph(transaction, owner, taskId, options.cascade === true, options.skipLocked);
+    const canWake = !checkWorkspaceWake || Boolean(liveUser && (await transaction.queryOne<{ allowed: boolean }>(
+      "SELECT neo_task_wake_owner_authorized(task) AS allowed FROM neo_tasks task WHERE id = $1", [taskId],
+    ))?.allowed);
+    const ancestors = await ancestorEpochs(transaction, task);
+    let version = task.state_version;
+    let epoch = task.execution_epoch;
+    return action(transaction, {
+      task, ancestors, canWake,
+      transition: async (requestId, action, now) => {
+        if (!canWake && action.operation !== "expire") throw new NeoTaskError("forbidden", "Task access denied.");
+        const result = await applyTaskTransition(transaction, owner, {
+          taskId, expectedVersion: version, expectedEpoch: epoch,
+          expectedAncestorEpochs: ancestors, requestId, action,
+        }, timestamp(now), true);
+        version = result.version;
+        epoch = result.epoch;
+        return result;
+      },
+    });
+  };
+  return actor ? withOwner(db, actor, true, locked) : withStoredTaskOwner(db, taskId, allowWorkspaceExpiry, locked);
+}
+
+async function withStoredTaskOwner<T>(
+  db: AppDatabase, taskId: string, allowDepartedMember: boolean, settle: (transaction: AppDatabase, owner: Owner) => Promise<T>,
+): Promise<T> {
+  const task = await db.queryOne<TaskRow>("SELECT * FROM neo_tasks WHERE id = $1", [reference(taskId)]);
   if (!task) throw new NeoTaskError("not_found", "Task not found.");
-  const settle = (transaction: AppDatabase, owner: Owner) => applyTaskTransition(transaction, owner, input, timestamp(now), true);
   if (task.tenant_id) {
     const workspaceId = task.tenant_id;
-    if (!["expire", "reconcile", "resolve"].includes(input.action.operation)) {
+    if (!allowDepartedMember) {
       return await withOwner(db, { kind: "workspace", workspaceId, actorUserId: task.initiated_by_user_id }, true, settle);
     }
     try {

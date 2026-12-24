@@ -205,3 +205,13 @@ Production requires separate target authorization and legal approval, a
 production credential boundary, an independently reviewed isolation and
 redaction mechanism, and a separately approved deployment. No production
 provider, operator UI, or persistent paid infrastructure is configured here.
+
+## Recover local task wakes
+
+The existing worker scans saved [task wake rules](../specs/DESIGN-SPEC-0497-task-wakes.md) and hands each accepted occurrence to a `neo_task_wake` outbox command. Pending or expired claims recover on worker restart. A claimed command can resolve as fenced after an edit, pause, cancel or erasure. A dead letter leaves the current rule failed and does not block a sibling. Use the owner-bound task service to inspect the task, rule revision, next due, last outcome and deadline. Queue payloads carry an opaque occurrence ID only.
+
+Inspect queue status and the corresponding `neo_task_wake_occurrences` row by outbox ID. Leave the rule cursor and occurrence history intact. Generic queue replay refuses task wakes. If a failed rule still needs to run, review its deadline and task state, then save the owner-approved rule using its current revision. A saved replacement cannot re-accept a nominal occurrence already queued under that rule ID.
+
+1. Apply migration 177 and upgrade every process that consumes the outbox with `NEO_TASK_WAKE_PRODUCTION_ENABLED=false`. Verify the running build of each `worker` and `all` process sharing that database. Enable production only after every such process recognizes `neo_task_wake`. Old workers can claim commands they cannot settle. Keep production off during any mixed-version rollout.
+2. Before rollback, set `NEO_TASK_WAKE_PRODUCTION_ENABLED=false` on all producers and restart them on the compatible build. Keep its workers running to drain existing wakes. Confirm that there are no pending, retrying, processing or reconciling `neo_task_wake` commands and no orphaned queued occurrences. Investigate existing dead letters before rolling back. Leave migration 177 in place. Keep the wake-compatible build on every process that can erase task data, including the API and fulfilment workers. A drained queue can still contain completed wake data that must be cleared when a held task is erased. If erasure cannot stay on a compatible build, keep that build with wake production off and roll forward with a fix.
+3. To stop one task, use its owner-bound pause or cancel. Those actions fence existing wakes. The phase A task truncation procedure applies only before migration 177. After 177, use the owner-bound erasure procedure to remove task content and its dependent wakes.
