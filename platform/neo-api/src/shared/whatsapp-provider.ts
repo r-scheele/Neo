@@ -28,7 +28,7 @@ const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 
-const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
+const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "button", "template", "flow", "order"];
 
 export const mockWhatsAppProvider: WhatsAppProvider = {
   name: "mock",
@@ -62,6 +62,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       occurredAt: event.occurredAt,
       providerSequence: event.providerSequence,
       channelAddress: whatsappChannelAddress(event.channelAddress),
+      quotedMessageId: event.quotedMessageId,
       rawPayload: event.rawPayload ?? event,
     };
   },
@@ -448,6 +449,7 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     occurredAt: metaOccurredAt(message),
     providerSequence: stringValue(message.timestamp),
     channelAddress: context?.channelAddress,
+    quotedMessageId: optional(stringValue(recordValue(message.context)?.id)),
   };
 }
 
@@ -610,6 +612,12 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
 
     const flow = recordValue(interactive?.nfm_reply);
     return stringValue(buttonReply?.id) ?? stringValue(listReply?.id) ?? stringValue(buttonReply?.title) ?? stringValue(listReply?.title) ?? (flow ? "flow completed" : undefined);
+  }
+
+  if (messageType === "button") {
+    // Template quick reply: the control id arrives in button.payload; text is a display-only fallback.
+    const button = recordValue(message.button);
+    return stringValue(button?.payload) ?? stringValue(button?.text);
   }
 
   if (messageType === "order") {

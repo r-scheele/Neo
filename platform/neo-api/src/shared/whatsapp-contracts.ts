@@ -1,7 +1,7 @@
 import type { ChannelRoute } from "./platform/channel-routing";
 import type { MerchantNinVerificationOutcome } from "./nin-verification";
 
-export type MessageType = "text" | "image" | "video" | "audio" | "document" | "location" | "interactive" | "template" | "flow" | "order";
+export type MessageType = "text" | "image" | "video" | "audio" | "document" | "location" | "interactive" | "button" | "template" | "flow" | "order";
 
 export type WhatsAppInboundWebhookEvent = {
   eventId: string;
@@ -26,6 +26,8 @@ export type WhatsAppInboundWebhookEvent = {
   buyerCheckoutFlowResultDigest?: string;
   channelAddress?: { businessAccountId: string; phoneNumberId: string };
   channelRoute?: ChannelRoute;
+  /** Id of the message this message quotes (`message.context.id`), when present. */
+  quotedMessageId?: string;
 };
 
 export type WhatsAppInteractiveMessage =
