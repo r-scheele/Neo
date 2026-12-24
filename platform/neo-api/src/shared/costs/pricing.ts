@@ -18,12 +18,13 @@ export type CostRate = {
   volume_group: string | null;
   context_threshold: string | null;
   metered_by_volume: boolean;
+  flat: boolean;
 };
 
 const rateFields = `id, currency, monthly_free_units, confidence, volume_group,
   (SELECT substring(tier->>'context' FROM '[0-9,]+') FROM jsonb_array_elements(coalesce(source_record->'tiers','[]')) tier
     WHERE tier->>'context' ~ '^long [(]>[0-9,]+ input tokens[)]$' LIMIT 1) AS context_threshold,
-  monthly_free_units > 0 OR jsonb_array_length(tiers) > 1 AS metered_by_volume`;
+  monthly_free_units > 0 OR jsonb_array_length(tiers) > 1 AS metered_by_volume, jsonb_array_length(tiers) = 1 AS flat`;
 
 export function findCostRate(db: AppDatabase, key: RateKey, occurredAt: Date) {
   return db.queryOne<CostRate>(`

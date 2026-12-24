@@ -3,9 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
 import { boundOperatingCost, reconcileOperatingReservation, reserveOperatingCost } from "../shared/costs/budgets";
-import { adjustCost, findCurrentCost, recordCost, type CostInput } from "../shared/costs/events";
-import { observeOperatingCost } from "../shared/costs/metering";
-import { firecrawlRateKey, findCostRateVersion, priceCostQuantity } from "../shared/costs/pricing";
+import { adjustCost, findCurrentCost, recordCost, repriceCost, type CostInput } from "../shared/costs/events";
+import { clearMeteringGap, observeOperatingCost, recordMeteringGap } from "../shared/costs/metering";
+import { firecrawlRateKey } from "../shared/costs/pricing";
 import type { AppDatabase } from "../shared/db";
 import { DeferredCommandError, enqueueOutboxCommand, isRetryablePostgresError, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
@@ -458,18 +458,18 @@ async function meterFirecrawl(db: AppDatabase, row: Row, state: State, cost: Cos
       : cost.basis === "estimated" ? "estimated" : cost.basis === "waived" ? "non_billable" : "actual";
     const quantity = cost ? String(cost.credits) : null;
     const ref = cost ? `firecrawl:${row.id}:settlement:${version ?? 0}` : undefined;
-    if (version && quantity !== null && ref) {
-      const original = await findCurrentCost(db, key);
-      const rate = original?.rate_id ? await findCostRateVersion(db, original.rate_id) : undefined;
-      // A tiered invoice correction needs the provider's amount for the affected period.
-      if (original && rate && !rate.metered_by_volume && original.amount_minor !== null) {
-        const price = await priceCostQuantity(db, rate, quantity);
-        await adjustCost(db, { ...key, eventId: original.root_id, reconciliationRef: ref, amountMinor: price.amount,
-          currency: rate.currency, quantity });
-        await reconcileOperatingReservation(db, key);
-        return;
+    if (version && quantity !== null && ref && (await findCurrentCost(db, key))?.amount_minor != null) {
+      const price = await repriceCost(db, { ...key, outcome, evidence, quantity }, quantity);
+      const marker = { ...key, source: "firecrawl_correction", budgetCategory: key.category };
+      if (price) {
+        await adjustCost(db, { ...key, ...price, reconciliationRef: ref, quantity });
+        await clearMeteringGap(db, marker);
+      } else {
+        // The recorded amount no longer matches the credits. It stays marked until invoice evidence settles it.
+        await recordMeteringGap(db, marker);
       }
-      if (original?.amount_minor != null) return;
+      await reconcileOperatingReservation(db, key);
+      return;
     }
     await recordCost(db, { ...key, outcome, evidence, quantity, reconciliationRef: ref }, Boolean(ref));
     await reconcileOperatingReservation(db, key);

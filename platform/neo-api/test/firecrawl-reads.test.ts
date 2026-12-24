@@ -1246,6 +1246,45 @@ test("operator role, row lock, overage confirmation, audit and correction protec
   assert.doesNotMatch(JSON.stringify(logs), /public\.example/);
 });
 
+test("tiered credit corrections reprice when the line's position decides it and are marked otherwise", async (t) => {
+  await fake(t, (_call, res) => res.writeHead(502).end());
+  // Earlier reads counted against this account, so start the free allowance empty.
+  await db.execute("DELETE FROM neo_cost_volumes");
+  await db.execute(`INSERT INTO neo_cost_rates (id,provider,product,operation,market,category,unit,currency,effective_at,tiers,
+    monthly_free_units,source_url,verified_on,confidence) VALUES ('correction-extract','firecrawl','firecrawl','extract','global',
+    'read','credit','NGN','2026-01-01','[{"from":"0","minorPerUnit":"5"}]',2,'https://pricing.example.test/rates','2026-01-01','verified')`);
+  const owner = await createUser(db, { phoneNumber: "+2348050000518", roles: ["super_admin"] });
+  const session = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, owner.phoneNumber)).token);
+  const secret = "synthetic-firecrawl-correction-secret";
+  const operator = { cookie: adminSessionCookie(session, secret).split(";")[0], secret };
+  const settlement = createFirecrawlSettlement(db);
+  const instance = service();
+  const settled = async (requestId: string) => {
+    const submitted = await instance.submit(workspace, requestId,
+      { operation: "extract", url: SOURCE, schemaRevision: "amount-v1", fields: { amount: "number" } });
+    await work(instance);
+    await settlement.settle(operator, submitted.id, { used: true, credits: 5 });
+    return submitted.id;
+  };
+  const amount = async (id: string) => (await db.queryOne<{ amount: string }>(
+    "SELECT amount_minor AS amount FROM neo_current_cost_events WHERE source_operation_id=$1", [id]))!.amount;
+  const markers = () => db.query("SELECT source_operation_id AS id FROM neo_cost_metering_gaps WHERE source='firecrawl_correction'");
+  const first = await settled("first");
+  assert.equal(await amount(first), "15.000000000000000000");
+  await settlement.correct(operator, first, { expectedVersion: 0, credits: 4 });
+  assert.equal(await amount(first), "10.000000000000000000");
+  const second = await settled("second");
+  await settled("third");
+  // Later usage depends on how much of the allowance the first read took.
+  await settlement.correct(operator, first, { expectedVersion: 1, credits: 3 });
+  assert.equal(await amount(first), "10.000000000000000000");
+  assert.deepEqual(await markers(), [{ id: first }]);
+  // Past the allowance every credit has one price, so later usage does not matter.
+  await settlement.correct(operator, second, { expectedVersion: 0, credits: 3 });
+  assert.equal(await amount(second), "15.000000000000000000");
+  assert.deepEqual(await markers(), [{ id: first }]);
+});
+
 // Cost rates and limits are immutable, so this stays the last test in the file.
 test("an operator release after a provider 502 restores the operating limit", async (t) => {
   let fail = true;

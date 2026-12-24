@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../db";
 import type { AppEnv } from "../env";
-import { findCostFx, findCostRate, priceCostQuantity, type CostRate, type RateKey } from "./pricing";
+import { findCostFx, findCostRate, findCostRateVersion, priceCostQuantity, type CostRate, type RateKey } from "./pricing";
 
 export type CostScope = {
   environment: AppEnv;
@@ -221,6 +221,35 @@ async function findReferences(db: AppDatabase, input: CostInput) {
       AND (receipt_ref=$5 OR reconciliation_ref=$6)`,
   [input.environment, costScopeKey(input), input.provider, input.category,
     input.receiptRef ?? null, input.reconciliationRef ?? null]);
+}
+
+/**
+ * The amount a line's own rate version gives a corrected quantity, for adjustCost. Undefined when it cannot be
+ * derived: the line has no rate or known position, or later usage was priced from its position.
+ */
+export function repriceCost(db: AppDatabase, input: CostInput, quantity: string) {
+  validateCostDecimal(quantity);
+  return db.transaction(async (tx) => {
+    await lockCostScope(tx, input);
+    const current = await findCurrentCost(tx, input);
+    const rate = current?.rate_id ? await findCostRateVersion(tx, current.rate_id) : undefined;
+    if (!current || !rate) return;
+    let preceding = "0";
+    if (rate.metered_by_volume) {
+      const counted = current.volume_position;
+      if (!counted) return;
+      const placed = await placeCostVolume(tx, input, rate, counted.quantity, counted);
+      // Nothing counted afterwards, or one price for everything past an allowance this line already started beyond.
+      const order = (await tx.queryOne<{ decided: boolean }>(`
+        SELECT quantity = $4::numeric + $5::numeric OR ($6::boolean AND $4::numeric >= $7::numeric) AS decided
+        FROM neo_cost_volumes WHERE environment=$1 AND bucket_key=$2 AND month=$3`,
+      [input.environment, counted.bucket, counted.month, counted.preceding, counted.quantity, rate.flat, rate.monthly_free_units]))!;
+      if (placed.preceding === null || !order.decided) return;
+      preceding = placed.preceding;
+    }
+    const price = await priceCostQuantity(tx, rate, quantity, preceding);
+    return { eventId: current.root_id, amountMinor: price.amount, currency: rate.currency };
+  });
 }
 
 function volumeBucket(input: CostInput, group: string | null, key: Omit<RateKey, "provider">) {
