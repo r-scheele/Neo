@@ -283,6 +283,34 @@ test("deterministic application forms through the durable browser worker", {
     await first.tick();
   });
 
+  for (const mode of ["421-listening", "421-closed"] as const) {
+    await t.test(`${mode} sends one POST and keeps the unresolved duplicate fence`, async () => {
+      const draft = first.packet();
+      const { id } = await first.start(draft);
+      fixture.mode(id, mode);
+      await first.tick();
+      await first.approve(id);
+      try {
+        await first.tick();
+      } finally {
+        await fixture.resume();
+      }
+      await first.tick();
+      assert.equal((await status(id)).status, "pending_verification");
+      assert.equal(first.handoffs.get(id), undefined);
+      const received = fixture.posts.get(id);
+      assert.equal(received?.length, 1);
+      assert.match(received![0].toString(), /candidate@example.invalid/);
+      const revised = { ...draft, scope: { ...draft.scope, revision: 2 } };
+      const key = first.service.packetBinding(first.actor, revised);
+      assert.equal(typeof key, "string");
+      first.packets.set(key as string, revised);
+      assert.deepEqual(await first.service.start(first.actor, key as string),
+        { status: "human_handoff", reason: "duplicate_attempt" });
+      assert.equal(fixture.posts.get(id)?.length, 1);
+    });
+  }
+
   await t.test("different approved revisions of one task can dispatch at most once", async () => {
     const a = first.packet();
     const b = { ...a, scope: { ...a.scope, revision: 2 } };

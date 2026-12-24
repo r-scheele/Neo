@@ -21,7 +21,7 @@ const additions = {
   assessment: '<label>Personal assessment <input name="assessment" required></label>',
 };
 
-type Mode = "rejected" | "success" | "changed" | "changed_group" | "uncertain" | "wrong_receipt" | "redirect307" | "redirect308"
+type Mode = "421-listening" | "421-closed" | "rejected" | "success" | "changed" | "changed_group" | "uncertain" | "wrong_receipt" | "redirect307" | "redirect308"
   | "disconnect" | keyof typeof additions;
 
 function form(run: string, mode: Mode) {
@@ -80,6 +80,7 @@ export async function ownedApplicationPortal() {
   let redirects = 0;
   const receiptReads = new Map<string, number>();
   let port = 9483;
+  let paused: Promise<void> | undefined;
   const server = createServer((request, response) => {
     const url = new URL(request.url!, "http://127.0.0.1");
     const run = url.searchParams.get("run") ?? "";
@@ -113,6 +114,12 @@ export async function ownedApplicationPortal() {
         posts.set(run, seen);
         if (mode === "redirect307" || mode === "redirect308") {
           response.writeHead(mode === "redirect307" ? 307 : 308, { Location: `/redirected?run=${run}` }).end();
+          return;
+        }
+        if (mode === "421-listening" || mode === "421-closed") {
+          if (mode === "421-closed") paused = new Promise<void>((resolve, reject) =>
+            server.close((error) => error ? reject(error) : resolve()));
+          response.writeHead(421).end();
           return;
         }
         if (mode === "rejected") {
@@ -151,6 +158,17 @@ export async function ownedApplicationPortal() {
   }
   return {
     origin: `http://127.0.0.1:${port}`, secret, posts, receiptReads, change: (id: string, transform: (html: string) => string) => changed.set(id, transform), mode: (id: string, mode: Mode) => modes.set(id, mode),
+    async resume() {
+      if (!paused) return;
+      await paused;
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject).listen(port, "127.0.0.1", () => {
+          server.removeListener("error", reject);
+          resolve();
+        });
+      });
+      paused = undefined;
+    },
     redirected: () => redirects, traffic: (id: string) => traffic.get(id) ?? { bytes: 0, connections: 0 },
     close: () => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());

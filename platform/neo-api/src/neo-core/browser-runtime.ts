@@ -471,7 +471,21 @@ export function createNeoBrowserFixtureRuntime(db: AppDatabase, config: {
       }
       let response: Response;
       try {
-        response = await fetch(target, { method, headers, body: init?.body, signal, redirect: "manual" });
+        if (method === "POST") {
+          const payload = new Response(init?.body);
+          const body = await payload.blob();
+          if (closed || !active()) {
+            await init?.submitNotSent?.("stopped_before_fetch");
+            throw new BrowserRunError("blocked");
+          }
+          const contentType = payload.headers.get("content-type");
+          if (contentType && !headers.has("content-type")) headers.set("content-type", contentType);
+          headers.set("content-length", String(body.size));
+          // A one-shot stream prevents fetch from replaying a POST after a 421.
+          response = await fetch(target, { method, headers, body: body.stream(), duplex: "half", signal, redirect: "manual" });
+        } else {
+          response = await fetch(target, { method, headers, body: init?.body, signal, redirect: "manual" });
+        }
       } catch (error) {
         const cause = error instanceof TypeError ? error.cause as NodeJS.ErrnoException | undefined : undefined;
         // A refused TCP connection to the exact loopback endpoint has sent no HTTP request.
