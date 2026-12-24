@@ -122,6 +122,8 @@ export type WhatsAppProvider = {
   name: string;
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
+  /** Parses every message in a Meta webhook delivery, in order, instead of only the first. */
+  parseInboundWebhookBatch?(rawBody: string): WhatsAppInboundWebhookEvent[];
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
   prepareMessageSend?(message: WhatsAppOutboundMessage): Promise<() => MaybePromise<WhatsAppOutboundDelivery>>;
   downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>, options?: WhatsAppMediaDownloadOptions): Promise<WhatsAppDownloadedMedia>;
