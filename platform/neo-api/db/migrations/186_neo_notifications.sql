@@ -11,7 +11,6 @@ CREATE TABLE neo_notification_preferences (
   participant_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   opted_out BOOLEAN NOT NULL DEFAULT FALSE,
   marketing_opted_out BOOLEAN NOT NULL DEFAULT FALSE,
-  last_receipt_order BIGINT NOT NULL DEFAULT 0,
   paused_until TIMESTAMPTZ,
   timezone TEXT,
   delivery_preference TEXT NOT NULL DEFAULT 'all' CHECK (delivery_preference IN ('all', 'action_required', 'on_demand')),
@@ -23,10 +22,29 @@ CREATE TABLE neo_notification_preferences (
   weekly_day INTEGER NOT NULL DEFAULT 1 CHECK (weekly_day BETWEEN 0 AND 6)
 );
 
-CREATE INDEX idx_neo_notification_verified_inbox
-  ON inbox_events ((payload_json::jsonb->'notificationIngress'->>'phone'), receipt_order)
-  WHERE event_type = 'whatsapp_message' AND privacy_erased_at IS NULL
-    AND payload_json::jsonb ? 'notificationIngress';
+-- Verified inbound facts waiting to be applied under the participant lock. A row is deleted once applied.
+-- Message payloads are never parsed in SQL: customer text can hold characters that jsonb rejects.
+CREATE TABLE neo_notification_ingress (
+  inbox_event_id TEXT PRIMARY KEY REFERENCES inbox_events(id) ON DELETE CASCADE,
+  receipt_order BIGINT NOT NULL,
+  phone TEXT NOT NULL,
+  route_id TEXT NOT NULL,
+  route_binding TEXT NOT NULL,
+  window_at TIMESTAMPTZ,
+  command TEXT CHECK (command IN ('stop_all', 'stop_marketing', 'stop_purpose')),
+  purpose TEXT,
+  CHECK ((command IS NOT DISTINCT FROM 'stop_purpose') = (purpose IS NOT NULL))
+);
+CREATE INDEX idx_neo_notification_ingress_pending ON neo_notification_ingress (phone, receipt_order);
+
+CREATE FUNCTION neo_notification_drop_erased_ingress() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM neo_notification_ingress WHERE inbox_event_id = NEW.id;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER neo_notification_erased_ingress AFTER UPDATE OF payload_json, privacy_erased_at ON inbox_events
+  FOR EACH ROW WHEN (NEW.payload_json = '{}' OR NEW.privacy_erased_at IS NOT NULL)
+  EXECUTE FUNCTION neo_notification_drop_erased_ingress();
 
 CREATE TABLE neo_notification_permissions (
   participant_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

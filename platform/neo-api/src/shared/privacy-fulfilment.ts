@@ -158,6 +158,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -235,6 +236,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );

@@ -108,6 +108,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_notification_ingress", category: "workspace_metadata",
+    privacySensitiveFields: fields("inbox_event_id phone window_at command purpose"),
+    nonSensitiveFields: fields("receipt_order route_id route_binding"),
+    retention: { kind: "while_active", note: "Held only until the facts are applied to a participant." },
+    deletion: { method: "participant_erase", note: "Delete by phone, and whenever the owning inbox event is erased." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_notification_intents", category: "workspace_metadata",
     privacySensitiveFields: fields("id participant_id workspace_id task_id deduplication_key supersede_key intent delivery_id seen_at"),
     nonSensitiveFields: fields("route_id purpose delivery_mode expires_at digest_due_at created_at ordinal suppressed_reason"),

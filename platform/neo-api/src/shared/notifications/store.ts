@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../db";
 import { enqueueOutboxCommand, NEO_NOTIFICATION } from "../durable-queue";
 import { instant, isInteger, validateNotificationIntent, type NotificationIntent } from "./contract";
+import { guardNotificationContent } from "./disclosure";
 import { getNotificationPreferences, notificationParticipant, withNotificationParticipant } from "./preferences";
 import { digestPeriod } from "./time";
 
@@ -81,7 +82,18 @@ async function queueNotificationDelivery(
   tx: AppDatabase, items: readonly StoredNotificationIntent[], now: string, notBefore: string,
   period?: { scope: string; date: string; end: string },
 ) {
-  const [{ intent }] = items;
+  const allowed: StoredNotificationIntent[] = [];
+  for (const item of items) {
+    const { intent } = item;
+    const disclosure = await guardNotificationContent(tx, {
+      eventId: item.id, tenantId: intent.workspaceId ?? "neo", participantId: intent.participantId,
+      parameters: Object.values(intent.data).map(String),
+    });
+    if (disclosure.allowed) allowed.push(item);
+    else await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'disclosure_blocked' WHERE id = $1", [item.id]);
+  }
+  if (!allowed.length) return false;
+  const [{ intent }] = allowed;
   const id = randomUUID();
   const delivery = await tx.queryOne<{ id: string }>(
     `INSERT INTO neo_notification_deliveries
@@ -94,14 +106,14 @@ async function queueNotificationDelivery(
   const claimed = await tx.execute(
     `UPDATE neo_notification_intents SET delivery_id = $1 WHERE id = ANY($2::text[])
        AND participant_id = $3 AND delivery_id IS NULL AND suppressed_reason IS NULL`,
-    [id, items.map((item) => item.id), intent.participantId],
+    [id, allowed.map((item) => item.id), intent.participantId],
   );
-  if (claimed.changes !== items.length) throw new Error("Notification bundle changed during scheduling.");
+  if (claimed.changes !== allowed.length) throw new Error("Notification bundle changed during scheduling.");
   const { command } = await enqueueOutboxCommand(tx, {
     domain: NOTIFICATION_DOMAIN, commandContractVersion: NOTIFICATION_COMMAND_VERSION, commandType: NEO_NOTIFICATION,
     tenantId: intent.workspaceId ?? "neo", aggregateType: NOTIFICATION_DOMAIN, aggregateId: id, payload: { deliveryId: id },
     idempotencyKey: `notification:${id}`, provider: "whatsapp", orderingSequence: 1,
-    priority: items.some((item) => item.intent.priority === "action_required") ? 20 : 100,
+    priority: allowed.some((item) => item.intent.priority === "action_required") ? 20 : 100,
     now, notBefore, maxAttempts: 4,
   });
   await tx.execute("UPDATE neo_notification_deliveries SET outbox_id = $2 WHERE id = $1", [id, command.id]);
@@ -140,7 +152,15 @@ async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) 
   const bucket = JSON.stringify([scope.task_id, scope.purpose, scope.delivery_mode, scope.language]);
   return await db.transaction(async (tx) => {
     const participant = await notificationParticipant(tx, scope.participant_id);
-    if (!participant) return false;
+    if (!participant) {
+      // Suspension can be lifted, so keep the items and look again tomorrow instead of on every sweep.
+      await tx.execute(
+        `UPDATE neo_notification_intents SET digest_due_at = $3::timestamptz + INTERVAL '1 day'
+         WHERE participant_id = $1 AND delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at <= $2`,
+        [scope.participant_id, now, now],
+      );
+      return false;
+    }
     return await tx.withAdvisoryLock(`canonical-participant:${participant.phone}`, async () => {
       if ((await notificationParticipant(tx, scope.participant_id))?.phone !== participant.phone) return false;
       const bucketFilter = `participant_id = $1 AND task_id IS NOT DISTINCT FROM $2 AND purpose = $3 AND delivery_mode = $4
@@ -235,6 +255,10 @@ export async function eraseParticipantNotifications(db: AppDatabase, participant
     await tx.execute("DELETE FROM neo_notification_intents WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_deliveries WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_windows WHERE participant_id = $1", [participantId]);
+    await tx.execute(
+      `DELETE FROM neo_notification_ingress
+       WHERE phone IN (SELECT canonical_participant_phone_key(phone_number) FROM users WHERE id = $1)`, [participantId],
+    );
     await tx.execute("DELETE FROM neo_notification_permissions WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_preferences WHERE participant_id = $1", [participantId]);
   });
