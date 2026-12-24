@@ -857,6 +857,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
             homesNotificationBeta: homesBetaPolicy,
+            allowMockNotificationRoute: notificationsEnabled,
             prepareSensitiveEvent: async (event) => {
               const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
               if (!isIdentityFlow) return event;

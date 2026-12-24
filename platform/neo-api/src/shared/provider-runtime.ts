@@ -433,6 +433,7 @@ type WhatsAppCallbackInput = {
   now?: string;
   closedBeta?: ClosedBetaPolicy;
   homesNotificationBeta?: ClosedBetaPolicy;
+  allowMockNotificationRoute?: boolean;
   registrationProgrammes?: Parameters<typeof sanitizeNeoRegistrationInbound>[1];
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
@@ -493,7 +494,12 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
   let notificationInbound: WhatsAppInboundWebhookEvent | undefined;
   try {
     event = input.provider.parseInboundWebhook(input.rawBody);
-    if (input.channelRoutes) route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event);
+    if (input.channelRoutes) {
+      // The test adapter signs the mock envelope for a configured WhatsApp route.
+      const routeProvider = input.allowMockNotificationRoute && input.provider.name === "mock"
+        && (input.environment === "local" || input.environment === "test") ? "meta" : input.provider.name;
+      route = resolveInboundRoute(input.channelRoutes, routeProvider, input.environment, event);
+    }
     notificationInbound = event;
     if (route?.domain === NEO_REGISTRATION_DOMAIN) {
       event = sanitizeNeoRegistrationInbound({ ...event, channelRoute: route }, input.registrationProgrammes ?? []);

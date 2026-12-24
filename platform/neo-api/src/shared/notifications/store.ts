@@ -161,14 +161,15 @@ async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) 
 }
 
 const historyProjection = `SELECT intent.id, intent.task_id AS "taskId", intent.purpose,
-    intent.intent->>'eventType' AS "eventType", intent.created_at AS "createdAt", intent.seen_at AS "seenAt",
+    intent.intent->>'eventType' AS "eventType", intent.intent->'data' AS data,
+    intent.created_at AS "createdAt", intent.seen_at AS "seenAt",
     COALESCE(CASE WHEN intent.suppressed_reason = 'delivery_preference' THEN 'held'
       WHEN intent.suppressed_reason IS NOT NULL THEN 'suppressed' END, delivery.state, 'queued') AS state,
     COALESCE(intent.suppressed_reason, delivery.reason_code) AS "reasonCode"
   FROM neo_notification_intents intent LEFT JOIN neo_notification_deliveries delivery ON delivery.id = intent.delivery_id`;
 
 type Activity = {
-  id: string; taskId: string | null; purpose: string; eventType: string; createdAt: Date; seenAt: Date | null; state: NotificationState; reasonCode: string | null;
+  id: string; taskId: string | null; purpose: string; eventType: NotificationIntent["eventType"]; data: NotificationIntent["data"]; createdAt: Date; seenAt: Date | null; state: NotificationState; reasonCode: string | null;
 };
 
 export async function listNotificationActivity(db: AppDatabase, participantId: string, limit = 50) {

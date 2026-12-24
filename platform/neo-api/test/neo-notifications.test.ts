@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { createAppServer } from "../src/entry/dev-server";
 import { createNeoTask, transitionNeoTask } from "../src/neo-core/tasks";
 import type { ClosedBetaPolicy } from "../src/shared/closed-beta";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -9,7 +12,7 @@ import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
-import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import type { MetaWhatsAppStatusReceipt } from "../src/shared/whatsapp-provider";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
 import {
@@ -744,4 +747,46 @@ test("a service window that closes during payload preparation causes a fresh dec
   await f.tick();
   await state(f, id, "held", "template_unavailable");
   assert.equal(f.sends.length, 0);
+}));
+
+test("enabled local worker sends through a registered, signed mock WhatsApp route", () => withDb(async (f) => {
+  const env = readEnv({
+    APP_ENV: "test", DATABASE_URL: testPostgresDatabaseUrl(), NEO_NOTIFICATION_DISPATCH_ENABLED: "true",
+    MOCK_WHATSAPP_PROVIDER: "true", META_WHATSAPP_BUSINESS_ACCOUNT_ID: "12345", META_WHATSAPP_PHONE_NUMBER_ID: "12346",
+  });
+  const sends: string[] = [];
+  const server = createAppServer({ db: f.db, env, whatsappProvider: {
+    ...mockWhatsAppProvider,
+    async sendMessage(message) {
+      if (message.commandContext?.statusCallbackData?.startsWith("neo-notification:")) sends.push(message.toPhoneNumber);
+      return { providerMessageId: `wamid.${randomUUID()}` };
+    },
+  } });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address() as { port: number };
+    const now = new Date().toISOString();
+    const raw = JSON.stringify({
+      eventId: randomUUID(), providerMessageId: "wamid.smoke-inbound", fromPhoneNumber: phone, messageType: "text",
+      body: "Hello Neo", occurredAt: now, channelAddress: { businessAccountId: "12345", phoneNumberId: "12346" },
+    });
+    const response = await fetch(`http://127.0.0.1:${address.port}/webhooks/whatsapp`, {
+      method: "POST", body: raw,
+      headers: {
+        "x-neo-whatsapp-signature": "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(raw).digest("hex"),
+      },
+    });
+    assert.equal(response.status, 200, await response.text());
+    await f.allow();
+    await setNotificationPreferences(f.db, f.participantId, { quietFrom: 0, quietTo: 0 });
+    const { id } = await publishNotificationIntent(f.db, f.make({
+      routeId: "commerce-primary", expiresAt: shift(now, 5 * minute),
+    }));
+    for (let check = 0; check < 100 && (await f.get(id))?.state === "queued"; check++) await delay(100);
+    await state(f, id, "accepted");
+    assert.deepEqual(sends, [phone]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
 }));
