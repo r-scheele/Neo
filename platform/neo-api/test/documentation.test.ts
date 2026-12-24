@@ -47,6 +47,9 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.match(overview.body, /Neo helps people buy and sell products through WhatsApp/);
   assert.match(overview.body, /A buyer's journey/);
   assert.match(overview.body, /A seller's journey/);
+  // The guide calls a feature working only after the owner confirms it.
+  assert.match(overview.body, /Being tested<\/span> Finding products/);
+  assert.doesNotMatch(overview.body, />Working<\/span>/);
   assert.doesNotMatch(overview.body, /WhatsApp-first commerce service|primary interaction surface|task-specific fallback/);
 
   const repository = documentationResponseForPath(env, "/docs/repository", { localPrefix: true });

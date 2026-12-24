@@ -182,61 +182,8 @@ body.neo-web {
 .product-section.commerce .neo-web-lockup small { color: var(--neo-commerce); }
 .product-section.homes .neo-web-lockup small { color: var(--neo-homes); }
 
-body.neo-marketing-product { background: var(--neo-surface); }
-.neo-marketing-product .site-frame { width: 100%; margin: 0; border-radius: 0; background: var(--neo-surface); box-shadow: none; }
-.neo-marketing-product .shell { width: min(calc(100% - (var(--neo-gutter) * 2)), var(--neo-shell)); }
-.neo-marketing-product .site-frame > header { position: sticky; z-index: 20; top: 0; border-bottom: 1px solid var(--neo-line); background: rgba(255, 255, 255, .94); backdrop-filter: blur(16px); }
-.neo-marketing-product .nav { min-height: 72px; }
-.neo-marketing-product .brand-link img { width: 38px; height: 38px; filter: none; }
-.neo-marketing-product .nav-links { gap: 3px; border: 1px solid var(--neo-line); border-radius: 999px; padding: 4px; background: var(--neo-surface); box-shadow: var(--neo-shadow-sm); color: var(--neo-muted); font-size: .78rem; font-weight: 550; }
-.neo-marketing-product .nav-links a { border: 0; border-radius: 999px; padding: 8px 13px; }
-.neo-marketing-product .nav-links a:hover,
-.neo-marketing-product .nav-links a:focus-visible { border: 0; background: var(--neo-surface-soft); color: var(--neo-ink); }
-.neo-marketing-product .nav-button,
-.neo-marketing-product .button { min-height: 44px; border: 1px solid var(--neo-line); border-radius: 999px; padding: 10px 17px; background: var(--neo-surface); color: var(--neo-ink); box-shadow: var(--neo-shadow-sm); font-size: .8rem; font-weight: 600; }
-.neo-marketing-product .nav-button,
-.neo-marketing-product .button.primary { border-color: var(--neo-inverse); background: var(--neo-inverse); color: #fff; }
-.neo-marketing-product .button.secondary { background: var(--neo-surface); }
-.neo-marketing-product .hero { grid-template-columns: minmax(0, .92fr) minmax(440px, 1.08fr); gap: clamp(64px, 7vw, 104px); min-height: 690px; padding: clamp(96px, 11vw, 148px) 0 92px; }
-.neo-marketing-product .kicker { font-weight: 650; letter-spacing: .1em; }
-.neo-marketing-product .hero h1 { max-width: 680px; font-size: clamp(3.9rem, 6vw, 5.4rem); font-weight: 480; letter-spacing: -.058em; line-height: .98; }
-.neo-marketing-product .hero h1 span:last-child { color: var(--neo-ink); }
-.neo-marketing-product .hero-lede { color: var(--neo-muted); font-size: 1rem; line-height: 1.55; }
-.neo-marketing-product .hero-lede strong { color: var(--neo-ink); font-weight: 650; }
-.neo-marketing-product .hero-figure { border-color: var(--neo-line); border-radius: var(--neo-radius-md); background: var(--neo-surface-soft); box-shadow: var(--neo-shadow-lg); }
-.neo-marketing-product .visual-caption { border-color: var(--neo-line); background: var(--neo-surface); }
-.neo-marketing-product .visual-caption span { color: var(--neo-muted); font-weight: 600; }
-.neo-marketing-product .visual-caption span + span { border-color: var(--neo-line); }
-.neo-marketing-product .channel-note { margin-top: 0; border: 0; border-block: 1px solid var(--neo-line); border-radius: 0; padding: 22px 0; background: var(--neo-surface); }
-.neo-marketing-product .channel-note img { width: 34px; height: 34px; }
-.neo-marketing-product .channel-note p { color: var(--neo-muted); font-size: .86rem; }
-.neo-marketing-product .section { padding: clamp(112px, 13vw, 176px) 0; }
-.neo-marketing-product .section-head { display: grid; grid-template-columns: 1fr; justify-items: center; gap: 20px; text-align: center; }
-.neo-marketing-product .section-head h2,
-.neo-marketing-product .closing h2 { font-size: clamp(2.8rem, 5vw, 4.4rem); font-weight: 560; letter-spacing: -.052em; line-height: 1; }
-.neo-marketing-product .section-head p { margin-inline: auto; color: var(--neo-muted); }
-.neo-marketing-product .audience-grid { gap: 24px; margin-top: 64px; }
-.neo-marketing-product .audience-card { border: 1px solid var(--neo-line); border-radius: var(--neo-radius-md); background: var(--neo-surface); color: var(--neo-ink); box-shadow: var(--neo-shadow-sm); }
-.neo-marketing-product .audience-card:nth-child(2) { background: var(--neo-surface-soft); }
-.neo-marketing-product .audience-card h3 { font-size: clamp(2.25rem, 4vw, 3.55rem); font-weight: 560; letter-spacing: -.05em; line-height: 1; }
-.neo-marketing-product .feature-list li { border-color: var(--neo-line); }
-.neo-marketing-product .feature-list strong { font-weight: 600; }
-.neo-marketing-product .order-strip { border-color: var(--neo-line); background: var(--neo-surface-soft); }
-.neo-marketing-product .order-step { border-color: var(--neo-line); }
-.neo-marketing-product .order-step strong { font-weight: 560; }
-.neo-marketing-product .closing { padding: clamp(120px, 14vw, 188px) 0; }
-.neo-marketing-product .closing-copy p { color: var(--neo-muted); }
-.neo-marketing-product .footer { border-top: 1px solid var(--neo-line); color: var(--neo-muted); }
-
 .neo-docs .docs-brand.neo-web-lockup > span:last-child { display:inline-flex; gap:4px; align-items:baseline; }
 .neo-docs .docs-brand.neo-web-lockup small { display:inline; color:var(--neo-parent); font:inherit; text-transform:none; letter-spacing:-.02em; }
-
-body.neo-marketing-product--commerce { --neo-product-accent: var(--neo-commerce); }
-body.neo-marketing-product--homes { --neo-product-accent: var(--neo-homes); }
-.neo-marketing-product .eyebrow,
-.neo-marketing-product .kicker,
-.neo-marketing-product .feature-list span,
-.neo-marketing-product .order-step span { color: var(--neo-product-accent); }
 
 .neo-grid-canvas .hero { gap:clamp(64px,7vw,104px); min-height:690px; padding:clamp(96px,11vw,148px) 0 92px; }
 .neo-grid-canvas .products-intro { padding:clamp(120px,14vw,184px) 0 76px; }
@@ -380,8 +327,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 
 /* Scroll-scrubbed outcome sequence. The page owns the scene and maps scroll to
    a continuous camera move, following the Oil Motion interaction model. */
-.neo-web .site-frame:has(.neo-motion-story),
-.neo-marketing-product .site-frame:has(.neo-motion-story) { overflow:clip; }
+.neo-web .site-frame:has(.neo-motion-story) { overflow:clip; }
 .neo-motion-story {
   --motion-p:0;
   --motion-start:1;
@@ -452,7 +398,6 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 
 @supports (animation-timeline: view()) {
   .neo-web .product-section,
-  .neo-marketing-product .audience-card,
   .neo-docs .feature-card,
   .neo-docs .docs-article > section,
   .neo-app-shell .product-card,
@@ -470,10 +415,6 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 }
 
 @media (max-width: 900px) {
-  .neo-marketing-product .hero { grid-template-columns:1fr; min-height:0; padding-top:54px; }
-  .neo-marketing-product .hero-copy { display:block; }
-  .neo-marketing-product .hero-lede { margin-top:24px; }
-  .neo-marketing-product .hero-copy .actions { margin-top:24px; }
   .neo-lab .topbar { align-items:flex-start; flex-direction:column; }
   .neo-lab .top-actions { width:100%; justify-content:space-between; }
   .neo-lab .lab-layout { grid-template-columns:1fr; }
@@ -501,16 +442,6 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
   :root { --neo-gutter: 18px; }
   .neo-docs .header-actions > a { display:none !important; }
   .neo-grid-canvas { background-image: none; }
-  .neo-marketing-product .site-frame { width: 100%; margin: 0; border-radius: 0; }
-  .neo-marketing-product .site-frame { overflow: visible; }
-  .neo-marketing-product .hero-copy,
-  .neo-marketing-product .hero-figure { min-width: 0; }
-  .neo-marketing-product .hero { grid-template-columns: minmax(0, 1fr); min-height: 0; padding-top: 52px; }
-  .neo-marketing-product .hero h1 { font-size: clamp(3.1rem, 14vw, 3.75rem); }
-  .neo-marketing-product .visual-caption { grid-template-columns: 1fr; }
-  .neo-marketing-product .actions { display: grid; }
-  .neo-marketing-product .button { width: 100%; }
-  .neo-marketing-product .section-head { justify-items: start; text-align: left; }
   .neo-app-shell main { padding: 28px 18px; }
   .neo-app-shell .site-brand { min-height: 64px; padding: 13px 18px; }
   body.neo-app-shell:has(.legal) .site-brand { padding:13px 18px; }

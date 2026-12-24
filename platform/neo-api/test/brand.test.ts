@@ -18,6 +18,5 @@ test("Neo Commerce and Neo Homes use the canonical Neo artwork without sharing p
   assert.equal(commerce.markPath, neo.markPath);
   assert.equal(homes.logoPath, neo.logoPath);
   assert.equal(homes.markPath, neo.markPath);
-  assert.notEqual(commerce.landingPath, homes.landingPath);
   assert.notEqual(commerce.whatsappDisplayName, homes.whatsappDisplayName);
 });

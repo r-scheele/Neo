@@ -17,8 +17,8 @@ Prices, stock, ownership, payments, delivery, refunds, payouts, and user-facing 
 Use the approved assets and one typed source of truth in `src/brand.ts`:
 
 - **Neo** is the parent brand: `/` and shared documentation/legal surfaces.
-- **Neo Commerce** is the active commerce product: `/commerce`, Commerce web workspace, Commerce WhatsApp route, and Commerce Flow/template profile.
-- **Neo Homes** is a separate, unavailable-by-default product: `/homes`, the Homes Lab scenario, and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist. When its explicit open-beta flag is enabled, the Homes website links directly to that dedicated WhatsApp route for feedback testing.
+- **Neo Commerce** is the active commerce product: the shop, product and checkout pages, Commerce web workspace, Commerce WhatsApp route, and Commerce Flow/template profile.
+- **Neo Homes** is a separate, unavailable-by-default product: the Homes Lab scenario and only a distinct Homes WhatsApp route when its separate number, credential, profile, and qualification evidence exist. Neither product has a public page; `/commerce` and `/homes` redirect to the Neo homepage.
 
 The asset paths are stable and deliberate: `assets/brand/neo/`, `assets/brand/commerce/`, and `assets/brand/homes/`. Do not copy a mark between verticals or make a provider/profile change from a code change alone. Run `npm run brand:meta:audit` for a read-only route/profile audit before any Meta work; it reports only non-sensitive route hashes and an explicit action status.
 

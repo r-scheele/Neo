@@ -25,12 +25,11 @@ test("Homes entry gives seekers, movers, and agents one plain-language starting 
     const phone = "+2348000000048";
     const menu = await invoke(phone, "entry-help", "help", "interactive");
     assert.equal(menu.outcome, "homes_entry_menu");
-    assert.equal(menu.message.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
-    assert.equal(menu.message.messageType, "interactive");
-    assert.deepEqual(menu.message.interactive?.type === "button" ? menu.message.interactive.buttons.map((button) => button.title) : [], ["Find an apartment", "List an apartment", "Help"]);
+    assert.equal(menu.message.body, "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
+    assert.equal(menu.message.messageType, "text", "no unconfirmed feature is offered as a button");
 
     const clarification = await invoke(phone, "entry-clarification", "What can you do?");
-    assert.equal(clarification.message.body, "I’m Neo. I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need.");
+    assert.equal(clarification.message.body, menu.message.body);
 
     const agent = await invoke(phone, "entry-list", "List an apartment", "interactive");
     assert.equal(agent.outcome, "homes_listing_started");

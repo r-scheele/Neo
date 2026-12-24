@@ -14,7 +14,7 @@ This document is primarily the Commerce journey on the Neo Commerce WhatsApp num
 
 This journey is implemented for the dedicated Homes route. Its explicit open-conversation mode accepts public feedback testers, but it is not provider certification or a certified transactional launch.
 
-1. A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`; a clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
+1. A greeting, `Help` or a question about what Neo can do offers `Find an apartment` and `List an apartment` only once the owner has confirmed them in `CONFIRMED_FEATURES` (`platform/neo-api/src/shared/confirmed-features.ts`); until then Neo says it is still being tested and names no feature. A clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
 2. Typed location is secondary. Publication remains blocked until canonical WhatsApp coordinates with source provenance exist. Chat and matched surfaces never show the exact coordinates.
 3. Neo shows the exact current listing review. Only its actor/owner/listing/conversation/state/version/digest-bound button publishes; corrections, return later, cancellation, withdrawal, stale input, and duplicate delivery remain safe.
 4. `Find an apartment` or a natural request creates or resumes a private search draft. Neo extracts apartment type, area or private reference location, and maximum rent from the message—including Pidgin budget phrases—then asks only for the next missing initial fact: apartment type, area/location, maximum rent, move timing, and explicit notification consent. Fee treatment, distance/provider-evidenced travel, and alert speed are optional later refinements rather than mandatory onboarding questions.
@@ -28,11 +28,11 @@ This journey is implemented for the dedicated Homes route. Its explicit open-con
 
 ## 1. Enter Neo
 
-- **Best response display:** Send one short sentence with two large buttons. If the buyer already asked for something clear, skip the menu and show the answer.
+- **Best response display:** Send one short sentence, with a button for each confirmed feature. If the buyer already asked for something clear, skip the menu and show the answer.
 - **What the buyer sees:** A short welcome or an immediate response to their request
 - **How the buyer interacts:** Type a request freely or tap one of two or three starting actions
-- **Recommended writing:** **Greeting only:** “Hi, I’m Neo. Tell me what you want to buy, or choose an option below.” **Clear request:** “I’ll help you find that.”
-- **Primary action:** `Find a product`, `Sell on Neo`, or continue typing
+- **Recommended writing:** **Greeting or “what can you do?”, no confirmed feature:** “Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.” **With confirmed features:** “Hi, I’m Neo. Tell me what you need, or choose an option below.” **Clear request:** “I’ll help you find that.”
+- **Primary action:** Continue typing. `Find a product` and `Sell on Neo` appear once the owner has confirmed them in `CONFIRMED_FEATURES` (`platform/neo-api/src/shared/confirmed-features.ts`); the same list controls every general menu
 
 ## 2. Describe a need
 
@@ -769,11 +769,11 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 ## Human support opens
 
-- **Best response display:** Show the case reference, current SLA state, affected subject, and exact automation scope. Ordinary user-requested support keeps relevant, usable `Shop products`, `Track order`, `Continue current task`, and `Support status` controls. A mandatory whole-conversation hold remains plain text and exposes no commerce controls.
+- **Best response display:** Show the case reference, current SLA state, affected subject, and exact automation scope. Ordinary user-requested support keeps `Continue current task`, `Support status` and tracking for the order in question; `Shop products` and general `Track order` appear once confirmed. A mandatory whole-conversation hold remains plain text and exposes no commerce controls.
 - **What the person sees:** Case reference, queue state, what is paused, what remains available, and whether support is reviewing in parallel or an assigned support person must release a whole-conversation hold
 - **How the person interacts:** Continue unrelated shopping, seller work, purchase-history reads, and tracking while support reviews the case; use `Support status` or an explicit support update to add information. Order-bound address, rescheduling, delay, and return subjects remain paused without freezing unrelated Neo activity. Only a risk, security, legal, system, or other explicitly mandatory whole-conversation hold blocks automation and requires an assigned support person to resume it.
 - **Recommended writing:** **Ordinary support:** “Support case {reference} is open. Support is reviewing it in parallel, and you can keep using Neo.” **Order subject:** “Your {request} for order {order_reference} is with support. That request is paused; other Neo activity remains available.” **Mandatory hold:** “Support case {reference} requires review before automated commerce can resume. An assigned Neo support person will update you by {time}.”
-- **Primary action:** `Shop products`, `Track order`, `Continue current task`, or `Support status` when available; no automated action only during an explicit whole-conversation hold
+- **Primary action:** `Continue current task`, `Support status`, or a confirmed feature when available; no automated action only during an explicit whole-conversation hold
 
 ## Work is genuinely complete
 

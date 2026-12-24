@@ -6,7 +6,6 @@ export type NeoBrand = {
   tagline: string;
   logoPath: string;
   markPath: string;
-  landingPath: string;
   whatsappDisplayName?: string;
   themeColor: string;
 };
@@ -38,7 +37,6 @@ const BRANDS: Readonly<Record<NeoBrandId, NeoBrand>> = Object.freeze({
     tagline: "One conversation. Whatever you need.",
     logoPath: "/assets/brand/neo/neo-logo.png",
     markPath: "/assets/brand/neo/neo-mark.png",
-    landingPath: "/",
     themeColor: "#126b8e",
   },
   commerce: {
@@ -47,7 +45,6 @@ const BRANDS: Readonly<Record<NeoBrandId, NeoBrand>> = Object.freeze({
     tagline: "Buy and sell on WhatsApp.",
     logoPath: "/assets/brand/neo/neo-logo.png",
     markPath: "/assets/brand/neo/neo-mark.png",
-    landingPath: "/commerce",
     whatsappDisplayName: "Neo Commerce",
     themeColor: "#ef5b24",
   },
@@ -57,7 +54,6 @@ const BRANDS: Readonly<Record<NeoBrandId, NeoBrand>> = Object.freeze({
     tagline: "Private home discovery and introductions.",
     logoPath: "/assets/brand/neo/neo-logo.png",
     markPath: "/assets/brand/neo/neo-mark.png",
-    landingPath: "/homes",
     whatsappDisplayName: "Neo Homes",
     themeColor: "#10a99a",
   },

@@ -61,7 +61,7 @@ test("Homes handles moving-out and search entry through the shared composition r
     contractVersion: HOMES_DOMAIN_MANIFEST.turnContractVersion,
     payload: { messageType: "text" as const, body: "Hello" },
   });
-  assert.match(unknown.payload.message.body, /Find an apartment, list an apartment, or ask for help/i);
+  assert.match(unknown.payload.message.body, /I can’t promise what I can do yet/);
   assert.doesNotMatch(unknown.payload.message.body, /Neo Homes can help/i);
 });
 

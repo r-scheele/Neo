@@ -42,7 +42,7 @@ Channels translate a person or provider interaction into Neo’s internal contra
 - `platform/neo-api/src/entry/web.ts` renders public and protected pages.
 - `platform/neo-api/src/entry/dev-server.ts` owns HTTP parsing, host routing, limits, health, and process composition.
 
-Channels may format input and output. They do not own business truth. Both WhatsApp directories are source in the same backend TypeScript project, with no separate server or workspace. Existing static pages and their images live in `landing/`; the backend serves their unchanged public routes. Repository documentation lives in `docs/`. See [the directory map](../SEPARATION.md).
+Channels may format input and output. They do not own business truth. Both WhatsApp directories are source in the same backend TypeScript project, with no separate server or workspace. The Neo homepage, the not-found page and their images live in `landing/`, and the backend serves them. Repository documentation lives in `docs/`. See [the directory map](../SEPARATION.md).
 
 ### 2. Platform Core
 
@@ -135,11 +135,11 @@ The parent, Commerce, app, API, and documentation hostnames may route to one con
 | Host | Purpose |
 | --- | --- |
 | `withneo.app` | Neo parent, shared navigation, and legal pages |
-| `shop.withneo.app` | Neo Commerce marketing and commerce legal pages |
+| `shop.withneo.app` | Shop, product and checkout pages, and the legal pages; the root redirects to `withneo.app` |
 | `app.withneo.app` | Protected buyer, seller, creator, and operations pages |
 | `api.withneo.app` | Provider callbacks, health, and readiness |
 | `docs.withneo.app` | Public-safe engineering and integration documentation |
-| `homes.withneo.app` | Neo Homes public-information page only; no public WhatsApp activation |
+| `homes.withneo.app` | Home photos and videos; there is no public Homes page, so the root redirects to `withneo.app` |
 
 `shopwithneo.com` remains a legacy redirect target only after the replacement path is healthy. Local development uses one origin and exposes documentation beneath `/docs`.
 
