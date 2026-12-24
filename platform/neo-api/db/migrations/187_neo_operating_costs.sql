@@ -67,4 +67,97 @@ CREATE TRIGGER neo_cost_rates_immutable BEFORE UPDATE OR DELETE ON neo_cost_rate
   FOR EACH ROW EXECUTE FUNCTION neo_cost_immutable();
 CREATE TRIGGER neo_cost_fx_rates_immutable BEFORE UPDATE OR DELETE ON neo_cost_fx_rates
   FOR EACH ROW EXECUTE FUNCTION neo_cost_immutable();
+
+CREATE TABLE neo_cost_events (
+  id UUID PRIMARY KEY,
+  workspace_id TEXT REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  participant_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  scope_key TEXT GENERATED ALWAYS AS (coalesce('workspace:' || workspace_id, 'participant:' || participant_id, 'overhead')) STORED,
+  task_id TEXT,
+  activity_id TEXT,
+  conversation_id TEXT,
+  correlation_id TEXT,
+  source_operation_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  retry BOOLEAN NOT NULL DEFAULT false,
+  capability TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  product TEXT NOT NULL,
+  model TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  market TEXT NOT NULL,
+  category TEXT NOT NULL,
+  unit TEXT NOT NULL,
+  quantity NUMERIC(36,18) CHECK (quantity >= 0 AND quantity <> 'NaN'),
+  free_quantity NUMERIC(36,18) CHECK (free_quantity BETWEEN 0 AND quantity AND free_quantity <> 'NaN'),
+  currency TEXT CHECK (currency ~ '^[A-Z]{3}$'),
+  amount_minor NUMERIC(48,18) CHECK (amount_minor IS NULL OR (amount_minor >= 0 AND amount_minor <> 'NaN' AND currency IS NOT NULL)),
+  rate_id TEXT REFERENCES neo_cost_rates(id),
+  fx_rate_id TEXT REFERENCES neo_cost_fx_rates(id),
+  fx_ratio NUMERIC(36,18),
+  fx_on DATE,
+  ngn_minor NUMERIC(48,18) GENERATED ALWAYS AS (CASE WHEN amount_minor = 0 THEN 0 ELSE round(amount_minor * fx_ratio, 18) END) STORED,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  environment TEXT NOT NULL CHECK (environment IN ('local', 'test', 'staging', 'production')),
+  disposition TEXT NOT NULL CHECK (disposition IN ('direct', 'overhead')),
+  state TEXT NOT NULL CHECK (state IN ('actual', 'estimated', 'pending', 'missing', 'adjusted')),
+  outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure', 'unknown', 'cancelled')),
+  receipt_ref TEXT,
+  reconciliation_ref TEXT,
+  corrects_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL DEFAULT 0,
+  CONSTRAINT neo_cost_revision_shape CHECK ((corrects_id IS NULL AND revision = 0 AND state <> 'adjusted')
+    OR (corrects_id IS NOT NULL AND revision > 0 AND state = 'adjusted' AND reconciliation_ref IS NOT NULL)),
+  CONSTRAINT neo_cost_amount_state CHECK ((state IN ('pending', 'missing')) = (amount_minor IS NULL)),
+  CONSTRAINT neo_cost_owner_required CHECK (disposition = 'overhead' OR workspace_id IS NOT NULL OR participant_id IS NOT NULL),
+  CONSTRAINT neo_cost_native_ngn CHECK (currency IS DISTINCT FROM 'NGN' OR fx_ratio IS NOT DISTINCT FROM 1),
+  UNIQUE (corrects_id, revision)
+);
+
+CREATE UNIQUE INDEX idx_neo_cost_attempt ON neo_cost_events
+  (environment, scope_key, source_operation_id, attempt_id, category) WHERE corrects_id IS NULL;
+CREATE UNIQUE INDEX idx_neo_cost_receipt ON neo_cost_events
+  (environment, provider, category, receipt_ref) WHERE receipt_ref IS NOT NULL;
+CREATE UNIQUE INDEX idx_neo_cost_reconciliation ON neo_cost_events
+  (environment, provider, category, reconciliation_ref) WHERE reconciliation_ref IS NOT NULL;
+CREATE INDEX idx_neo_cost_range ON neo_cost_events (environment, scope_key, occurred_at);
+CREATE INDEX idx_neo_cost_participant ON neo_cost_events (participant_id) WHERE participant_id IS NOT NULL;
+
+CREATE FUNCTION neo_cost_protect_scoped_evidence() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND (
+    (OLD.workspace_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM neo_workspaces WHERE id = OLD.workspace_id))
+    OR (OLD.participant_id IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM users WHERE id = OLD.participant_id AND identity_state <> 'erased'))
+  ) THEN RETURN OLD; END IF;
+  RAISE EXCEPTION 'Operating cost evidence is append-only' USING ERRCODE = '23514';
+END;
+$$;
+CREATE TRIGGER neo_cost_events_immutable BEFORE UPDATE OR DELETE ON neo_cost_events
+  FOR EACH ROW EXECUTE FUNCTION neo_cost_protect_scoped_evidence();
+
+CREATE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM neo_cost_events WHERE participant_id = OLD.id;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER neo_cost_erase_participant_update AFTER UPDATE OF identity_state ON users
+  FOR EACH ROW WHEN (OLD.identity_state IS DISTINCT FROM NEW.identity_state AND NEW.identity_state = 'erased')
+  EXECUTE FUNCTION neo_cost_erase_participant();
+
+-- Provider-account counters contain no tenant, participant, receipt, or message identifiers.
+CREATE TABLE neo_cost_volumes (
+  environment TEXT NOT NULL,
+  bucket_key TEXT NOT NULL,
+  month DATE NOT NULL,
+  quantity NUMERIC(36,18) NOT NULL CHECK (quantity >= 0 AND quantity <> 'NaN'),
+  PRIMARY KEY (environment, bucket_key, month)
+);
+
+CREATE VIEW neo_current_cost_events AS
+SELECT DISTINCT ON (coalesce(corrects_id, id)) event.*, coalesce(corrects_id, id) AS root_id
+FROM neo_cost_events event
+ORDER BY coalesce(corrects_id, id), revision DESC;
 -- neo:dialect=end

@@ -104,6 +104,21 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_cost_events", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id activity_id conversation_id correlation_id source_operation_id attempt_id receipt_ref reconciliation_ref corrects_id")],
+    nonSensitiveFields: [...cols("retry capability provider product model operation market category unit quantity free_quantity currency amount_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
+    retention: { kind: "while_active", note: "Keep cost and correction evidence with the corresponding scoped owner." },
+    deletion: { method: "participant_erase", note: "Erase identifiable events with the participant or workspace. Shared volume totals are anonymous." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_volumes", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("environment bucket_key month quantity")],
+    retention: { kind: "while_active", note: "Preserve anonymous provider-account totals for allowance and tier reconciliation." },
+    deletion: { method: "operator_managed", note: "No tenant or participant identifiers." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_tasks", category: "workspace_metadata",
     privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
     nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],

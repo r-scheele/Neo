@@ -1,0 +1,205 @@
+import { randomUUID } from "node:crypto";
+import type { AppDatabase } from "../db";
+import type { AppEnv } from "../env";
+import { findCostFx, findCostRate, priceCostQuantity, type RateKey } from "./pricing";
+
+export type CostScope = {
+  environment: AppEnv;
+  workspaceId?: string;
+  participantId?: string;
+  taskId?: string;
+};
+
+export type CostAttempt = CostScope & {
+  sourceOperationId: string;
+  attemptId: string;
+  category: string;
+};
+
+export type CostInput = CostAttempt & RateKey & {
+  activityId?: string;
+  conversationId?: string;
+  correlationId?: string;
+  capability: string;
+  retry?: boolean;
+  occurredAt: Date;
+  quantity: string | null;
+  outcome: "success" | "failure" | "unknown" | "cancelled";
+  evidence: "actual" | "estimated" | "pending" | "missing" | "non_billable";
+  disposition?: "direct" | "overhead";
+  observed?: { amountMinor: string; currency: string };
+  receiptRef?: string;
+  reconciliationRef?: string;
+  // An internal, non-secret billing-account label. Customers must not supply it.
+  volumeAccount?: string;
+};
+
+export type CostEvent = {
+  id: string;
+  state: "actual" | "estimated" | "pending" | "missing" | "adjusted";
+  category: string;
+  quantity: string | null;
+  free_quantity: string | null;
+  rate_id: string | null;
+  amount_minor: string | null;
+  ngn_minor: string | null;
+  currency: string | null;
+  revision: number;
+};
+
+const eventFields = "id,state,category,quantity,free_quantity,rate_id,amount_minor,ngn_minor,currency,revision";
+const reference = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/;
+const decimal = /^[0-9]{1,18}(\.[0-9]{1,18})?$/;
+export function validateCostDecimal(value: string) {
+  if (typeof value !== "string" || !decimal.test(value)) throw new Error("Invalid operating cost decimal.");
+}
+
+function validateReferences(...values: (string | undefined)[]) {
+  if (values.some((value) => value !== undefined && (typeof value !== "string" || !reference.test(value)))) {
+    throw new Error("Invalid operating cost reference.");
+  }
+}
+
+export function costScopeKey(scope: CostScope) {
+  return scope.workspaceId ? `workspace:${scope.workspaceId}`
+    : scope.participantId ? `participant:${scope.participantId}` : "overhead";
+}
+
+export async function lockCostScope(db: AppDatabase, scope: CostScope) {
+  validateReferences(scope.workspaceId, scope.participantId, scope.taskId);
+  if (scope.participantId && !await db.queryOne(
+    "SELECT id FROM users WHERE id=$1 AND identity_state <> 'erased' FOR SHARE", [scope.participantId])) {
+    throw new Error("Invalid cost participant.");
+  }
+  if (scope.workspaceId && !await db.queryOne(
+    "SELECT id FROM neo_workspaces WHERE id=$1 AND environment=$2 FOR KEY SHARE", [scope.workspaceId, scope.environment])) {
+    throw new Error("Invalid cost workspace.");
+  }
+  if (scope.taskId && !await db.queryOne(`SELECT id FROM neo_tasks WHERE id=$1
+    AND tenant_id IS NOT DISTINCT FROM $2 AND ($2::text IS NOT NULL OR participant_id=$3) FOR KEY SHARE`,
+  [scope.taskId, scope.workspaceId ?? null, scope.participantId ?? null])) {
+    throw new Error("Invalid cost task.");
+  }
+  await db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [JSON.stringify(["neo-cost", scope.environment, costScopeKey(scope)])]);
+}
+
+function inputKey(input: CostAttempt) {
+  return [input.environment, costScopeKey(input), input.sourceOperationId, input.attemptId, input.category];
+}
+
+export function findRecordedCost(db: AppDatabase, input: CostAttempt) {
+  return db.queryOne<CostEvent>(`SELECT ${eventFields} FROM neo_cost_events
+    WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5 AND corrects_id IS NULL`,
+  inputKey(input));
+}
+
+async function fx(db: AppDatabase, currency: string | null, date: Date) {
+  if (currency === "NGN") return { id: null, ratio: "1", on: date.toISOString().slice(0, 10), estimated: false };
+  const result = currency ? await findCostFx(db, currency, date) : undefined;
+  return { id: result?.id ?? null, ratio: result?.ngn_minor_per_minor ?? null,
+    on: result?.effective_on ?? null, estimated: result?.confidence === "estimated" };
+}
+
+export function recordCost(db: AppDatabase, input: CostInput) {
+  validateReferences(input.sourceOperationId, input.attemptId, input.category, input.capability, input.provider, input.product,
+    input.model, input.operation, input.market, input.unit, input.activityId, input.conversationId, input.correlationId,
+    input.receiptRef, input.reconciliationRef, input.volumeAccount);
+  if (input.quantity !== null) validateCostDecimal(input.quantity);
+  if (input.observed) validateCostDecimal(input.observed.amountMinor);
+  if (!input.workspaceId && !input.participantId && input.disposition !== "overhead") throw new Error("A direct cost requires an owner.");
+  return db.transaction(async (tx) => {
+    await lockCostScope(tx, input);
+    const existing = await findRecordedCost(tx, input) ?? await findReceipt(tx, input);
+    if (existing) return existing;
+
+    const rate = await findCostRate(tx, input, input.occurredAt);
+    const quantity = input.quantity;
+    let amount = input.observed?.amountMinor ?? null;
+    let free = null;
+    if (input.evidence === "non_billable") amount = "0";
+    if (input.evidence === "missing" || input.evidence === "pending") amount = null;
+    if ((input.evidence === "actual" || input.evidence === "estimated") && rate && quantity !== null) {
+      let preceding = "0";
+      if (rate.metered_by_volume) {
+        if (!input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
+        preceding = await consumeCostVolume(tx, input, quantity);
+      }
+      const priced = await priceCostQuantity(tx, rate, quantity, preceding);
+      amount ??= priced.amount;
+      free = priced.free;
+    }
+    // A confirmed waiver has zero operating cost even if no rate is on file.
+    const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
+    const conversion = await fx(tx, currency, input.occurredAt);
+    const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
+      : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
+        ? "estimated" : "actual";
+    return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
+      id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
+      retry,capability,provider,product,model,operation,market,category,unit,quantity,free_quantity,currency,amount_minor,rate_id,
+      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,receipt_ref,reconciliation_ref)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
+        $25,$26,$27,$28,$29,$30,$31,$32,$33) RETURNING ${eventFields}`,
+    [randomUUID(), input.environment, input.workspaceId ?? null, input.participantId ?? null, input.taskId ?? null,
+      input.activityId ?? null, input.conversationId ?? null, input.correlationId ?? null, input.sourceOperationId, input.attemptId,
+      input.retry ?? false, input.capability, input.provider, input.product, input.model ?? "", input.operation, input.market,
+      input.category, input.unit, quantity, free, currency, amount, rate?.id ?? null, conversion.id, conversion.ratio,
+      conversion.on, input.occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
+      input.receiptRef ?? null, input.reconciliationRef ?? null]))!;
+  });
+}
+
+async function findReceipt(db: AppDatabase, input: CostInput) {
+  if (!input.receiptRef && !input.reconciliationRef) return;
+  return db.queryOne<CostEvent>(`SELECT ${eventFields} FROM neo_cost_events
+    WHERE environment=$1 AND scope_key=$2 AND provider=$3 AND category=$4
+      AND (receipt_ref=$5 OR reconciliation_ref=$6)`,
+  [input.environment, costScopeKey(input), input.provider, input.category,
+    input.receiptRef ?? null, input.reconciliationRef ?? null]);
+}
+
+async function consumeCostVolume(db: AppDatabase, input: CostInput, quantity: string) {
+  const bucket = JSON.stringify([input.provider, input.volumeAccount, input.product, input.model ?? "",
+    input.operation, input.market, input.category, input.unit]);
+  return (await db.queryOne<{ preceding: string }>(`INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity)
+    VALUES ($1,$2,$3,$4) ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity+EXCLUDED.quantity
+    RETURNING quantity-$4::numeric AS preceding`,
+  [input.environment, bucket, `${input.occurredAt.toISOString().slice(0, 7)}-01`, quantity]))!.preceding;
+}
+
+export function adjustCost(db: AppDatabase, input: CostScope & {
+  eventId: string; reconciliationRef: string; amountMinor: string; currency: string; quantity?: string;
+}) {
+  validateReferences(input.reconciliationRef);
+  validateCostDecimal(input.amountMinor);
+  if (input.quantity !== undefined) validateCostDecimal(input.quantity);
+  return db.transaction(async (tx) => {
+    await lockCostScope(tx, input);
+    const root = await tx.queryOne<{ id: string; provider: string; category: string; occurred_at: Date | string }>(
+      `SELECT id,provider,category,occurred_at FROM neo_cost_events
+       WHERE id=$1 AND environment=$2 AND scope_key=$3 AND corrects_id IS NULL
+         AND ($4::text IS NULL OR participant_id=$4)`,
+      [input.eventId, input.environment, costScopeKey(input), input.participantId ?? null]);
+    if (!root) throw new Error("Cost event is unavailable.");
+    const existing = await tx.queryOne<CostEvent & { corrects_id: string | null }>(`
+      SELECT ${eventFields},corrects_id FROM neo_cost_events
+      WHERE environment=$1 AND scope_key=$2 AND provider=$3 AND category=$4 AND reconciliation_ref=$5`,
+    [input.environment, costScopeKey(input), root.provider, root.category, input.reconciliationRef]);
+    if (existing) {
+      if (existing.corrects_id !== root.id) throw new Error("Reconciliation reference was already used.");
+      return existing;
+    }
+    const conversion = await fx(tx, input.currency, new Date(root.occurred_at));
+    return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
+      id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
+      retry,capability,provider,product,model,operation,market,category,unit,quantity,free_quantity,currency,amount_minor,rate_id,
+      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,reconciliation_ref,corrects_id,revision)
+      SELECT $2, environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,
+        attempt_id,retry,capability,provider,product,model,operation,market,category,unit,coalesce($3,quantity),
+        CASE WHEN $3::numeric IS NULL THEN free_quantity END,$4,$5,rate_id,$6,$7,$8,occurred_at,disposition,'adjusted',
+        outcome,$9,root_id,revision+1 FROM neo_current_cost_events WHERE root_id=$1 RETURNING ${eventFields}`,
+    [root.id, randomUUID(), input.quantity ?? null, input.currency, input.amountMinor, conversion.id,
+      conversion.ratio, conversion.on, input.reconciliationRef]))!;
+  });
+}
