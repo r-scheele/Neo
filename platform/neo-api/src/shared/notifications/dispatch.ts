@@ -72,8 +72,16 @@ export function notificationQueue(runtime: NotificationRuntime) {
 
 /** Nothing has reached the provider yet, so a dropped or busy database is retried. */
 function retryBeforeSend(error: unknown): never {
-  if (isRetryableDurablePreDispatchDatabaseError(error)) throw new TransientProviderError("Notification preparation requires a retry.");
+  if (isRetryableDurablePreDispatchDatabaseError(error) || isLostConnection(error)) {
+    throw new TransientProviderError("Notification preparation requires a retry.");
+  }
   throw error;
+}
+
+function isLostConnection(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^(?:08...|57P0[123]|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT)$/.test(code)
+    || error instanceof Error && /connection terminated|not queryable|Postgres transaction is not active|connection is not active/i.test(error.message);
 }
 
 function canUseClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now: string) {

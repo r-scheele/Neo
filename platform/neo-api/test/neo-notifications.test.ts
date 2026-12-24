@@ -1236,6 +1236,11 @@ for (const [where, needle, code] of [
   ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "57P01"],
   ["participant lookup", "FROM users WHERE id = $1 AND identity_state", "40001"],
   ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "53300"],
+  ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "57P03"],
+  ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "ECONNREFUSED"],
+  // The pg client raises these itself, without a code.
+  ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "Connection terminated unexpectedly"],
+  ["participant lookup", "FROM users WHERE id = $1 AND identity_state", "Client has encountered a connection error and is not queryable"],
 ] as const) {
   test(`repair2: a transient ${code} at the ${where} retries instead of dead-lettering`, () => withDb(async (f) => {
     await f.allow();
@@ -1245,7 +1250,8 @@ for (const [where, needle, code] of [
     const flaky = new Proxy(f.db, { get(target, key) {
       const value = Reflect.get(target, key, target);
       if (key === "queryOne") return async (sql: string, params?: unknown[]) => {
-        if (!thrown && sql.includes(needle)) { thrown = true; throw Object.assign(new Error("fixture database failure"), { code }); }
+        if (!thrown && sql.includes(needle)) { thrown = true; throw code.includes(" ") ? new Error(code)
+          : Object.assign(new Error("fixture database failure"), { code }); }
         return await target.queryOne(sql, params);
       };
       return typeof value === "function" ? value.bind(target) : value;
