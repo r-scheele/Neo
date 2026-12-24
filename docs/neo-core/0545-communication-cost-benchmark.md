@@ -40,6 +40,10 @@ Every outbound message is priced at list price, including messages inside an ope
 | Service | 0.0067 |
 | Marketing | 0.0516 (no marketing message occurs in this fixture) |
 
+Source: [the #515 notification policy research](0515-notification-policy-research.md), "Nigeria
+pricing" row. These are list prices dated 2026-12-24. They have not been confirmed against Meta's own
+rate card for this benchmark. They exclude tax and any free service allowance.
+
 ## Results
 
 | Scenario | Utility | Service | Total | NGN at 1400 | 1500 | 1600 | 1700 | 2000 |
@@ -58,8 +62,17 @@ Exchange rates are NGN per USD.
 | Messages that fit in NGN 600 | 63 | 59 | 55 | 52 | 44 |
 | AFTER full month (59 messages) | Within | Within | Over by NGN 32 | Over by NGN 72 | Over by NGN 191 |
 
-Batching cuts messages by about 92%, but two business messages a day only meets the target up to
-about 1500 NGN per USD. Above that, one of these would be needed: fold the approval request into the
+The fixture's 59 messages are one short of a healthy month, because the day 12 report is never sent.
+A healthy month, with an approval batch and a report every day, **misses the target at NGN 1,500 per
+USD**:
+
+| Healthy month | Messages | Cost at NGN 1,500 per USD | Break-even rate for NGN 600 |
+| --- | --: | --- | --- |
+| 30 days | 60 messages | NGN 603 | NGN 1,492 per USD |
+| 31 days | 62 messages | NGN 623 | NGN 1,444 per USD |
+
+Batching cuts messages by about 92%, but two business messages a day only meets the target below
+those break-even rates. Above them, one of these would be needed: fold the approval request into the
 daily report (about 30 messages a month), skip days with nothing to approve, or raise the target.
 This assumes nothing else is sent: a second job search, reminders or conversation replies add to it.
 

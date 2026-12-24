@@ -1,11 +1,12 @@
 import type { AppDatabase } from "../shared/db";
-import { getNotificationPreferences, setNotificationPreferences, setNotificationPurposeConsent } from "../shared/notifications/preferences";
+import type { NotificationRuntime } from "../shared/notifications/dispatch";
+import { jobReportCorrelationId, jobResultsAllowed, parseJobReportCorrelationId } from "../shared/notifications/job-report";
+import { getNotificationPreferences, setNotificationPreferences, setNotificationPurposeConsent, withNotificationParticipant } from "../shared/notifications/preferences";
 import { getNotificationTask, publishNotificationIntent } from "../shared/notifications/store";
-import { localNotificationInstant } from "../shared/notifications/time";
+import { localNotificationInstant, localNotificationTime } from "../shared/notifications/time";
 import { createNeoTask, type NeoTaskActor } from "./tasks";
 
 export const JOB_REPORT_PURPOSE = "job_updates";
-const CORRELATION_PREFIX = "job-report:";
 const DEFAULT_TIMEZONE = "Africa/Lagos";
 
 export type JobApplicationRecord = {
@@ -61,20 +62,10 @@ export function createJobReportTask(
 export async function allowJobReportNotifications(
   db: AppDatabase, participantId: string, input: { reportMinute: number; timezone?: string },
 ) {
-  await setNotificationPreferences(db, participantId, {
-    digestMinute: input.reportMinute, timezone: input.timezone ?? DEFAULT_TIMEZONE,
-  });
+  const saved = (await getNotificationPreferences(db, participantId)).timezone;
+  const timezone = input.timezone ?? (saved ? undefined : DEFAULT_TIMEZONE);
+  await setNotificationPreferences(db, participantId, { digestMinute: input.reportMinute, ...(timezone && { timezone }) });
   await setNotificationPurposeConsent(db, participantId, JOB_REPORT_PURPOSE, true);
-}
-
-export function jobReportCorrelationId(taskId: string, reportDate: string) {
-  return `${CORRELATION_PREFIX}${taskId}:${reportDate}`;
-}
-
-export function parseJobReportCorrelationId(value: string | undefined) {
-  if (!value?.startsWith(CORRELATION_PREFIX)) return;
-  const [taskId, reportDate, extra] = value.slice(CORRELATION_PREFIX.length).split(":");
-  return taskId && reportDate && extra === undefined ? { taskId, reportDate } : undefined;
 }
 
 const reportProjection = `SELECT report.task_id AS "taskId", task.purpose AS "taskPurpose", task.state AS "taskState",
@@ -100,20 +91,51 @@ export function listLatestJobReports(db: AppDatabase, participantId: string, tas
   );
 }
 
+function localDate(now: string, timezone: string) {
+  return new Date(localNotificationTime(now, timezone).day).toISOString().slice(0, 10);
+}
+
+async function collectResults(source: JobResultsSource, input: Parameters<JobResultsSource["collect"]>[0]) {
+  const results = await source.collect(input);
+  const counts = countJobApplications(results.status === "verified" ? results.applications : []);
+  return {
+    outcome: results.status,
+    values: [source.provenance, counts.discovered, counts.prepared, counts.submitted, counts.failed, counts.needsInput],
+  };
+}
+
+/** The intent already published under a key, and whether any send of it may have reached the customer. */
+function publishedReport(db: AppDatabase, participantId: string, deduplicationKey: string) {
+  return db.queryOne<{ id: string; outage: boolean; told: boolean }>(
+    `SELECT intent.id, intent.intent->'data'->>'phase' = 'started' AS outage, EXISTS (SELECT 1 FROM neo_notification_attempts attempt
+       WHERE attempt.delivery_id = intent.delivery_id AND attempt.state <> 'rejected') AS told
+     FROM neo_notification_intents intent WHERE intent.participant_id = $1 AND intent.deduplication_key = $2`,
+    [participantId, deduplicationKey],
+  );
+}
+
 /**
- * Collects one task's results for one local day and publishes a single notification for them,
- * due at the customer's saved report time. Safe to repeat: the first snapshot wins.
+ * Collects one task's results for one local day and publishes a notification for them, due at the
+ * customer's saved report time. Safe to repeat: a verified snapshot never changes, and an outage
+ * is replaced only while the customer has not been told about it.
  */
 export async function publishJobDailyReport(
   db: AppDatabase,
-  input: { participantId: string; taskId: string; routeId: string; reportDate: string; environment: string },
+  runtime: Pick<NotificationRuntime, "environment">,
+  input: { participantId: string; taskId: string; routeId: string; reportDate: string },
   source: JobResultsSource, now = new Date().toISOString(),
 ) {
   const { participantId, taskId, reportDate } = input;
-  if (source.provenance !== "verified" && input.environment === "production") {
-    throw new Error("Fixture job results cannot be reported in production.");
+  const refuseFixture = (provenance: string) => {
+    if (!jobResultsAllowed(provenance, runtime.environment)) {
+      throw new Error("Fixture job results can only be reported in a local or test runtime.");
+    }
+  };
+  refuseFixture(source.provenance);
+  const day = Date.parse(reportDate);
+  if (!/^\d{4}-\d\d-\d\d$/.test(reportDate) || !Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== reportDate) {
+    throw new Error("Invalid report date.");
   }
-  if (!/^\d{4}-\d\d-\d\d$/.test(reportDate) || !Number.isFinite(Date.parse(reportDate))) throw new Error("Invalid report date.");
   const task = await getNotificationTask(db, participantId, taskId);
   if (!task) throw new Error("Job report task not found.");
   if (["paused", "cancelled", "expired", "completed", "failed", "compensated"].includes(task.state)) {
@@ -121,22 +143,48 @@ export async function publishJobDailyReport(
   }
   const preferences = await getNotificationPreferences(db, participantId);
   const timezone = preferences.timezone ?? DEFAULT_TIMEZONE;
-  if (!await getJobDailyReport(db, participantId, taskId, reportDate)) {
-    const results = await source.collect({ participantId, taskId, reportDate, timezone });
-    const counts = countJobApplications(results.status === "verified" ? results.applications : []);
+  const correlationId = jobReportCorrelationId(taskId, reportDate);
+  const verifiedKey = `${correlationId}:verified`;
+  let report = await getJobDailyReport(db, participantId, taskId, reportDate);
+  const request = { participantId, taskId, reportDate, timezone };
+  if (!report) {
+    if (reportDate > localDate(now, timezone)) throw new Error("Report date is in the future.");
+    const results = await collectResults(source, request);
     await db.execute(
       `INSERT INTO neo_job_daily_reports (participant_id, task_id, report_date, outcome, provenance,
          discovered, prepared, submitted, failed, needs_input, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (task_id, report_date) DO NOTHING`,
-      [participantId, taskId, reportDate, results.status, source.provenance, counts.discovered, counts.prepared,
-        counts.submitted, counts.failed, counts.needsInput, now],
+      [participantId, taskId, reportDate, results.outcome, ...results.values, now],
     );
+  } else if (report.outcome === "discovery_unavailable") {
+    const results = await collectResults(source, request);
+    if (results.outcome === "verified") {
+      // Under the participant lock, so dispatch cannot start telling the outage while it is replaced.
+      await withNotificationParticipant(db, participantId, async (tx) => {
+        const outage = await publishedReport(tx, participantId, correlationId);
+        if (outage?.told) return;
+        await tx.execute(
+          `UPDATE neo_job_daily_reports SET outcome = 'verified', provenance = $4, discovered = $5, prepared = $6,
+             submitted = $7, failed = $8, needs_input = $9
+           WHERE participant_id = $1 AND task_id = $2 AND report_date = $3 AND outcome = 'discovery_unavailable'`,
+          [participantId, taskId, reportDate, ...results.values],
+        );
+        if (outage) await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'superseded' WHERE id = $1", [outage.id]);
+      });
+    }
   }
-  const report = (await getJobDailyReport(db, participantId, taskId, reportDate))!;
-  const dueAt = localNotificationInstant(Date.parse(reportDate), preferences.digestMinute, timezone);
+  report = (await getJobDailyReport(db, participantId, taskId, reportDate))!;
+  refuseFixture(report.provenance);
   const unavailable = report.outcome === "discovery_unavailable";
+  const replacement = !unavailable && await publishedReport(db, participantId, verifiedKey);
+  if (replacement) return { published: true as const, intentId: replacement.id, duplicate: true, report };
+  const original = await publishedReport(db, participantId, correlationId);
+  // What was published stays as published, whatever the customer's report time is now.
+  if (original && (unavailable || !original.outage)) {
+    return { published: true as const, intentId: original.id, duplicate: true, report };
+  }
+  const dueAt = localNotificationInstant(day, preferences.digestMinute, timezone);
   const noJobs = !unavailable && report.discovered === 0;
-  const correlationId = jobReportCorrelationId(taskId, reportDate);
   const intent = await publishNotificationIntent(db, {
     version: 1, participantId, taskId, routeId: input.routeId, purpose: JOB_REPORT_PURPOSE,
     // The contract has no "could not check" event. "started" plus private keeps an outage out of
@@ -148,7 +196,9 @@ export async function publishJobDailyReport(
     priority: report.needsInput > 0 ? "action_required" : "normal",
     delivery: { mode: "scheduled", at: dueAt }, timezone,
     expiresAt: new Date(Date.parse(dueAt) + 24 * 60 * 60_000).toISOString(),
-    deduplicationKey: correlationId, supersedeKey: "job-report", correlationId, language: "en",
+    deduplicationKey: original ? verifiedKey : correlationId,
+    // Per date: a backfilled day must not replace another day's report.
+    supersedeKey: `job-report:${reportDate}`, correlationId, language: "en",
     cost: { estimatedMinor: null, currency: "NGN" },
   }, now);
   return { published: true as const, intentId: intent.id, duplicate: intent.duplicate, report };

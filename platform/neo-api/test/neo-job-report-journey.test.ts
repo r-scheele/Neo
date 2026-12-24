@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { jobReportText } from "../../../whatsapp/neo-commerce/src/job-report-presentation";
 import { countJobApplications, findJobReportForChoice, getJobDailyReport, listLatestJobReports } from "../src/neo-core/job-daily-reports";
+import { erasePersonalNeoTasks, stopPersonalNeoTasks } from "../src/neo-core/task-privacy";
 import { transitionNeoTask } from "../src/neo-core/tasks";
-import { getNotificationPermission, setNotificationPause, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
+import { getNotificationPermission, getNotificationPreferences, setNotificationPause, setNotificationPreferences, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
+import { createNotificationWhatsAppAdapter } from "../src/shared/notifications/whatsapp";
+import { isJobReportBody, isJobReportValue, jobReportCopy } from "../src/shared/notifications/job-report";
 import { publishNotificationIntent } from "../src/shared/notifications/store";
 import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
@@ -48,7 +51,8 @@ test("48 hours silent: one approved template at 18:00 Lagos with the exact count
   await neo.tick();
   assert.equal(neo.sent.length, 1);
   assert.equal(neo.sent[0]!.kind, "template");
-  assert.deepEqual(neo.sent[0]!.parameters, ["10", "8", "8", "0", "2"]);
+  assert.deepEqual(neo.sent[0]!.parameters.slice(1), ["22 Dec 2026", "10", "8", "8", "0", "2"]);
+  assert.match(neo.sent[0]!.parameters[0]!, /^[0-9A-F]{6}$/);
   assert.equal((await neo.activity(first.intentId))!.state, "accepted");
 }));
 
@@ -82,7 +86,7 @@ test("two concurrent tasks: each button and reply resolves only its own report",
   for (const message of neo.sent) {
     const found = (await findJobReportForChoice(neo.db, neo.participantId, message.buttonPayload!))!;
     assert.equal(found.report.taskId, message.correlationId.split(":")[1]);
-    assert.equal(String(found.report.submitted), message.parameters[2]);
+    assert.equal(String(found.report.submitted), message.parameters[4]);
   }
   neo.setNow("2026-12-22T17:30:00.000Z");
   await neo.inbound("report");
@@ -164,7 +168,9 @@ test("discovery unavailable never goes out as a template and is not called 'no j
 }));
 
 test("results keep the first snapshot, need receipts and refuse fixtures in production", () => journey(async (neo, taskId) => {
-  await assert.rejects(neo.report(taskId, date, source, "production"), /Fixture/);
+  neo.runtime.environment = "production";
+  await assert.rejects(neo.report(taskId, date, source), /Fixture/);
+  neo.runtime.environment = "test";
   await assert.rejects(neo.report("missing-task", date, source), /not found/);
   await publish(neo, taskId);
   const again = await neo.report(taskId, date, fixtureJobResults(() => []));
@@ -215,5 +221,172 @@ test("account erasure deletes the saved job reports", () => journey(async (neo, 
   assert.equal(reviewed.status, "completed",
     JSON.stringify((await privacyFulfilmentTasksForRequest(neo.db, opened.request.id)).filter((item) => item.status !== "completed")));
   assert.equal(await getJobDailyReport(neo.db, neo.participantId, taskId, date), undefined);
+  assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
+}));
+
+const attempts = (neo: JobReportHarness) => neo.db.query<{ state: string }>("SELECT state FROM neo_notification_attempts");
+const generic = (neo: JobReportHarness, key: string, taskId: string) => publishNotificationIntent(neo.db, {
+  version: 1, participantId: neo.participantId, taskId, routeId: journeyRoute.routeId, purpose: "job_updates",
+  eventType: "task_progress", data: { phase: "completed", count: 3 }, priority: "normal", delivery: { mode: "immediate" },
+  expiresAt: "2026-12-23T17:00:00.000Z", deduplicationKey: key, correlationId: key, language: "en", sensitivity: "public",
+  cost: { estimatedMinor: null, currency: "NGN" },
+}, neo.now);
+
+test("a plain count can never fill the report template", () => journey(async (neo, taskId) => {
+  const { id } = await generic(neo, "generic:1", taskId);
+  await neo.tick();
+  assert.equal(neo.sent.length, 0, JSON.stringify(neo.sent));
+  assert.equal((await neo.activity(id))!.reasonCode, "template_unavailable");
+}));
+
+test("a report intent without its saved snapshot is blocked before any attempt", () => journey(async (neo, taskId) => {
+  const { id } = await generic(neo, `job-report:${taskId}:${date}`, taskId);
+  await neo.tick();
+  assert.equal(neo.sent.length, 0);
+  assert.deepEqual([(await neo.activity(id))!.state, (await neo.activity(id))!.reasonCode], ["held", "report_snapshot_missing"]);
+  assert.deepEqual(await attempts(neo), []);
+}));
+
+test("the unwrapped adapter the dev server uses sends the snapshot values", () => journey(async (neo, taskId) => {
+  neo.runtime.adapters = new Map([[journeyRoute.routeId, createNotificationWhatsAppAdapter(neo.provider)]]);
+  await publish(neo, taskId);
+  assert.deepEqual(neo.sent[0]!.parameters.slice(2), ["10", "8", "8", "0", "2"]);
+}));
+
+test("another approved job template that sorts first is not used for a report", () => journey(async (neo, taskId) => {
+  const definition = {
+    name: "aaa_job_generic", language: "en", version: 1, purpose: "job_updates" as const, category: "utility" as const,
+    eventTypes: ["task_progress" as const], variables: [{ field: "count" as const, maxLength: 6, sensitivity: "public" as const }], quickReplies: [],
+  };
+  await proposeNotificationTemplate(neo.db, journeyRoute, definition);
+  neo.setNow("2026-12-22T17:00:01.000Z");
+  // A snapshot describes the whole account, so the report template stays listed beside it.
+  await saveNotificationTemplateSnapshot(neo.db, journeyRoute, [
+    { name: definition.name, language: "en", version: 1, category: "utility", status: "approved", bodyVariableCount: 1, quickReplyIndices: [] },
+    { name: "neo_job_daily_report", language: "en", version: 1, category: "utility", status: "approved", bodyVariableCount: 7, quickReplyIndices: [0] },
+  ], neo.now);
+  const result = await publish(neo, taskId);
+  assert.equal(result.activity.state, "accepted");
+  assert.equal(neo.sent[0]!.template, "neo_job_daily_report");
+}));
+
+test("a task's free text is never put in a proactive message", () => journey(async (neo) => {
+  const task = await neo.createTask("request-pii", "backend\nfor Ada, call 08031234567 or ada@example.com\n");
+  await publish(neo, task.id);
+  neo.setNow("2026-12-23T16:00:00.000Z");
+  await neo.inbound("hi");
+  neo.setNow("2026-12-23T17:00:00.000Z");
+  await neo.report(task.id, "2026-12-23", source);
+  await neo.tick();
+  assert.deepEqual(neo.sent.map(({ kind }) => kind), ["template", "text"]);
+  assert.doesNotMatch(JSON.stringify(neo.sent), /08031234567|ada@example\.com|for Ada/);
+}));
+
+test("two reports can be told apart by their reference and date", () => journey(async (neo, taskId) => {
+  const other = await neo.createTask("request-2", "remote data", 5);
+  await publish(neo, taskId);
+  await publish(neo, other.id);
+  const [first, second] = neo.sent;
+  assert.notEqual(first!.text, second!.text);
+  assert.match(first!.text, /^Your job report [0-9A-F]{6} for 22 Dec 2026\./);
+}));
+
+test("a saved fixture snapshot is refused outside local and test runtimes", () => journey(async (neo, taskId) => {
+  neo.setNow("2026-12-22T12:00:00.000Z");
+  await neo.report(taskId, date, source);
+  const verified = { ...source, provenance: "verified" as const };
+  for (const environment of ["production", "staging"]) {
+    neo.runtime.environment = environment;
+    await assert.rejects(neo.report(taskId, date, verified), /Fixture/);
+  }
+}));
+
+test("publishing again after the report time or timezone changed is a safe repeat", () => journey(async (neo, taskId) => {
+  const first = await publish(neo, taskId);
+  await setNotificationPreferences(neo.db, neo.participantId, { digestMinute: 19 * 60, timezone: "Europe/London" });
+  const again = await neo.report(taskId, date, source);
+  assert.ok(again.published && again.duplicate);
+  assert.equal(again.intentId, first.intentId);
+}));
+
+test("backfilling an older date does not supersede today's report", () => journey(async (neo, taskId) => {
+  neo.setNow("2026-12-22T12:00:00.000Z");
+  const today = await neo.report(taskId, date, source);
+  await neo.report(taskId, "2026-12-21", source);
+  neo.setNow(sixPm);
+  await neo.tick();
+  assert.ok(today.published);
+  assert.equal((await neo.activity(today.intentId))!.state, "accepted");
+}));
+
+test("an outage becomes verified if a later check succeeds before anything is sent", () => journey(async (neo, taskId) => {
+  neo.setNow("2026-12-22T12:00:00.000Z");
+  const down = await neo.report(taskId, date, fixtureJobResults(() => "unavailable"));
+  const up = await neo.report(taskId, date, source);
+  assert.ok(down.published && up.published);
+  assert.deepEqual([up.report.outcome, up.report.submitted], ["verified", 8]);
+  const repeat = await neo.report(taskId, date, source);
+  assert.ok(repeat.published && repeat.duplicate);
+  assert.equal(repeat.intentId, up.intentId);
+  neo.setNow(sixPm);
+  await neo.tick();
+  assert.equal(neo.sent.length, 1);
+  assert.equal(neo.sent[0]!.parameters[4], "8");
+  assert.equal((await neo.activity(down.intentId))!.reasonCode, "superseded");
+}));
+
+test("an outage already told to the customer stays as told", () => journey(async (neo, taskId) => {
+  neo.setNow("2026-12-22T16:00:00.000Z");
+  await neo.inbound("hi");
+  neo.setNow(sixPm);
+  await publish(neo, taskId, fixtureJobResults(() => "unavailable"));
+  const later = await neo.report(taskId, date, source);
+  assert.ok(later.published && later.duplicate);
+  assert.equal(later.report.outcome, "discovery_unavailable");
+  await neo.tick();
+  assert.equal(neo.sent.length, 1);
+}));
+
+test("future and impossible local dates are rejected and saved nowhere", () => journey(async (neo, taskId) => {
+  await assert.rejects(neo.report(taskId, "2026-12-23", source), /date/);
+  await assert.rejects(neo.report(taskId, "2026-02-30", source), /date/);
+  assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
+}));
+
+test("allowing reports keeps a saved timezone", () => journey(async (neo) => {
+  await setNotificationPreferences(neo.db, neo.participantId, { timezone: "Europe/London" });
+  await neo.allow();
+  assert.equal((await getNotificationPreferences(neo.db, neo.participantId)).timezone, "Europe/London");
+}));
+
+test("the disclosure guard accepts only the closed report wording and values", () => {
+  const base = { taskId: "t", reportDate: date, discovered: 10, prepared: 8, submitted: 8, failed: 0, needsInput: 2 };
+  for (const report of [
+    { ...base, outcome: "verified" as const }, { ...base, outcome: "verified" as const, discovered: 0 },
+    { ...base, outcome: "discovery_unavailable" as const },
+  ]) {
+    const { body, values } = jobReportCopy(report);
+    assert.ok(isJobReportBody(body), body);
+    for (const extra of [`${body} Call 08031234567.`, `Ada. ${body}`, `${body}\nada@example.com`]) assert.ok(!isJobReportBody(extra), extra);
+    assert.ok([values.reportRef, values.reportDate].every(isJobReportValue));
+  }
+  for (const value of ["08031234567", "ada@example.com", "22 Ada 2026", "Ada"]) assert.ok(!isJobReportValue(value), value);
+});
+
+test("a template cannot repeat one value across several slots", () => journey(async (neo) => {
+  await assert.rejects(proposeNotificationTemplate(neo.db, journeyRoute, {
+    name: "neo_five_counts", language: "en", version: 1, purpose: "job_updates", category: "utility", eventTypes: ["task_progress"],
+    variables: [{ field: "count", maxLength: 6, sensitivity: "public" }, { field: "count", maxLength: 6, sensitivity: "public" }], quickReplies: [],
+  }), /Invalid notification template/);
+}));
+
+test("erasing tasks also deletes their saved reports", () => journey(async (neo, taskId) => {
+  await publish(neo, taskId);
+  const { request } = await createPrivacyDeletionRequest(neo.db, { userId: neo.participantId, phoneNumber: neo.phone });
+  // The task erasure alone, without the account handler that also deletes reports.
+  await neo.db.transaction(async (tx) => {
+    await stopPersonalNeoTasks(tx, neo.participantId, request.id, neo.now);
+    await erasePersonalNeoTasks(tx, neo.participantId);
+  });
   assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
 }));

@@ -1,13 +1,12 @@
 // Local harness for the #545 journey: real PostgreSQL pipeline, controlled clock, fake WhatsApp.
 // Nothing here contacts a provider or applies for a job.
 import { createHmac, randomUUID } from "node:crypto";
-import {
-  JOB_REPORT_TEMPLATE_BODY, JOB_REPORT_TEMPLATE_NAME, withJobReportPresentation,
-} from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
+import { JOB_REPORT_TEMPLATE_BODY } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
 import { allowJobReportNotifications, createJobReportTask, publishJobDailyReport, type JobResultsSource } from "../../src/neo-core/job-daily-reports";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../../src/shared/db";
 import { ProviderResponseError, runDurableWorkerOnce } from "../../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../src/shared/identity";
+import { JOB_REPORT_FIELDS, JOB_REPORT_TEMPLATE_NAME } from "../../src/shared/notifications/job-report";
 import { dispatchNotification, recordNotificationQueueFailure, type NotificationRuntime } from "../../src/shared/notifications/dispatch";
 import { getNotificationActivity, publishNotificationIntent } from "../../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../../src/shared/notifications/templates";
@@ -64,7 +63,7 @@ export async function openJobReportHarness(start: string, phone = "+234801960002
       return { ...message, providerMessageId: `wamid.${randomUUID()}`, status: "sent" as const };
     },
   };
-  const adapter = createNotificationWhatsAppAdapter(withJobReportPresentation(db, fake as unknown as typeof meta));
+  const adapter = createNotificationWhatsAppAdapter(fake as unknown as typeof meta);
   const runtime: NotificationRuntime = {
     enabled: true, environment: "test", clock: () => now,
     routes: new Map([[journeyRoute.routeId, journeyRoute]]), adapters: new Map([[journeyRoute.routeId, adapter]]),
@@ -104,8 +103,8 @@ export async function openJobReportHarness(start: string, phone = "+234801960002
   const definitions = [
     {
       name: JOB_REPORT_TEMPLATE_NAME, eventTypes: ["task_progress"] as const,
-      // Five count slots; the presentation wrapper fills them from the saved snapshot.
-      variables: Array.from({ length: 5 }, () => ({ field: "count" as const, maxLength: 6, sensitivity: "public" as const })),
+      // Filled by dispatch from the saved snapshot; no intent data can fill them.
+      variables: JOB_REPORT_FIELDS.map((field) => ({ field, maxLength: 11, sensitivity: "public" as const })),
       quickReplies: [{ index: 0, choiceKey: "view_report" }],
     },
     { name: APPROVAL_TEMPLATE_NAME, eventTypes: ["task_action_required"] as const, variables: [], quickReplies: [] },
@@ -126,15 +125,15 @@ export async function openJobReportHarness(start: string, phone = "+234801960002
   }
 
   return {
-    db, actor, participantId, phone, sent, tick, inbound, verifyTemplates, runtime,
+    db, actor, participantId, phone, sent, tick, inbound, verifyTemplates, runtime, provider: fake as unknown as typeof meta,
     get now() { return now; },
     setNow(value: string) { now = value; },
     rejectNextSend(status: number) { rejections.push(status); },
     createTask: (requestId: string, search = "remote backend", perDay = 10) =>
       createJobReportTask(db, actor, { requestId, search, perDay }, now),
     allow: (reportMinute = 18 * 60) => allowJobReportNotifications(db, participantId, { reportMinute }),
-    report: (taskId: string, reportDate: string, source: JobResultsSource, environment = "test") => publishJobDailyReport(
-      db, { participantId, taskId, routeId: journeyRoute.routeId, reportDate, environment }, source, now,
+    report: (taskId: string, reportDate: string, source: JobResultsSource) => publishJobDailyReport(
+      db, runtime, { participantId, taskId, routeId: journeyRoute.routeId, reportDate }, source, now,
     ),
     /** One approval request for a whole day's batch. The review page it asks for does not exist. */
     approvalBatch: (taskId: string, reportDate: string) => publishNotificationIntent(db, {

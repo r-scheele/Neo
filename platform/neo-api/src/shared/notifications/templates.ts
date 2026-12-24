@@ -1,11 +1,12 @@
 import type { AppDatabase } from "../db";
 import type { ChannelRoute } from "../platform/channel-routing";
+import { JOB_REPORT_FIELDS, JOB_REPORT_TEMPLATE_NAME, type JobReportCopy } from "./job-report";
 import { hasOnlyKeys, instant, isInteger, isKey, isLanguage, isPurpose, notificationCategory, type NotificationIntent, type NotificationPurpose } from "./contract";
 
 const templateStatuses = ["draft", "pending", "approved", "rejected", "paused", "disabled", "unavailable"] as const;
 type TemplateStatus = typeof templateStatuses[number];
 type TemplateCategory = "utility" | "marketing" | "authentication";
-type Variable = { field: "count" | "phase" | "action"; maxLength: number; sensitivity: "public" | "private" };
+type Variable = { field: "count" | "phase" | "action" | typeof JOB_REPORT_FIELDS[number]; maxLength: number; sensitivity: "public" | "private" };
 type QuickReply = { index: number; choiceKey: string };
 type TemplateScope = { provider: string; accountId: string; environment: string };
 type TemplateDefinition = {
@@ -36,8 +37,10 @@ function validDefinition(definition: TemplateDefinition) {
     && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
-      && ["count", "phase", "action"].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
+      && ["count", "phase", "action", ...JOB_REPORT_FIELDS].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
       && ["public", "private"].includes(variable.sensitivity))
+    // One value repeated across slots reads as several different facts.
+    && new Set(definition.variables.map(({ field }) => field)).size === definition.variables.length
     && Array.isArray(definition.quickReplies) && definition.quickReplies.length <= 10
     && definition.quickReplies.every((reply) => hasOnlyKeys(reply, ["index", "choiceKey"])
       && isInteger(reply.index, 0, 9) && isKey(reply.choiceKey))
@@ -116,19 +119,21 @@ function sameScope(left: TemplateScope, right: TemplateScope) {
 }
 
 export function selectNotificationTemplate(
-  templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number,
+  templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number, report?: JobReportCopy,
 ): NotificationTemplateSelection | undefined {
   const [first] = intents;
   if (!first || intents.some((intent) => intent.sensitivity !== "public")) return;
   const scoped = templates.filter((candidate) => sameScope(candidate, route) && candidate.language === first.language);
   for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
     const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
+    // A job report is only ever told through its own template.
+    if (report && template.name !== JOB_REPORT_TEMPLATE_NAME) continue;
     if (template.purpose !== first.purpose || template.status !== "approved" || !validDefinition(template)
       || intents.some((intent) => !template.eventTypes.includes(intent.eventType))
       || !(age >= 0 && age < maxAgeMs)
       || scoped.some((other) => other.name === template.name && other.version > template.version)) continue;
     const digest = first.delivery.mode === "daily_digest" || first.delivery.mode === "weekly_digest";
-    const values = digest ? { count: intents.length } : first.data;
+    const values = report ? report.values : digest ? { count: intents.length } : first.data;
     const bodyParameters = template.variables.map((variable) => {
       const value = Object.hasOwn(values, variable.field) ? String(values[variable.field as keyof typeof values]) : undefined;
       return variable.sensitivity === "public" && value && value.length <= variable.maxLength && !/[\r\n\t]/.test(value)
