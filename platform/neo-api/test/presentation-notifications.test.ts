@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { PresentationValidationError } from "../src/shared/presentation/interaction";
 import { offerIdFromControlId, renderPresentation } from "../src/shared/presentation/renderer";
 import { resolveOfferReply } from "../src/shared/presentation/resolver";
@@ -59,11 +60,11 @@ test("template eligibility renders a template payload whose quick replies carry 
   const components = result.payload.template?.components ?? [];
   const bodyComponent = components.find((component) => component.type === "body");
   assert.deepEqual(bodyComponent?.parameters, [{ type: "text", text: "12:00" }]);
-  const buttonComponent = components.find((component) => component.type === "button");
-  assert.equal(buttonComponent?.sub_type, "quick_reply");
+  const buttonComponents = components.filter((component) => component.type === "button");
+  assert.equal(buttonComponents.length, 2);
+  assert.ok(buttonComponents.every((component) => component.sub_type === "quick_reply"));
 
-  const payloads = (buttonComponent?.parameters as { type: string; payload: string }[]).map((parameter) => parameter.payload);
-  assert.equal(payloads.length, 2);
+  const payloads = buttonComponents.map((component) => (component.parameters as { type: string; payload: string }[])[0]!.payload);
   for (const payload of payloads) assert.equal(offerIdFromControlId(payload), "offer-ntf");
 
   const confirmed = resolveOfferReply(result.offer, { tappedId: payloads[0]! }, context("offer-ntf"));
@@ -127,4 +128,69 @@ test("unknown payloads and arbitrary bodies never confirm", () => {
 
   assert.deepEqual(resolveOfferReply(offerResult.offer, { tappedId: "arbitrary-unknown-payload" }, context("offer-1")), { status: "rejected", reason: "unknown_id" });
   assert.deepEqual(resolveOfferReply(offerResult.offer, { text: "any old body" }, context("offer-1")), { status: "rejected", reason: "unrecognized" });
+});
+
+test("template quick replies reach Meta as one button component per reply with its own index", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestInit: RequestInit | undefined;
+  globalThis.fetch = (async (_url, init) => {
+    requestInit = init;
+    return new Response(JSON.stringify({ messages: [{ id: "wamid.out" }] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const result = renderPresentation(appointmentInteraction(), caps, {
+      deliveryEligibility: {
+        mode: "template",
+        template: {
+          name: "appointment_review",
+          languageCode: "en",
+          bodyParameters: ["12:00", "Downtown Clinic"],
+          quickReplies: [
+            { index: 1, choiceKey: "appointments.confirm" },
+            { index: 3, choiceKey: "appointments.reschedule" },
+          ],
+        },
+      },
+      offerId: "offer-ntf",
+      now: NOW,
+    });
+    assert.equal(result.status, "rendered");
+    if (result.status !== "rendered") throw new Error("unreachable");
+
+    const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
+    await provider.sendMessage({ toPhoneNumber: "+2348012345678", ...result.payload });
+
+    const body = JSON.parse(String(requestInit?.body)) as { template: { components: Record<string, unknown>[] } };
+    const components = body.template.components;
+
+    const bodyComponent = components.find((component) => component.type === "body");
+    assert.deepEqual(bodyComponent, { type: "body", parameters: [{ type: "text", text: "12:00" }, { type: "text", text: "Downtown Clinic" }] });
+
+    const buttons = components.filter((component) => component.type === "button");
+    assert.equal(buttons.length, 2);
+    const confirmId = result.offer.controls.find((control) => control.kind === "choice" && control.choiceIndex === 0)!.controlId;
+    const rescheduleId = result.offer.controls.find((control) => control.kind === "choice" && control.choiceIndex === 1)!.controlId;
+    assert.deepEqual(buttons[0], { type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: confirmId }] });
+    assert.deepEqual(buttons[1], { type: "button", sub_type: "quick_reply", index: "3", parameters: [{ type: "payload", payload: rescheduleId }] });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("template quick-reply indexes must be unique non-negative integers", () => {
+  const template = (quickReplies: { index: number; choiceKey: string }[]) => ({
+    name: "t", languageCode: "en", bodyParameters: [], quickReplies,
+  });
+  assert.throws(
+    () => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template([{ index: 1, choiceKey: "appointments.confirm" }, { index: 1, choiceKey: "appointments.reschedule" }]) }, offerId: "o", now: NOW }),
+    PresentationValidationError,
+  );
+  assert.throws(
+    () => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template([{ index: -1, choiceKey: "appointments.confirm" }]) }, offerId: "o", now: NOW }),
+    PresentationValidationError,
+  );
+  assert.throws(
+    () => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template([{ index: 1.5, choiceKey: "appointments.confirm" }]) }, offerId: "o", now: NOW }),
+    PresentationValidationError,
+  );
 });

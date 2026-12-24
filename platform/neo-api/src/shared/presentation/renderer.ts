@@ -299,9 +299,17 @@ function renderTemplate(
   interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.action.id, index));
 
   const controls: PresentationControlBinding[] = [];
-  const parameters: { type: "payload"; payload: string }[] = [];
+  const quickReplyComponents: Record<string, unknown>[] = [];
+  const seenIndexes = new Set<number>();
   const sorted = [...template.quickReplies].sort((a, b) => a.index - b.index);
   for (const quickReply of sorted) {
+    if (!Number.isInteger(quickReply.index) || quickReply.index < 0) {
+      throw new PresentationValidationError("invalid_template", `Template quick reply index must be a non-negative integer: ${String(quickReply.index)}`);
+    }
+    if (seenIndexes.has(quickReply.index)) {
+      throw new PresentationValidationError("invalid_template", `Duplicate template quick reply index: ${quickReply.index}`);
+    }
+    seenIndexes.add(quickReply.index);
     const choiceIndex = choiceIndexByKey.get(quickReply.choiceKey);
     if (choiceIndex === undefined) {
       throw new PresentationValidationError("unknown_choice_key", `Template quick reply references an unknown choice key: ${quickReply.choiceKey}`);
@@ -309,16 +317,14 @@ function renderTemplate(
     const choice = interaction.choices[choiceIndex]!;
     const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
     controls.push({ kind: "choice", controlId, choiceIndex });
-    parameters.push({ type: "payload", payload: controlId });
+    quickReplyComponents.push({ type: "button", sub_type: "quick_reply", index: String(quickReply.index), parameters: [{ type: "payload", payload: controlId }] });
   }
 
   const components: Record<string, unknown>[] = [];
   if (template.bodyParameters.length > 0) {
     components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
   }
-  if (parameters.length > 0) {
-    components.push({ type: "button", sub_type: "quick_reply", index: "0", parameters });
-  }
+  components.push(...quickReplyComponents);
 
   const payload: WhatsAppOutboundMessagePayload = {
     messageType: "template",
