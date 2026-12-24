@@ -144,13 +144,18 @@ conversation state. No migration is authored.
 ### 3.5 Environments, feature flags, and provider boundaries
 
 Pure module, no flags, no provider calls, no environment branching. Route support (buttons/lists/CTA
-URL/Flow) is passed in by the caller as `PresentationRouteCapabilities`. The 24-hour service window is
-an explicit required input: when closed the selector returns `deferred` (needs an approved template) and
-nothing is rendered. A Flow is emitted only when a published-flow reference and a caller-minted token
-are both supplied; if the Flow was the sole way forward and cannot be rendered, the selector returns an
-explicit `failed` decision rather than silently dropping it. Only a Flow message carries a
-`deliveryFailureFallback` (the one place `provider-runtime` actually sends it), and that fallback must
-tell the customer how to continue.
+URL/Flow) is passed in by the caller as `PresentationRouteCapabilities`. Delivery eligibility is an
+authoritative input supplied by the owning programme (#515) as `DeliveryEligibility`:
+`{ mode: "in_session" }` renders as today, `{ mode: "template", template: {...} }` renders a `template`
+payload whose quick replies carry the offer's control ids as their payloads, and
+`{ mode: "blocked", reasonCode }` renders nothing and returns the reason. A Flow is emitted only when a
+published-flow reference and a caller-minted token are both supplied; if the Flow was the sole way
+forward and cannot be rendered, the selector returns an explicit `failed` decision rather than silently
+dropping it. Only a Flow message carries a `deliveryFailureFallback` (the one place `provider-runtime`
+actually sends it), and that fallback must tell the customer how to continue. A tapped control id
+identifies its own offer (`offerIdFromControlId`) and is not superseded by a later conversational offer;
+typed replies resolve only against the current conversational offer or the offer of the quoted message
+(`quotedMessageId`, carried on inbound `button` template quick replies alongside `button.payload`).
 
 ## 4. Acceptance scenarios
 

@@ -1,9 +1,10 @@
 import { isCapabilityAction } from "../platform/domain-capability-contract";
+import type { DeliveryEligibility } from "./delivery-eligibility";
 import { assertValidInteraction } from "./interaction";
 import type { Interaction } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 
-export type PresentationComponent = "text" | "buttons" | "list" | "cta_url" | "flow" | "deferred" | "failed";
+export type PresentationComponent = "text" | "buttons" | "list" | "cta_url" | "flow" | "template" | "blocked" | "failed";
 
 export type SelectionReason =
   | "no_choices"
@@ -12,7 +13,8 @@ export type SelectionReason =
   | "cta_link_supplied"
   | "flow_supplied"
   | "numbered_text_fallback"
-  | "needs_approved_template"
+  | "template"
+  | "blocked"
   | "no_way_forward";
 
 export type FallbackReason =
@@ -28,12 +30,8 @@ export type PresentationRouteCapabilities = Readonly<{
 }>;
 
 export type SelectPresentationOptions = Readonly<{
-  /**
-   * Whether the WhatsApp 24-hour customer service window is open. Required and never
-   * assumed open: outside the window every surface (including the numbered text
-   * fallback) is a free-form service message and is unavailable.
-   */
-  serviceWindowOpen: boolean;
+  /** Authoritative delivery eligibility from the owning programme (#515). */
+  deliveryEligibility: DeliveryEligibility;
   /** Zero-based page offset for paginated lists. */
   offset?: number;
   /** Caller-minted Flow token; required for a `flow` component. */
@@ -48,6 +46,8 @@ export type SelectionDecision = Readonly<{
   fallbackReason?: FallbackReason;
   total: number;
   paginated: boolean;
+  /** Reason code when `component === "blocked"`. */
+  blockedReasonCode?: string;
 }>;
 
 export const DEFAULT_PRESENTATION_ROUTE_CAPABILITIES: PresentationRouteCapabilities = Object.freeze({
@@ -78,9 +78,13 @@ export function selectPresentation(
   assertValidInteraction(interaction);
   const total = interaction.choices.length;
   const offset = sanitizeOffset(options.offset, total);
+  const eligibility = options.deliveryEligibility;
 
-  if (!options.serviceWindowOpen) {
-    return { component: "deferred", reason: "needs_approved_template", candidates: [], total, paginated: false };
+  if (eligibility.mode === "blocked") {
+    return { component: "blocked", reason: "blocked", blockedReasonCode: eligibility.reasonCode, candidates: [], total, paginated: false };
+  }
+  if (eligibility.mode === "template") {
+    return { component: "template", reason: "template", candidates: [], total, paginated: false };
   }
 
   if (total === 0) {

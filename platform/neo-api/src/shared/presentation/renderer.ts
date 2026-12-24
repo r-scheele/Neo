@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { WhatsAppInteractiveMessage, WhatsAppOutboundMessagePayload } from "../whatsapp-contracts";
+import type { DeliveryEligibility } from "./delivery-eligibility";
 import { assertValidInteraction, PresentationValidationError } from "./interaction";
 import type { Interaction, InteractionAction, InteractionScope } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, SEE_MORE_LABEL, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
@@ -7,8 +8,8 @@ import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, selectPresentation } from "./s
 import type { PresentationRouteCapabilities, SelectionDecision } from "./selector";
 
 export type RenderPresentationOptions = Readonly<{
-  /** WhatsApp 24-hour customer service window state; required and never assumed open. */
-  serviceWindowOpen: boolean;
+  /** Authoritative delivery eligibility from the owning programme (#515). */
+  deliveryEligibility: DeliveryEligibility;
   /** Opaque, caller-minted offer id (bounded; must not contain private data). */
   offerId: string;
   /** ISO instant for `issuedAt` and expiry bookkeeping. */
@@ -41,7 +42,7 @@ export type PresentationOffer = Readonly<{
 
 export type RenderPresentationResult =
   | { status: "rendered"; payload: WhatsAppOutboundMessagePayload; continuationPayloads: readonly WhatsAppOutboundMessagePayload[]; deliveryFailureFallback?: WhatsAppOutboundMessagePayload; offer: PresentationOffer; decision: SelectionDecision }
-  | { status: "deferred"; decision: SelectionDecision }
+  | { status: "blocked"; reasonCode: string; decision: SelectionDecision }
   | { status: "failed"; decision: SelectionDecision };
 
 /** Truncates prose (not labels) without splitting a surrogate pair. */
@@ -80,6 +81,16 @@ function choiceControlId(offerId: string, index: number, version: string, action
 
 function seeMoreControlId(offerId: string, nextOffset: number): string {
   return `${offerId}.see_more.${nextOffset}`;
+}
+
+/**
+ * Reads the offer id back out of a choice control id (`<offerId>.<index>.<digest>`), so the
+ * caller can load the exact offer a notification tap belongs to. Returns undefined for
+ * anything that is not a choice control id (e.g. a "See more" id).
+ */
+export function offerIdFromControlId(controlId: string): string | undefined {
+  const match = /^(.*)\.(\d{1,})\.([0-9a-f]{12})$/.exec(controlId);
+  return match ? match[1] : undefined;
 }
 
 /** Full text body, preserving header, footer, descriptions and any trusted link. */
@@ -126,6 +137,20 @@ function defaultListButtonText(value: string | undefined): string {
   return text === "" ? "Choose" : text;
 }
 
+function buildOffer(interaction: Interaction, options: RenderPresentationOptions, controls: PresentationControlBinding[], decision: SelectionDecision): PresentationOffer {
+  return {
+    offerId: options.offerId,
+    issuedAt: options.now,
+    version: interaction.version,
+    purpose: interaction.purpose,
+    scope: interaction.scope,
+    ...(interaction.expiresAt !== undefined ? { expiresAt: interaction.expiresAt } : {}),
+    interaction,
+    controls,
+    ...(decision.paginated ? { pagination: { offset: decision.candidates[0] ?? 0, pageSize: LIST_PAGE_CONTENT_ROWS, total: decision.total } } : {}),
+  };
+}
+
 export function renderPresentation(
   interaction: Interaction,
   capabilities: PresentationRouteCapabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
@@ -137,13 +162,17 @@ export function renderPresentation(
   }
 
   const decision = selectPresentation(interaction, capabilities, {
-    serviceWindowOpen: options.serviceWindowOpen,
+    deliveryEligibility: options.deliveryEligibility,
     offset: options.offset,
     flowToken: options.flowToken,
   });
 
-  if (decision.component === "deferred") return { status: "deferred", decision };
+  if (decision.component === "blocked") return { status: "blocked", reasonCode: decision.blockedReasonCode!, decision };
   if (decision.component === "failed") return { status: "failed", decision };
+
+  if (decision.component === "template") {
+    return renderTemplate(interaction, options, decision);
+  }
 
   const offset = decision.candidates[0] ?? 0;
   const controls: PresentationControlBinding[] = [];
@@ -216,17 +245,7 @@ export function renderPresentation(
     deliveryFailureFallback = textPayload(options.flowFailureText);
   }
 
-  const offer: PresentationOffer = {
-    offerId: options.offerId,
-    issuedAt: options.now,
-    version: interaction.version,
-    purpose: interaction.purpose,
-    scope: interaction.scope,
-    ...(interaction.expiresAt !== undefined ? { expiresAt: interaction.expiresAt } : {}),
-    interaction,
-    controls,
-    ...(decision.paginated ? { pagination: { offset, pageSize: LIST_PAGE_CONTENT_ROWS, total: decision.total } } : {}),
-  };
+  const offer = buildOffer(interaction, options, controls, decision);
 
   if (interactive !== undefined) {
     return {
@@ -243,4 +262,49 @@ export function renderPresentation(
   const pages = splitTextPages(composedTextBody(interaction), L.textBody);
   const [payload, ...continuationPayloads] = pages.map(textPayload);
   return { status: "rendered", payload: payload!, continuationPayloads, offer, decision };
+}
+
+function renderTemplate(
+  interaction: Interaction,
+  options: RenderPresentationOptions,
+  decision: SelectionDecision,
+): RenderPresentationResult {
+  const eligibility = options.deliveryEligibility;
+  if (eligibility.mode !== "template") throw new Error("unreachable");
+  const template = eligibility.template;
+  if (template.name.trim() === "" || template.languageCode.trim() === "") {
+    throw new PresentationValidationError("invalid_template", "A template requires a name and language code.");
+  }
+
+  const choiceIndexByKey = new Map<string, number>();
+  interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.action.id, index));
+
+  const controls: PresentationControlBinding[] = [];
+  const parameters: { type: "payload"; payload: string }[] = [];
+  const sorted = [...template.quickReplies].sort((a, b) => a.index - b.index);
+  for (const quickReply of sorted) {
+    const choiceIndex = choiceIndexByKey.get(quickReply.choiceKey);
+    if (choiceIndex === undefined) {
+      throw new PresentationValidationError("unknown_choice_key", `Template quick reply references an unknown choice key: ${quickReply.choiceKey}`);
+    }
+    const choice = interaction.choices[choiceIndex]!;
+    const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
+    controls.push({ kind: "choice", controlId, choiceIndex });
+    parameters.push({ type: "payload", payload: controlId });
+  }
+
+  const components: Record<string, unknown>[] = [];
+  if (template.bodyParameters.length > 0) {
+    components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
+  }
+  if (parameters.length > 0) {
+    components.push({ type: "button", sub_type: "quick_reply", index: "0", parameters });
+  }
+
+  const payload: WhatsAppOutboundMessagePayload = {
+    messageType: "template",
+    template: { name: template.name, languageCode: template.languageCode, components },
+  };
+  const offer = buildOffer(interaction, options, controls, decision);
+  return { status: "rendered", payload, continuationPayloads: [], offer, decision };
 }

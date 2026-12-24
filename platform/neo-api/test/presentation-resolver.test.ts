@@ -121,9 +121,9 @@ test("changed subject version is rejected", () => {
   assert.deepEqual(resolveOfferReply(offer, { tappedId: controlIdForLabel(offer, "Yes") }, context({ subjectVersion: "v2" })), { status: "rejected", reason: "subject_version_changed" });
 });
 
-test("superseded offer is rejected", () => {
+test("a typed reply to a superseded offer is rejected", () => {
   const offer = offerFor(interaction({ choices: [choice("Yes")] }));
-  assert.deepEqual(resolveOfferReply(offer, { tappedId: controlIdForLabel(offer, "Yes") }, context({ currentOfferId: "newer-offer" })), { status: "rejected", reason: "superseded" });
+  assert.deepEqual(resolveOfferReply(offer, { text: "yes" }, context({ currentOfferId: "newer-offer" })), { status: "rejected", reason: "superseded" });
 });
 
 test("empty reply is rejected", () => {

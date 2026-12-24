@@ -95,9 +95,10 @@ test("flow without a how-to-continue fallback is rejected", () => {
   );
 });
 
-test("closed window renders nothing (deferred)", () => {
+test("blocked delivery renders nothing and returns the reason", () => {
   const result = renderPresentation(interaction({ choices: [choice("A")] }), undefined, { ...WINDOW_CLOSED, offerId: "offer-1", now: NOW });
-  assert.equal(result.status, "deferred");
+  assert.equal(result.status, "blocked");
+  if (result.status === "blocked") assert.equal(result.reasonCode, "window_closed");
 });
 
 test("buttons render no deliveryFailureFallback", () => {

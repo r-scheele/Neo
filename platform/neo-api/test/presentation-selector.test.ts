@@ -76,14 +76,15 @@ test("duplicate labels are rejected at validation", () => {
   assert.throws(() => selectPresentation(interaction({ choices: [choice("Yes"), choice("Yes")] }), caps, WINDOW_OPEN), PresentationValidationError);
 });
 
-test("closed service window -> deferred: needs approved template", () => {
+test("blocked delivery -> blocked with the reason code", () => {
   const decision = selectPresentation(interaction({ choices: [choice("A"), choice("B")] }), caps, WINDOW_CLOSED);
-  assert.equal(decision.component, "deferred");
-  assert.equal(decision.reason, "needs_approved_template");
+  assert.equal(decision.component, "blocked");
+  assert.equal(decision.reason, "blocked");
+  assert.equal(decision.blockedReasonCode, "window_closed");
 });
 
-test("closed service window defers even a plain text prompt", () => {
-  assert.equal(selectPresentation(interaction(), caps, WINDOW_CLOSED).component, "deferred");
+test("blocked delivery blocks even a plain text prompt", () => {
+  assert.equal(selectPresentation(interaction(), caps, WINDOW_CLOSED).component, "blocked");
 });
 
 test("trusted link with no choices and CTA support -> cta_url", () => {
@@ -96,7 +97,7 @@ test("published flow with a token and flow support -> flow", () => {
   const decision = selectPresentation(
     interaction({ publishedFlowReference: { flowId: "flow-1", screen: "SCREEN", buttonText: "Open" } }),
     caps,
-    { serviceWindowOpen: true, flowToken: "token-1" },
+    { deliveryEligibility: { mode: "in_session" }, flowToken: "token-1" },
   );
   assert.equal(decision.component, "flow");
 });

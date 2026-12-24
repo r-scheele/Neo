@@ -31,7 +31,7 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
     const offerId = `offer-step-${step}`;
     if (definition.optionSource) {
       const interaction = deriveFieldInteraction(appointmentMetadata, field, { version, scope });
-      const result = renderPresentation(interaction, caps, { serviceWindowOpen: true, offerId, now });
+      const result = renderPresentation(interaction, caps, { deliveryEligibility: { mode: "in_session" }, offerId, now });
       assert.equal(result.status, "rendered");
       if (result.status !== "rendered") throw new Error("unreachable");
       const first = result.offer.controls.find((control) => control.kind === "choice");
@@ -42,7 +42,7 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
       values[field] = resolution.choice.action.args[field];
     } else {
       // Free-text field: the engine presents a text prompt; the caller captures the typed value.
-      const prompt = renderPresentation(deriveFreeTextPrompt(appointmentMetadata, field, { version, scope }), caps, { serviceWindowOpen: true, offerId, now });
+      const prompt = renderPresentation(deriveFreeTextPrompt(appointmentMetadata, field, { version, scope }), caps, { deliveryEligibility: { mode: "in_session" }, offerId, now });
       assert.equal(prompt.status, "rendered");
       if (prompt.status === "rendered") assert.equal(prompt.payload.messageType, "text");
       values[field] = "2026-12-30"; // simulated typed reply, then normalised by the caller
@@ -58,7 +58,7 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
     expiresAt: "2026-12-25T00:00:00.000Z",
     footer: "Review carefully.",
   });
-  const reviewResult = renderPresentation(review, caps, { serviceWindowOpen: true, offerId: "offer-review", now });
+  const reviewResult = renderPresentation(review, caps, { deliveryEligibility: { mode: "in_session" }, offerId: "offer-review", now });
   assert.equal(reviewResult.status, "rendered");
   if (reviewResult.status !== "rendered") throw new Error("unreachable");
   const offer = reviewResult.offer;

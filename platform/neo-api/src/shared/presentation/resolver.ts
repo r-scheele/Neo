@@ -116,14 +116,20 @@ export function resolveOfferReply(
   if (context.workspace !== offer.scope.workspace) return { status: "rejected", reason: "foreign_workspace" };
   if (context.goal !== offer.scope.goal) return { status: "rejected", reason: "foreign_goal" };
   if (context.subjectVersion !== offer.version) return { status: "rejected", reason: "subject_version_changed" };
-  if (context.currentOfferId !== offer.offerId) return { status: "rejected", reason: "superseded" };
 
+  // A tapped control id identifies its own offer: the caller loads that offer (via
+  // `offerIdFromControlId`) and resolves the tap against it. A later conversational offer
+  // must not supersede it. Expiry, scope, and version checks above still apply.
   if (input.tappedId !== undefined && input.tappedId !== "") {
     const binding = offer.controls.find((control) => control.controlId === input.tappedId);
     if (binding === undefined) return { status: "rejected", reason: "unknown_id" };
     if (binding.kind === "see_more") return { status: "paginate", nextOffset: binding.nextOffset };
     return resolvedChoice(offer, binding.choiceIndex, "control_id");
   }
+
+  // Typed replies resolve only against the current conversational offer (or the offer of the
+  // quoted message, which the caller passes as currentOfferId). A later offer supersedes.
+  if (context.currentOfferId !== offer.offerId) return { status: "rejected", reason: "superseded" };
 
   const text = normalizeReplyText(input.text ?? "");
   if (text === "") return { status: "rejected", reason: "unrecognized" };

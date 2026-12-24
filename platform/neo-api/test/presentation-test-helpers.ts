@@ -9,8 +9,8 @@ export const SCOPE: InteractionScope = Object.freeze({
 
 export const NOW = "2026-12-24T12:00:00.000Z";
 
-export const WINDOW_OPEN = { serviceWindowOpen: true } as const;
-export const WINDOW_CLOSED = { serviceWindowOpen: false } as const;
+export const WINDOW_OPEN = { deliveryEligibility: { mode: "in_session" } as const } as const;
+export const WINDOW_CLOSED = { deliveryEligibility: { mode: "blocked", reasonCode: "window_closed" } as const } as const;
 
 export function choice(
   label: string,
