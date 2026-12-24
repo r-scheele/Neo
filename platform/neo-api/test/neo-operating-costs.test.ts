@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { allocateCost } from "../src/shared/costs/allocation";
 import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -9,9 +10,12 @@ import { findCostFx, findCostRate, priceCostQuantity } from "../src/shared/costs
 
 const schema = `neo_test_0517_${crypto.randomUUID().replaceAll("-", "")}`;
 const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
-const peer = openDatabase(testPostgresDatabaseUrl(), { schema });
-before(() => runMigrations(db));
-after(async () => { await peer.close(); await db.close(); });
+let peer: ReturnType<typeof openDatabase>;
+before(async () => {
+  await runMigrations(db);
+  peer = openDatabase(testPostgresDatabaseUrl(), { schema });
+});
+after(async () => { await peer?.close(); await db.close(); });
 
 const date = new Date("2026-10-01T02:03:00Z");
 const next = new Date("2026-11-01T00:00:00Z");
@@ -116,4 +120,22 @@ test("metered model settlements price cached input independently and leave unkno
   await recordModelCost(db, { ...input, sourceOperationId: "unknown-call", outcome: "provider_failed" });
   assert.deepEqual(await db.queryOne(`SELECT sum(ngn_minor) AS amount,count(*) FILTER (WHERE state='pending')::int AS pending
     FROM neo_cost_events WHERE workspace_id=$1`, [workspaceId]), { amount: "26.000000000000000000", pending: 1 });
+});
+
+test("shared allocation versions carry exact native and NGN remainders", async () => {
+  const a = await workspace("+2348030517005");
+  const b = await workspace("+2348030517006");
+  const source = await recordCost(db, { ...key, environment: "test", provider: "shared-fixture", sourceOperationId: "shared", attemptId: "one",
+    capability: "discovery", occurredAt: date, quantity: "1", outcome: "success", evidence: "actual", disposition: "overhead",
+    observed: { amountMinor: "1", currency: "NGN" } });
+  const input = { environment: "test" as const, rootEventId: source.id, expectedVersion: 0,
+    basis: "equal" as const, recipients: [a, b], unallocatedWeight: 1 };
+  assert.deepEqual(await allocateCost(db, input), { version: 1,
+    allocated_minor: "0.666666666666666666", unallocated_minor: "0.333333333333333334",
+    allocated_ngn_minor: "0.666666666666666666", unallocated_ngn_minor: "0.333333333333333334" });
+  await assert.rejects(allocateCost(db, input), /source or version/);
+  const weighted = await allocateCost(db, { ...input, expectedVersion: 1, basis: "weighted", unallocatedWeight: 0,
+    recipients: [{ ...a, weight: 3 }, { ...b, weight: 1 }] });
+  assert.equal(weighted.unallocated_minor, "0.000000000000000000");
+  assert.equal(weighted.allocated_minor, "1.000000000000000000");
 });

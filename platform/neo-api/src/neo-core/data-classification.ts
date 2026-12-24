@@ -119,6 +119,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_cost_allocation_versions", category: "audit",
+    privacySensitiveFields: [...cols("id event_id")],
+    nonSensitiveFields: [...cols("version basis unallocated_weight recorded_at")],
+    retention: { kind: "while_active", note: "Keep versioned allocation bases with their cost evidence." },
+    deletion: { method: "participant_erase", note: "Cascade from the owning cost evidence." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_allocation_shares", category: "audit",
+    privacySensitiveFields: [...cols("id version_id workspace_id participant_id task_id")],
+    nonSensitiveFields: [...cols("weight amount_minor ngn_minor")],
+    retention: { kind: "while_active", note: "Keep shares while their allocation and destination are retained." },
+    deletion: { method: "participant_erase", note: "Delete destination shares at erasure and restore their value to unallocated cost." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_tasks", category: "workspace_metadata",
     privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
     nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],

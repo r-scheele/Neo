@@ -160,4 +160,58 @@ CREATE VIEW neo_current_cost_events AS
 SELECT DISTINCT ON (coalesce(corrects_id, id)) event.*, coalesce(corrects_id, id) AS root_id
 FROM neo_cost_events event
 ORDER BY coalesce(corrects_id, id), revision DESC;
+
+CREATE TABLE neo_cost_allocation_versions (
+  id UUID PRIMARY KEY,
+  event_id UUID NOT NULL REFERENCES neo_cost_events(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL CHECK (version > 0),
+  basis TEXT NOT NULL CHECK (basis IN ('equal', 'weighted')),
+  unallocated_weight BIGINT NOT NULL CHECK (unallocated_weight >= 0),
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (event_id, version)
+);
+
+CREATE TABLE neo_cost_allocation_shares (
+  id UUID PRIMARY KEY,
+  version_id UUID NOT NULL REFERENCES neo_cost_allocation_versions(id) ON DELETE CASCADE,
+  workspace_id TEXT REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  participant_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  task_id TEXT,
+  weight BIGINT NOT NULL CHECK (weight > 0),
+  amount_minor NUMERIC(48,18) NOT NULL CHECK (amount_minor >= 0 AND amount_minor <> 'NaN'),
+  ngn_minor NUMERIC(48,18) CHECK (ngn_minor >= 0 AND ngn_minor <> 'NaN'),
+  CHECK (workspace_id IS NOT NULL OR participant_id IS NOT NULL),
+  UNIQUE NULLS NOT DISTINCT (version_id, workspace_id, participant_id, task_id)
+);
+
+CREATE INDEX idx_neo_cost_share_workspace ON neo_cost_allocation_shares (workspace_id, version_id);
+CREATE INDEX idx_neo_cost_share_participant ON neo_cost_allocation_shares (participant_id) WHERE participant_id IS NOT NULL;
+
+CREATE FUNCTION neo_cost_protect_allocation() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' AND (
+    (TG_TABLE_NAME = 'neo_cost_allocation_versions' AND pg_trigger_depth() > 1) OR
+    (TG_TABLE_NAME = 'neo_cost_allocation_shares' AND NOT EXISTS (
+      SELECT 1 FROM neo_cost_allocation_versions WHERE id = (to_jsonb(OLD)->>'version_id')::uuid))
+  ) THEN RETURN OLD; END IF;
+  IF TG_TABLE_NAME = 'neo_cost_allocation_shares' AND TG_OP = 'DELETE' AND (
+    (OLD.workspace_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM neo_workspaces WHERE id = OLD.workspace_id))
+    OR (OLD.participant_id IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM users WHERE id = OLD.participant_id AND identity_state <> 'erased'))
+  ) THEN RETURN OLD; END IF;
+  RAISE EXCEPTION 'Operating cost allocation is append-only' USING ERRCODE = '23514';
+END;
+$$;
+CREATE TRIGGER neo_cost_allocation_versions_immutable BEFORE UPDATE OR DELETE ON neo_cost_allocation_versions
+  FOR EACH ROW EXECUTE FUNCTION neo_cost_protect_allocation();
+CREATE TRIGGER neo_cost_allocation_shares_immutable BEFORE UPDATE OR DELETE ON neo_cost_allocation_shares
+  FOR EACH ROW EXECUTE FUNCTION neo_cost_protect_allocation();
+
+CREATE OR REPLACE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM neo_cost_allocation_shares WHERE participant_id = OLD.id;
+  DELETE FROM neo_cost_events WHERE participant_id = OLD.id;
+  RETURN NEW;
+END;
+$$;
 -- neo:dialect=end
