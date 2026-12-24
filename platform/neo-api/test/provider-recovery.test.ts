@@ -125,7 +125,7 @@ test("managed recovery settles a pinned marked reminder via a matched read-only 
   const result = await runManagedProviderRecovery({
     db, commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-1" }),
-    lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
   assert.equal(result.outcome, "succeeded");
   const settled = await getOutboxCommand(db, commandId);
@@ -179,7 +179,7 @@ test("signed receipt ingestion settles the original attempt through the verified
       }
       return { reference: verified.attemptId, observedAt: verified.observedAt, connectionGeneration: verified.connectionGeneration };
     },
-    lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
   assert.equal(result.outcome, "succeeded");
   assert.equal((await getOutboxCommand(db, commandId)).providerReference, "fixture-attempt-3");
@@ -197,7 +197,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   const first = await runManagedProviderRecovery({
     db, commandId: settled.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-4" }),
-    lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
   assert.equal(first.outcome, "succeeded");
   const auditsBefore = (await db.query<{ action: string }>(
@@ -206,7 +206,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   const replay = await runManagedProviderRecovery({
     db, commandId: settled.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-4" }),
-    lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
   assert.equal(replay.outcome, "duplicate");
   assert.equal((await db.query<{ action: string }>(
@@ -218,7 +218,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   await failOutboxCommand(db, await getOutboxCommand(db, mismatched.commandId), new AmbiguousProviderError("indeterminate"), iso(0));
   assert.equal((await runManagedProviderRecovery({
     db, commandId: mismatched.commandId, workspaceId, clock: () => iso(0),
-    resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    resolveReceipt: async () => undefined, proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
 
   // Withdrawn recovery authority: evidence is issued but the reference stays empty.
@@ -232,7 +232,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   assert.equal((await runManagedProviderRecovery({
     db, commandId: withdrawn.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-5" }),
-    lockRecoveryAuthority: async () => false, actor, note: "Verified fixture reminder receipt",
+    proveApproval: async () => true, lockRecoveryAuthority: async () => false, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
   const unchanged = await getOutboxCommand(db, withdrawn.commandId);
   assert.equal(unchanged.status, "reconciling");
@@ -242,13 +242,13 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   const unpinned = await pinnedReminder({ pin: false, mark: true });
   assert.equal((await runManagedProviderRecovery({
     db, commandId: unpinned.commandId, workspaceId, clock: () => iso(0),
-    resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    resolveReceipt: async () => undefined, proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
   assert.equal(managedRecoveryPin(await getOutboxCommand(db, unpinned.commandId)), undefined);
 
   const unmarked = await pinnedReminder({ pin: true, mark: false });
   assert.equal((await runManagedProviderRecovery({
     db, commandId: unmarked.commandId, workspaceId, clock: () => iso(0),
-    resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
+    resolveReceipt: async () => undefined, proveApproval: async () => true, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
 });

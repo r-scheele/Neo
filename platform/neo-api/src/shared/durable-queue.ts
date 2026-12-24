@@ -836,42 +836,49 @@ export async function recordDurableOutboxDispatchReference(
   if (!usesDurableOutboxDispatch(command) || !command.leaseOwner || !isDispatchReference(reference)) return "refused";
   for (let attempt = 0; ; attempt++) {
     try {
-      return await db.transaction(async (tx): Promise<DispatchReferenceResult> => {
-        const row = await tx.queryOne<OutboxRow>(
-          "SELECT * FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND domain = $3 AND command_type = $4 AND provider = $5 FOR UPDATE",
-          [command.id, command.tenantId, command.domain, command.commandType, command.provider],
-        );
-        if (!row || row.privacy_erased_at) return "refused";
-        const current = mapOutbox(row);
-        if (dispatchMarker(current)?.attempt !== command.leaseOwner) return "refused";
-        if (current.providerReference === reference) return "duplicate";
-        const open = current.status === "processing" || current.status === "reconciling";
-        if (open && !current.providerReference) {
-          await tx.execute("UPDATE outbox_commands SET provider_reference = $1 WHERE id = $2", [reference, command.id]);
-          return "recorded";
-        }
-        const prior = current.response as DispatchMarker & { conflictingReferences?: string[] };
-        const references = prior.conflictingReferences ?? [];
-        if (references.includes(reference)) return "conflict";
-        await tx.execute(
-          `UPDATE outbox_commands SET provider_reference = COALESCE(provider_reference, $1), response_json = $2,
-             status = 'reconciling', reconciliation_status = 'pending', error_type = 'LateProviderReferenceConflict',
-             error_message = 'A different provider reference requires reconciliation.', updated_at = $3,
-             completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $4`,
-          [reference, canonicalJson({ ...prior, conflictingReferences: [...references, reference] }), new Date().toISOString(), command.id],
-        );
-        await insertAuditLogAsync(tx, {
-          actor: { actorType: "system", actorId: "durable-dispatch" }, entityType: "outbox_command", entityId: command.id,
-          action: "outbox.late_reference_conflict", before: { status: current.status, resolution: current.errorType },
-          after: { status: "reconciling", reconciliationStatus: "pending", referenceRecorded: true },
-        });
-        return "conflict";
-      }, { requireTopLevel: true });
+      return await db.transaction(async (tx) => await recordDurableOutboxDispatchReferenceLocked(tx, command, reference),
+        { requireTopLevel: true });
     } catch (error) {
       if (attempt >= 2 || !isRetryableDurablePreDispatchDatabaseError(error)) throw error;
       await delay(25 * (attempt + 1));
     }
   }
+}
+
+/** The same write inside a caller-owned transaction, so it commits with the caller's authority locks. */
+export async function recordDurableOutboxDispatchReferenceLocked(
+  tx: AppDatabase, command: OutboxCommand<unknown, string>, reference: string,
+): Promise<DispatchReferenceResult> {
+  if (!usesDurableOutboxDispatch(command) || !command.leaseOwner || !isDispatchReference(reference)) return "refused";
+  const row = await tx.queryOne<OutboxRow>(
+    "SELECT * FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND domain = $3 AND command_type = $4 AND provider = $5 FOR UPDATE",
+    [command.id, command.tenantId, command.domain, command.commandType, command.provider],
+  );
+  if (!row || row.privacy_erased_at) return "refused";
+  const current = mapOutbox(row);
+  if (dispatchMarker(current)?.attempt !== command.leaseOwner) return "refused";
+  if (current.providerReference === reference) return "duplicate";
+  const open = current.status === "processing" || current.status === "reconciling";
+  if (open && !current.providerReference) {
+    await tx.execute("UPDATE outbox_commands SET provider_reference = $1 WHERE id = $2", [reference, command.id]);
+    return "recorded";
+  }
+  const prior = current.response as DispatchMarker & { conflictingReferences?: string[] };
+  const references = prior.conflictingReferences ?? [];
+  if (references.includes(reference)) return "conflict";
+  await tx.execute(
+    `UPDATE outbox_commands SET provider_reference = COALESCE(provider_reference, $1), response_json = $2,
+       status = 'reconciling', reconciliation_status = 'pending', error_type = 'LateProviderReferenceConflict',
+       error_message = 'A different provider reference requires reconciliation.', updated_at = $3,
+       completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $4`,
+    [reference, canonicalJson({ ...prior, conflictingReferences: [...references, reference] }), new Date().toISOString(), command.id],
+  );
+  await insertAuditLogAsync(tx, {
+    actor: { actorType: "system", actorId: "durable-dispatch" }, entityType: "outbox_command", entityId: command.id,
+    action: "outbox.late_reference_conflict", before: { status: current.status, resolution: current.errorType },
+    after: { status: "reconciling", reconciliationStatus: "pending", referenceRecorded: true },
+  });
+  return "conflict";
 }
 
 export async function renewDurableOutboxClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now = new Date().toISOString()) {

@@ -64,6 +64,17 @@ test("a rolled-back start commits nothing, keeps the marker and is never replaye
   assert.equal(await scenario.attempts({ workspaceId }), 0);
 
   assert.equal((await recover(commandId, workspaceId)).outcome, "unknown");
+  // A correctly signed receipt cannot settle a start that never committed.
+  const signed = scenario.signer.sign({
+    attemptId: "rolled-back-attempt", workspaceId, targetId: command.provider, revisionId: command.registryRevisionId!,
+    operationKey: "reminder_create", revocationFence: command.registryRevocationFence!,
+    originalAttempt: durableOutboxDispatchMarker(command)!.attempt,
+    connectionGeneration: (command.payload as { connectionGeneration: number }).connectionGeneration,
+    observedAt: scenario.clock(),
+  }, scenario.clock());
+  assert.equal((await scenario.runtime().ingestReceipt(signed.body, signed.signature, signed.timestamp)).outcome, "unknown");
+  assert.equal((await scenario.command(commandId)).status, "reconciling");
+  assert.equal((await scenario.command(commandId)).providerReference, undefined);
   scenario.advance(120_000);
   assert.equal((await scenario.workOnce()).outbox, undefined, "recovery never re-dispatches");
   assert.equal(await scenario.attempts({ workspaceId }), 0);

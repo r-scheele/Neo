@@ -12,6 +12,7 @@ export type FixtureAttemptStart = {
   attemptId: string;
   workspaceId: string;
   actorUserId?: string;
+  subjectUserId?: string;
   targetId: string;
   revisionId: string;
   operationKey: string;
@@ -22,10 +23,10 @@ export type FixtureAttemptStart = {
 export async function insertFixtureAttemptStart(db: AppDatabase, input: FixtureAttemptStart): Promise<void> {
   await db.execute(
     `INSERT INTO neo_provider_fixture_attempts
-       (attempt_id, workspace_id, target_id, revision_id, operation_key, revocation_fence, original_attempt, actor_user_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       (attempt_id, workspace_id, target_id, revision_id, operation_key, revocation_fence, original_attempt, actor_user_id, subject_user_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [input.attemptId, input.workspaceId, input.targetId, input.revisionId, input.operationKey,
-      input.revocationFence, input.originalAttempt, input.actorUserId ?? null],
+      input.revocationFence, input.originalAttempt, input.actorUserId ?? null, input.subjectUserId ?? null],
   );
 }
 

@@ -173,20 +173,26 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     };
   }
 
+  const proveApproval = async (transaction: AppDatabase, command: OutboxCommand) =>
+    await bindingForCommand(command).provesStoredAttempt(transaction, command);
+
   const startAttempt = async (
     transaction: AppDatabase, attempt: { attemptId: string },
-    intent: { tenantId: string; actorId: string; targetId: string; registryPin?: RegistryPin }, originalAttempt: string,
+    intent: { tenantId: string; actorId: string; subjectId: string; targetId: string; registryPin?: RegistryPin },
+    originalAttempt: string,
   ) => {
     const pin = intent.registryPin!;
     await insertFixtureAttemptStart(transaction, {
       attemptId: attempt.attemptId, workspaceId: intent.tenantId, actorUserId: intent.actorId,
-      targetId: intent.targetId, revisionId: pin.revisionId,
+      subjectUserId: intent.subjectId, targetId: intent.targetId, revisionId: pin.revisionId,
       operationKey: "reminder_create", revocationFence: pin.revocationFence, originalAttempt,
     });
   };
 
   const dispatchStart = async (
-    intent: { tenantId: string; actorId: string; targetId: string; connectionGeneration: number; registryPin?: RegistryPin },
+    intent: {
+      tenantId: string; actorId: string; subjectId: string; targetId: string; connectionGeneration: number; registryPin?: RegistryPin;
+    },
     deadline: string, originalAttempt: string, verifyClaim: (transaction: AppDatabase) => Promise<boolean>,
   ) => {
     await deps.pause?.("after_mark");
@@ -277,6 +283,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
             connectionGeneration: providerCapabilityCommandReference(command).connectionGeneration,
           };
         },
+        proveApproval,
         lockRecoveryAuthority: async (transaction) => await fixtureOperatorRecoveryPermits(transaction, { ...operator, lock: true }),
         afterEvidence: async () => await deps.pause?.("after_evidence"),
         actor: { actorType: "admin", actorId: input.actorUserId }, note: input.note,
@@ -296,8 +303,15 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
               || receipt.operationKey !== pin.operation || receipt.revocationFence !== pin.fence
               || receipt.originalAttempt !== attempt
               || receipt.connectionGeneration !== providerCapabilityCommandReference(stored).connectionGeneration) return undefined;
+          const row = await readFixtureAttemptReceipt(db, {
+            workspaceId: stored.tenantId, targetId: stored.provider, revisionId: pin.revisionId,
+            operationKey: pin.operation, originalAttempt: attempt, revocationFence: pin.fence,
+          });
+          // Only a committed start can settle. Another reference is a conflict only once that start is the saved one.
+          if (!row || (row.attemptId !== receipt.attemptId && stored.providerReference !== row.attemptId)) return undefined;
           return { reference: receipt.attemptId, observedAt: receipt.observedAt, connectionGeneration: receipt.connectionGeneration };
         },
+        proveApproval,
         // The callback carries no session: recovery authority is the approving actor's grant for this workspace.
         lockRecoveryAuthority: async (transaction, stored) => {
           const approval = await transaction.queryOne<{ actor_id: string }>(

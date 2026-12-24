@@ -108,3 +108,17 @@ test("participant erasure clears the erased actor's approvals, pins, receipts an
   assert.equal(await scenario.attempts({ workspaceId }), 0);
   assert.equal((await scenario.command(colleague.commandId)).registryRevisionId, scenario.revisionId);
 });
+
+test("erasing a reminder's subject removes its fixture usage when someone else was the actor", async () => {
+  const subject = await createUser(scenario.db, { phoneNumber: "+2348050039903", roles: ["buyer"], name: "Erasable Subject" });
+  const workspaceId = await scenario.workspace();
+  await scenario.settleLeftovers();
+  const { commandId } = await scenario.queue(scenario.runtime(), { ...scenario.scope({ workspaceId }), subjectId: subject.id });
+  await scenario.workOnce();
+  assert.equal(await scenario.attempts({ workspaceId }), 1);
+
+  await scenario.db.execute("UPDATE users SET identity_state = 'erased' WHERE id = $1", [subject.id]);
+
+  assert.ok((await row("outbox_commands", commandId)).privacy_erased_at);
+  assert.equal(await scenario.attempts({ workspaceId }), 0);
+});

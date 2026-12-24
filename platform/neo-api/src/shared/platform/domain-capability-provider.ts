@@ -485,6 +485,19 @@ export function bindProviderCapability<TInput, TOutput>(
     return saved;
   }
 
+  /** Whether the stored approval still proves this pinned command, for original-attempt recovery. */
+  async function provesStoredAttempt(tx: AppDatabase, command: CapabilityCommand): Promise<boolean> {
+    try {
+      const { payload: intent } = await loadAttempt(tx, command);
+      return intent.targetId === command.provider && intent.registryPin?.revisionId === command.registryRevisionId
+        && intent.registryPin?.revocationFence === command.registryRevocationFence
+        && intent.connectionGeneration === providerCapabilityCommandReference(command).connectionGeneration;
+    } catch (error) {
+      if (error instanceof CapabilityValidationError || error instanceof PlatformDomainConfirmationError) return false;
+      throw error;
+    }
+  }
+
   async function dispatch(command: CapabilityCommand) {
     const startedAt = now();
     const dispatchStarted = performance.now();
@@ -699,7 +712,7 @@ export function bindProviderCapability<TInput, TOutput>(
     return verifyEvidence(db, commandId, "not_received", now);
   }
 
-  return { reference, bindingKey, review, execute, dispatch, dispatchManaged, verifyReceipt, verifyNotReceived };
+  return { reference, bindingKey, review, execute, dispatch, dispatchManaged, provesStoredAttempt, verifyReceipt, verifyNotReceived };
 }
 
 function capabilityOutboxResult<T>(result: ProviderCallResult<T>) {

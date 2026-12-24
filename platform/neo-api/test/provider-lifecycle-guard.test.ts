@@ -4,6 +4,8 @@ import { after, before, test } from "node:test";
 import {
   acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole, revokeNeoWorkspaceMember,
 } from "../src/neo-core/membership";
+import { fixtureExecutionGeneration } from "../src/neo-core/provider-fixture-authority";
+import { runManagedStartGuard } from "../src/neo-core/provider-registry";
 import { grantFixtureAuthority, revokeFixtureAuthority } from "./support/provider-lifecycle-fixture";
 import { createScenario, type Scenario } from "./support/provider-lifecycle-scenario";
 
@@ -114,4 +116,57 @@ test("a command whose pin was cleared cannot start", async () => {
       `UPDATE outbox_commands SET registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL
        WHERE id = $1`, [commandId]);
   });
+});
+
+async function guardAfterCommandLockWait(expire: () => Promise<void>) {
+  await expire();
+  const workspaceId = await scenario.workspace();
+  const target = await scenario.db.queryOne<{ revision: string; fence: number }>(
+    "SELECT selected_revision_id AS revision, revocation_fence AS fence FROM neo_provider_targets WHERE id = $1",
+    [scenario.targetId]);
+  let starts = 0;
+  const now = scenario.clock();
+  const result = await runManagedStartGuard(scenario.db, "test", {
+    processEnabled: true, now, deadline: scenario.at(scenario.offset + 30_000), clock: scenario.clock,
+    authority: { targetId: scenario.targetId, revisionId: target!.revision, operation: "reminder_create", fence: target!.fence },
+    lockAuthority: async (tx) => await fixtureExecutionGeneration(tx, {
+      environment: "test", workspaceId, actorUserId: scenario.admin.userId, lock: true,
+    }) !== undefined,
+    // The evidence expires while the guard waits for the approval and command locks.
+    verifyCommand: async () => { scenario.advance(6_000); return true; },
+    start: async () => { starts += 1; },
+  });
+  assert.deepEqual([result, starts], [{ started: false, denial: "operation_not_eligible" }, 0]);
+}
+
+test("health that expires during the command lock wait refuses the start", async () => {
+  await guardAfterCommandLockWait(async () => {
+    await scenario.evidence.health(scenario.targetId,
+      { ready: true, observedAt: scenario.clock(), expiresAt: scenario.at(scenario.offset + 5_000) });
+  });
+});
+
+test("certification that expires during the command lock wait refuses the start", async () => {
+  await scenario.evidence.health(scenario.targetId,
+    { ready: true, observedAt: scenario.clock(), expiresAt: scenario.at(scenario.offset + 3_600_000) });
+  await guardAfterCommandLockWait(async () => {
+    const revisionId = (await scenario.db.queryOne<{ id: string }>(
+      "SELECT selected_revision_id AS id FROM neo_provider_targets WHERE id = $1", [scenario.targetId]))!.id;
+    await scenario.evidence.record({
+      targetId: scenario.targetId, revisionId, operation: "reminder_create",
+      checks: scenario.checks.map((check) => ({ ...check, observedAt: scenario.clock() })),
+      observedAt: scenario.clock(), expiresAt: scenario.at(scenario.offset + 5_000),
+    });
+  });
+});
+
+test("the longest accepted calendar id reads once and returns a valid result", async () => {
+  await scenario.publishRevision("9");
+  const revisionId = (await scenario.db.queryOne<{ id: string }>(
+    "SELECT id FROM neo_provider_revisions WHERE target_id = $1 ORDER BY revision DESC LIMIT 1", [scenario.targetId]))!.id;
+  await scenario.transition({ action: "activate", reason: "reviewed_release", revisionId });
+  const workspaceId = await scenario.workspace();
+  const result = await scenario.runtime().readCalendar({ ...scenario.scope({ workspaceId }), calendarId: "c".repeat(128) });
+  assert.equal(result.status, "read");
+  assert.equal(await scenario.attempts({ workspaceId }), 1);
 });

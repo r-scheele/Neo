@@ -12,6 +12,7 @@ export async function ensureProviderLifecycleFixtureAttempts(db: AppDatabase): P
       attempt_id TEXT PRIMARY KEY,
       workspace_id TEXT NOT NULL REFERENCES neo_workspaces(id) ON DELETE CASCADE,
       actor_user_id TEXT,
+      subject_user_id TEXT,
       target_id TEXT NOT NULL,
       revision_id TEXT NOT NULL,
       operation_key TEXT NOT NULL,
@@ -29,7 +30,7 @@ export async function ensureProviderLifecycleFixtureAttempts(db: AppDatabase): P
   await db.execute(`
     CREATE OR REPLACE FUNCTION neo_provider_fixture_erase_participant() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-      DELETE FROM neo_provider_fixture_attempts WHERE actor_user_id = NEW.id;
+      DELETE FROM neo_provider_fixture_attempts WHERE actor_user_id = NEW.id OR subject_user_id = NEW.id;
       DELETE FROM neo_provider_fixture_grants WHERE actor_user_id = NEW.id;
       RETURN NEW;
     END $$`);

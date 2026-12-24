@@ -2,7 +2,7 @@ import type { AppDatabase } from "../shared/db";
 import type { AuditActor } from "../shared/audit";
 import {
   createDurableOutboxEvidenceVerifier, durableOutboxDispatchMarker, getOutboxCommand,
-  NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReference, resolveOutboxReconciliation, type OutboxCommand,
+  NEO_PROVIDER_CAPABILITY, recordDurableOutboxDispatchReferenceLocked, resolveOutboxReconciliation, type OutboxCommand,
 } from "../shared/durable-queue";
 import { capabilityInstant, capabilityReference } from "../shared/platform/domain-capability-contract";
 import { PROVIDER_LIFECYCLE_FIXTURE } from "./provider-registry-rules";
@@ -73,6 +73,8 @@ export async function runManagedProviderRecovery(input: {
   resolveReceipt: (
     command: OutboxCommand, pin: ManagedRecoveryPin, attempt: string,
   ) => Promise<ManagedRecoveryReceipt | undefined>;
+  /** Prove the saved approval, pin and scoped idempotency key of the stored command; false leaves it unknown. */
+  proveApproval: (transaction: AppDatabase, command: OutboxCommand) => Promise<boolean>;
   /** Lock the recovery authority rows before the outbox row; false leaves the attempt unknown. */
   lockRecoveryAuthority: (transaction: AppDatabase, command: OutboxCommand) => Promise<boolean>;
   /** Acceptance-harness pause between evidence issuance and the settlement locks. */
@@ -105,14 +107,23 @@ export async function runManagedProviderRecovery(input: {
   async function decide(evidence?: Evidence): Promise<ManagedRecoveryResult | undefined> {
     return await input.db.transaction(async (transaction) => {
       if (!await input.lockRecoveryAuthority(transaction, command)) return unknown("authority_withdrawn");
+      // Approval before outbox, the order dispatch and erasure use.
+      await transaction.queryOne("SELECT id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 FOR SHARE",
+        [command.actionId, command.tenantId]);
       await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [commandId]);
       const current = await getOutboxCommand(transaction, commandId);
       if (current.privacyErasedAt) return unknown("erased");
       const currentPin = managedRecoveryPin(current);
       if (currentPin?.revisionId !== pin!.revisionId || currentPin.fence !== pin!.fence
           || durableOutboxDispatchMarker(current)?.attempt !== marker!.attempt) return unknown("binding_changed");
+      if (!await input.proveApproval(transaction, current)) return unknown("unproven_approval");
+      // A different reference for a settled attempt takes the existing late-reference conflict path, under these locks.
       if (current.errorType === "LateProviderReferenceConflict"
-          || (current.providerReference && current.providerReference !== receipt!.reference)) return unknown("reference_conflict");
+          || (current.providerReference && current.providerReference !== receipt!.reference)) {
+        await recordDurableOutboxDispatchReferenceLocked(
+          transaction, { ...command, leaseOwner: marker!.attempt }, receipt!.reference);
+        return unknown("reference_conflict");
+      }
       if (current.status === "completed") return { outcome: "duplicate" as const, commandId, reference: receipt!.reference };
       if (current.status !== "reconciling") return unknown("not_reconciling");
       if (!evidence || !("verified" in evidence)) return undefined;
@@ -124,16 +135,8 @@ export async function runManagedProviderRecovery(input: {
     }, { requireTopLevel: true });
   }
 
-  async function conflictAware(result: ManagedRecoveryResult) {
-    // A different reference for a settled attempt takes the existing late-reference conflict path.
-    if (result.outcome === "unknown" && result.reason === "reference_conflict") {
-      await recordDurableOutboxDispatchReference(input.db, { ...command, leaseOwner: marker!.attempt }, receipt!.reference);
-    }
-    return result;
-  }
-
   const early = await decide();
-  if (early) return await conflictAware(early);
+  if (early) return early;
 
   // Issue read-only evidence for the original attempt and retain the exact issued object in this process.
   const verify = createDurableOutboxEvidenceVerifier(async (row, _marker, outcome, reference) => {
@@ -148,13 +151,13 @@ export async function runManagedProviderRecovery(input: {
   } catch {
     // A concurrent identical delivery may have settled the attempt first.
     const raced = await decide();
-    return raced ? await conflictAware(raced) : unknown("verification_refused");
+    return raced ?? unknown("verification_refused");
   }
   if (!("verified" in evidence)) return unknown("erased");
   await input.afterEvidence?.();
 
   try {
-    return await conflictAware((await decide(evidence))!);
+    return (await decide(evidence))!;
   } catch {
     return unknown("settlement_refused");
   }

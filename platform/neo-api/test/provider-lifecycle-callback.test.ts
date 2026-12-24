@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 
+import { createManagedReminderRuntime } from "../src/neo-core/provider-lifecycle-reminder";
+import type { AppDatabase } from "../src/shared/db";
 import { replayOutboxCommand } from "../src/shared/durable-queue";
 import { revokeFixtureAuthority } from "./support/provider-lifecycle-fixture";
 import { createScenario, type Scenario } from "./support/provider-lifecycle-scenario";
@@ -171,4 +173,57 @@ test("generic replay of a pinned command is refused and starts nothing", async (
     /cannot be replayed/);
   assert.equal((await scenario.workOnce()).outbox, undefined);
   assert.equal(await scenario.attempts({ workspaceId }), 1);
+});
+
+test("recovery refuses an attempt whose saved approval or scoped idempotency key no longer proves it", async () => {
+  for (const tamper of [
+    `UPDATE platform_pending_confirmations SET payload_digest = 'tampered'
+      WHERE id = (SELECT action_id FROM outbox_commands WHERE id = $1)`,
+    `UPDATE platform_pending_confirmations SET status = 'invalidated'
+      WHERE id = (SELECT action_id FROM outbox_commands WHERE id = $1)`,
+    "UPDATE outbox_commands SET idempotency_key = 'foreign:' || id WHERE id = $1",
+  ]) {
+    const workspaceId = await scenario.workspace();
+    const { commandId } = await scenario.lostAcknowledgement({ workspaceId });
+    const signed = scenario.signer.sign(await scenario.receiptFor(commandId), scenario.clock());
+    await scenario.db.execute(tamper, [commandId]);
+    const looked = await recover(commandId, workspaceId);
+    assert.equal(looked.data.result?.reason, "unproven_approval", tamper);
+    assert.equal((await http.deliver(signed.body, signed)).data.result?.outcome, "unknown", tamper);
+    assert.deepEqual(await state(commandId), { status: "reconciling", reference: null });
+  }
+});
+
+test("a conflicting reference reopens under the same permission check, not after it", async () => {
+  const workspaceId = await scenario.workspace();
+  const { commandId } = await scenario.lostAcknowledgement({ workspaceId });
+  const receipt = await scenario.receiptFor(commandId);
+  const signed = scenario.signer.sign(receipt, scenario.clock());
+  await http.deliver(signed.body, signed);
+
+  // Withdraw permission the moment the first locking transaction ends; nothing may be written afterwards.
+  let atWithdrawal: unknown;
+  const row = async () => await scenario.db.queryOne(
+    "SELECT status, error_type, response_json, updated_at FROM outbox_commands WHERE id = $1", [commandId]);
+  const wrapped: AppDatabase = new Proxy(scenario.db, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (property !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return async (...args: Parameters<AppDatabase["transaction"]>) => {
+        const result = await target.transaction(...args);
+        if (atWithdrawal === undefined) {
+          await revokeFixtureAuthority(scenario.db, { workspaceId, actorUserId: scenario.admin.userId, authority: "recover" });
+          atWithdrawal = await row();
+        }
+        return result;
+      };
+    },
+  });
+  const run = createManagedReminderRuntime(wrapped, {
+    environment: "test", fixture: { ...scenario.fixture, isolatedDatabase: wrapped }, clock: scenario.clock,
+  });
+  const other = scenario.signer.sign({ ...receipt, attemptId: "conflicting-reference" }, scenario.clock());
+  const result = await run.ingestReceipt(other.body, other.signature, other.timestamp);
+  assert.equal(result.outcome, "unknown");
+  assert.deepEqual(await row(), atWithdrawal);
 });

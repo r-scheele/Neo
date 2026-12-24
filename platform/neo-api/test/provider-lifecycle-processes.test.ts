@@ -132,6 +132,14 @@ async function queued(web: Processes) {
 
 const LEASE_AGE = 120_000;
 
+/** Emergency target revoke, and the reviewed reopening under a new fence that later cases need. */
+const revokeTarget = () => scenario.transition({ action: "revoke", reason: "incident" });
+let reopenings = 0;
+async function reopenTarget() {
+  const revisionId = await scenario.publishRevision(String(100 + ++reopenings));
+  await scenario.transition({ action: "resume", reason: "reviewed_release", revisionId });
+}
+
 test("a direct read paused before the final guard is refused when consent is withdrawn first", async () => {
   const web = await launch("web");
   const workspaceId = await scenario.workspace();
@@ -145,9 +153,25 @@ test("a direct read paused before the final guard is refused when consent is wit
   assert.equal(await scenario.attempts({ workspaceId }), 0);
 });
 
-for (const point of ["before_mark", "after_mark"] as const) {
+test("a direct read paused before the final guard is refused when the target is revoked first", async () => {
+  const web = await launch("web");
+  const workspaceId = await scenario.workspace();
+  const { sessionId: _session, actorUserId: _actor, ...scope } = scenario.scope({ workspaceId });
+  const gate = await web.arm("before_read_guard");
+  const read = post(web, "/calendar/read", { ...scope, calendarId: "synthetic-calendar" });
+  await gate.paused;
+  await within(revokeTarget(), "revocation while the read is held", 5_000);
+  await web.release();
+  assert.equal((await read).status, "refused");
+  assert.equal(await scenario.attempts({ workspaceId }), 0);
+  await reopenTarget();
+});
+
+for (const [change, point] of [
+  ["consent", "before_mark"], ["consent", "after_mark"], ["target", "before_mark"], ["target", "after_mark"],
+] as const) {
   for (const path of ["release", "kill and reclaim"] as const) {
-    test(`revoked while paused ${point.replace("_", " the ")}, then ${path}: zero starts`, async () => {
+    test(`${change} revoked while paused ${point.replace("_", " the ")}, then ${path}: zero starts`, async () => {
       const web = await launch("web");
       const { commandId, workspaceId } = await queued(web);
       const first = await launch("worker");
@@ -159,7 +183,7 @@ for (const point of ["before_mark", "after_mark"] as const) {
       assert.equal(durableOutboxDispatchMarker(held) !== undefined, point === "after_mark");
       assert.equal(await scenario.attempts({ workspaceId }), 0);
 
-      await revokeConsent(workspaceId);
+      await (change === "consent" ? revokeConsent(workspaceId) : revokeTarget());
       if (path === "release") {
         await first.release();
       } else {
@@ -170,6 +194,7 @@ for (const point of ["before_mark", "after_mark"] as const) {
       const status = await settled(commandId, ["dead_letter", "reconciling", "cancelled", "completed"]);
       assert.equal(status, point === "before_mark" ? "dead_letter" : "reconciling");
       assert.equal(await scenario.attempts({ workspaceId }), 0);
+      if (change === "target") await reopenTarget();
     });
   }
 }
@@ -188,7 +213,23 @@ test("with the start first, revocation commits while the reply is held and the l
   await worker.release();
   assert.equal(await settled(commandId, ["completed", "reconciling", "dead_letter"]), "completed");
   assert.equal(await scenario.attempts({ workspaceId }), 1);
-  await scenario.transition({ action: "resume", reason: "reviewed_release", revisionId: scenario.revisionId });
+  const selected = await scenario.db.queryOne<{ id: string }>(
+    "SELECT selected_revision_id AS id FROM neo_provider_targets WHERE id = $1", [scenario.targetId]);
+  await scenario.transition({ action: "resume", reason: "reviewed_release", revisionId: selected!.id });
+});
+
+test("with the start first, an emergency revoke commits while the reply is held and the ledger shows one start", async () => {
+  const web = await launch("web");
+  const { commandId, workspaceId } = await queued(web);
+  const worker = await launch("worker");
+  const gate = await worker.arm("after_start");
+  await gate.paused;
+  await within(revokeTarget(), "revocation while completion is held", 5_000);
+  assert.equal((await scenario.command(commandId)).status, "processing");
+  await worker.release();
+  assert.equal(await settled(commandId, ["completed", "reconciling", "dead_letter"]), "completed");
+  assert.equal(await scenario.attempts({ workspaceId }), 1);
+  await reopenTarget();
 });
 
 test("a worker killed with the reply held is reclaimed without a second start and settles from the original receipt", async () => {

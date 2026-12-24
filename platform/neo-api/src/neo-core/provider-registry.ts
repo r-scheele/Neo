@@ -768,12 +768,19 @@ export async function runManagedStartGuard<T>(
       if (tx.dialect === "postgres") {
         await tx.execute("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)", [String(left)]);
       }
-      const check = await checkManagedStartAuthority(tx, environment, {
-        processEnabled: input.processEnabled, authority: input.authority, now: current,
-        continuation: input.continuation, lockAuthority: input.lockAuthority,
-      });
-      if (!check.permitted) throw new ManagedStartDenied(check.denial);
-      if (input.verifyCommand && !await input.verifyCommand(tx)) throw new ManagedStartDenied("command_changed");
+      const permit = async () => {
+        const check = await checkManagedStartAuthority(tx, environment, {
+          processEnabled: input.processEnabled, authority: input.authority, now: current,
+          continuation: input.continuation, lockAuthority: input.lockAuthority,
+        });
+        if (!check.permitted) throw new ManagedStartDenied(check.denial);
+      };
+      await permit();
+      if (input.verifyCommand) {
+        if (!await input.verifyCommand(tx)) throw new ManagedStartDenied("command_changed");
+        // The approval and command locks can wait long enough for health or certification to expire.
+        await permit();
+      }
       if (!(remaining() > 0)) throw new ManagedStartExpired();
       const started = await input.start(tx, { attemptId, now: input.now, deadline: input.deadline });
       if (!(remaining() > 0)) throw new ManagedStartExpired();
@@ -835,5 +842,5 @@ export async function executeManagedFixtureRead(input: {
     start: (transaction, attempt) => input.startAttempt(transaction, attempt, authority),
   });
   if (!guard.started) return { status: "refused", denial: guard.denial };
-  return { status: "read", output: contract.output({ eventIds: [`fixture-${calendarId}-${guard.attemptId}`] }) };
+  return { status: "read", output: contract.output({ eventIds: [`fixture-${calendarId.slice(0, 83)}-${guard.attemptId}`] }) };
 }
