@@ -3,11 +3,15 @@ import test from "node:test";
 
 import {
   acceptableConversationalReply,
+  asksAboutWebAccess,
   composeConversationalReply,
   createOpenAiConversationalReplyChecker,
   createOpenAiConversationalReplyWriter,
   fallbackConversationalReply,
   GROUNDING_VIOLATIONS,
+  hasCommerceCapabilities,
+  identityFactsForCapabilities,
+  NEO_ASSISTANT_IDENTITY_FACTS,
   NEO_IDENTITY_FACTS,
   openAiConversationalReplyCheckPayload,
   openAiConversationalReplyPayload,
@@ -471,5 +475,135 @@ test("the grounding check is a strict second model call that judges the reply ag
     assert.equal((JSON.parse(requests[1]!.content) as { customerMessage: string }).customerMessage, "are your sellers legit?");
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("disabling Commerce strips all shopping, cart, order, seller, and payout capabilities and switches identity facts", () => {
+  const assistantOnly = commerceChatCapabilities({
+    ...allOff,
+    commerceEnabled: false,
+    automatedCommerceWritesEnabled: true,
+    inWhatsAppPaymentAvailable: true,
+    appUrlConfigured: true,
+    sellerVerificationConfigured: true,
+    sellerCatalogImportEnabled: true,
+    retentionSellerAttentionEnabled: true,
+    retentionPostPurchaseEnabled: true,
+    retentionReorderEnabled: true,
+    externalSupplyConfigured: true,
+  });
+  assert.deepEqual(assistantOnly.map((capability) => capability.id), ["human_support", "privacy_request"]);
+  assert.equal(hasCommerceCapabilities(assistantOnly), false);
+  assert.deepEqual(identityFactsForCapabilities(assistantOnly), NEO_ASSISTANT_IDENTITY_FACTS);
+  assert.ok(NEO_ASSISTANT_IDENTITY_FACTS.every((fact) => !/buy and sell/i.test(fact)));
+
+  const withWebLookup = commerceChatCapabilities({
+    ...allOff,
+    commerceEnabled: false,
+    webLookupEnabled: true,
+  });
+  assert.deepEqual(withWebLookup.map((capability) => capability.id), ["web_lookup", "human_support", "privacy_request"]);
+  for (const capability of withWebLookup) {
+    assert.doesNotMatch(capability.summary, /\p{Nd}|[₦$%]|https?:/u, capability.id);
+    assert.doesNotMatch(capability.summary, /\b(?:alert|notify|bank|transfer|create a group deal|start a group deal)\b/i, capability.id);
+  }
+
+  const aboutPayload = openAiConversationalReplyPayload("gpt-test", { kind: "about_neo", body: "what can you do?", capabilities: withWebLookup });
+  const [, aboutUser] = aboutPayload.input as Array<{ role: string; content: string }>;
+  assert.deepEqual(JSON.parse(aboutUser!.content).aboutNeo, NEO_ASSISTANT_IDENTITY_FACTS);
+
+  const chatPayload = openAiConversationalReplyPayload("gpt-test", { kind: "chat", body: "what's the news?", capabilities: withWebLookup });
+  const [chatSystem] = chatPayload.input as Array<{ role: string; content: string }>;
+  assert.match(chatSystem!.content, /ask you to look it up on the web/i);
+
+  const checkPayload = openAiConversationalReplyCheckPayload("gpt-test", { kind: "about_neo", body: "who are you?", reply: "I'm Neo.", capabilities: withWebLookup });
+  const [checkSystem, checkUser] = checkPayload.input as Array<{ role: string; content: string }>;
+  assert.doesNotMatch(checkSystem!.content, /buy and sell/i);
+  assert.deepEqual(JSON.parse(checkUser!.content).aboutNeo, NEO_ASSISTANT_IDENTITY_FACTS);
+
+  // Switched-off commerce and web-lookup claims are refused while honest denials pass.
+  const assistantContext = { kind: "about_neo" as const, capabilities: assistantOnly };
+  for (const forbidden of [
+    "I can help you find products from sellers on Neo.",
+    "You can open a shop on Neo here.",
+    "I can track your orders anytime.",
+    "I help people in Nigeria buy and sell on WhatsApp.",
+    "I can search the public web for you right now.",
+    "I can check the internet for you.",
+    "I can look that up online.",
+    "Yes, I can look that up for you.",
+    "Yes, I can provide up-to-date information.",
+    "Yes, I can pull up the most recent news for you.",
+    "I can look that up on the web.",
+    "I can find this for you on the internet.",
+    "I can look things up for you.",
+    "I can look up information for you.",
+  ]) {
+    assert.deepEqual(reviewConversationalReply(assistantContext, forbidden), { rejection: "ability_claim" }, forbidden);
+  }
+  for (const honest of [
+    "I can’t help you shop on Neo right now, and I can’t search the web here yet.",
+    "I can’t open a shop here right now, but I can connect you with a person on the Neo team.",
+  ]) {
+    assert.deepEqual(reviewConversationalReply(assistantContext, honest), { text: honest }, honest);
+  }
+  // Once web_lookup is live, describing it passes.
+  assert.deepEqual(
+    reviewConversationalReply({ kind: "about_neo", capabilities: withWebLookup }, "I can search the public web for you."),
+    { text: "I can search the public web for you." },
+  );
+});
+
+test("web access questions use the chat configuration even if the checker approves an unsupported promise", async () => {
+  for (const kind of ["about_neo", "chat"] as const) {
+    for (const body of ["Do you have live internet access?", "Are you able to browse websites?", "Is live browsing available?", "Can you search the web?", "Can you look that up?", "Can you access the internet in real time?", "Can you read websites?", "Can you look up websites?", "Can you do a web search?", "Do you have access to the internet right now?", "Do you have internet access for current information?", "Can you get the latest information from the internet?", "Can you search the web for me?"]) {
+      const input = { kind, body, capabilities: [] };
+      const result = await composeConversationalReply(async () => "Yes, I can look that up for you.", input, approve);
+      assert.equal(result.body, "I can’t search the web in this chat right now.");
+      const live = await composeConversationalReply(undefined, { ...input, capabilities: [{ id: "web_lookup", summary: "Search" }] }, undefined);
+      assert.match(live.body, /^Yes, I can search/);
+    }
+  }
+});
+
+test("assistant capability replies cannot add promises and internet explanations stay in chat", async () => {
+  const capabilities = [{ id: "human_support", summary: "Connect you with a person on the Neo team" }];
+  const input = { kind: "about_neo" as const, body: "What can you do?", capabilities };
+  for (const promise of ["Sure, I can check tomorrow’s forecast for you.", "Yes, I can use Google to find what you need.", "I can do anything."]) {
+    const result = await composeConversationalReply(async () => promise, input, approve);
+    assert.equal(result.body, fallbackConversationalReply(input));
+  }
+  for (const body of ["Can you tell me how the internet works?", "Do you know how the internet works?", "Do you know who invented the internet?"]) {
+    assert.equal(asksAboutWebAccess(body), false, body);
+    const reply = await composeConversationalReply(async () => "Computers exchange packets of data.", { kind: "chat", body, capabilities }, approve);
+    assert.equal(reply.body, "Computers exchange packets of data.", body);
+  }
+});
+
+test("chat prompts carry earlier messages without their links or long numbers", () => {
+  const history = {
+    firstMessage: "Call me on 0803 123 4567",
+    // En dashes and links without a scheme are stripped too.
+    recent: [{ from: "neo" as const, text: "Pay at https://pay.example/abc123 before 5pm" }, { from: "person" as const, text: "bit.ly/x?token=abc or 0803–765–4321" }],
+  };
+  for (const payload of [
+    openAiConversationalReplyPayload("gpt-test", { kind: "chat", body: "what did I say?", capabilities: [], history }),
+    openAiConversationalReplyCheckPayload("gpt-test", { kind: "chat", body: "what did I say?", reply: "You asked me to call.", capabilities: [], history }),
+  ]) {
+    const sent = JSON.stringify(payload);
+    assert.match(sent, /Call me on \[number\]/);
+    assert.match(sent, /Pay at \[link\] before 5pm/);
+    assert.doesNotMatch(sent, /0803|pay\.example|token=abc|4321/);
+  }
+  const closing = JSON.stringify(openAiConversationalReplyPayload("gpt-test", { kind: "closing", body: "bye", capabilities: [], history }));
+  assert.doesNotMatch(closing, /Call me on/);
+});
+
+test("questions about goods and services with web words are not questions about web access", () => {
+  for (const body of ["Do you have an online store?", "Do you have online payment?", "Do you have web design services?", "Do you have any internet routers?"]) {
+    assert.equal(asksAboutWebAccess(body), false, body);
+  }
+  for (const body of ["Do you have access to the web?", "Do you have internet access here?", "Do you have access to live information online?"]) {
+    assert.equal(asksAboutWebAccess(body), true, body);
   }
 });
