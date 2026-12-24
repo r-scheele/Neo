@@ -123,6 +123,18 @@ export async function createScenario(label: string) {
   }
   const workspaceId = await workspace();
 
+  /** A workspace with no audit history: the only kind the schema permits hard-deleting (audit rows restrict it). */
+  async function deletableWorkspace() {
+    const id = randomUUID();
+    await db.execute(`INSERT INTO neo_workspaces
+      (id, owner_user_id, name, slug, status, country_code, timezone, locale, currency, environment, created_at, updated_at)
+      SELECT $1, owner_user_id, name, $1, status, country_code, timezone, locale, currency, environment, created_at, updated_at
+      FROM neo_workspaces WHERE id = $2`, [id, workspaceId]);
+    await grantFixtureAuthority(db, { workspaceId: id, actorUserId: admin.userId, authority: "execute" });
+    await grantFixtureAuthority(db, { workspaceId: id, actorUserId: admin.userId, authority: "recover" });
+    return id;
+  }
+
   function runtime(overrides: Partial<ManagedReminderDependencies> = {}) {
     return createManagedReminderRuntime(db, { environment: "test", fixture, clock, ...overrides });
   }
@@ -247,7 +259,7 @@ export async function createScenario(label: string) {
   return {
     signer, lostAcknowledgement, receiptFor, serve, settleLeftovers,
     db, schema, admin, operator, clock, at, fixture, registry, lifecycle, evidence, checks, manifest, publishRevision,
-    revisionId, get targetId() { return targetId; }, workspaceId, workspace, runtime, scope, reminder, review, confirm, queue,
+    revisionId, get targetId() { return targetId; }, workspaceId, workspace, deletableWorkspace, runtime, scope, reminder, review, confirm, queue,
     workOnce, attempts, setStop, transition,
     command: (commandId: string) => getOutboxCommand(db, commandId),
     advance(ms: number) { offset += ms; },

@@ -10,6 +10,7 @@ import {
 import {
   managedRecoveryPin, runManagedProviderRecovery, type ManagedRecoveryPin,
 } from "../src/neo-core/provider-recovery";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { createProviderRegistry } from "../src/neo-core/provider-registry";
 import { fixtureProviderRegistryRules, PROVIDER_LIFECYCLE_FIXTURE } from "../src/neo-core/provider-registry-rules";
 import { openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -48,7 +49,7 @@ let admin: Awaited<ReturnType<typeof operator>>;
 let targetId: string;
 let revisionId: string;
 let sequence = 0;
-const workspaceId = "synthetic-recovery-workspace";
+let workspaceId: string;
 const actor = { actorType: "system", actorId: "provider-recovery" } as const;
 
 before(async () => {
@@ -65,6 +66,9 @@ before(async () => {
   targetId = draft.targetId;
   revisionId = revision.revisionId;
   await ensureProviderLifecycleFixtureAttempts(db);
+  workspaceId = (await createNeoWorkspace(db, {
+    actorUserId: admin.userId, name: "Recovery workspace", countryCode: "NG", environment: "test",
+  })).id;
 });
 
 after(async () => {

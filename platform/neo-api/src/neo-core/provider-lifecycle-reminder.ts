@@ -159,11 +159,13 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
   }
 
   const startAttempt = async (
-    transaction: AppDatabase, attempt: { attemptId: string }, intent: { tenantId: string; targetId: string; registryPin?: RegistryPin }, originalAttempt: string,
+    transaction: AppDatabase, attempt: { attemptId: string },
+    intent: { tenantId: string; actorId: string; targetId: string; registryPin?: RegistryPin }, originalAttempt: string,
   ) => {
     const pin = intent.registryPin!;
     await insertFixtureAttemptStart(transaction, {
-      attemptId: attempt.attemptId, workspaceId: intent.tenantId, targetId: intent.targetId, revisionId: pin.revisionId,
+      attemptId: attempt.attemptId, workspaceId: intent.tenantId, actorUserId: intent.actorId,
+      targetId: intent.targetId, revisionId: pin.revisionId,
       operationKey: "reminder_create", revocationFence: pin.revocationFence, originalAttempt,
     });
   };
@@ -227,7 +229,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
         }) !== undefined,
         startAttempt: async (transaction, attempt, pin) => {
           await insertFixtureAttemptStart(transaction, {
-            attemptId: attempt.attemptId, workspaceId: scope.workspaceId, targetId: pin.targetId,
+            attemptId: attempt.attemptId, workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, targetId: pin.targetId,
             revisionId: pin.revisionId, operationKey: pin.operation, revocationFence: pin.fence,
             originalAttempt: `managed-read-${attempt.attemptId}`,
           });

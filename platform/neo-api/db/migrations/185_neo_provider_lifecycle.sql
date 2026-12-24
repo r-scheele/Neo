@@ -90,3 +90,87 @@ ALTER TABLE outbox_commands
     AND (registry_revocation_fence IS NULL OR registry_revocation_fence >= 0)),
   ADD CONSTRAINT outbox_registry_revision_fk FOREIGN KEY (provider, registry_revision_id)
     REFERENCES neo_provider_revisions(target_id, id) ON DELETE RESTRICT;
+
+-- Workspace deletion and participant erasure of the managed reminder. Outbox and confirmation rows carry no foreign
+-- key to either owner, so their identifying fields, pin and recovery references are cleared here. A marked attempt
+-- that has not settled keeps only the non-personal fact that its outcome is unknown.
+CREATE FUNCTION neo_provider_erase_managed_reminders(erased_workspace TEXT, erased_participant TEXT) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+  erased_at TEXT := to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+  approvals TEXT[];
+  subjects TEXT[];
+BEGIN
+  SELECT COALESCE(array_agg(id), '{}'), COALESCE(array_agg(subject_id), '{}') INTO approvals, subjects
+  FROM (
+    SELECT id, subject_id FROM platform_pending_confirmations
+    WHERE domain = 'neo-workspace' AND action_type = 'reminder_create'
+      AND (tenant_id = erased_workspace OR actor_id = erased_participant OR subject_id = erased_participant)
+    ORDER BY id FOR UPDATE
+  ) AS owned;
+
+  UPDATE outbox_commands SET
+    privacy_erased_at = erased_at, canonical_payload_json = '{}',
+    response_json = CASE
+      WHEN status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started')
+        THEN '{"dispatchState":"started","outcome":"unknown"}'
+      WHEN status = 'completed' THEN '{"dispatchState":"started","outcome":"settled"}'
+      ELSE NULL END,
+    status = CASE
+      WHEN status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started')
+        THEN 'reconciling'
+      WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled'
+      ELSE status END,
+    reconciliation_status = CASE
+      WHEN status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started')
+        THEN 'pending'
+      ELSE reconciliation_status END,
+    error_type = CASE
+      WHEN status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started')
+        THEN 'ErasedDispatchNeedsReview'
+      ELSE error_type END,
+    provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
+    registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL,
+    lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
+    idempotency_key = 'erased:' || id, updated_at = erased_at
+  WHERE domain = 'neo-workspace' AND command_type = 'neo_provider_capability'
+    AND command_contract_version = 'neo-fixture-reminder-create-v1' AND privacy_erased_at IS NULL
+    AND (tenant_id = erased_workspace OR action_id = ANY(approvals));
+
+  DELETE FROM outbox_aggregate_sequences sequence
+  WHERE sequence.aggregate_type = 'neo_provider_capability' AND sequence.aggregate_id = ANY(subjects)
+    AND NOT EXISTS (SELECT 1 FROM outbox_commands command WHERE command.aggregate_type = sequence.aggregate_type
+      AND command.aggregate_id = sequence.aggregate_id AND command.privacy_erased_at IS NULL);
+
+  UPDATE platform_pending_confirmations SET
+    canonical_payload_json = '{}', result_json = NULL, displayed_summary = 'Personal data deleted',
+    actor_id = 'deleted:' || id, subject_id = 'deleted:' || id, session_id = 'deleted:' || id,
+    idempotency_key = 'deleted:' || id, payload_digest = 'deleted:' || id, confirmation_digest = NULL,
+    confirmation_event_id = NULL, updated_at = erased_at,
+    status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END
+  WHERE id = ANY(approvals);
+END;
+$$;
+
+CREATE FUNCTION neo_provider_erase_on_workspace_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM neo_provider_erase_managed_reminders(OLD.id, NULL);
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER neo_provider_erase_workspace BEFORE DELETE ON neo_workspaces
+  FOR EACH ROW EXECUTE FUNCTION neo_provider_erase_on_workspace_delete();
+
+CREATE FUNCTION neo_provider_erase_on_participant_erasure() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM neo_provider_erase_managed_reminders(NULL, NEW.id);
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER neo_provider_erase_participant AFTER UPDATE OF identity_state ON users
+  FOR EACH ROW WHEN (OLD.identity_state IS DISTINCT FROM NEW.identity_state AND NEW.identity_state = 'erased')
+  EXECUTE FUNCTION neo_provider_erase_on_participant_erasure();

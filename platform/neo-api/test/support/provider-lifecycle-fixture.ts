@@ -10,7 +10,8 @@ export async function ensureProviderLifecycleFixtureAttempts(db: AppDatabase): P
   await db.execute(`
     CREATE TABLE IF NOT EXISTS neo_provider_fixture_attempts (
       attempt_id TEXT PRIMARY KEY,
-      workspace_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+      actor_user_id TEXT,
       target_id TEXT NOT NULL,
       revision_id TEXT NOT NULL,
       operation_key TEXT NOT NULL,
@@ -24,6 +25,18 @@ export async function ensureProviderLifecycleFixtureAttempts(db: AppDatabase): P
       UNIQUE (workspace_id, target_id, operation_key, original_attempt, revision_id)
     )`);
   await ensureProviderLifecycleFixtureGrants(db);
+  // The fixture owns its synthetic rows, so participant erasure removes their usage, receipts and grants with them.
+  await db.execute(`
+    CREATE OR REPLACE FUNCTION neo_provider_fixture_erase_participant() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      DELETE FROM neo_provider_fixture_attempts WHERE actor_user_id = NEW.id;
+      DELETE FROM neo_provider_fixture_grants WHERE actor_user_id = NEW.id;
+      RETURN NEW;
+    END $$`);
+  await db.execute(`
+    CREATE OR REPLACE TRIGGER neo_provider_fixture_erase_participant AFTER UPDATE OF identity_state ON users
+    FOR EACH ROW WHEN (OLD.identity_state IS DISTINCT FROM NEW.identity_state AND NEW.identity_state = 'erased')
+    EXECUTE FUNCTION neo_provider_fixture_erase_participant()`);
 }
 
 export async function recordFixtureAttemptStart(db: AppDatabase, input: {

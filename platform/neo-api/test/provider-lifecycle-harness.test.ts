@@ -139,15 +139,18 @@ test("three-process harness dispatches one pinned reminder through the web and w
   });
   assert.equal((confirm.result as { status: string }).status, "queued");
 
-  // One of the two independent workers claims and dispatches the pinned, marked reminder.
+  // One of the two independent workers claims and dispatches the pinned, marked reminder. The ledger row commits
+  // before the worker settles the queue row, so wait for the settlement rather than for the start.
+  const readCommand = async () => await db.queryOne<{ status: string; registry_revision_id: string | null }>(
+    "SELECT status, registry_revision_id FROM outbox_commands WHERE idempotency_key = $1",
+    [JSON.stringify([workspaceId, "neo-workspace", "harness-reminder-1"])]);
   const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline && await countFixtureAttempts(db) === 0) {
+  let command = await readCommand();
+  while (Date.now() < deadline && !["completed", "reconciling", "dead_letter"].includes(command?.status ?? "")) {
     await new Promise((done) => setTimeout(done, 100));
+    command = await readCommand();
   }
   assert.equal(await countFixtureAttempts(db), 1, "exactly one worker must start the synthetic reminder");
-  const command = await db.queryOne<{ status: string; registry_revision_id: string | null; response: string | null }>(
-    `SELECT status, registry_revision_id, response_json::text AS response FROM outbox_commands WHERE idempotency_key = $1`,
-    [JSON.stringify([workspaceId, "neo-workspace", "harness-reminder-1"])]);
   assert.ok(command, "the pinned reminder command must be persisted");
   assert.equal(command.registry_revision_id, revisionId);
   assert.equal(command.status, "completed");

@@ -11,6 +11,7 @@ import type { AppDatabase } from "../shared/db";
 export type FixtureAttemptStart = {
   attemptId: string;
   workspaceId: string;
+  actorUserId?: string;
   targetId: string;
   revisionId: string;
   operationKey: string;
@@ -21,10 +22,10 @@ export type FixtureAttemptStart = {
 export async function insertFixtureAttemptStart(db: AppDatabase, input: FixtureAttemptStart): Promise<void> {
   await db.execute(
     `INSERT INTO neo_provider_fixture_attempts
-       (attempt_id, workspace_id, target_id, revision_id, operation_key, revocation_fence, original_attempt)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+       (attempt_id, workspace_id, target_id, revision_id, operation_key, revocation_fence, original_attempt, actor_user_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
     [input.attemptId, input.workspaceId, input.targetId, input.revisionId, input.operationKey,
-      input.revocationFence, input.originalAttempt],
+      input.revocationFence, input.originalAttempt, input.actorUserId ?? null],
   );
 }
 
@@ -38,9 +39,4 @@ export async function readFixtureAttemptReceipt(
        AND original_attempt = $5 AND revocation_fence = $6`,
     [input.workspaceId, input.targetId, input.revisionId, input.operationKey, input.originalAttempt, input.revocationFence],
   );
-}
-
-/** Workspace erasure: drop the synthetic fixture usage and receipt data for a workspace. */
-export async function deleteFixtureAttemptsForWorkspace(db: AppDatabase, workspaceId: string): Promise<number> {
-  return Number((await db.execute("DELETE FROM neo_provider_fixture_attempts WHERE workspace_id = $1", [workspaceId])).changes);
 }

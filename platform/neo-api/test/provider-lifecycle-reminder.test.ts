@@ -7,7 +7,6 @@ import type { ProviderManifest } from "../src/neo-core/provider-manifest";
 import { createProviderLifecycle, createProviderRegistry } from "../src/neo-core/provider-registry";
 import { fixtureProviderRegistryRules, PROVIDER_LIFECYCLE_FIXTURE } from "../src/neo-core/provider-registry-rules";
 import { createManagedReminderRuntime } from "../src/neo-core/provider-lifecycle-reminder";
-import { deleteFixtureAttemptsForWorkspace, insertFixtureAttemptStart } from "../src/neo-core/provider-fixture-attempts";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { durableOutboxDispatchMarker, getOutboxCommand, NEO_PROVIDER_CAPABILITY, runDurableWorkerOnce } from "../src/shared/durable-queue";
@@ -114,36 +113,6 @@ test("managed reminder runtime reviews, enqueues a pinned command and dispatches
   assert.ok(result.outbox?.providerReference, "the completed reminder must record a provider reference");
   assert.equal(await countFixtureAttempts(db), baseAttempts + 1);
   assert.ok(durableOutboxDispatchMarker(await getOutboxCommand(db, commandId)), "the reminder must keep its committed dispatch marker");
-});
-
-test("workspace erasure clears registry pin columns and the synthetic fixture attempts ledger", async () => {
-  const runtime = createManagedReminderRuntime(db, {
-    environment: "test", fixture: { isolatedDatabase: db, enabled: true }, clock: () => iso(0),
-  });
-  const scope = {
-    actorUserId: admin.userId, workspaceId, targetId, subjectId: "synthetic-erasure-subject",
-    sessionId: "synthetic-session", purpose: "synthetic-purpose", revision: "1", idempotencyKey: "reminder-erasure-1",
-  };
-  const review = await runtime.reviewReminder(scope, { title: "Erasure reminder", dueAt: iso(600_000) },
-    { summary: "Erasure reminder review", expiresAt: iso(600_000) });
-  const approval = { ...(review as { id: string; token: string }), eventId: "erasure-event" };
-  const queued = await runtime.confirmReminder(scope, { title: "Erasure reminder", dueAt: iso(600_000) }, approval);
-  const commandId = (queued as { commandId: string }).commandId;
-  await insertFixtureAttemptStart(db, {
-    attemptId: "erasure-attempt", workspaceId, targetId, revisionId, operationKey: "reminder_create",
-    revocationFence: 0, originalAttempt: "erasure-original",
-  });
-
-  // Workspace deletion clears the pin columns and the synthetic ledger.
-  await db.execute(
-    `UPDATE outbox_commands SET registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL
-     WHERE id = $1`, [commandId]);
-  assert.ok(await deleteFixtureAttemptsForWorkspace(db, workspaceId) >= 1);
-  assert.equal(await countFixtureAttempts(db), 0);
-  const cleared = await getOutboxCommand(db, commandId);
-  assert.equal(cleared.registryRevisionId, undefined);
-  assert.equal(cleared.registryOperationKey, undefined);
-  assert.equal(cleared.registryRevocationFence, undefined);
 });
 
 test("workspace domain queue routes the reminder command type to the managed dispatch", async () => {
