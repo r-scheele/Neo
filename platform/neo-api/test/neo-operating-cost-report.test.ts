@@ -145,3 +145,21 @@ test("M8 customer group references are stable without returning the participant 
   assert.notEqual(ref, owner.actorUserId);
   assert.equal((await query()).groups.find((row) => row.group === "customer")?.key, ref);
 });
+
+test("filters and cutoffs apply to the latest revision of a line, never to a superseded one", async () => {
+  const owner = await workspace("+2348030517024");
+  const input: CostInput = { ...owner, product: "discovery", operation: "read", market: "NG", category: "call", unit: "request",
+    provider: "report-latest", sourceOperationId: "latest", attemptId: "one", capability: "first", occurredAt: date, quantity: null,
+    evidence: "pending", outcome: "unknown" };
+  const pending = await recordCost(db, input);
+  const cutoff = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await recordCost(db, { ...input, capability: "second", quantity: "1", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "7" } });
+  const query = (capability: string, asOf = new Date("2040-01-01")) =>
+    readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf, capability });
+  assert.equal((await query("first")).totals.eventCount, 0);
+  assert.equal((await query("second")).totals.ngnMinor, "7.000000000000000000");
+  assert.equal(pending.state, "pending");
+  assert.equal((await query("first", new Date(cutoff))).totals.pending, 1);
+});

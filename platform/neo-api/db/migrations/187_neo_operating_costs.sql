@@ -131,6 +131,7 @@ CREATE UNIQUE INDEX idx_neo_cost_receipt ON neo_cost_events
 CREATE UNIQUE INDEX idx_neo_cost_reconciliation ON neo_cost_events
   (environment, provider, category, reconciliation_ref) WHERE reconciliation_ref IS NOT NULL;
 CREATE INDEX idx_neo_cost_range ON neo_cost_events (environment, scope_key, occurred_at);
+CREATE INDEX idx_neo_cost_root ON neo_cost_events ((coalesce(corrects_id, id)));
 CREATE INDEX idx_neo_cost_participant ON neo_cost_events (participant_id) WHERE participant_id IS NOT NULL;
 
 CREATE FUNCTION neo_cost_protect_scoped_evidence() RETURNS TRIGGER LANGUAGE plpgsql AS $$

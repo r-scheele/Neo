@@ -87,19 +87,25 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       scope: { type: "workspace", ref: input.workspaceId },
     });
     const report = await tx.queryOne<Omit<OperatingCostReport, "from" | "until" | "asOf">>(`
-      WITH RECURSIVE revisions AS MATERIALIZED (
-        SELECT e.*, coalesce(e.corrects_id,e.id) AS root_id FROM neo_cost_events e WHERE e.environment=$2
+      WITH RECURSIVE shared AS MATERIALIZED (
+        SELECT DISTINCT coalesce(b.corrects_id,b.id) AS root_id FROM neo_cost_allocation_shares s
+        JOIN neo_cost_allocation_versions v ON v.id=s.version_id JOIN neo_cost_events b ON b.id=v.event_id
+        WHERE s.workspace_id=$1
+      ), revisions AS (
+        -- A line keeps its owner and time across revisions, so both branches return every revision as of the cutoff.
+        SELECT e.*, coalesce(e.corrects_id,e.id) AS root_id FROM neo_cost_events e
+        WHERE e.scope_key='workspace:' || $1 AND e.environment=$2
           AND e.occurred_at >= $3 AND e.occurred_at < $4 AND e.recorded_at <= $5
-          AND ($6::text IS NULL OR e.capability=$6) AND ($7::text IS NULL OR e.correlation_id=$7)
-          AND (e.workspace_id=$1 OR (e.disposition='overhead' AND EXISTS (
-            SELECT 1 FROM neo_cost_allocation_versions v JOIN neo_cost_allocation_shares s ON s.version_id=v.id
-            JOIN neo_cost_events b ON b.id=v.event_id
-            WHERE coalesce(b.corrects_id,b.id)=coalesce(e.corrects_id,e.id) AND s.workspace_id=$1)))
-      ), current AS (
-        SELECT DISTINCT ON (root_id) * FROM revisions e
-        WHERE NOT EXISTS (
+        UNION ALL
+        SELECT e.*, s.root_id FROM shared s JOIN neo_cost_events e ON coalesce(e.corrects_id,e.id)=s.root_id
+        WHERE e.workspace_id IS DISTINCT FROM $1 AND e.disposition='overhead' AND e.environment=$2
+          AND e.occurred_at >= $3 AND e.occurred_at < $4 AND e.recorded_at <= $5
+      ), current AS MATERIALIZED (
+        -- The latest revision is chosen before filtering, so a superseded one never stands in for it. An anti-join
+        -- on the base table also keeps the row estimate realistic; DISTINCT ON here led to quadratic joins.
+        SELECT e.* FROM revisions e WHERE NOT EXISTS (
           SELECT 1 FROM neo_cost_events newer WHERE newer.corrects_id=e.root_id AND newer.revision>e.revision AND newer.recorded_at <= $5
-        ) ORDER BY root_id,revision DESC
+        ) AND ($6::text IS NULL OR e.capability=$6) AND ($7::text IS NULL OR e.correlation_id=$7)
       ), allocated AS MATERIALIZED (
         SELECT e.id,s.workspace_id,s.participant_id,s.task_id,
           neo_cost_weighted_share(e.amount_minor,s.weight,v.total_weight) AS amount_minor,
@@ -110,13 +116,14 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
           WHERE b.revision<=e.revision AND v.recorded_at <= $5
           ORDER BY b.revision DESC,v.version DESC LIMIT 1) v ON true
         JOIN neo_cost_allocation_shares s ON s.version_id=v.id
+        WHERE e.disposition='overhead'
       ), spend AS MATERIALIZED (
         SELECT e.participant_id,e.task_id,e.capability,e.budget_category,e.provider,e.model,e.state,e.outcome,e.retry,e.disposition,
           e.unit,e.quantity,e.avoided_ngn_minor,
           e.amount_minor - coalesce(a.amount,0) AS amount_minor,e.ngn_minor - coalesce(a.ngn,0) AS ngn_minor
-        FROM current e LEFT JOIN LATERAL (
-          SELECT sum(amount_minor) AS amount,sum(ngn_minor) AS ngn FROM allocated a WHERE a.id=e.id
-        ) a ON true WHERE e.workspace_id=$1
+        FROM current e LEFT JOIN (
+          SELECT id,sum(amount_minor) AS amount,sum(ngn_minor) AS ngn FROM allocated GROUP BY id
+        ) a ON a.id=e.id WHERE e.workspace_id=$1
         UNION ALL
         SELECT a.participant_id,a.task_id,e.capability,e.budget_category,e.provider,e.model,e.state,e.outcome,e.retry,
           'allocated',e.unit,NULL,NULL,a.amount_minor,a.ngn_minor FROM allocated a JOIN current e ON e.id=a.id WHERE a.workspace_id=$1
@@ -134,8 +141,8 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
         SELECT DISTINCT t.root_id AS id FROM task_roots t JOIN neo_task_events ev ON ev.task_id=t.id
         WHERE t.id=t.root_id AND ev.to_state='completed' AND ev.operation='complete'
           AND ev.occurred_at >= $3 AND ev.occurred_at < $4 AND ev.recorded_at <= $5
-          AND (($6::text IS NULL AND $7::text IS NULL) OR EXISTS (
-            SELECT 1 FROM spend s JOIN task_roots linked ON linked.id=s.task_id WHERE linked.root_id=t.root_id))
+          AND (($6::text IS NULL AND $7::text IS NULL) OR t.root_id IN (
+            SELECT linked.root_id FROM spend s JOIN task_roots linked ON linked.id=s.task_id))
       ), task_costs AS (
         SELECT t.root_id AS id, CASE WHEN bool_and(s.ngn_minor IS NOT NULL) THEN sum(s.ngn_minor) END AS amount
         FROM spend s JOIN task_roots t ON t.id=s.task_id GROUP BY t.root_id
