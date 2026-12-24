@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AppDatabase } from "../db";
 import {
   AmbiguousProviderError, assertOutsideDurableDispatchPreparation, createDurableOutboxEvidenceVerifier,
-  DurableOutboxPreDispatchError, enqueueOutboxCommand, getOutboxCommand, isRetryableDurablePreDispatchDatabaseError,
+  DurableOutboxPreDispatchError, durableOutboxDispatchMarker, enqueueOutboxCommand, getOutboxCommand, isRetryableDurablePreDispatchDatabaseError,
   markDurableOutboxDispatchStarted, NEO_PROVIDER_CAPABILITY,
   recordDurableOutboxDispatchReference, type DurableOutboxEvidence, type OutboxCommand,
 } from "../durable-queue";
@@ -572,7 +572,10 @@ export function bindProviderCapability<TInput, TOutput>(
    */
   async function dispatchManaged(
     command: CapabilityCommand,
-    start: (intent: CapabilityIntent<TInput>, deadline: string, originalAttempt: string) => Promise<{ attemptId: string } | undefined>,
+    start: (
+      intent: CapabilityIntent<TInput>, deadline: string, originalAttempt: string,
+      verifyClaim: (transaction: AppDatabase) => Promise<boolean>,
+    ) => Promise<{ attemptId: string } | undefined>,
   ): Promise<{ providerReference: string; response: unknown; evidence: DurableOutboxEvidence }> {
     if (!registryPin) throw new CapabilityValidationError("unsupported");
     const startedAt = now();
@@ -602,7 +605,9 @@ export function bindProviderCapability<TInput, TOutput>(
     if (!pin || pin.operationKey !== registryPin.operationKey) throw new CapabilityValidationError("unsupported");
     const originalAttempt = command.leaseOwner;
     if (!originalAttempt) throw new CapabilityValidationError("stale");
-    const started = await start(intent, deadline, originalAttempt);
+    const approved = intent;
+    const started = await start(approved, deadline, originalAttempt,
+      (tx) => verifyMarkedClaim(tx, command, approved, deadline));
     if (!started) throw new AmbiguousProviderError("Managed reminder did not start.");
     const reference = capabilityReference(started.attemptId);
     const recorded = await recordDurableOutboxDispatchReference(db, command, reference);
@@ -612,6 +617,35 @@ export function bindProviderCapability<TInput, TOutput>(
     const evidence = await verifyEvidence(db, command.id, "succeeded", now, reference, originalAttempt);
     if (!("verified" in evidence)) throw new AmbiguousProviderError("Provider outcome requires verification.", reference);
     return { providerReference: reference, response: { status: "confirmed", output: contract.output({ reminderId: reference }) }, evidence };
+  }
+
+  /**
+   * Final-guard re-read, run after the authority locks: approval first, then the outbox row under lock. The command
+   * must still be this claim's marked, unerased, unexpired attempt with the approved terms and pin.
+   */
+  async function verifyMarkedClaim(
+    tx: AppDatabase, command: CapabilityCommand, approved: CapabilityIntent<TInput>, deadline: string,
+  ): Promise<boolean> {
+    try {
+      await tx.queryOne(
+        "SELECT id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = $3 FOR SHARE",
+        [command.actionId, command.tenantId, domain]);
+      await tx.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [command.id]);
+      const current = await getOutboxCommand(tx, command.id);
+      const saved = await loadAttempt(tx, current);
+      const marker = durableOutboxDispatchMarker(current);
+      const time = now();
+      if (current.status !== "processing" || current.privacyErasedAt || current.leaseOwner !== command.leaseOwner
+          || !current.leaseExpiresAt || current.leaseExpiresAt <= time || marker?.attempt !== command.leaseOwner
+          || marker?.deadline !== deadline || deadline <= time || saved.expiresAt <= time
+          || current.registryRevocationFence !== approved.registryPin?.revocationFence
+          || !isDeepStrictEqual(saved.payload, approved)) return false;
+      checkQuote(saved.payload, time);
+      return await checkPolicy(tx, saved.payload) === "allowed";
+    } catch (error) {
+      if (error instanceof CapabilityValidationError || error instanceof PlatformDomainConfirmationError) return false;
+      throw error;
+    }
   }
 
   const verifyEvidence = createDurableOutboxEvidenceVerifier(async (command, marker, outcome, reference) => {

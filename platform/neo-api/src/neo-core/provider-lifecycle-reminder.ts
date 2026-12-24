@@ -11,6 +11,7 @@ import {
   defineDomainQueueRegistration, type DomainQueueRegistration,
 } from "../shared/platform/domain-queue";
 import { insertFixtureAttemptStart, readFixtureAttemptReceipt } from "./provider-fixture-attempts";
+import { fixtureExecutionGeneration } from "./provider-fixture-authority";
 import { createFixtureReceiptSigner, type FixtureReceiptSigner } from "./provider-fixture-receipt";
 import {
   createProviderSelectionResolver, executeManagedFixtureRead,
@@ -31,9 +32,11 @@ export type ManagedReminderDependencies = {
   environment: AppEnv;
   fixture?: ProviderLifecycleFixture;
   clock?: () => string;
-  authorizeGrant: (db: AppDatabase, scope: ProviderSelectionScope) => Promise<boolean>;
-  lockAuthority: (transaction: AppDatabase, workspaceId: string) => Promise<boolean>;
+  pause?: (point: ManagedPausePoint) => Promise<void>;
 };
+
+/** Deterministic pause points for the isolated acceptance harness. Unset outside tests. */
+export type ManagedPausePoint = "before_read_guard" | "before_mark" | "after_mark" | "after_start";
 
 type ReminderSelection = { targetId: string; revisionId: string; fence: number };
 
@@ -43,13 +46,15 @@ function reminderPin(selection: ReminderSelection): RegistryPin {
   return { revisionId: selection.revisionId, operationKey: "reminder_create", revocationFence: selection.fence };
 }
 
-function composeReminderBinding(db: AppDatabase, deps: ManagedReminderDependencies, selection: ReminderSelection): BoundReminder {
+function composeReminderBinding(
+  db: AppDatabase, deps: ManagedReminderDependencies, selection: ReminderSelection, generation: number,
+): BoundReminder {
   const clock = deps.clock ?? (() => new Date().toISOString());
   return bindProviderCapability<unknown, unknown>(db, reminderContract, {
     contract: reminderContract,
     targetId: selection.targetId,
     adapterVersion: PROVIDER_LIFECYCLE_FIXTURE.adapterVersion,
-    connectionGeneration: 1,
+    connectionGeneration: generation,
     providerState: "test",
     owner: "workspace",
     dispatchTimeoutMs: 30_000,
@@ -58,10 +63,9 @@ function composeReminderBinding(db: AppDatabase, deps: ManagedReminderDependenci
       throw new CapabilityValidationError("unsupported");
     },
   }, async (database, intent) => {
-    if (!await deps.authorizeGrant(database, {
-      actorUserId: intent.actorId, workspaceId: intent.tenantId, targetId: intent.targetId, operation: "reminder_create",
-    })) return "policy_denied";
-    return "allowed";
+    return await fixtureExecutionGeneration(database, {
+      environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId,
+    }) === intent.connectionGeneration ? "allowed" : "policy_denied";
   }, {
     clock: () => new Date(clock()),
     verifyReceipt: async (intent, reference, attempt) => {
@@ -106,27 +110,46 @@ export type ManagedReminderScope = {
 
 export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedReminderDependencies): ManagedReminderRuntime {
   const clock = deps.clock ?? (() => new Date().toISOString());
+  const authorizeGrant = async (database: AppDatabase, scope: ProviderSelectionScope) => await fixtureExecutionGeneration(database, {
+    environment: deps.environment, workspaceId: scope.workspaceId, actorUserId: scope.actorUserId,
+  }) !== undefined;
   const resolver = createProviderSelectionResolver(db, deps.environment, {
-    fixture: deps.fixture, authorizeGrant: deps.authorizeGrant, clock: () => new Date(clock()),
+    fixture: deps.fixture, authorizeGrant, clock: () => new Date(clock()),
   });
   const bindings = new Map<string, BoundReminder>();
   const signer = createFixtureReceiptSigner();
   const processEnabled = () => providerLifecycleFixtureFor(db, deps.environment, deps.fixture)?.enabled === true;
 
-  function bindingFor(selection: ReminderSelection): BoundReminder {
-    const key = `${selection.targetId}:${selection.revisionId}`;
+  function bindingFor(selection: ReminderSelection, generation: number): BoundReminder {
+    const key = `${selection.targetId}:${selection.revisionId}:${generation}`;
     let binding = bindings.get(key);
     if (!binding) {
-      binding = composeReminderBinding(db, deps, selection);
+      binding = composeReminderBinding(db, deps, selection, generation);
       bindings.set(key, binding);
     }
     return binding;
   }
 
-  async function selectReminder(scope: ManagedReminderScope): Promise<ReminderSelection | undefined> {
-    return await resolver.select({
+  async function selectReminder(scope: ManagedReminderScope) {
+    const selection = await resolver.select({
       actorUserId: scope.actorUserId, workspaceId: scope.workspaceId, targetId: scope.targetId, operation: "reminder_create",
     });
+    if (!selection) return undefined;
+    const generation = await fixtureExecutionGeneration(db, {
+      environment: deps.environment, workspaceId: scope.workspaceId, actorUserId: scope.actorUserId,
+    });
+    return generation === undefined ? undefined : { selection, binding: bindingFor(selection, generation) };
+  }
+
+  /** Rebuild the exact pinned binding a stored command was approved under. */
+  function bindingForCommand(command: OutboxCommand<unknown, string>): BoundReminder {
+    const reference = providerCapabilityCommandReference(command);
+    if (reference.registryOperationKey !== "reminder_create" || !reference.registryRevisionId) {
+      throw new CapabilityValidationError("unsupported");
+    }
+    return bindingFor({
+      targetId: command.provider, revisionId: reference.registryRevisionId, fence: command.registryRevocationFence ?? 0,
+    }, reference.connectionGeneration);
   }
 
   function reminderRequest(scope: ManagedReminderScope, input: { title: string; dueAt: string }, selection: ReminderSelection): CapabilityRequest {
@@ -148,8 +171,10 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
   };
 
   const dispatchStart = async (
-    intent: { tenantId: string; targetId: string; registryPin?: RegistryPin }, deadline: string, originalAttempt: string,
+    intent: { tenantId: string; actorId: string; targetId: string; connectionGeneration: number; registryPin?: RegistryPin },
+    deadline: string, originalAttempt: string, verifyClaim: (transaction: AppDatabase) => Promise<boolean>,
   ) => {
+    await deps.pause?.("after_mark");
     const pin = intent.registryPin!;
     const authority: ManagedStartAuthority = {
       targetId: intent.targetId, revisionId: pin.revisionId, operation: "reminder_create", fence: pin.revocationFence,
@@ -157,7 +182,10 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     const now = clock();
     const guard = await runManagedStartGuard(db, deps.environment, {
       processEnabled: processEnabled(), authority, now, deadline, clock,
-      lockAuthority: (transaction) => deps.lockAuthority(transaction, intent.tenantId),
+      lockAuthority: async (transaction) => await fixtureExecutionGeneration(transaction, {
+        environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
+      }) === intent.connectionGeneration,
+      verifyCommand: verifyClaim,
       start: (tx, attempt) => startAttempt(tx, attempt, intent, originalAttempt),
     });
     return guard.started ? { attemptId: guard.attemptId } : undefined;
@@ -171,40 +199,32 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     inbox: {},
     outbox: {
       [NEO_PROVIDER_CAPABILITY]: async (_database, command) => {
-        const reference = providerCapabilityCommandReference(command);
-        if (reference.registryOperationKey !== "reminder_create" || !reference.registryRevisionId) {
-          throw new CapabilityValidationError("unsupported");
-        }
-        const binding = bindingFor({ targetId: command.provider, revisionId: reference.registryRevisionId, fence: command.registryRevocationFence ?? 0 });
-        return await binding.dispatchManaged(command, dispatchStart);
+        return await bindingForCommand(command).dispatchManaged(command, dispatchStart);
       },
     },
   });
 
   return {
     async reviewReminder(scope, input, display) {
-      const selection = await selectReminder(scope);
-      if (!selection) return { status: "refused", denial: "selection_unavailable" };
-      return await bindingFor(selection).review(reminderRequest(scope, input, selection), display);
+      const selected = await selectReminder(scope);
+      if (!selected) return { status: "refused", denial: "selection_unavailable" };
+      return await selected.binding.review(reminderRequest(scope, input, selected.selection), display);
     },
     async confirmReminder(scope, input, approval) {
-      const selection = await selectReminder(scope);
-      if (!selection) return { status: "refused", denial: "selection_unavailable" };
-      return await bindingFor(selection).execute(reminderRequest(scope, input, selection), { approval });
+      const selected = await selectReminder(scope);
+      if (!selected) return { status: "refused", denial: "selection_unavailable" };
+      return await selected.binding.execute(reminderRequest(scope, input, selected.selection), { approval });
     },
     async dispatchReminder(command) {
-      const reference = providerCapabilityCommandReference(command);
-      if (reference.registryOperationKey !== "reminder_create" || !reference.registryRevisionId) {
-        throw new CapabilityValidationError("unsupported");
-      }
-      const binding = bindingFor({ targetId: command.provider, revisionId: reference.registryRevisionId, fence: command.registryRevocationFence ?? 0 });
-      return await binding.dispatchManaged(command, dispatchStart);
+      return await bindingForCommand(command).dispatchManaged(command, dispatchStart);
     },
     readCalendar(scope) {
       return executeManagedFixtureRead({
         db, environment: deps.environment, fixture: deps.fixture, clock,
         workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, targetId: scope.targetId, calendarId: scope.calendarId,
-        authorizeGrant: deps.authorizeGrant, lockAuthority: (transaction) => deps.lockAuthority(transaction, scope.workspaceId),
+        authorizeGrant, lockAuthority: async (transaction) => await fixtureExecutionGeneration(transaction, {
+          environment: deps.environment, workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, lock: true,
+        }) !== undefined,
         startAttempt: async (transaction, attempt, pin) => {
           await insertFixtureAttemptStart(transaction, {
             attemptId: attempt.attemptId, workspaceId: scope.workspaceId, targetId: pin.targetId,
@@ -223,9 +243,14 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
             operationKey: pin.operation, originalAttempt: attempt, revocationFence: pin.fence,
           });
           if (!row) return undefined;
-          return { reference: row.attemptId, observedAt: clock(), connectionGeneration: 1 };
+          return {
+            reference: row.attemptId, observedAt: clock(),
+            connectionGeneration: providerCapabilityCommandReference(command).connectionGeneration,
+          };
         }),
-        lockRecoveryAuthority: (transaction, command) => deps.lockAuthority(transaction, command.tenantId), actor: input.actor, note: input.note,
+        lockRecoveryAuthority: async (transaction, command) => Boolean(
+          await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [command.tenantId])),
+        actor: input.actor, note: input.note,
       });
     },
     verifyReceipt: (rawBody, signature, timestamp) => signer.verify(rawBody, signature, timestamp),

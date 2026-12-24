@@ -77,7 +77,6 @@ import { neoProviderLifecycleFixtureReceiptResponse } from "./neo-provider-lifec
 import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
 import { managedOutboxClaimFilter } from "../neo-core/provider-registry";
 import { createManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
-import { authorizeNeoWorkspacePermission } from "../neo-core/membership";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
@@ -174,19 +173,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     environment: env.APP_ENV,
     fixture: lifecycleFixture,
     ...(input.fixtureClock ? { clock: input.fixtureClock } : {}),
-    authorizeGrant: async (database, scope) => {
-      try {
-        await authorizeNeoWorkspacePermission(database, {
-          actorUserId: scope.actorUserId, workspaceId: scope.workspaceId, permission: "workspace.read",
-        });
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    lockAuthority: async (transaction, workspaceId) => {
-      return Boolean(await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]));
-    },
   }) : undefined;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);

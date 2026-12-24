@@ -11,7 +11,7 @@ import { fixtureProviderRegistryRules, PROVIDER_LIFECYCLE_FIXTURE } from "../src
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { createFixtureProviderEvidence, PROVIDER_CERTIFICATION_CHECKS } from "../src/shared/provider-certification";
-import { countFixtureAttempts, ensureProviderLifecycleFixtureAttempts } from "./support/provider-lifecycle-fixture";
+import { countFixtureAttempts, ensureProviderLifecycleFixtureAttempts, grantFixtureAuthority } from "./support/provider-lifecycle-fixture";
 
 const registration = PROVIDER_LIFECYCLE_FIXTURE;
 const secret = "provider-lifecycle-harness-secret";
@@ -76,6 +76,7 @@ before(async () => {
   await lifecycle.transition(admin, { targetId, expectedGeneration: 0, action: "activate", reason: "reviewed_release", revisionId });
   const workspace = await createNeoWorkspace(db, { actorUserId: admin.userId, name: "Harness workspace", countryCode: "NG", environment: "test" });
   workspaceId = workspace.id;
+  await grantFixtureAuthority(db, { workspaceId, actorUserId: admin.userId, authority: "execute" });
 });
 
 after(async () => {

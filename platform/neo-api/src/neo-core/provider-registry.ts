@@ -679,7 +679,7 @@ export type ManagedStartAuthority = {
 };
 export type ManagedStartDenial =
   | "fixture_unavailable" | "admission_stopped" | "grant_denied" | "target_not_startable"
-  | "selection_changed" | "fence_changed" | "operation_not_eligible";
+  | "selection_changed" | "fence_changed" | "operation_not_eligible" | "command_changed";
 export type ManagedStartCheck =
   | { permitted: true; selectionGeneration: number }
   | { permitted: false; denial: ManagedStartDenial };
@@ -738,6 +738,8 @@ export async function runManagedStartGuard<T>(
     processEnabled: boolean; authority: ManagedStartAuthority; continuation?: boolean;
     now: string; deadline: string; clock?: () => string;
     lockAuthority: (transaction: AppDatabase) => Promise<boolean>;
+    /** Lock and re-read the claimed command after the authority, target and evidence locks. */
+    verifyCommand?: (transaction: AppDatabase) => Promise<boolean>;
     start: (transaction: AppDatabase, attempt: { attemptId: string; now: string; deadline: string }) => Promise<T>;
   },
 ): Promise<{ started: true; result: T; attemptId: string } | { started: false; denial: ManagedStartDenial | "deadline_exceeded" }> {
@@ -759,6 +761,7 @@ export async function runManagedStartGuard<T>(
         continuation: input.continuation, lockAuthority: input.lockAuthority,
       });
       if (!check.permitted) throw new ManagedStartDenied(check.denial);
+      if (input.verifyCommand && !await input.verifyCommand(tx)) throw new ManagedStartDenied("command_changed");
       if (!(remaining() > 0)) throw new ManagedStartExpired();
       const started = await input.start(tx, { attemptId, now: input.now, deadline: input.deadline });
       if (!(remaining() > 0)) throw new ManagedStartExpired();

@@ -23,6 +23,7 @@ export async function ensureProviderLifecycleFixtureAttempts(db: AppDatabase): P
       created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
       UNIQUE (workspace_id, target_id, operation_key, original_attempt, revision_id)
     )`);
+  await ensureProviderLifecycleFixtureGrants(db);
 }
 
 export async function recordFixtureAttemptStart(db: AppDatabase, input: {
@@ -42,3 +43,33 @@ export async function countFixtureAttempts(db: AppDatabase): Promise<number> {
     "SELECT COUNT(*)::text AS count FROM neo_provider_fixture_attempts");
   return Number(row?.count ?? "0");
 }
+
+/** Synthetic, revocable consent and recovery grants for the fixture. Only isolated fixture databases create them. */
+export async function ensureProviderLifecycleFixtureGrants(db: AppDatabase): Promise<void> {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS neo_provider_fixture_grants (
+      workspace_id TEXT NOT NULL REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+      actor_user_id TEXT NOT NULL,
+      authority TEXT NOT NULL CHECK (authority IN ('execute', 'recover')),
+      generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+      revoked_at TIMESTAMPTZ,
+      PRIMARY KEY (workspace_id, actor_user_id, authority)
+    )`);
+}
+
+type FixtureGrant = { workspaceId: string; actorUserId: string; authority: "execute" | "recover" };
+
+export async function grantFixtureAuthority(db: AppDatabase, input: FixtureGrant): Promise<void> {
+  await db.execute(`
+    INSERT INTO neo_provider_fixture_grants (workspace_id, actor_user_id, authority) VALUES ($1, $2, $3)
+    ON CONFLICT (workspace_id, actor_user_id, authority) DO UPDATE SET revoked_at = NULL`,
+    [input.workspaceId, input.actorUserId, input.authority]);
+}
+
+export async function revokeFixtureAuthority(db: AppDatabase, input: FixtureGrant): Promise<void> {
+  await db.execute(`
+    UPDATE neo_provider_fixture_grants SET revoked_at = clock_timestamp()
+    WHERE workspace_id = $1 AND actor_user_id = $2 AND authority = $3`,
+    [input.workspaceId, input.actorUserId, input.authority]);
+}
+

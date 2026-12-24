@@ -12,7 +12,7 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { durableOutboxDispatchMarker, getOutboxCommand, NEO_PROVIDER_CAPABILITY, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { createFixtureProviderEvidence, PROVIDER_CERTIFICATION_CHECKS } from "../src/shared/provider-certification";
-import { countFixtureAttempts, ensureProviderLifecycleFixtureAttempts } from "./support/provider-lifecycle-fixture";
+import { countFixtureAttempts, ensureProviderLifecycleFixtureAttempts, grantFixtureAuthority } from "./support/provider-lifecycle-fixture";
 
 const registration = PROVIDER_LIFECYCLE_FIXTURE;
 const reminder = registration.operations.reminder_create.policy;
@@ -77,6 +77,7 @@ before(async () => {
     actorUserId: admin.userId, name: "Reminder runner workspace", countryCode: "NG", environment: "test",
   });
   workspaceId = workspace.id;
+  await grantFixtureAuthority(db, { workspaceId, actorUserId: admin.userId, authority: "execute" });
 });
 
 after(async () => {
@@ -86,7 +87,6 @@ after(async () => {
 test("managed reminder runtime reviews, enqueues a pinned command and dispatches one marked synthetic attempt", async () => {
   const runtime = createManagedReminderRuntime(db, {
     environment: "test", fixture: { isolatedDatabase: db, enabled: true }, clock: () => iso(0),
-    authorizeGrant: async () => true, lockAuthority: async () => true,
   });
   const scope = {
     actorUserId: admin.userId, workspaceId, targetId, subjectId: "synthetic-reminder-subject",
@@ -119,7 +119,6 @@ test("managed reminder runtime reviews, enqueues a pinned command and dispatches
 test("workspace erasure clears registry pin columns and the synthetic fixture attempts ledger", async () => {
   const runtime = createManagedReminderRuntime(db, {
     environment: "test", fixture: { isolatedDatabase: db, enabled: true }, clock: () => iso(0),
-    authorizeGrant: async () => true, lockAuthority: async () => true,
   });
   const scope = {
     actorUserId: admin.userId, workspaceId, targetId, subjectId: "synthetic-erasure-subject",
@@ -150,7 +149,6 @@ test("workspace erasure clears registry pin columns and the synthetic fixture at
 test("workspace domain queue routes the reminder command type to the managed dispatch", async () => {
   const runtime = createManagedReminderRuntime(db, {
     environment: "test", fixture: { isolatedDatabase: db, enabled: true }, clock: () => iso(0),
-    authorizeGrant: async () => true, lockAuthority: async () => true,
   });
   assert.equal(typeof runtime.workspaceQueue.outbox[NEO_PROVIDER_CAPABILITY], "function");
   assert.equal(runtime.workspaceQueue.domain, "neo-workspace");
