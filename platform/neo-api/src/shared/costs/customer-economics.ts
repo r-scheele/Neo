@@ -5,24 +5,29 @@ export type CostWindow =
   | { period: "today" | "month"; asOf?: Date }
   | { period: "custom"; from: Date; until: Date; asOf?: Date };
 
-export type CustomerEconomicsRow = {
+export type CustomerRevenueRow = {
   /** Opaque, workspace-scoped reference; never a participant id. */
   customerRef: string;
-  costNgnMinor: string | null;
-  revenueNgnMinor: string | null;
-  /** revenue - cost, only when both figures are priced and attributed. */
-  contributionNgnMinor: string | null;
-  negativeContribution: boolean;
-  unpricedCostEvents: number;
+  revenueNgnMinor: string;
 };
 
-// The window and revision/allocation/spend/revenue CTEs below must stay aligned with
-// readOperatingCostReport in reports.ts so the per-customer cost and revenue totals
-// reconcile with the dashboard's overall figures. Customer references use the same
-// sha256(workspaceId, participant_id) hash the report exposes.
-export function readCustomerEconomics(db: AppDatabase, input: CostWindow & {
+export type CustomerRevenue = {
+  rows: CustomerRevenueRow[];
+  /** Root tasks whose cost is attributed to more than one participant. */
+  ambiguousTasks: number;
+  /** Root tasks that have cost events but no participant attribution at all. */
+  untaggedTaskCosts: number;
+};
+
+// Lightweight per-customer revenue attribution. Cost is intentionally NOT
+// recomputed here: the report's `groups` (group = "customer") is the authoritative
+// per-customer cost, so the dashboard joins this result against it. Revenue is
+// attributed to a task's single owner; a task whose cost is split across multiple
+// participants (or has no participant) is excluded and counted so the dashboard can
+// show "not available" instead of a figure that does not reconcile with the report.
+export function readCustomerRevenue(db: AppDatabase, input: CostWindow & {
   actorUserId: string; workspaceId: string;
-}) {
+}): Promise<CustomerRevenue> {
   const asOf = input.asOf ?? new Date();
   const iso = asOf.toISOString();
   const from = input.period === "custom" ? input.from.toISOString()
@@ -35,36 +40,8 @@ export function readCustomerEconomics(db: AppDatabase, input: CostWindow & {
       actorUserId: input.actorUserId, workspaceId: input.workspaceId, permission: "workspace.view_audit",
       scope: { type: "workspace", ref: input.workspaceId },
     });
-    const rows = await tx.query<CustomerEconomicsRow>(`
-      WITH RECURSIVE revisions AS MATERIALIZED (
-        SELECT e.*, coalesce(e.corrects_id,e.id) AS root_id FROM neo_cost_events e WHERE e.environment=$2
-          AND e.occurred_at >= $3 AND e.occurred_at < $4 AND e.recorded_at <= $5
-          AND (e.workspace_id=$1 OR (e.disposition='overhead' AND EXISTS (
-            SELECT 1 FROM neo_cost_allocation_versions v JOIN neo_cost_allocation_shares s ON s.version_id=v.id
-            JOIN neo_cost_events b ON b.id=v.event_id
-            WHERE coalesce(b.corrects_id,b.id)=coalesce(e.corrects_id,e.id) AND s.workspace_id=$1)))
-      ), current AS (
-        SELECT DISTINCT ON (root_id) * FROM revisions e
-        WHERE NOT EXISTS (
-          SELECT 1 FROM neo_cost_events newer WHERE newer.corrects_id=e.root_id AND newer.revision>e.revision AND newer.recorded_at <= $5
-        ) ORDER BY root_id,revision DESC
-      ), allocated AS MATERIALIZED (
-        SELECT e.id,s.workspace_id,s.participant_id,s.task_id,
-          neo_cost_weighted_share(e.ngn_minor,s.weight,v.total_weight) AS ngn_minor
-        FROM current e
-        JOIN LATERAL (SELECT v.id,v.total_weight FROM neo_cost_allocation_versions v
-          JOIN neo_cost_events b ON b.id=v.event_id AND coalesce(b.corrects_id,b.id)=e.root_id
-          WHERE b.revision<=e.revision AND v.recorded_at <= $5
-          ORDER BY b.revision DESC,v.version DESC LIMIT 1) v ON true
-        JOIN neo_cost_allocation_shares s ON s.version_id=v.id
-      ), spend AS MATERIALIZED (
-        SELECT e.participant_id,e.task_id, e.ngn_minor - coalesce(a.ngn,0) AS ngn_minor
-        FROM current e LEFT JOIN LATERAL (
-          SELECT sum(ngn_minor) AS ngn FROM allocated a WHERE a.id=e.id
-        ) a ON true WHERE e.workspace_id=$1
-        UNION ALL
-        SELECT a.participant_id,a.task_id,a.ngn_minor FROM allocated a JOIN current e ON e.id=a.id WHERE a.workspace_id=$1
-      ), task_roots AS (
+    const result = await tx.queryOne<{ rows: CustomerRevenueRow[]; ambiguousTasks: number; untaggedTaskCosts: number }>(`
+      WITH RECURSIVE task_roots AS (
         SELECT id,id AS root_id FROM neo_tasks WHERE tenant_id=$1 AND parent_id IS NULL
         UNION ALL SELECT child.id,parent.root_id FROM neo_tasks child JOIN task_roots parent ON child.parent_id=parent.id
         WHERE child.tenant_id=$1
@@ -82,25 +59,42 @@ export function readCustomerEconomics(db: AppDatabase, input: CostWindow & {
         FROM ledger_refs refs JOIN financial_journal_entries e ON e.journal_transaction_id=refs.id
         JOIN financial_accounts a ON e.account_id=a.id
         WHERE a.owner_type='platform' AND a.owner_id='neo' AND a.account_class='revenue' GROUP BY refs.task_id
-      ), customer_spend AS (
-        SELECT participant_id,sum(ngn_minor) AS cost,count(*) FILTER (WHERE ngn_minor IS NULL)::int AS unpriced
-        FROM spend WHERE participant_id IS NOT NULL GROUP BY participant_id
+      ), participants AS (
+        SELECT tr.root_id,e.participant_id
+        FROM neo_cost_events e JOIN task_roots tr ON tr.id=e.task_id
+        WHERE e.environment=$2 AND e.workspace_id=$1 AND e.task_id IS NOT NULL AND e.participant_id IS NOT NULL
+        GROUP BY tr.root_id,e.participant_id
+      ), owners AS (
+        SELECT root_id,count(*) AS owner_count,min(participant_id) AS participant_id FROM participants GROUP BY root_id
+      ), costed AS (
+        SELECT tr.root_id FROM neo_cost_events e JOIN task_roots tr ON tr.id=e.task_id
+        WHERE e.environment=$2 AND e.workspace_id=$1 AND e.task_id IS NOT NULL GROUP BY tr.root_id
+      ), attribution AS (
+        SELECT c.root_id AS task_id,
+          CASE WHEN o.owner_count=1 THEN o.participant_id END AS participant_id,
+          o.owner_count=1 AS attributable,
+          o.owner_count IS NULL AS untagged,
+          o.owner_count>1 AS ambiguous
+        FROM costed c LEFT JOIN owners o ON o.root_id=c.root_id
       ), customer_revenue AS (
-        SELECT c.participant_id,sum(r.amount) AS amount
-        FROM (SELECT DISTINCT s.participant_id,tr.root_id FROM spend s
-              JOIN task_roots tr ON tr.id=s.task_id
-              WHERE s.participant_id IS NOT NULL AND s.task_id IS NOT NULL) c
-        JOIN revenue r ON r.task_id=c.root_id
-        GROUP BY c.participant_id
+        SELECT a.participant_id,sum(r.amount) AS amount
+        FROM attribution a JOIN revenue r ON r.task_id=a.task_id WHERE a.attributable GROUP BY a.participant_id
+      ), flags AS (
+        SELECT
+          (SELECT count(*)::int FROM attribution WHERE ambiguous) AS ambiguous_count,
+          (SELECT count(*)::int FROM attribution WHERE untagged) AS untagged_count
       )
-      SELECT encode(sha256(convert_to(jsonb_build_array($1::text,c.participant_id)::text,'UTF8')),'hex') AS "customerRef",
-        c.cost::text AS "costNgnMinor",r.amount::text AS "revenueNgnMinor",
-        CASE WHEN r.amount IS NOT NULL AND c.cost IS NOT NULL THEN (r.amount-c.cost)::text END AS "contributionNgnMinor",
-        (r.amount IS NOT NULL AND c.cost IS NOT NULL AND r.amount < c.cost) AS "negativeContribution",
-        c.unpriced AS "unpricedCostEvents"
-      FROM customer_spend c LEFT JOIN customer_revenue r ON r.participant_id=c.participant_id
-      ORDER BY "customerRef"`,
+      SELECT
+        coalesce((SELECT jsonb_agg(jsonb_build_object(
+          'customerRef', encode(sha256(convert_to(jsonb_build_array($1::text,cr.participant_id)::text,'UTF8')),'hex'),
+          'revenueNgnMinor', cr.amount::text) ORDER BY cr.participant_id) FROM customer_revenue cr), '[]'::jsonb) AS rows,
+        flags.ambiguous_count AS "ambiguousTasks", flags.untagged_count AS "untaggedTaskCosts"
+      FROM flags`,
     [workspaceId, environment, from, until, iso]);
-    return rows;
+    return {
+      rows: result?.rows ?? [],
+      ambiguousTasks: result?.ambiguousTasks ?? 0,
+      untaggedTaskCosts: result?.untaggedTaskCosts ?? 0,
+    };
   }, { requireTopLevel: true });
 }

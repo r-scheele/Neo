@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
-import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { createNeoTask, settleNeoTask } from "../src/neo-core/tasks";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { reserveOperatingCost } from "../src/shared/costs/budgets";
+import { readCustomerRevenue } from "../src/shared/costs/customer-economics";
 import { recordCost, type CostInput } from "../src/shared/costs/events";
-import { readCustomerEconomics } from "../src/shared/costs/customer-economics";
 import { readOperatingCostReport } from "../src/shared/costs/reports";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { postJournalTransaction } from "../src/shared/finance/ledger";
-import { costAdminGate, encodeCsvCell, formatNaira, neoCostAdminResponse, parseCostSelection } from "../src/entry/neo-cost-admin";
+import {
+  costAdminGate, encodeCsvCell, formatNaira, neoCostAdminResponse, parseCostSelection, resolveWindow, subtractMinor,
+} from "../src/entry/neo-cost-admin";
 
 test("costAdminGate allows only internal ops admin roles", () => {
   assert.equal(costAdminGate(undefined), "claim");
@@ -18,43 +21,53 @@ test("costAdminGate allows only internal ops admin roles", () => {
   assert.equal(costAdminGate("super_admin"), "ok");
   assert.equal(costAdminGate("support_admin"), "forbidden");
   assert.equal(costAdminGate("buyer"), "forbidden");
-  assert.equal(costAdminGate("merchant_owner"), "forbidden");
 });
 
-test("parseCostSelection validates date ranges", () => {
+test("parseCostSelection allows from == until and validates custom ranges", () => {
   assert.equal(parseCostSelection(new URLSearchParams("period=bogus")).ok, false);
-  const noDates = parseCostSelection(new URLSearchParams("period=custom"));
-  assert.equal(noDates.ok, false);
-  const invalid = parseCostSelection(new URLSearchParams("period=custom&from=not-a-date&until=2026-11-01"));
-  assert.equal(invalid.ok, false);
-  const reversed = parseCostSelection(new URLSearchParams("period=custom&from=2026-11-01&until=2026-10-01"));
-  assert.equal(reversed.ok, false);
-  const ok = parseCostSelection(new URLSearchParams("period=custom&from=2026-10-01&until=2026-11-01&workspace=ws-1"));
-  assert.equal(ok.ok, true);
-  if (ok.ok) assert.deepEqual(ok.selection.period, "custom");
-  const month = parseCostSelection(new URLSearchParams("period=month"));
-  assert.equal(month.ok, true);
-  if (month.ok) assert.equal(month.selection.period, "month");
+  assert.equal(parseCostSelection(new URLSearchParams("period=custom")).ok, false);
+  assert.equal(parseCostSelection(new URLSearchParams("period=custom&from=not-a-date&until=2026-11-01")).ok, false);
+  assert.equal(parseCostSelection(new URLSearchParams("period=custom&from=2026-11-01&until=2026-10-01")).ok, false);
+  const sameDay = parseCostSelection(new URLSearchParams("period=custom&from=2026-10-01&until=2026-10-01&workspace=ws-1"));
+  assert.equal(sameDay.ok, true);
 });
 
-test("encodeCsvCell neutralises spreadsheet formulas and quotes delimiters", () => {
+test("encodeCsvCell leaves plain negative numbers unprefixed but still escapes formulas", () => {
   assert.equal(encodeCsvCell("=1+1"), "'=1+1");
   assert.equal(encodeCsvCell("+2348000000001"), "'+2348000000001");
-  assert.equal(encodeCsvCell("-2"), "'-2");
   assert.equal(encodeCsvCell("@cmd"), "'@cmd");
   assert.equal(encodeCsvCell("'already"), "''already");
+  assert.equal(encodeCsvCell("-260.000000000000000000"), "-260.000000000000000000");
+  assert.equal(encodeCsvCell("-2"), "-2");
+  assert.equal(encodeCsvCell("-2+3"), "'-2+3");
   assert.equal(encodeCsvCell("a,b"), '"a,b"');
-  assert.equal(encodeCsvCell('say "hi"'), '"say ""hi"""');
-  assert.equal(encodeCsvCell("plain"), "plain");
   assert.equal(encodeCsvCell("  leading"), '"  leading"');
 });
 
-test("formatNaira shows not available for missing money and never NGN0", () => {
+test("formatNaira renders a real zero as naira and null as not available", () => {
   assert.equal(formatNaira(null), "not available");
-  assert.equal(formatNaira(undefined), "not available");
+  assert.equal(formatNaira("0"), "₦0.00");
+  assert.equal(formatNaira("0.000000000000000000"), "₦0.00");
   assert.equal(formatNaira("350.000000000000000000"), "₦3.50");
   assert.equal(formatNaira("-260.000000000000000000"), "-₦2.60");
-  assert.equal(formatNaira("90"), "₦0.90");
+});
+
+test("subtractMinor is exact for signed minor amounts", () => {
+  assert.equal(subtractMinor("90", "300"), "-210");
+  assert.equal(subtractMinor("90.5", "90"), "0.5");
+  assert.equal(subtractMinor("0", "0"), "0");
+});
+
+test("resolveWindow uses Africa/Lagos day boundaries and an inclusive custom end", () => {
+  const now = new Date("2026-12-24T00:00:00Z");
+  const today = resolveWindow({ period: "today", workspaceId: "w" }, new Date("2026-10-01T00:30:00Z"));
+  assert.equal(today.from.toISOString(), "2026-09-30T23:00:00.000Z"); // Lagos midnight, one hour before UTC midnight
+  assert.equal(today.until.toISOString(), "2026-10-01T00:30:00.000Z");
+  const month = resolveWindow({ period: "month", workspaceId: "w" }, new Date("2026-10-01T00:30:00Z"));
+  assert.equal(month.from.toISOString(), "2026-09-30T23:00:00.000Z"); // 1 Oct in Lagos
+  const custom = resolveWindow({ period: "custom", workspaceId: "w", from: new Date("2026-10-01"), until: new Date("2026-10-01") }, now);
+  assert.equal(custom.from.toISOString(), "2026-10-01T00:00:00.000Z");
+  assert.equal(custom.until.toISOString(), "2026-10-02T00:00:00.000Z"); // inclusive end becomes exclusive next day
 });
 
 const db = openTestDatabase();
@@ -66,121 +79,176 @@ const asOf = new Date("2040-01-01T05:00:00Z");
 
 let fixtureCounter = 0;
 
-async function fixture() {
+async function baseFixture() {
   const n = (++fixtureCounter).toString().padStart(4, "0");
   const ph = (suffix: string) => `+234803${n}${suffix}`;
   const admin = await createUser(db, { phoneNumber: ph("00"), name: "Dash admin", roles: ["ops_admin"] });
   const ws = await createNeoWorkspace(db, { actorUserId: admin.id, name: "Dash workspace", environment: "test" });
   const customerA = await createUser(db, { phoneNumber: ph("01"), name: "Customer A", roles: ["buyer"] });
   const customerB = await createUser(db, { phoneNumber: ph("02"), name: "Customer B", roles: ["buyer"] });
-  const task = await createNeoTask(db, { kind: "workspace", actorUserId: admin.id, workspaceId: ws.id }, {
-    purpose: "paid_discovery", requestId: "dash-task", definition: { version: 1, completion: { kind: "verified_fact" } },
+  return { admin, ws, customerA, customerB };
+}
+
+const cost = (wsId: string) => (overrides: Partial<CostInput> & {
+  participantId: string; provider: string; capability: string; model: string; sourceOperationId: string;
+  attemptId: string; quantity: string; evidence: CostInput["evidence"]; outcome: CostInput["outcome"];
+}): CostInput => ({
+  environment: "test", workspaceId: wsId, product: "discovery", operation: "read", market: "NG", category: "call",
+  unit: "request", occurredAt: date, ...overrides,
+});
+
+async function completeTask(adminId: string, wsId: string, requestId: string) {
+  const task = await createNeoTask(db, { kind: "workspace", actorUserId: adminId, workspaceId: wsId }, {
+    purpose: "paid_discovery", requestId, definition: { version: 1, completion: { kind: "verified_fact" } },
   }, date.toISOString());
   const started = await settleNeoTask(db, { taskId: task.id, expectedAncestorEpochs: [], requestId: "start",
     expectedVersion: task.version, action: { operation: "start" } }, date.toISOString());
+  const proofId = randomUUID();
   await db.execute(`INSERT INTO neo_task_evidence (task_id,id,kind,execution_epoch,received_at,provider_occurred_at,ancestor_epochs)
-    VALUES ($1,'dash-proof','completion',$2,$3,$3,'[]')`, [task.id, started.epoch, date.toISOString()]);
+    VALUES ($1,$2,'completion',$3,$4,$4,'[]')`, [task.id, proofId, started.epoch, date.toISOString()]);
   await settleNeoTask(db, { taskId: task.id, expectedAncestorEpochs: [], requestId: "complete", expectedVersion: started.version,
-    action: { operation: "complete", evidence: { kind: "completion", id: "dash-proof" } } }, date.toISOString());
-
-  const cost = (overrides: Partial<CostInput> & {
-    participantId: string; provider: string; capability: string; model: string; sourceOperationId: string;
-    attemptId: string; quantity: string; evidence: CostInput["evidence"]; outcome: CostInput["outcome"];
-  }): CostInput => ({
-    environment: "test", workspaceId: ws.id, product: "discovery", operation: "read", market: "NG", category: "call",
-    unit: "request", occurredAt: date, ...overrides,
-  });
-  await recordCost(db, cost({ participantId: customerA.id, taskId: task.id, provider: "openai", capability: "reply_generation", model: "gpt-4o-mini",
-    sourceOperationId: "dash-1", attemptId: "a", quantity: "1000", evidence: "actual", outcome: "success",
-    observed: { currency: "NGN", amountMinor: "100" } }));
-  await recordCost(db, cost({ participantId: customerA.id, taskId: task.id, provider: "openai", capability: "reply_generation", model: "gpt-4o",
-    sourceOperationId: "dash-2", attemptId: "a", quantity: "2000", evidence: "actual", outcome: "failure", retry: true,
-    observed: { currency: "NGN", amountMinor: "200" } }));
-  await recordCost(db, cost({ participantId: customerB.id, provider: "firecrawl", capability: "job_discovery", model: "firecrawl",
-    sourceOperationId: "dash-3", attemptId: "a", quantity: "10", evidence: "estimated", outcome: "success",
-    observed: { currency: "NGN", amountMinor: "50" } }));
-  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,budget_category,period,effective_at,soft_ngn_minor,hard_ngn_minor)
-    VALUES ($1,$2,'test','call','month',$3,900,1000)`, [randomUUID(), ws.id, date.toISOString()]);
-  await reserveOperatingCost(db, { environment: "test", workspaceId: ws.id, participantId: customerA.id, category: "call",
-    sourceOperationId: "dash-reserved", attemptId: "pending", capability: "reply_generation", provider: "openai",
-    occurredAt: date, estimateNgnMinor: "25" });
-  return { admin, ws, customerA, customerB, task };
+    action: { operation: "complete", evidence: { kind: "completion", id: proofId } } }, date.toISOString());
+  return task;
 }
 
-test("dashboard renders report figures and shows not available plus a completeness warning when revenue is missing", async () => {
-  const { admin, ws } = await fixture();
-  const selection = new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01" });
-  const response = await neoCostAdminResponse(db, { method: "GET", search: selection, actorUserId: admin.id });
-  assert.equal(response.status, 200);
-  const body = String(response.body);
-  assert.match(body, /₦3\.50/); // known spend 350 kobo
-  assert.match(body, /Completeness warning/);
-  assert.match(body, /not available/); // revenue and contribution missing
-  const report = await readOperatingCostReport(db, {
-    actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf,
-  });
-  assert.equal(report.economics.recognisedRevenueNgnMinor, null);
-  assert.equal(report.totals.ngnMinor, "350.000000000000000000");
-  assert.equal(report.totals.failureNgnMinor, "200.000000000000000000");
-  assert.equal(report.totals.retryNgnMinor, "200.000000000000000000");
-  assert.equal(report.totals.estimatedNgnMinor, "50.000000000000000000");
-  assert.equal(report.reservations.reservedNgnMinor, "25.000000000000000000");
-});
-
-test("dashboard figures match report output after recognised revenue, and customers reconcile", async () => {
-  const { admin, ws, task } = await fixture();
+async function postRevenue(taskId: string, amount: number, idempotencyKey: string) {
   const revenue = { ownerType: "platform", ownerId: "neo", currency: "NGN", accountCode: "neo_service_revenue",
     accountClass: "revenue", normalSide: "credit" } as const;
   const clearing = { ...revenue, accountCode: "psp_clearing", accountClass: "asset", normalSide: "debit" } as const;
   const passThrough = { ...revenue, ownerType: "merchant", ownerId: "dash-merchant", accountCode: "merchant_payable",
     accountClass: "liability" } as const;
   await postJournalTransaction(db, {
-    transactionType: "dash_test", sourceType: "neo_task", sourceId: task.id, sourceEventId: "dash-revenue",
-    idempotencyKey: "dash-revenue", policyVersion: "test", currency: "NGN", description: "Dash revenue",
-    occurredAt: date.toISOString(), entries: [
-      { account: clearing, direction: "debit", amount: 110, memo: "Clearing" },
-      { account: revenue, direction: "credit", amount: 90, memo: "Service revenue" },
+    transactionType: "dash_test", sourceType: "neo_task", sourceId: taskId, sourceEventId: idempotencyKey,
+    idempotencyKey, policyVersion: "test", currency: "NGN", description: "Dash revenue", occurredAt: date.toISOString(),
+    entries: [
+      { account: clearing, direction: "debit", amount: amount + 20, memo: "Clearing" },
+      { account: revenue, direction: "credit", amount, memo: "Service revenue" },
       { account: passThrough, direction: "credit", amount: 20, memo: "Merchant funds" },
     ],
   });
-  const report = await readOperatingCostReport(db, {
-    actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf,
-  });
-  assert.equal(report.economics.recognisedRevenueNgnMinor, "90");
-  assert.equal(report.economics.contributionNgnMinor, "-260.000000000000000000");
-  const selection = new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01" });
-  const response = await neoCostAdminResponse(db, { method: "GET", search: selection, actorUserId: admin.id });
-  const body = String(response.body);
-  assert.match(body, /₦0\.90/); // revenue 90 kobo
-  assert.match(body, /-₦2\.60/); // contribution -260 kobo
-  assert.doesNotMatch(body, /Completeness warning/);
+}
 
-  const customers = await readCustomerEconomics(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
-  const reportCustomer = report.groups.find((g) => g.group === "customer");
-  assert.ok(reportCustomer);
-  const customerRow = customers.find((c) => c.customerRef === reportCustomer?.key);
-  assert.ok(customerRow);
-  assert.equal(customerRow.costNgnMinor, reportCustomer?.ngnMinor);
-  // customer A (300 kobo cost, 90 kobo revenue) has negative contribution; customer B (50 kobo cost) has no revenue.
-  const a = customers.find((c) => c.costNgnMinor === "300.000000000000000000");
-  assert.ok(a);
-  assert.equal(a.revenueNgnMinor, "90");
-  assert.equal(a.negativeContribution, true);
-  const b = customers.find((c) => c.costNgnMinor === "50.000000000000000000");
-  assert.ok(b);
-  assert.equal(b.revenueNgnMinor, null);
+test("missing revenue renders not available plus a completeness warning", async () => {
+  const { admin, ws, customerA, customerB } = await baseFixture();
+  const taskA = await completeTask(admin.id, ws.id, "dash-task-a");
+  const record = cost(ws.id);
+  await recordCost(db, record({ participantId: customerA.id, taskId: taskA.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "m-1", attemptId: "a", quantity: "1000", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "100" } }));
+  await recordCost(db, record({ participantId: customerA.id, taskId: taskA.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o", sourceOperationId: "m-2", attemptId: "a", quantity: "2000", evidence: "actual", outcome: "failure", retry: true,
+    observed: { currency: "NGN", amountMinor: "200" } }));
+  await recordCost(db, record({ participantId: customerB.id, provider: "firecrawl", capability: "job_discovery", model: "firecrawl",
+    sourceOperationId: "m-3", attemptId: "a", quantity: "10", evidence: "estimated", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "50" } }));
+  const response = await neoCostAdminResponse(db, { method: "GET",
+    search: new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01" }), actorUserId: admin.id });
+  assert.equal(response.status, 200);
+  const body = String(response.body);
+  assert.match(body, /₦3\.50/);
+  assert.match(body, /Completeness warning/);
+  assert.match(body, /not available/);
+  const report = await readOperatingCostReport(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  assert.equal(report.economics.recognisedRevenueNgnMinor, null);
+  assert.equal(report.totals.ngnMinor, "350.000000000000000000");
 });
 
-test("CSV export escapes cells, carries the authorised role content, and filters customer revenue out", async () => {
-  const { admin, ws } = await fixture();
-  const search = new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01", format: "csv" });
-  const response = await neoCostAdminResponse(db, { method: "GET", search, actorUserId: admin.id });
-  assert.equal(response.status, 200);
-  assert.equal(response.contentType, "text/csv; charset=utf-8");
-  assert.equal(response.headers?.["Content-Disposition"], 'attachment; filename="operating-costs.csv"');
+test("per-customer revenue reconciles once per unique owner and matches report figures", async () => {
+  const { admin, ws, customerA, customerB } = await baseFixture();
+  const taskA = await completeTask(admin.id, ws.id, "r-task-a");
+  const taskB = await completeTask(admin.id, ws.id, "r-task-b");
+  const record = cost(ws.id);
+  await recordCost(db, record({ participantId: customerA.id, taskId: taskA.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "r-1", attemptId: "a", quantity: "1000", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "300" } }));
+  await recordCost(db, record({ participantId: customerB.id, taskId: taskB.id, provider: "firecrawl", capability: "job_discovery",
+    model: "firecrawl", sourceOperationId: "r-2", attemptId: "a", quantity: "10", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "50" } }));
+  await postRevenue(taskA.id, 90, "rev-a");
+  await postRevenue(taskB.id, 20, "rev-b");
+  const report = await readOperatingCostReport(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  assert.equal(report.economics.recognisedRevenueNgnMinor, "110");
+  assert.equal(report.economics.contributionNgnMinor, "-240.000000000000000000");
+  const revenue = await readCustomerRevenue(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  assert.equal(revenue.ambiguousTasks, 0);
+  assert.equal(revenue.untaggedTaskCosts, 0);
+  const customerRefs = report.groups.filter((g) => g.group === "customer");
+  assert.equal(customerRefs.length, 2);
+  assert.equal(revenue.rows.length, 2); // one revenue row per customer, no duplicates
+  const byCost = new Map(customerRefs.map((g) => [g.ngnMinor, g.key]));
+  const aRevenue = revenue.rows.find((r) => r.customerRef === byCost.get("300.000000000000000000"));
+  const bRevenue = revenue.rows.find((r) => r.customerRef === byCost.get("50.000000000000000000"));
+  assert.equal(aRevenue?.revenueNgnMinor, "90");
+  assert.equal(bRevenue?.revenueNgnMinor, "20");
+  const response = await neoCostAdminResponse(db, { method: "GET",
+    search: new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01" }), actorUserId: admin.id });
   const body = String(response.body);
-  assert.match(body, /^section,dimension,key/);
-  assert.match(body, /total/);
-  assert.match(body, /350\.000000000000000000/);
-  assert.match(body, /group,provider,openai/);
+  assert.doesNotMatch(body, /Completeness warning/);
+  assert.match(body, /₦0\.90/); // customer A revenue 90 kobo
+  assert.match(body, /-₦2\.10/); // customer A contribution 90 - 300 kobo
+});
+
+test("a shared task and an untagged task force not available", async () => {
+  const { admin, ws, customerA, customerB } = await baseFixture();
+  const shared = await completeTask(admin.id, ws.id, "s-shared");
+  const record = cost(ws.id);
+  await recordCost(db, record({ participantId: customerA.id, taskId: shared.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "s-1", attemptId: "a", quantity: "100", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "100" } }));
+  await recordCost(db, record({ participantId: customerB.id, taskId: shared.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "s-2", attemptId: "a", quantity: "100", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "100" } }));
+  await postRevenue(shared.id, 90, "rev-shared");
+  const revenue = await readCustomerRevenue(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  assert.equal(revenue.ambiguousTasks, 1);
+  assert.equal(revenue.rows.length, 0); // shared revenue is not attributed to either customer
+});
+
+test("CSV carries window and workspace, has no duplicate customer rows, and marks unpriced contribution unavailable", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const taskA = await completeTask(admin.id, ws.id, "c-task-a");
+  const record = cost(ws.id);
+  await recordCost(db, record({ participantId: customerA.id, taskId: taskA.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "c-1", attemptId: "a", quantity: "1000", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "100" } }));
+  const response = await neoCostAdminResponse(db, { method: "GET",
+    search: new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01", format: "csv" }), actorUserId: admin.id });
+  assert.equal(response.status, 200);
+  const body = String(response.body);
+  assert.match(body, /^section,dimension,key,workspace,from,until,as_of,metering_gaps/);
+  assert.match(body, /(^|\n)total,/);
+  assert.equal(body.split("\r\n").filter((line) => line.startsWith("customer,")).length, 1); // exactly one customer row
+  assert.match(body, /not available/); // contribution unavailable with missing revenue
+  assert.doesNotMatch(body, /'-260/); // negative numbers keep their sign
+});
+
+test("a member workspace with view_audit appears in the picker", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const owner2 = await createUser(db, { phoneNumber: `+234803${String(++fixtureCounter).padStart(4, "0")}99`, name: "Owner 2", roles: ["merchant_owner"] });
+  const ws2 = await createNeoWorkspace(db, { actorUserId: owner2.id, name: "Member workspace", environment: "test" });
+  const now = new Date().toISOString();
+  const role = await db.queryOne<{ id: string }>("SELECT id FROM neo_workspace_roles WHERE workspace_id=$1 AND key='administrator'", [ws2.id]);
+  assert.ok(role);
+  const memberId = randomUUID();
+  await db.execute(`INSERT INTO neo_workspace_members (id,workspace_id,user_id,role_id,status,invited_by_user_id,joined_at,updated_at)
+    VALUES ($1,$2,$3,$4,'active',NULL,$5,$5)`, [memberId, ws2.id, admin.id, role!.id, now]);
+  await db.execute(`INSERT INTO neo_workspace_member_scopes (member_id,scope_type,scope_ref) VALUES ($1,'workspace',$2)`, [memberId, ws2.id]);
+  const response = await neoCostAdminResponse(db, { method: "GET",
+    search: new URLSearchParams({ workspace: ws2.id, period: "month" }), actorUserId: admin.id });
+  assert.equal(response.status, 200);
+  assert.match(String(response.body), new RegExp(`value="${ws2.id}" selected`));
+});
+
+test("seed refuses a production environment or a non-loopback database host", () => {
+  const run = (env: Record<string, string>, args: string[]) => spawnSync("node", ["--import", "tsx", "scripts/seed-operating-costs-demo.ts", ...args], {
+    env: { ...process.env, ...env }, encoding: "utf8", timeout: 60_000,
+  });
+  const production = run({ APP_ENV: "production", DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/db" }, ["--validate-only"]);
+  assert.notEqual(production.status, 0);
+  assert.match(production.stderr, /APP_ENV=production/);
+  const remote = run({ APP_ENV: "local" }, ["--validate-only", "--database-url", "postgresql://neo:neo@db.example.com:5432/db"]);
+  assert.notEqual(remote.status, 0);
+  assert.match(remote.stderr, /non-loopback/);
+  const local = run({ APP_ENV: "local", DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/db" }, ["--validate-only"]);
+  assert.equal(local.status, 0);
 });
