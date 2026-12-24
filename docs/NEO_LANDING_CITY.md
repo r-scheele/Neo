@@ -4,16 +4,37 @@
 
 ## Design direction
 
-The page is deliberately minimal: white, one accent, one typeface, one main action, no pictures.
+Quality here means: *reads like a text from a capable friend, understood at arm's length on a cheap phone in Lagos sunlight, with one thumb and no explaining.*
+
+The page is deliberately minimal: white, one accent, one main action, no pictures.
 
 - **The words are the picture.** The headline is the only large thing in the opening.
+- **One idea.** "on WhatsApp." sits in the visitor's pale green message bubble, the same bubble used in the conversations. Use it once per page; do not add other highlights.
 - **Two lines.** From 64em everything hangs from the left edge and the middle of the page: titles on the left, what to do about them on the right.
-- **White everywhere.** No section has its own background colour. Space separates sections; only the questions have rules.
-- **One accent.** Green (`--palm`, `#17633f`) marks WhatsApp actions and "On WhatsApp" status. Everything else is ink, grey or white. The pale green message bubble is the visitor's side of a chat.
-- **One typeface.** Familjen Grotesk (SIL Open Font License, `platform/neo-api/assets/fonts/familjen-grotesk/`), subset to Latin with the naira sign, 400–700. Large headings are light (410) with tightened tracking; actions use 590.
+- **Space separates, lines do not.** No section background, side stripe or divider. Lines are kept for form fields, choices and product cards, the selected business tab, underlined links and the rows of a list of figures.
+- **Green means WhatsApp.** The green action colour appears only on things that open WhatsApp. Every other control is ink. Status labels are grey words.
+- **Two typefaces.** Ojuju (display), drawn by the Nigerian type designer Chisaokwu Joboson, gives the page a voice from here; its heavy horizontals only work large, so nothing below 1.5rem uses it. Source Sans 3 (body) stays clear at small sizes and is already used by the Homes and Commerce pages. Both are SIL Open Font License and self-hosted in `platform/neo-api/assets/fonts/`; `SourceSans3-Naira.woff2` adds only ₦ and is named "Neo Naira" inside, because the licence reserves the name "Source". Weights are 400 and 700. An Arial fallback is narrowed to the same width so text hardly moves when the fonts arrive.
+- **Left out on purpose.** Dots between words, small labels above headings, gradients, glow, decorative numbers. `landing/tests/content.test.mjs` checks the ones that can be read from the source.
 - **Details wait until they are needed.** Example requests and the privacy note appear when the request box has focus; the examples give way to the answer. Sample conversations open from "Try it" instead of being printed on the page.
 - **Very few words.** The opening has 20 words outside the menu on a 1440×900 first screen and the whole page about 125. Of 131 large tech homepages measured the same way on 22 December 2026, the typical first screen had about 35 words and the typical page about 470; nine in ten had more than about 150. A section is a title of two or three words and one short line. Cut a sentence before adding one, but keep the word that makes it true ("Neo order", "sample", "in beta").
 - **Plain English.** Sample conversations are labelled as samples. `landing/tests/content.test.mjs` rejects emoji, exclamation marks and stock marketing phrases.
+
+### Colours
+
+Contrast is calculated against the background each colour is used on. The minimum is 4.5:1 for text and 3:1 for control edges and focus rings.
+
+| Token | Value | Job | Contrast |
+| --- | --- | --- | --- |
+| `--bg` | `#ffffff` | Page and cards | – |
+| `--surface` | `#edf3f3` | Conversation background, examples | – |
+| `--text` | `#13201d` | Text, focus ring, buttons that stay on the page | 16.77 on white, 14.95 on surface, 13.53 on bubble |
+| `--text-muted` | `#4b5a57` | Secondary text | 7.24 on white, 6.46 on surface |
+| `--accent` | `#17633f` | Opens WhatsApp | 7.26 with white |
+| `--accent-hover` | `#104a2f` | The same, hovered | 10.28 with white |
+| `--action-hover` | `#32423e` | Ink button, hovered | 10.58 with white |
+| `--bubble` | `#cdefd9` | The visitor's message and the headline highlight | 13.53 under text |
+| `--field` | `#6f7e7b` | Edge of fields and choices | 4.25 on white, 3.78 on surface |
+| `--line` | `#d3dddb` | Rows in a list of figures, edge of product cards that cannot be pressed | Decorative |
 
 Order: the opening with the request box, one row for each thing that works today, the business section with tabs for eight kinds of work (one question and its figures each), questions and the final WhatsApp action. The conversation is a modal `<dialog>`: a card on the right from 48em wide and taller than 32em, a sheet from the bottom on smaller screens, and the whole screen on narrow viewports up to 32em tall (such as phones held sideways). When text is enlarged in a short window, the dialog itself scrolls so the composer and WhatsApp action stay reachable.
 
@@ -22,16 +43,17 @@ Order: the opening with the request box, one row for each thing that works today
 | Piece | File | Notes |
 | --- | --- | --- |
 | Markup, design system, copy, SEO | `landing/landing-parent.html` | Inline CSS. Placeholders are filled by `parentLandingPage()` in `platform/neo-api/src/entry/web.ts`. |
+| Page not found | `landing/landing-404.html` | Sent with status 404 for unknown pages on the parent hostname. Inline CSS with the same values. |
 | Shared contract | `landing/city/config.js` | Capabilities, availability status, menu, examples, entry messages, analytics event names, `whatsappHref()`. |
 | Intent router | `landing/city/intent.js` | Deterministic. Normalises Nigerian English and Pidgin, scores weighted signals, returns `match`, `ambiguous`, `greeting`, `unsupported` or `none`, and extracts display-only slots (area, budget, counts). No network call and no model. |
 | Scenarios | `landing/city/scenarios.js` | One state machine per capability. Each step holds Neo's messages (a fixed message-type registry) and the visitor's choices. `validateScenarios()` checks completeness. |
 | Conversation | `landing/city/chat.js` | Opens and closes the dialog and renders the registry with `textContent` only; no HTML from data. |
 | Page controller | `landing/city/main.js` | Store wiring, intent flow, business tabs, WhatsApp links, analytics. |
 | Business section | `landing/city/business.js` | Eight kinds of work with a sample question and its figures each. |
-| Sharing image | `landing/city/og-neo-city.jpg` | 1200×630: the Neo mark and the headline on white, in the page typeface. |
+| Sharing image | `landing/city/og-neo-city.jpg` | 1200×630: the Neo mark and the headline on white, with the bubble. |
 | Rive status avatar | `landing/city/rive/`, `landing/city/rive-status.js`, `landing/city/vendor/rive/` | See the Rive section below. |
 
-The backend serves allowlisted asset types (`.js`, `.wasm`, `.riv`, `.jpg`, `.png`, `.webp`, `.avif`) under `landing/city/` at `/assets/landing/city/…` from a map built at start-up (`rive/src`, dotfiles and non-allowlisted files such as `README.md` are skipped). Unknown paths fall through to the normal 404. At start-up the backend also computes a short content hash over the page's JavaScript modules (excluding `vendor/`), appends `?v=<hash>` to the `main.js` script/preload URLs and their relative `./*.js` imports, and serves matching versioned module requests with immutable caching so returning visitors do not mix old and new scripts across deploys.
+The backend serves allowlisted asset types (`.js`, `.wasm`, `.riv`, `.jpg`, `.png`, `.webp`, `.avif`) under `landing/city/` at `/assets/landing/city/…` from a map built at start-up (`rive/src`, dotfiles and non-allowlisted files such as `README.md` are skipped). An unknown asset path answers a plain-text 404. At start-up the backend also computes a short content hash over the page's JavaScript modules (excluding `vendor/`), appends `?v=<hash>` to the `main.js` script/preload URLs and their relative `./*.js` imports, and serves matching versioned module requests with immutable caching so returning visitors do not mix old and new scripts across deploys.
 
 ## The intent flow
 
@@ -68,6 +90,10 @@ Every capability carries one status from `STATUS` in `config.js`, shown beside e
 
 Names, prices and figures in the conversations are sample data in a dialog labelled "Sample data. Nothing is sent or charged." Change a status only when the product state changes, in `config.js`; all JavaScript-rendered badges and menus follow automatically, and `landing/tests/content.test.mjs` also checks the static no-JS `[data-status-for]` fallback spans and visible/structured FAQ answers in `landing/landing-parent.html` against drift.
 
+## Hover and press
+
+Hover styles apply only where a pointer can hover. Every link, button and question fades to 60% while pressed, from one rule. Do not shrink or move controls on press: the edge moves away from the finger and the tap is lost.
+
 ## Keyboard and screen readers
 
 Opening the conversation moves focus to its heading. Because it is a modal `<dialog>`, the browser keeps focus inside it, puts the page behind out of reach and closes it on Escape or the Android back gesture; pressing the dimmed page closes it too. Focus then returns to the control that opened it. Within a conversation, unchanged messages stay in place when new ones arrive, even when older messages drop out of the log. With reduced motion nothing slides or fades. Without JavaScript the request box and "Try it" buttons are hidden, and the text and WhatsApp links still work.
@@ -99,11 +125,11 @@ Set `NEO_WHATSAPP_PHONE_NUMBER` locally to a test number to see the WhatsApp lin
 
 ## Measured performance
 
-Measured on 22 December 2026 with Playwright Chromium against a local server, median of three runs, on an Apple M4.
+Measured on 24 December 2026 with Playwright Chromium against a local server, median of three runs, on an Apple M4.
 
 | Profile | LCP | CLS | Slowest interaction |
 | --- | --- | --- | --- |
-| Desktop 1440×900 | 60 ms (headline) | 0 | 64 ms |
-| Mobile 390×844 DPR 3, CPU ×4 slowdown, 1.6 Mbps with 150 ms latency | 560 ms (headline) | 0 | 80 ms |
+| Desktop 1440×900 | 20 ms (headline) | 0 | not remeasured |
+| Mobile 390×844 DPR 3, CPU ×4 slowdown, 1.6 Mbps with 150 ms latency | 432 ms (headline) | 0.003 | not remeasured |
 
-Not measured on a physical phone. Transfer sizes (gzip): HTML 8 KB, page modules 27 KB, font 20 KB, Rive runtime 490 KB only when enabled.
+Not measured on a physical phone. Transfer sizes (gzip): HTML 9 KB, page modules 27 KB, fonts 71 KB (Ojuju 41, Source Sans 3 29, ₦ 1.5), Rive runtime 490 KB only when enabled.

@@ -7,7 +7,7 @@ import { CAPABILITIES, EVENTS, EXAMPLES, MENU, STATUS, onWhatsApp, whatsappEntry
 import { MAX_INPUT, normalise, routeIntent } from "./intent.js";
 import { SCENARIOS, fill, startStep } from "./scenarios.js";
 
-const UNAVAILABLE_CHAT = "WhatsApp chat isn't open in this environment.";
+const UNAVAILABLE_CHAT = "WhatsApp chat isn’t open in this environment.";
 const MAX_LOG = 120;
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -72,7 +72,7 @@ export const RENDERERS = {
   products: (message, ctx) => el("div", { class: "msg-products", role: "list" }, (message.items ?? []).map((item, index) => {
     const choice = ctx.choices?.[index];
     const body = [
-      el("span", { class: "product-art", style: `--tone:${item.tone ?? "#eee"}` }, icon(ctx.capability === "events" ? "ticket" : "shoe", "product-icon")),
+      el("span", { class: "product-art" }, icon(ctx.capability === "events" ? "ticket" : "shoe", "product-icon")),
       el("strong", { text: item.name }),
       el("span", { class: "product-shop", text: item.shop }),
       el("span", { class: "product-price", text: naira(item.price) }),
@@ -85,7 +85,7 @@ export const RENDERERS = {
   listings: (message, ctx) => el("div", { class: "msg-products msg-listings", role: "list" }, (message.items ?? []).map((item, index) => {
     const choice = ctx.choices?.[index];
     const body = [
-      el("span", { class: "product-art listing-art", style: `--tone:${item.tone ?? "#eee"}` }, icon("home", "product-icon")),
+      el("span", { class: "product-art listing-art" }, icon("home", "product-icon")),
       el("strong", { text: ctx.fill(item.title) }),
       el("span", { class: "product-shop", text: ctx.fill(item.area) }),
       el("span", { class: "product-price", text: item.price }),
@@ -275,7 +275,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       writeThread("menu", {
         log: [
           { _id: ++nextEntryId, from: "user", text: "Hi" },
-          { _id: ++nextEntryId, from: "neo", message: { type: "text", text: "Hi, I'm Neo. What do you need today?" } },
+          { _id: ++nextEntryId, from: "neo", message: { type: "text", text: "Hi, I’m Neo. What do you need today?" } },
           { _id: ++nextEntryId, from: "neo", message: { type: "menu" } },
         ],
       });
@@ -318,15 +318,15 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     push(target, { from: "user", text });
     store.set({ active: target });
     if (result.kind === "match") {
-      say(target, "We're on that already. Pick an option below.");
+      say(target, "That’s already open. Pick an option below.");
     } else if (result.kind === "ambiguous") {
       say(target, result.prompt ?? "Which of these did you mean?", result.options.map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else if (result.kind === "greeting") {
       say(target, "Hi. What do you need?", MENU.filter((item) => CAPABILITIES[item.id]).slice(0, 3).map((item) => ({ label: item.label, capability: item.id })));
     } else if (result.kind === "unsupported") {
-      say(target, `This preview doesn't cover ${result.topic}. Here's what I can show you instead.`, ["shop", "homes", "payments"].map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
+      say(target, `This preview doesn’t cover ${result.topic}. Here’s what I can show you instead.`, ["shop", "homes", "payments"].map((option) => ({ label: CAPABILITIES[option].title, capability: option })));
     } else {
-      say(target, "I can't do that here. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
+      say(target, "I can’t do that here. Try one of these:", EXAMPLES.slice(0, 3).map((example) => ({ label: example, example })));
     }
   }
 
@@ -368,7 +368,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
       const position = Math.max(1, steps.indexOf(item.stepId) + 1);
       return el("li", {}, el("button", { type: "button", class: "row-button", onclick: () => open(id, { source: "activities" }) },
         el("strong", { text: ctxFor(id).fill(SCENARIOS[id].title) }),
-        el("span", { text: item.done ? "Completed" : `In progress · step ${position} of ${steps.length}` })));
+        el("span", { text: item.done ? "Completed" : `In progress, step ${position} of ${steps.length}` })));
     }));
     return [bubble("neo", el("div", { class: "msg-card msg-list" }, intro, list))];
   }
@@ -382,12 +382,12 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     const live = onWhatsApp(id);
     const href = whatsappHref(whatsappNumber, whatsappEntry(id));
     return el("div", { class: "msg-card msg-done" },
-      el("p", { class: "card-title" }, "That's how it works", statusBadge(id)),
-      el("p", { class: "fine", text: live ? STATUS[capability.status].note : `${STATUS[capability.status].note} You can still message Neo to see what's ready today.` }),
+      el("p", { class: "card-title" }, "That’s how it works", statusBadge(id)),
+      el("p", { class: "fine", text: live ? STATUS[capability.status].note : `${STATUS[capability.status].note} You can still message Neo to see what’s ready today.` }),
       href
         ? el("a", { class: "button button-wa", href, target: "_blank", rel: "noopener", "data-wa": id, onclick: () => track(EVENTS.whatsapp, { capability: id, placement: "chat_done" }) }, live ? "Do this on WhatsApp" : "Message Neo on WhatsApp")
         : el("p", { class: "fine", text: UNAVAILABLE_CHAT }),
-      el("button", { type: "button", class: "ghost-button", onclick: openMenu }, "Try something else"));
+      el("button", { type: "button", class: "text-button", onclick: openMenu }, "Try something else"));
   }
 
   function render() {
@@ -397,7 +397,7 @@ export function createConversation({ store, root, whatsappNumber, track = () => 
     else if (!state.panelOpen && root.open) root.close();
     const id = state.active;
     const capability = id && Object.hasOwn(CAPABILITIES, id) ? CAPABILITIES[id] : undefined;
-    title.textContent = capability ? capability.title : id === "activities" ? "Things you've started" : "Neo";
+    title.textContent = capability ? capability.title : id === "activities" ? "Things you’ve started" : "Neo";
     badge.replaceChildren(capability ? statusBadge(id) : el("span", { class: "badge", text: "Preview" }));
     const live = Boolean(capability && onWhatsApp(id));
     const ctaKey = `${id}:${live}`;

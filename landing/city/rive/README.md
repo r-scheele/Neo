@@ -41,7 +41,7 @@ transition is instant and goes to a still pose: the same timeline at `speed="0"`
 | error | node and ring turn red, one shake; plays once and holds | `#b3261e` |
 
 The blue (`#126b8e`) and green above come from an earlier design of the page. Recolour them to
-the page's ink (`--ink`) and green (`--palm`) before publishing. Before this file is published (issue #201), the idle and waiting loops
+the page's ink (`--text`) and green (`--accent`) before publishing. Before this file is published (issue #201), the idle and waiting loops
 should become still poses: the page avoids motion that repeats without a reason, and the
 indicator only needs to move while Neo is doing something.
 

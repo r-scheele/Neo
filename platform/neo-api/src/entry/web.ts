@@ -283,6 +283,7 @@ const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
 const PROGRAMME_PAGE_EXPORTS: readonly NeoProgrammePageExport[] = [abujaFootballRosterExport];
 const CSRF_FIELD_NAME = "csrfToken";
 const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-parent.html", import.meta.url), "utf8");
+const NEO_NOT_FOUND_PAGE = readFileSync(new URL("../../../../landing/landing-404.html", import.meta.url), "utf8");
 const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing.html", import.meta.url), "utf8");
 const NEO_HOMES_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-homes.html", import.meta.url), "utf8");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../../assets/seed/catalogue/", import.meta.url)));
@@ -302,10 +303,11 @@ const LANDING_CITY_RIVE_READY = LANDING_CITY_ASSETS.has("/assets/landing/city/ri
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", { body: readFileSync(new URL("../../assets/fonts/familjen-grotesk/FamiljenGrotesk.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/fonts/ojuju/Ojuju.woff2", { body: readFileSync(new URL("../../assets/fonts/ojuju/Ojuju.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/newsreader/Newsreader-Italic.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader-Italic.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],
+  ["/assets/fonts/source-sans-3/SourceSans3-Naira.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3-Naira.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/web/neo-scroll-motion.js", { body: readFileSync(new URL("../../assets/web/neo-scroll-motion.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -699,6 +701,9 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] !== "stores") {
+    if (method === "GET" && neoBrandForHostname(requestHostname, brandHosts) === "neo") {
+      return { status: 404, contentType: "text/html; charset=utf-8", body: NEO_NOT_FOUND_PAGE };
+    }
     return undefined;
   }
 
@@ -5858,7 +5863,7 @@ function parentLandingPage(env: RuntimeEnv): string {
     .replaceAll("__NEO_PARENT_ORIGIN__", new URL(neoParentSiteUrl(env)).origin)
     .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
     .replaceAll("__NEO_CHAT_HREF__", escapeHtml(chatHref))
-    .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="fine chat-note">WhatsApp chat with Neo isn\'t open in this environment yet. The previews on this page still work.</p>')
+    .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="fine chat-note">WhatsApp chat with Neo isn’t open in this environment yet. The previews on this page still work.</p>')
     .replace("__NEO_CONFIG_JSON__", configJson)
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env))
     .replaceAll("/assets/landing/city/main.js", `/assets/landing/city/main.js?v=${LANDING_CITY_ASSET_VERSION}`);
