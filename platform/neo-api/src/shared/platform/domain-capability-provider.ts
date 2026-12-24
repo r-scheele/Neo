@@ -32,6 +32,14 @@ export type CapabilityScope = {
   purpose: string;
   revision: string;
   idempotencyKey: string;
+  registryPin?: RegistryPin;
+};
+
+/** Full typed registry pin bound to a managed approval and its outbox command. */
+export type RegistryPin = {
+  revisionId: string;
+  operationKey: string;
+  revocationFence: number;
 };
 
 export type CapabilityRequest = CapabilityScope & { input: unknown; quote?: CapabilityQuote };
@@ -67,6 +75,8 @@ export type ProviderCapabilityBinding<TInput> = Readonly<{
   providerState: ProviderState;
   owner: "homes" | "workspace" | "commerce" | "personal";
   dispatchTimeoutMs: number;
+  /** Static binding-lookup pin (revision + operation). The fence is bound per approval and command. */
+  registryPin?: { revisionId: string; operationKey: string };
   invoke(intent: Readonly<CapabilityIntent<TInput>>, control: ProviderCallControl): Promise<ProviderCapabilityReply>;
 }>;
 
@@ -100,7 +110,7 @@ export class UnsupportedCapabilityOwnerError extends CapabilityValidationError {
 }
 type CapabilityCommand = OutboxCommand<unknown, string>;
 type VerifyReceipt<T> = (
-  intent: Readonly<CapabilityIntent<T>>, reference: string,
+  intent: Readonly<CapabilityIntent<T>>, reference: string, attempt: string,
 ) => Promise<(Receipt & { outcome: ReceiptOutcome }) | undefined>;
 
 export function providerCapabilityCommandReference(command: CapabilityCommand): CapabilityBindingKey {
@@ -158,13 +168,18 @@ export function bindProviderCapability<TInput, TOutput>(
 ) {
   const contract = defineProviderCapability(definition);
   const reference = Object.freeze({ id: contract.id, version: contract.version });
-  const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs } = adapter;
+  const { targetId, adapterVersion, connectionGeneration, providerState, invoke, owner, dispatchTimeoutMs, registryPin } = adapter;
   const [domain, tool] = contract.id.split(".");
   const registeredOwner = supportedOwners.get(contract.ownerDomain);
   if (!registeredOwner || contract.ownerDomain !== domain || registeredOwner !== owner) {
     throw new UnsupportedCapabilityOwnerError(owner);
   }
-  const bindingKey = Object.freeze({ ...reference, targetId, adapterVersion, connectionGeneration });
+  if (registryPin !== undefined) {
+    capabilityReference(registryPin.revisionId);
+    capabilityReference(registryPin.operationKey);
+  }
+  const bindingKey = Object.freeze({ ...reference, targetId, adapterVersion, connectionGeneration,
+    ...(registryPin ? { registryRevisionId: registryPin.revisionId, registryOperationKey: registryPin.operationKey } : {}) });
   capabilityReference(targetId);
   if (adapter.contract.id !== reference.id || adapter.contract.version !== reference.version
       || !isVersionedContractId(adapterVersion) || !Number.isSafeInteger(connectionGeneration) || connectionGeneration < 1
@@ -202,6 +217,19 @@ export function bindProviderCapability<TInput, TOutput>(
   function makeIntent(request: CapabilityRequest, approvalExpiresAt: string | null = null): CapabilityIntent<TInput> {
     if (providerState === "disabled") throw new CapabilityValidationError("unsupported");
     if (Object.hasOwn(request, "quote") && request.quote === undefined) throw new CapabilityValidationError();
+    const pin = request.registryPin;
+    if (registryPin !== undefined) {
+      if (!pin || pin.revisionId !== registryPin.revisionId || pin.operationKey !== registryPin.operationKey) {
+        throw new CapabilityValidationError("unsupported");
+      }
+    } else if (pin !== undefined) {
+      throw new CapabilityValidationError("unsupported");
+    }
+    if (pin !== undefined) {
+      capabilityReference(pin.revisionId);
+      capabilityReference(pin.operationKey);
+      if (!Number.isSafeInteger(pin.revocationFence) || pin.revocationFence < 0) throw new CapabilityValidationError();
+    }
     const intent: CapabilityIntent<TInput> = {
       tenantId: capabilityReference(request.tenantId), actorId: capabilityReference(request.actorId),
       subjectId: capabilityReference(request.subjectId), sessionId: capabilityReference(request.sessionId),
@@ -212,6 +240,7 @@ export function bindProviderCapability<TInput, TOutput>(
       quote: request.quote === undefined ? null : decodeCapabilityQuote(capabilityJson(request.quote)),
       approvalExpiresAt: approvalExpiresAt === null ? null : capabilityInstant(approvalExpiresAt),
       privacyOwner: owner === "homes" ? "homes" : "workspace", dispatchTimeoutMs,
+      ...(pin ? { registryPin: { revisionId: pin.revisionId, operationKey: pin.operationKey, revocationFence: pin.revocationFence } } : {}),
     };
     if ((contract.effect === "financial" && intent.quote?.total.status !== "known")
         || (intent.quote && !matchesQuote(intent.quote, intent))) throw new CapabilityValidationError();
@@ -404,6 +433,10 @@ export function bindProviderCapability<TInput, TOutput>(
           tenantId: intent.tenantId, provider: targetId, aggregateType: NEO_PROVIDER_CAPABILITY,
           aggregateId: intent.subjectId, actionId: claimed.id, idempotencyKey: scopedKey(intent),
           payload: { capabilityId: contract.id, adapterVersion, connectionGeneration }, orderingSequence: 0, now: time,
+          ...(intent.registryPin ? {
+            registryRevisionId: intent.registryPin.revisionId, registryOperationKey: intent.registryPin.operationKey,
+            registryRevocationFence: intent.registryPin.revocationFence,
+          } : {}),
         });
         // A collision within the approved scope rolls back the approval claim.
         if (duplicate) throw new CapabilityValidationError();
@@ -532,6 +565,55 @@ export function bindProviderCapability<TInput, TOutput>(
     }
   }
 
+  /**
+   * Managed reminder dispatch: commit the marker, then start through the caller-owned final guard, then settle the
+   * exact reference with verified evidence for the original claim. Only pinned bindings may use it; a refused start
+   * leaves the marker for recovery with zero starts and no resend.
+   */
+  async function dispatchManaged(
+    command: CapabilityCommand,
+    start: (intent: CapabilityIntent<TInput>, deadline: string, originalAttempt: string) => Promise<{ attemptId: string } | undefined>,
+  ): Promise<{ providerReference: string; response: unknown; evidence: DurableOutboxEvidence }> {
+    if (!registryPin) throw new CapabilityValidationError("unsupported");
+    const startedAt = now();
+    const deadline = new Date(Date.parse(startedAt) + dispatchTimeoutMs).toISOString();
+    let intent: CapabilityIntent<TInput> | undefined;
+    let leaseExpiresAt: string | undefined;
+    const marked = await markDurableOutboxDispatchStarted(db, command, now(), deadline, {
+      clock: now,
+      lockScope: async () => undefined,
+      prepare: async (tx, current) => {
+        const saved = await loadAttempt(tx, current);
+        const decision = await checkPolicy(tx, saved.payload);
+        if (decision !== "allowed") {
+          throw new DurableOutboxPreDispatchError(decision, decision === "rate_limited" || decision === "retryable_pre_dispatch");
+        }
+        const time = now();
+        if (time >= saved.expiresAt || !current.leaseExpiresAt || time >= current.leaseExpiresAt || time >= deadline) {
+          throw new CapabilityValidationError("stale");
+        }
+        checkQuote(saved.payload, time);
+        intent = saved.payload;
+        leaseExpiresAt = current.leaseExpiresAt;
+      },
+    });
+    if (!marked || !intent || !leaseExpiresAt) throw new CapabilityValidationError("stale");
+    const pin = intent.registryPin;
+    if (!pin || pin.operationKey !== registryPin.operationKey) throw new CapabilityValidationError("unsupported");
+    const originalAttempt = command.leaseOwner;
+    if (!originalAttempt) throw new CapabilityValidationError("stale");
+    const started = await start(intent, deadline, originalAttempt);
+    if (!started) throw new AmbiguousProviderError("Managed reminder did not start.");
+    const reference = capabilityReference(started.attemptId);
+    const recorded = await recordDurableOutboxDispatchReference(db, command, reference);
+    if (recorded === "refused" || recorded === "conflict") {
+      throw new AmbiguousProviderError("Provider reference requires review.", reference);
+    }
+    const evidence = await verifyEvidence(db, command.id, "succeeded", now, reference, originalAttempt);
+    if (!("verified" in evidence)) throw new AmbiguousProviderError("Provider outcome requires verification.", reference);
+    return { providerReference: reference, response: { status: "confirmed", output: contract.output({ reminderId: reference }) }, evidence };
+  }
+
   const verifyEvidence = createDurableOutboxEvidenceVerifier(async (command, marker, outcome, reference) => {
     const { payload: intent } = await loadAttempt(db, command);
     if (outcome === "not_received") {
@@ -545,7 +627,7 @@ export function bindProviderCapability<TInput, TOutput>(
     }
     if (reference === undefined || (command.providerReference && command.providerReference !== reference)) return undefined;
     capabilityReference(reference);
-    const receipt = await verify?.(structuredClone(intent), reference);
+    const receipt = await verify?.(structuredClone(intent), reference, marker.attempt);
     return receipt?.outcome === outcome && receipt.reference === reference && matchesAttempt(receipt, intent)
       ? { observedAt: receipt.observedAt, providerReference: reference, connectionGeneration }
       : undefined;
@@ -559,7 +641,7 @@ export function bindProviderCapability<TInput, TOutput>(
     return verifyEvidence(db, commandId, "not_received", now);
   }
 
-  return { reference, bindingKey, review, execute, dispatch, verifyReceipt, verifyNotReceived };
+  return { reference, bindingKey, review, execute, dispatch, dispatchManaged, verifyReceipt, verifyNotReceived };
 }
 
 function capabilityOutboxResult<T>(result: ProviderCallResult<T>) {

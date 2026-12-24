@@ -75,6 +75,8 @@ import { createUploadStorageFromEnv, type UploadStorage } from "../shared/upload
 import { webResponseForRequest } from "./web";
 import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
 import { managedOutboxClaimFilter } from "../neo-core/provider-registry";
+import { createManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
+import { authorizeNeoWorkspacePermission } from "../neo-core/membership";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
@@ -167,6 +169,23 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       enabled: input.providerLifecycleFixture.enabled === true && env.NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED === true,
     });
   const providerRegistryRules = lifecycleFixture ? fixtureProviderRegistryRules() : undefined;
+  const managedReminderRuntime = lifecycleFixture ? createManagedReminderRuntime(db, {
+    environment: env.APP_ENV,
+    fixture: lifecycleFixture,
+    authorizeGrant: async (database, scope) => {
+      try {
+        await authorizeNeoWorkspacePermission(database, {
+          actorUserId: scope.actorUserId, workspaceId: scope.workspaceId, permission: "workspace.read",
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    lockAuthority: async (transaction, workspaceId) => {
+      return Boolean(await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [workspaceId]));
+    },
+  }) : undefined;
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);
   const platformTraceTenants = new Set(["neo", HOMES_MOBILE_DEFAULT_TENANT_ID, ...[...whatsappRoutesById.values()].map((route) => route.tenantId)]);
@@ -352,6 +371,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         },
       } : undefined),
       ...(registrationQueue ? [registrationQueue] : []),
+      ...(managedReminderRuntime ? [managedReminderRuntime.workspaceQueue] : []),
     ],
     whatsappProvider,
     paymentProvider,
