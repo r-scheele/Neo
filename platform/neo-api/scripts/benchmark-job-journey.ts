@@ -3,6 +3,7 @@
 // NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_journey node --import tsx scripts/benchmark-job-journey.ts [days] [ledger.jsonl]
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -93,8 +94,8 @@ type Job = { id: string; url: string; day: number };
 type Entry = { correlationId: string; sourceOperationId: string; outcome: string; opportunityId?: string; runId?: string; issuerReceipt?: string };
 type Record_ = (day: number, kind: string, entry: Omit<Entry, "correlationId" | "sourceOperationId">) => void;
 
-/** Ingests each day's synthetic feeds through the queue, matches the participants and reads job pages. */
-async function discover(db: AppDatabase, scale: Scale, customer: string, others: string[], record: Record_) {
+/** Ingests each day's synthetic feeds through the queue, matches the participants, reads job pages and hands over the day's openings. */
+async function discover(db: AppDatabase, scale: Scale, customer: string, others: string[], record: Record_, apply: (jobs: Job[], clock: number) => Promise<void>) {
   const base = Date.now();
   let day = 1;
   let clock = base;
@@ -129,6 +130,11 @@ async function discover(db: AppDatabase, scale: Scale, customer: string, others:
         sourceId: id, scope: "discovery", decision: "granted", evidenceUrl: "https://employer.example/terms",
         reviewAt: new Date(base + (scale.days + 30) * DAY_MS).toISOString(),
       });
+      // Discovery never implies submission. Only the issuer's own board permits applications here.
+      if (kind === "greenhouse") await discovery.decidePermission(operator, {
+        sourceId: id, scope: "submission", decision: "granted", evidenceUrl: "https://employer.example/terms",
+        reviewAt: new Date(base + (scale.days + 30) * DAY_MS).toISOString(),
+      });
       sources.push(id);
     }
     await savePreferences(db, customer, { roles: ["Backend Engineer"], countries: ["NG"], experienceYears: 4 });
@@ -138,7 +144,6 @@ async function discover(db: AppDatabase, scale: Scale, customer: string, others:
       allowedHosts: ["boards.greenhouse.io"], idleTimeoutMs: 5_000, totalTimeoutMs: 5_000, maxResponseBytes: 2_000_000, maxTextChars: 8_000,
       maxLinks: 1, maxFeedEntries: 1, maxJsonLdBlocks: 0, maxJsonLdChars: 0,
     });
-    const selected: Job[][] = [];
     const matched = new Map<string, Record<string, number>>();
     let detailReads = 0;
     let detailBytes = 0;
@@ -164,7 +169,6 @@ async function discover(db: AppDatabase, scale: Scale, customer: string, others:
         .sort((a, b) => a.url.localeCompare(b.url));
       const wanted = scale.confirmedPerDay + scale.failedPerDay;
       assert.ok(today.length >= wanted, `Day ${day} has ${today.length} eligible openings.`);
-      selected.push(today.slice(0, wanted));
       // The discovery slice has no detail step. These reads use its bounded reader on the day's results.
       for (let n = 1; n <= scale.detailsPerDay; n++) {
         const read = await reader.readPage({ url: jobUrl(day * 1_000 + n) });
@@ -173,6 +177,8 @@ async function discover(db: AppDatabase, scale: Scale, customer: string, others:
         detailReads += 1;
         record(day, "detail", { outcome: "read" });
       }
+      // The next day's board drops these openings, and a closed opening cannot be applied to.
+      await apply(today.slice(0, wanted), clock);
     }
     const usage = (await db.queryOne<{ requests: number; bytes: number; parsed: number; rejected: number }>(
       "SELECT sum(requests)::int AS requests, sum(bytes)::int AS bytes, sum(parsed)::int AS parsed, sum(rejected)::int AS rejected FROM neo_opportunity_runs"))!;
@@ -181,7 +187,7 @@ async function discover(db: AppDatabase, scale: Scale, customer: string, others:
     assert.equal(server.requests.length, usage.requests + detailReads);
     for (let d = 1; d <= scale.days; d++) for (let n = 0; n < scale.boardPerDay + scale.feedPerDay; n++) record(d, "search", { outcome: "parsed" });
     return {
-      selected, clock: base + (scale.days - 1) * DAY_MS, searchResults: usage.parsed, detailReads,
+      clock: base + (scale.days - 1) * DAY_MS, searchResults: usage.parsed, detailReads,
       sourceRequests: usage.requests, sourceBodyBytes: usage.bytes, detailBodyBytes: detailBytes, matching: [...matched.values()],
     };
   } finally {
@@ -225,10 +231,6 @@ export async function runJobJourney(scale: Scale) {
     for (let i = 1; i <= 3; i++) others.push((await harness.owner(`+234801008120${i}`)).actor.actorUserId);
     const bytesBefore = await schemaBytes(db);
 
-    const discoveryStarted = performance.now();
-    const found = await discover(db, scale, owner.actor.actorUserId, others, record);
-    const discoverySeconds = (performance.now() - discoveryStarted) / 1_000;
-
     // A stopped or finished run can leave a command behind, so drain the queue between steps.
     const drain = async () => {
       for (let i = 0; (await owner.tick()).outbox; i++) assert.ok(i < 10, "The browser queue did not drain.");
@@ -243,10 +245,10 @@ export async function runJobJourney(scale: Scale) {
     let duplicatesRefused = 0;
     let posts = 0;
 
-    /** One attempt through the service and worker. The task is the matched opening. */
-    const attempt = async (job: Job, failure?: Failure, lostReply = false) => {
+    /** One attempt through the service and worker. The packet names the matched opening; the task is its own. */
+    const attempt = async (job: Job, clock: number, failure?: Failure, lostReply = false) => {
       const draft = owner.packet();
-      draft.scope.taskId = job.id;
+      draft.scope.opportunityId = job.id;
       const { id } = await owner.start(draft);
       runs.push(id);
       if (failure === "uncertain" || failure === "rejected" || failure === "captcha" || failure === "otp" || failure === "wrong_receipt") fixture.mode(id, failure);
@@ -279,7 +281,7 @@ export async function runJobJourney(scale: Scale) {
         receipts.add(issuerReceipt);
         confirmed += 1;
         if (lostReply) recovered += 1;
-        await markOpportunity(db, owner.actor.actorUserId, job.id, "applied", found.clock);
+        await markOpportunity(db, owner.actor.actorUserId, job.id, "applied", clock);
         applied.add(job.id);
       }
       record(job.day, failure ? (expected.handoff ? "handoff" : "failed") : "apply",
@@ -287,13 +289,15 @@ export async function runJobJourney(scale: Scale) {
       return draft;
     };
 
-    const applyStarted = performance.now();
-    for (const [index, jobs] of found.selected.entries()) {
+    let applySeconds = 0;
+    let index = 0;
+    const applyDay = async (jobs: Job[], clock: number) => {
+      const applyStarted = performance.now();
       for (let n = 0; n < scale.confirmedPerDay; n++) {
-        const draft = await attempt(jobs[n]!, undefined, n === 0);
+        const draft = await attempt(jobs[n]!, clock, undefined, n === 0);
         if (n) continue;
-        // The same opening again, as a revised request, once a day.
-        draft.scope.revision += 1;
+        // The same opening again, under another task, once a day.
+        draft.scope.taskId = randomUUID();
         const key = owner.service.packetBinding(owner.actor, draft) as string;
         owner.packets.set(key, draft);
         assert.deepEqual(await owner.service.start(owner.actor, key), { status: "human_handoff", reason: "duplicate_attempt" });
@@ -301,11 +305,15 @@ export async function runJobJourney(scale: Scale) {
         record(jobs[n]!.day, "duplicate", { outcome: "refused", opportunityId: jobs[n]!.id });
       }
       for (let n = 0; n < scale.failedPerDay; n++) {
-        await attempt(jobs[scale.confirmedPerDay + n]!, FAILURES[(index * scale.failedPerDay + n) % FAILURES.length]);
+        await attempt(jobs[scale.confirmedPerDay + n]!, clock, FAILURES[(index * scale.failedPerDay + n) % FAILURES.length]);
       }
-      if ((index + 1) % 5 === 0) console.error(`Applied through day ${index + 1}.`);
-    }
-    const applySeconds = (performance.now() - applyStarted) / 1_000;
+      index += 1;
+      if (index % 5 === 0) console.error(`Applied through day ${index}.`);
+      applySeconds += (performance.now() - applyStarted) / 1_000;
+    };
+    const journeyStarted = performance.now();
+    const found = await discover(db, scale, owner.actor.actorUserId, others, record, applyDay);
+    const discoverySeconds = (performance.now() - journeyStarted) / 1_000 - applySeconds;
 
     const remaining = await matchOpportunities(db, owner.actor.actorUserId, { now: found.clock, limit: 2_000 });
     assert.ok(!remaining.matches.some(({ opportunityId }) => applied.has(opportunityId)), "An applied opening was matched again.");

@@ -91,7 +91,7 @@ async function largeBoards(db: AppDatabase, operator: Operator, serve: (jobs: un
 
 async function largeCatalogue(db: AppDatabase, customers: string[]) {
   await db.execute(`TRUNCATE neo_opportunity_sources, neo_opportunity_source_permissions, neo_opportunity_runs, neo_opportunities,
-    neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_marks`);
+    neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_marks, neo_application_attempts`);
   await db.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, last_verified_at, fresh_until, permitted_until, search, created_at)
     SELECT 'opening-' || n, 'open', jsonb_build_object('title', role, 'employer', 'Synthetic ' || n % 200, 'location', place, 'countries', jsonb_build_array(code), 'workplace', 'on_site',
         'employmentType', 'full_time', 'experienceYears', n % 9, 'publishedAt', to_char(now() - n * interval '1 minute', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), '{}',
@@ -138,7 +138,7 @@ async function main() {
     const rows = [];
     for (const scale of SCALES) {
       await db.execute(`TRUNCATE neo_opportunity_sources, neo_opportunity_source_permissions, neo_opportunity_runs, neo_opportunities,
-        neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_marks`);
+        neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_marks, neo_application_attempts`);
       await db.execute("DELETE FROM outbox_commands WHERE domain = 'neo-opportunity'");
       let clock = Date.now();
       const discovery = createOpportunityDiscovery(db, { now: () => clock });

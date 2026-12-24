@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import test from "node:test";
 
 import { chromium, type Browser } from "@playwright/test";
 
+import { markOpportunity } from "../src/neo-core/opportunity-matching";
 import { claimNextOutboxCommand } from "../src/shared/durable-queue";
 import { applicationHarness } from "./support/neo-application-portal";
 
@@ -412,6 +414,212 @@ test("deterministic application forms through the durable browser worker", {
     assert.equal((await status(id)).status, "blocked");
     await assert.rejects(first.approve(id));
     noPost(id);
+  });
+
+  const { listings } = harness;
+  const refusal = (reason: string) => ({ status: "human_handoff", reason });
+  const packetFor = (opportunityId: string) => {
+    const draft = first.packet();
+    draft.scope.opportunityId = opportunityId;
+    return draft;
+  };
+  const startResult = async (draft: ReturnType<typeof packetFor>) => {
+    const key = first.service.packetBinding(first.actor, draft) as string;
+    assert.equal(typeof key, "string");
+    first.packets.set(key, draft);
+    return await first.service.start(first.actor, key);
+  };
+  const finish = async () => { for (let i = 0; i < 4; i++) await first.tick(); };
+  const approved = async (opportunityId: string) => {
+    const { id } = await first.start(packetFor(opportunityId));
+    await first.tick();
+    await first.approve(id);
+    return id;
+  };
+  const noAttempt = async (id: string) => {
+    noPost(id);
+    assert.equal((await status(id)).status, "blocked");
+    assert.equal(await db.queryOne("SELECT run_id FROM neo_application_attempts WHERE run_id = $1", [id]), undefined);
+  };
+  const granted = async (options?: Parameters<typeof listings.add>[1]) => {
+    const source = await listings.add(1, options);
+    await listings.decide(source.sourceId, "granted");
+    return source;
+  };
+
+  await t.test("an unknown, closed or lapsed opportunity never starts, and a changed one voids the approval", async () => {
+    assert.deepEqual(await startResult(packetFor(randomUUID())), refusal("opportunity_unavailable"));
+    const { id } = await granted();
+    for (const change of ["status = 'closed'", "status = 'suppressed'", "status = 'open', permitted_until = now()"]) {
+      await db.execute(`UPDATE neo_opportunities SET ${change} WHERE id = $1`, [id]);
+      assert.deepEqual(await startResult(packetFor(id)), refusal("opportunity_unavailable"));
+    }
+    const missing = first.packet();
+    delete (missing.scope as { opportunityId?: string }).opportunityId;
+    assert.deepEqual(first.service.packetBinding(first.actor, missing), refusal("missing_confirmed_fact"));
+    const draft = packetFor((await granted()).id);
+    const run = await first.start(draft);
+    await first.tick();
+    draft.scope.opportunityId = (await granted()).id;
+    assert.deepEqual(await first.service.preview(first.actor, run.id, "test-session"), refusal("approval_changed"));
+    assert.equal((await first.tick()).outbox, undefined);
+  });
+
+  await t.test("submission needs its own grant from every source of the opening", async () => {
+    const one = await listings.add(1);
+    assert.deepEqual(await startResult(packetFor(one.id)), refusal("submission_not_permitted"));
+    await listings.decide(one.sourceId, "granted", undefined, "discovery");
+    // The discovery decision re-projects the record, so restore the parts these direct rows leave out.
+    await db.execute("UPDATE neo_opportunities SET status = 'open', permitted_until = now() + interval '30 days' WHERE id = $1", [one.id]);
+    assert.deepEqual(await startResult(packetFor(one.id)), refusal("submission_not_permitted"));
+    await listings.decide(one.sourceId, "granted");
+    const two = await listings.add(1, { ids: [one.id] });
+    assert.deepEqual(await startResult(packetFor(one.id)), refusal("submission_not_permitted"));
+    await listings.decide(two.sourceId, "granted");
+    const id = await approved(one.id);
+    await finish();
+    assert.equal((await status(id)).status, "verified");
+  });
+
+  await t.test("a grant revoked before approval cannot be approved, and one revoked after it cannot be sent", async () => {
+    const before = await granted();
+    const waiting = await first.start(packetFor(before.id));
+    await first.tick();
+    const review = await first.service.preview(first.actor, waiting.id, "test-session");
+    assert.ok("token" in review);
+    await listings.decide(before.sourceId, "denied");
+    assert.deepEqual(await first.service.preview(first.actor, waiting.id, "test-session"), refusal("submission_not_permitted"));
+    assert.deepEqual(await first.service.confirm(first.actor, waiting.id, { sessionId: "test-session", token: review.token, eventId: "late" }),
+      refusal("submission_not_permitted"));
+    assert.equal((await status(waiting.id)).status, "awaiting_confirmation");
+    noPost(waiting.id);
+
+    const after = await granted();
+    const id = await approved(after.id);
+    await listings.decide(after.sourceId, "denied");
+    await finish();
+    assert.equal(first.handoffs.get(id), "submission_not_permitted");
+    await noAttempt(id);
+  });
+
+  await t.test("a revocation after the body is prepared is caught inside the send gate", async () => {
+    const source = await granted();
+    const id = await approved(source.id);
+    let transactions = 0;
+    const racingDb = new Proxy(db, { get(target, property) {
+      if (property === "transaction") return async (work: Parameters<typeof db.transaction>[0]) => {
+        // Reserve the step, authorize the form, then reserve the dispatch.
+        if (++transactions === 3) await listings.decide(source.sourceId, "denied");
+        return await target.transaction(work);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await first.tick(first.makeService(racingDb));
+    await finish();
+    assert.ok(transactions >= 3);
+    assert.equal(first.handoffs.get(id), "submission_not_permitted");
+    await noAttempt(id);
+  });
+
+  await t.test("a grant that expires after approval cannot be sent", async () => {
+    const source = await listings.add(1);
+    await listings.decide(source.sourceId, "granted", new Date(first.now().getTime() + 60_000));
+    const id = await approved(source.id);
+    first.advance(61_000);
+    await finish();
+    assert.equal(first.handoffs.get(id), "submission_not_permitted");
+    await noAttempt(id);
+  });
+
+  await t.test("a second task for the same opening is refused until the first is known to have failed", async () => {
+    const { id: opening } = await granted();
+    const rejected = await approved(opening);
+    fixture.mode(rejected, "rejected");
+    await finish();
+    assert.equal((await status(rejected)).status, "rejected");
+    const uncertain = await approved(opening);
+    fixture.mode(uncertain, "uncertain");
+    await finish();
+    assert.equal((await status(uncertain)).status, "pending_verification");
+    assert.deepEqual(await startResult(packetFor(opening)), refusal("duplicate_attempt"));
+    // Another participant is unaffected.
+    const other = second.packet();
+    other.scope.opportunityId = opening;
+    const { id } = await second.start(other);
+    await second.service.stop(second.actor, id);
+    await second.tick();
+  });
+
+  await t.test("a probable duplicate goes to a person, from either record, and needs every likeness to permit submission", async () => {
+    const original = await granted();
+    const copy = await listings.add(1, { possibleDuplicateOf: original.id });
+    assert.deepEqual(await startResult(packetFor(original.id)), refusal("submission_not_permitted"));
+    await listings.decide(copy.sourceId, "granted");
+    const sibling = await granted({ possibleDuplicateOf: original.id });
+    const id = await approved(copy.id);
+    await finish();
+    assert.equal((await status(id)).status, "verified");
+    for (const record of [original, sibling]) assert.deepEqual(await startResult(packetFor(record.id)), refusal("possible_duplicate"));
+  });
+
+  await t.test("an unflagged record with the same requisition or a merged listing goes to a person", async () => {
+    const original = await granted({ requisition: "synthetic.example:req-1" });
+    const reposted = await listings.add(1, { requisition: "synthetic.example:req-1" });
+    assert.deepEqual(await startResult(packetFor(original.id)), refusal("submission_not_permitted"));
+    await listings.decide(reposted.sourceId, "granted");
+    const id = await approved(original.id);
+    await finish();
+    assert.equal((await status(id)).status, "verified");
+    assert.deepEqual(await startResult(packetFor(reposted.id)), refusal("possible_duplicate"));
+    // The applied listing later belongs to another record, and nothing current points back at the first one.
+    const merged = await granted();
+    await db.execute("DELETE FROM neo_opportunity_listings WHERE opportunity_id = $1", [reposted.id]);
+    await db.execute("UPDATE neo_opportunity_listings SET opportunity_id = $2, requisition_key = NULL WHERE opportunity_id = $1", [original.id, merged.id]);
+    assert.deepEqual(await startResult(packetFor(merged.id)), refusal("possible_duplicate"));
+  });
+
+  await t.test("an opening the participant already marked as applied is refused", async () => {
+    const { id } = await granted();
+    await markOpportunity(db, first.actor.actorUserId, id, "applied");
+    assert.deepEqual(await startResult(packetFor(id)), refusal("duplicate_attempt"));
+  });
+
+  await t.test("concurrent approved tasks send once for one opening and once across probable duplicates", async () => {
+    const same = await granted();
+    const original = await granted();
+    const copy = await granted({ possibleDuplicateOf: original.id });
+    for (const [pair, reason] of [[[same.id, same.id], "duplicate_attempt"], [[original.id, copy.id], "possible_duplicate"]] as const) {
+      const runs = [(await first.start(packetFor(pair[0]))).id, (await first.start(packetFor(pair[1]))).id];
+      for (const _ of runs) await first.tick();
+      for (const id of runs) await first.approve(id);
+      // Hold both workers at the send gate until each has arrived.
+      let arrived = 0;
+      let release = () => {};
+      const both = new Promise<void>((resolve) => { release = resolve; });
+      const gated = () => {
+        let transactions = 0;
+        return first.makeService(new Proxy(db, { get(target, property) {
+          if (property === "transaction") return async (work: Parameters<typeof db.transaction>[0]) => {
+            if (++transactions === 3) {
+              if (++arrived === 2) release();
+              await both;
+            }
+            return await target.transaction(work);
+          };
+          const value = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        } }));
+      };
+      await Promise.all([first.tick(gated()), first.tick(gated())]);
+      assert.equal(arrived, 2);
+      await finish();
+      assert.equal(runs.reduce((total, id) => total + (fixture.posts.get(id)?.length ?? 0), 0), 1);
+      const refused = runs.find((id) => !fixture.posts.has(id))!;
+      assert.equal(first.handoffs.get(refused), reason);
+      await noAttempt(refused);
+      assert.equal((await status(runs.find((id) => id !== refused)!)).status, "verified");
+    }
   });
 
   await t.test("concurrent workspaces send only their own confirmed fields", async () => {

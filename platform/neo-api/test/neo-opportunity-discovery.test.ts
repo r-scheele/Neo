@@ -8,7 +8,7 @@ import {
 } from "../benchmarks/opportunities/fixtures";
 import { createUser } from "../src/commerce/commerce";
 import { identifiesOpening, mapFeedEntry, mapJsonRecord, publicLink, readExperience, readLocations, type SourceKind } from "../src/neo-core/opportunity-contracts";
-import { activePermission, createOpportunityDiscovery } from "../src/neo-core/opportunity-discovery";
+import { activePermission, createOpportunityDiscovery, submissionTarget } from "../src/neo-core/opportunity-discovery";
 import { assessOpportunity, markOpportunity, matchOpportunities, parsePreferences, savePreferences } from "../src/neo-core/opportunity-matching";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { runDurableWorkerOnce } from "../src/shared/durable-queue";
@@ -42,7 +42,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await db.execute(`TRUNCATE neo_opportunity_sources, neo_opportunity_source_permissions, neo_opportunity_runs, neo_opportunities,
-    neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_preferences, neo_opportunity_marks`);
+    neo_opportunity_listings, neo_opportunity_listing_versions, neo_opportunity_preferences, neo_opportunity_marks, neo_application_attempts`);
   await db.execute("DELETE FROM outbox_commands WHERE domain = 'neo-opportunity'");
 });
 
@@ -393,6 +393,19 @@ test("ambiguous duplicates are flagged, never merged, and an application to one 
   await markOpportunity(db, person, flagged.possible_duplicate_of, "applied", clock);
   const found = (await match(person)).matches.find(({ opportunityId }) => opportunityId === flagged.id)!;
   assert.deepEqual([found.verdict, found.reasons.map(({ code }) => code)], ["uncertain", ["already_applied_unknown"]]);
+
+  // An application to either record of the flagged pair depends on both sources.
+  await decide(second, "granted", { scope: "submission" });
+  assert.equal((await submissionTarget(db, flagged.id, clock))?.permitted, false);
+  await decide(first, "granted", { scope: "submission" });
+  const pair = [flagged.id, flagged.possible_duplicate_of].sort();
+  for (const id of pair) {
+    const target = await submissionTarget(db, id, clock);
+    assert.deepEqual([target?.permitted, target?.related.sort()], [true, pair]);
+  }
+  assert.equal((await submissionTarget(db, flagged.id, clock + 31 * 24 * HOUR))?.permitted, undefined);
+  await decide(first, "denied", { scope: "submission" });
+  assert.equal((await submissionTarget(db, flagged.id, clock))?.permitted, false);
 });
 
 test("a post moved to a new requisition leaves the shared record", async () => {
