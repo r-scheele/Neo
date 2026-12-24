@@ -39,3 +39,8 @@ export async function readFixtureAttemptReceipt(
     [input.workspaceId, input.targetId, input.revisionId, input.operationKey, input.originalAttempt, input.revocationFence],
   );
 }
+
+/** Workspace erasure: drop the synthetic fixture usage and receipt data for a workspace. */
+export async function deleteFixtureAttemptsForWorkspace(db: AppDatabase, workspaceId: string): Promise<number> {
+  return Number((await db.execute("DELETE FROM neo_provider_fixture_attempts WHERE workspace_id = $1", [workspaceId])).changes);
+}

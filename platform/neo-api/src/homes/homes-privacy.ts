@@ -532,6 +532,7 @@ async function revokeHomesAccess(
   counts.outboxCommands = await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
+       registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL,
        aggregate_id = 'erased:' || id, trace_id = '[erased]',
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
@@ -602,6 +603,7 @@ async function revokeHomesAccess(
          error_type = CASE WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
            THEN 'ErasedDispatchNeedsReview' ELSE error_type END,
          provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
+         registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL,
          lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
          idempotency_key = 'erased:' || id, updated_at = $1
        WHERE tenant_id = $2 AND domain = 'homes' AND command_type = ANY($4::text[])

@@ -101,7 +101,7 @@ async function fixturePost(path: string, body: Record<string, unknown>, cookie: 
     headers: { ...(cookie ? { cookie } : {}), "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await response.json();
+  const data = await response.json() as Record<string, unknown>;
   return { status: response.status, data };
 }
 
@@ -126,14 +126,14 @@ test("fixture HTTP handlers resolve session and CSRF and run the calendar read p
     summary: "HTTP reminder review", expiresAt: iso(600_000),
   });
   assert.equal(review.status, 200);
-  assert.equal(review.data.result.status, "review");
+  assert.equal((review.data.result as { status: string }).status, "review");
 
   const confirm = await fixturePost("/reminder/confirm", {
     ...scope("http-reminder"), input: { title: "HTTP reminder", dueAt: iso(600_000) },
-    approval: { id: review.data.result.id, token: review.data.result.token, eventId: "http-event" },
+    approval: { id: (review.data.result as { id: string; token: string }).id, token: (review.data.result as { id: string; token: string }).token, eventId: "http-event" },
   });
   assert.equal(confirm.status, 200);
-  assert.equal(confirm.data.result.status, "queued");
+  assert.equal((confirm.data.result as { status: string }).status, "queued");
 });
 
 test("fixture HTTP handlers refuse an invalid CSRF token", async () => {
