@@ -188,7 +188,7 @@ test("deterministic application forms through the durable browser worker", {
 
   await t.test("a revised packet cannot send again after an uncertain attempt; a late trusted receipt reconciles", async () => {
     const draft = first.packet();
-    const { id, key: originalKey } = await first.start(draft);
+    const { id } = await first.start(draft);
     fixture.mode(id, "uncertain");
     await first.tick();
     await first.approve(id);
@@ -203,12 +203,84 @@ test("deterministic application forms through the durable browser worker", {
       { status: "human_handoff", reason: "duplicate_attempt" });
     assert.equal(await first.service.reconcile(first.actor, id), false);
     fixture.mode(id, "success");
+    assert.equal(await first.makeService().reconcile(first.actor, id), false);
+    first.advance(121_000);
     assert.equal(await first.makeService().reconcile(first.actor, id), true);
+    const run = await db.queryOne("SELECT status FROM neo_browser_runs WHERE id = $1", [id]);
+    assert.equal(run?.status, "verified");
+    assert.ok(await db.queryOne("SELECT id FROM neo_workspace_audit_events WHERE subject_id = $1 AND action = 'neo.browser.receipt_reconciled'", [id]));
     assert.equal((await status(id)).status, "verified");
     assert.equal(await first.service.reconcile(first.actor, id), false);
-    assert.equal((await first.service.start(first.actor, originalKey)).status, "verified");
+    assert.equal((await status(id)).status, "verified");
     assert.equal(fixture.receiptReads.get(id), 3);
     assert.equal(fixture.posts.get(id)?.length, 1);
+  });
+
+  await t.test("a stop after the send gate releases an attempt that never reached fetch", async () => {
+    const draft = first.packet();
+    const { id } = await first.start(draft);
+    await first.tick();
+    await first.approve(id);
+    let transactions = 0;
+    const racingDb = new Proxy(db, { get(target, property) {
+      if (property === "transaction") return async (work: Parameters<typeof db.transaction>[0]) => {
+        const position = ++transactions;
+        const result = await target.transaction(work);
+        if (position === 3) await worker.stop(first.actor, id);
+        return result;
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const worker = first.makeService(racingDb);
+    await first.tick(worker);
+    assert.equal((await status(id)).status, "stopped");
+    noPost(id);
+    assert.equal(await db.queryOne("SELECT run_id FROM neo_application_attempts WHERE run_id = $1", [id]), undefined);
+    assert.ok("id" in await first.start({ ...draft, scope: { ...draft.scope, revision: 2 } }));
+    await first.tick();
+  });
+
+  await t.test("an issuer rejection is a handoff and does not block a corrected packet", async () => {
+    const draft = first.packet();
+    const { id } = await first.start(draft);
+    fixture.mode(id, "rejected");
+    await first.tick();
+    await first.approve(id);
+    await first.tick();
+    await first.tick();
+    assert.equal((await status(id)).status, "rejected");
+    assert.equal(first.handoffs.get(id), "issuer_rejected");
+    assert.equal(fixture.receiptReads.get(id), undefined);
+    assert.equal(fixture.posts.get(id)?.length, 1);
+    assert.ok("id" in await first.start({ ...draft, scope: { ...draft.scope, revision: 2 } }));
+    await first.tick();
+  });
+
+  await t.test("a refused connection is a known non-submission and hands off", async (testCase) => {
+    const draft = first.packet();
+    const { id } = await first.start(draft);
+    await first.tick();
+    await first.approve(id);
+    const fetchOriginal = globalThis.fetch;
+    const interception = testCase.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+      if (String(args[0]) === `${fixture.origin}/submit?run=${id}`) {
+        throw new TypeError("Synthetic connection refused", { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) });
+      }
+      return fetchOriginal(...args);
+    });
+    try {
+      await first.tick();
+      await first.tick();
+    } finally {
+      interception.mock.restore();
+    }
+    assert.equal((await status(id)).status, "rejected");
+    assert.equal(first.handoffs.get(id), "connection_refused");
+    assert.equal(fixture.receiptReads.get(id), undefined);
+    noPost(id);
+    assert.ok("id" in await first.start({ ...draft, scope: { ...draft.scope, revision: 2 } }));
+    await first.tick();
   });
 
   await t.test("different approved revisions of one task can dispatch at most once", async () => {
@@ -287,6 +359,31 @@ test("deterministic application forms through the durable browser worker", {
     await first.tick();
     assert.equal((await status(id)).status, "verified");
     assert.equal(fixture.posts.get(id)?.length, 1);
+  });
+
+  await t.test("two lost inspections leave no approvable run when the submit budget is exhausted", async () => {
+    const { id } = await first.start();
+    for (let i = 0; i < 2; i++) {
+      const claim = await claimNextOutboxCommand(db, `lost-inspection-${i}`, {
+        now: first.now().toISOString(), browserWorkspaceId: first.actor.workspaceId,
+      });
+      assert.ok(claim);
+      let transactions = 0;
+      const interrupted = new Proxy(db, { get(target, property) {
+        if (property === "transaction") return async (work: Parameters<typeof db.transaction>[0]) => {
+          if (++transactions > 1) throw new Error("Lost inspection");
+          return target.transaction(work);
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+      await assert.rejects(first.makeService(interrupted).browserStep.execute(claim), /Lost inspection/);
+      first.advance(30_001);
+    }
+    await first.tick(first.makeService());
+    assert.equal((await status(id)).status, "blocked");
+    await assert.rejects(first.approve(id));
+    noPost(id);
   });
 
   await t.test("concurrent workspaces send only their own confirmed fields", async () => {

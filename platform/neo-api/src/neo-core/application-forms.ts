@@ -28,7 +28,7 @@ type Field = {
   group?: string;
   repeat?: { group: "employment" | "education"; index: number };
 };
-type Reason = "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
+type Reason = "issuer_rejected" | "connection_refused" | "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
   | "sensitive_declaration" | "login" | "otp" | "captcha" | "assessment";
 type Handoff = { status: "human_handoff"; reason: Reason; field?: string };
 type Prepared = { field: Field; value: Answer; provenance: Provenance }[];
@@ -53,6 +53,7 @@ const handoff = (reason: Reason, field?: string): Handoff =>
   ({ status: "human_handoff", reason, ...(field ? { field } : {}) });
 export const applicationFormDigest = (html: string, runId: string) =>
   hash(html.replace(`/submit?run=${runId}`, "/submit?run={fixture-run}"));
+// Fixture wording only. Keywords cannot establish whether a live form requires a personal declaration.
 const personalDeclaration = /declar|certif|attest|penalty|perjury|criminal record|authori[sz]ed to work|signature/i;
 const isAttachment = (value: Answer): value is Attachment => typeof value === "object" && value !== null;
 
@@ -283,29 +284,35 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
     return { entries, values, requestId: hash(JSON.stringify([actor.workspaceId, actor.actorUserId, scope.taskId, scope.revision,
       expiresAt, config.fixture.origin, portal, values])) };
   };
-  const locateRun = (id: string) => db.queryOne<{ request_id: string; actor_user_id: string }>(
-    "SELECT request_id, actor_user_id FROM neo_browser_runs WHERE workspace_id = $1 AND id = $2",
+  const locateRun = (id: string) => db.queryOne<{
+    request_id: string; actor_user_id: string; steps_used: number; step_limit: number; cost_used: number; cost_limit: number;
+  }>(
+    "SELECT request_id, actor_user_id, steps_used, step_limit, cost_used, cost_limit FROM neo_browser_runs WHERE workspace_id = $1 AND id = $2",
     [config.fixture.workspaceId, id],
   );
   const attemptForRun = (actor: Actor, id: string) => db.queryOne<{
-    packet_binding: string; dispatch_ref: string; issuer_receipt: string | null;
-  }>("SELECT packet_binding, dispatch_ref, issuer_receipt FROM neo_application_attempts WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3",
+    packet_binding: string; dispatch_ref: string; issuer_receipt: string | null; rejection: "issuer_rejected" | "connection_refused" | null;
+  }>("SELECT packet_binding, dispatch_ref, issuer_receipt, rejection FROM neo_application_attempts WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3",
     [id, actor.workspaceId, actor.actorUserId]);
   const existingAttempt = (actor: Actor, taskId: string) => db.queryOne<{ run_id: string }>(
-    "SELECT run_id FROM neo_application_attempts WHERE workspace_id = $1 AND actor_user_id = $2 AND task_id = $3 AND origin = $4",
+    "SELECT run_id FROM neo_application_attempts WHERE workspace_id = $1 AND actor_user_id = $2 AND task_id = $3 AND origin = $4 AND rejection IS NULL",
     [actor.workspaceId, actor.actorUserId, taskId, config.fixture.origin],
   );
   const credentialHeaders = { "x-fixture-authorization": config.credential };
-  async function recordReceipt(actor: Actor, runId: string, response: Response) {
+  async function readReceipt(actor: Actor, runId: string, response: Response) {
     const attempt = await attemptForRun(actor, runId);
-    if (!attempt || response.status !== 200 || response.headers.get("content-type") !== "application/json") return false;
+    if (!attempt || attempt.rejection || response.status !== 200 || response.headers.get("content-type") !== "application/json") return false;
     const evidence = await response.json() as { status?: unknown; runId?: unknown; binding?: unknown; dispatchRef?: unknown; issuerReceipt?: unknown } | null;
     if (evidence?.status !== "accepted" || evidence.runId !== runId || evidence.binding !== attempt.packet_binding
       || evidence.dispatchRef !== attempt.dispatch_ref || typeof evidence.issuerReceipt !== "string"
       || !/^[a-f0-9-]{36}$/.test(evidence.issuerReceipt)) return false;
-    const settled = await db.queryOne(`UPDATE neo_application_attempts SET issuer_receipt = $1
-      WHERE run_id = $2 AND workspace_id = $3 AND actor_user_id = $4
-      AND (issuer_receipt IS NULL OR issuer_receipt = $1) RETURNING run_id`, [evidence.issuerReceipt, runId, actor.workspaceId, actor.actorUserId]);
+    return evidence.issuerReceipt;
+  }
+
+  async function recordReceipt(tx: AppDatabase, actor: Actor, runId: string, receipt: string) {
+    const settled = await tx.queryOne(`UPDATE neo_application_attempts SET issuer_receipt = $1
+      WHERE run_id = $2 AND workspace_id = $3 AND actor_user_id = $4 AND rejection IS NULL
+      AND (issuer_receipt IS NULL OR issuer_receipt = $1) RETURNING run_id`, [receipt, runId, actor.workspaceId, actor.actorUserId]);
     return Boolean(settled);
   }
   const adapter: NeoBrowserFixtureAdapter = {
@@ -319,11 +326,14 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
       const form = `${origin}/form${suffix}`;
       const submit = `${origin}/submit${suffix}`;
       if (phase === "verify") {
-        if (!await attemptForRun(actor, runId)) return false;
+        const attempt = await attemptForRun(actor, runId);
+        if (!attempt || attempt.rejection) return false;
         const response = await request(`${origin}/receipt${suffix}`, { headers: credentialHeaders });
-        return enabled() && await recordReceipt(actor, runId, response);
+        const receipt = await readReceipt(actor, runId, response);
+        return Boolean(receipt && enabled() && await recordReceipt(db, actor, runId, receipt));
       }
 
+      if (phase === "inspect" && (run.step_limit - run.steps_used < 2 || run.cost_limit - run.cost_used < 3)) return false;
       const report = async (result: Handoff) => {
         if (enabled()) await config.onHandoff(actor, runId, result);
         return false;
@@ -379,18 +389,39 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
             }
             if (!enabled() || !current) throw new Error();
             const dispatchRef = randomUUID();
-            const reserved = await db.queryOne(`INSERT INTO neo_application_attempts
-              (run_id, workspace_id, actor_user_id, task_id, origin, packet_binding, dispatch_ref)
-              VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING run_id`,
-              [runId, actor.workspaceId, actor.actorUserId, current.scope.taskId, origin, run.request_id, dispatchRef]);
-            if (!reserved) {
-              await report(handoff("duplicate_attempt"));
-              throw new Error();
+            let duplicate = false;
+            const rejectAttempt = async (reason: "issuer_rejected" | "connection_refused") => {
+              await db.execute("UPDATE neo_application_attempts SET rejection = $1 WHERE run_id = $2 AND dispatch_ref = $3",
+                [reason, runId, dispatchRef]);
+              await report(handoff(reason));
+            };
+            let response: Response;
+            try {
+              response = await request(submit, { method: "POST",
+                headers: { ...credentialHeaders, accept: `application/neo-${run.request_id}.${dispatchRef}`, "content-type": contentType },
+                body: new Uint8Array(body),
+                reserveSubmit: async (tx) => {
+                  const sentAt = now();
+                  const reserved = await tx.queryOne(`INSERT INTO neo_application_attempts
+                    (run_id, workspace_id, actor_user_id, task_id, origin, packet_binding, dispatch_ref, dispatched_at_ms, next_receipt_check_ms)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) ON CONFLICT DO NOTHING RETURNING run_id`,
+                    [runId, actor.workspaceId, actor.actorUserId, current.scope.taskId, origin, run.request_id, dispatchRef, sentAt]);
+                  duplicate = !reserved;
+                  return Boolean(reserved);
+                },
+                submitNotSent: async (reason) => {
+                  if (reason === "connection_refused") await rejectAttempt(reason);
+                  else await db.execute("DELETE FROM neo_application_attempts WHERE run_id = $1 AND dispatch_ref = $2", [runId, dispatchRef]);
+                },
+              });
+            } catch (error) {
+              if (duplicate) await report(handoff("duplicate_attempt"));
+              throw error;
             }
-            // The dispatch reference travels only on POST. A receipt lookup cannot supply or infer it.
-            const response = await request(submit, { method: "POST",
-              headers: { ...credentialHeaders, accept: `application/neo-${run.request_id}.${dispatchRef}`, "content-type": contentType },
-              body: new Uint8Array(body) });
+            if (response.status === 422 && response.headers.get("content-type") === "application/json") {
+              const evidence = await response.json() as { status?: string; dispatchRef?: string } | null;
+              if (evidence?.status === "rejected" && evidence.dispatchRef === dispatchRef) await rejectAttempt("issuer_rejected");
+            }
             acknowledged = response.ok;
             await route.fulfill({ status: response.status, body: "" });
           } catch {
@@ -437,11 +468,12 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
       }
     },
   };
-  const runtime = createNeoBrowserFixtureRuntime(db, { ...config, adapter });
+  const runtime = createNeoBrowserFixtureRuntime(db, { ...config, adapter, applicationReceipts: true });
 
   async function viewRun(actor: Actor, run: Awaited<ReturnType<typeof runtime.get>>) {
     const attempt = await attemptForRun(actor, run.id);
     if (attempt?.issuer_receipt) return { ...run, status: "verified" as const, receipt: run.id, issuerReceipt: attempt.issuer_receipt, failure: null };
+    if (attempt?.rejection) return { ...run, status: "rejected" as const, failure: attempt.rejection };
     if (attempt) return { ...run, status: "pending_verification" as const };
     return run.failure === "submit_uncertain" ? { ...run, failure: "fixture_unverified" } : run;
   }
@@ -461,8 +493,9 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
         const bound = await locateRun(existing.id);
         return bound?.request_id === requestId ? viewRun(actor, existing) : handoff("duplicate_attempt");
       }
-      return runtime.start(actor, { requestId, origin: config.fixture.origin, credentialRef: config.fixture.credentialRef,
+      const run = await runtime.start(actor, { requestId, origin: config.fixture.origin, credentialRef: config.fixture.credentialRef,
         stepLimit: 4, costLimit: 5, timeLimitMs: 120_000 });
+      return viewRun(actor, run);
     },
     // The owner calls this before storing a server-resolved packet under its exact binding.
     packetBinding(actor: Actor, packet: ConfirmedApplicationPacket) {
@@ -489,13 +522,18 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
     async reconcile(actor: Actor, id: string) {
       const run = await runtime.get(actor, id);
       const attempt = await attemptForRun(actor, id);
-      if (!attempt || attempt.issuer_receipt || run.status === "queued" || !config.enabled()
-        || Date.parse(run.deadline) <= now() || (config.environment !== "test" && config.environment !== "local")) return false;
-      // Bound receipt-only reconciliation independently after the runtime finishes.
-      const reserved = await db.queryOne(`UPDATE neo_application_attempts SET receipt_checks = receipt_checks + 1
-        WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3 AND issuer_receipt IS NULL
-        AND receipt_checks < 2 RETURNING run_id`, [id, actor.workspaceId, actor.actorUserId]);
-      const windowMs = Math.min(4_000, Date.parse(run.deadline) - now());
+      if (!attempt || attempt.issuer_receipt || attempt.rejection || !["blocked", "stopped"].includes(run.status)
+        || !config.enabled() || (config.environment !== "test" && config.environment !== "local")) return false;
+      const checkedAt = now();
+      // Receipt-only checks can run for 24 hours. Start at one minute and cap backoff at one hour.
+      const reserved = await db.queryOne<{ dispatched_at_ms: string }>(`UPDATE neo_application_attempts
+        SET receipt_checks = receipt_checks + 1,
+            next_receipt_check_ms = $4::bigint + LEAST(3600000, 60000 * (1 << LEAST(receipt_checks, 6)))
+        WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3 AND issuer_receipt IS NULL AND rejection IS NULL
+        AND receipt_checks < 32 AND next_receipt_check_ms <= $4::bigint AND dispatched_at_ms + 86400000 > $4::bigint RETURNING dispatched_at_ms`,
+        [id, actor.workspaceId, actor.actorUserId, checkedAt]);
+      const expires = reserved ? Number(reserved.dispatched_at_ms) + 86_400_000 : checkedAt;
+      const windowMs = Math.min(4_000, expires - now());
       if (!reserved || !config.enabled() || windowMs <= 0) return false;
       // The runtime constructor validates this exact loopback origin.
       try {
@@ -510,10 +548,10 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
           if (bytes > 64 * 1024) return false;
           parts.push(part);
         }
-        await runtime.get(actor, id);
-        if (!config.enabled() || Date.parse(run.deadline) <= now()) return false;
-        return await recordReceipt(actor, id, new Response(new Uint8Array(Buffer.concat(parts, bytes)),
+        const receipt = await readReceipt(actor, id, new Response(new Uint8Array(Buffer.concat(parts, bytes)),
           { status: response.status, headers: response.headers }));
+        if (!receipt || now() >= expires) return false;
+        return await runtime.reconcileReceipt(actor, id, (tx) => recordReceipt(tx, actor, id, receipt));
       } catch {
         return false;
       }

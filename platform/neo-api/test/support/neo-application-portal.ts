@@ -21,7 +21,7 @@ const additions = {
   assessment: '<label>Personal assessment <input name="assessment" required></label>',
 };
 
-type Mode = "success" | "changed" | "changed_group" | "uncertain" | "wrong_receipt" | "redirect307" | "redirect308"
+type Mode = "rejected" | "success" | "changed" | "changed_group" | "uncertain" | "wrong_receipt" | "redirect307" | "redirect308"
   | "disconnect" | keyof typeof additions;
 
 function form(run: string, mode: Mode) {
@@ -113,6 +113,10 @@ export async function ownedApplicationPortal() {
         posts.set(run, seen);
         if (mode === "redirect307" || mode === "redirect308") {
           response.writeHead(mode === "redirect307" ? 307 : 308, { Location: `/redirected?run=${run}` }).end();
+          return;
+        }
+        if (mode === "rejected") {
+          response.writeHead(422, { "Content-Type": "application/json" }).end(JSON.stringify({ status: "rejected", dispatchRef: dispatch[2] }));
           return;
         }
         receipts.set(run, { binding: dispatch[1], dispatchRef: dispatch[2], issuerReceipt: randomUUID() });

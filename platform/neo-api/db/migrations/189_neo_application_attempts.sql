@@ -7,6 +7,13 @@ CREATE TABLE neo_application_attempts (
   packet_binding TEXT NOT NULL,
   dispatch_ref TEXT NOT NULL UNIQUE,
   issuer_receipt TEXT,
-  receipt_checks INTEGER NOT NULL DEFAULT 0 CHECK (receipt_checks BETWEEN 0 AND 2),
-  UNIQUE (workspace_id, actor_user_id, task_id, origin)
+  dispatched_at_ms BIGINT NOT NULL,
+  next_receipt_check_ms BIGINT NOT NULL,
+  receipt_checks INTEGER NOT NULL DEFAULT 0 CHECK (receipt_checks BETWEEN 0 AND 32),
+  rejection TEXT CHECK (rejection IN ('issuer_rejected', 'connection_refused')),
+  CHECK (rejection IS NULL OR issuer_receipt IS NULL)
 );
+
+CREATE UNIQUE INDEX neo_application_attempts_effect_fence
+  ON neo_application_attempts (workspace_id, actor_user_id, task_id, origin)
+  WHERE rejection IS NULL;
