@@ -221,11 +221,12 @@ Inspect queue status and the corresponding `neo_task_wake_occurrences` row by ou
    JOIN neo_task_wake_rules rule ON rule.id = signal.rule_id AND rule.revision = signal.revision
    JOIN neo_tasks task ON task.id = rule.task_id
    WHERE rule.status = 'active' AND NOT neo_task_terminal(task.state)
+     AND NOT EXISTS (SELECT 1 FROM neo_workspaces workspace WHERE workspace.id = task.tenant_id AND workspace.status <> 'active')
      AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = rule.id
        AND occurrence.occurrence_key = 'wait:' || rule.revision AND occurrence.status = 'fenced')
    ORDER BY signal.received_at, rule.task_id;
    ```
 
-   A listed reply stays pending while its task cannot take it, for example while paused, before the matching wait, behind a parent or prerequisite, or after its owner loses authority. Resolve each through the owner-bound task service: restore the condition and let the worker consume it, or cancel the task. Do not roll back while rows remain.
+   A listed reply stays pending while its task cannot take it, for example while paused, before the matching wait, behind a parent or prerequisite, or after its owner loses authority. Resolve each through the owner-bound task service: restore the condition and let the worker consume it, or cancel the task. Do not roll back while rows remain. The query leaves out archived workspaces: nothing can resume or cancel their tasks, and their replies stay unconsumed on either build.
 3. Then set `NEO_TASK_WAKE_PRODUCTION_ENABLED=false` on all producers and restart them on the compatible build. Keep its workers running to drain existing wakes. Confirm that there are no pending, retrying, processing or reconciling `neo_task_wake` commands and no orphaned queued occurrences, and run the query again. Turning production off stops the sweep, so re-enable it on the compatible build if rows returned. Investigate existing dead letters before rolling back. Leave migration 177 in place. Keep the wake-compatible build on every process that can erase task data, including the API and fulfilment workers. A drained queue can still contain completed wake data that must be cleared when a held task is erased. If erasure cannot stay on a compatible build, keep that build with wake production off and roll forward with a fix.
 4. To stop one task, use its owner-bound pause or cancel. Those actions fence existing wakes. The phase A task truncation procedure applies only before migration 177. After 177, use the owner-bound erasure procedure to remove task content and its dependent wakes.

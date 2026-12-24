@@ -799,7 +799,8 @@ test("a lost database connection retries a local wake and leaves sending command
     // A dropped idle socket surfaces from the driver without a SQLSTATE.
     const dropped = [new Error("Connection terminated unexpectedly"),
       new Error("Client has encountered a connection error and is not queryable"),
-      Object.assign(new Error("Synthetic disconnect"), { code: "08006" })];
+      Object.assign(new Error("Synthetic disconnect"), { code: "08006" }),
+      Object.assign(new Error("Synthetic connection limit"), { code: "53300" })];
     for (const [index, error] of dropped.entries()) {
       const current = await getNeoTask(db, actor, target.id);
       await save(db, { ...target, version: current.version },

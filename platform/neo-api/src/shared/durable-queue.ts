@@ -1262,7 +1262,7 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
 function isDatabaseConnectionLoss(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   // The driver reports an already dropped socket by message alone.
-  return /^(?:08\w{3}|57P0[123]|EPIPE|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/.test(code ?? "")
+  return /^(?:08\w{3}|57P0[123]|53300|EPIPE|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/.test(code ?? "")
     || /connection terminated|not queryable/i.test(errorMessage(error));
 }
 
