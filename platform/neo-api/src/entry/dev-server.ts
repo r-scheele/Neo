@@ -342,6 +342,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const notifications: NotificationRuntime = {
     enabled: notificationsEnabled,
     environment: env.APP_ENV,
+    whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
     routes: whatsappRoutesById,
     maxTemplateAgeMs: (env.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? 24) * 3_600_000,
     adapters: new Map([...whatsappProvidersByRouteId].filter(([, provider]) => notificationsEnabled && provider.name === "mock")
@@ -860,6 +861,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             channelRoutes: whatsappChannelRoutes,
             registrationProgrammes,
             environment: env.APP_ENV,
+            whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
             allowMockNotificationRoute: notificationsEnabled,
