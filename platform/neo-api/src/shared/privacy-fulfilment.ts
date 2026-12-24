@@ -272,6 +272,7 @@ const conversationHandler = defineHandler({
       `UPDATE outbox_commands
        SET canonical_payload_json = '{}', response_json = CASE WHEN response_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL, trace_id = '[erased]',
+           registry_revision_id = NULL, registry_operation_key = NULL, registry_revocation_fence = NULL,
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   AmbiguousProviderError,
+  NEO_PROVIDER_CAPABILITY,
   TransientProviderError,
   claimNextInboxEvent,
   claimNextOutboxCommand,
@@ -317,6 +318,33 @@ test("a dead-lettered WhatsApp send does not freeze later replies while conseque
     assert.equal(claimedFirstPayment?.id, firstPayment.id);
     await failOutboxCommand(db, claimedFirstPayment!, new Error("Payment initialization was rejected"));
     assert.equal(await claimNextOutboxCommand(db, "payment-worker"), undefined);
+  } finally {
+    await db.close();
+  }
+});
+
+test("managed command claim waits for the environment permit and never blocks ordinary work", async () => {
+  const db = await queueDb();
+  try {
+    const match = [{ domain: "neo-workspace", commandType: NEO_PROVIDER_CAPABILITY, contractVersion: "neo-fixture-reminder-create-v1" }];
+    const managed = (await enqueueOutboxCommand(db, {
+      commandType: NEO_PROVIDER_CAPABILITY, domain: "neo-workspace", commandContractVersion: "neo-fixture-reminder-create-v1",
+      aggregateType: NEO_PROVIDER_CAPABILITY, aggregateId: "managed-claim-test",
+      payload: { capabilityId: "neo-workspace.reminder_create", adapterVersion: "neo-fixture-provider-v1", connectionGeneration: 1 },
+      idempotencyKey: "managed-claim-test:1", orderingSequence: 0, provider: "neo-fixture-provider-v1", priority: 100,
+      now: "2026-12-23T00:00:00.000Z",
+    })).command;
+    const ordinary = (await enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "managed-claim-ordinary",
+      payload: { body: "ordinary" }, idempotencyKey: "managed-claim-ordinary:1", orderingSequence: 0, provider: "meta", priority: 50,
+      now: "2026-12-23T00:00:00.000Z",
+    })).command;
+    let permitted = false;
+    const filter = { match, permitted: async () => permitted };
+    assert.equal((await claimNextOutboxCommand(db, "w1", { now: "2026-12-23T00:00:01.000Z", managedOutbox: filter }))?.id, ordinary.id);
+    assert.equal(await claimNextOutboxCommand(db, "w1", { now: "2026-12-23T00:00:01.000Z", managedOutbox: filter }), undefined);
+    permitted = true;
+    assert.equal((await claimNextOutboxCommand(db, "w2", { now: "2026-12-23T00:00:01.000Z", managedOutbox: filter }))?.id, managed.id);
   } finally {
     await db.close();
   }

@@ -73,6 +73,10 @@ import { createRuntimeWorkerHandlers, parseVerifiedPaymentCallback, receiveLogis
 import { consumeRateLimit, rateLimitClientAddress, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { neoProviderLifecycleFixtureReceiptResponse } from "./neo-provider-lifecycle-fixture";
+import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
+import { drainManagedProviderCommands, managedOutboxClaimFilter } from "../neo-core/provider-registry";
+import { createManagedReminderRuntime, type ManagedPausePoint } from "../neo-core/provider-lifecycle-reminder";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
@@ -143,7 +147,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; fixtureClock?: () => string; fixturePause?: (point: ManagedPausePoint) => Promise<void>; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; providerLifecycleFixture?: ProviderLifecycleFixture }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -159,6 +163,20 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const whatsappChannelRoutes = validatedWhatsAppRouteDirectory(env);
   const whatsappRoutesById = channelRoutesById(whatsappChannelRoutes);
   const db = input.db;
+  const lifecycleFixture = providerLifecycleFixtureFor(db, env.APP_ENV,
+    input.providerLifecycleFixture && {
+      ...input.providerLifecycleFixture,
+      enabled: input.providerLifecycleFixture.enabled === true && env.NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED === true,
+    });
+  const providerRegistryRules = lifecycleFixture ? fixtureProviderRegistryRules() : undefined;
+  const managedReminderRuntime = lifecycleFixture ? createManagedReminderRuntime(db, {
+    environment: env.APP_ENV,
+    fixture: lifecycleFixture,
+    ...(input.fixtureClock ? { clock: input.fixtureClock } : {}),
+    ...(input.fixturePause ? { pause: input.fixturePause } : {}),
+  }) : undefined;
+  // The selection listener is owned by the server; a start failure leaves the bounded poll in place.
+  const selectionListener = managedReminderRuntime?.start().catch(() => undefined);
   const observability = input.observability ?? createObservability({ enabled: env.APP_ENV !== "test", environment: env.APP_ENV });
   const telemetryWriter = env.PROCESS_ROLE === "web" ? undefined : createQueueTelemetryWriter(db, observability.log);
   const platformTraceTenants = new Set(["neo", HOMES_MOBILE_DEFAULT_TENANT_ID, ...[...whatsappRoutesById.values()].map((route) => route.tenantId)]);
@@ -344,6 +362,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         },
       } : undefined),
       ...(registrationQueue ? [registrationQueue] : []),
+      ...(managedReminderRuntime ? [managedReminderRuntime.workspaceQueue] : []),
     ],
     whatsappProvider,
     paymentProvider,
@@ -472,10 +491,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
+        if (lifecycleFixture) await drainManagedProviderCommands(db, env.APP_ENV, lifecycleFixture, input.fixtureClock);
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, {
+            workerId,
+            managedOutbox: lifecycleFixture ? managedOutboxClaimFilter(db, env.APP_ENV, lifecycleFixture) : undefined,
+            ...(input.fixtureClock ? { now: input.fixtureClock(), clock: input.fixtureClock } : {}),
+          });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
@@ -1033,6 +1057,18 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/internal/provider-lifecycle-fixture/reminder/receipt" && managedReminderRuntime) {
+        try {
+          const rawBody = await readBodyBuffer(request);
+          const webResponse = await neoProviderLifecycleFixtureReceiptResponse(managedReminderRuntime, rawBody,
+            headerValue(request.headers["x-signature"]), headerValue(request.headers["x-timestamp"]));
+          send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        } catch (error) {
+          send(400, "application/json", JSON.stringify({ ok: false, error: "Malformed signed fixture receipt." }));
+        }
+        return;
+      }
+
       const contentType = headerValue(request.headers["content-type"]);
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
@@ -1042,6 +1078,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
+        providerRegistryRules,
+        lifecycleFixture,
+        managedReminderRuntime,
         programmeSandboxPayments,
         linkNeoSubmission: neoRequest?.linkSubmission,
         selectInsightHighlights,
@@ -1097,7 +1136,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
       if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
-      void stopTelemetry().then(() => {
+      const stopSelection = selectionListener?.then((close) => close?.()).catch(() => undefined);
+      void Promise.all([stopTelemetry(), stopSelection]).then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }
       });

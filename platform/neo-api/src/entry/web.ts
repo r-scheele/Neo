@@ -1,4 +1,5 @@
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
+import { neoProviderLifecycleFixtureResponse } from "./neo-provider-lifecycle-fixture";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
@@ -206,6 +207,9 @@ type BuyerOrderContinuation = {
 
 type WebRequestContext = {
   resolveProviderCapability?: import("../neo-core/provider-manifest").ProviderManifestRules["resolveCapability"];
+  providerRegistryRules?: import("../neo-core/provider-manifest").ProviderManifestRules;
+  lifecycleFixture?: import("../neo-core/provider-registry-rules").ProviderLifecycleFixture;
+  managedReminderRuntime?: import("../neo-core/provider-lifecycle-reminder").ManagedReminderRuntime;
   acceptLanguage?: string;
   hostname?: string;
   authorization?: string;
@@ -544,9 +548,19 @@ export async function webResponseForRequest(
     return neoProviderRegistryResponse(db, env, {
       method, parts: parts.slice(2), search: url.searchParams, rawBody: textBody,
       resolveCapability: request?.resolveProviderCapability,
+      rules: request?.providerRegistryRules, lifecycleFixture: request?.lifecycleFixture,
       contentType: request?.contentType, cookie: request?.cookie,
       csrfToken: (id) => csrfTokenForSession(id, env.AUTH_SESSION_SECRET),
       validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),
+    });
+  }
+
+  if (parts[0] === "internal" && parts[1] === "provider-lifecycle-fixture" && request?.managedReminderRuntime) {
+    return neoProviderLifecycleFixtureResponse(db, method, parts.slice(2), textBody, {
+      runtime: request.managedReminderRuntime,
+      cookie: request?.cookie,
+      secret: env.AUTH_SESSION_SECRET,
+      body: textBody,
     });
   }
 

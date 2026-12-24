@@ -283,6 +283,25 @@ npm run providers:certify -- revoke <run-id> \
 
 After rotation, update the non-secret credential-version label, restart the deployment with new credentials, repeat the full drill, and record a new run. Never relabel old evidence for a new credential, environment, provider, adapter, or callback; the recorder rejects it.
 
+## Managed lifecycle fixture: local qualification and stop/drain
+
+The managed provider lifecycle (`neo-fixture-provider-v1`) is a fixture. It needs `APP_ENV` set to `local` or `test`, `NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED=true`, PostgreSQL, and an isolated fixture database passed in by the composition. No normal start path passes one, so it stays off. It opens no network connection and holds no provider credential.
+
+Qualify it from `platform/neo-api` against a disposable PostgreSQL database:
+
+```bash
+NEO_TEST_POSTGRES_URL=postgresql://USER:PASSWORD@127.0.0.1:PORT/DATABASE \
+  node --test --test-concurrency=1 --test-force-exit --import tsx test/provider-lifecycle*.test.ts test/provider-recovery.test.ts
+```
+
+Before an application rollback:
+
+1. Commit the persisted environment stop. There is no operator route for it yet; only the lifecycle service (`setAdmissionStop`) sets it.
+2. Keep the fence-aware workers running. Each pass cancels queued and unmarked managed commands, and moves a marked attempt to reconciliation once its lease and dispatch deadline have passed. A disabled process setting cancels nothing.
+3. Settle reconciling attempts from the original receipt, through `/reminder/{id}/recover` or the signed receipt callback. Never replay them.
+4. Start an older worker only when no managed command is `pending`, `retry` or `processing`, or when that worker cannot reach those rows. Older binaries have no managed claim filter.
+5. Keep the forward schema, the stop, the fences and the audit history. Reopen with a reviewed action after compatible workers return.
+
 ## Rollback and incident response
 
 1. Disable the affected product kill switch and automated commerce writes when the provider can affect money, inventory, or fulfilment.

@@ -66,6 +66,7 @@ export type RuntimeEnv = {
   RETENTION_PERSONALIZATION_ENABLED?: boolean;
   PRIVACY_FULFILMENT_V2_ENFORCED?: boolean;
   PRIVACY_FULFILMENT_EXECUTION_ENABLED?: boolean;
+  NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED?: boolean;
   PROVIDER_CERTIFICATION_ENVIRONMENT?: string;
   META_CREDENTIAL_VERSION?: string;
   PAYMENT_CREDENTIAL_VERSION?: string;
@@ -346,6 +347,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (!privacyFulfilmentV2Enforced) {
     issues.push("PRIVACY_FULFILMENT_V2_ENFORCED cannot be disabled; terminal privacy completion always requires proved postconditions.");
   }
+  const providerLifecycleFixtureEnabled = readBoolean(
+    source.NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED,
+    false,
+    "NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED",
+    issues,
+  );
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
@@ -409,6 +416,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     RETENTION_PERSONALIZATION_ENABLED: retentionPersonalizationEnabled,
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
+    NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED: providerLifecycleFixtureEnabled,
     PROCESS_ROLE: processRole,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
