@@ -172,6 +172,8 @@ test("search, map, scrape and structured scrape produce scoped provenance with m
     assert.equal(result.retrieval, "fresh");
     assert.equal(result.costBasis, input.operation === "search" ? "measured" : "estimated");
     assert.equal(result.credits, input.operation === "extract" ? 5 : input.operation === "search" ? 2 : 1);
+    assert.deepEqual(await db.queryOne(`SELECT state,quantity,amount_minor FROM neo_cost_events WHERE source_operation_id=$1`,
+      [submitted.id]), { state: "missing", quantity: `${result.credits}.000000000000000000`, amount_minor: null });
     assert.equal(result.evidence[0]?.url, SOURCE);
     assert.equal(result.evidence[0]?.trust, "untrusted");
     assert.equal(result.evidence[0]?.observedAt, instant());

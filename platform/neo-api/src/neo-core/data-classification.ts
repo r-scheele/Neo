@@ -106,7 +106,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_cost_events", category: "audit",
     privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id activity_id conversation_id correlation_id source_operation_id attempt_id receipt_ref reconciliation_ref corrects_id")],
-    nonSensitiveFields: [...cols("retry capability provider product model operation market category unit quantity free_quantity currency amount_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
+    nonSensitiveFields: [...cols("retry capability budget_category provider product model operation market category unit quantity free_quantity currency amount_minor avoided_ngn_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
     retention: { kind: "while_active", note: "Keep cost and correction evidence with the corresponding scoped owner." },
     deletion: { method: "participant_erase", note: "Erase identifiable events with the participant or workspace. Shared volume totals are anonymous." },
     legalHold: "not_applicable",
@@ -137,15 +137,15 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_cost_budget_limits", category: "audit",
     privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id")],
-    nonSensitiveFields: [...cols("environment capability provider period effective_at expires_at soft_ngn_minor hard_ngn_minor")],
+    nonSensitiveFields: [...cols("environment capability budget_category provider period effective_at expires_at soft_ngn_minor hard_ngn_minor")],
     retention: { kind: "while_active", note: "Keep policy versions with their owner for budget decisions." },
     deletion: { method: "participant_erase", note: "Delete incompatible personal policy metadata at erasure or workspace deletion." },
     legalHold: "not_applicable",
   },
   {
     table: "neo_cost_reservations", category: "audit",
-    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id source_operation_id attempt_id policy_ids soft_limit_ids settled_event_id")],
-    nonSensitiveFields: [...cols("environment capability provider category occurred_at reserved_ngn_minor")],
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id source_operation_id attempt_id correlation_id policy_ids soft_limit_ids settled_event_id")],
+    nonSensitiveFields: [...cols("environment capability budget_category provider category occurred_at reserved_ngn_minor settled_at")],
     retention: { kind: "while_active", note: "Preserve unresolved holds across periods and policy versions." },
     deletion: { method: "participant_erase", note: "Delete identifiable holds at participant or workspace erasure." },
     legalHold: "not_applicable",

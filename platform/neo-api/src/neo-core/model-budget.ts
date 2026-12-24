@@ -32,6 +32,7 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
   deterministic(phase: "fast_path" | "fallback"): T | undefined;
   call(model: Model): Promise<{ value: T; usage?: Usage }>;
   clock?: () => Date;
+  costProvider?: string;
 }): Promise<{ kind: "model" | "deterministic"; value: T } | { kind: "budget_unavailable" | "plan_limit" | "replay" }> {
   const { workspaceId, actorUserId, operation, policy } = input;
   await resolveNeoCoreTenantContext(db, { workspaceId, actorUserId, permission: "programme.manage" });
@@ -78,19 +79,19 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
   try {
     result = await input.call(model);
   } catch {
-    await settleNeoModelUsage(db, scope, policyVersion, quote, "provider_failed", quote, now());
+    await settleNeoModelUsage(db, scope, policyVersion, quote, "provider_failed", quote, now(), undefined, input.costProvider);
     return await fallback();
   }
   const usage = result.usage;
   const actual = actualUnits(usage, model);
   if (!actual || !usage) {
-    await settleNeoModelUsage(db, scope, policyVersion, quote, "usage_missing", quote, now());
+    await settleNeoModelUsage(db, scope, policyVersion, quote, "usage_missing", quote, now(), undefined, input.costProvider);
     return await fallback();
   }
   const overrun = (usage.inputTokens ?? 0) > input.inputTokens || (usage.outputTokens ?? 0) > model.maximumOutputTokens;
   await settleNeoModelUsage(db, scope, policyVersion, quote, overrun ? "provider_overrun" : "actual", actual, now(), {
     inputTokens: usage.inputTokens!, cachedInputTokens: usage.cachedInputTokens ?? 0, outputTokens: usage.outputTokens!,
-  });
+  }, input.costProvider);
   return overrun ? await fallback() : { kind: "model", value: result.value };
 }
 

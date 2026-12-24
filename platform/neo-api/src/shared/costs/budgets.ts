@@ -5,6 +5,8 @@ import { findCostFx, findCostRate, type RateKey } from "./pricing";
 
 type ReservationRequest = CostAttempt & {
   capability: string;
+  budgetCategory?: string;
+  correlationId?: string;
   provider: string;
   occurredAt: Date;
   estimateNgnMinor: string | null;
@@ -25,11 +27,12 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
     if (existing) return { kind: "replay", id: existing.id } as const;
     const limits = await tx.query<{ id: string; hard: boolean; soft: boolean; unknown: boolean }>(`
       WITH latest AS (
-        SELECT DISTINCT ON (participant_id,task_id,capability,provider,period) *
+        SELECT DISTINCT ON (participant_id,task_id,capability,budget_category,provider,period) *
         FROM neo_cost_budget_limits
         WHERE environment=$1 AND scope_key=$2 AND effective_at <= $3 AND (participant_id IS NULL OR participant_id=$4)
           AND (task_id IS NULL OR task_id=$5) AND (capability IS NULL OR capability=$6) AND (provider IS NULL OR provider=$7)
-        ORDER BY participant_id,task_id,capability,provider,period,effective_at DESC
+          AND (budget_category IS NULL OR budget_category=$9)
+        ORDER BY participant_id,task_id,capability,budget_category,provider,period,effective_at DESC
       ), active AS (
         SELECT l.*, date_trunc(period, $3::timestamptz, 'UTC') AS starts_at FROM latest l
         WHERE (expires_at IS NULL OR expires_at > $3) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
@@ -50,31 +53,33 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
           FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at <= $3
             AND (l.participant_id IS NULL OR e.participant_id=l.participant_id)
             AND (l.task_id IS NULL OR e.task_id=l.task_id)
-            AND (l.capability IS NULL OR e.capability=l.capability) AND (l.provider IS NULL OR e.provider=l.provider)
+            AND (l.capability IS NULL OR e.capability=l.capability)
+            AND (l.budget_category IS NULL OR e.budget_category=l.budget_category) AND (l.provider IS NULL OR e.provider=l.provider)
         ) spending
         CROSS JOIN LATERAL (
           SELECT sum(greatest(h.reserved_ngn_minor,h.observed)) AS amount,
             coalesce(bool_or(h.reserved_ngn_minor IS NULL),false) AS unknown
           FROM held h WHERE (l.participant_id IS NULL OR h.participant_id=l.participant_id)
             AND (l.task_id IS NULL OR h.task_id=l.task_id)
-            AND (l.capability IS NULL OR h.capability=l.capability) AND (l.provider IS NULL OR h.provider=l.provider)
+            AND (l.capability IS NULL OR h.capability=l.capability)
+            AND (l.budget_category IS NULL OR h.budget_category=l.budget_category) AND (l.provider IS NULL OR h.provider=l.provider)
         ) holds
       )
       SELECT id,coalesce(projected > hard_ngn_minor,false) AS hard,
         coalesce(projected >= soft_ngn_minor,false) AS soft,unknown FROM projected ORDER BY id`,
     [environment, scope, input.occurredAt.toISOString(), input.participantId ?? null, input.taskId ?? null,
-      input.capability, input.provider, input.estimateNgnMinor]);
+      input.capability, input.provider, input.estimateNgnMinor, input.budgetCategory ?? input.category]);
     const denied = limits.find((limit) => limit.unknown || limit.hard);
     if (denied) return { kind: "paused", reason: denied.unknown ? "unpriced" : "hard_limit", policyId: denied.id } as const;
     const id = randomUUID();
     const softLimitIds = limits.filter(({ soft }) => soft).map(({ id }) => id);
     await tx.execute(`INSERT INTO neo_cost_reservations (
         id,workspace_id,participant_id,task_id,environment,capability,provider,source_operation_id,attempt_id,category,
-        occurred_at,reserved_ngn_minor,policy_ids,soft_limit_ids)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        occurred_at,reserved_ngn_minor,policy_ids,soft_limit_ids,budget_category,correlation_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
     [id, input.workspaceId ?? null, input.participantId ?? null, input.taskId ?? null, environment, input.capability,
       input.provider, operation, attempt, category, input.occurredAt.toISOString(), input.estimateNgnMinor,
-      limits.map((limit) => limit.id), softLimitIds]);
+      limits.map((limit) => limit.id), softLimitIds, input.budgetCategory ?? input.category, input.correlationId ?? null]);
     return { kind: "reserved", id, softLimitIds } as const;
   });
 }
@@ -95,7 +100,7 @@ export async function boundOperatingCost(db: AppDatabase, input: RateKey & { occ
 export function reconcileOperatingReservation(db: AppDatabase, input: CostAttempt) {
   return db.transaction(async (tx) => {
     await lockCostScope(tx, input);
-    const updated = await tx.execute(`UPDATE neo_cost_reservations r SET settled_event_id=e.id
+    const updated = await tx.execute(`UPDATE neo_cost_reservations r SET settled_event_id=e.id, settled_at=clock_timestamp()
       FROM neo_current_cost_events e
       WHERE r.environment=$1 AND r.scope_key=$2 AND r.source_operation_id=$3 AND r.attempt_id=$4 AND r.category=$5
         AND r.settled_event_id IS NULL AND r.environment=e.environment AND r.scope_key=e.scope_key

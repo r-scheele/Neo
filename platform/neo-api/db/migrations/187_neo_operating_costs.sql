@@ -84,6 +84,7 @@ CREATE TABLE neo_cost_events (
   attempt_id TEXT NOT NULL,
   retry BOOLEAN NOT NULL DEFAULT false,
   capability TEXT NOT NULL,
+  budget_category TEXT NOT NULL,
   provider TEXT NOT NULL,
   product TEXT NOT NULL,
   model TEXT NOT NULL,
@@ -95,6 +96,7 @@ CREATE TABLE neo_cost_events (
   free_quantity NUMERIC(36,18) CHECK (free_quantity BETWEEN 0 AND quantity AND free_quantity <> 'NaN'),
   currency TEXT CHECK (currency ~ '^[A-Z]{3}$'),
   amount_minor NUMERIC(48,18) CHECK (amount_minor IS NULL OR (amount_minor >= 0 AND amount_minor <> 'NaN' AND currency IS NOT NULL)),
+  avoided_ngn_minor NUMERIC(48,18) CHECK (avoided_ngn_minor >= 0 AND avoided_ngn_minor <> 'NaN'),
   rate_id TEXT REFERENCES neo_cost_rates(id),
   fx_rate_id TEXT REFERENCES neo_cost_fx_rates(id),
   fx_ratio NUMERIC(36,18),
@@ -227,6 +229,7 @@ CREATE TABLE neo_cost_budget_limits (
   task_id TEXT,
   environment TEXT NOT NULL CHECK (environment IN ('local', 'test', 'staging', 'production')),
   capability TEXT,
+  budget_category TEXT,
   provider TEXT,
   period TEXT NOT NULL CHECK (period IN ('day', 'month')),
   effective_at TIMESTAMPTZ NOT NULL,
@@ -234,7 +237,7 @@ CREATE TABLE neo_cost_budget_limits (
   soft_ngn_minor NUMERIC(48,18) CHECK (soft_ngn_minor >= 0 AND soft_ngn_minor <> 'NaN'),
   hard_ngn_minor NUMERIC(48,18) CHECK (hard_ngn_minor >= 0 AND hard_ngn_minor <> 'NaN'),
   CHECK (soft_ngn_minor <= hard_ngn_minor),
-  UNIQUE NULLS NOT DISTINCT (environment,scope_key,participant_id,task_id,capability,provider,period,effective_at)
+  UNIQUE NULLS NOT DISTINCT (environment,scope_key,participant_id,task_id,capability,budget_category,provider,period,effective_at)
 );
 
 CREATE TABLE neo_cost_reservations (
@@ -245,15 +248,19 @@ CREATE TABLE neo_cost_reservations (
   task_id TEXT,
   environment TEXT NOT NULL CHECK (environment IN ('local', 'test', 'staging', 'production')),
   capability TEXT NOT NULL,
+  budget_category TEXT NOT NULL,
   provider TEXT NOT NULL,
   source_operation_id TEXT NOT NULL,
   attempt_id TEXT NOT NULL,
   category TEXT NOT NULL,
+  correlation_id TEXT,
   occurred_at TIMESTAMPTZ NOT NULL,
   reserved_ngn_minor NUMERIC(48,18) CHECK (reserved_ngn_minor >= 0 AND reserved_ngn_minor <> 'NaN'),
   policy_ids UUID[] NOT NULL,
   soft_limit_ids UUID[] NOT NULL,
   settled_event_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
+  settled_at TIMESTAMPTZ,
+  CHECK ((settled_event_id IS NULL) = (settled_at IS NULL)),
   UNIQUE (environment,scope_key,source_operation_id,attempt_id,category)
 );
 CREATE INDEX idx_neo_cost_held_scope ON neo_cost_reservations (environment,scope_key) WHERE settled_event_id IS NULL;

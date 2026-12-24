@@ -78,7 +78,7 @@ function compile(record: SourcePrice): CompiledPrice[] {
     const category = record.operation.startsWith("cached") ? "cached_input" :
       record.operation.startsWith("text input") ? "input" : record.operation.startsWith("text output") ? "output" : "model_usage";
     const key = { ...raw, provider: record.provider.toLowerCase(), product: "model", operation: "usage", category, unit: "token" };
-    const long = record.tiers.find((tier) => tier.context === "long (>272,000 input tokens)")?.unitPrice;
+    const long = record.tiers.find((tier) => tier.context && /^long [(]>[0-9,]+ input tokens[)]$/.test(tier.context))?.unitPrice;
     return [{ key, tiers: priced ? flat(record.unitPrice!, -4) : undefined },
       ...(priced && long ? [{ key: { ...key, operation: "usage-long-context" }, tiers: flat(long, -4) }] : [])];
   }

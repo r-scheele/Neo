@@ -16,20 +16,28 @@ export type CostRate = {
   monthly_free_units: string;
   confidence: "verified" | "estimated";
   volume_group: string | null;
+  context_threshold: string | null;
   metered_by_volume: boolean;
 };
 
+const rateFields = `id, currency, monthly_free_units, confidence, volume_group,
+  (SELECT substring(tier->>'context' FROM '[0-9,]+') FROM jsonb_array_elements(coalesce(source_record->'tiers','[]')) tier
+    WHERE tier->>'context' ~ '^long [(]>[0-9,]+ input tokens[)]$' LIMIT 1) AS context_threshold,
+  monthly_free_units > 0 OR jsonb_array_length(tiers) > 1 AS metered_by_volume`;
+
 export function findCostRate(db: AppDatabase, key: RateKey, occurredAt: Date) {
   return db.queryOne<CostRate>(`
-    SELECT id, currency, monthly_free_units, confidence, volume_group,
-      monthly_free_units > 0 OR jsonb_array_length(tiers) > 1 AS metered_by_volume
-    FROM (
+    SELECT ${rateFields} FROM (
       SELECT * FROM neo_cost_rates
       WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4 AND market=$5 AND category=$6
         AND unit=$7 AND effective_at <= $8
       ORDER BY effective_at DESC LIMIT 1
     ) rate WHERE tiers IS NOT NULL AND confidence <> 'unverified' AND (expires_at IS NULL OR expires_at > $8)`,
   [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit, occurredAt.toISOString()]);
+}
+
+export function findCostRateVersion(db: AppDatabase, id: string) {
+  return db.queryOne<CostRate>(`SELECT ${rateFields} FROM neo_cost_rates WHERE id=$1 AND tiers IS NOT NULL`, [id]);
 }
 
 export function findCostFx(db: AppDatabase, currency: string, occurredAt: Date) {

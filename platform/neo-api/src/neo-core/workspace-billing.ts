@@ -638,7 +638,7 @@ export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy:
 }
 
 export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: string, quote: ModelQuote,
-  outcome: "actual" | "provider_failed" | "usage_missing" | "provider_overrun", actual: ModelUnits, now: Date, usage?: ModelTokenUsage) {
+  outcome: "actual" | "provider_failed" | "usage_missing" | "provider_overrun", actual: ModelUnits, now: Date, usage?: ModelTokenUsage, costProvider = quote.provider) {
   return billingTransaction(db, scope.workspaceId, async (tx) => {
     // A committed reservation stays chargeable after renewal, cancellation or archival.
     await tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${scope.workspaceId}`]);
@@ -665,7 +665,7 @@ export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: 
     }, now);
     await observeOperatingCost(tx, "model_settlement", () => recordModelCost(tx, {
       workspaceId: scope.workspaceId, participantId: scope.actorUserId, sourceOperationId: scope.operationId,
-      correlationId: scope.turnKey, operation: scope.operation, provider: quote.provider, model: quote.model,
+      correlationId: scope.turnKey, operation: scope.operation, provider: costProvider, model: quote.model,
       occurredAt: new Date(reserved.recorded_at), outcome, usage,
     }));
   });

@@ -3,9 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
 import { boundOperatingCost, reconcileOperatingReservation, reserveOperatingCost } from "../shared/costs/budgets";
-import { adjustCost, findRecordedCost, recordCost, type CostInput } from "../shared/costs/events";
+import { adjustCost, findCurrentCost, recordCost, type CostInput } from "../shared/costs/events";
 import { observeOperatingCost } from "../shared/costs/metering";
-import { findCostRate, priceCostQuantity } from "../shared/costs/pricing";
+import { findCostRateVersion, priceCostQuantity } from "../shared/costs/pricing";
 import type { AppDatabase } from "../shared/db";
 import { DeferredCommandError, enqueueOutboxCommand, isRetryablePostgresError, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
@@ -433,16 +433,19 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
 }
 
 async function firecrawlCostInput(db: AppDatabase, row: Row) {
-  const workspace = await db.queryOne<{ environment: AppEnv; market: string; task_id: string | null }>(`
-    SELECT w.environment,w.country_code AS market,t.id AS task_id FROM neo_workspaces w
-    LEFT JOIN neo_tasks t ON t.tenant_id=w.id AND t.id=$2 WHERE w.id=$1`, [row.workspace_id, row.task_id]);
+  const workspace = await db.queryOne<{ environment: AppEnv; market: string; task_id: string | null; started_at: string | Date | null }>(`
+    SELECT w.environment,w.country_code AS market,t.id AS task_id,r.occurred_at AS started_at FROM neo_workspaces w
+    LEFT JOIN neo_tasks t ON t.tenant_id=w.id AND t.id=$2
+    LEFT JOIN neo_cost_reservations r ON r.workspace_id=w.id AND r.environment=w.environment
+      AND r.source_operation_id=$3 AND r.attempt_id='read' AND r.category='read'
+    WHERE w.id=$1`, [row.workspace_id, row.task_id, row.id]);
   if (!workspace) return;
   return {
     workspaceId: row.workspace_id, participantId: row.participant_user_id ?? undefined,
     taskId: workspace.task_id ?? undefined, environment: workspace.environment, market: workspace.market,
     activityId: row.id, sourceOperationId: row.id, attemptId: "read", category: "read",
     capability: "public_read", provider: "firecrawl", product: "firecrawl", operation: row.operation,
-    unit: "credit", occurredAt: new Date(row.submitted_at), volumeAccount: row.provider_id,
+    unit: "credit", occurredAt: new Date(workspace.started_at ?? row.submitted_at), volumeAccount: row.provider_id,
   };
 }
 
@@ -457,12 +460,12 @@ async function meterFirecrawl(db: AppDatabase, row: Row, state: State, cost: Cos
     const quantity = cost ? String(cost.credits) : null;
     const ref = cost ? `firecrawl:${row.id}:settlement:${version ?? 0}` : undefined;
     if (version && quantity !== null && ref) {
-      const original = await findRecordedCost(db, key);
-      const rate = await findCostRate(db, key, key.occurredAt);
+      const original = await findCurrentCost(db, key);
+      const rate = original?.rate_id ? await findCostRateVersion(db, original.rate_id) : undefined;
       // A tiered invoice correction needs the provider's amount for the affected period.
       if (original && rate && !rate.metered_by_volume && original.amount_minor !== null) {
         const price = await priceCostQuantity(db, rate, quantity);
-        await adjustCost(db, { ...key, eventId: original.id, reconciliationRef: ref, amountMinor: price.amount,
+        await adjustCost(db, { ...key, eventId: original.root_id, reconciliationRef: ref, amountMinor: price.amount,
           currency: rate.currency, quantity });
         await reconcileOperatingReservation(db, key);
         return;

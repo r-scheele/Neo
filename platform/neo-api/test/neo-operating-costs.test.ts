@@ -121,8 +121,8 @@ test("metered model settlements price cached input independently and leave unkno
     provider: "model-fixture", model: key.model, operation: key.operation, occurredAt: date };
   await recordModelCost(db, { ...input, outcome: "actual", usage: { inputTokens: 20, cachedInputTokens: 10, outputTokens: 1 } });
   await recordModelCost(db, { ...input, sourceOperationId: "unknown-call", outcome: "provider_failed" });
-  assert.deepEqual(await db.queryOne(`SELECT sum(ngn_minor) AS amount,count(*) FILTER (WHERE state='pending')::int AS pending
-    FROM neo_cost_events WHERE workspace_id=$1`, [workspaceId]), { amount: "26.000000000000000000", pending: 1 });
+  assert.deepEqual(await db.queryOne(`SELECT sum(ngn_minor) AS amount,sum(avoided_ngn_minor) AS saved,count(*) FILTER (WHERE state='pending')::int AS pending
+    FROM neo_cost_events WHERE workspace_id=$1`, [workspaceId]), { amount: "26.000000000000000000", saved: "18.000000000000000000", pending: 1 });
 });
 
 test("shared allocation versions carry exact native and NGN remainders", async () => {
@@ -188,6 +188,7 @@ test("all 40 supplied prices import unchanged and unknown prices can never becom
   const verified = new Date("2026-12-24T12:00:00Z");
   const cached = await findCostRate(db, model, verified);
   assert.ok(cached);
+  assert.equal(cached.context_threshold, "272,000");
   assert.equal((await priceCostQuantity(db, cached, "1000000")).amount, "2.000000000000000000");
   const long = await findCostRate(db, { ...model, operation: "usage-long-context" }, verified);
   assert.equal((await priceCostQuantity(db, long!, "1000000")).amount, "4.000000000000000000");
@@ -199,4 +200,19 @@ test("all 40 supplied prices import unchanged and unknown prices can never becom
   assert.deepEqual(await priceCostQuantity(db, utility!, "2", "99999"), { amount: "1.310000000000000000", free: "0.000000000000000000" });
   const service = await findCostRate(db, { ...wa, category: "service" }, verified);
   assert.equal((await priceCostQuantity(db, service!, "2", "999")).amount, "0.670000000000000000");
+});
+
+test("custom native quantities retain large byte counts and fractional execution time", async () => {
+  for (const [unit, quantity, stored] of [
+    ["byte", "9007199254740993", "9007199254740993.000000000000000000"],
+    ["second", "0.000000000000000001", "0.000000000000000001"],
+    ["gb_second", "1.25", "1.250000000000000000"],
+    ["request", "3", "3.000000000000000000"],
+  ]) {
+    const event = await recordCost(db, { ...key, unit, quantity, provider: "fixture-native", environment: "test",
+      sourceOperationId: "native-usage", attemptId: unit, capability: "usage", occurredAt: date, outcome: "success",
+      evidence: "estimated", disposition: "overhead" });
+    assert.equal(event.quantity, stored);
+    assert.equal(event.amount_minor, null);
+  }
 });

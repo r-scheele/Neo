@@ -1,6 +1,7 @@
 import type { AppDatabase } from "../db";
 import { operationErrorMetadata } from "../../neo-core/operation-telemetry";
 import { recordCost, type CostInput } from "./events";
+import { findCostRate, findCostFx, priceCostQuantity } from "./pricing";
 
 // Cost observations must never undo an authoritative provider settlement.
 export async function observeOperatingCost(db: AppDatabase, source: string, observe: () => Promise<unknown>) {
@@ -13,6 +14,13 @@ export async function observeOperatingCost(db: AppDatabase, source: string, obse
   } finally {
     await db.execute("RELEASE SAVEPOINT neo_operating_cost_observation");
   }
+}
+
+export function modelCostProvider(baseUrl: string | undefined) {
+  const host = baseUrl?.trim() ? URL.parse(baseUrl.trim())?.hostname : "api.openai.com";
+  if (host === "api.openai.com") return "openai";
+  if (host === "api.deepseek.com") return "deepseek";
+  return "compatible-model-provider";
 }
 
 export type ModelTokenUsage = { inputTokens: number; cachedInputTokens: number; outputTokens: number };
@@ -36,13 +44,33 @@ export async function recordModelCost(db: AppDatabase, input: {
     return;
   }
   const { inputTokens, cachedInputTokens, outputTokens } = input.usage;
-  const priceOperation = input.provider === "openai"
-    ? (input.model === "gpt-5.6-luna" && inputTokens > 272_000 ? "usage-long-context" : "usage")
-    : input.provider === "deepseek" ? "usage" : undefined;
+  const baseRate = await findCostRate(db, { ...common, operation: "usage", category: "input", unit: "token" }, input.occurredAt);
+  const threshold = baseRate?.context_threshold?.replaceAll(",", "");
+  const priceOperation = threshold && inputTokens > Number(threshold) ? "usage-long-context" : baseRate ? "usage" : undefined;
   for (const [category, tokens] of [["input", inputTokens - cachedInputTokens], ["cached_input", cachedInputTokens], ["output", outputTokens]] as const) {
-    await recordCost(db, { ...common, category, priceOperation, unit: "token", quantity: String(tokens), volumeAccount: "neo-model",
-      evidence: tokens === 0 ? "non_billable" : "actual" });
+    const quantity = String(tokens);
+    const avoidedNgnMinor = category === "cached_input" && tokens > 0 && input.provider !== "mock" ? await cachedModelSavings(db, {
+      ...common, operation: priceOperation ?? common.operation, category, unit: "token", quantity,
+    }) : undefined;
+    await recordCost(db, { ...common, category, priceOperation, unit: "token", quantity, avoidedNgnMinor,
+      volumeAccount: "neo-model", evidence: tokens === 0 || input.provider === "mock" ? "non_billable" : "actual" });
   }
+}
+
+async function cachedModelSavings(db: AppDatabase,
+  input: Parameters<typeof findCostRate>[1] & { occurredAt: Date; quantity: string }) {
+  const standard = await findCostRate(db, { ...input, category: "input" }, input.occurredAt);
+  const cached = await findCostRate(db, input, input.occurredAt);
+  if (!standard || !cached || standard.metered_by_volume || cached.metered_by_volume
+    || standard.currency !== cached.currency || ![standard, cached].every((rate) => rate.confidence === "verified")) return;
+  const fx = standard.currency === "NGN" ? undefined : await findCostFx(db, standard.currency, input.occurredAt);
+  const ratio = standard.currency === "NGN" ? "1" : fx?.confidence === "verified" ? fx.ngn_minor_per_minor : undefined;
+  if (!ratio) return;
+  const fullPrice = await priceCostQuantity(db, standard, input.quantity);
+  const cachePrice = await priceCostQuantity(db, cached, input.quantity);
+  const row = await db.queryOne<{ savings: string }>(`SELECT round(greatest($1::numeric-$2::numeric,0)*$3::numeric,18) AS savings`,
+    [fullPrice.amount, cachePrice.amount, ratio]);
+  return row?.savings;
 }
 
 export type WhatsAppCostInput = Omit<CostInput, "capability" | "product" | "operation" | "category" | "unit" | "quantity" | "evidence"> & {
