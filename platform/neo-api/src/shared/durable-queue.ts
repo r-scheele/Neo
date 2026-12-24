@@ -253,6 +253,55 @@ export type ManagedOutboxClaimFilter = {
   match: readonly { domain: string; commandType: string; contractVersion: string }[];
 };
 
+export type ManagedOutboxDrain = { cancelled: number; reconciling: number; awaitingDeadline: number };
+
+/**
+ * Drains managed commands while claims are refused, without taking a dispatch lease. With `cancelUnsent` (the
+ * persisted stop) queued and unmarked claims are cancelled: nothing without a committed marker can have started.
+ * A marked attempt keeps its lease to report its own receipt; past the deadline it moves to reconciliation.
+ */
+export async function drainManagedOutbox(db: AppDatabase, input: {
+  match: ManagedOutboxClaimFilter["match"];
+  /** Read under the claim's shared permit lock in the drain transaction. */
+  mode: (transaction: AppDatabase) => Promise<{ drain: boolean; cancelUnsent: boolean }>;
+  now: string;
+}): Promise<ManagedOutboxDrain> {
+  return await db.transaction(async (transaction) => {
+    const result: ManagedOutboxDrain = { cancelled: 0, reconciling: 0, awaitingDeadline: 0 };
+    const mode = await input.mode(transaction);
+    if (!mode.drain) return result;
+    for (const { domain, commandType, contractVersion } of input.match) {
+      const rows = await transaction.query<OutboxRow>(
+        `SELECT * FROM outbox_commands WHERE domain = $1 AND command_type = $2 AND command_contract_version = $3
+           AND status IN ('pending', 'retry', 'processing') AND privacy_erased_at IS NULL ORDER BY id FOR UPDATE`,
+        [domain, commandType, contractVersion]);
+      for (const row of rows) {
+        const command = mapOutbox(row);
+        const marked = command.status === "processing" && durableOutboxDispatchStarted(command);
+        if (marked && command.leaseExpiresAt && command.leaseExpiresAt > input.now) {
+          result.awaitingDeadline += 1;
+          continue;
+        }
+        if (!marked && !mode.cancelUnsent) continue;
+        const status = marked ? "reconciling" : "cancelled";
+        await transaction.execute(
+          `UPDATE outbox_commands SET status = $2, reconciliation_status = $3, error_type = $4, error_message = $5,
+             lease_owner = NULL, lease_expires_at = NULL, updated_at = $6 WHERE id = $1`,
+          [command.id, status, marked ? "pending" : command.reconciliationStatus,
+            marked ? "AmbiguousProviderError" : "ManagedAdmissionStopped",
+            marked ? "Provider outcome requires verification." : "Cancelled before dispatch while admission was stopped.",
+            input.now]);
+        await insertAuditLogAsync(transaction, {
+          actor: { actorType: "system", actorId: "managed-outbox-drain" }, action: "outbox.managed_drained",
+          entityType: "outbox_command", entityId: command.id, before: { status: command.status }, after: { status },
+        });
+        result[marked ? "reconciling" : "cancelled"] += 1;
+      }
+    }
+    return result;
+  }, { requireTopLevel: true });
+}
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string;
   managedOutbox?: ManagedOutboxClaimFilter;

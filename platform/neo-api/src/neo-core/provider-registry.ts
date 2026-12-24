@@ -13,7 +13,7 @@ import {
   providerLifecycleFixtureFor, providerRegistryRules, type FixtureProviderOperation, type ProviderLifecycleFixture,
 } from "./provider-registry-rules";
 import { fixtureCertificationScope, readFixtureProviderCertification } from "../shared/provider-certification";
-import { NEO_PROVIDER_CAPABILITY, type ManagedOutboxClaimFilter } from "../shared/durable-queue";
+import { NEO_PROVIDER_CAPABILITY, type ManagedOutboxClaimFilter, drainManagedOutbox } from "../shared/durable-queue";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 
 export const PROVIDER_MANIFEST_SOURCES = ["direct", "import", "ai"] as const;
@@ -672,6 +672,22 @@ export function managedOutboxClaimFilter(
       return (await readLifecycleEnvironment(transaction, environment, "SHARE")).admission_stopped === false;
     },
   };
+}
+
+/** Stop-and-drain for the fixture's managed commands. Run by fence-aware workers while claims are refused. */
+export async function drainManagedProviderCommands(
+  db: AppDatabase, environment: AppEnv, fixture: ProviderLifecycleFixture | undefined, clock = () => new Date().toISOString(),
+) {
+  const trusted = providerLifecycleFixtureFor(db, environment, fixture);
+  return await drainManagedOutbox(db, {
+    match: PROVIDER_LIFECYCLE_MANAGED_COMMANDS,
+    now: clock(),
+    mode: async (transaction) => {
+      if (!trusted) return { drain: false, cancelUnsent: false };
+      const stopped = (await readLifecycleEnvironment(transaction, environment, "SHARE")).admission_stopped;
+      return { drain: stopped || trusted.enabled !== true, cancelUnsent: stopped };
+    },
+  });
 }
 
 export type ManagedStartAuthority = {

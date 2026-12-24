@@ -75,7 +75,7 @@ import { createUploadStorageFromEnv, type UploadStorage } from "../shared/upload
 import { webResponseForRequest } from "./web";
 import { neoProviderLifecycleFixtureReceiptResponse } from "./neo-provider-lifecycle-fixture";
 import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
-import { managedOutboxClaimFilter } from "../neo-core/provider-registry";
+import { drainManagedProviderCommands, managedOutboxClaimFilter } from "../neo-core/provider-registry";
 import { createManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
@@ -488,6 +488,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
+        if (lifecycleFixture) await drainManagedProviderCommands(db, env.APP_ENV, lifecycleFixture, input.fixtureClock);
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
