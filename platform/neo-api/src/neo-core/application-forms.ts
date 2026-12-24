@@ -26,7 +26,7 @@ type Field = {
   handling: "routine" | "applicant_only";
   options?: readonly Option[];
   group?: string;
-  repeat?: { group: "employment" | "education"; index: number };
+  repeat?: { group: string; index: number };
 };
 type Reason = "issuer_rejected" | "connection_refused" | "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
   | "sensitive_declaration" | "login" | "otp" | "captcha" | "assessment";
