@@ -5,31 +5,11 @@ import { createServer } from "node:http";
 import type { Browser } from "@playwright/test";
 
 import { createUser } from "../../src/commerce/commerce";
-import { createApplicationFormFixture, type ApplicationPortal, type ConfirmedApplicationPacket } from "../../src/neo-core/application-forms";
+import { applicationFormDigest, createApplicationFormFixture, type ApplicationPortal, type ConfirmedApplicationPacket } from "../../src/neo-core/application-forms";
 import { createNeoWorkspace } from "../../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../../src/shared/db";
 import { runDurableWorkerOnce } from "../../src/shared/durable-queue";
 
-const portal = {
-  version: "synthetic-jobs-v1",
-  fields: [
-    { name: "name", label: "Full name", kind: "text", required: true },
-    { name: "email", label: "Email address", kind: "email", required: true },
-    { name: "phone", label: "Telephone", kind: "tel", required: true },
-    { name: "region", label: "Preferred region", kind: "select-one", required: true,
-      options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
-    { name: "availability", label: "Availability", kind: "radio", group: "Availability", required: true,
-      options: [{ value: "soon", label: "Next month" }, { value: "later", label: "Later" }] },
-    { name: "updates", label: "Job updates", kind: "checkbox", required: false },
-    { name: "cv", label: "CV", kind: "file", required: true },
-    { name: "company", label: "Employer 1", kind: "text", required: true, group: "Employment", repeat: { group: "employment", index: 0 } },
-    { name: "company", label: "Employer 2", kind: "text", required: true, group: "Employment", repeat: { group: "employment", index: 1 } },
-    { name: "school", label: "School 1", kind: "text", required: true, group: "Education", repeat: { group: "education", index: 0 } },
-    { name: "school", label: "School 2", kind: "text", required: true, group: "Education", repeat: { group: "education", index: 1 } },
-  ],
-  handoffs: { declaration: "sensitive_declaration", login: "login", otp: "otp", captcha: "captcha", assessment: "assessment" },
-  submitLabel: "Send application",
-} satisfies ApplicationPortal;
 
 const additions = {
   unknown: '<label>New required answer <input name="unknown" required></label>',
@@ -68,19 +48,44 @@ function form(run: string, mode: Mode) {
     <button type="submit">Send application</button></form></html>`;
 }
 
+const portal = {
+  version: "synthetic-jobs-v1",
+  formDigest: applicationFormDigest(form("fixture-reference", "success"), "fixture-reference"),
+  fields: [
+    { name: "name", label: "Full name", handling: "routine", kind: "text", required: true },
+    { name: "email", label: "Email address", handling: "routine", kind: "email", required: true },
+    { name: "phone", label: "Telephone", handling: "routine", kind: "tel", required: true },
+    { name: "region", label: "Preferred region", handling: "routine", kind: "select-one", required: true,
+      options: [{ value: "north", label: "North" }, { value: "south", label: "South" }] },
+    { name: "availability", label: "Availability", handling: "routine", kind: "radio", group: "Availability", required: true,
+      options: [{ value: "soon", label: "Next month" }, { value: "later", label: "Later" }] },
+    { name: "updates", label: "Job updates", handling: "routine", kind: "checkbox", required: false },
+    { name: "cv", label: "CV", handling: "routine", kind: "file", required: true },
+    { name: "company", label: "Employer 1", handling: "routine", kind: "text", required: true, group: "Employment", repeat: { group: "employment", index: 0 } },
+    { name: "company", label: "Employer 2", handling: "routine", kind: "text", required: true, group: "Employment", repeat: { group: "employment", index: 1 } },
+    { name: "school", label: "School 1", handling: "routine", kind: "text", required: true, group: "Education", repeat: { group: "education", index: 0 } },
+    { name: "school", label: "School 2", handling: "routine", kind: "text", required: true, group: "Education", repeat: { group: "education", index: 1 } },
+  ],
+  handoffs: { declaration: "sensitive_declaration", login: "login", otp: "otp", captcha: "captcha", assessment: "assessment" },
+  submitLabel: "Send application",
+} satisfies ApplicationPortal;
+
 export async function ownedApplicationPortal() {
   const secret = randomUUID();
   const modes = new Map<string, Mode>();
   const posts = new Map<string, Buffer[]>();
-  const receipts = new Map<string, string>();
+  const receipts = new Map<string, { binding: string; dispatchRef: string; issuerReceipt: string }>();
+  const changed = new Map<string, (html: string) => string>();
   const traffic = new Map<string, { bytes: number; connections: number }>();
   let redirects = 0;
+  const receiptReads = new Map<string, number>();
   let port = 9483;
   const server = createServer((request, response) => {
     const url = new URL(request.url!, "http://127.0.0.1");
     const run = url.searchParams.get("run") ?? "";
-    const binding = /^application\/neo-([a-f0-9]{64})$/.exec(request.headers.accept ?? "")?.[1];
+    const dispatch = /^application\/neo-([a-f0-9]{64})\.([a-f0-9-]{36})$/.exec(request.headers.accept ?? "");
     const mode = modes.get(run) ?? "success";
+    if (url.pathname === "/receipt") receiptReads.set(run, (receiptReads.get(run) ?? 0) + 1);
     const socket = request.socket;
     response.setHeader("Connection", "close");
     // One request per connection. Count HTTP framing and headers in both directions.
@@ -88,13 +93,14 @@ export async function ownedApplicationPortal() {
       const prior = traffic.get(run) ?? { bytes: 0, connections: 0 };
       traffic.set(run, { bytes: prior.bytes + socket.bytesRead + socket.bytesWritten, connections: prior.connections + 1 });
     });
-    if (request.headers["x-fixture-authorization"] !== secret || !binding || !/^[a-f0-9-]{36}$/.test(run)) {
+    if (request.headers["x-fixture-authorization"] !== secret || !/^[a-f0-9-]{36}$/.test(run)) {
       response.writeHead(403).end();
     } else if (request.method === "GET" && url.pathname === "/form") {
       response.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'");
       response.setHeader("Content-Type", "text/html; charset=utf-8");
-      response.end(form(run, mode));
-    } else if (request.method === "POST" && url.pathname === "/submit") {
+      const page = form(run, mode);
+      response.end(changed.get(run)?.(page) ?? page);
+    } else if (request.method === "POST" && url.pathname === "/submit" && dispatch) {
       const parts: Buffer[] = [];
       let length = 0;
       request.on("data", (part: Buffer) => {
@@ -109,16 +115,16 @@ export async function ownedApplicationPortal() {
           response.writeHead(mode === "redirect307" ? 307 : 308, { Location: `/redirected?run=${run}` }).end();
           return;
         }
-        if (mode !== "uncertain") receipts.set(run, binding);
+        receipts.set(run, { binding: dispatch[1], dispatchRef: dispatch[2], issuerReceipt: randomUUID() });
         if (mode === "disconnect") socket.destroy();
         else response.end("A transport acknowledgement is not an application receipt.");
       });
     } else if (url.pathname === "/redirected") {
       redirects++;
       response.writeHead(405).end();
-    } else if (request.method === "GET" && url.pathname === "/receipt" && receipts.has(run)) {
+    } else if (request.method === "GET" && url.pathname === "/receipt" && !dispatch && mode !== "uncertain" && receipts.has(run)) {
       response.setHeader("Content-Type", "application/json");
-      response.end(JSON.stringify({ status: "accepted", runId: mode === "wrong_receipt" ? randomUUID() : run, binding: receipts.get(run) }));
+      response.end(JSON.stringify({ status: "accepted", runId: mode === "wrong_receipt" ? randomUUID() : run, ...receipts.get(run) }));
     } else {
       response.writeHead(404).end();
     }
@@ -140,7 +146,7 @@ export async function ownedApplicationPortal() {
     }
   }
   return {
-    origin: `http://127.0.0.1:${port}`, secret, posts, mode: (id: string, mode: Mode) => modes.set(id, mode),
+    origin: `http://127.0.0.1:${port}`, secret, posts, receiptReads, change: (id: string, transform: (html: string) => string) => changed.set(id, transform), mode: (id: string, mode: Mode) => modes.set(id, mode),
     redirected: () => redirects, traffic: (id: string) => traffic.get(id) ?? { bytes: 0, connections: 0 },
     close: () => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
@@ -182,7 +188,7 @@ export async function applicationHarness(browser: (runId: string) => Promise<Bro
         handoffs.set(id, result.reason);
       },
     };
-    const makeService = (database = db) => createApplicationFormFixture(database, config);
+    const makeService = (database = db, registration = portal as ApplicationPortal) => createApplicationFormFixture(database, { ...config, portal: registration });
     const service = makeService();
     const tick = async (runtime = service) => runDurableWorkerOnce(db, {
       inbox: () => { throw new Error("Unexpected fixture inbox"); },
@@ -215,7 +221,7 @@ export async function applicationHarness(browser: (runId: string) => Promise<Bro
       await service.confirm(actor, id, { sessionId: "test-session", token: review.token, eventId: randomUUID() });
       return review;
     };
-    return { actor, packets, handoffs, service, makeService, tick, packet, start, approve, now,
+    return { actor, packets, handoffs, portal, service, makeService, tick, packet, start, approve, now,
       advance: (ms: number) => { offset += ms; } };
   }
 }

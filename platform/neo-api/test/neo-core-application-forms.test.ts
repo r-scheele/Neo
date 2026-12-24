@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import test from "node:test";
 
 import { chromium, type Browser } from "@playwright/test";
@@ -33,6 +34,7 @@ test("deterministic application forms through the durable browser worker", {
     assert.equal(review.fields.length, 11);
     assert.deepEqual(review.fields.map(({ field }) => field).slice(-4),
       ["employment.0.company", "employment.1.company", "education.0.school", "education.1.school"]);
+    assert.equal(review.fields.find(({ field }) => field === "region")?.value, "South");
     assert.equal(review.fields[1].sourceEvent, draft.facts.email?.sourceEvent);
     assert.equal(review.fields[1].version, "v1");
     assert.match(JSON.stringify(review.fields[6].value), /sha256/);
@@ -99,6 +101,9 @@ test("deterministic application forms through the durable browser worker", {
       await first.tick();
       assert.equal(first.handoffs.get(id), change === "form" ? "form_changed" : "approval_changed");
       noPost(id);
+      assert.equal((await status(id)).status, "blocked");
+      assert.equal(fixture.receiptReads.get(id), undefined);
+      assert.equal(await first.service.reconcile(first.actor, id), false);
       assert.equal((await status(id)).receipt, null);
     }
   });
@@ -130,7 +135,8 @@ test("deterministic application forms through the durable browser worker", {
     await first.tick();
     browsers.delete(id);
     await first.tick(first.makeService());
-    assert.equal((await status(id)).status, "pending_verification");
+    assert.equal((await status(id)).status, "blocked");
+    assert.equal(fixture.receiptReads.get(id), undefined);
     noPost(id);
   });
 
@@ -177,6 +183,109 @@ test("deterministic application forms through the durable browser worker", {
     first.advance(30_001);
     await first.tick(first.makeService());
     assert.equal((await status(id)).receipt, id);
+    assert.equal(fixture.posts.get(id)?.length, 1);
+  });
+
+  await t.test("a revised packet cannot send again after an uncertain attempt; a late trusted receipt reconciles", async () => {
+    const draft = first.packet();
+    const { id, key: originalKey } = await first.start(draft);
+    fixture.mode(id, "uncertain");
+    await first.tick();
+    await first.approve(id);
+    await first.tick();
+    await first.tick();
+    assert.equal((await status(id)).status, "pending_verification");
+    const updated = { ...draft, scope: { ...draft.scope, revision: draft.scope.revision + 1 }, expiresAt: draft.expiresAt + 1 };
+    const key = first.service.packetBinding(first.actor, updated);
+    assert.equal(typeof key, "string");
+    first.packets.set(key as string, updated);
+    assert.deepEqual(await first.service.start(first.actor, key as string),
+      { status: "human_handoff", reason: "duplicate_attempt" });
+    assert.equal(await first.service.reconcile(first.actor, id), false);
+    fixture.mode(id, "success");
+    assert.equal(await first.makeService().reconcile(first.actor, id), true);
+    assert.equal((await status(id)).status, "verified");
+    assert.equal(await first.service.reconcile(first.actor, id), false);
+    assert.equal((await first.service.start(first.actor, originalKey)).status, "verified");
+    assert.equal(fixture.receiptReads.get(id), 3);
+    assert.equal(fixture.posts.get(id)?.length, 1);
+  });
+
+  await t.test("different approved revisions of one task can dispatch at most once", async () => {
+    const a = first.packet();
+    const b = { ...a, scope: { ...a.scope, revision: 2 } };
+    const [one, two] = await Promise.all([first.start(a), first.start(b)]);
+    await first.tick();
+    await first.tick();
+    await Promise.all([first.approve(one.id), first.approve(two.id)]);
+    for (let i = 0; i < 2; i++) await Promise.all([first.tick(), first.tick()]);
+    assert.equal((fixture.posts.get(one.id)?.length ?? 0) + (fixture.posts.get(two.id)?.length ?? 0), 1);
+    const refused = fixture.posts.has(one.id) ? two.id : one.id;
+    assert.equal(first.handoffs.get(refused), "duplicate_attempt");
+    assert.equal((await status(refused)).status, "blocked");
+  });
+
+  await t.test("visible wording and resources must match the registered form", async (caseTest) => {
+    let connections = 0;
+    const unexpected = createServer((socket) => { connections++; socket.destroy(); });
+    await new Promise<void>((resolve, reject) =>
+      unexpected.once("error", reject).listen(0, "127.0.0.1", resolve));
+    caseTest.after(() => new Promise<void>((resolve) => unexpected.close(() => resolve())));
+    const address = unexpected.address();
+    assert.ok(address && typeof address !== "string");
+    const offOrigin = `http://127.0.0.1:${address.port}`;
+    for (const change of [
+      (html: string) => html.replace('Full name <input name="name"', 'Guarantor name <input name="name" aria-label="Full name"'),
+      (html: string) => html.replace('<button type="submit">', '<p>By sending I declare under oath.</p><button type="submit">'),
+      (html: string) => html.replace('<label for="region">', '<p>Choose where you will not work.</p><label for="region">'),
+      (html: string) => html.replace('name="name" required', 'name="name" placeholder="Referee" title="Referee" dirname="extra" required'),
+      (html: string) => html.replace('<option value="north">', '<optgroup label="Exclude"><option value="north">').replace('</select>', '</optgroup></select>'),
+      (html: string) => html.replace('<fieldset><legend>Employment', '<fieldset><legend>Employers who fired you'),
+      (html: string) => html.replace('<label>Full name', '<label hidden>Full name'),
+      (html: string) => html.replace('<meta charset="utf-8">', `<meta charset="utf-8"><link rel="preconnect" href="${offOrigin}"><link rel="stylesheet" href="/style.css"><img src="${offOrigin}/image">`),
+    ]) {
+      const { id } = await first.start();
+      fixture.change(id, change);
+      await first.tick();
+      assert.equal(first.handoffs.get(id), "form_changed");
+      noPost(id);
+    }
+    assert.equal(connections, 0);
+  });
+
+  await t.test("an explicitly applicant-only mapped checkbox requires a human", () => {
+    const service = first.makeService(db, { ...first.portal, fields: first.portal.fields.map((field) =>
+      field.name === "updates" ? { ...field, handling: "applicant_only" } : field) });
+    const packet = first.packet();
+    packet.facts.updates!.value = true;
+    assert.deepEqual(service.packetBinding(first.actor, packet),
+      { status: "human_handoff", reason: "sensitive_declaration", field: "updates" });
+  });
+
+  await t.test("inspection interrupted after reservation can recover and still submit safely", async () => {
+    const { id } = await first.start();
+    const command = await claimNextOutboxCommand(db, "lost-after-inspection-reservation", {
+      now: first.now().toISOString(), browserWorkspaceId: first.actor.workspaceId,
+    });
+    assert.ok(command?.leaseExpiresAt);
+    let transactions = 0;
+    const interrupted = new Proxy(db, {
+      get(target, property) {
+        if (property === "transaction") return async (work: Parameters<typeof db.transaction>[0]) => {
+          if (++transactions > 1) throw new Error("Interrupted inspection");
+          return target.transaction(work);
+        };
+        const value = Reflect.get(target, property);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await assert.rejects(first.makeService(interrupted).browserStep.execute(command), /Interrupted inspection/);
+    first.advance(30_001);
+    await first.tick(first.makeService());
+    await first.approve(id);
+    await first.tick();
+    await first.tick();
+    assert.equal((await status(id)).status, "verified");
     assert.equal(fixture.posts.get(id)?.length, 1);
   });
 

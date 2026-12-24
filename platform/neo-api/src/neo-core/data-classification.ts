@@ -214,6 +214,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_application_attempts", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "task_id", "packet_binding", "dispatch_ref", "issuer_receipt"],
+    nonSensitiveFields: ["run_id", "workspace_id", "origin", "receipt_checks"],
+    retention: { kind: "while_active", note: "Synthetic dispatch and receipt references fence duplicate applications. Applicant answers and documents are excluded." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Attempts cascade with the fixture run, originating workspace or user." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_procedure_versions", category: "workspace_metadata",
     privacySensitiveFields: [],
     retention: { kind: "while_active", note: "Keep published contracts for historical runs, including after deprecation." },

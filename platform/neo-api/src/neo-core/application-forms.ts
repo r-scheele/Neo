@@ -1,6 +1,4 @@
-/// <reference lib="dom" />
-
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { Browser, Page } from "@playwright/test";
 
@@ -25,11 +23,12 @@ type Field = {
   label: string;
   kind: "text" | "email" | "tel" | "select-one" | "radio" | "checkbox" | "file";
   required: boolean;
+  handling: "routine" | "applicant_only";
   options?: readonly Option[];
   group?: string;
   repeat?: { group: "employment" | "education"; index: number };
 };
-type Reason = "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
+type Reason = "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
   | "sensitive_declaration" | "login" | "otp" | "captcha" | "assessment";
 type Handoff = { status: "human_handoff"; reason: Reason; field?: string };
 type Prepared = { field: Field; value: Answer; provenance: Provenance }[];
@@ -37,6 +36,7 @@ type Prepared = { field: Field; value: Answer; provenance: Provenance }[];
 export type ApplicationPortal = {
   // Registration is server-owned and only used with the loopback fixture runtime.
   version: string;
+  formDigest: string;
   fields: readonly Field[];
   handoffs: Readonly<Record<string, Reason>>;
   submitLabel: string;
@@ -51,6 +51,9 @@ const factKey = (field: Field) => field.repeat
   : field.name;
 const handoff = (reason: Reason, field?: string): Handoff =>
   ({ status: "human_handoff", reason, ...(field ? { field } : {}) });
+export const applicationFormDigest = (html: string, runId: string) =>
+  hash(html.replace(`/submit?run=${runId}`, "/submit?run={fixture-run}"));
+const personalDeclaration = /declar|certif|attest|penalty|perjury|criminal record|authori[sz]ed to work|signature/i;
 const isAttachment = (value: Answer): value is Attachment => typeof value === "object" && value !== null;
 
 function validValue(field: Field, value: Answer): boolean {
@@ -69,6 +72,7 @@ function prepare(portal: ApplicationPortal, actor: Actor, packet: ConfirmedAppli
   const entries: Prepared = [];
   for (const field of portal.fields) {
     const key = factKey(field);
+    if (field.handling !== "routine" || personalDeclaration.test(field.label)) return handoff("sensitive_declaration", key);
     const fact = Object.hasOwn(packet.facts, key) ? packet.facts[key] : undefined;
     if (!fact || !sameActor(actor, fact) || fact.confidence !== "confirmed" || fact.provenance !== "participant_confirmed"
       || !identifier(fact.sourceEvent) || !identifier(fact.version) || !validValue(field, fact.value)) {
@@ -85,6 +89,7 @@ function prepare(portal: ApplicationPortal, actor: Actor, packet: ConfirmedAppli
 function reviewValues(entries: Prepared) {
   return entries.map(({ field, value, provenance }) => ({
     field: factKey(field), label: field.label,
+    displayValue: isAttachment(value) ? value.name : field.options?.find((option) => option.value === value)?.label ?? value,
     value: isAttachment(value) ? { name: value.name, mimeType: value.mimeType, sha256: hash(value.bytes) } : value,
     ...provenance,
   }));
@@ -92,7 +97,7 @@ function reviewValues(entries: Prepared) {
 
 function validatePortal(portal: ApplicationPortal) {
   const names = portal.fields.map(factKey);
-  if (!identifier(portal.version) || !portal.submitLabel.trim() || !names.length || names.length > 32
+  if (!identifier(portal.version) || !/^[a-f0-9]{64}$/.test(portal.formDigest) || !portal.submitLabel.trim() || !names.length || names.length > 32
     || new Set(names).size !== names.length || names.some((name) => !identifier(name))) throw new Error("Invalid application portal mapping.");
   for (const field of portal.fields) {
     if (!field.label.trim() || Object.hasOwn(portal.handoffs, factKey(field))
@@ -116,15 +121,48 @@ function expectedControls(portal: ApplicationPortal) {
   });
 }
 
+// Narrow DOM shapes keep browser types out of the backend's global TypeScript libraries.
+type BrowserNode = {
+  tagName: string;
+  textContent: string | null;
+  hasAttribute(name: string): boolean;
+  getAttribute(name: string): string | null;
+  querySelector(selector: string): BrowserNode | null;
+  querySelectorAll(selector: string): ArrayLike<BrowserNode>;
+  closest(selector: string): BrowserNode | null;
+  matches(selector: string): boolean;
+};
+type BrowserControl = BrowserNode & {
+  name?: string;
+  type?: string;
+  required?: boolean;
+  disabled?: boolean;
+  checked?: boolean;
+  value: string;
+  labels?: ArrayLike<BrowserNode>;
+  selectedIndex?: number;
+  options: ArrayLike<BrowserNode & { value: string; label: string }>;
+};
+type BrowserForm = {
+  elements: ArrayLike<BrowserControl>;
+  action: string;
+  method: string;
+  enctype: string;
+  target: string;
+  noValidate: boolean;
+  checkValidity(): boolean;
+};
+type BrowserTemplate = { innerHTML: string; content: Pick<BrowserNode, "querySelectorAll"> };
+
 async function inspect(page: Page, portal: ApplicationPortal, submit: string): Promise<Handoff | undefined> {
   if (await page.locator("form").count() !== 1 || await page.locator("iframe, object, embed").count()) return handoff("form_changed");
   const form = page.locator("form");
   const observed = await form.evaluate((node) => {
-    const form = node as HTMLFormElement;
+    const form = node as unknown as BrowserForm;
     const controls = Array.from(form.elements).filter((element) => element.tagName !== "FIELDSET").slice(0, 65).map((item) => {
-      const element = item as HTMLInputElement;
+      const element = item;
       const kind = element.type ?? element.tagName.toLowerCase();
-      const select = element instanceof HTMLSelectElement ? element : null;
+      const select = element.tagName === "SELECT" ? element : null;
       return {
         name: element.name ?? "", kind, required: Boolean(element.required),
         autocomplete: element.getAttribute("autocomplete") ?? "",
@@ -133,7 +171,10 @@ async function inspect(page: Page, portal: ApplicationPortal, submit: string): P
         disabled: element.matches(":disabled"),
         altered: ["formaction", "formenctype", "formmethod", "formnovalidate", "formtarget", "multiple",
           "readonly", "pattern", "maxlength", "minlength", "min", "max", "step", "hidden", "aria-labelledby",
-          "contenteditable", "aria-describedby", "aria-description"].some((name) => element.hasAttribute(name))
+          "contenteditable", "aria-describedby", "aria-description", "placeholder", "title", "dirname"].some((name) => element.hasAttribute(name))
+          || Boolean(element.closest("[hidden], [inert]"))
+          || (element.hasAttribute("aria-label") && Boolean(element.labels?.length)
+            && element.getAttribute("aria-label")?.trim() !== Array.from(element.labels ?? [], (label) => label.textContent).join(" ").trim())
           || (kind === "checkbox" || kind === "radio" ? element.checked
             : select ? select.selectedIndex !== 0 : Boolean(element.value)),
         value: kind === "checkbox" || kind === "radio" ? element.value : "",
@@ -172,19 +213,29 @@ async function inspect(page: Page, portal: ApplicationPortal, submit: string): P
 async function fill(page: Page, portal: ApplicationPortal, entries: Prepared) {
   const form = page.locator("form");
   const selected = new Set(entries.map(({ field }) => field));
-  for (const field of portal.fields.filter((field) => !selected.has(field))) {
-    await form.locator(`[name="${factKey(field)}"]`).evaluateAll((nodes) => {
-      for (const node of nodes) (node as HTMLInputElement).disabled = true;
-    });
-  }
+  const omit = portal.fields.filter((field) => !selected.has(field)).map(factKey);
+  const values = entries.flatMap(({ field, value }) =>
+    field.kind === "select-one" || isAttachment(value) ? [] : [{ name: factKey(field), value }]);
+  // The DOM has already matched the registered names, types and accessible labels.
+  await form.evaluate((node, { omit, values }) => {
+    const controls = Array.from((node as unknown as BrowserForm).elements);
+    for (const control of controls) {
+      if (!control.name) continue;
+      if (omit.includes(control.name)) {
+        control.disabled = true;
+        continue;
+      }
+      const answer = values.find(({ name }) => name === control.name);
+      if (!answer) continue;
+      if (control.type === "radio") control.checked = control.value === answer.value;
+      else if (control.type === "checkbox") control.checked = answer.value === true;
+      else if (typeof answer.value === "string") control.value = answer.value;
+    }
+  }, { omit, values });
   for (const { field, value } of entries) {
-    const label = field.kind === "radio" ? field.options!.find((option) => option.value === value)!.label : field.label;
-    const control = form.locator(`[name="${factKey(field)}"]`).and(form.getByLabel(label, { exact: true }));
-    if (field.kind === "radio") await control.check();
-    else if (field.kind === "checkbox") await control.setChecked(value === true);
-    else if (field.kind === "select-one") await control.selectOption(value as string);
+    const control = form.locator(`[name="${factKey(field)}"]`).and(form.getByLabel(field.label, { exact: true }));
+    if (field.kind === "select-one") await control.selectOption({ value: value as string });
     else if (isAttachment(value)) await control.setInputFiles({ name: value.name, mimeType: value.mimeType, buffer: value.bytes });
-    else await control.fill(value as string);
   }
 }
 
@@ -218,6 +269,7 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
   credential: string;
   onHandoff: (actor: Actor, runId: string, result: Handoff) => Promise<void>;
 }) {
+  config = { ...config, fixture: { ...config.fixture } };
   const portal = structuredClone(config.portal);
   validatePortal(portal);
   const now = () => (config.now?.() ?? new Date()).getTime();
@@ -235,6 +287,27 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
     "SELECT request_id, actor_user_id FROM neo_browser_runs WHERE workspace_id = $1 AND id = $2",
     [config.fixture.workspaceId, id],
   );
+  const attemptForRun = (actor: Actor, id: string) => db.queryOne<{
+    packet_binding: string; dispatch_ref: string; issuer_receipt: string | null;
+  }>("SELECT packet_binding, dispatch_ref, issuer_receipt FROM neo_application_attempts WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3",
+    [id, actor.workspaceId, actor.actorUserId]);
+  const existingAttempt = (actor: Actor, taskId: string) => db.queryOne<{ run_id: string }>(
+    "SELECT run_id FROM neo_application_attempts WHERE workspace_id = $1 AND actor_user_id = $2 AND task_id = $3 AND origin = $4",
+    [actor.workspaceId, actor.actorUserId, taskId, config.fixture.origin],
+  );
+  const credentialHeaders = { "x-fixture-authorization": config.credential };
+  async function recordReceipt(actor: Actor, runId: string, response: Response) {
+    const attempt = await attemptForRun(actor, runId);
+    if (!attempt || response.status !== 200 || response.headers.get("content-type") !== "application/json") return false;
+    const evidence = await response.json() as { status?: unknown; runId?: unknown; binding?: unknown; dispatchRef?: unknown; issuerReceipt?: unknown } | null;
+    if (evidence?.status !== "accepted" || evidence.runId !== runId || evidence.binding !== attempt.packet_binding
+      || evidence.dispatchRef !== attempt.dispatch_ref || typeof evidence.issuerReceipt !== "string"
+      || !/^[a-f0-9-]{36}$/.test(evidence.issuerReceipt)) return false;
+    const settled = await db.queryOne(`UPDATE neo_application_attempts SET issuer_receipt = $1
+      WHERE run_id = $2 AND workspace_id = $3 AND actor_user_id = $4
+      AND (issuer_receipt IS NULL OR issuer_receipt = $1) RETURNING run_id`, [evidence.issuerReceipt, runId, actor.workspaceId, actor.actorUserId]);
+    return Boolean(settled);
+  }
   const adapter: NeoBrowserFixtureAdapter = {
     async execute({ workspaceId, origin, credentialRef, runId, phase, signal, enabled, request }) {
       if (workspaceId !== config.fixture.workspaceId || origin !== config.fixture.origin
@@ -245,12 +318,10 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
       const suffix = `?run=${runId}`;
       const form = `${origin}/form${suffix}`;
       const submit = `${origin}/submit${suffix}`;
-      const headers = { "x-fixture-authorization": config.credential, accept: `application/neo-${run.request_id}` };
       if (phase === "verify") {
-        const response = await request(`${origin}/receipt${suffix}`, { headers });
-        if (response.status !== 200 || response.headers.get("content-type") !== "application/json") return false;
-        const evidence = await response.json() as { status?: unknown; runId?: unknown; binding?: unknown } | null;
-        return evidence?.status === "accepted" && evidence.runId === runId && evidence.binding === run.request_id;
+        if (!await attemptForRun(actor, runId)) return false;
+        const response = await request(`${origin}/receipt${suffix}`, { headers: credentialHeaders });
+        return enabled() && await recordReceipt(actor, runId, response);
       }
 
       const report = async (result: Handoff) => {
@@ -278,15 +349,20 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
         let acknowledged = false;
         let denied = false;
         let formLoaded = false;
+        let changedHtml: string | undefined;
         await context.route("**/*", async (route) => {
           const pending = route.request();
           try {
             if (!enabled() || pending.frame() !== page.mainFrame() || !pending.isNavigationRequest()) throw new Error();
             if (!formLoaded && pending.url() === form && pending.method() === "GET") {
               formLoaded = true;
-              const response = await request(form, { headers });
-              await route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers),
-                body: Buffer.from(await response.arrayBuffer()) });
+              const response = await request(form, { headers: credentialHeaders });
+              const html = await response.text();
+              if (response.ok && applicationFormDigest(html, runId) !== portal.formDigest) changedHtml = html;
+              // Only the registered document is rendered. Strip all portal-supplied response headers.
+              await route.fulfill({ status: response.status, contentType: "text/html; charset=utf-8",
+                headers: { "content-security-policy": "default-src 'none'; form-action 'self'; base-uri 'none'" },
+                body: response.ok && changedHtml === undefined ? html : "" });
               return;
             }
             if (!armed || attempted || pending.url() !== submit || pending.method() !== "POST") throw new Error();
@@ -301,7 +377,19 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
               await report(fresh && "reason" in fresh ? fresh : handoff("approval_changed"));
               throw new Error();
             }
-            const response = await request(submit, { method: "POST", headers: { ...headers, "content-type": contentType },
+            if (!enabled() || !current) throw new Error();
+            const dispatchRef = randomUUID();
+            const reserved = await db.queryOne(`INSERT INTO neo_application_attempts
+              (run_id, workspace_id, actor_user_id, task_id, origin, packet_binding, dispatch_ref)
+              VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING run_id`,
+              [runId, actor.workspaceId, actor.actorUserId, current.scope.taskId, origin, run.request_id, dispatchRef]);
+            if (!reserved) {
+              await report(handoff("duplicate_attempt"));
+              throw new Error();
+            }
+            // The dispatch reference travels only on POST. A receipt lookup cannot supply or infer it.
+            const response = await request(submit, { method: "POST",
+              headers: { ...credentialHeaders, accept: `application/neo-${run.request_id}.${dispatchRef}`, "content-type": contentType },
               body: new Uint8Array(body) });
             acknowledged = response.ok;
             await route.fulfill({ status: response.status, body: "" });
@@ -311,12 +399,34 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
           }
         });
         const response = await page.goto(form, { waitUntil: "domcontentloaded" });
-        if (!response?.ok() || denied) return false;
+        if (!response?.ok()) return false;
+        if (changedHtml !== undefined) {
+          // A detached template is inert. Inspect changed controls only to classify the handoff.
+          const controls = await page.evaluate((html) => {
+            const { document } = globalThis as unknown as { document: { createElement(tagName: string): BrowserTemplate } };
+            const template = document.createElement("template");
+            template.innerHTML = html;
+            return Array.from(template.content.querySelectorAll("input, select, textarea, button")).slice(0, 65).map((node) => ({
+              name: node.getAttribute("name") ?? "", kind: node.getAttribute("type") ?? node.tagName.toLowerCase(),
+              required: node.hasAttribute("required"), autocomplete: node.getAttribute("autocomplete") ?? "",
+            }));
+          }, changedHtml);
+          for (const control of controls) {
+            if (Object.hasOwn(portal.handoffs, control.name)) return report(handoff(portal.handoffs[control.name]));
+            if (control.kind === "password") return report(handoff("login"));
+            if (control.autocomplete.split(/\s+/).includes("one-time-code")) return report(handoff("otp"));
+            const field = portal.fields.find((field) => factKey(field) === control.name);
+            if (!field && control.name && control.required) return report(handoff("unknown_required_field"));
+            if (field && control.kind === "textarea") return report(handoff("unsupported_field"));
+          }
+          return report(handoff("form_changed"));
+        }
+        if (denied) return report(handoff("form_changed"));
         const problem = await inspect(page, portal, submit);
         if (problem) return report(problem);
         if (phase === "inspect") return enabled() && !denied;
         await fill(page, portal, prepared.entries);
-        const valid = await page.locator("form").evaluate((node) => (node as HTMLFormElement).checkValidity());
+        const valid = await page.locator("form").evaluate((node) => (node as unknown as BrowserForm).checkValidity());
         if (!valid) return report(handoff("missing_confirmed_fact"));
         armed = true;
         await page.locator("form").getByRole("button", { name: portal.submitLabel, exact: true }).click();
@@ -329,6 +439,13 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
   };
   const runtime = createNeoBrowserFixtureRuntime(db, { ...config, adapter });
 
+  async function viewRun(actor: Actor, run: Awaited<ReturnType<typeof runtime.get>>) {
+    const attempt = await attemptForRun(actor, run.id);
+    if (attempt?.issuer_receipt) return { ...run, status: "verified" as const, receipt: run.id, issuerReceipt: attempt.issuer_receipt, failure: null };
+    if (attempt) return { ...run, status: "pending_verification" as const };
+    return run.failure === "submit_uncertain" ? { ...run, failure: "fixture_unverified" } : run;
+  }
+
   return {
     async start(actor: Actor, requestId: string) {
       if (!/^[a-f0-9]{64}$/.test(requestId)) return handoff("missing_confirmed_fact");
@@ -337,8 +454,15 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
       if (!prepared || !("requestId" in prepared) || prepared.requestId !== requestId) {
         return prepared && "reason" in prepared ? prepared : handoff("missing_confirmed_fact");
       }
+      if (!packet) return handoff("missing_confirmed_fact");
+      const previous = await existingAttempt(actor, packet.scope.taskId);
+      if (previous) {
+        const existing = await runtime.get(actor, previous.run_id);
+        const bound = await locateRun(existing.id);
+        return bound?.request_id === requestId ? viewRun(actor, existing) : handoff("duplicate_attempt");
+      }
       return runtime.start(actor, { requestId, origin: config.fixture.origin, credentialRef: config.fixture.credentialRef,
-        stepLimit: 3, costLimit: 4, timeLimitMs: 120_000 });
+        stepLimit: 4, costLimit: 5, timeLimitMs: 120_000 });
     },
     // The owner calls this before storing a server-resolved packet under its exact binding.
     packetBinding(actor: Actor, packet: ConfirmedApplicationPacket) {
@@ -355,13 +479,44 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
         return prepared && "reason" in prepared ? prepared : handoff("approval_changed");
       }
       const review = await runtime.preview(actor, runId, sessionId);
-      return { ...review, destination: `${config.fixture.origin}/submit?run=${runId}`, fields: prepared.values };
+      const fields = prepared.values.map((field, index) => prepared.entries[index].field.options
+        ? { ...field, value: field.displayValue }
+        : field);
+      return { ...review, destination: `${config.fixture.origin}/submit?run=${runId}`, fields };
     },
     confirm: runtime.confirm,
-    async get(actor: Actor, id: string) {
+    get: async (actor: Actor, id: string) => viewRun(actor, await runtime.get(actor, id)),
+    async reconcile(actor: Actor, id: string) {
       const run = await runtime.get(actor, id);
-      return run.checkpoint === "verify" && run.status !== "verified"
-        ? { ...run, status: "pending_verification" as const } : run;
+      const attempt = await attemptForRun(actor, id);
+      if (!attempt || attempt.issuer_receipt || run.status === "queued" || !config.enabled()
+        || Date.parse(run.deadline) <= now() || (config.environment !== "test" && config.environment !== "local")) return false;
+      // Bound receipt-only reconciliation independently after the runtime finishes.
+      const reserved = await db.queryOne(`UPDATE neo_application_attempts SET receipt_checks = receipt_checks + 1
+        WHERE run_id = $1 AND workspace_id = $2 AND actor_user_id = $3 AND issuer_receipt IS NULL
+        AND receipt_checks < 2 RETURNING run_id`, [id, actor.workspaceId, actor.actorUserId]);
+      const windowMs = Math.min(4_000, Date.parse(run.deadline) - now());
+      if (!reserved || !config.enabled() || windowMs <= 0) return false;
+      // The runtime constructor validates this exact loopback origin.
+      try {
+        const response = await fetch(`${config.fixture.origin}/receipt?run=${id}`, {
+          headers: credentialHeaders, redirect: "manual", signal: AbortSignal.timeout(windowMs),
+        });
+        if (!response.body) return false;
+        const parts: Uint8Array[] = [];
+        let bytes = 0;
+        for await (const part of response.body) {
+          bytes += part.length;
+          if (bytes > 64 * 1024) return false;
+          parts.push(part);
+        }
+        await runtime.get(actor, id);
+        if (!config.enabled() || Date.parse(run.deadline) <= now()) return false;
+        return await recordReceipt(actor, id, new Response(new Uint8Array(Buffer.concat(parts, bytes)),
+          { status: response.status, headers: response.headers }));
+      } catch {
+        return false;
+      }
     },
     stop: runtime.stop,
     browserStep: runtime.browserStep,

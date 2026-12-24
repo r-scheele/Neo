@@ -113,7 +113,7 @@ async function main() {
               if (result.status === "verified") assert.equal(connections, 4);
               if (samplingError) throw samplingError;
               const { cpuSeconds, peakBytes } = tracker.result();
-              assert.ok(peakBytes > 0 && cpuSeconds > 0);
+              assert.ok(peakBytes > 0 && Number.isFinite(cpuSeconds) && cpuSeconds >= 0);
               return { concurrency, scenario, outcome: result.status, batch, slot: index + 1, startupSeconds: (ready - start) / 1_000,
                 executionSeconds, cpuSeconds, peakBytes, bytes };
             } finally {
@@ -133,7 +133,7 @@ async function main() {
     }
     console.table(results);
     console.log("Startup ends when Playwright connects. Execution includes review and durable-worker operations.");
-    console.log("CPU and summed resident memory are sampled process-tree estimates (100 ms); short-lived processes can be missed.");
+    console.log("CPU includes Chromium startup and excludes Node and PostgreSQL. CPU and summed RSS are sampled every 100 ms; short-lived processes can be missed. RSS counts shared pages per process. Linux ps can round CPU to whole seconds.");
     console.log("Bytes are loopback HTTP request and response bytes, including headers; exclude Playwright and PostgreSQL traffic.");
     console.log("Loopback fixtures understate real network latency and page weight. The failed scenario deliberately withholds the receipt; other failures are reported as observed.");
   } finally {
