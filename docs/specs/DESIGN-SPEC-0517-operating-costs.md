@@ -31,6 +31,16 @@ The response includes:
 
 ## Unmetered seams
 
-The normal WhatsApp planner and reply/composer calls, conversation grading and review, fallback web lookup, catalogue/Meta Graph operations, direct WhatsApp sends, Flow and media calls lack a stable cost receipt at an owned integration boundary here. The separately owned notification dispatcher can call the exported recorder. There is no live transcription adapter in this checkout.
+| Runtime path under `platform/neo-api/src` | Calls without automatic cost events |
+| --- | --- |
+| `shared/whatsapp-provider.ts` | Standard WhatsApp model planner, about/reply generation, model-provided web lookup, direct and existing outbox sends, Meta media upload/download, catalogue, and Flow/Graph calls. The separate notification dispatcher can use the exported recorder. |
+| `shared/conversation-review.ts` | Model grading, review and retry attempts. |
+| `shared/payments.ts`, `neo-core/programme-payment-intents.ts` | Paystack and Flutterwave checkout initialisation, charge/verification, refunds, status lookups, and programme sandbox checkout. |
+| `shared/payout-provider.ts`, `shared/identity.ts`, `shared/nin-verification.ts` | Paystack recipients, transfers, transfer reconciliation, balance, bank account resolution and Dojah NIN checks. |
+| `shared/shipments.ts` | Kwik and Sendbox delivery quotes, booking and tracking. |
+| `shared/uploads.ts`, `entry/neo-document-scanner.ts` | Object storage requests and capacity, plus local document scan work. |
+| `homes/homes-workplace-places.ts`, `homes/mobile-maps-details/places.ts`, `homes/mobile-maps-details/providers/` | Places, geocoding, amenities, routing and tile reads. |
+| `neo-core/browser-runtime.ts`, `shared/guarded-https.ts`, `shared/provider-canary.ts` | Browser fixture usage, arbitrary qualified integration reads and provider certification/canary calls. |
+| Source integration pending | Transcription, image processing, hosting, email and operator time. The cost recorder accepts measured usage for these sources when an adapter supplies it. |
 
-Paystack and Flutterwave checkout, refunds, balance and bank resolution, Dojah NIN checks, payouts, Sendbox and Kwik quotes and tracking, object storage, Maps and public geocoding/routing, browser/MCP execution, support time, and provider certification or canaries have no automatic meter in this slice. Use reconciled invoices or measured adapter evidence when connecting those sources. Firecrawl bills aggregate read credits, so its polls and read follow-ups do not each produce a separate cost. Historical data that predates the recorder is not backfilled. Tiered credit corrections require a verified amount rather than estimating how an invoice restated a volume band.
+Firecrawl bills aggregate read credits. Its polls and read follow-ups are part of the original read's cost. A tiered credit correction needs a verified invoice amount. Historical usage predating the recorder has no automatic backfill.
