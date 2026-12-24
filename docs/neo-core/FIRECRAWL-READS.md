@@ -41,5 +41,5 @@ The local reader never renders JavaScript, follows redirects, uses cookies/authe
 **Follow-up wiring (do not duplicate in this slice):**
 
 - #633 watch routing: call `createPublicReader` only for approved source hosts after #688 source-rights approval, persist `fetchedAt`, `etag`, `lastModified` and `contentHash`, and make conditional requests instead of repeated full reads.
-- #523 shared public discovery: reuse normalised feed/page results with canonical URL and content fingerprint; keep customer-specific profiles, CVs and application data separate; schedule source refreshes rather than per-customer crawls.
+- #523 shared public discovery: the first slice uses `readFeed` and the bounded `readJson` for official job APIs. See [OPPORTUNITY-DISCOVERY.md](OPPORTUNITY-DISCOVERY.md).
 - #694: keep hosted Firecrawl disabled outside qualified synthetic/local gates until commercial permission, retention and measured charges are approved.

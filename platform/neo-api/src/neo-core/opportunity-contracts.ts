@@ -1,0 +1,327 @@
+import { htmlToText, type PublicFeedEntry } from "./public-read";
+
+/** Public facts about one opening. A missing field is unknown; nothing is inferred to fill it. */
+export type OpportunityFacts = {
+  title: string;
+  employer?: string;
+  requisitionId?: string;
+  location?: string;
+  /** ISO 3166-1 alpha-2 countries of the work location. */
+  countries?: string[];
+  /** Countries a remote worker may live in, only when the source says so. "*" means anywhere. */
+  eligibleCountries?: string[];
+  workplace?: Workplace;
+  employmentType?: EmploymentType;
+  salary?: Salary;
+  /** A stated minimum. */
+  experienceYears?: number;
+  /** No current contract supplies structured skills. */
+  skills?: string[];
+  deadline?: string;
+  publishedAt?: string;
+  url?: string;
+  applyUrl?: string;
+  description?: string;
+  /** The source says something about these fields that Neo cannot read reliably. */
+  unclear?: Array<"deadline" | "experienceYears">;
+};
+export const WORKPLACES = ["remote", "hybrid", "on_site"] as const;
+export type Workplace = (typeof WORKPLACES)[number];
+export const EMPLOYMENT_TYPES = ["full_time", "part_time", "contract", "temporary", "internship"] as const;
+export type EmploymentType = (typeof EMPLOYMENT_TYPES)[number];
+export const SALARY_INTERVALS = ["hour", "day", "week", "month", "year"] as const;
+export type Salary = { min?: number; max?: number; currency: string; interval: (typeof SALARY_INTERVALS)[number] };
+
+export type SourceKind = "greenhouse" | "lever" | "ashby" | "feed";
+export type ListingContext = { issuerName: string; authoritative: boolean; linkHosts: readonly string[] };
+export type ParsedListing =
+  | { externalId: string; originalUrl?: string; facts: OpportunityFacts }
+  /** "unlisted" is the source saying this is not a public opening. "invalid" is a record Neo cannot read. */
+  | { externalId?: string; rejected: "invalid" | "unlisted" };
+
+/** Bump when a mapping changes, so unchanged source bodies are read again. */
+export const OPPORTUNITY_CONTRACT_VERSION = "neo-opportunity-contracts-v1";
+export const LEVER_PAGE_SIZE = 50;
+const DESCRIPTION_CHARS = 8_000;
+
+type JsonContract = {
+  endpoint: (board: string) => string;
+  records: (body: unknown) => unknown[] | undefined;
+  map: (raw: Record<string, unknown>, context: ListingContext) => ParsedListing;
+};
+
+/**
+ * Official public job-board reads. Field names come from the vendor documentation read 2026-12-24:
+ * docs.greenhouse.io/job-board.html, github.com/lever/postings-api and
+ * developers.ashbyhq.com/docs/public-job-posting-api. None of these reads can submit an application.
+ */
+export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> = {
+  greenhouse: {
+    endpoint: (board) => `https://boards-api.greenhouse.io/v1/boards/${board}/jobs?content=true`,
+    records: (body) => list(object(body)?.jobs),
+    map(raw, context) {
+      const externalId = identifier(raw.id);
+      // A prospect post has a null internal_job_id and is not an opening.
+      if (raw.internal_job_id === null) return { externalId, rejected: "unlisted" };
+      const location = text(object(raw.location)?.name, 300);
+      // `content` is HTML with its markup entity-encoded, so it is decoded once and then read as HTML.
+      const encoded = plainText(raw.content, 200_000);
+      return listing(externalId, raw.absolute_url, context, {
+        title: text(raw.title, 300),
+        requisitionId: text(raw.requisition_id, 100),
+        ...readLocations([location]),
+        ...readInstant("deadline", raw.application_deadline),
+        publishedAt: instant(raw.first_published),
+        description: encoded && plainText(encoded, DESCRIPTION_CHARS),
+      });
+    },
+  },
+  lever: {
+    endpoint: (board) => `https://api.lever.co/v0/postings/${board}?mode=json`,
+    records: list,
+    map(raw, context) {
+      const categories = object(raw.categories);
+      const locations = [...new Set([text(categories?.location, 300), ...(list(categories?.allLocations) ?? []).map((item) => text(item, 300))])]
+        .filter((item) => item !== undefined);
+      const read = readLocations(locations);
+      const country = locations.length <= 1 ? countryCode(raw.country) : undefined;
+      const range = object(raw.salaryRange);
+      const sections = (list(raw.lists) ?? []).map((item) =>
+        [text(object(item)?.text, 300), plainText(object(item)?.content, DESCRIPTION_CHARS)].filter(Boolean).join("\n"));
+      return listing(identifier(raw.id), raw.hostedUrl, context, {
+        title: text(raw.text, 300),
+        ...read,
+        countries: country ? [country] : read.countries,
+        workplace: ({ "on-site": "on_site", remote: "remote", hybrid: "hybrid" } as const)[String(raw.workplaceType)],
+        employmentType: employmentType(categories?.commitment),
+        salary: salary(range?.min, range?.max, range?.currency, /^per-(hour|day|week|month|year)-(?:wage|salary)$/.exec(String(range?.interval))?.[1]),
+        applyUrl: publicLink(raw.applyUrl, context.linkHosts),
+        description: longText([text(raw.descriptionPlain, DESCRIPTION_CHARS, true), ...sections, text(raw.additionalPlain, DESCRIPTION_CHARS, true)]
+          .filter(Boolean).join("\n")),
+      });
+    },
+  },
+  ashby: {
+    endpoint: (board) => `https://api.ashbyhq.com/posting-api/job-board/${board}?includeCompensation=true`,
+    records: (body) => list(object(body)?.jobs),
+    map(raw, context) {
+      // The documented record has no ID. Its job URL is the only stable identity.
+      const externalId = publicLink(raw.jobUrl, context.linkHosts);
+      if (raw.isListed === false) return { externalId, rejected: "unlisted" };
+      if (raw.isListed !== true) return { externalId, rejected: "invalid" };
+      const places = [raw, ...(list(raw.secondaryLocations) ?? []).map(object)];
+      const names = places.map((place) => text(place?.location, 300));
+      const countries = places.map((place, index) => {
+        const address = object(place?.address);
+        return countryCode((object(address?.postalAddress) ?? address)?.addressCountry) ?? readLocations([names[index]]).countries?.[0];
+      });
+      const salaries = (list(object(raw.compensation)?.summaryComponents) ?? []).map(object)
+        .filter((component) => component?.compensationType === "Salary");
+      const pay = salaries.length === 1 ? salaries[0] : undefined;
+      return listing(externalId, raw.jobUrl, context, {
+        title: text(raw.title, 300),
+        ...readLocations(names),
+        countries: countries.every((code) => code !== undefined) ? [...new Set(countries)].sort() : undefined,
+        workplace: ({ OnSite: "on_site", Remote: "remote", Hybrid: "hybrid" } as const)[String(raw.workplaceType)],
+        employmentType: employmentType(raw.employmentType),
+        salary: salary(pay?.minValue, pay?.maxValue, pay?.currencyCode, /^1 (HOUR|DAY|WEEK|MONTH|YEAR)$/.exec(String(pay?.interval))?.[1]?.toLowerCase()),
+        publishedAt: instant(raw.publishedAt),
+        applyUrl: publicLink(raw.applyUrl, context.linkHosts),
+        description: text(raw.descriptionPlain, DESCRIPTION_CHARS, true),
+      });
+    },
+  },
+};
+
+/** RSS, Atom and JSON Feed entries carry a title, a link and a summary. Everything else stays unknown. */
+export function mapFeedEntry(entry: PublicFeedEntry, context: ListingContext): ParsedListing {
+  return listing(text(entry.id, 500), entry.url, context, {
+    title: text(entry.title, 300),
+    publishedAt: entry.publishedAt ?? undefined,
+    description: text(entry.summary, DESCRIPTION_CHARS, true),
+  });
+}
+
+export function mapJsonRecord(kind: Exclude<SourceKind, "feed">, raw: unknown, context: ListingContext): ParsedListing {
+  const record = object(raw);
+  return record ? JSON_CONTRACTS[kind].map(record, context) : { rejected: "invalid" };
+}
+
+function listing(
+  externalId: string | undefined, link: unknown, context: ListingContext, facts: { [Key in keyof OpportunityFacts]: OpportunityFacts[Key] | undefined },
+): ParsedListing {
+  if (!externalId || !facts.title) return { externalId, rejected: "invalid" };
+  const url = publicLink(link, context.linkHosts);
+  const experience = readExperience(facts.description);
+  const unclear = [...(facts.unclear ?? []), ...(experience === "unclear" ? ["experienceYears" as const] : [])];
+  const complete = {
+    ...facts,
+    // An aggregator's claim about the employer is not evidence, so its listings leave it unknown.
+    employer: context.authoritative ? context.issuerName : undefined,
+    experienceYears: experience === "unclear" ? undefined : experience,
+    url, applyUrl: facts.applyUrl ?? url,
+    unclear: unclear.length ? unclear : undefined,
+  };
+  return {
+    externalId, originalUrl: text(link, 2_048),
+    facts: Object.fromEntries(Object.entries(complete).filter(([, value]) => value !== undefined)) as OpportunityFacts,
+  };
+}
+
+function object(value: unknown) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+function list(value: unknown) {
+  return Array.isArray(value) ? value as unknown[] : undefined;
+}
+
+function text(value: unknown, maximum: number, multiline = false): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.slice(0, maximum * 4)
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F\uD800-\uDFFF]/gu, " ")
+    .replace(multiline ? /[^\S\n]+/g : /\s+/g, " ").trim().slice(0, maximum)
+    // PostgreSQL rejects a lone surrogate in JSONB, and the cut above can leave one.
+    .replace(/[\uD800-\uDFFF]/gu, "").trim();
+  return cleaned || undefined;
+}
+const longText = (value: string) => text(value, DESCRIPTION_CHARS, true);
+
+function plainText(value: unknown, maximum: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    return text(htmlToText(value, maximum), maximum, true);
+  } catch {
+    return undefined;
+  }
+}
+
+function identifier(value: unknown): string | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? String(value) : text(value, 500);
+}
+
+function instant(value: unknown): string | undefined {
+  // An instant without a zone is ambiguous.
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T[\d:.]{5,15}(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) return undefined;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? new Date(at).toISOString() : undefined;
+}
+function readInstant(field: "deadline", value: unknown): Pick<OpportunityFacts, "deadline" | "unclear"> {
+  const at = instant(value);
+  return at ? { [field]: at } : value === undefined || value === null || value === "" ? {} : { unclear: [field] };
+}
+
+function employmentType(value: unknown): EmploymentType | undefined {
+  const name = typeof value === "string" ? value.toLowerCase().replace(/[^a-z]/g, "") : "";
+  return ({
+    fulltime: "full_time", parttime: "part_time", contract: "contract", contractor: "contract",
+    temporary: "temporary", intern: "internship", internship: "internship",
+  } as Record<string, EmploymentType>)[name];
+}
+
+function salary(min: unknown, max: unknown, currency: unknown, interval: string | undefined): Salary | undefined {
+  const amount = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  const low = amount(min);
+  const high = amount(max);
+  if ((low === undefined && high === undefined) || (low !== undefined && high !== undefined && low > high)
+    || typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency) || !interval) return undefined;
+  return {
+    ...(low === undefined ? {} : { min: low }), ...(high === undefined ? {} : { max: high }),
+    currency, interval: interval as Salary["interval"],
+  };
+}
+
+const TRACKING = /^(?:utm_.*|gclid|fbclid|msclkid|mc_cid|mc_eid|gh_src|lever-source.*|lever-origin)$/i;
+
+/** An approved HTTPS link with tracking removed and every other query value kept. */
+export function publicLink(value: unknown, hosts: readonly string[]): string | undefined {
+  if (typeof value !== "string" || value.length > 2_048) return undefined;
+  const url = URL.parse(value.trim());
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.port || !hosts.includes(url.hostname)) return undefined;
+  url.hash = "";
+  if (url.search) {
+    for (const name of new Set(url.searchParams.keys())) if (TRACKING.test(name)) url.searchParams.delete(name);
+    url.searchParams.sort();
+  }
+  if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+  return url.href;
+}
+
+const COUNTRY_CODES = new Set<string>();
+const COUNTRY_NAMES = new Map<string, string>([
+  ["us", "US"], ["usa", "US"], ["u.s.", "US"], ["u.s.a.", "US"], ["united states of america", "US"], ["uk", "GB"], ["u.k.", "GB"], ["great britain", "GB"],
+]);
+{
+  const names = new Intl.DisplayNames(["en"], { type: "region", fallback: "none" });
+  const letters = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"];
+  for (const code of letters.flatMap((first) => letters.map((second) => first + second))) {
+    const name = names.of(code);
+    // Skip retired codes, regions that are not one country and test codes.
+    if (!name || Intl.getCanonicalLocales(`und-${code}`)[0] !== `und-${code}` || ["EU", "EZ", "UN", "QO", "XA", "XB", "ZZ"].includes(code)) continue;
+    COUNTRY_CODES.add(code);
+    // "Atlanta, Georgia" is not in the country.
+    if (name !== "Georgia") COUNTRY_NAMES.set(name.toLowerCase(), code);
+  }
+}
+export const isCountryCode = (value: unknown): boolean => typeof value === "string" && COUNTRY_CODES.has(value);
+
+function countryCode(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const name = value.trim();
+  return isCountryCode(name) ? name : COUNTRY_NAMES.get(name.toLowerCase().replace(/^the /, ""));
+}
+
+/** Reads only what a location line states outright. A place Neo cannot name leaves every country unknown. */
+export function readLocations(values: ReadonlyArray<string | undefined>): Pick<OpportunityFacts, "location" | "workplace" | "countries" | "eligibleCountries"> {
+  const known = values.filter((value) => value !== undefined);
+  if (!known.length) return {};
+  const location = known.join("; ").slice(0, 300);
+  const remote = /\bremote\b/i.test(location);
+  const hybrid = /\bhybrid\b/i.test(location);
+  const certain = known.length === 1 && !/\b(?:or|not|non)\b|\/|;|\|/i.test(location);
+  const workplace: Workplace | undefined = certain && remote !== hybrid ? (remote ? "remote" : "hybrid") : undefined;
+  const places = known.flatMap((value) => value.split(/[;|•]|\s\/\s|\bor\b/i)).map((place) =>
+    place.replace(/\b(?:fully|remote|hybrid)\b/gi, " ").replace(/[()[\]]/g, " ").replace(/\s+/g, " ").replace(/^[\s,:–—-]+|[\s,:–—-]+$/g, ""));
+  const only = workplace === "remote" ? /^(.+?) only$/i.exec(places[0]!)?.[1] : undefined;
+  const eligible = workplace !== "remote" ? undefined
+    : /^(?:anywhere|worldwide|global|globally|anywhere in the world)$/i.test(places[0]!) ? "*" : countryCode(only);
+  const countries = places.map((place) => {
+    const name = place.replace(/ only$/i, "");
+    // A bare two-letter part such as "San Francisco, CA" is as likely to be a state as a country.
+    const part = name.split(/,| - | – /).at(-1)!.trim();
+    if (isCountryCode(part) && part !== "US") return undefined;
+    return COUNTRY_NAMES.get(part.toLowerCase().replace(/^the /, ""));
+  });
+  return {
+    location,
+    ...(workplace ? { workplace } : {}),
+    ...(countries.every((code) => code !== undefined) ? { countries: [...new Set(countries)].sort() } : {}),
+    ...(eligible ? { eligibleCountries: [eligible] } : {}),
+  };
+}
+
+/**
+ * The one minimum a description states outright ("at least 5 years"). Other mentions of years of
+ * experience are "unclear": a customer is asked, never rejected, on them.
+ */
+export function readExperience(description: string | undefined): number | "unclear" | undefined {
+  const required = new Set<number>();
+  let unclear = false;
+  for (const sentence of (description ?? "").split(/[\n;•]|\.\s/)) {
+    if (!/\bexperience\b/i.test(sentence) || !/\b\d{1,2}\s*\+?\s*years?\b/i.test(sentence)) continue;
+    // Preferences and statements about the employer are not requirements.
+    if (/\b(?:prefer\w*|nice to have|ideal\w*|bonus|a plus|desirable|advantage\w*)\b/i.test(sentence)) continue;
+    const stated = [...sentence.matchAll(/\b(?:minimum(?: of)?|at least)\s+(\d{1,2})\s*\+?\s*years?\b/gi)];
+    const aboutEmployer = /\b(?:we|our|us)\b/i.test(sentence);
+    if (aboutEmployer && !stated.length) continue;
+    if (stated.length === 1 && !aboutEmployer && !/\b(?:or|equivalent)\b/i.test(sentence)) required.add(Number(stated[0]![1]));
+    else unclear = true;
+  }
+  if (unclear || required.size > 1) return "unclear";
+  return [...required][0];
+}
+
+/** A comparison key for names and titles. It never decides a merge. */
+export function nameKey(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/ (?:ltd|limited|inc|llc|plc|gmbh)(?= |$)/g, "").trim();
+}

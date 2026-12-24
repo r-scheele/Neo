@@ -785,3 +785,38 @@ test("template scopes stay inert, block floods keep text, comment/attribute/name
   assert.equal(prefixed.value.entries[0]?.title, "Hi");
   assert.equal(prefixed.value.entries[0]?.summary, null);
 });
+
+test("reads bounded plain JSON and refuses other types, malformed bodies and oversized structures", async (t) => {
+  const body = JSON.stringify({ jobs: [{ id: 1, title: "Nurse \u2013 Lagos" }], total: 1 });
+  const deep = `${"[".repeat(40)}${"]".repeat(40)}`;
+  await serve(t, (req, res) => {
+    const json = { "content-type": "application/json; charset=utf-8", etag: '"v1"' };
+    switch (req.url) {
+      case "/jobs": assert.equal(req.headers.accept, "application/json"); res.writeHead(200, json).end(body); break;
+      case "/reordered": res.writeHead(200, json).end(JSON.stringify({ total: 1, jobs: [{ title: "Nurse \u2013 Lagos", id: 1 }] })); break;
+      case "/malformed": res.writeHead(200, json).end("{not json"); break;
+      case "/nodes": res.writeHead(200, json).end(`[${"0,".repeat(100_000)}0]`); break;
+      case "/deep": res.writeHead(200, json).end(deep); break;
+      case "/feed": res.writeHead(200, { "content-type": "application/feed+json" }).end(body); break;
+      case "/html": html(res, 200, {}, "<p>Sign in</p>"); break;
+      case "/denied": res.writeHead(403, json).end(body); break;
+      default: res.writeHead(404).end();
+    }
+  });
+  const publicReader = reader({ maxResponseBytes: 512 * 1024 });
+  const read = await publicReader.readJson({ url: `${URL_BASE}/jobs` });
+  assert.ok(read.status === "ok");
+  assert.deepEqual(read.value, JSON.parse(body));
+  assert.equal(read.bytes, Buffer.byteLength(body));
+  assert.equal(read.etag, '"v1"');
+  const reordered = await publicReader.readJson({ url: `${URL_BASE}/reordered` });
+  assert.equal(reordered.status === "ok" && reordered.contentHash, read.contentHash);
+  for (const [path, code] of [
+    ["/malformed", "malformed"], ["/nodes", "limit"], ["/deep", "limit"], ["/feed", "content_type"], ["/html", "content_type"],
+  ] as const) {
+    assert.deepEqual(await publicReader.readJson({ url: `${URL_BASE}${path}` }), {
+      status: "failed", url: `${URL_BASE}${path}`, code, sendState: "may_have_been_sent",
+    }, path);
+  }
+  assert.equal((await publicReader.readJson({ url: `${URL_BASE}/denied` })).status, "denied");
+});
