@@ -13,7 +13,8 @@ export const STRATEGIES = {
   C: "Local reader, shared discovery, own Playwright",
   D: "C plus a bounded paid fallback",
 };
-const FIRECRAWL_PLANS = ["hobby", "standard", "growth", "scale"];
+const FIRECRAWL_PLANS = ["free", "hobby", "standard", "growth", "scale"];
+export const FLEET_CASES = ["dedicated", "no-spares", "shared"];
 const MONTH_DAYS = 30;
 
 const isAmount = (value) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
@@ -31,6 +32,11 @@ export function validateJourney(model) {
     if (!values.every(isAmount)) throw new Error(`input ${id} values must be non-negative numbers or null`);
     validateProvenance(input, `input ${id}`);
   }
+  for (const { id, overrides } of [...model.routes, ...model.sensitivities]) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (!model.inputs[key] || !isAmount(value)) throw new Error(`override ${id}.${key} must set an existing input`);
+    }
+  }
   return model;
 }
 
@@ -38,33 +44,56 @@ export function loadJourney(filePath = journeyDataPath()) {
   return validateJourney(JSON.parse(readFileSync(filePath, "utf8")));
 }
 
-function reader(model, scenario) {
+function reader(model, scenario, overrides) {
   return (id) => {
     const input = model.inputs[id];
     if (!input) throw new Error(`unknown journey input ${id}`);
-    const value = input.scenarios ? input.scenarios[scenario] : input.value;
+    const value = id in overrides ? overrides[id] : input.scenarios ? input.scenarios[scenario] : input.value;
     return value === null ? NaN : value;
   };
 }
 
-// Cheapest published plan plus top-ups. Past Scale credits this is list-price extrapolation.
-function firecrawlUsd(v, credits) {
+// Cheapest published plan, plus top-ups, whose concurrency covers the peak. Beyond the largest one the
+// route needs a custom Enterprise quote, so it is unknown. Top-ups past Scale credits are extrapolation.
+function firecrawlUsd(v, credits, sessions) {
   if (credits === 0) return 0;
-  return Math.min(...FIRECRAWL_PLANS.map((plan) =>
-    v(`fc_${plan}_price`) + Math.ceil(Math.max(0, credits - v(`fc_${plan}_credits`)) / v(`fc_${plan}_block`)) * 5));
+  if (!Number.isFinite(credits) || !Number.isFinite(sessions)) return NaN;
+  const prices = [];
+  for (const plan of FIRECRAWL_PLANS) {
+    const concurrency = v(`fc_${plan}_concurrency`);
+    if (!Number.isFinite(concurrency)) return NaN;
+    if (concurrency < sessions) continue;
+    prices.push(v(`fc_${plan}_price`) + Math.ceil(Math.max(0, credits - v(`fc_${plan}_credits`)) / v(`fc_${plan}_block`)) * 5);
+  }
+  return prices.length ? Math.min(...prices) : NaN;
+}
+
+// Meta discounts each volume band separately. Only this journey's messages are counted toward the bands.
+function utilityUsd(model, v, messages) {
+  let usd = 0;
+  let from = 0;
+  for (const { upToMessages, priceInput } of model.utilityTiers) {
+    const inBand = Math.min(messages, upToMessages ?? Infinity) - from;
+    if (inBand > 0 || !Number.isFinite(messages)) usd += inBand * v(priceInput);
+    from = upToMessages ?? Infinity;
+  }
+  return usd;
 }
 
 const toUsd = (v, server, amount) => amount * (server.currency === "EUR" ? v("usd_per_eur") : 1);
 const serverUsd = (v, server) => toUsd(v, server, v(`${server.id}_price`));
 
 // One fleet per role: idle time is paid for, spares are explicit, and no server is billed to two roles.
-function cheapestFleet(model, v, slotsPerServer, demand, spares) {
+// `minShare` charges a fraction of shared servers (and of their spares) instead of whole machines.
+function cheapestFleet(model, v, slotsPerServer, demand, spares, minShare) {
   if (!Number.isFinite(demand)) return { usd: NaN };
   let best;
   for (const server of model.servers) {
     const slots = slotsPerServer(server);
     if (slots === 0) continue;
-    const count = Number.isFinite(slots) ? Math.max(1, Math.ceil(demand / slots)) + spares : NaN;
+    const units = minShare === undefined ? Math.max(1, Math.ceil(demand / slots)) + spares
+      : Math.max(minShare, demand / slots) * (1 + spares);
+    const count = Number.isFinite(slots) ? units : NaN;
     const usd = count * serverUsd(v, server);
     // An unpriced or unmeasured candidate cannot be ruled out as cheapest.
     if (!Number.isFinite(usd)) return { usd: NaN };
@@ -79,13 +108,15 @@ export function browserSlots(v, server) {
   return Math.max(0, Math.floor(Math.min(memory, cpu)));
 }
 
-export function calculateJourney(model, { scenario = "expected", strategy = "C", customers = 40, ngnRate, planPriceNgn = 25000, economyModel = "economy" } = {}) {
+export function calculateJourney(model, { scenario = "expected", strategy = "C", customers = 40, ngnRate, planPriceNgn = 25000, economyModel = "economy", fleetCase = "dedicated", overrides = {} } = {}) {
   if (!STRATEGIES[strategy]) throw new Error(`unknown strategy ${strategy}`);
   if (!model.scenarioNames.includes(scenario)) throw new Error(`unknown scenario ${scenario}`);
   if (!Number.isSafeInteger(customers) || customers <= 0) throw new Error("customers must be a positive integer");
   const fx = ngnRate ?? model.fx.ngnPerUsd.value ?? model.fx.ngnPerUsd.scenarios[scenario];
   if (!(fx > 0)) throw new Error("ngnRate must be positive");
-  const v = reader(model, scenario);
+  if (!FLEET_CASES.includes(fleetCase)) throw new Error(`unknown fleet case ${fleetCase}`);
+  const spareInputs = ["browser_spare_servers", "app_spare_servers", "db_spare_servers"];
+  const v = reader(model, scenario, fleetCase === "no-spares" ? { ...overrides, ...Object.fromEntries(spareInputs.map((id) => [id, 0])) } : overrides);
 
   const ownReader = strategy !== "A";
   const ownBrowser = strategy === "C" || strategy === "D";
@@ -108,14 +139,14 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
   if (strategy === "A") credits = searchCredits + readCredits + interactCredits;
   if (strategy === "B") credits = interactCredits;
   if (strategy === "D") credits = (searchCredits + readCredits + interactCredits) * v("paid_fallback_share");
-  if (strategy !== "C") {
-    add(strategy === "B" ? "browser" : "discovery", strategy === "B" ? "job_application" : "job_discovery",
-      strategy === "D" ? "paid-fallback" : "firecrawl", firecrawlUsd(v, whole(credits)));
-  }
-
   let browser;
   const requiredSessions = whole((totalAttempts * retry * v("browser_seconds_per_attempt") * v("peak_factor"))
     / (MONTH_DAYS * v("schedule_window_hours") * 3600));
+  if (strategy !== "C") {
+    add(strategy === "B" ? "browser" : "discovery", strategy === "B" ? "job_application" : "job_discovery",
+      strategy === "D" ? "paid-fallback" : "firecrawl", firecrawlUsd(v, whole(credits), strategy === "D" ? whole(requiredSessions * v("paid_fallback_share")) : requiredSessions));
+  }
+
   if (ownBrowser) {
     browser = cheapestFleet(model, v, (server) => browserSlots(v, server), requiredSessions, v("browser_spare_servers"));
     add("browser", "job_application", "browser-servers", browser.usd);
@@ -127,8 +158,9 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
     const readerShare = (readerCpuSeconds * v("peak_factor")) / (MONTH_DAYS * 86400 * server.vcpu * v("utilisation_target"));
     const needed = customers / v("customers_per_app_server") + readerShare;
     return customers / needed;
-  }, customers, v("app_spare_servers"));
-  const db = cheapestFleet(model, v, () => v("customers_per_db_server"), customers, v("db_spare_servers"));
+  }, customers, v("app_spare_servers"), fleetCase === "shared" ? v("shared_host_min_share") : undefined);
+  const db = cheapestFleet(model, v, () => v("customers_per_db_server"), customers, v("db_spare_servers"),
+    fleetCase === "shared" ? v("shared_host_min_share") : undefined);
   add("infrastructure", "job_discovery", "app-and-reader-servers", app.usd);
   add("infrastructure", "job_application", "postgresql-servers", db.usd);
   add("infrastructure", "job_application", "database-backups", db.usd * v("backup_price_share"));
@@ -146,9 +178,9 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
   // Only browser traffic is large enough to exceed an allowance; reader traffic shares the app fleet's.
   for (const [id, fleet, bytes] of [["browser-bandwidth", ownBrowser ? browser : null, browserBytes], ["app-bandwidth", app, readerBytes]]) {
     if (!fleet?.candidate) continue;
-    const overTb = Math.max(0, bytes - fleet.count * fleet.candidate.includedTransferBytes) / 1e12;
+    const overBytes = Math.max(0, bytes - fleet.count * fleet.candidate.includedTransferBytes);
     add(id === "browser-bandwidth" ? "browser" : "infrastructure", id === "browser-bandwidth" ? "job_application" : "job_discovery", id,
-      overTb === 0 ? 0 : toUsd(v, fleet.candidate, overTb * v(fleet.candidate.overageInput)));
+      overBytes === 0 ? 0 : toUsd(v, fleet.candidate, (overBytes / fleet.candidate.overageUnitBytes) * v(fleet.candidate.overageInput)));
   }
 
   // AI. Tokens are per customer-month.
@@ -176,7 +208,7 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
 
   // WhatsApp bills delivered messages only; the free service allowance is per business number, not per customer.
   add("whatsapp", "notification", "whatsapp-templates",
-    (v("wa_report_templates") + v("wa_other_templates")) * customers * v("wa_utility_price"));
+    utilityUsd(model, v, (v("wa_report_templates") + v("wa_other_templates")) * customers));
   add("whatsapp", "conversation", "whatsapp-service",
     Math.max(0, v("wa_service_messages") * customers - v("wa_free_service_per_number") * v("wa_numbers")) * v("wa_service_price"));
 
@@ -195,12 +227,20 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
   const totalUsd = sum(lines.map((line) => line.usd));
   const perCustomer = perCustomerNgn(totalUsd);
   return {
-    scenario, strategy, customers, ngnPerUsd: fx, planPriceNgn,
+    scenario, strategy, customers, fleetCase, ngnPerUsd: fx, planPriceNgn,
     ngnPerCustomer: perCustomer,
     knownSubtotalNgnPerCustomer: perCustomerNgn(sum(lines.map((line) => line.usd).filter(Number.isFinite))),
     unknownLines: lines.filter((line) => !Number.isFinite(line.usd)).map((line) => line.id),
     ngnPerConfirmedApplication: perCustomer === null ? null : known(perCustomer / confirmed),
     contributionMargin: perCustomer === null ? null : known(1 - perCustomer / planPriceNgn),
+    // The contribution margin excludes these. Unknown items stay listed and are not assumed to be zero.
+    outsideMargin: {
+      marginAfterRangedItems: perCustomer === null ? null : {
+        low: known(1 - perCustomer / planPriceNgn - sum(model.outsideMargin.map((item) => item.highShareOfPrice ?? 0))),
+        high: known(1 - perCustomer / planPriceNgn - sum(model.outsideMargin.map((item) => item.lowShareOfPrice ?? 0))),
+      },
+      unknownItems: model.outsideMargin.filter((item) => item.highShareOfPrice === null).map((item) => item.id),
+    },
     categories,
     lines: lines.map((line) => ({ ...line, usd: known(line.usd), ngnPerCustomer: perCustomerNgn(line.usd) })),
     volume: {
@@ -245,11 +285,27 @@ export function journeyReport(model, options = {}) {
     const result = run({ scenario, strategy: "C", customers: 40, ngnRate });
     return { ngnRate, scenario, ngnPerCustomer: result.ngnPerCustomer, contributionMargin: result.contributionMargin };
   }));
+  const at = (customers, extra = {}) => run({ scenario: "expected", strategy: "C", customers, ...extra });
+  const routes = model.routes.map(({ id, label, overrides }) => ({ id, label, overrides,
+    at40: at(40, { overrides }).ngnPerCustomer, at1000: at(1000, { overrides }).ngnPerCustomer }));
+  const sensitivities = model.sensitivities.map(({ id, label, overrides }) => ({ id, label,
+    ngnDeltaAt40: known(at(40, { overrides }).ngnPerCustomer - at(40).ngnPerCustomer) }));
+  const fleetCases = FLEET_CASES.map((fleetCase) => ({ fleetCase,
+    at40: at(40, { fleetCase }).ngnPerCustomer, at1000: at(1000, { fleetCase }).ngnPerCustomer }));
+  const browserDurations = model.browserDurations.map((seconds) => {
+    const overrides = { browser_seconds_per_attempt: seconds };
+    const small = at(40, { overrides });
+    const large = at(1000, { overrides });
+    return { seconds, at40: small.ngnPerCustomer, at1000: large.ngnPerCustomer,
+      sessionsAt1000: large.volume.browserConcurrentSessions, serversAt1000: large.fleet.browser?.count ?? null };
+  });
+  const margin = model.scenarioNames.map((scenario) => ({ scenario, ...run({ scenario, strategy: "C", customers: 40 }) }))
+    .map(({ scenario, contributionMargin, outsideMargin }) => ({ scenario, contributionMargin, ...outsideMargin }));
   const alternativeModel = model.scenarioNames.map((scenario) => {
     const result = run({ scenario, strategy: "C", customers: 40, economyModel: "alt" });
     return { scenario, ngnPerCustomer: result.ngnPerCustomer };
   });
-  return { model: model.model, asOf: model.asOf, fixture: model.fixture, strategies: STRATEGIES, grid, fxSensitivity, alternativeModel };
+  return { model: model.model, asOf: model.asOf, fixture: model.fixture, strategies: STRATEGIES, grid, fxSensitivity, alternativeModel, routes, sensitivities, fleetCases, margin, browserDurations };
 }
 
 const money = (value) => (value === null ? "unknown" : Math.round(value).toLocaleString("en-US"));
@@ -284,6 +340,28 @@ export function formatJourney(model, options = {}) {
     row([customers.toLocaleString("en-US"), money(c.volume.browserConcurrentSessions), fleet("browser"), fleet("app"), fleet("db"),
       money(c.volume.browserHours), money(c.volume.transferBytes === null ? null : c.volume.transferBytes / 1e9), money(c.volume.storedGb), money(c.volume.uniqueDetailReads)]);
   }
+  out.push("", "## Fleet cases, strategy C, expected");
+  table(["Fleet", "40 customers", "1,000 customers"]);
+  for (const entry of report.fleetCases) row([entry.fleetCase, money(entry.at40), money(entry.at1000)]);
+  out.push("", "PostgreSQL sizing is a customers-per-server guess; disk size and IO are not checked.");
+  out.push("", "## Margin at the lower plan, strategy C, 40 customers");
+  table(["Scenario", "Contribution margin", "After VAT and refunds (range)", "Still unknown"]);
+  for (const entry of report.margin) {
+    const range = entry.marginAfterRangedItems;
+    row([entry.scenario, percent(entry.contributionMargin), range ? `${percent(range.low)} to ${percent(range.high)}` : "unknown",
+      entry.unknownItems.join(", ")]);
+  }
+  out.push("", "## Sensitivity, strategy C, expected, 40 customers");
+  table(["Change", "NGN per customer"]);
+  for (const entry of report.sensitivities) row([entry.label, `+${money(entry.ngnDeltaAt40)}`]);
+  out.push("", "## Browser session duration, strategy C, expected (2 s is the loopback fixture, not a live portal)");
+  table(["Seconds", "40 customers", "1,000 customers", "Sessions at 1,000", "Browser servers at 1,000"]);
+  for (const entry of report.browserDurations) {
+    row([entry.seconds, money(entry.at40), money(entry.at1000), money(entry.sessionsAt1000), money(entry.serversAt1000)]);
+  }
+  out.push("", "## Reduction routes, strategy C, expected (hypothetical; exact overrides in the data file)");
+  table(["Route", "40 customers", "1,000 customers"]);
+  for (const entry of report.routes) row([entry.label, money(entry.at40), money(entry.at1000)]);
   out.push("", "## FX sensitivity, strategy C, 40 customers");
   table(["NGN per USD", ...model.scenarioNames]);
   for (const rate of model.fxSensitivity) {

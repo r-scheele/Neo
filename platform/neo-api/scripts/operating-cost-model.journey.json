@@ -73,7 +73,8 @@
       "memoryBytes": 4000000000,
       "includedTransferBytes": 20000000000000,
       "currency": "EUR",
-      "overageInput": "hz_transfer_overage"
+      "overageInput": "hz_transfer_overage",
+      "overageUnitBytes": 1000000000000
     },
     {
       "id": "hz_cpx32",
@@ -81,7 +82,8 @@
       "memoryBytes": 8000000000,
       "includedTransferBytes": 20000000000000,
       "currency": "EUR",
-      "overageInput": "hz_transfer_overage"
+      "overageInput": "hz_transfer_overage",
+      "overageUnitBytes": 1000000000000
     },
     {
       "id": "hz_cpx42",
@@ -89,31 +91,35 @@
       "memoryBytes": 16000000000,
       "includedTransferBytes": 20000000000000,
       "currency": "EUR",
-      "overageInput": "hz_transfer_overage"
+      "overageInput": "hz_transfer_overage",
+      "overageUnitBytes": 1000000000000
     },
     {
       "id": "do_4gb",
       "vcpu": 2,
       "memoryBytes": 4000000000,
-      "includedTransferBytes": 4000000000000,
+      "includedTransferBytes": 4294967296000,
       "currency": "USD",
-      "overageInput": "do_transfer_overage"
+      "overageInput": "do_transfer_overage",
+      "overageUnitBytes": 1073741824
     },
     {
       "id": "do_8gb",
       "vcpu": 4,
       "memoryBytes": 8000000000,
-      "includedTransferBytes": 5000000000000,
+      "includedTransferBytes": 5368709120000,
       "currency": "USD",
-      "overageInput": "do_transfer_overage"
+      "overageInput": "do_transfer_overage",
+      "overageUnitBytes": 1073741824
     },
     {
       "id": "do_16gb",
       "vcpu": 8,
       "memoryBytes": 16000000000,
-      "includedTransferBytes": 6000000000000,
+      "includedTransferBytes": 6442450944000,
       "currency": "USD",
-      "overageInput": "do_transfer_overage"
+      "overageInput": "do_transfer_overage",
+      "overageUnitBytes": 1073741824
     }
   ],
   "inputs": {
@@ -202,25 +208,25 @@
       }
     },
     "browser_cpu_seconds_per_attempt": {
-      "label": "Browser CPU time per attempt",
+      "label": "Browser CPU time per attempt (loopback fixture)",
       "unit": "second",
-      "basis": "hypothetical",
-      "note": "Placeholder until the local benchmark records a measured value.",
-      "scenarios": {
-        "optimised": 20,
-        "expected": 50,
-        "adverse": 150
+      "value": 0.72,
+      "basis": "measured",
+      "source": {
+        "title": "Loopback fixture benchmark, synthetic portal, concurrency 1/2/4, upper end of the range; not yet reviewed (PR #824, ca37cf04)",
+        "date": "2026-12-24",
+        "path": "platform/neo-api/scripts/benchmark-application-forms.ts"
       }
     },
     "browser_peak_memory_bytes": {
-      "label": "Peak memory per concurrent browser session",
+      "label": "Peak browser process-tree memory per session, 275 MiB (loopback fixture)",
       "unit": "byte",
-      "basis": "hypothetical",
-      "note": "Placeholder until the local benchmark records a measured value.",
-      "scenarios": {
-        "optimised": 450000000,
-        "expected": 700000000,
-        "adverse": 1200000000
+      "value": 288358400,
+      "basis": "measured",
+      "source": {
+        "title": "Loopback fixture benchmark, synthetic portal, concurrency 1/2/4, upper end of the range; not yet reviewed (PR #824, ca37cf04)",
+        "date": "2026-12-24",
+        "path": "platform/neo-api/scripts/benchmark-application-forms.ts"
       }
     },
     "browser_bytes_per_attempt": {
@@ -436,11 +442,15 @@
       }
     },
     "do_transfer_overage": {
-      "label": "DigitalOcean traffic beyond the included allowance",
-      "unit": "USD per TB",
-      "basis": "hypothetical",
-      "note": "Unconfirmed: not collected. Cost stays unknown if a DigitalOcean fleet ever exceeds its allowance.",
-      "value": null
+      "label": "DigitalOcean outbound transfer beyond the pooled allowance",
+      "unit": "USD per GiB",
+      "value": 0.01,
+      "basis": "documented",
+      "source": {
+        "title": "DigitalOcean Droplet pricing, bandwidth billing",
+        "url": "https://docs.digitalocean.com/products/droplets/details/pricing/",
+        "date": "2026-12-24"
+      }
     },
     "artefact_bytes_per_attempt": {
       "label": "Stored documents and evidence per attempt",
@@ -1209,6 +1219,288 @@
         "expected": 0.08,
         "adverse": 0.2
       }
+    },
+    "fc_free_price": {
+      "label": "Firecrawl free monthly",
+      "unit": "USD per month",
+      "value": 0,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_free_credits": {
+      "label": "Firecrawl free credits",
+      "unit": "credit",
+      "value": 1000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_free_block": {
+      "label": "Firecrawl free credits per USD 5 top-up",
+      "unit": "credit",
+      "value": 2500,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_free_concurrency": {
+      "label": "Firecrawl free concurrent browsers",
+      "unit": "session",
+      "value": 2,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_hobby_concurrency": {
+      "label": "Firecrawl hobby concurrent browsers",
+      "unit": "session",
+      "value": 5,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_standard_concurrency": {
+      "label": "Firecrawl standard concurrent browsers",
+      "unit": "session",
+      "value": 25,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_growth_concurrency": {
+      "label": "Firecrawl growth concurrent browsers",
+      "unit": "session",
+      "value": 50,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_scale_concurrency": {
+      "label": "Firecrawl scale concurrent browsers",
+      "unit": "session",
+      "value": 100,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_utility_tier2_price": {
+      "label": "Nigeria utility template, volume band 2",
+      "unit": "USD per message",
+      "value": 0.0064,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_utility_tier3_price": {
+      "label": "Nigeria utility template, volume band 3",
+      "unit": "USD per message",
+      "value": 0.006,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_utility_tier4_price": {
+      "label": "Nigeria utility template, volume band 4",
+      "unit": "USD per message",
+      "value": 0.0057,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_utility_tier5_price": {
+      "label": "Nigeria utility template, volume band 5",
+      "unit": "USD per message",
+      "value": 0.0054,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_utility_tier6_price": {
+      "label": "Nigeria utility template, volume band 6",
+      "unit": "USD per message",
+      "value": 0.005,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "shared_host_min_share": {
+      "label": "Smallest share of a shared Neo application or database server charged to this journey",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Used only by the shared-hosting fleet case. No inventory shows existing Neo servers have this headroom.",
+      "scenarios": {
+        "optimised": 0.1,
+        "expected": 0.25,
+        "adverse": 0.5
+      }
     }
-  }
+  },
+  "utilityTiers": [
+    {
+      "upToMessages": 100000,
+      "priceInput": "wa_utility_price"
+    },
+    {
+      "upToMessages": 1000000,
+      "priceInput": "wa_utility_tier2_price"
+    },
+    {
+      "upToMessages": 4500000,
+      "priceInput": "wa_utility_tier3_price"
+    },
+    {
+      "upToMessages": 40000000,
+      "priceInput": "wa_utility_tier4_price"
+    },
+    {
+      "upToMessages": 80000000,
+      "priceInput": "wa_utility_tier5_price"
+    },
+    {
+      "upToMessages": null,
+      "priceInput": "wa_utility_tier6_price"
+    }
+  ],
+  "routes": [
+    {
+      "id": "reduced-all-paid",
+      "label": "Every listed reduction; all 50 delivered messages billed",
+      "overrides": {
+        "tailor_output_tokens": 600,
+        "form_output_tokens": 500,
+        "verify_output_tokens": 75,
+        "premium_share": 0,
+        "match_review_share": 0.5,
+        "browser_seconds_per_attempt": 90,
+        "browser_spare_servers": 0,
+        "support_base_minutes": 10,
+        "support_failure_share": 0.05,
+        "contingency_share": 0.05,
+        "wa_report_templates": 30,
+        "wa_other_templates": 5,
+        "wa_service_messages": 15,
+        "wa_numbers": 0
+      }
+    },
+    {
+      "id": "reduced-free-allowance",
+      "label": "Every listed reduction; this journey also gets the number's 1,000 free service messages",
+      "overrides": {
+        "tailor_output_tokens": 600,
+        "form_output_tokens": 500,
+        "verify_output_tokens": 75,
+        "premium_share": 0,
+        "match_review_share": 0.5,
+        "browser_seconds_per_attempt": 90,
+        "browser_spare_servers": 0,
+        "support_base_minutes": 10,
+        "support_failure_share": 0.05,
+        "contingency_share": 0.05,
+        "wa_report_templates": 30,
+        "wa_other_templates": 5,
+        "wa_service_messages": 15
+      }
+    }
+  ],
+  "sensitivities": [
+    {
+      "id": "failed-attempts",
+      "label": "Failed attempts 60 to 150",
+      "overrides": {
+        "failed_attempts": 150
+      }
+    },
+    {
+      "id": "browser-seconds",
+      "label": "Browser session 180s to 420s",
+      "overrides": {
+        "browser_seconds_per_attempt": 420
+      }
+    },
+    {
+      "id": "premium-share",
+      "label": "Premium model share 3% to 10%",
+      "overrides": {
+        "premium_share": 0.1
+      }
+    },
+    {
+      "id": "heavy-live-pages",
+      "label": "Live pages heavier than the fixture: 700 MB and 50 CPU seconds per session",
+      "overrides": {
+        "browser_peak_memory_bytes": 700000000,
+        "browser_cpu_seconds_per_attempt": 50
+      }
+    }
+  ],
+  "outsideMargin": [
+    {
+      "id": "vat-on-subscription",
+      "label": "VAT on the subscription",
+      "lowShareOfPrice": 0,
+      "highShareOfPrice": 0.069767,
+      "note": "Unconfirmed. Zero if added on top or not charged; 7.5/107.5 of the price if 7.5% is included in it."
+    },
+    {
+      "id": "refunds-chargebacks",
+      "label": "Refunds and chargebacks",
+      "lowShareOfPrice": 0,
+      "highShareOfPrice": 0.05,
+      "note": "Hypothetical range; no history exists."
+    },
+    {
+      "id": "maintenance-on-call",
+      "label": "Engineering maintenance and on-call",
+      "lowShareOfPrice": null,
+      "highShareOfPrice": null,
+      "note": "Unknown. No hours or rate have been estimated."
+    }
+  ],
+  "browserDurations": [
+    2,
+    90,
+    180,
+    420,
+    600
+  ]
 }
