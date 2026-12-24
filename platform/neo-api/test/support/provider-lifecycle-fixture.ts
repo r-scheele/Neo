@@ -85,4 +85,3 @@ export async function revokeFixtureAuthority(db: AppDatabase, input: FixtureGran
     WHERE workspace_id = $1 AND actor_user_id = $2 AND authority = $3`,
     [input.workspaceId, input.actorUserId, input.authority]);
 }
-

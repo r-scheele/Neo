@@ -70,4 +70,3 @@ export async function fixtureRecoveryPermits(db: AppDatabase, input: FixtureAuth
 export async function fixtureOperatorRecoveryPermits(db: AppDatabase, input: FixtureAuthorityScope): Promise<boolean> {
   return await fixtureMembershipPermits(db, input) && await fixtureRecoveryPermits(db, input);
 }
-
