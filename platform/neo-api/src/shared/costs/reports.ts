@@ -185,7 +185,7 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       , reservations AS (
         SELECT sum(r.reserved_ngn_minor)::text AS "reservedNgnMinor",count(*)::int AS held,
           count(*) FILTER (WHERE r.reserved_ngn_minor IS NULL)::int AS unpriced
-        FROM neo_cost_reservations r WHERE r.workspace_id=$1 AND r.environment=$2
+        FROM neo_cost_reservations r WHERE r.workspace_id=$1 AND r.environment=$2 AND r.reserved_at IS NOT NULL
           AND r.occurred_at < $4 AND (r.settled_at IS NULL OR r.settled_at > $5)
           AND ($6::text IS NULL OR r.capability=$6) AND ($7::text IS NULL OR r.correlation_id=$7)
       ), unpriced AS (

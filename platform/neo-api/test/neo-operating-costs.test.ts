@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { allocateCost } from "../src/shared/costs/allocation";
-import { reconcileOperatingReservation, reserveOperatingCost, settleOperatingCost } from "../src/shared/costs/budgets";
+import { reconcileOperatingReservation, releaseOperatingReservation, reserveOperatingCost, settleOperatingCost } from "../src/shared/costs/budgets";
+import { readOperatingCostReport } from "../src/shared/costs/reports";
 import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -263,7 +264,6 @@ test("H1 billing operators can release a stuck hold with an audited reason", asy
   const { input, owner, enable } = await reviewBudget("013");
   await enable();
   await reserveOperatingCost(db, input);
-  const { releaseOperatingReservation } = await import("../src/shared/costs/budgets");
   assert.equal(await releaseOperatingReservation(db, { ...input, actorUserId: owner.actorUserId, reason: "provider_confirmed_no_charge" }), true);
   assert.equal((await db.queryOne<{ reason: string }>("SELECT release_reason AS reason FROM neo_cost_reservations WHERE workspace_id=$1", [input.workspaceId]))?.reason, "provider_confirmed_no_charge");
 });
@@ -470,4 +470,48 @@ test("N4 settling an unknown estimate counts only the final quantity", async () 
     reconciliationRef: "n4-invoice", amountMinor: "0", currency: "NGN", quantity: "0" });
   // The adjustment returned 4 units, leaving 8 ahead of this line: 2 free and 6 paid.
   assert.equal((await recordCost(db, { ...input, attemptId: "three", quantity: "8" })).amount_minor, "12.000000000000000000");
+});
+
+const release = (input: Awaited<ReturnType<typeof reviewBudget>>["input"], reason = "provider_confirmed_no_charge") =>
+  releaseOperatingReservation(db, { ...input, reason });
+const reportWindow = { period: "custom" as const, from: new Date("2027-02-01"), until: new Date("2027-03-01"), asOf: new Date("2040-01-01") };
+
+test("N1 releasing an unknown attempt frees the limit and keeps its evidence", async () => {
+  const { input, owner, enable } = await reviewBudget("041");
+  await enable();
+  await reserveOperatingCost(db, input);
+  await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: null, evidence: "pending" });
+  const next = { ...input, attemptId: "second" };
+  assert.equal((await reserveOperatingCost(db, next)).kind, "paused");
+  const outsider = await workspace("+2348030517042");
+  await assert.rejects(releaseOperatingReservation(db, { ...input, actorUserId: outsider.actorUserId, reason: "not_mine" }));
+  assert.equal(await release(input), true);
+  assert.equal(await release(input), false);
+  assert.equal((await reserveOperatingCost(db, next)).kind, "reserved");
+  const report = await readOperatingCostReport(db, { ...owner, ...reportWindow });
+  assert.equal(report.totals.pending, 1);
+  assert.equal(report.reservations.held, 1);
+  // Unpriced evidence that arrives after the decision needs a new one.
+  await settleOperatingCost(db, { ...next, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "1" } });
+  await settleOperatingCost(db, { ...input, outcome: "success", quantity: "3", evidence: "actual" });
+  assert.equal((await reserveOperatingCost(db, { ...input, attemptId: "third", estimateNgnMinor: "1" })).kind, "paused");
+  assert.equal(await release(input, "invoice_pending"), true);
+  assert.equal((await reserveOperatingCost(db, { ...input, attemptId: "third", estimateNgnMinor: "1" })).kind, "reserved");
+});
+
+test("N5 an operator can clear a failed model call that never held capacity", async () => {
+  const { input, owner, enable } = await reviewBudget("043");
+  await enable();
+  await recordModelCost(db, { workspaceId: owner.workspaceId, participantId: owner.actorUserId, sourceOperationId: "failed-model-call",
+    correlationId: "turn", provider: "openai", model: "fixture-model", operation: "plan", occurredAt: reviewDate, outcome: "provider_failed" });
+  assert.equal((await reserveOperatingCost(db, input)).kind, "paused");
+  const attempt = { ...owner, sourceOperationId: "failed-model-call", attemptId: "model-reservation", category: "model_usage" };
+  assert.equal(await releaseOperatingReservation(db, { ...attempt, reason: "provider_confirmed_no_charge" }), true);
+  assert.equal((await reserveOperatingCost(db, input)).kind, "reserved");
+  const report = await readOperatingCostReport(db, { ...owner, ...reportWindow });
+  assert.equal(report.totals.pending, 1);
+  assert.equal(report.reservations.held, 1);
+  assert.deepEqual(await db.queryOne(`SELECT release_reason,released_by_user_id FROM neo_cost_reservations
+    WHERE source_operation_id='failed-model-call'`), { release_reason: "provider_confirmed_no_charge", released_by_user_id: owner.actorUserId });
 });

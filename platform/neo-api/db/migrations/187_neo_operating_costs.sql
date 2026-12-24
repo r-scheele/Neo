@@ -270,10 +270,11 @@ CREATE TABLE neo_cost_reservations (
   soft_limit_ids UUID[] NOT NULL,
   settled_event_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
   settled_at TIMESTAMPTZ,
+  -- NULL for a release decision on work that never held capacity.
+  reserved_at TIMESTAMPTZ DEFAULT clock_timestamp(),
   release_reason TEXT CHECK (release_reason ~ '^[a-z][a-z0-9_]{0,79}$'),
   released_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   CHECK ((settled_event_id IS NULL AND release_reason IS NULL) = (settled_at IS NULL)),
-  CHECK (settled_event_id IS NULL OR release_reason IS NULL),
   UNIQUE (environment,scope_key,source_operation_id,attempt_id,category)
 );
 CREATE INDEX idx_neo_cost_held_scope ON neo_cost_reservations (environment,scope_key) WHERE settled_at IS NULL;

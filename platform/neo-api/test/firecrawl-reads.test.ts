@@ -12,6 +12,8 @@ import { createUser } from "../src/commerce/commerce";
 import { prepareRead, readEvidence, type ReadOperation, type ReadPolicy, type ReadRequest } from "../src/neo-core/firecrawl-http";
 import { createFirecrawlReadService, createFirecrawlSettlement, registerFirecrawlQueue } from "../src/neo-core/firecrawl-reads";
 import type { ProviderManifest } from "../src/neo-core/provider-manifest";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { releaseOperatingReservation } from "../src/shared/costs/budgets";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockPaymentProvider } from "../src/shared/payments";
@@ -1242,4 +1244,38 @@ test("operator role, row lock, overage confirmation, audit and correction protec
   const logs = await db.query("SELECT action,before_snapshot,after_snapshot FROM audit_logs WHERE entity_id=$1 ORDER BY created_at", [job.id]);
   assert.deepEqual(logs.map(({ action }) => action), ["firecrawl.read.inspected", "firecrawl.read.settled", "firecrawl.read.corrected"]);
   assert.doesNotMatch(JSON.stringify(logs), /public\.example/);
+});
+
+// Cost rates and limits are immutable, so this stays the last test in the file.
+test("an operator release after a provider 502 restores the operating limit", async (t) => {
+  let fail = true;
+  const calls = await fake(t, (_, res) => {
+    if (!fail) return reply(res, { success: true, data: page() });
+    res.statusCode = 502;
+    res.end("{}");
+  });
+  const owner = await createUser(db, { phoneNumber: "+2348050000517" });
+  const { id: workspaceId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Cost release", environment: "test" });
+  await db.execute(`INSERT INTO neo_cost_rates (id,provider,product,operation,market,category,unit,currency,effective_at,tiers,
+    source_url,verified_on,confidence) VALUES ('release-scrape','firecrawl','firecrawl','scrape','global','read','credit','NGN',
+    '2026-01-01','[{"from":"0","minorPerUnit":"60"}]','https://pricing.example.test/rates','2026-01-01','verified')`);
+  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month','2026-01-01',100)`, [crypto.randomUUID(), workspaceId]);
+  const instance = service();
+  const read = async (requestId: string) => {
+    const input: ReadRequest = { operation: "scrape", url: SOURCE };
+    const submitted = await instance.submit({ ...workspace, workspaceId }, requestId, input);
+    await work(instance);
+    // An unknown read drops its stored request, so the caller supplies it again.
+    return { ...(await instance.get({ ...workspace, workspaceId }, submitted.id, input))!, id: submitted.id };
+  };
+  const failed = await read("first");
+  assert.equal(failed.state, "unknown");
+  assert.equal((await read("blocked")).reason, "budget");
+  fail = false;
+  assert.equal(await releaseOperatingReservation(db, { environment: "test", workspaceId, actorUserId: owner.id,
+    sourceOperationId: failed.id, attemptId: "read", category: "read", reason: "provider_confirmed_no_charge" }), true);
+  assert.equal((await read("after-release")).state, "complete");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(await db.queryOne("SELECT state FROM neo_cost_events WHERE source_operation_id=$1", [failed.id]), { state: "pending" });
 });

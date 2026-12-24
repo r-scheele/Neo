@@ -46,14 +46,18 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
           USING (environment,scope_key,source_operation_id,attempt_id,category)
         WHERE r.environment=$1 AND r.scope_key=$2 AND r.settled_at IS NULL
       ), incurred AS (
-        SELECT e.* FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
+        -- An operator release covers the unpriced evidence recorded up to that decision.
+        SELECT e.*, EXISTS (SELECT 1 FROM neo_cost_reservations d WHERE d.environment=e.environment AND d.scope_key=e.scope_key
+          AND d.source_operation_id=e.source_operation_id AND d.attempt_id=e.attempt_id AND d.category=e.category
+          AND d.release_reason IS NOT NULL AND e.recorded_at <= d.settled_at) AS released
+        FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
           AND NOT EXISTS (SELECT 1 FROM held h WHERE h.source_operation_id=e.source_operation_id AND h.attempt_id=e.attempt_id AND h.category=e.category)
       ), projected AS (
         SELECT l.id,l.soft_ngn_minor,l.hard_ngn_minor, ($8::numeric IS NULL OR spending.unknown OR holds.unknown) AS unknown,
           coalesce(spending.amount,0) + coalesce(holds.amount,0) + $8::numeric AS projected
         FROM active l
         CROSS JOIN LATERAL (
-          SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL),false) AS unknown
+          SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL AND NOT e.released),false) AS unknown
           FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at < l.ends_at
             AND (l.participant_id IS NULL OR e.participant_id=l.participant_id)
             AND (l.task_id IS NULL OR e.task_id=l.task_id)
@@ -124,7 +128,11 @@ export function settleOperatingCost(db: AppDatabase, input: CostInput) {
   });
 }
 
-/** Billing operators may close a stuck hold after verifying the provider attempt. */
+/**
+ * A billing operator's decision that an attempt no longer holds operating capacity, taken after verifying it with
+ * the provider. It closes a stuck hold, or records the same decision for unpriced work that never held one, such
+ * as a failed model call. Recorded cost evidence is unchanged and known amounts still count.
+ */
 export function releaseOperatingReservation(db: AppDatabase, input: CostAttempt & {
   workspaceId: string; actorUserId: string; reason: string;
 }) {
@@ -135,9 +143,23 @@ export function releaseOperatingReservation(db: AppDatabase, input: CostAttempt 
       scope: { type: "workspace", ref: input.workspaceId },
     });
     await lockCostScope(tx, input);
-    const result = await tx.execute(`UPDATE neo_cost_reservations SET settled_at=clock_timestamp(), release_reason=$6,
-      released_by_user_id=$7 WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4
-        AND category=$5 AND settled_at IS NULL`, [...key(input), input.reason, input.actorUserId]);
-    return result.changes === 1;
+    const unpriced = `FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
+      AND e.source_operation_id=$3 AND e.attempt_id=$4 AND e.category=$5 AND e.ngn_minor IS NULL`;
+    const values = [...key(input), input.reason, input.actorUserId];
+    const closed = await tx.execute(`UPDATE neo_cost_reservations r SET settled_at=clock_timestamp(), release_reason=$6,
+      released_by_user_id=$7 WHERE r.environment=$1 AND r.scope_key=$2 AND r.source_operation_id=$3 AND r.attempt_id=$4
+        AND r.category=$5 AND (r.settled_at IS NULL
+          OR EXISTS (SELECT 1 ${unpriced} AND (r.release_reason IS NULL OR e.recorded_at > r.settled_at)))`, values);
+    if (closed.changes) return true;
+    const recorded = await tx.execute(`INSERT INTO neo_cost_reservations (
+        id,workspace_id,participant_id,task_id,environment,capability,provider,source_operation_id,attempt_id,category,
+        correlation_id,occurred_at,budget_category,policy_ids,soft_limit_ids,release_reason,released_by_user_id,
+        settled_at,reserved_at)
+      SELECT $8,e.workspace_id,e.participant_id,e.task_id,e.environment,e.capability,e.provider,e.source_operation_id,
+        e.attempt_id,e.category,e.correlation_id,e.occurred_at,e.budget_category,'{}','{}',$6,$7,clock_timestamp(),NULL
+      ${unpriced} AND (e.participant_id IS NULL
+        OR EXISTS (SELECT 1 FROM users WHERE id=e.participant_id AND identity_state <> 'erased' FOR SHARE))
+      ON CONFLICT (environment,scope_key,source_operation_id,attempt_id,category) DO NOTHING`, [...values, randomUUID()]);
+    return recorded.changes === 1;
   });
 }
