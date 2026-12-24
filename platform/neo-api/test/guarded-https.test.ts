@@ -299,6 +299,7 @@ test("response construction failures are uncertain and checkout falls back witho
       case "/no-content": response.writeHead(204).end(); break;
       case "/reset-content": response.writeHead(205).end(); break;
       case "/not-modified": response.writeHead(304, { etag: '"v1"', location: "/destination" }).end(); break;
+      case "/large-not-modified": response.writeHead(304, { "content-length": "129" }).end(); break;
       case "/headers-refused": response.setHeader("x-synthetic-rejected", "fixture").end(); break;
       case "/response-refused": response.writeHead(200, "Synthetic rejection", { "content-type": "image/png" }).end(png); break;
       default: response.end("ok");
@@ -337,6 +338,13 @@ test("response construction failures are uncertain and checkout falls back witho
   await assert.rejects(fetch(URL_BASE + "/not-modified"), rejectsAs("redirect", "may_have_been_sent"));
   await assert.rejects(fetch(URL_BASE + "/not-modified", { method: "POST", headers: { "if-none-match": '"v1"' }, body: "x" }),
     rejectsAs("redirect", "may_have_been_sent"));
+  // A 304 declares the size a 200 would have had; it has no body to limit (RFC 9110 8.6).
+  for (const method of ["GET", "HEAD"]) {
+    const revalidated = await guarded({ maxResponseBytes: 128 })(URL_BASE + "/large-not-modified",
+      { method, headers: { "if-none-match": '"v1"' } });
+    assert.equal(revalidated.status, 304);
+    assert.equal(revalidated.body, null);
+  }
   assert.equal(destinationRequests, 0);
   assert.equal((await fetch(URL_BASE, { method: "HEAD" })).body, null);
   assert.equal(await (await fetch(URL_BASE)).text(), "ok");

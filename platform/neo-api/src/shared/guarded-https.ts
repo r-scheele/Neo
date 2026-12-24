@@ -217,7 +217,7 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
           if (status >= 300 && status < 400 && !conditionalNotModified) return fail("redirect");
           const encoding = incoming.headers["content-encoding"];
           if (encoding !== undefined && encoding.trim().toLowerCase() !== "identity") return fail("encoding");
-          if (Number(incoming.headers["content-length"]) > maxResponseBytes) return fail("response_size");
+          if (!conditionalNotModified && Number(incoming.headers["content-length"]) > maxResponseBytes) return fail("response_size");
           if (status < 200 || status > 599) return fail("transport");
 
           const responseHeaders = new Headers();
