@@ -1,4 +1,5 @@
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
+import { confirmedChoices, neoIntroduction } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
@@ -130,17 +131,10 @@ export async function processHomesSupplyConversation(
   }
 
   if (!participant || !listing) {
-    if (/^(?:hi|hello|hey|help|menu)$/i.test(body)) {
-      return result("homes_entry_menu", homesEntryMenu(), undefined, 0);
+    if (isHomesDemandIntent(body)) {
+      return result("homes_demand_entry", text("Tell me the apartment you need, in your own words. For example: “2 bedroom around Gwarinpa, nothing pass ₦4m.”"), undefined, 0);
     }
-    return result(
-      isHomesDemandIntent(body) ? "homes_demand_entry" : "homes_entry_clarification",
-      text(isHomesDemandIntent(body)
-        ? "Tell me the apartment you need, in your own words. For example: “2 bedroom around Gwarinpa, nothing pass ₦4m.”"
-        : `I’m ${neoBrand("neo").name}. I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need.`),
-      undefined,
-      0,
-    );
+    return result(/^(?:hi|hello|hey|help|menu)$/i.test(body) ? "homes_entry_menu" : "homes_entry_clarification", homesEntryMenu(), undefined, 0);
   }
 
   const scope = homesScope(input, participant, listing);
@@ -537,12 +531,13 @@ function safeInputError(error: unknown): string {
 }
 function text(body: string): WhatsAppOutboundMessagePayload { return { messageType: "text", body }; }
 function homesEntryMenu(): WhatsAppOutboundMessagePayload {
-  const body = `Hi, I’m ${neoBrand("neo").name}. Tell me what you need, or choose an option below.`;
-  return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [
-    { id: "Find an apartment", title: "Find an apartment" },
-    { id: "List an apartment", title: "List an apartment" },
-    { id: "help", title: "Help" },
-  ] } };
+  const choices = confirmedChoices([
+    { feature: "home_search", id: "Find an apartment", title: "Find an apartment" },
+    { feature: "home_listing", id: "List an apartment", title: "List an apartment" },
+  ]);
+  const body = neoIntroduction(choices.length > 0);
+  if (choices.length === 0) return text(body);
+  return { messageType: "interactive", body, interactive: { type: "button", body, buttons: [...choices, { id: "help", title: "Help" }] } };
 }
 function result(outcome: string, message: WhatsAppOutboundMessagePayload, listingId: string | undefined, writes: 0 | 1): HomesSupplyConversationResult {
   return { outcome, message, ...(listingId ? { listingId } : {}), writes };

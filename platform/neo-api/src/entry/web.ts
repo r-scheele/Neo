@@ -95,7 +95,7 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomeHref, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
 import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
@@ -284,8 +284,6 @@ const PROGRAMME_PAGE_EXPORTS: readonly NeoProgrammePageExport[] = [abujaFootball
 const CSRF_FIELD_NAME = "csrfToken";
 const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-parent.html", import.meta.url), "utf8");
 const NEO_NOT_FOUND_PAGE = readFileSync(new URL("../../../../landing/landing-404.html", import.meta.url), "utf8");
-const NEO_COMMERCE_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing.html", import.meta.url), "utf8");
-const NEO_HOMES_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-homes.html", import.meta.url), "utf8");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../../assets/seed/catalogue/", import.meta.url)));
 const LANDING_CITY_ROOT = resolve(fileURLToPath(new URL("../../../../landing/city/", import.meta.url)));
 const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
@@ -299,13 +297,10 @@ const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
 };
 /** Every servable file of the Neo city landing page, read once at start-up. Sources and notes are not served. */
 const { assets: LANDING_CITY_ASSETS, version: LANDING_CITY_ASSET_VERSION } = loadLandingCityAssets();
-const LANDING_CITY_RIVE_READY = LANDING_CITY_ASSETS.has("/assets/landing/city/rive/neo-status.riv");
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/ojuju/Ojuju.woff2", { body: readFileSync(new URL("../../assets/fonts/ojuju/Ojuju.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/newsreader/Newsreader.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/newsreader/Newsreader-Italic.woff2", { body: readFileSync(new URL("../../assets/fonts/newsreader/Newsreader-Italic.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/fonts/source-sans-3/SourceSans3-Naira.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3-Naira.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
@@ -329,14 +324,8 @@ const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/landing/neo-main-street.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-main-street.jpg", import.meta.url)), contentType: "image/jpeg" }],
   ["/assets/landing/neo-commerce-conversation-v2.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-commerce-conversation-v2.jpg", import.meta.url)), contentType: "image/jpeg" }],
   ["/assets/landing/neo-commerce-conversation-v2-800.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-commerce-conversation-v2-800.jpg", import.meta.url)), contentType: "image/jpeg" }],
-  ["/assets/landing/neo-commerce-trainers.avif", { body: readFileSync(new URL("../../../../landing/assets/neo-commerce-trainers.avif", import.meta.url)), contentType: "image/avif" }],
-  ["/assets/landing/neo-commerce-trainers-768.avif", { body: readFileSync(new URL("../../../../landing/assets/neo-commerce-trainers-768.avif", import.meta.url)), contentType: "image/avif" }],
-  ["/assets/landing/neo-commerce-trainers.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-commerce-trainers.jpg", import.meta.url)), contentType: "image/jpeg" }],
   ["/assets/landing/neo-homes-conversation-v2.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-homes-conversation-v2.jpg", import.meta.url)), contentType: "image/jpeg" }],
   ["/assets/landing/neo-homes-conversation-v2-800.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-homes-conversation-v2-800.jpg", import.meta.url)), contentType: "image/jpeg" }],
-  ["/assets/landing/neo-homes-lagos.avif", { body: readFileSync(new URL("../../../../landing/assets/neo-homes-lagos.avif", import.meta.url)), contentType: "image/avif" }],
-  ["/assets/landing/neo-homes-lagos-768.avif", { body: readFileSync(new URL("../../../../landing/assets/neo-homes-lagos-768.avif", import.meta.url)), contentType: "image/avif" }],
-  ["/assets/landing/neo-homes-lagos.jpg", { body: readFileSync(new URL("../../../../landing/assets/neo-homes-lagos.jpg", import.meta.url)), contentType: "image/jpeg" }],
 ]);
 
 export type OrderTrackingPage = {
@@ -497,7 +486,8 @@ export async function webResponseForRequest(
   const brandHosts = neoBrandHostnames(env);
   const requestHostname = request?.hostname ?? url.hostname;
 
-  if (method === "GET" && isLegacyCommerceHostname(requestHostname, brandHosts)) {
+  // A legacy host that is also configured as a current host must not redirect, or it would loop.
+  if (method === "GET" && !neoBrandForHostname(requestHostname, brandHosts) && isLegacyCommerceHostname(requestHostname, brandHosts)) {
     return redirectResponse(new URL(`${url.pathname}${url.search}`, neoCommerceSiteUrl(env)).toString(), { "X-Robots-Tag": "noindex" }, 308);
   }
 
@@ -539,17 +529,13 @@ export async function webResponseForRequest(
 
   if (parts.length === 0 && method === "GET") {
     const brandId = neoBrandForHostname(requestHostname, brandHosts);
-    if (brandId === "commerce") return htmlResponse(commerceLandingPage(env));
-    if (brandId === "homes") return htmlResponse(homesLandingPage(env));
+    if (brandId === "commerce" || brandId === "homes") return redirectResponse(neoParentSiteUrl(env), { "X-Robots-Tag": "noindex" }, 302);
     return htmlResponse(parentLandingPage(env));
   }
 
-  if (method === "GET" && parts.length === 1 && parts[0] === "commerce") {
-    return htmlResponse(commerceLandingPage(env));
-  }
-
-  if (method === "GET" && parts.length === 1 && parts[0] === "homes") {
-    return htmlResponse(homesLandingPage(env));
+  // Commerce and Homes have no public page. Old links to them open the Neo homepage.
+  if (method === "GET" && parts.length === 1 && (parts[0] === "commerce" || parts[0] === "homes")) {
+    return redirectResponse(neoHomeHref(env), { "X-Robots-Tag": "noindex" }, 302);
   }
 
   if (method === "GET" && parts[0] === "docs") {
@@ -5811,38 +5797,12 @@ function formatRating(rating: number | undefined): string {
   return (rating ?? 0).toFixed(1);
 }
 
-function marketingLandingUrl(env: RuntimeEnv, brandId: "neo" | "commerce" | "homes"): string {
-  const explicitlyConfigured = brandId === "commerce"
-    ? env.NEO_COMMERCE_SITE_URL
-    : brandId === "homes"
-      ? env.NEO_HOMES_SITE_URL
-      : env.NEO_PARENT_SITE_URL;
-  if (explicitlyConfigured) return explicitlyConfigured.replace(/\/$/, "");
-  if (env.APP_ENV !== "production") return neoBrand(brandId).landingPath;
-  if (brandId === "commerce") return neoCommerceSiteUrl(env);
-  if (brandId === "homes") return neoHomesSiteUrl(env);
-  return neoParentSiteUrl(env);
-}
-
-function commerceLandingPage(env: RuntimeEnv): string {
-  const phone = env.PUBLIC_WHATSAPP_PHONE_NUMBER?.replace(/\D/g, "");
-  return NEO_COMMERCE_LANDING_PAGE
-    .replace("__COMMERCE_CHAT_LINK__", phone ? `href="https://wa.me/${phone}?text=Hi%20Neo"` : "hidden")
-    .replace("__COMMERCE_STATUS__", phone
-      ? "Open for testing. Report bugs in chat."
-      : "WhatsApp testing is unavailable right now. Please try again later.")
-    .replace("__NEO_COMMERCE_ORIGIN__", new URL(neoCommerceSiteUrl(env)).origin)
-    .replace("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
-    .replaceAll("__NEO_COMMERCE_SITE_URL__", marketingLandingUrl(env, "commerce"))
-    .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
-}
-
 /**
- * The single public Neo WhatsApp number used by every call to action on the parent
- * page. It is deliberately separate from PUBLIC_WHATSAPP_PHONE_NUMBER, which is the
- * Commerce sender: the parent page offers Homes and other capabilities too, so it may
- * only link to a number that routes all of them (issue #87). Unset or malformed renders
- * an honest "not open" state instead of a link to the wrong conversation.
+ * The single public Neo WhatsApp number behind "Message Neo" on the parent page. It is
+ * deliberately separate from PUBLIC_WHATSAPP_PHONE_NUMBER, which is the Commerce sender:
+ * the parent page speaks for all of Neo, so it may only link to a number that routes
+ * everything (issue #87). Unset or malformed hides the button and says so instead of
+ * linking to the wrong conversation.
  */
 export function neoWhatsAppDigits(env: Pick<RuntimeEnv, "NEO_WHATSAPP_PHONE_NUMBER">): string | undefined {
   const digits = env.NEO_WHATSAPP_PHONE_NUMBER?.replace(/\D/g, "");
@@ -5851,42 +5811,12 @@ export function neoWhatsAppDigits(env: Pick<RuntimeEnv, "NEO_WHATSAPP_PHONE_NUMB
 
 function parentLandingPage(env: RuntimeEnv): string {
   const digits = neoWhatsAppDigits(env);
-  const chatHref = digits ? whatsappLink(digits, "Hi Neo") : "#start";
-  const config = {
-    whatsappNumber: digits ?? null,
-    environment: env.APP_ENV,
-    rive: LANDING_CITY_RIVE_READY,
-  };
-  // JSON inside <script type="application/json">: escape "<" so no value can close the element.
-  const configJson = JSON.stringify(config).replace(/</g, "\\u003c");
   return NEO_LANDING_PAGE
     .replaceAll("__NEO_PARENT_ORIGIN__", new URL(neoParentSiteUrl(env)).origin)
-    .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
-    .replaceAll("__NEO_CHAT_HREF__", escapeHtml(chatHref))
-    .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="fine chat-note">WhatsApp chat with Neo isn’t open in this environment yet. The previews on this page still work.</p>')
-    .replace("__NEO_CONFIG_JSON__", configJson)
-    .replaceAll("__NEO_DOCS_URL__", documentationPath(env))
-    .replaceAll("/assets/landing/city/main.js", `/assets/landing/city/main.js?v=${LANDING_CITY_ASSET_VERSION}`);
-}
-
-function homesLandingPage(env: RuntimeEnv): string {
-  const whatsappUrl = homesWhatsAppUrl(env);
-  return NEO_HOMES_LANDING_PAGE
-    .replaceAll("__NEO_PARENT_SITE_URL__", marketingLandingUrl(env, "neo"))
-    .replaceAll("__NEO_HOMES_SITE_URL__", marketingLandingUrl(env, "homes"))
-    .replace("__NEO_HOMES_ORIGIN__", new URL(neoHomesSiteUrl(env)).origin)
-    .replace("__HOMES_CHAT_LINK__", whatsappUrl ? `href="${whatsappUrl}"` : "hidden")
-    .replace("__HOMES_STATUS__", whatsappUrl
-      ? "Open for testing. Send feedback in the chat."
-      : "WhatsApp testing is unavailable right now. Please try again later.")
+    .replaceAll("__NEO_PARENT_SITE_URL__", neoHomeHref(env))
+    .replace("__NEO_CHAT_LINK__", digits ? `href="${escapeHtml(whatsappLink(digits, "Hi Neo"))}"` : "hidden")
+    .replace("__NEO_CHAT_NOTE__", digits ? "" : '<p class="chat-note">You can’t message Neo from this page yet.</p>')
     .replaceAll("__NEO_DOCS_URL__", documentationPath(env));
-}
-
-function homesWhatsAppUrl(env: RuntimeEnv): string | undefined {
-  const route = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES)
-    ?.find((candidate) => candidate.domain === "homes" && candidate.enabled);
-  const phone = route?.displayPhoneNumber.replace(/\D/g, "");
-  return phone ? whatsappLink(phone, "Hi Neo, I want to test Neo Homes") : undefined;
 }
 
 function neoBrandHostnames(env: RuntimeEnv): NeoBrandHostnames {
@@ -5898,12 +5828,9 @@ function neoBrandHostnames(env: RuntimeEnv): NeoBrandHostnames {
   };
 }
 
+/** Only the Commerce host has pages of its own to index: its legal pages. Homes points at the parent site. */
 function seoOrigin(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
-  switch (neoBrandForHostname(hostname, hosts)) {
-    case "commerce": return neoCommerceSiteUrl(env);
-    case "homes": return neoHomesSiteUrl(env);
-    default: return neoParentSiteUrl(env);
-  }
+  return neoBrandForHostname(hostname, hosts) === "commerce" ? neoCommerceSiteUrl(env) : neoParentSiteUrl(env);
 }
 
 function robotsText(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
@@ -5913,8 +5840,8 @@ function robotsText(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBra
 
 function sitemapXml(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBrandHostnames): string {
   const origin = seoOrigin(env, hostname, hosts);
-  const brand = neoBrandForHostname(hostname, hosts);
-  const paths = brand === "homes" ? ["/"] : ["/", "/privacy", "/terms", "/data-deletion"];
+  const legalPaths = ["/privacy", "/terms", "/data-deletion"];
+  const paths = neoBrandForHostname(hostname, hosts) === "commerce" ? legalPaths : ["/", ...legalPaths];
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((path) => `<url><loc>${escapeHtml(new URL(path, `${origin}/`).toString())}</loc></url>`).join("")}</urlset>\n`;
 }
 
@@ -6101,7 +6028,7 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
   </style>
 </head>
 <body class="neo-web neo-app-shell">
-<header class="site-brand"><a class="neo-web-lockup" href="${brand.landingPath}" aria-label="${escapeAttr(brand.name)} home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
+<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
 ${body}
 <footer class="site-footer"><span>Neo Commerce Labs Ltd</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>

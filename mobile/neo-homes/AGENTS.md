@@ -1,6 +1,8 @@
 <!-- workspace note 2026-10-26: this package now lives in the neo-homes monorepo. Paths written below as src/... resolve under mobile/neo-homes/; the repository layout, run commands and the cross-product boundaries are in ../../AGENTS.md, ../../README.md and ../../docs/SEPARATION.md. -->
 <!-- historical scaffold memory: the Clerk/Sanity/PostHog provider notes below describe the original Roam app and are not active Neo requirements. The active identity, data and run commands are in ../../AGENTS.md. -->
 
+**Updating the documentation is mandatory for everything you do.** See `docs/ENGINEERING_WORKFLOW.md` at the repository root, "Documentation is mandatory", and run `npm run docs:updated` from `platform/neo-api` before handing over.
+
 # Roam
 
 Expo React Native rental app. Guests describe a stay in one sentence ("quiet pet friendly cabin with a hot tub under $300 a night") and get ranked stays back. They can also ask booking and policy questions about a stay, answered with exact text from Roam's own content.

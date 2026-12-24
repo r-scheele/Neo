@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Neo | Get things done on WhatsApp</title>
-  <meta name="description" content="Find a flat, shop, sell or track a delivery in Nigeria by messaging Neo on WhatsApp.">
+  <meta name="description" content="Neo is an assistant you message on WhatsApp.">
   <meta name="theme-color" content="#ffffff">
   <meta name="color-scheme" content="light">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Neo">
   <meta property="og:title" content="Neo | Get things done on WhatsApp">
-  <meta property="og:description" content="Find a flat, shop, sell or track a delivery. Message Neo.">
+  <meta property="og:description" content="Neo is an assistant you message on WhatsApp.">
   <meta property="og:image" content="__NEO_PARENT_ORIGIN__/assets/landing/city/og-neo-city.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -21,7 +21,6 @@
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
   <link rel="preload" href="/assets/fonts/ojuju/Ojuju.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/assets/fonts/source-sans-3/SourceSans3.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="modulepreload" href="/assets/landing/city/main.js">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -45,10 +44,7 @@
         "@type": "FAQPage",
         "mainEntity": [
           { "@type": "Question", "name": "What is Neo?", "acceptedAnswer": { "@type": "Answer", "text": "An assistant you message on WhatsApp. Say what you need in your own words." } },
-          { "@type": "Question", "name": "What works today?", "acceptedAnswer": { "@type": "Answer", "text": "Shopping, selling, homes and tracking Neo orders, in beta. Everything else here is a preview." } },
-          { "@type": "Question", "name": "Do I need an app?", "acceptedAnswer": { "@type": "Answer", "text": "No. Neo works in WhatsApp." } },
-          { "@type": "Question", "name": "Who sees my number?", "acceptedAnswer": { "@type": "Answer", "text": "When you look for a home, your number and the agent’s are shared only when both people agree." } },
-          { "@type": "Question", "name": "Are the chats on this page real?", "acceptedAnswer": { "@type": "Answer", "text": "No. They use sample names and figures. Nothing is sent or charged." } }
+          { "@type": "Question", "name": "Do I need an app?", "acceptedAnswer": { "@type": "Answer", "text": "No. Neo works in WhatsApp." } }
         ]
       }
     ]
@@ -69,41 +65,28 @@
       font-weight: 200 900;
       font-display: swap;
     }
-    /* The shared file has no naira sign. */
-    @font-face {
-      font-family: "Source Sans 3";
-      src: url("/assets/fonts/source-sans-3/SourceSans3-Naira.woff2") format("woff2");
-      font-weight: 200 900;
-      font-display: swap;
-      unicode-range: U+20A6;
-    }
 
     :root {
       --bg: #ffffff;
       --surface: #edf3f3;
-      --surface-hover: #e0eaea;
       --text: #13201d;
       --text-muted: #4b5a57;
       --action: #13201d;
-      --action-hover: #32423e;
       --on-action: #ffffff;
-      --line: #d3dddb;
       --field: #6f7e7b;        /* edges of controls: at least 3:1 on white */
       --accent: #17633f;       /* only what opens WhatsApp */
       --accent-hover: #104a2f;
-      --bubble: #cdefd9;       /* the visitor's side of a chat: the one highlight */
-      --scrim: rgb(19 32 29 / 0.45);
-      --dimmed: #949998;       /* --scrim over --bg */
+      --bubble: #cdefd9;       /* the one highlight */
       --display: Ojuju, "Neo fallback", ui-sans-serif, system-ui, sans-serif;
       --body: "Source Sans 3", "Neo fallback", ui-sans-serif, system-ui, sans-serif;
-      --t1: 0.875rem; --t2: 1rem; --t3: 1.125rem; --t4: 1.25rem; --t5: 1.5rem;
+      --t3: 1.125rem; --t4: 1.25rem; --t5: 1.5rem;
       --h2: min(14vw, clamp(2.25rem, 1.7rem + 2.4vw, 4rem));
       --header: 4rem;
       --gutter: 1.25rem;
       --page: 88rem;
-      --s1: 0.25rem; --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem; --s7: 3rem; --s8: 4rem; --s9: 6rem;
+      --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem; --s7: 3rem; --s8: 4rem; --s9: 6rem;
       --target: 2.75rem;
-      --r1: 4px; --r2: 12px; --r3: 20px;
+      --r1: 4px; --r2: 12px;
       --press: 180ms cubic-bezier(0.23, 1, 0.32, 1);
     }
     @media (min-width: 48em) { :root { --gutter: clamp(2rem, 3.8vw, 4rem); } }
@@ -112,22 +95,17 @@
     html { scrollbar-gutter: stable; scroll-padding-top: calc(var(--header) + var(--s4)); -webkit-text-size-adjust: 100%; scrollbar-color: var(--field) var(--surface); }
     body { margin: 0; background: var(--bg); color: var(--text); font: 400 var(--t3)/1.5 var(--body); font-kerning: normal; -webkit-font-smoothing: antialiased; }
     ::selection { background: var(--bubble); color: var(--text); }
-    h1, h2, h3, h4, p, ul, ol, figure, blockquote, dl, dd { margin: 0; }
-    ul, ol { padding: 0; list-style: none; }
-    h1, h2, h3, h4 { text-wrap: balance; }
+    h1, h2, p { margin: 0; }
+    h1, h2 { text-wrap: balance; }
     h1, h2 { font-family: var(--display); font-weight: 700; letter-spacing: -0.02em; }
-    h3, h4 { font-weight: 700; }
     p { text-wrap: pretty; }
     img { display: block; max-width: 100%; }
-    button, input { font: inherit; color: inherit; }
     /* One rule for every control: it fades while pressed. Its box never changes, so a press at the edge still counts. */
-    a, button, summary { transition: background-color var(--press), color var(--press), border-color var(--press), opacity var(--press); }
-    :is(a, button, summary):active { opacity: 0.6; }
-    button, a { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+    a, summary { -webkit-tap-highlight-color: transparent; touch-action: manipulation; transition: background-color var(--press), color var(--press), opacity var(--press); }
+    a:active, summary:active { opacity: 0.6; }
     a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
     :focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: var(--r1); box-shadow: 0 0 0 3px var(--bg); }
-    .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    .fine { font-size: var(--t2); line-height: 1.5; color: var(--text-muted); }
+    [hidden] { display: none !important; }
     .skip { position: absolute; left: var(--s4); top: var(--s2); transform: translateY(-200%); z-index: 60; background: var(--action); color: var(--on-action); padding: var(--s2) var(--s4); border-radius: var(--r2); }
     .skip:focus { transform: none; }
     .wrap { width: min(100% - 2 * var(--gutter), var(--page)); margin-inline: auto; }
@@ -135,22 +113,14 @@
     /* ---------------------------------------------------------------- actions */
     .button {
       display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); max-width: 100%;
-      min-height: 3.25rem; padding: var(--s2) var(--s5); border: 0; border-radius: var(--r2); background: var(--action); color: var(--on-action);
+      min-height: 3.25rem; padding: var(--s2) var(--s5); border: 0; border-radius: var(--r2); background: var(--accent); color: var(--on-action);
       font-weight: 700; font-size: var(--t3); line-height: 1.2; text-decoration: none; cursor: pointer;
     }
-    .button-wa { background: var(--accent); }
-    .button[disabled] { opacity: 0.4; cursor: default; }
     .wa-icon { width: 1.3rem; height: 1.3rem; flex: none; }
-    .text-button {
-      display: inline-flex; align-items: center; min-width: var(--target); min-height: var(--target); padding: 0; border: 0; background: none;
-      font-weight: 700; cursor: pointer; text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 0.25em;
-    }
-    .badge { font-size: var(--t2); white-space: nowrap; color: var(--text-muted); }
     @media (hover: hover) {
-      .button:hover:not([disabled]) { background: var(--action-hover); }
-      .button-wa:hover:not([disabled]) { background: var(--accent-hover); }
+      .button:hover { background: var(--accent-hover); }
       .brand:hover { color: var(--text-muted); }
-      a:hover, .text-button:hover { text-decoration-thickness: 3px; }
+      a:hover { text-decoration-thickness: 3px; }
     }
 
     /* ---------------------------------------------------------------- header */
@@ -158,74 +128,26 @@
     .site-header .wrap { height: 100%; display: flex; align-items: center; gap: var(--s6); }
     .brand { display: inline-flex; flex: none; align-items: center; gap: var(--s2); min-height: var(--target); text-decoration: none; font: 700 min(var(--t5), 11vw)/1.2 var(--display); }
     .brand img { width: 30px; height: 30px; }
-    .site-nav { display: none; gap: var(--s6); margin-left: auto; }
-    .site-nav a { display: inline-flex; align-items: center; min-height: var(--target); text-decoration: none; }
-    .header-cta { display: inline-flex; align-items: center; gap: 0.5rem; min-height: var(--target); min-width: 0; margin-left: auto; font-weight: 700; line-height: 1.1; text-decoration: none; }
-    @media (max-width: 47.99em) { .site-header .wrap { gap: var(--s2); } .header-cta { font-size: min(var(--t3), 8.5vw); } .header-cta .wa-icon { flex: 0 1 1.3rem; min-width: 0; } }
-    @media (min-width: 48em) {
-      .site-nav { display: flex; }
-      .header-cta { margin-left: 0; }
-    }
 
     /* ---------------------------------------------------------------- opening: the headline, ending in a message */
     .hero { padding-block: var(--s7) var(--s7); }
     .hero h1 { font-size: min(12.4vw, 6rem); line-height: 1.12; letter-spacing: -0.03em; }
     /* The one highlight on the site: words the visitor would send sit in their message bubble. */
     .said { display: inline-block; margin-top: 0.12em; padding: 0.02em 0.2em 0.14em; border-radius: 0.28em 0.28em 0.06em 0.28em; background: var(--bubble); line-height: 1.08; white-space: nowrap; }
-    .lede { margin-top: var(--s5); max-width: 20rem; font-size: var(--t4); line-height: 1.4; text-wrap: balance; }
-    .hero .button { margin-top: var(--s5); }
-
-    .ask { margin-top: var(--s7); max-width: 36rem; }
-    .ask label { display: block; margin-bottom: var(--s2); font-weight: 700; }
-    .ask-field { display: flex; align-items: stretch; background: var(--bg); border: 1px solid var(--field); border-radius: var(--r2); }
-    .ask-field:has(input:focus) { outline: 2px solid var(--text); outline-offset: 2px; }
-    .ask-field input { flex: 1; min-width: 0; padding: var(--s4) 0 var(--s4) var(--s4); border: 0; background: none; }
-    .ask-field input:focus { outline: none; box-shadow: none; }
-    input::placeholder { color: var(--text-muted); opacity: 1; }
-    .ask-field button { min-height: var(--target); padding: 0 var(--s4) 0 var(--s2); border: 0; border-radius: var(--r2); background: none; color: var(--text); font-weight: 700; cursor: pointer; }
-    /* Suggestions, once the visitor is in the field and until there is an answer. */
-    .examples { display: none; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s3); }
-    .js .ask:focus-within .examples { display: flex; }
-    @media (max-width: 63.99em) { .js .ask.was-used .examples { display: flex; } }
-    .js .ask:has(.intent-result:not(:empty)) .examples { display: none; }
-    .chip { flex: none; max-width: 100%; min-height: var(--target); padding: 0 var(--s4); border: 0; border-radius: var(--r2); background: var(--surface); text-align: left; font-size: var(--t2); cursor: pointer; }
-    .intent-result { scroll-margin-block: calc(var(--header) + var(--s4)) var(--s4); }
-    .intent-result:not(:empty) { margin-top: var(--s3); }
-    .intent-options { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s2); }
-    .privacy-note { display: none; margin-top: var(--s3); }
-    .js .ask:is(:focus-within, .was-used) .privacy-note { display: block; }
-    @media (hover: hover) {
-      .chip:hover { background: var(--surface-hover); }
-      .ask-field button:hover { text-decoration: underline; }
-    }
+    .hero :is(.button, .chat-note) { margin-top: var(--s5); }
+    .chat-note { color: var(--text-muted); font-size: var(--t4); line-height: 1.4; }
 
     /* Phones held sideways: the action stays on the first screen. */
     @media (max-width: 63.99em) and (max-height: 32em) {
       .hero { padding-top: var(--s4); }
       .hero h1 { font-size: min(11vw, 18svh); }
-      .lede { max-width: none; margin-top: var(--s3); }
-      .hero .button { margin-top: var(--s4); }
+      .hero :is(.button, .chat-note) { margin-top: var(--s4); }
     }
 
-    /* ---------------------------------------------------------------- what works today: one row each */
-    .uses { display: grid; gap: var(--s7); padding-block: var(--s7); }
-    .use h2 { font-size: var(--h2); line-height: 1.08; }
-    .use > div > p:first-child { margin-top: var(--s3); max-width: 24rem; color: var(--text-muted); font-size: var(--t4); line-height: 1.4; }
-    .try { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s4); margin-top: var(--s2); }
-    .msg { max-width: 90%; padding: var(--s3) var(--s4); border-radius: var(--r2); line-height: 1.4; }
-    .msg-you { justify-self: end; background: var(--bubble); border-bottom-right-radius: var(--r1); }
-
     @media (min-width: 64em) {
-      /* Everything on the page hangs from two lines: the left edge and the middle. */
-      .hero, .use { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--s7); }
       .hero { padding-block: clamp(3rem, 8svh, 6rem) 0; }
-      .hero h1 { grid-column: 1 / -1; font-size: min(9.6vw, 19svh, 10rem); line-height: 1.08; }
-      .hero > div { margin-top: clamp(2.5rem, 9svh, 6rem); }
-      .hero .lede { margin-top: 0; }
-      /* Room for the suggestions and the answer, so opening them moves nothing. */
-      .ask { min-height: 18rem; }
-      .uses { gap: var(--s8); }
-      .use > div > p:first-child { margin-top: var(--s2); }
+      .hero h1 { font-size: min(9.6vw, 19svh, 10rem); line-height: 1.08; }
+      .hero :is(.button, .chat-note) { margin-top: clamp(2.5rem, 9svh, 6rem); }
     }
 
     /* ---------------------------------------------------------------- sections */
@@ -233,25 +155,6 @@
     .section h2 { max-width: 18ch; font-size: var(--h2); line-height: 1.08; }
     @media (min-width: 64em) { .section { padding-block: var(--s9); } }
 
-    .platform-tabs { display: flex; gap: var(--s5); margin: var(--s7) calc(-1 * var(--gutter)) 0; padding: var(--s1) var(--gutter); overflow-x: auto; scrollbar-width: none; }
-    .platform-tabs::-webkit-scrollbar { display: none; }
-    .platform-tabs button { flex: none; min-width: var(--target); min-height: var(--target); padding: 0; text-align: left; border: 0; background: none; color: var(--text-muted); white-space: nowrap; cursor: pointer; }
-    .platform-tabs button[aria-selected="true"] { color: var(--text); box-shadow: inset 0 -2px 0 var(--text); }
-    .platform-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s6); margin-top: var(--s6); }
-    .platform-view .msg { justify-self: start; align-self: start; font-size: var(--t4); }
-    .platform-view .msg-dashboard { display: grid; align-content: start; gap: var(--s4); }
-    .platform-view .stats { display: flex; flex-wrap: wrap; gap: var(--s5) clamp(2rem, 4vw, 4rem); }
-    .platform-view .stats strong { font-size: clamp(1.5rem, 1.1rem + 2.2vw, 3.25rem); line-height: 1.05; font-family: var(--display); letter-spacing: 0.02em; }
-    .platform-view .stats span { font-size: var(--t2); }
-    .platform-view .msg-dashboard ul:empty { display: none; }
-    .pb-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s4); }
-    @media (min-width: 64em) {
-      .platform-tabs { flex-wrap: wrap; margin-inline: 0; padding-inline: 0; overflow: visible; }
-      .platform-view { grid-template-columns: 1fr 1fr; column-gap: var(--s7); min-height: 9rem; align-content: start; }
-      .pb-foot { grid-column: 1 / -1; }
-    }
-
-    .questions { padding-top: 0; }
     .questions .wrap { display: grid; gap: var(--s5); }
     .faq summary { position: relative; padding: var(--s3) 0 var(--s3) var(--s6); cursor: pointer; font-size: var(--t4); line-height: 1.4; list-style: none; }
     .faq summary::-webkit-details-marker { display: none; }
@@ -261,227 +164,37 @@
     .faq details p { padding: 0 0 var(--s4) var(--s6); max-width: 65ch; color: var(--text-muted); }
     @media (min-width: 64em) { .questions .wrap { grid-template-columns: 1fr 1fr; column-gap: var(--s7); } }
 
-    .final { padding-top: 0; }
-    .final .button { margin-top: var(--s5); }
-    .chat-note { margin-top: var(--s3); }
-
     .site-footer { padding-block: var(--s6); color: var(--text-muted); }
     .site-footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s3) var(--s6); }
     .site-footer nav { display: flex; flex-wrap: wrap; gap: 0 var(--s5); }
     .site-footer a { display: inline-flex; align-items: center; min-width: var(--target); min-height: var(--target); }
 
-    /* ---------------------------------------------------------------- conversation panel */
-    /* A sheet from the bottom on phones, a card on the right where there is room. */
-    /* The colour is the dimmed page: it fills the space the scrollbar leaves. */
-    html:has(.neo-panel[open]) { overflow: hidden; background: var(--dimmed); }
-    .neo-panel {
-      position: fixed; inset: auto 0 0; width: 100%; max-width: none; height: calc(100dvh - var(--header)); max-height: none; margin: 0; padding: 0;
-      flex-direction: column; border: 0; border-radius: var(--r3) var(--r3) 0 0; background: var(--bg); color: var(--text);
-      overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
-      opacity: 0; transform: translateY(1rem);
-      transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1), opacity 180ms ease-out, display 220ms allow-discrete, overlay 220ms allow-discrete;
-    }
-    .neo-panel > * { flex-shrink: 0; }
-    .neo-panel[open] { display: flex; opacity: 1; transform: none; }
-    .neo-panel::backdrop { background: var(--scrim); opacity: 0; transition: opacity 180ms ease-out, display 220ms allow-discrete, overlay 220ms allow-discrete; }
-    .neo-panel[open]::backdrop { opacity: 1; }
-    @starting-style {
-      .neo-panel[open] { opacity: 0; transform: translateY(1rem); }
-      .neo-panel[open]::backdrop { opacity: 0; }
-    }
-    @media (min-width: 48em) and (min-height: 32.01em) {
-      .neo-panel { inset: var(--s4) var(--s4) var(--s4) auto; width: min(31rem, calc(100vw - 2 * var(--s4))); height: auto; border-radius: var(--r3); }
-    }
-    .panel-head { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s3) var(--s3) var(--s4); }
-    .panel-head > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-    .panel-head h2 { font: 700 var(--t4)/1.25 var(--body); letter-spacing: 0; }
-    .panel-head h2:focus { outline: none; box-shadow: none; }
-    .panel-sub { display: flex; flex-wrap: wrap; column-gap: var(--s2); font-size: var(--t1); color: var(--text-muted); }
-    .panel-sub .badge { font-size: var(--t1); white-space: normal; }
-    .avatar { position: relative; width: 36px; height: 36px; flex: none; }
-    .avatar canvas, .avatar img { position: absolute; inset: 0; width: 100%; height: 100%; }
-    .avatar canvas { display: none; }
-    .has-rive .avatar canvas { display: block; }
-    .has-rive .avatar img { display: none; }
-    .icon-button { width: var(--target); height: var(--target); flex: none; display: grid; place-items: center; border: 0; border-radius: var(--r2); background: none; color: var(--text-muted); cursor: pointer; }
-    .icon-button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
-
-    .chat-log { flex: 1 0 min(9rem, 24svh); min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4); background: var(--surface); }
-    .chat-log:focus { outline: none; box-shadow: none; }
-    /* A short conversation sits by the reply box, as it does in WhatsApp. */
-    .chat-log::before { content: ""; margin-top: auto; }
-    .bubble { max-width: min(90%, 34rem); padding: var(--s2) var(--s3); border-radius: var(--r2); line-height: 1.4; }
-    .bubble.from-user { align-self: flex-end; background: var(--bubble); border-bottom-right-radius: var(--r1); }
-    .bubble.from-neo { align-self: flex-start; background: var(--bg); border-bottom-left-radius: var(--r1); }
-    .bubble:has(.msg-products) { width: 100%; max-width: 100%; }
-    .msg-card { display: grid; gap: var(--s2); }
-    .card-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s2); font-weight: 700; }
-    .msg-list ul, .msg-form dl, .msg-dashboard ul { display: grid; }
-    .row-button {
-      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--s3); width: 100%; min-height: var(--target); padding: var(--s2) 0;
-      border: 0; background: none; text-align: left; cursor: pointer;
-    }
-    .row-button span { color: var(--text-muted); font-size: var(--t1); }
-    .msg-form dl div, .msg-dashboard li { display: flex; justify-content: space-between; gap: var(--s3); padding-block: var(--s1); border-top: 1px solid var(--line); }
-    .msg-form dt, .msg-dashboard li span:first-child { color: var(--text-muted); }
-    .msg-form dd, .msg-dashboard li span:last-child { text-align: right; }
-    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
-    .stats strong { display: block; font-size: var(--t4); font-weight: 700; font-variant-numeric: tabular-nums; }
-    .stats span { font-size: var(--t1); color: var(--text-muted); }
-    .msg-builder ol { display: grid; gap: var(--s1); }
-    .msg-builder li { display: grid; padding-block: var(--s1); }
-    .msg-builder li span { font-size: var(--t1); color: var(--text-muted); }
-    .msg-products { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(8.5rem, 100%), 1fr)); gap: var(--s2); }
-    .product { display: grid; align-content: start; gap: 0; padding: var(--s2); border: 1px solid var(--line); border-radius: var(--r2); background: var(--bg); text-align: left; line-height: 1.35; overflow-wrap: anywhere; }
-    button.product { border-color: var(--field); cursor: pointer; }
-    .product-art { display: grid; place-items: center; height: 4rem; margin-bottom: var(--s1); border-radius: var(--r1); background: var(--surface); }
-    .product-icon { width: 2rem; height: 2rem; fill: none; stroke: var(--text); stroke-width: 1.25; opacity: 0.55; }
-    .product-shop, .product-stock { color: var(--text-muted); }
-    .product-price { font-weight: 700; font-variant-numeric: tabular-nums; }
-    .amount { font-size: var(--t5); font-weight: 700; font-variant-numeric: tabular-nums; }
-    .msg-timeline ol { display: grid; gap: var(--s1); }
-    .msg-timeline li { display: flex; gap: var(--s2); align-items: baseline; color: var(--text-muted); }
-    .t-dot { width: 0.5rem; height: 0.5rem; flex: none; border-radius: 50%; border: 1.5px solid var(--text-muted); }
-    .msg-timeline .t-done, .msg-timeline .t-active { color: var(--text); }
-    .t-done .t-dot { background: var(--text); border-color: var(--text); }
-    .t-active { font-weight: 700; }
-    .t-active .t-dot { width: 0.75rem; height: 0.75rem; margin-inline: -0.125rem; border: 3px solid var(--text); background: var(--bubble); }
-    .msg-link { display: grid; }
-    .msg-link code { font: inherit; font-weight: 700; }
-    .msg-link span { font-size: var(--t1); color: var(--text-muted); }
-    .msg-status { display: flex; gap: var(--s2); align-items: flex-start; font-weight: 700; }
-    .status-icon { width: 1.1rem; height: 1.1rem; flex: none; margin-top: 0.15rem; fill: none; stroke: var(--text); stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
-    .msg-done :is(.button, .text-button) { justify-self: start; }
-
-    .chat-choices { display: flex; flex-wrap: wrap; gap: var(--s2); padding: 0 var(--s4); background: var(--surface); }
-    .chat-choices:not(:empty) { padding-block: var(--s1) var(--s3); }
-    .choice {
-      max-width: 100%; min-height: var(--target); padding: 0 var(--s4); border: 1px solid var(--field); border-radius: var(--r2); background: var(--bg);
-      font-weight: 700; font-size: var(--t2); cursor: pointer;
-    }
-    .choice-option { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s2); padding-block: var(--s2); text-align: left; }
-    .choice-option .badge { font-size: var(--t1); font-weight: 400; }
-    .chat-compose { display: flex; gap: var(--s2); padding: var(--s3) var(--s4); }
-    .chat-compose input { flex: 1; min-width: 0; min-height: var(--target); padding: 0 var(--s4); border: 1px solid var(--field); border-radius: var(--r2); background: var(--bg); }
-    .chat-compose button { width: var(--target); height: var(--target); flex: none; display: grid; place-items: center; border: 0; border-radius: var(--r2); background: var(--action); color: var(--on-action); cursor: pointer; }
-    .chat-compose svg { width: 1.2rem; height: 1.2rem; fill: currentColor; }
-    .chat-cta { padding: 0 var(--s4) var(--s3); }
-    .wa-link { color: var(--accent); }
-    .wa-link { display: inline-flex; align-items: center; min-height: var(--target); font-weight: 700; }
-    .chat-cta .fine { padding-top: var(--s2); }
-
-    /* Short phones: replies in one row leave the room to the messages. */
-    @media (max-width: 63.99em) and (max-height: 44em) {
-      .panel-head { padding-block: var(--s1); }
-      .chat-choices { flex-wrap: nowrap; overflow-x: auto; }
-      .chat-choices .choice { flex: none; }
-      .chat-cta { padding-bottom: 0; }
-    }
-    /* Phones held sideways: the conversation takes the whole screen. */
-    @media (max-width: 63.99em) and (max-height: 32em) {
-      .neo-panel { height: 100dvh; border-radius: 0; }
-      .panel-head { padding-block: 0; }
-      .chat-compose { padding-block: var(--s1); }
-    }
-
     @media (hover: hover) {
-      .site-nav a:hover { text-decoration: underline; }
-      .header-cta:hover { text-decoration: underline; }
-      .platform-tabs button:hover { color: var(--text); }
       .faq summary:hover { text-decoration: underline; }
       .site-footer a:hover { color: var(--text); }
-      .icon-button:hover { background: var(--surface); color: var(--text); }
-      .row-button:hover strong { text-decoration: underline; }
-      button.product:hover { border-color: var(--text); }
-      .choice:hover { background: var(--action); color: var(--on-action); }
-      .choice-option:hover .badge { color: inherit; }
-      .chat-compose button:hover { background: var(--action-hover); }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after, *::backdrop { transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
+      *, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
     }
   </style>
-  <noscript><style>.ask, .try .text-button { display: none; }</style></noscript>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="site-header">
     <div class="wrap">
       <a class="brand" href="#top"><img src="/assets/brand/neo/neo-mark.png" alt="" width="30" height="30">Neo</a>
-      <nav class="site-nav" aria-label="Main">
-        <a href="#homes">For you</a>
-        <a href="#business">For business</a>
-        <a href="#faqs">Questions</a>
-      </nav>
-      <a class="header-cta" href="__NEO_CHAT_HREF__" data-wa="" data-placement="header" data-hero-cta="whatsapp">
-        <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
-        Message Neo
-      </a>
     </div>
   </header>
 
   <main id="main">
     <section class="hero wrap" id="top" aria-labelledby="hero-title">
       <h1 id="hero-title">Get things done <span class="said">on WhatsApp.</span></h1>
-      <div>
-        <p class="lede">Find a flat, shop, sell or track a delivery.</p>
-        <a class="button button-wa" href="__NEO_CHAT_HREF__" data-wa="" data-placement="hero" data-hero-cta="whatsapp">
-          <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
-          Message Neo
-        </a>
-      </div>
-      <div class="ask">
-        <form id="intent-form" role="search" aria-label="Ask Neo">
-          <label for="intent-input">Try it here</label>
-          <div class="ask-field">
-            <input id="intent-input" type="text" maxlength="280" autocomplete="off" enterkeyhint="go" placeholder="What do you need today?" aria-describedby="ask-note">
-            <button type="submit">Ask</button>
-          </div>
-        </form>
-        <div class="examples" role="group" aria-label="Examples">
-          <button type="button" class="chip" data-example="Find a flat in Abuja">Find a flat in Abuja</button>
-          <button type="button" class="chip" data-example="I sell clothes">I sell clothes</button>
-          <button type="button" class="chip" data-example="Collect school fees">Collect school fees</button>
-          <button type="button" class="chip" data-example="Register teams for a football tournament">Register teams for a football tournament</button>
-        </div>
-        <div class="intent-result" id="intent-result" aria-live="polite"></div>
-        <p class="fine privacy-note" id="ask-note">A preview. Nothing you type is sent.</p>
-      </div>
-    </section>
-
-    <div class="uses wrap">
-      <section class="use" id="homes" aria-labelledby="homes-title">
-        <h2 id="homes-title">Find a flat.</h2>
-        <div>
-          <p>Tell Neo the area and your budget.</p>
-          <p class="try"><button type="button" class="text-button" id="homes-try" aria-labelledby="homes-try homes-title" data-demo="homes">Try it</button><span data-status-for="homes"><span class="badge badge-beta">In beta</span></span></p>
-        </div>
-      </section>
-      <section class="use" id="selling" aria-labelledby="selling-title">
-        <h2 id="selling-title">Sell in chat.</h2>
-        <div>
-          <p>Send a photo and a price. It goes in your shop.</p>
-          <p class="try"><button type="button" class="text-button" id="selling-try" aria-labelledby="selling-try selling-title" data-demo="sell">Try it</button><span data-status-for="sell"><span class="badge badge-beta">In beta</span></span></p>
-        </div>
-      </section>
-      <section class="use" id="delivery" aria-labelledby="delivery-title">
-        <h2 id="delivery-title">Track a delivery.</h2>
-        <div>
-          <p>Ask where your Neo order is.</p>
-          <p class="try"><button type="button" class="text-button" id="delivery-try" aria-labelledby="delivery-try delivery-title" data-demo="delivery">Try it</button><span data-status-for="delivery"><span class="badge badge-beta">In beta</span></span></p>
-        </div>
-      </section>
-    </div>
-
-    <section class="section" id="business" aria-labelledby="business-title">
-      <div class="wrap" id="platform-demo">
-        <h2 id="business-title">Run your business by chat.</h2>
-        <div class="platform-tabs" role="tablist" aria-label="Kind of work" data-business-tabs></div>
-        <div class="platform-view" id="platform-view" role="tabpanel" data-business-view>
-          <p class="fine">Shops and property, in beta. Schools, sports, travel, events, services and clubs, preview only.</p>
-        </div>
-      </div>
+      <a class="button" __NEO_CHAT_LINK__ target="_blank" rel="noopener">
+        <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
+        Message Neo
+      </a>
+      __NEO_CHAT_NOTE__
     </section>
 
     <section class="section questions" id="faqs" aria-labelledby="faq-title">
@@ -489,23 +202,7 @@
         <h2 id="faq-title">Questions</h2>
         <div class="faq">
           <details><summary>What is Neo?</summary><p>An assistant you message on WhatsApp. Say what you need in your own words.</p></details>
-          <details><summary>What works today?</summary><p>Shopping, selling, homes and tracking Neo orders, in beta. Everything else here is a preview.</p></details>
           <details><summary>Do I need an app?</summary><p>No. Neo works in WhatsApp.</p></details>
-          <details><summary>Who sees my number?</summary><p>When you look for a home, your number and the agent’s are shared only when both people agree.</p></details>
-          <details><summary>Are the chats on this page real?</summary><p>No. They use sample names and figures. Nothing is sent or charged.</p></details>
-        </div>
-      </div>
-    </section>
-
-    <section class="section final" id="start" aria-labelledby="start-title">
-      <div class="wrap">
-        <div>
-          <h2 id="start-title">Say hello to Neo.</h2>
-          <a class="button button-wa" href="__NEO_CHAT_HREF__" data-wa="" data-placement="final" data-hero-cta="whatsapp">
-            <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
-            Message Neo
-          </a>
-          __NEO_CHAT_NOTE__
         </div>
       </div>
     </section>
@@ -522,28 +219,5 @@
       </nav>
     </div>
   </footer>
-
-  <dialog class="neo-panel" id="neo-panel" aria-labelledby="panel-title">
-    <div class="panel-head">
-      <span class="avatar"><canvas data-rive-status width="96" height="96" aria-hidden="true"></canvas><img src="/assets/brand/neo/neo-mark.png" alt="" width="36" height="36"></span>
-      <div>
-        <h2 id="panel-title" tabindex="-1" autofocus><span data-chat-title>Neo</span></h2>
-        <p class="panel-sub"><span data-chat-badge></span><span>Sample data. Nothing is sent or charged.</span></p>
-      </div>
-      <button type="button" class="icon-button" data-chat-activities aria-label="Everything you’ve started"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
-      <button type="button" class="icon-button" data-chat-close aria-label="Close the conversation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
-    </div>
-    <div class="chat-log" data-chat-log tabindex="-1" role="log" aria-live="polite" aria-label="Conversation with Neo"></div>
-    <div class="chat-choices" data-chat-choices role="group" aria-label="Reply options"></div>
-    <form class="chat-compose" data-chat-form>
-      <label class="visually-hidden" for="chat-input">Message Neo</label>
-      <input id="chat-input" data-chat-input type="text" maxlength="280" autocomplete="off" enterkeyhint="send" placeholder="Type a message">
-      <button type="submit" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z"/></svg></button>
-    </form>
-    <div class="chat-cta" data-chat-cta></div>
-  </dialog>
-
-  <script type="application/json" id="neo-config">__NEO_CONFIG_JSON__</script>
-  <script type="module" src="/assets/landing/city/main.js"></script>
 </body>
 </html>

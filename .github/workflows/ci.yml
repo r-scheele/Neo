@@ -36,6 +36,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # The merge commit and its first parent, so the documentation check can see the change.
+          fetch-depth: 2
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -55,6 +58,10 @@ jobs:
 
       - name: Check documentation
         run: npm run docs:check
+
+      - name: Require a documentation update
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        run: npm run docs:updated -- HEAD^1
 
       - name: Test landing page logic
         run: node --test ../../landing/tests/*.test.mjs

@@ -58,10 +58,21 @@ A task is done and ready for handoff when all applicable items hold:
 
 1. **Acceptance criteria verified:** Every acceptance criterion is proven by actual command output or concrete empirical evidence on the final combined working tree.
 2. **Proportional verification green:** All required local checks for the touched surfaces pass (see Section 8). Never mark a check `✅` without running it on the final diff.
-3. **Documentation synchronized:** Affected contracts, handbook chapters, `docs/README.md`, `platform/neo-api/AGENTS.md`, OpenAPI, and capability claims are updated in the same change and `npm run docs:check` passes.
+3. **Documentation updated (mandatory):** Everything you did is described in the documents that cover it, in the same change, and both `npm run docs:check` and `npm run docs:updated` pass. See [Documentation is mandatory](#documentation-is-mandatory).
 4. **Risk-scaled independent review completed:** Every confirmed blocker and should-fix finding is resolved with regression coverage where applicable and re-verified.
 5. **Reporting artifacts ready:** The PR Implementation Report (for implementation PRs) and the reconciled session handoff report are complete and truthful.
 6. **Git state clean of unauthorized actions:** No unauthorized commit, push, PR transition, or deployment was performed; changes remain uncommitted in the task worktree until explicitly granted.
+
+### Documentation is mandatory
+
+Every engineer and coding agent updates the documentation for everything they did. This applies on every path and risk tier, including tests, configuration, scripts, wording and removals.
+
+- **What to write:** what changed, how it works now, and how to use or check it. Correct or delete anything the change made untrue.
+- **Where:** the living document that covers the area. [`docs/README.md`](README.md) lists them. Handbook chapters, product contracts, runbooks, package `README.md` and `AGENTS.md` files, and the public guide in `platform/neo-api/src/shared/documentation.ts` all count. Specs, audits and history record past decisions, and files in tool folders such as `.agents/` are instructions, so neither counts. A pull request containing only a spec needs nothing more.
+- **Which claims:** never describe a feature as working for people until the owner has confirmed it. See [Only confirmed features](NEO_LANDING_CITY.md#only-confirmed-features).
+- **How it is enforced:** `npm run docs:updated` compares your work with `origin/main` and fails when files changed but no living document did. Pass another base when your branch has one: `npm run docs:updated -- origin/programme/neo-core`. The CI job **Verify** runs the same check on every pull request except Dependabot's. It proves that a document changed, not that it is right, so reviewers check the content.
+
+There is no opt-out. A reviewer treats a missing or untrue document as a blocker.
 
 ---
 
@@ -242,6 +253,7 @@ Run checks matching the surfaces actually modified (see also [Reliability, safet
 ```bash
 cd platform/neo-api
 npm run docs:check
+npm run docs:updated
 npm run typecheck
 NEO_TEST_POSTGRES_URL="${NEO_TEST_POSTGRES_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}" \
   node --test --test-concurrency=1 --import tsx --test-reporter=spec test/documentation.test.ts
@@ -255,6 +267,7 @@ cd platform/neo-api
 npm run env:check
 npm run typecheck
 npm run docs:check
+npm run docs:updated
 NEO_TEST_POSTGRES_URL="${NEO_TEST_POSTGRES_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}" npm test
 npm run ai:benchmark:baseline
 npm audit --omit=dev
@@ -305,7 +318,7 @@ Reference the merged ENG-PLAN or approved session plan. List any divergences and
 Exact Neo commands run, touched test files, named edge/failure cases, and HTTP/channel/DB boundaries proved.
 
 ## Docs / privileged
-Docs updated and any privileged/sensitive paths touched (migrations, auth/consent, ledger/payouts, provider configs, `AGENTS.md`).
+Every document updated and what it now says (mandatory), plus any privileged/sensitive paths touched (migrations, auth/consent, ledger/payouts, provider configs, `AGENTS.md`).
 
 ## Verify
 Step-by-step commands a human can run to verify the change without reading every hunk.
@@ -319,6 +332,7 @@ Only `[deferred → #N: description]` or `[follow-up at merge: description]`. No
 End every implementation or review handoff in the calling session with Neo's reconciled structure (never mark a check `✅` without having run it on the final working tree):
 
 - **Done:** One-line outcome plus exact files created, modified, or deleted.
+- **Docs updated:** Every document changed and what it now says. Never empty for a change.
 - **Verified:** Each check actually run (`✅` or `❌`) with exact command and raw/summarized evidence.
 - **Not Verified:** Checks not run or blocked (e.g., live provider, staging, physical device, mobile simulator) with exact reason.
 - **Independent Review:** Reviewer role/family, rounds completed, findings (confirmed, fixed, rejected), and review scope boundary. Programme implementation requires independent review before integration. Record "Not performed" only for work outside the programme where review is optional, with the reason.

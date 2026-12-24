@@ -745,12 +745,17 @@ export function neoParentSiteUrl(env: RuntimeEnv): string {
   return env.NEO_PARENT_SITE_URL ?? publicSiteUrl(env);
 }
 
+/** Where a link to the Neo homepage goes. Local work without a parent site stays on its own origin. */
+export function neoHomeHref(env: RuntimeEnv): string {
+  return env.NEO_PARENT_SITE_URL || env.APP_ENV === "production" ? neoParentSiteUrl(env).replace(/\/$/, "") : "/";
+}
+
 export function neoCommerceSiteUrl(env: RuntimeEnv): string {
   return env.NEO_COMMERCE_SITE_URL ?? publicSiteUrl(env);
 }
 
 export function neoHomesSiteUrl(env: RuntimeEnv): string {
-  return env.NEO_HOMES_SITE_URL ?? new URL("/homes", neoParentSiteUrl(env)).toString().replace(/\/$/, "");
+  return env.NEO_HOMES_SITE_URL ?? neoParentSiteUrl(env);
 }
 
 export function neoLegacyCommerceSiteUrl(env: RuntimeEnv): string | undefined {

@@ -1,4 +1,4 @@
-import { apiUrl, docsUrl, neoCommerceSiteUrl, neoHomesSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "./env";
+import { apiUrl, docsUrl, neoHomeHref, publicSiteUrl, type RuntimeEnv } from "./env";
 import { serializeOpenApiDocument } from "../entry/openapi";
 import { CAPABILITY_REGISTRY, CAPABILITY_REGISTRY_VERSION } from "./capabilities";
 
@@ -106,7 +106,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "current-boundary",
         title: "What works today?",
-        body: `<p>${status("Working", "good")} Finding products, checkout, payment confirmation, order tracking, reviews, returns, and asking for help have working product paths.</p><p>${status("Invite only", "warn")} Neo is still a private beta. Some payment, refund, delivery, and payout journeys are limited to approved tests.</p><p>${status("Not ready for everyone", "warn")} Live refunds, live seller payouts, and live courier booking still need more production checks before Neo can promise them to everyone.</p><p>See <a href="capability-status">What works today</a> for the full list.</p>`,
+        body: `<p>${status("Being tested", "warn")} Finding products, checkout, payment confirmation, order tracking, reviews, returns, and asking for help are built. Nobody has confirmed yet that they work from start to finish.</p><p>${status("Invite only", "warn")} Neo is still a private beta. Some payment, refund, delivery, and payout journeys are limited to approved tests.</p><p>${status("Not ready for everyone", "warn")} Live refunds, live seller payouts, and live courier booking still need more production checks before Neo can promise them to everyone.</p><p>See <a href="capability-status">What works today</a> for the full list.</p>`,
       },
       {
         id: "evidence",
@@ -124,7 +124,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "layout",
         title: "The app itself",
-        body: `<p>A repository is the folder that holds the whole project. Start with these five directories:</p><table><thead><tr><th>Place</th><th>What belongs there</th></tr></thead><tbody><tr><td><code>mobile/</code></td><td>The existing Neo Homes Expo app. Commerce mobile is a README-only placeholder.</td></tr><tr><td><code>whatsapp/</code></td><td>Homes and Commerce channel conversations, replies and Flow bindings.</td></tr><tr><td><code>platform/neo-api/</code></td><td>The one API and worker, canonical business rules, database, migrations and providers.</td></tr><tr><td><code>docs/</code></td><td>Architecture, product decisions and operations guidance.</td></tr><tr><td><code>landing/</code></td><td>The existing static public pages and their landing images, served by the backend.</td></tr></tbody></table>`,
+        body: `<p>A repository is the folder that holds the whole project. Start with these five directories:</p><table><thead><tr><th>Place</th><th>What belongs there</th></tr></thead><tbody><tr><td><code>mobile/</code></td><td>The existing Neo Homes Expo app. Commerce mobile is a README-only placeholder.</td></tr><tr><td><code>whatsapp/</code></td><td>Homes and Commerce channel conversations, replies and Flow bindings.</td></tr><tr><td><code>platform/neo-api/</code></td><td>The one API and worker, canonical business rules, database, migrations and providers.</td></tr><tr><td><code>docs/</code></td><td>Architecture, product decisions and operations guidance.</td></tr><tr><td><code>landing/</code></td><td>The Neo homepage, the not-found page and their images, served by the backend.</td></tr></tbody></table>`,
       },
       {
         id: "runtime-modules",
@@ -190,7 +190,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "hosts",
         title: "Host routing",
-        body: `<table><thead><tr><th>Origin</th><th>Purpose</th></tr></thead><tbody><tr><td><code>withneo.app</code></td><td>Neo parent, shared navigation, and legal pages.</td></tr><tr><td><code>shop.withneo.app</code></td><td>Neo Commerce marketing and commerce legal pages.</td></tr><tr><td><code>homes.withneo.app</code></td><td>Neo Homes public-information page only; it stays unavailable until its separate route qualifies.</td></tr><tr><td><code>app.withneo.app</code></td><td>Protected buyer, seller, creator, and operations pages.</td></tr><tr><td><code>api.withneo.app</code></td><td>Provider callbacks, liveness, readiness, and safe health summaries.</td></tr><tr><td><code>docs.withneo.app</code></td><td>This public engineering and operations guide.</td></tr></tbody></table><p>All origins can route to one container. In production, specialized origins are derived from the public origin when a deployment console leaves them equal. Explicit distinct origins win. The legacy <code>shopwithneo.com</code> host permanently redirects only after the candidate route, DNS, and certificate are healthy. Local development remains one-origin and exposes documentation under <code>/docs</code>.</p>`,
+        body: `<table><thead><tr><th>Origin</th><th>Purpose</th></tr></thead><tbody><tr><td><code>withneo.app</code></td><td>Neo parent, shared navigation, and legal pages.</td></tr><tr><td><code>shop.withneo.app</code></td><td>Shop, product and checkout pages, and the legal pages. Its root redirects to <code>withneo.app</code>.</td></tr><tr><td><code>homes.withneo.app</code></td><td>Home photos and videos. There is no public Homes page, so its root redirects to <code>withneo.app</code>.</td></tr><tr><td><code>app.withneo.app</code></td><td>Protected buyer, seller, creator, and operations pages.</td></tr><tr><td><code>api.withneo.app</code></td><td>Provider callbacks, liveness, readiness, and safe health summaries.</td></tr><tr><td><code>docs.withneo.app</code></td><td>This public engineering and operations guide.</td></tr></tbody></table><p>All origins can route to one container. In production, specialized origins are derived from the public origin when a deployment console leaves them equal. Explicit distinct origins win. The legacy <code>shopwithneo.com</code> host permanently redirects only after the candidate route, DNS, and certificate are healthy. Local development remains one-origin and exposes documentation under <code>/docs</code>.</p>`,
       },
       {
         id: "health-shutdown",
@@ -852,23 +852,6 @@ export function documentationPath(env: RuntimeEnv, slug?: string): string {
   return slug ? `/docs/${slug}` : "/docs";
 }
 
-function marketingHref(env: RuntimeEnv, brandId: "neo" | "commerce" | "homes"): string {
-  const explicitlyConfigured = brandId === "commerce"
-    ? env.NEO_COMMERCE_SITE_URL
-    : brandId === "homes"
-      ? env.NEO_HOMES_SITE_URL
-      : env.NEO_PARENT_SITE_URL;
-  if (explicitlyConfigured) return explicitlyConfigured.replace(/\/$/, "");
-  if (env.APP_ENV !== "production") {
-    if (brandId === "commerce") return "/commerce";
-    if (brandId === "homes") return "/homes";
-    return "/";
-  }
-  if (brandId === "commerce") return neoCommerceSiteUrl(env);
-  if (brandId === "homes") return neoHomesSiteUrl(env);
-  return neoParentSiteUrl(env);
-}
-
 function readinessHref(env: RuntimeEnv): string {
   return env.APP_ENV === "production" ? `${apiUrl(env)}/ready` : "/ready";
 }
@@ -927,11 +910,11 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <a class="skip-link" href="#docs-content">Skip to content</a>
   <header class="docs-header">
     <a class="docs-brand neo-web-lockup" href="${escapeAttr(documentationPath(env))}" aria-label="Neo Docs home"><span class="brand-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo <small>Docs</small></span></a>
-    <div class="header-actions"><button class="search-button" type="button" data-open-search aria-keyshortcuts="/">Search <kbd>/</kbd></button><button class="nav-button" type="button" data-toggle-nav aria-expanded="false" aria-controls="docs-navigation">Menu</button><a href="${escapeAttr(marketingHref(env, "neo"))}">Neo home</a></div>
+    <div class="header-actions"><button class="search-button" type="button" data-open-search aria-keyshortcuts="/">Search <kbd>/</kbd></button><button class="nav-button" type="button" data-toggle-nav aria-expanded="false" aria-controls="docs-navigation">Menu</button><a href="${escapeAttr(neoHomeHref(env))}">Neo home</a></div>
   </header>
   <div class="docs-shell">
     <nav class="docs-nav" id="docs-navigation" aria-label="Documentation">${navigation}</nav>
-    <main class="docs-main" id="docs-content" tabindex="-1">${body}${page ? `<nav class="page-pagination" aria-label="Page navigation">${previous ? `<a href="${escapeAttr(documentationPath(env, previous.slug))}"><span>Previous</span>${escapeHtml(previous.title)}</a>` : "<span></span>"}${next ? `<a class="next" href="${escapeAttr(documentationPath(env, next.slug))}"><span>Next</span>${escapeHtml(next.title)}</a>` : ""}</nav>` : ""}<footer class="docs-footer"><span>Documentation release ${DOCUMENTATION_RELEASE}</span><a href="${escapeAttr(readinessHref(env))}">Service readiness</a><a href="${escapeAttr(marketingHref(env, "commerce"))}">Neo Commerce</a><a href="${escapeAttr(marketingHref(env, "homes"))}">Neo Homes</a></footer></main>
+    <main class="docs-main" id="docs-content" tabindex="-1">${body}${page ? `<nav class="page-pagination" aria-label="Page navigation">${previous ? `<a href="${escapeAttr(documentationPath(env, previous.slug))}"><span>Previous</span>${escapeHtml(previous.title)}</a>` : "<span></span>"}${next ? `<a class="next" href="${escapeAttr(documentationPath(env, next.slug))}"><span>Next</span>${escapeHtml(next.title)}</a>` : ""}</nav>` : ""}<footer class="docs-footer"><span>Documentation release ${DOCUMENTATION_RELEASE}</span><a href="${escapeAttr(readinessHref(env))}">Service readiness</a></footer></main>
     ${toc}
   </div>
   <dialog class="search-dialog" id="docs-search"><form method="dialog"><div class="search-head"><label for="docs-search-input">Search the guide</label><button value="close" aria-label="Close search">Close</button></div><input id="docs-search-input" type="search" autocomplete="off" placeholder="Try products, payments, delivery, or setup…"><div id="docs-search-results" class="search-results" aria-live="polite"></div></form></dialog>
@@ -944,7 +927,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
 
 function renderDocumentationHome(env: RuntimeEnv): string {
   const featured = ["overview", "repository", "system-architecture", "checkout-orders", "development", "capability-status"].map((slug) => documentationPageBySlug(slug)!).map((page) => `<a class="feature-card" href="${escapeAttr(documentationPath(env, page.slug))}"><span>${escapeHtml(page.group)}</span><h2>${escapeHtml(page.title)}</h2><p>${escapeHtml(page.description)}</p></a>`).join("");
-  return `<section class="docs-hero"><p class="eyebrow">The Neo guide</p><h1>Learn how Neo works.<br>One step at a time.</h1><p>See what Neo offers on WhatsApp, then explore Neo Commerce, Neo Homes, the code, safety, testing, and release guides.</p><div class="hero-actions"><a class="primary-action" href="${escapeAttr(documentationPath(env, "overview"))}">Start with Neo</a><button type="button" data-open-search>Find a topic</button></div><dl class="release-strip"><div><dt>Updated</dt><dd>${DOCUMENTATION_RELEASE}</dd></div><div><dt>Main channel</dt><dd>WhatsApp</dd></div><div><dt>Products</dt><dd>Commerce + Homes</dd></div><div><dt>Start here</dt><dd>What Neo does</dd></div></dl></section><section class="feature-grid" aria-label="Choose where to start">${featured}</section><section class="truth-panel"><div><p class="eyebrow">Read the status</p><h2>Built does not always mean ready for public use.</h2></div><p>The <a href="${escapeAttr(documentationPath(env, "capability-status"))}">What works today</a> page shows what works, what is being tested, and what still needs work.</p></section>`;
+  return `<section class="docs-hero"><p class="eyebrow">The Neo guide</p><h1>Learn how Neo works.<br>One step at a time.</h1><p>Read how Neo works on WhatsApp, then explore the code, safety, testing, and release guides.</p><div class="hero-actions"><a class="primary-action" href="${escapeAttr(documentationPath(env, "overview"))}">Start with Neo</a><button type="button" data-open-search>Find a topic</button></div><dl class="release-strip"><div><dt>Updated</dt><dd>${DOCUMENTATION_RELEASE}</dd></div><div><dt>Main channel</dt><dd>WhatsApp</dd></div><div><dt>Products</dt><dd>Commerce + Homes</dd></div><div><dt>Start here</dt><dd>What Neo does</dd></div></dl></section><section class="feature-grid" aria-label="Choose where to start">${featured}</section><section class="truth-panel"><div><p class="eyebrow">Read the status</p><h2>Built does not always mean ready for public use.</h2></div><p>The <a href="${escapeAttr(documentationPath(env, "capability-status"))}">What works today</a> page shows what works, what is being tested, and what still needs work.</p></section>`;
 }
 
 function renderArticle(page: DocumentationPage): string {

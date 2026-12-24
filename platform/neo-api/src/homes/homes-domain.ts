@@ -1,3 +1,4 @@
+import { neoIntroduction } from "../shared/confirmed-features";
 import { defineDomainModule } from "../shared/platform/domain-module";
 import { dispatchDomainRead, defineDomainRuntimeRegistration } from "../shared/platform/domain-runtime";
 import { compileDomainToolPlan, defineDomainToolRegistration } from "../shared/platform/domain-tools";
@@ -159,7 +160,7 @@ export const HOMES_DOMAIN_MODULE = defineDomainModule<HomesConversationTurnInput
         requiredTools: [...requiredTools],
         message: {
           messageType: "text",
-          body: fact?.body ?? "Find an apartment, list an apartment, or ask for help. You can also tell me what you need in your own words.",
+          body: fact?.body ?? neoIntroduction(false),
         },
         writes: 0,
       },

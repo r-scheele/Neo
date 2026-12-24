@@ -13,9 +13,11 @@ Avoid public acquisition copy such as "AI-powered", "LLM-based", "automation", "
 
 ## Claim gate
 
-A public claim is ready only when its complete path is implemented, reachable, and covered by a runnable check. Partial or planned capabilities must not appear as current-tense promises.
+A public claim is ready only when the owner has tested the feature end to end and confirmed that it works. On 24 December 2026 none had been confirmed, so no public page or WhatsApp reply may offer the outcomes below yet; see [Only confirmed features](NEO_LANDING_CITY.md#only-confirmed-features).
 
-| Outcome that can be marketed now | Working product path |
+Before the owner tests it, its complete path must be implemented, reachable, and covered by a runnable check. Partial or planned capabilities must not appear as current-tense promises.
+
+| Outcome, once the owner confirms it | Product path to test |
 | --- | --- |
 | Find available products from multiple sellers | WhatsApp buyer discovery searches published, active, in-stock catalogue variants. |
 | Shop with clearer seller trust | Merchant verification, KYC state, verified buyer reviews, return terms, and support paths appear on public buyer pages. |

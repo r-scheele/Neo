@@ -25,10 +25,7 @@ test("every capability has a scenario and a public status", () => {
 
 test("menu items, examples and business types resolve to real capabilities", () => {
   for (const item of MENU) if (!["more", "activities"].includes(item.id)) assert.ok(CAPABILITIES[item.id], `menu ${item.id}`);
-  for (const example of EXAMPLES) {
-    assert.equal(routeIntent(example).kind, "match", `example "${example}" must route`);
-    assert.ok(html.includes(`data-example="${example}"`), `example "${example}" missing from the hero`);
-  }
+  for (const example of EXAMPLES) assert.equal(routeIntent(example).kind, "match", `example "${example}" must route`);
   for (const type of BUSINESS_TYPES) assert.ok(CAPABILITIES[type.capability], `business type ${type.id} -> ${type.capability}`);
 });
 
@@ -38,10 +35,26 @@ test("the chat renderer registry covers every message type", () => {
   }
 });
 
+test("the page names no feature and loads no sample chat until the owner has confirmed the feature works", () => {
+  const structuredData = html.match(/<script type="application\/ld\+json">[\s\S]*?<\/script>/g) ?? [];
+  assert.equal(html.match(/<script\b/g).length, structuredData.length, "structured data is the only script");
+  // The exact words on the page, so any new claim has to be added here on purpose.
+  const words = html.slice(html.indexOf("<body>")).replace(/<[^>]+>/g, "\n").split("\n").map((line) => line.trim()).filter(Boolean);
+  assert.deepEqual(words, [
+    "Skip to content", "Neo",
+    "Get things done", "on WhatsApp.", "Message Neo", "__NEO_CHAT_NOTE__",
+    "Questions",
+    "What is Neo?", "An assistant you message on WhatsApp. Say what you need in your own words.",
+    "Do I need an app?", "No. Neo works in WhatsApp.",
+    "Neo Commerce Labs Ltd", "Privacy", "Terms", "Data deletion", "Docs",
+  ]);
+  for (const [, value] of html.matchAll(/<meta (?:name|property)="(?:og:)?description" content="([^"]*)"/g)) assert.equal(value, "Neo is an assistant you message on WhatsApp.");
+});
+
 test("the page uses one configured number and no hardcoded WhatsApp links", () => {
   assert.doesNotMatch(html, /wa\.me\/\d/);
   assert.doesNotMatch(html, /\+?234\s?\d{3}\s?\d{3}\s?\d{4}/);
-  for (const placeholder of ["__NEO_CHAT_HREF__", "__NEO_CONFIG_JSON__", "__NEO_PARENT_ORIGIN__"]) {
+  for (const placeholder of ["__NEO_CHAT_LINK__", "__NEO_CHAT_NOTE__", "__NEO_PARENT_ORIGIN__"]) {
     assert.ok(html.includes(placeholder), `${placeholder} placeholder missing`);
   }
 });
@@ -53,16 +66,6 @@ test("FAQ structured data matches the visible questions and answers", () => {
   assert.ok(faq, "FAQPage JSON-LD present");
   const visible = [...html.matchAll(/<details><summary>([^<]+)<\/summary><p>([^<]+)<\/p><\/details>/g)].map((match) => ({ q: match[1], a: match[2] }));
   assert.deepEqual(faq.mainEntity.map((entry) => ({ q: entry.name, a: entry.acceptedAnswer.text })), visible);
-});
-
-test("static no-JS availability badges match config.js", () => {
-  const badges = [...html.matchAll(/data-status-for="([^"]+)">\s*<span class="badge badge-([^"]+)">([^<]+)<\/span>/g)];
-  assert.ok(badges.length >= 3, "expected static status badges");
-  for (const [, id, statusKey, label] of badges) {
-    assert.ok(Object.hasOwn(CAPABILITIES, id), `unknown static status capability ${id}`);
-    assert.equal(statusKey, CAPABILITIES[id].status, `${id} static badge class`);
-    assert.equal(label, STATUS[CAPABILITIES[id].status].short, `${id} static badge label`);
-  }
 });
 
 test("WhatsApp links accept only plausible numbers and encode the entry message", () => {
@@ -84,12 +87,6 @@ test("only capabilities Neo handles on WhatsApp today get their own entry messag
   assert.equal(whatsappEntry("toString"), DEFAULT_ENTRY);
 });
 
-test("free-text inputs have no name, so a form submitted without JavaScript never puts typed words in the URL", () => {
-  const inputs = [...html.matchAll(/<input\b[^>]*>/g)].map((match) => match[0]);
-  assert.ok(inputs.length >= 2);
-  for (const input of inputs) assert.doesNotMatch(input, /\bname=/, input);
-});
-
 test("the copy has no emoji, exclamation marks or stock marketing phrases", () => {
   const modules = ["config.js", "scenarios.js", "business.js", "main.js", "chat.js"].map((name) => readFileSync(new URL(`../city/${name}`, import.meta.url), "utf8"));
   const stock = /unlock the power|seamless|say goodbye to|revolutioni[sz]e|game.?changer|supercharge|effortless|cutting.edge|next.generation|world.class|elevate your|a world of possibilities/i;
@@ -104,10 +101,10 @@ test("the copy has no emoji, exclamation marks or stock marketing phrases", () =
 
 test("every landing asset the page references exists", () => {
   const paths = new Set([...html.matchAll(/\/assets\/landing\/city\/([\w./-]+)/g)].map((match) => match[1]));
-  assert.ok(paths.has("main.js") && paths.has("og-neo-city.jpg"));
+  assert.ok(paths.has("og-neo-city.jpg"));
   for (const path of paths) assert.ok(existsSync(new URL(`../city/${path}`, import.meta.url)), `${path} is referenced but missing`);
   const fonts = new Set([html, notFound].flatMap((page) => [...page.matchAll(/\/assets\/fonts\/([\w./-]+\.woff2)/g)].map((match) => match[1])));
-  assert.equal(fonts.size, 3);
+  assert.equal(fonts.size, 2);
   for (const font of fonts) assert.ok(existsSync(new URL(`../../platform/neo-api/assets/fonts/${font}`, import.meta.url)), `font ${font} missing`);
 });
 
@@ -123,7 +120,7 @@ test("the pages keep to the house rules that can be read from the source", () =>
     assert.deepEqual(new Set([...css.matchAll(/font-family: ([^;]+);/g)].map((match) => match[1])), new Set(["Ojuju", '"Source Sans 3"', '"Neo fallback"', ...(css === parentCss ? ["var(--display)"] : [])]));
     assert.match(css, /--display: Ojuju, "Neo fallback",/);
     assert.match(css, /--body: "Source Sans 3", "Neo fallback",/);
-    assert.match(css, css === parentCss ? /:is\(a, button, summary\):active \{ opacity/ : /a:active \{ opacity/, "every control answers a press");
+    assert.match(css, css === parentCss ? /a:active, summary:active \{ opacity/ : /a:active \{ opacity/, "every control answers a press");
     assert.match(css, /prefers-reduced-motion: reduce/);
     const rules = css.slice(css.indexOf("}", css.indexOf(":root")));
     assert.doesNotMatch(rules, /#[0-9a-f]{3,8}\b|rgb|hsl/i, "colours come from the named tokens");
@@ -136,5 +133,6 @@ test("the pages keep to the house rules that can be read from the source", () =>
   const tokens = (css) => new Map([...css.matchAll(/(--[a-z-]+): (#[0-9a-f]{6}|[^;{}]*sans-serif);/g)].map((match) => [match[1], match[2]]));
   const shared = tokens(notFoundCss);
   assert.equal(shared.size, 7);
+  shared.delete("--action-hover"); // only the 404 page has an ink button
   for (const [name, value] of shared) assert.equal(value, tokens(parentCss).get(name), `${name} differs on the 404 page`);
 });
