@@ -330,19 +330,22 @@ async function prepareAttempt(
     budgetAvailable, templates, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
   });
   // Without a publisher estimate, price the message this send would be, and only from a rate record.
+  let deferral: ReturnType<typeof decide> | undefined;
   if (cost.estimatedMinor === null && cost.currency === "NGN" && route) {
     const at = clock();
     const preview = decide(at, await sentToday(at), true);
+    // A send that must wait anyway is deferred now; its price and budget are checked when it is due.
+    if ("blocked" in preview && preview.blocked.disposition === "defer") deferral = preview;
     if (!("blocked" in preview)) cost.estimatedMinor = await estimateNotificationCost(tx, {
       provider: route.provider, phone, occurredAt: new Date(at),
       category: preview.eligibility.mode === "in_session" ? "service" : notificationCategory(first.purpose),
     });
   }
-  const budgetAvailable = runtime.hasBudget ? await runtime.hasBudget(tx, allowed, cost, clock()) : cost.estimatedMinor === 0;
+  const budgetAvailable = deferral ? true : runtime.hasBudget ? await runtime.hasBudget(tx, allowed, cost, clock()) : cost.estimatedMinor === 0;
   const decisionTime = clock();
   const count = await sentToday(decisionTime);
   const decideAt = (at: string) => decide(at, count, budgetAvailable);
-  const decision = decideAt(decisionTime);
+  const decision = deferral ?? decideAt(decisionTime);
   if ("blocked" in decision) {
     const { blocked } = decision;
     if (blocked.disposition === "defer") {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { lockCostScope } from "../src/shared/costs/events";
 import { createNeoTask } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -12,7 +13,7 @@ import type { NotificationIntent } from "../src/shared/notifications/contract";
 import {
   dispatchNotification, NotificationRejectedError, recordNotificationQueueFailure, type NotificationAdapter, type NotificationRuntime,
 } from "../src/shared/notifications/dispatch";
-import { notificationRouteBinding, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
+import { notificationRouteBinding, setNotificationPreferences, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
 import { getNotificationActivity, publishNotificationIntent } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { receiveVerifiedNotificationStatuses } from "../src/shared/notifications/whatsapp";
@@ -318,4 +319,66 @@ test("the send estimate comes only from a rate record", () => withDb(async (f) =
   assert.deepEqual(seen, [null, 7]);
   assert.deepEqual(await f.db.query("SELECT estimated_minor FROM neo_notification_attempts ORDER BY estimated_minor NULLS FIRST"),
     [{ estimated_minor: null }, { estimated_minor: 7 }]);
+}));
+
+test("a held cost lock delays a send by a moment, never indefinitely", () => withDb(async (f) => {
+  await f.allow();
+  await f.openWindow();
+  f.setSend(sent("wamid.locked"));
+  const { id } = await f.publish();
+  const schema = (await f.db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const peer = openDatabase(testPostgresDatabaseUrl(), { schema });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let locked!: () => void;
+  const ready = new Promise<void>((resolve) => { locked = resolve; });
+  const holder = peer.transaction(async (tx) => {
+    await lockCostScope(tx, { environment: "test", participantId: f.participantId });
+    locked();
+    await held;
+  });
+  try {
+    await ready;
+    const timer = setTimeout(release, 8_000);
+    const started = Date.now();
+    await f.tick();
+    clearTimeout(timer);
+    assert.ok(Date.now() - started < 6_000, "the send waited on the cost lock");
+    assert.equal(await f.delivery(id), "accepted");
+    assert.equal(f.sends, 1);
+  } finally {
+    release();
+    await holder;
+    await peer.close();
+  }
+}));
+
+test("an unusable rate leaves the estimate unknown and still sends", () => withDb(async (f) => {
+  await f.allow();
+  await f.openWindow();
+  f.runtime.hasBudget = async () => true;
+  await f.rate("service", "99999999999");
+  const { id } = await f.publish({ cost: { estimatedMinor: null, currency: "NGN" } });
+  await f.tick();
+  assert.equal(await f.delivery(id), "accepted");
+}));
+
+test("an unestimated send in quiet hours is deferred, not held for lack of a budget", () => withDb(async (f) => {
+  await f.allow();
+  await f.openWindow();
+  await setNotificationPreferences(f.db, f.participantId, { timezone: "Africa/Lagos", quietFrom: 0, quietTo: 1439 });
+  f.runtime.hasBudget = async (_db, _intents, cost) => cost.estimatedMinor !== null;
+  const { id } = await f.publish({ cost: { estimatedMinor: null, currency: "NGN" } });
+  await f.tick();
+  assert.equal(await f.delivery(id), "deferred");
+}));
+
+test("repeated receipts leave one unrecorded marker", () => withDb(async (f) => {
+  await f.allow();
+  await f.openWindow();
+  f.setSend(sent("wamid.repeat"));
+  await f.publish();
+  await f.tick();
+  for (const status of ["failed", "delivered", "delivered", "delivered"] as const) await f.receipt(status, "wamid.repeat");
+  assert.equal((await f.db.query("SELECT 1 FROM audit_logs WHERE action='notification.cost_unrecorded'")).length, 1);
 }));

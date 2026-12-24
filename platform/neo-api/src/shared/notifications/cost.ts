@@ -22,8 +22,11 @@ type SentAttempt = {
  * stays pending until a receipt. A failure to record never affects the send; it leaves a metering gap.
  */
 export async function recordNotificationCost(tx: AppDatabase, attemptId: string, accountTimeZone?: string) {
+  const { timeout } = (await tx.queryOne<{ timeout: string }>("SELECT current_setting('lock_timeout') AS timeout"))!;
   await tx.execute("SAVEPOINT neo_notification_cost");
   try {
+    // The caller holds the participant lock, so bookkeeping must not queue behind another cost writer for long.
+    await tx.execute("SET LOCAL lock_timeout = '500ms'");
     const attempt = await tx.queryOne<SentAttempt>(
       `SELECT attempt.state, attempt.mode, attempt.provider, attempt.account_id AS "accountId", attempt.address_id AS "addressId",
          attempt.environment, attempt.started_at AS "startedAt", delivery.id AS "deliveryId",
@@ -41,6 +44,7 @@ export async function recordNotificationCost(tx: AppDatabase, attemptId: string,
     console.warn("neo.notification_cost.unrecorded", operationErrorMetadata(error));
   } finally {
     await tx.execute("RELEASE SAVEPOINT neo_notification_cost");
+    await tx.queryOne("SELECT set_config('lock_timeout', $1, true)", [timeout]);
   }
 }
 
@@ -88,22 +92,40 @@ async function record(tx: AppDatabase, attemptId: string, attempt: SentAttempt, 
     await write();
   } catch (error) {
     await tx.execute("ROLLBACK TO SAVEPOINT neo_notification_cost_line");
-    await insertAuditLogAsync(tx, { actor: { actorType: "system", actorId: "neo-notifications" },
-      action: "notification.cost_unrecorded", entityType: "neo_notification_attempt", entityId: attemptId,
-      before: null, after: { state, category } });
+    // One marker per attempt, however often its receipt is repeated.
+    if (!await tx.queryOne("SELECT 1 FROM audit_logs WHERE entity_type = 'neo_notification_attempt' AND entity_id = $1 AND action = 'notification.cost_unrecorded'",
+      [attemptId])) {
+      await insertAuditLogAsync(tx, { actor: { actorType: "system", actorId: "neo-notifications" },
+        action: "notification.cost_unrecorded", entityType: "neo_notification_attempt", entityId: attemptId,
+        before: null, after: { state, category } });
+    }
     console.warn("neo.notification_cost.unrecorded", operationErrorMetadata(error));
   } finally {
     await tx.execute("RELEASE SAVEPOINT neo_notification_cost_line");
   }
 }
 
-/** Upper bound of one message in whole kobo from the current rate record, or null when none prices it. */
+/**
+ * Upper bound of one message in whole kobo from the current rate record, or null when none prices it.
+ * A broken or absurd rate leaves the cost unknown instead of failing the notification.
+ */
 export async function estimateNotificationCost(tx: AppDatabase, input: {
   provider: string; phone: string; category: "service" | "utility" | "marketing"; occurredAt: Date;
 }) {
-  const bound = await boundOperatingCost(tx, {
-    provider: input.provider, product: "whatsapp", operation: "send", market: market(input.phone),
-    category: input.category, unit: "message", occurredAt: input.occurredAt, quantity: "1",
-  });
-  return bound === null ? null : Math.ceil(Number(bound));
+  await tx.execute("SAVEPOINT neo_notification_estimate");
+  try {
+    const bound = await boundOperatingCost(tx, {
+      provider: input.provider, product: "whatsapp", operation: "send", market: market(input.phone),
+      category: input.category, unit: "message", occurredAt: input.occurredAt, quantity: "1",
+    });
+    const kobo = bound === null ? null : Math.ceil(Number(bound));
+    // The attempt column is a 32-bit integer.
+    return kobo !== null && kobo <= 2_147_483_647 ? kobo : null;
+  } catch (error) {
+    await tx.execute("ROLLBACK TO SAVEPOINT neo_notification_estimate");
+    console.warn("neo.notification_cost.unestimated", operationErrorMetadata(error));
+    return null;
+  } finally {
+    await tx.execute("RELEASE SAVEPOINT neo_notification_estimate");
+  }
 }
