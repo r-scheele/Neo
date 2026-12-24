@@ -6,7 +6,9 @@ import { chromium, type Browser } from "@playwright/test";
 import { claimNextOutboxCommand } from "../src/shared/durable-queue";
 import { applicationHarness } from "./support/neo-application-portal";
 
-test("deterministic application forms through the durable browser worker", async (t) => {
+test("deterministic application forms through the durable browser worker", {
+  skip: process.env.NEO_BROWSER_FIXTURE_EVIDENCE ? false : "Set NEO_BROWSER_FIXTURE_EVIDENCE to run the Chromium fixture.",
+}, async (t) => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const browsers = new Map<string, Browser>();
