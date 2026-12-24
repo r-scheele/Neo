@@ -115,8 +115,7 @@ async function fx(db: AppDatabase, currency: string | null, date: Date) {
 
 /**
  * Appends the first observation of a charge line, or settles one that is still open. A line is open while its
- * amount is unknown, or while it holds an estimate for an unknown outcome. A completed estimate is final here
- * and changes only through adjustCost.
+ * amount or its outcome is unknown. A completed estimate is final here and changes only through adjustCost.
  */
 export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = false) {
   validateReferences(input.sourceOperationId, input.attemptId, input.category, input.capability, input.budgetCategory, input.provider, input.product,
@@ -139,9 +138,9 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
         [otherCharge.root_id]))!;
     }
     const terminalEvidence = input.outcome !== "unknown" && input.evidence !== "pending";
-    const interimEstimate = latest?.outcome === "unknown" && latest.amount_minor !== null && latest.state !== "adjusted";
+    const interimAmount = latest?.outcome === "unknown" && latest.amount_minor !== null && latest.state !== "adjusted";
     const canResolve = current && terminalEvidence
-      && (current.amount_minor === null ? resolveUnpriced || current.state === "pending" : interimEstimate);
+      && (current.amount_minor === null ? resolveUnpriced || current.state === "pending" : interimAmount);
     if (current && !canResolve) return current;
     const prior = canResolve ? await tx.queryOne<{ occurred_at: string | Date; same_measurement: boolean }>(
       `SELECT root.occurred_at,
