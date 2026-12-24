@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../db";
 import type { AppEnv } from "../env";
-import { findCostFx, findCostRate, priceCostQuantity, type RateKey } from "./pricing";
+import { findCostFx, findCostRate, priceCostQuantity, type CostRate, type RateKey } from "./pricing";
 
 export type CostScope = {
   environment: AppEnv;
@@ -52,6 +52,9 @@ export type CostEvent = {
 };
 
 const eventFields = "id,state,category,quantity,free_quantity,rate_id,amount_minor,ngn_minor,currency,revision";
+
+// Where a line sits in the shared allowance and tier count of one provider account and month.
+type VolumePosition = { bucket: string; month: string; preceding: string; quantity: string };
 const reference = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/;
 const decimal = /^[0-9]{1,18}(\.[0-9]{1,18})?$/;
 export function validateCostDecimal(value: string) {
@@ -92,14 +95,14 @@ function inputKey(input: CostAttempt) {
   return [input.environment, costScopeKey(input), input.sourceOperationId, input.attemptId, input.category];
 }
 
-type CurrentCost = CostEvent & { root_id: string; outcome: CostInput["outcome"] };
+type CurrentCost = CostEvent & { root_id: string; outcome: CostInput["outcome"]; volume_position: VolumePosition | null };
 
 export function findCurrentCost(db: AppDatabase, input: CostAttempt) {
-  return db.queryOne<CurrentCost>(`SELECT ${eventFields},root_id,outcome FROM neo_current_cost_events
+  return db.queryOne<CurrentCost>(`SELECT ${eventFields},root_id,outcome,volume_position FROM neo_current_cost_events
     WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5`, inputKey(input));
 }
 
-function costEventFields({ root_id: _rootId, outcome: _outcome, ...event }: CurrentCost): CostEvent {
+function costEventFields({ root_id: _rootId, outcome: _outcome, volume_position: _position, ...event }: CurrentCost): CostEvent {
   return event;
 }
 
@@ -162,15 +165,26 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     let free = null;
     if (input.evidence === "non_billable") amount = "0";
     if (input.evidence === "missing" || input.evidence === "pending") amount = null;
-    if ((input.evidence === "actual" || input.evidence === "estimated") && rate && quantity !== null) {
-      let preceding = "0";
-      if (rate.metered_by_volume) {
-        if (!input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
-        preceding = await consumeCostVolume(tx, { ...input, occurredAt }, quantity, rate.volume_group);
+    const measured = input.evidence === "actual" || input.evidence === "estimated";
+    // A repeat that nothing can price leaves the line and its volume alone.
+    if (current && amount === null && !(measured && rate && quantity !== null)
+      && (current.amount_minor !== null || current.state === "missing" && prior?.same_measurement)) return current;
+    const counted = latest?.volume_position ?? undefined;
+    let position = counted;
+    if (measured && quantity !== null) {
+      if (rate?.metered_by_volume && !input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
+      let preceding: string | null = "0";
+      // Usage is counted before a rate exists, so a later rate card cannot grant the same allowance twice.
+      if (counted || input.volumeAccount && (!rate || rate.metered_by_volume)) {
+        ({ position, preceding } = await placeCostVolume(tx, { ...input, occurredAt }, rate, quantity, counted));
       }
-      const priced = await priceCostQuantity(tx, rate, quantity, preceding);
-      amount ??= priced.amount;
-      free = priced.free;
+      if (rate && preceding !== null) {
+        const priced = await priceCostQuantity(tx, rate, quantity, preceding);
+        amount ??= priced.amount;
+        free = priced.free;
+      }
+    } else if (counted && input.evidence === "non_billable") {
+      position = { ...counted, quantity: "0" };
     }
     // A confirmed waiver has zero operating cost even if no rate is on file.
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
@@ -178,22 +192,24 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     if (current?.state === "missing" && amount === null && prior?.same_measurement) return current;
     // Later evidence without a price never erases a known amount.
     if (current && current.amount_minor !== null && amount === null) return current;
+    if (position) await moveCostVolume(tx, input.environment, position, counted?.quantity ?? "0");
     const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
       id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
       retry,capability,provider,product,model,operation,market,category,unit,quantity,free_quantity,currency,amount_minor,rate_id,
-      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,receipt_ref,reconciliation_ref,corrects_id,revision,budget_category,avoided_ngn_minor)
+      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,receipt_ref,reconciliation_ref,corrects_id,revision,budget_category,avoided_ngn_minor,
+      volume_position)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
-        $25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37) RETURNING ${eventFields}`,
+        $25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38::jsonb) RETURNING ${eventFields}`,
     [randomUUID(), input.environment, input.workspaceId ?? null, input.participantId ?? null, input.taskId ?? null,
       input.activityId ?? null, input.conversationId ?? null, input.correlationId ?? null, input.sourceOperationId, input.attemptId,
       input.retry ?? false, input.capability, input.provider, input.product, input.model ?? "", input.operation, input.market,
       input.category, input.unit, quantity, free, currency, amount, rate?.id ?? null, conversion.id, conversion.ratio,
       conversion.on, occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
       usedReceipt ? null : input.receiptRef ?? null, reconciliationRef ?? null, rootId ?? null, current ? current.revision + 1 : 0,
-      input.budgetCategory ?? input.category, input.avoidedNgnMinor ?? null]))!;
+      input.budgetCategory ?? input.category, input.avoidedNgnMinor ?? null, position ? JSON.stringify(position) : null]))!;
   });
 }
 
@@ -207,13 +223,46 @@ async function findReferences(db: AppDatabase, input: CostInput) {
     input.receiptRef ?? null, input.reconciliationRef ?? null]);
 }
 
-async function consumeCostVolume(db: AppDatabase, input: CostInput, quantity: string, group: string | null) {
-  const bucket = JSON.stringify([input.provider, input.volumeAccount, group ?? [input.product, input.model ?? "",
-    input.priceOperation ?? input.operation, input.market, input.category, input.unit]]);
-  return (await db.queryOne<{ preceding: string }>(`INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity)
-    VALUES ($1,$2,$3,$4) ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity+EXCLUDED.quantity
-    RETURNING quantity-$4::numeric AS preceding`,
-  [input.environment, bucket, input.volumeMonth ?? `${input.occurredAt.toISOString().slice(0, 7)}-01`, quantity]))!.preceding;
+function volumeBucket(input: CostInput, group: string | null, key: Omit<RateKey, "provider">) {
+  return JSON.stringify([input.provider, input.volumeAccount, group
+    ?? [key.product, key.model ?? "", key.operation, key.market, key.category, key.unit]]);
+}
+
+/**
+ * Finds the units counted ahead of a line and locks its counter until commit. The count is applied by
+ * moveCostVolume. `preceding` is null when the order inside a shared group cannot be known.
+ */
+async function placeCostVolume(db: AppDatabase, input: CostInput, rate: CostRate | undefined, quantity: string,
+  counted: VolumePosition | undefined) {
+  const key = { ...input, operation: input.priceOperation ?? input.operation };
+  const group = rate ? rate.volume_group : (await db.queryOne<{ volume_group: string | null }>(`
+    SELECT volume_group FROM neo_cost_rates WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4
+      AND market=$5 AND category=$6 AND unit=$7 ORDER BY effective_at DESC,import_sequence DESC LIMIT 1`,
+  [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit]))?.volume_group ?? null;
+  const bucket = counted?.bucket ?? volumeBucket(input, group, key);
+  const month = counted?.month ?? input.volumeMonth ?? `${input.occurredAt.toISOString().slice(0, 7)}-01`;
+  const counter = (await db.queryOne<{ quantity: string }>(`INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity)
+    VALUES ($1,$2,$3,0) ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity
+    RETURNING quantity`, [input.environment, bucket, month]))!;
+  const position: VolumePosition = { bucket, month, preceding: counted?.preceding ?? counter.quantity, quantity };
+  if (!group) return { position, preceding: position.preceding };
+  // Usage recorded before any rate named this group is still counted under each member's own key.
+  const members = await db.query<Omit<RateKey, "provider" | "model"> & { model: string }>(`
+    SELECT DISTINCT product,model,operation,market,category,unit FROM neo_cost_rates WHERE provider=$1 AND volume_group=$2`,
+  [input.provider, group]);
+  const earlier = (await db.queryOne<{ total: string; others: boolean }>(`
+    SELECT (coalesce(sum(quantity),0)+$4::numeric)::text AS total, coalesce(sum(quantity),0) > 0 AS others
+    FROM neo_cost_volumes WHERE environment=$1 AND month=$2 AND bucket_key=ANY($3::text[])`,
+  [input.environment, month, members.map((member) => volumeBucket(input, null, member)).filter((name) => name !== bucket),
+    position.preceding]))!;
+  const ownKey = bucket === volumeBucket(input, null, key);
+  return { position, preceding: ownKey && earlier.others ? null : earlier.total };
+}
+
+function moveCostVolume(db: AppDatabase, environment: AppEnv, position: VolumePosition, previous: string) {
+  return db.execute(`UPDATE neo_cost_volumes SET quantity=quantity+$4::numeric-$5::numeric
+    WHERE environment=$1 AND bucket_key=$2 AND month=$3`,
+  [environment, position.bucket, position.month, position.quantity, previous]);
 }
 
 export function adjustCost(db: AppDatabase, input: CostScope & {
@@ -239,14 +288,23 @@ export function adjustCost(db: AppDatabase, input: CostScope & {
       return existing;
     }
     const conversion = await fx(tx, input.currency, new Date(root.occurred_at));
+    const position = (await tx.queryOne<{ volume_position: VolumePosition | null }>(
+      "SELECT volume_position FROM neo_current_cost_events WHERE root_id=$1", [root.id]))!.volume_position;
+    if (position && input.quantity !== undefined) {
+      await moveCostVolume(tx, input.environment, { ...position, quantity: input.quantity }, position.quantity);
+    }
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
       id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
       retry,capability,provider,product,model,operation,market,category,unit,quantity,free_quantity,currency,amount_minor,rate_id,
-      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,reconciliation_ref,corrects_id,revision,budget_category,avoided_ngn_minor)
+      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,reconciliation_ref,corrects_id,revision,budget_category,avoided_ngn_minor,
+      volume_position)
       SELECT $2, environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,
         attempt_id,retry,capability,provider,product,model,operation,market,category,unit,coalesce($3,quantity),
         CASE WHEN $3::numeric IS NULL THEN free_quantity END,$4,$5,rate_id,$6,$7,$8,occurred_at,disposition,'adjusted',
-        outcome,$9,root_id,revision+1,budget_category,avoided_ngn_minor FROM neo_current_cost_events WHERE root_id=$1 RETURNING ${eventFields}`,
+        outcome,$9,root_id,revision+1,budget_category,avoided_ngn_minor,
+        CASE WHEN $3::numeric IS NULL OR volume_position IS NULL THEN volume_position
+          ELSE jsonb_set(volume_position,'{quantity}',to_jsonb($3::numeric::text)) END
+        FROM neo_current_cost_events WHERE root_id=$1 RETURNING ${eventFields}`,
     [root.id, randomUUID(), input.quantity ?? null, input.currency, input.amountMinor, conversion.id,
       conversion.ratio, conversion.on, input.reconciliationRef]))!;
   });

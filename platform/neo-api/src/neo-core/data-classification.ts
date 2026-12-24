@@ -106,7 +106,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_cost_events", category: "audit",
     privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id activity_id conversation_id correlation_id source_operation_id attempt_id receipt_ref reconciliation_ref corrects_id")],
-    nonSensitiveFields: [...cols("retry capability budget_category provider product model operation market category unit quantity free_quantity currency amount_minor avoided_ngn_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
+    nonSensitiveFields: [...cols("retry capability budget_category provider product model operation market category unit quantity free_quantity volume_position currency amount_minor avoided_ngn_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
     retention: { kind: "while_active", note: "Keep cost and correction evidence with the corresponding scoped owner." },
     deletion: { method: "participant_erase", note: "Erase identifiable events with the participant or workspace. Shared volume totals are anonymous." },
     legalHold: "not_applicable",

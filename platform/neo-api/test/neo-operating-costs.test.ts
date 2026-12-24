@@ -26,15 +26,15 @@ const key = { provider: "fixture", product: "model", model: "fixture-model", ope
   market: "global", category: "cached_input", unit: "token" };
 
 async function addRate(id: string, overrides: Partial<typeof key> = {}, effective = date, opts: {
-  tiers?: { from: string; minorPerUnit: string }[]; free?: string; currency?: string; expires?: Date;
+  tiers?: { from: string; minorPerUnit: string }[]; free?: string; currency?: string; expires?: Date; volumeGroup?: string;
 } = {}) {
   const rate = { ...key, ...overrides };
   await db.execute(`INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency,
-    effective_at, expires_at, tiers, monthly_free_units, source_url, verified_on, confidence)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,'https://pricing.example.test/rates',$10::timestamptz::date,'verified')`,
+    effective_at, expires_at, tiers, monthly_free_units, source_url, verified_on, confidence, volume_group)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,'https://pricing.example.test/rates',$10::timestamptz::date,'verified',$14)`,
   [id, rate.provider, rate.product, rate.model, rate.operation, rate.market, rate.category, rate.unit,
     opts.currency ?? "USD", effective.toISOString(), opts.expires?.toISOString() ?? null,
-    JSON.stringify(opts.tiers ?? [{ from: "0", minorPerUnit: "0.000001" }]), opts.free ?? "0"]);
+    JSON.stringify(opts.tiers ?? [{ from: "0", minorPerUnit: "0.000001" }]), opts.free ?? "0", opts.volumeGroup ?? null]);
 }
 
 test("pricing versions preserve past rates and use exact marginal tiers and dated FX", async () => {
@@ -421,4 +421,53 @@ test("N2 a final result replaces an unknown estimate and closes its hold", async
     observed: { currency: "NGN", amountMinor: "5" } };
   const completed = await settleOperatingCost(db, done);
   assert.equal((await settleOperatingCost(db, { ...done, evidence: "actual", observed: { currency: "NGN", amountMinor: "6" } })).id, completed.id);
+});
+
+const tiered = { currency: "NGN", free: "10", volumeGroup: undefined as string | undefined,
+  tiers: [{ from: "0", minorPerUnit: "2" }, { from: "20", minorPerUnit: "1" }] };
+
+test("N4 usage recorded before a rate exists still consumes the free allowance and tiers", async () => {
+  const input = { ...repair("n4-volume"), volumeAccount: "n4-account", quantity: "8" };
+  assert.equal((await recordCost(db, input)).state, "missing");
+  await addRate("n4-rate", { provider: "n4-volume", category: "read" }, date, tiered);
+  // 8 units are already used, so only 2 of these 8 are free.
+  const later = await recordCost(db, { ...input, attemptId: "two" });
+  assert.equal(later.free_quantity, "2.000000000000000000");
+  assert.equal(later.amount_minor, "12.000000000000000000");
+  // The earlier line keeps its original position, and resolving it does not count it twice.
+  const earlier = await recordCost(db, input, true);
+  assert.equal(earlier.free_quantity, "8.000000000000000000");
+  assert.equal(earlier.amount_minor, "0.000000000000000000");
+  const third = await recordCost(db, { ...input, attemptId: "three", quantity: "4" });
+  assert.equal(third.free_quantity, "0.000000000000000000");
+  assert.equal(third.amount_minor, "8.000000000000000000");
+});
+
+test("N4 unpriced usage counts toward a shared volume group once the rates load", async () => {
+  const input = { ...repair("n4-group"), volumeAccount: "n4-group-account", quantity: "6" };
+  await recordCost(db, { ...input, operation: "scrape", sourceOperationId: "n4-group-a" });
+  await recordCost(db, { ...input, operation: "crawl", sourceOperationId: "n4-group-b" });
+  for (const operation of ["scrape", "crawl"]) {
+    await addRate(`n4-group-${operation}`, { provider: "n4-group", category: "read", operation }, date,
+      { ...tiered, volumeGroup: "n4-shared" });
+  }
+  const later = await recordCost(db, { ...input, operation: "scrape", sourceOperationId: "n4-group-c" });
+  assert.equal(later.free_quantity, "0.000000000000000000");
+  assert.equal(later.amount_minor, "12.000000000000000000");
+  // Order between two unpriced members of a group is unknown, so neither is repriced from the rate card.
+  assert.equal((await recordCost(db, { ...input, operation: "scrape", sourceOperationId: "n4-group-a" }, true)).state, "missing");
+});
+
+test("N4 settling an unknown estimate counts only the final quantity", async () => {
+  await addRate("n4-estimate-rate", { provider: "n4-estimate", category: "read" }, date, tiered);
+  const input = { ...repair("n4-estimate"), volumeAccount: "n4-estimate-account", quantity: "8" };
+  await recordCost(db, { ...input, outcome: "unknown", evidence: "estimated" });
+  const final = await recordCost(db, { ...input, quantity: "4" }, true);
+  assert.equal(final.free_quantity, "4.000000000000000000");
+  assert.equal((await recordCost(db, { ...input, attemptId: "two" })).free_quantity, "6.000000000000000000");
+  await adjustCost(db, { environment: "test", eventId: (await db.queryOne<{ id: string }>(
+    "SELECT id FROM neo_cost_events WHERE source_operation_id='n4-estimate' AND attempt_id='one' AND corrects_id IS NULL"))!.id,
+    reconciliationRef: "n4-invoice", amountMinor: "0", currency: "NGN", quantity: "0" });
+  // The adjustment returned 4 units, leaving 8 ahead of this line: 2 free and 6 paid.
+  assert.equal((await recordCost(db, { ...input, attemptId: "three", quantity: "8" })).amount_minor, "12.000000000000000000");
 });

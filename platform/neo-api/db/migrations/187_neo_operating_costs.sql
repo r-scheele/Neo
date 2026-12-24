@@ -96,6 +96,8 @@ CREATE TABLE neo_cost_events (
   unit TEXT NOT NULL,
   quantity NUMERIC(36,18) CHECK (quantity >= 0 AND quantity <> 'NaN'),
   free_quantity NUMERIC(36,18) CHECK (free_quantity BETWEEN 0 AND quantity AND free_quantity <> 'NaN'),
+  -- Position in neo_cost_volumes: bucket, month, units ahead and units counted. NULL when nothing was counted.
+  volume_position JSONB,
   currency TEXT CHECK (currency ~ '^[A-Z]{3}$'),
   amount_minor NUMERIC(48,18) CHECK (amount_minor IS NULL OR (amount_minor >= 0 AND amount_minor <> 'NaN' AND currency IS NOT NULL)),
   avoided_ngn_minor NUMERIC(48,18) CHECK (avoided_ngn_minor >= 0 AND avoided_ngn_minor <> 'NaN'),
