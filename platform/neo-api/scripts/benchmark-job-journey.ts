@@ -48,7 +48,11 @@ const psSeconds = (time: string) => {
   return clock!.split(":").reduce((total, part) => total * 60 + Number(part), 0) + Number(days ?? 0) * 86_400;
 };
 
-/** Samples one process tree. Summed RSS counts shared pages once per process, and very short processes can be missed. */
+/**
+ * Samples one process tree every 200 ms. CPU is a lower bound: the last CPU time of an exited process is lost. In a
+ * six-day comparison it read about 40-45% under 20 ms sampling and /usr/bin/time. Summed RSS counts shared pages once
+ * per process, and very short processes can be missed.
+ */
 function sampleTree(pid: number) {
   const cpu = new Map<number, number>();
   let peakBytes = 0;
@@ -328,11 +332,11 @@ export async function runJobJourney(scale: Scale) {
         confirmed, confirmedAfterLostReply: recovered, failedOrInterrupted: failed, failures, duplicatesRefused,
         browserRuns: runs.length, posts,
         wallSeconds: (performance.now() - started) / 1_000, discoverySeconds, applySeconds,
-        nodeCpuSeconds: (node.user + node.system) / 1e6, chromiumCpuSeconds: chromiumUse.cpuSeconds,
+        nodeCpuSeconds: (node.user + node.system) / 1e6, chromiumCpuSecondsLowerBound: chromiumUse.cpuSeconds,
         chromiumPeakTreeBytes: chromiumUse.peakBytes, nodePeakRssBytes: peakNodeBytes,
         sourceRequests: found.sourceRequests, sourceBodyBytes: found.sourceBodyBytes, detailBodyBytes: found.detailBodyBytes,
         portalRequests, portalWireBytes: portalBytes, databaseGrowthBytes,
-        // Neither slice contains model code, and tailoring is not built.
+        // A constant, not a measurement: neither slice contains model code, and tailoring is not built.
         modelCalls: 0,
       },
     };
@@ -354,6 +358,7 @@ async function main() {
   if (process.argv[3]) writeFileSync(process.argv[3], ledger.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   console.log(JSON.stringify(summary, null, 2));
   console.log("Loopback fixtures understate real network time and page weight. PostgreSQL CPU and memory are not included.");
+  console.log("Chromium CPU is a lower bound (about 40-45% low in a six-day comparison). modelCalls is a constant, not a measurement.");
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) await main();

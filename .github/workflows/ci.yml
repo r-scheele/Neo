@@ -144,4 +144,4 @@ jobs:
       - name: Run deterministic application form fixture
         env:
           NEO_BROWSER_FIXTURE_EVIDENCE: ${{ runner.temp }}
-        run: node --test --import tsx test/neo-core-application-forms.test.ts
+        run: node --test --test-concurrency=1 --import tsx test/neo-core-application-forms.test.ts test/neo-job-journey.test.ts
