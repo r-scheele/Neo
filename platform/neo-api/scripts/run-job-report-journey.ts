@@ -1,5 +1,5 @@
 // Prints what Neo would send for the closed-window daily job report. Fixture data, fake WhatsApp.
-//   NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test_journey \
+//   NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test \
 //     node --import tsx scripts/run-job-report-journey.ts
 import { jobReportText } from "../../../whatsapp/neo-commerce/src/job-report-presentation";
 import { findJobReportForChoice } from "../src/neo-core/job-daily-reports";

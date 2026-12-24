@@ -5,7 +5,9 @@ import { countJobApplications, findJobReportForChoice, getJobDailyReport, listLa
 import { transitionNeoTask } from "../src/neo-core/tasks";
 import { getNotificationPermission, setNotificationPause, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
 import { publishNotificationIntent } from "../src/shared/notifications/store";
+import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
+import type { UploadStorage } from "../src/shared/uploads";
 import { fixtureApplications, fixtureJobResults, usualDay } from "../scripts/fixtures/job-results-fixture";
 import { journeyRoute, openJobReportHarness, type JobReportHarness } from "../scripts/support/job-report-harness";
 
@@ -199,4 +201,19 @@ test("a second workflow uses the same publish API and needs marketing consent", 
   await setNotificationPurposeConsent(neo.db, neo.participantId, "price_drop_alerts", true);
   assert.equal((await drop("price:2")).state, "accepted");
   assert.deepEqual([neo.sent.length, neo.sent[0]!.template, neo.sent[0]!.parameters], [1, "neo_price_drop", ["2"]]);
+}));
+
+test("account erasure deletes the saved job reports", () => journey(async (neo, taskId) => {
+  await publish(neo, taskId);
+  const opened = await createPrivacyDeletionRequest(neo.db, { userId: neo.participantId, phoneNumber: neo.phone });
+  const reviewed = await reviewPrivacyRequest(neo.db, {
+    actor: { actorType: "admin", actorId: "local-admin" }, requestId: opened.request.id, status: "completed",
+    notes: "Local erasure check.", executionEnabled: true,
+    // The account has no uploads, so the storage is required but never called.
+    uploadStorage: {} as UploadStorage,
+  });
+  assert.equal(reviewed.status, "completed",
+    JSON.stringify((await privacyFulfilmentTasksForRequest(neo.db, opened.request.id)).filter((item) => item.status !== "completed")));
+  assert.equal(await getJobDailyReport(neo.db, neo.participantId, taskId, date), undefined);
+  assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
 }));

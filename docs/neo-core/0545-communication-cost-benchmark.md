@@ -56,7 +56,7 @@ Exchange rates are NGN per USD.
 | NGN per USD | 1400 | 1500 | 1600 | 1700 | 2000 |
 | --- | --: | --: | --: | --: | --: |
 | Messages that fit in NGN 600 | 63 | 59 | 55 | 52 | 44 |
-| AFTER full month (59 messages) | Within | Within | Over by 32 | Over by 72 | Over by 191 |
+| AFTER full month (59 messages) | Within | Within | Over by NGN 32 | Over by NGN 72 | Over by NGN 191 |
 
 Batching cuts messages by about 92%, but two business messages a day only meets the target up to
 about 1500 NGN per USD. Above that, one of these would be needed: fold the approval request into the
