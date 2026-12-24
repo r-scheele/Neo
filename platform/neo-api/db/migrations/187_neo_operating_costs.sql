@@ -113,7 +113,7 @@ CREATE TABLE neo_cost_events (
   corrects_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
   revision INTEGER NOT NULL DEFAULT 0,
   CONSTRAINT neo_cost_revision_shape CHECK ((corrects_id IS NULL AND revision = 0 AND state <> 'adjusted')
-    OR (corrects_id IS NOT NULL AND revision > 0 AND state = 'adjusted' AND reconciliation_ref IS NOT NULL)),
+    OR (corrects_id IS NOT NULL AND revision > 0 AND state IN ('adjusted', 'missing') AND reconciliation_ref IS NOT NULL)),
   CONSTRAINT neo_cost_amount_state CHECK ((state IN ('pending', 'missing')) = (amount_minor IS NULL)),
   CONSTRAINT neo_cost_owner_required CHECK (disposition = 'overhead' OR workspace_id IS NOT NULL OR participant_id IS NOT NULL),
   CONSTRAINT neo_cost_native_ngn CHECK (currency IS DISTINCT FROM 'NGN' OR fx_ratio IS NOT DISTINCT FROM 1),

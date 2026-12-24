@@ -149,8 +149,9 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     // A confirmed waiver has zero operating cost even if no rate is on file.
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
     const conversion = await fx(tx, currency, input.occurredAt);
-    if (existing && amount === null) return existing;
-    const state = existing ? "adjusted" : amount === null ? input.evidence === "pending" ? "pending" : "missing"
+    if (existing && amount === null && quantity === null) return existing;
+    const state = amount === null ? !existing && input.evidence === "pending" ? "pending" : "missing"
+      : existing ? "adjusted"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (

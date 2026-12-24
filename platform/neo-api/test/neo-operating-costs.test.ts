@@ -216,3 +216,17 @@ test("custom native quantities retain large byte counts and fractional execution
     assert.equal(event.amount_minor, null);
   }
 });
+
+test("late measured usage keeps its native quantity while currency pricing is missing", async () => {
+  const input: CostInput = { ...key, provider: "fixture-late", environment: "test", sourceOperationId: "late-measurement",
+    attemptId: "first", capability: "discovery", disposition: "overhead", occurredAt: date, quantity: null,
+    evidence: "pending", outcome: "unknown" };
+  const pending = await recordCost(db, input);
+  const resolved = await recordCost(db, { ...input, quantity: "12", evidence: "actual", outcome: "failure",
+    reconciliationRef: "provider-usage-12" }, true);
+  assert.equal(pending.state, "pending");
+  assert.equal(resolved.state, "missing");
+  assert.equal(resolved.amount_minor, null);
+  assert.equal(resolved.quantity, "12.000000000000000000");
+  assert.equal((await db.queryOne<{ id: string }>("SELECT id FROM neo_current_cost_events WHERE root_id=$1", [pending.id]))?.id, resolved.id);
+});
