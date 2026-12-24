@@ -8,7 +8,7 @@
 export const STATUS = {
   available: { label: "On WhatsApp", short: "On WhatsApp", note: "You can do this on WhatsApp today." },
   beta: { label: "On WhatsApp, in beta", short: "In beta", note: "You can do this on WhatsApp today. Some steps are still being tested." },
-  preview: { label: "Preview only", short: "Preview only", note: "This isn't on WhatsApp yet. The preview uses sample data." },
+  preview: { label: "Preview only", short: "Preview only", note: "This isn’t on WhatsApp yet. The preview uses sample data." },
   planned: { label: "Planned", short: "Planned", note: "Not available yet." },
 };
 
@@ -71,7 +71,7 @@ export const MENU = [
   { id: "registration", label: "Create a registration" },
   { id: "events", label: "Sell event tickets" },
   { id: "travel", label: "Plan a trip" },
-  { id: "activities", label: "Things I've started" },
+  { id: "activities", label: "Things I’ve started" },
   { id: "more", label: "Something else" },
 ];
 

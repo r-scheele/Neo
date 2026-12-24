@@ -42,9 +42,9 @@ export const SCENARIOS = {
           {
             type: "products",
             items: [
-              { id: "court", name: "Court Classic", shop: "Yaba Kicks", price: 34500, stock: "3 left", tone: "#f4f1ea" },
-              { id: "runner", name: "Cloud Runner", shop: "Ikeja Sole Store", price: 38900, stock: "In stock", tone: "#e9eef2" },
-              { id: "canvas", name: "Canvas Low", shop: "Lekki Steps", price: 27000, stock: "In stock", tone: "#efe9e1" },
+              { id: "court", name: "Court Classic", shop: "Yaba Kicks", price: 34500, stock: "3 left" },
+              { id: "runner", name: "Cloud Runner", shop: "Ikeja Sole Store", price: 38900, stock: "In stock" },
+              { id: "canvas", name: "Canvas Low", shop: "Lekki Steps", price: 27000, stock: "In stock" },
             ],
           },
         ],
@@ -74,7 +74,7 @@ export const SCENARIOS = {
               { label: "Out for delivery", state: "todo" },
             ],
           },
-          { type: "text", text: "You'll get each delivery update here." },
+          { type: "text", text: "You’ll get each delivery update here." },
         ],
         done: true,
       },
@@ -99,14 +99,14 @@ export const SCENARIOS = {
       },
       add: {
         neo: [
-          { type: "text", text: "Send a photo and a price. Here's a sample:" },
+          { type: "text", text: "Send a photo and a price. Here’s a sample:" },
           {
             type: "form",
             title: "New product",
             fields: [
               { label: "Name", value: "Adire midi dress" },
               { label: "Price", value: "₦18,500" },
-              { label: "Sizes", value: "S · M · L" },
+              { label: "Sizes", value: "S, M, L" },
               { label: "In stock", value: "12" },
             ],
           },
@@ -115,7 +115,7 @@ export const SCENARIOS = {
       },
       orders: {
         neo: [
-          { type: "text", text: "It's in your shop. Today so far:" },
+          { type: "text", text: "It’s in your shop. Today so far:" },
           {
             type: "dashboard",
             title: "Today",
@@ -125,9 +125,9 @@ export const SCENARIOS = {
               { label: "Low stock", value: "1" },
             ],
             rows: [
-              { label: "Order #1042 · Adire midi dress (M)", value: "Paid · to pack" },
-              { label: "Order #1041 · Linen two-piece", value: "Awaiting payment" },
-              { label: "Order #1039 · Adire midi dress (S)", value: "Delivered" },
+              { label: "Order #1042, Adire midi dress (M)", value: "Paid, to pack" },
+              { label: "Order #1041, Linen two-piece", value: "Awaiting payment" },
+              { label: "Order #1039, Adire midi dress (S)", value: "Delivered" },
             ],
           },
         ],
@@ -165,12 +165,12 @@ export const SCENARIOS = {
           {
             type: "listings",
             items: [
-              { title: "2-bed flat, 3rd Avenue", area: "{place|Gwarinpa}", price: "₦3.5m/yr", detail: "Unfurnished · prepaid meter · parking", tone: "#e7efe9" },
-              { title: "2-bed serviced apartment", area: "{place|Gwarinpa}", price: "₦3.9m/yr", detail: "Furnished · 24h power · gym", tone: "#e9ecf3" },
-              { title: "2-bed terrace", area: "{place|Gwarinpa} Estate", price: "₦3.2m/yr", detail: "Unfurnished · borehole · BQ", tone: "#f1ebe3" },
+              { title: "2-bed flat, 3rd Avenue", area: "{place|Gwarinpa}", price: "₦3.5m/yr", detail: "Unfurnished, prepaid meter, parking" },
+              { title: "2-bed serviced apartment", area: "{place|Gwarinpa}", price: "₦3.9m/yr", detail: "Furnished, 24h power, gym" },
+              { title: "2-bed terrace", area: "{place|Gwarinpa} Estate", price: "₦3.2m/yr", detail: "Unfurnished, borehole, BQ" },
             ],
           },
-          { type: "text", text: "The address and the agent's number stay private until you both agree to meet." },
+          { type: "text", text: "The address and the agent’s number stay private until you both agree to meet." },
         ],
         choices: [
           { label: "Inspect 2-bed flat", next: "slot", set: { listing: "2-bed flat, 3rd Avenue" } },
@@ -189,7 +189,7 @@ export const SCENARIOS = {
       booked: {
         neo: [
           { type: "status", state: "completed", text: "Inspection requested for {time|Saturday at 10:00}." },
-          { type: "text", text: "I've asked the agent. I'll remind you the evening before." },
+          { type: "text", text: "I’ve asked the agent. I’ll remind you the evening before." },
         ],
         done: true,
       },
@@ -252,7 +252,7 @@ export const SCENARIOS = {
           { type: "text", text: "A sample setup for {teams|32} teams, {players|18} players each, {budget|₦100,000} per team:" },
           {
             type: "builder",
-            title: "Lagos Community Cup · registration",
+            title: "Lagos Community Cup registration",
             blocks: [
               { label: "Team information", detail: "Team name, colours, home ground, captain" },
               { label: "Players × {players|18}", detail: "Name, date of birth, position, photo" },
@@ -300,8 +300,8 @@ export const SCENARIOS = {
               { label: "Awaiting docs", value: "4" },
             ],
             rows: [
-              { label: "Surulere Strikers FC", value: "Approved · confirmation sent" },
-              { label: "Ajegunle United", value: "Paid · 2 IDs missing" },
+              { label: "Surulere Strikers FC", value: "Approved, confirmation sent" },
+              { label: "Ajegunle United", value: "Paid, 2 IDs missing" },
               { label: "Yaba Warriors", value: "Reminder scheduled" },
             ],
           },
@@ -322,7 +322,7 @@ export const SCENARIOS = {
           { type: "text", text: "A sample setup for {students|200} students, {budget|₦150,000} each in three instalments:" },
           {
             type: "builder",
-            title: "Bright Minds Academy · admissions",
+            title: "Bright Minds Academy admissions",
             blocks: [
               { label: "Student record", detail: "Name, date of birth, class, guardian contact" },
               { label: "Documents", detail: "Birth certificate, passport photo, last report card" },
@@ -341,9 +341,9 @@ export const SCENARIOS = {
             type: "timeline",
             title: "Tuition schedule per student",
             items: [
-              { label: "Instalment 1 · ₦50,000 · 15 Jan", state: "done" },
-              { label: "Instalment 2 · ₦50,000 · 15 Apr", state: "active" },
-              { label: "Instalment 3 · ₦50,000 · 15 Sep", state: "todo" },
+              { label: "Instalment 1, ₦50,000, 15 Jan", state: "done" },
+              { label: "Instalment 2, ₦50,000, 15 Apr", state: "active" },
+              { label: "Instalment 3, ₦50,000, 15 Sep", state: "todo" },
             ],
           },
         ],
@@ -360,9 +360,9 @@ export const SCENARIOS = {
               { label: "Still owing", value: "36" },
             ],
             rows: [
-              { label: "Chiamaka O. · JSS2", value: "Instalment 2 paid" },
-              { label: "Ibrahim S. · JSS1", value: "Reminder sent to guardian" },
-              { label: "Grace E. · SS1", value: "Documents complete" },
+              { label: "Chiamaka O., JSS2", value: "Instalment 2 paid" },
+              { label: "Ibrahim S., JSS1", value: "Reminder sent to guardian" },
+              { label: "Grace E., SS1", value: "Documents complete" },
             ],
           },
         ],
@@ -388,7 +388,7 @@ export const SCENARIOS = {
           { type: "text", text: "A sample trip to {place|Zanzibar} for {people|40} people:" },
           {
             type: "builder",
-            title: "{place|Zanzibar} Easter trip · travellers",
+            title: "Travellers, {place|Zanzibar} Easter trip",
             blocks: [
               { label: "Traveller details", detail: "Name as on passport, date of birth, emergency contact" },
               { label: "Documents", detail: "Passport data page and yellow fever card" },
@@ -418,11 +418,11 @@ export const SCENARIOS = {
             ],
           },
         ],
-        choices: [{ label: "Who hasn't sent a passport?", next: "missing" }],
+        choices: [{ label: "Who hasn’t sent a passport?", next: "missing" }],
       },
       missing: {
         neo: [
-          { type: "text", text: "7 of 31 travellers haven't sent a passport page:" },
+          { type: "text", text: "7 of 31 travellers haven’t sent a passport page:" },
           {
             type: "dashboard",
             title: "No passport yet",
@@ -487,7 +487,7 @@ export const SCENARIOS = {
             ],
             rows: [
               { label: "Okafor Ventures", value: "Paid and checked" },
-              { label: "Bisi's Kitchen", value: "2 days overdue" },
+              { label: "Bisi’s Kitchen", value: "2 days overdue" },
               { label: "Prime Tailors", value: "Due Friday" },
             ],
           },
@@ -567,8 +567,8 @@ export const SCENARIOS = {
           {
             type: "products",
             items: [
-              { id: "regular", name: "Regular", shop: "Afrobeats Live · Sat 8pm", price: 15000, stock: "412 left", tone: "#f3e9ee" },
-              { id: "vip", name: "VIP table (4)", shop: "Afrobeats Live · Sat 8pm", price: 120000, stock: "9 left", tone: "#ece8f4" },
+              { id: "regular", name: "Regular", shop: "Afrobeats Live, Sat 8pm", price: 15000, stock: "412 left" },
+              { id: "vip", name: "VIP table (4)", shop: "Afrobeats Live, Sat 8pm", price: 120000, stock: "9 left" },
             ],
           },
         ],
@@ -576,7 +576,7 @@ export const SCENARIOS = {
       },
       ticket: {
         neo: [
-          { type: "status", state: "completed", text: "Paid. Ticket #HEC-2481 is in the guest's chat." },
+          { type: "status", state: "completed", text: "Paid. Ticket #HEC-2481 is in the guest’s chat." },
           {
             type: "dashboard",
             title: "Afrobeats Live",
@@ -600,10 +600,10 @@ export const SCENARIOS = {
     steps: {
       intro: {
         neo: [
-          { type: "text", text: "Here's your latest order:" },
+          { type: "text", text: "Here’s your latest order:" },
           {
             type: "timeline",
-            title: "Order #1042 · Adire midi dress",
+            title: "Order #1042, Adire midi dress",
             items: [
               { label: "Paid and checked", state: "done" },
               { label: "Packed by the shop", state: "done" },

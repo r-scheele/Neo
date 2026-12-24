@@ -148,8 +148,8 @@ function resultNode(result, slot) {
   const messages = {
     ambiguous: result.prompt ?? "Which of these did you mean?",
     greeting: "Hi. Pick one or say what you need.",
-    unsupported: `This preview doesn't cover ${result.topic}. Try one of these:`,
-    none: "I can't do that here. Try one of these:",
+    unsupported: `This preview doesn’t cover ${result.topic}. Try one of these:`,
+    none: "I can’t do that here. Try one of these:",
   };
   line.textContent = messages[result.kind] ?? messages.none;
   slot.append(line);
@@ -242,6 +242,7 @@ function mountBusiness() {
     const footer = document.createElement("p");
     footer.className = "pb-foot";
     const tryIt = Object.assign(document.createElement("button"), { type: "button", className: "text-button", textContent: "Try it" });
+    tryIt.setAttribute("aria-label", `Try it: ${type.label}`);
     tryIt.addEventListener("click", () => { lastTrigger = tryIt; startCapability(type.capability, { source: "platform" }); });
     const sample = Object.assign(document.createElement("span"), { className: "fine", textContent: "Sample figures" });
     footer.append(tryIt, statusBadge(type.capability, { short: true }), sample);
