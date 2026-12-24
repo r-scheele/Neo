@@ -211,7 +211,8 @@ export function createGuardedFetch(policy: GuardedHttpsPolicy): typeof fetch {
           if (done) return;
           resetIdle();
           const status = incoming.statusCode ?? 0;
-          const hasConditionalValidator = request.headers.has("if-none-match") || request.headers.has("if-modified-since");
+          // A blank validator asks nothing, so it cannot justify a 304.
+          const hasConditionalValidator = Boolean(request.headers.get("if-none-match") || request.headers.get("if-modified-since"));
           const conditionalNotModified = status === 304 && hasConditionalValidator
             && (request.method === "GET" || request.method === "HEAD");
           if (status >= 300 && status < 400 && !conditionalNotModified) return fail("redirect");

@@ -338,6 +338,12 @@ test("response construction failures are uncertain and checkout falls back witho
   await assert.rejects(fetch(URL_BASE + "/not-modified"), rejectsAs("redirect", "may_have_been_sent"));
   await assert.rejects(fetch(URL_BASE + "/not-modified", { method: "POST", headers: { "if-none-match": '"v1"' }, body: "x" }),
     rejectsAs("redirect", "may_have_been_sent"));
+  for (const name of ["if-none-match", "if-modified-since"]) {
+    for (const blank of ["", "  "]) {
+      await assert.rejects(fetch(URL_BASE + "/not-modified", { headers: { [name]: blank } }),
+        rejectsAs("redirect", "may_have_been_sent"));
+    }
+  }
   // A 304 declares the size a 200 would have had; it has no body to limit (RFC 9110 8.6).
   for (const method of ["GET", "HEAD"]) {
     const revalidated = await guarded({ maxResponseBytes: 128 })(URL_BASE + "/large-not-modified",
