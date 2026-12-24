@@ -192,7 +192,7 @@ export async function createScenario(label: string) {
   }
 
   /** Start once and lose the acknowledgement: one ledger row, a marked attempt in reconciliation, no reference. */
-  async function lostAcknowledgement(input: { workspaceId?: string } = {}) {
+  async function lostAcknowledgement(input: { workspaceId?: string; actorUserId?: string } = {}) {
     await settleLeftovers();
     const run = runtime({ pause: async (point) => { if (point === "after_start") throw new Error("acknowledgement lost"); } });
     const queued = await queue(run, scope(input));

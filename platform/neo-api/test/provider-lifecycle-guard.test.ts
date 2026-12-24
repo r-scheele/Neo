@@ -5,7 +5,9 @@ import {
   acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, createNeoWorkspaceRole, revokeNeoWorkspaceMember,
 } from "../src/neo-core/membership";
 import { fixtureExecutionGeneration } from "../src/neo-core/provider-fixture-authority";
+import { createManagedReminderRuntime } from "../src/neo-core/provider-lifecycle-reminder";
 import { runManagedStartGuard } from "../src/neo-core/provider-registry";
+import type { AppDatabase } from "../src/shared/db";
 import { grantFixtureAuthority, revokeFixtureAuthority } from "./support/provider-lifecycle-fixture";
 import { createScenario, type Scenario } from "./support/provider-lifecycle-scenario";
 
@@ -133,7 +135,7 @@ async function guardAfterCommandLockWait(expire: () => Promise<void>) {
       environment: "test", workspaceId, actorUserId: scenario.admin.userId, lock: true,
     }) !== undefined,
     // The evidence expires while the guard waits for the approval and command locks.
-    verifyCommand: async () => { scenario.advance(6_000); return true; },
+    verifyCommand: async () => { scenario.advance(6_000); return scenario.at(scenario.offset + 30_000); },
     start: async () => { starts += 1; },
   });
   assert.deepEqual([result, starts], [{ started: false, denial: "operation_not_eligible" }, 0]);
@@ -157,6 +159,82 @@ test("certification that expires during the command lock wait refuses the start"
       checks: scenario.checks.map((check) => ({ ...check, observedAt: scenario.clock() })),
       observedAt: scenario.clock(), expiresAt: scenario.at(scenario.offset + 5_000),
     });
+  });
+});
+
+/**
+ * Run the real dispatch with time passing while the guard re-reads health and certification after it locked the
+ * approval and command, so only what was read before that can expire.
+ */
+async function assertExpiryDuringLastEvidenceRead(input: {
+  approvalMs?: number; afterMark?: (commandId: string) => Promise<void>;
+}) {
+  const observedAt = scenario.clock();
+  await scenario.evidence.health(scenario.targetId,
+    { ready: true, observedAt, expiresAt: scenario.at(scenario.offset + 3_600_000) });
+  const revisionId = (await scenario.db.queryOne<{ id: string }>(
+    "SELECT selected_revision_id AS id FROM neo_provider_targets WHERE id = $1", [scenario.targetId]))!.id;
+  await scenario.evidence.record({
+    targetId: scenario.targetId, revisionId, operation: "reminder_create",
+    checks: scenario.checks.map((check) => ({ ...check, observedAt })), observedAt,
+    expiresAt: scenario.at(scenario.offset + 3_600_000),
+  });
+  const workspaceId = await scenario.workspace();
+  await scenario.settleLeftovers();
+  let commandLocked = false;
+  let elapsed = false;
+  const watched = (tx: AppDatabase): AppDatabase => new Proxy(tx, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (property !== "queryOne" && property !== "query") return value.bind(target);
+      return async (sql: string, params?: unknown[]) => {
+        if (/FROM outbox_commands WHERE id = \$1 FOR UPDATE/.test(sql)) commandLocked = true;
+        const result = await value.call(target, sql, params);
+        if (commandLocked && !elapsed && sql.includes("neo_provider_operation_certifications")) {
+          elapsed = true;
+          scenario.advance(6_000);
+        }
+        return result;
+      };
+    },
+  });
+  const wrapped: AppDatabase = new Proxy(scenario.db, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (property !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+      return async (work: (tx: AppDatabase) => Promise<unknown>, options?: Parameters<AppDatabase["transaction"]>[1]) =>
+        await target.transaction(async (tx) => await work(watched(tx)), options);
+    },
+  });
+  let commandId = "";
+  const run = createManagedReminderRuntime(wrapped, {
+    environment: "test", fixture: { ...scenario.fixture, isolatedDatabase: wrapped }, clock: scenario.clock,
+    pause: async (point) => { if (point === "after_mark") await input.afterMark?.(commandId); },
+  });
+  const reminderScope = scenario.scope({ workspaceId });
+  const details = scenario.reminder();
+  const reviewed = await run.reviewReminder(reminderScope, details, {
+    summary: "Synthetic reminder review", expiresAt: scenario.at(scenario.offset + (input.approvalMs ?? 600_000)),
+  }) as { id: string; token: string };
+  const queued = await run.confirmReminder(reminderScope, details,
+    { id: reviewed.id, token: reviewed.token, eventId: `event-${reminderScope.idempotencyKey}` }) as { commandId?: string };
+  commandId = queued.commandId!;
+  assert.equal((await scenario.workOnce(run)).outbox?.id, commandId);
+  assert.equal(elapsed, true, "time must pass during the last evidence read");
+  assert.equal(await scenario.attempts({ workspaceId }), 0, "no fake start may commit");
+}
+
+test("an approval that expires during the last evidence read cannot start", async () => {
+  await assertExpiryDuringLastEvidenceRead({ approvalMs: 5_000 });
+});
+
+test("a lease that expires during the last evidence read cannot start", async () => {
+  await assertExpiryDuringLastEvidenceRead({
+    afterMark: async (commandId) => {
+      await scenario.db.execute("UPDATE outbox_commands SET lease_expires_at = $2 WHERE id = $1",
+        [commandId, scenario.at(scenario.offset + 5_000)]);
+    },
   });
 });
 

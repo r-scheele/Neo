@@ -598,7 +598,7 @@ export function bindProviderCapability<TInput, TOutput>(
     command: CapabilityCommand,
     start: (
       intent: CapabilityIntent<TInput>, deadline: string, originalAttempt: string,
-      verifyClaim: (transaction: AppDatabase) => Promise<boolean>,
+      verifyClaim: (transaction: AppDatabase) => Promise<string | undefined>,
     ) => Promise<{ attemptId: string } | undefined>,
   ): Promise<{ providerReference: string; response: unknown; evidence: DurableOutboxEvidence }> {
     if (!registryPin) throw new CapabilityValidationError("unsupported");
@@ -658,11 +658,12 @@ export function bindProviderCapability<TInput, TOutput>(
 
   /**
    * Final-guard re-read, run after the authority locks: approval first, then the outbox row under lock. The command
-   * must still be this claim's marked, unerased, unexpired attempt with the approved terms and pin.
+   * must still be this claim's marked, unerased, unexpired attempt with the approved terms and pin. Returns the
+   * first instant its approval, lease or deadline expires, so the caller can compare again just before starting.
    */
   async function verifyMarkedClaim(
     tx: AppDatabase, command: CapabilityCommand, approved: CapabilityIntent<TInput>, deadline: string,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     try {
       await tx.queryOne(
         "SELECT id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = $3 FOR SHARE",
@@ -676,11 +677,13 @@ export function bindProviderCapability<TInput, TOutput>(
           || !current.leaseExpiresAt || current.leaseExpiresAt <= time || marker?.attempt !== command.leaseOwner
           || marker?.deadline !== deadline || deadline <= time || saved.expiresAt <= time
           || current.registryRevocationFence !== approved.registryPin?.revocationFence
-          || !isDeepStrictEqual(saved.payload, approved)) return false;
+          || !isDeepStrictEqual(saved.payload, approved)) return undefined;
       checkQuote(saved.payload, time);
-      return await checkPolicy(tx, saved.payload) === "allowed";
+      if (await checkPolicy(tx, saved.payload) !== "allowed") return undefined;
+      // Canonical UTC instants order as strings.
+      return [saved.expiresAt, current.leaseExpiresAt, deadline].sort()[0];
     } catch (error) {
-      if (error instanceof CapabilityValidationError || error instanceof PlatformDomainConfirmationError) return false;
+      if (error instanceof CapabilityValidationError || error instanceof PlatformDomainConfirmationError) return undefined;
       throw error;
     }
   }

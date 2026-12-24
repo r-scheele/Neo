@@ -10,7 +10,9 @@ import {
   defineDomainQueueRegistration, type DomainQueueRegistration,
 } from "../shared/platform/domain-queue";
 import { insertFixtureAttemptStart, readFixtureAttemptReceipt } from "./provider-fixture-attempts";
-import { fixtureExecutionGeneration, fixtureOperatorRecoveryPermits, fixtureRecoveryPermits } from "./provider-fixture-authority";
+import {
+  fixtureExecutionGeneration, fixtureOperatorRecoveryPermits, fixtureRecoveryPermits, fixtureSubjectPermits,
+} from "./provider-fixture-authority";
 import { createFixtureReceiptSigner } from "./provider-fixture-receipt";
 import {
   checkManagedStartAuthority, createProviderSelectionResolver, executeManagedFixtureRead,
@@ -67,7 +69,7 @@ function composeReminderBinding(
         now: clock, continuation: stage === "mark",
         lockAuthority: async (tx) => await fixtureExecutionGeneration(tx, {
           environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
-        }) === intent.connectionGeneration,
+        }) === intent.connectionGeneration && await fixtureSubjectPermits(tx, intent.subjectId, true),
       });
       return check.permitted;
     },
@@ -193,7 +195,8 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     intent: {
       tenantId: string; actorId: string; subjectId: string; targetId: string; connectionGeneration: number; registryPin?: RegistryPin;
     },
-    deadline: string, originalAttempt: string, verifyClaim: (transaction: AppDatabase) => Promise<boolean>,
+    deadline: string, originalAttempt: string,
+    verifyClaim: (transaction: AppDatabase) => Promise<string | undefined>,
   ) => {
     await deps.pause?.("after_mark");
     const pin = intent.registryPin!;
@@ -207,7 +210,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
       continuation: true,
       lockAuthority: async (transaction) => await fixtureExecutionGeneration(transaction, {
         environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
-      }) === intent.connectionGeneration,
+      }) === intent.connectionGeneration && await fixtureSubjectPermits(transaction, intent.subjectId, true),
       verifyCommand: verifyClaim,
       start: (tx, attempt) => startAttempt(tx, attempt, intent, originalAttempt),
     });
@@ -314,6 +317,9 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
         proveApproval,
         // The callback carries no session: recovery authority is the approving actor's grant for this workspace.
         lockRecoveryAuthority: async (transaction, stored) => {
+          // Workspace before approval, the order workspace deletion uses. The grant comes after the approval, as in
+          // participant erasure.
+          await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [stored.tenantId]);
           const approval = await transaction.queryOne<{ actor_id: string }>(
             "SELECT actor_id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = 'neo-workspace' FOR SHARE",
             [stored.actionId, stored.tenantId]);

@@ -58,6 +58,16 @@ export async function fixtureExecutionGeneration(db: AppDatabase, input: Fixture
   return await fixtureGrantGeneration(db, input, "execute");
 }
 
+/**
+ * A subject who is an erased participant gets no new approval or start. A subject with no user row is not a
+ * participant. With `lock`, the user row is read FOR SHARE so a concurrent erasure serializes against the start.
+ */
+export async function fixtureSubjectPermits(db: AppDatabase, subjectId: string, lock = false): Promise<boolean> {
+  const user = await db.queryOne<{ identity_state: string }>(
+    `SELECT identity_state FROM users WHERE id = $1${lock ? " FOR SHARE" : ""}`, [subjectId]);
+  return user?.identity_state !== "erased";
+}
+
 /** Recovery is its own authority: withdrawing execution consent or stopping dispatch does not grant or remove it. */
 export async function fixtureRecoveryPermits(db: AppDatabase, input: FixtureAuthorityScope): Promise<boolean> {
   if (!await db.queryOne(

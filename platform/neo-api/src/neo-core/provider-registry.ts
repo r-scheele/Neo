@@ -689,7 +689,7 @@ export type ManagedStartDenial =
   | "fixture_unavailable" | "admission_stopped" | "grant_denied" | "target_not_startable"
   | "selection_changed" | "fence_changed" | "operation_not_eligible" | "command_changed";
 export type ManagedStartCheck =
-  | { permitted: true; selectionGeneration: number }
+  | { permitted: true; selectionGeneration: number; evidenceExpiresAt: string }
   | { permitted: false; denial: ManagedStartDenial };
 
 /**
@@ -727,10 +727,13 @@ export async function checkManagedStartAuthority(
     environment, target, revision, processEnabled: true, admissionStopped: false,
     now: typeof input.now === "function" ? input.now() : input.now,
   });
-  if (!operations.find((entry) => entry.operation === input.authority.operation)?.eligible) {
-    return { permitted: false, denial: "operation_not_eligible" };
-  }
-  return { permitted: true, selectionGeneration: state.selection_generation };
+  const status = operations.find((entry) => entry.operation === input.authority.operation);
+  if (!status?.eligible) return { permitted: false, denial: "operation_not_eligible" };
+  return {
+    permitted: true, selectionGeneration: state.selection_generation,
+    evidenceExpiresAt: new Date(Math.min(
+      Date.parse(target.health_expires_at!), Date.parse(status.certificationExpiresAt!))).toISOString(),
+  };
 }
 
 class ManagedStartDenied extends Error {
@@ -749,8 +752,11 @@ export async function runManagedStartGuard<T>(
     processEnabled: boolean; authority: ManagedStartAuthority; continuation?: boolean;
     now: string; deadline: string; clock?: () => string;
     lockAuthority: (transaction: AppDatabase) => Promise<boolean>;
-    /** Lock and re-read the claimed command after the authority, target and evidence locks. */
-    verifyCommand?: (transaction: AppDatabase) => Promise<boolean>;
+    /**
+     * Lock and re-read the claimed command after the authority, target and evidence locks. Returns when its
+     * approval, lease or deadline first expires, or undefined when the command may not start.
+     */
+    verifyCommand?: (transaction: AppDatabase) => Promise<string | undefined>;
     start: (transaction: AppDatabase, attempt: { attemptId: string; now: string; deadline: string }) => Promise<T>;
   },
 ): Promise<{ started: true; result: T; attemptId: string } | { started: false; denial: ManagedStartDenial | "deadline_exceeded" }> {
@@ -774,13 +780,20 @@ export async function runManagedStartGuard<T>(
           continuation: input.continuation, lockAuthority: input.lockAuthority,
         });
         if (!check.permitted) throw new ManagedStartDenied(check.denial);
+        return check.evidenceExpiresAt;
       };
-      await permit();
+      let evidenceExpiresAt = await permit();
+      let commandExpiresAt: string | undefined;
       if (input.verifyCommand) {
-        if (!await input.verifyCommand(tx)) throw new ManagedStartDenied("command_changed");
+        commandExpiresAt = await input.verifyCommand(tx);
+        if (!commandExpiresAt) throw new ManagedStartDenied("command_changed");
         // The approval and command locks can wait long enough for health or certification to expire.
-        await permit();
+        evidenceExpiresAt = await permit();
       }
+      // The evidence re-read takes time too, so every expiry is compared with one instant sampled after the last read.
+      const at = Date.parse(current());
+      if (commandExpiresAt && at >= Date.parse(commandExpiresAt)) throw new ManagedStartDenied("command_changed");
+      if (at >= Date.parse(evidenceExpiresAt)) throw new ManagedStartDenied("operation_not_eligible");
       if (!(remaining() > 0)) throw new ManagedStartExpired();
       const started = await input.start(tx, { attemptId, now: input.now, deadline: input.deadline });
       if (!(remaining() > 0)) throw new ManagedStartExpired();
