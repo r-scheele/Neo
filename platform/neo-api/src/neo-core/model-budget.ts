@@ -88,7 +88,9 @@ export async function runNeoModelBudget<T>(db: AppDatabase, input: {
     return await fallback();
   }
   const overrun = (usage.inputTokens ?? 0) > input.inputTokens || (usage.outputTokens ?? 0) > model.maximumOutputTokens;
-  await settleNeoModelUsage(db, scope, policyVersion, quote, overrun ? "provider_overrun" : "actual", actual, now());
+  await settleNeoModelUsage(db, scope, policyVersion, quote, overrun ? "provider_overrun" : "actual", actual, now(), {
+    inputTokens: usage.inputTokens!, cachedInputTokens: usage.cachedInputTokens ?? 0, outputTokens: usage.outputTokens!,
+  });
   return overrun ? await fallback() : { kind: "model", value: result.value };
 }
 

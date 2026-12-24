@@ -101,7 +101,7 @@ async function fx(db: AppDatabase, currency: string | null, date: Date) {
     on: result?.effective_on ?? null, estimated: result?.confidence === "estimated" };
 }
 
-export function recordCost(db: AppDatabase, input: CostInput) {
+export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = false) {
   validateReferences(input.sourceOperationId, input.attemptId, input.category, input.capability, input.provider, input.product,
     input.model, input.operation, input.market, input.unit, input.activityId, input.conversationId, input.correlationId,
     input.receiptRef, input.reconciliationRef, input.volumeAccount);
@@ -110,8 +110,14 @@ export function recordCost(db: AppDatabase, input: CostInput) {
   if (!input.workspaceId && !input.participantId && input.disposition !== "overhead") throw new Error("A direct cost requires an owner.");
   return db.transaction(async (tx) => {
     await lockCostScope(tx, input);
-    const existing = await findRecordedCost(tx, input) ?? await findReceipt(tx, input);
-    if (existing) return existing;
+    const matchingReceipt = await findReceipt(tx, input);
+    if (matchingReceipt) return matchingReceipt;
+    const existing = await findRecordedCost(tx, input);
+    const revision = existing && resolveUnpriced && input.reconciliationRef
+      ? await tx.queryOne<{ revision: number; amount_minor: string | null }>(
+        "SELECT revision,amount_minor FROM neo_current_cost_events WHERE root_id=$1 AND participant_id IS NOT DISTINCT FROM $2 AND occurred_at=$3", [existing.id, input.participantId ?? null, input.occurredAt.toISOString()])
+      : undefined;
+    if (existing && (!revision || revision.amount_minor !== null)) return existing;
 
     const rate = await findCostRate(tx, input, input.occurredAt);
     const quantity = input.quantity;
@@ -132,21 +138,22 @@ export function recordCost(db: AppDatabase, input: CostInput) {
     // A confirmed waiver has zero operating cost even if no rate is on file.
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
     const conversion = await fx(tx, currency, input.occurredAt);
-    const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
+    if (existing && amount === null) return existing;
+    const state = existing ? "adjusted" : amount === null ? input.evidence === "pending" ? "pending" : "missing"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
       id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
       retry,capability,provider,product,model,operation,market,category,unit,quantity,free_quantity,currency,amount_minor,rate_id,
-      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,receipt_ref,reconciliation_ref)
+      fx_rate_id,fx_ratio,fx_on,occurred_at,disposition,state,outcome,receipt_ref,reconciliation_ref,corrects_id,revision)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
-        $25,$26,$27,$28,$29,$30,$31,$32,$33) RETURNING ${eventFields}`,
+        $25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35) RETURNING ${eventFields}`,
     [randomUUID(), input.environment, input.workspaceId ?? null, input.participantId ?? null, input.taskId ?? null,
       input.activityId ?? null, input.conversationId ?? null, input.correlationId ?? null, input.sourceOperationId, input.attemptId,
       input.retry ?? false, input.capability, input.provider, input.product, input.model ?? "", input.operation, input.market,
       input.category, input.unit, quantity, free, currency, amount, rate?.id ?? null, conversion.id, conversion.ratio,
       conversion.on, input.occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
-      input.receiptRef ?? null, input.reconciliationRef ?? null]))!;
+      input.receiptRef ?? null, input.reconciliationRef ?? null, existing?.id ?? null, revision ? revision.revision + 1 : 0]))!;
   });
 }
 

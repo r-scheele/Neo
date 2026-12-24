@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
+import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
-import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { findCostFx, findCostRate, priceCostQuantity } from "../src/shared/costs/pricing";
 
-const db = openTestDatabase();
+const schema = `neo_test_0517_${crypto.randomUUID().replaceAll("-", "")}`;
+const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
+const peer = openDatabase(testPostgresDatabaseUrl(), { schema });
 before(() => runMigrations(db));
-after(() => db.close());
+after(async () => { await peer.close(); await db.close(); });
 
 const date = new Date("2026-10-01T02:03:00Z");
 const next = new Date("2026-11-01T00:00:00Z");
@@ -65,7 +69,7 @@ test("incurred attempts and receipts deduplicate, corrections restate, and parti
   const missing = await recordCost(db, { ...input, attemptId: "four", category: "unknown-rate", receiptRef: undefined });
   assert.equal(missing.state, "missing");
   assert.equal(missing.amount_minor, null);
-  const correction = { ...input, eventId: retry.id, reconciliationRef: "invoice-row-1", amountMinor: "0.00013", currency: "USD" };
+  const correction = { environment: input.environment, participantId: customer.id, eventId: retry.id, reconciliationRef: "invoice-row-1", amountMinor: "0.00013", currency: "USD" };
   const adjusted = await adjustCost(db, correction);
   assert.equal(adjusted.ngn_minor, "0.199058600000000000");
   assert.equal((await adjustCost(db, correction)).id, adjusted.id);
@@ -75,4 +79,41 @@ test("incurred attempts and receipts deduplicate, corrections restate, and parti
   await db.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [customer.id]);
   assert.equal(await db.queryOne("SELECT 1 FROM neo_cost_events WHERE participant_id=$1", [customer.id]), undefined);
   await assert.rejects(recordCost(db, input), /Invalid cost participant/);
+});
+
+async function workspace(phoneNumber: string) {
+  const user = await createUser(db, { phoneNumber, name: "Cost workspace owner", roles: ["merchant_owner"] });
+  const ws = await createNeoWorkspace(db, { actorUserId: user.id, name: "Cost workspace", environment: "test" });
+  return { workspaceId: ws.id, actorUserId: user.id, environment: "test" as const };
+}
+
+test("concurrent WhatsApp workspaces share allowance without retrying a counted receipt", async () => {
+  const [a, b] = [await workspace("+2348030517002"), await workspace("+2348030517003")];
+  await addRate("whatsapp-utility", { provider: "meta", product: "whatsapp", model: "", operation: "send",
+    market: "NG", category: "utility", unit: "message" }, date,
+  { free: "1", currency: "NGN", tiers: [{ from: "0", minorPerUnit: "25" }] });
+  const input = { provider: "meta", market: "NG", occurredAt: date, sourceOperationId: "notify", attemptId: "one",
+    billing: "billable" as const, category: "utility" as const, outcome: "success" as const, volumeAccount: "meta-fixture" };
+  const [first, second] = await Promise.all([
+    recordWhatsAppCost(db, { ...input, ...a, receiptRef: "notification-a" }),
+    recordWhatsAppCost(peer, { ...input, ...b, receiptRef: "notification-b" }),
+  ]);
+  assert.deepEqual([first.amount_minor, second.amount_minor].sort(), ["0.000000000000000000", "25.000000000000000000"]);
+  await assert.rejects(recordWhatsAppCost(db, { ...input, ...a, attemptId: "different", receiptRef: "notification-b" }), { code: "23505" });
+  assert.equal((await recordWhatsAppCost(db, { ...input, ...a, receiptRef: "notification-a" })).id, first.id);
+  assert.equal((await recordWhatsAppCost(db, { ...input, ...a, occurredAt: next, attemptId: "next-month" })).amount_minor, "0.000000000000000000");
+});
+
+test("metered model settlements price cached input independently and leave unknown outcomes pending", async () => {
+  const { workspaceId, actorUserId } = await workspace("+2348030517004");
+  for (const [category, minorPerUnit] of [["input", "2"], ["cached_input", "0.2"], ["output", "4"]]) {
+    await addRate(`model-${category}`, { provider: "model-fixture", category }, date, { currency: "NGN",
+      tiers: [{ from: "0", minorPerUnit }] });
+  }
+  const input = { workspaceId, participantId: actorUserId, sourceOperationId: "model-call", correlationId: "turn",
+    provider: "model-fixture", model: key.model, operation: key.operation, occurredAt: date };
+  await recordModelCost(db, { ...input, outcome: "actual", usage: { inputTokens: 20, cachedInputTokens: 10, outputTokens: 1 } });
+  await recordModelCost(db, { ...input, sourceOperationId: "unknown-call", outcome: "provider_failed" });
+  assert.deepEqual(await db.queryOne(`SELECT sum(ngn_minor) AS amount,count(*) FILTER (WHERE state='pending')::int AS pending
+    FROM neo_cost_events WHERE workspace_id=$1`, [workspaceId]), { amount: "26.000000000000000000", pending: 1 });
 });

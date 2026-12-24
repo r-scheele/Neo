@@ -2,6 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
+import { adjustCost, findRecordedCost, recordCost, type CostInput } from "../shared/costs/events";
+import { observeOperatingCost } from "../shared/costs/metering";
+import { findCostRate, priceCostQuantity } from "../shared/costs/pricing";
 import type { AppDatabase } from "../shared/db";
 import { DeferredCommandError, enqueueOutboxCommand, isRetryablePostgresError, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
@@ -416,11 +419,52 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
   return { submit, get, run };
 }
 
+async function firecrawlCostInput(db: AppDatabase, row: Row) {
+  const workspace = await db.queryOne<{ environment: AppEnv; market: string; task_id: string | null }>(`
+    SELECT w.environment,w.country_code AS market,t.id AS task_id FROM neo_workspaces w
+    LEFT JOIN neo_tasks t ON t.tenant_id=w.id AND t.id=$2 WHERE w.id=$1`, [row.workspace_id, row.task_id]);
+  if (!workspace) return;
+  return {
+    workspaceId: row.workspace_id, participantId: row.participant_user_id ?? undefined,
+    taskId: workspace.task_id ?? undefined, environment: workspace.environment, market: workspace.market,
+    activityId: row.id, sourceOperationId: row.id, attemptId: "read", category: "read",
+    capability: "public_read", provider: "firecrawl", product: "firecrawl", operation: row.operation,
+    unit: "credit", occurredAt: new Date(row.submitted_at), volumeAccount: row.provider_id,
+  };
+}
+
+async function meterFirecrawl(db: AppDatabase, row: Row, state: State, cost: Cost | null, version?: number) {
+  if (row.source_erased || row.state === "queued" || row.cached_read_id) return;
+  await observeOperatingCost(db, "firecrawl_settlement", async () => {
+    const key = await firecrawlCostInput(db, row);
+    if (!key) return;
+    const outcome: CostInput["outcome"] = state === "unknown" ? "unknown" : state === "complete" ? "success" : "failure";
+    const evidence: CostInput["evidence"] = !cost ? "pending"
+      : cost.basis === "estimated" ? "estimated" : cost.basis === "waived" ? "non_billable" : "actual";
+    const quantity = cost ? String(cost.credits) : null;
+    const ref = cost ? `firecrawl:${row.id}:settlement:${version ?? 0}` : undefined;
+    if (version && quantity !== null && ref) {
+      const original = await findRecordedCost(db, key);
+      const rate = await findCostRate(db, key, key.occurredAt);
+      // A tiered invoice correction needs the provider's amount for the affected period.
+      if (original && rate && !rate.metered_by_volume && original.amount_minor !== null) {
+        const price = await priceCostQuantity(db, rate, quantity);
+        await adjustCost(db, { ...key, eventId: original.id, reconciliationRef: ref, amountMinor: price.amount,
+          currency: rate.currency, quantity });
+        return;
+      }
+      if (original?.amount_minor != null) return;
+    }
+    await recordCost(db, { ...key, outcome, evidence, quantity, reconciliationRef: ref }, Boolean(ref));
+  });
+}
+
 const utcMonth = (time: string) => `${time.slice(0, 7)}-01`;
 
 async function finish(db: AppDatabase, row: Row, state: State, reason: string | null, cost: Cost | null,
   result?: { evidence: ReadEvidence[]; pages: number; reference: string | null; fetchedAt: string | Date }, errorReference?: string) {
   return db.transaction(async (tx) => {
+    if (row.participant_user_id) await tx.queryOne("SELECT id FROM users WHERE id=$1 FOR SHARE", [row.participant_user_id]);
     if (!await lockReadWorkspace(tx, row.workspace_id)) return false;
     const bookedAt = cost ? await databaseClock(tx) : null;
     const changed = await tx.execute(`UPDATE neo_firecrawl_reads SET state=$1,reason=$2,used_credits=$3,cost_basis=$4,booked_at=$5,
@@ -433,6 +477,7 @@ async function finish(db: AppDatabase, row: Row, state: State, reason: string | 
     [state, reason, cost?.credits ?? null, cost?.basis ?? null, bookedAt,
       result ? JSON.stringify(result.evidence) : null, result?.pages ?? 0,
       state === "unknown" ? null : result?.fetchedAt ?? row.fetched_at, result?.reference ?? row.provider_job_id ?? errorReference, row.id, row.state]);
+    if (changed.changes) await meterFirecrawl(tx, row, state, cost);
     if (changed.changes && bookedAt) await enqueue(tx, row, PRUNE, stamp(millis(bookedAt) + SETTLED_RETENTION_MS));
     return changed.changes === 1;
   });
@@ -446,7 +491,9 @@ async function lockReadWorkspace(db: AppDatabase, workspaceId: string) {
 }
 
 async function lockOperatorRead(db: AppDatabase, id: string, action: "settle" | "correct") {
-  const scope = await db.queryOne<{ workspace_id: string }>("SELECT workspace_id FROM neo_firecrawl_reads WHERE id=$1", [id]);
+  const scope = await db.queryOne<{ workspace_id: string; participant_user_id: string | null }>(
+    "SELECT workspace_id,participant_user_id FROM neo_firecrawl_reads WHERE id=$1", [id]);
+  if (scope?.participant_user_id) await db.queryOne("SELECT id FROM users WHERE id=$1 FOR SHARE", [scope.participant_user_id]);
   if (!scope || !await lockReadWorkspace(db, scope.workspace_id)) return undefined;
   return db.queryOne<Row>(`SELECT * FROM neo_firecrawl_reads WHERE id=$1 AND workspace_id=$2 AND
     ${action === "settle" ? "state='unknown' AND used_credits IS NULL" : "cost_basis='operator'"} FOR UPDATE`, [id, scope.workspace_id]);
@@ -513,6 +560,7 @@ export function createFirecrawlSettlement(db: AppDatabase) {
         const version = row.settlement_version + 1;
         await tx.execute("UPDATE neo_firecrawl_reads SET used_credits=$1,settlement_version=$2 WHERE id=$3",
           [input.credits, version, id]);
+        await meterFirecrawl(tx, row, row.state, { credits: input.credits, basis: "operator" }, version);
         await insertAuditLogAsync(tx, { actor, action: "firecrawl.read.corrected", entityType: "neo_firecrawl_read", entityId: id,
           before: { credits: row.used_credits, version: row.settlement_version }, after: { credits: input.credits, version, ...(input.credits > row.reserved_credits ? { confirmedOverageCredits: input.credits } : {}) } });
         return { credits: input.credits, version };
