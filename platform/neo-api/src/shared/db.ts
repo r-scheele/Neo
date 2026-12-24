@@ -7,7 +7,7 @@ import { Pool } from "pg";
 
 import { readEnv } from "./env";
 import { applySqlMigration } from "./migration-sql";
-import { isConnectionLossError, TransactionOutcomeUnknownError } from "./postgres-errors";
+import { isCommitOutcomeUnknown, TransactionOutcomeUnknownError } from "./postgres-errors";
 import { isPostgresDatabaseUrl } from "./postgres-migrations";
 
 export type DatabaseDialect = "postgres" | "sqlite";
@@ -27,14 +27,27 @@ export interface AppDatabase {
 
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 
+export type PostgresPoolOptions = {
+  max?: number;
+  connectionTimeoutMillis?: number;
+  idleTimeoutMillis?: number;
+  /** Client-side time budget per query; 0 disables it. Migrations always run without this budget. */
+  queryTimeoutMillis?: number;
+  /** Server-side statement_timeout; 0 disables it. */
+  statementTimeoutMillis?: number;
+  /** Bound for rolling back open transactions and ending the pool during close(). */
+  shutdownTimeoutMillis?: number;
+};
+
 export type OpenDatabaseOptions = {
   schema?: string;
   dropSchemaOnClose?: boolean;
+  pool?: PostgresPoolOptions;
 };
 
 export function openDatabase(databaseUrl: string = runtimeDatabaseUrl(), options: OpenDatabaseOptions = {}): AppDatabase {
   if (!isPostgresDatabaseUrl(databaseUrl)) throw new Error("PostgreSQL is required for application and test databases.");
-  return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose);
+  return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose, options.pool);
 }
 
 export function testPostgresDatabaseUrl(): string {
@@ -53,12 +66,17 @@ export function openMigrationSourceDatabase(databaseUrl: string): AppDatabase {
   return new SqliteDatabase(databasePathFromUrl(databaseUrl));
 }
 
+/** Migrations disable the per-query time budget so a long migration is never aborted mid-flight. */
+const migrationScope = new AsyncLocalStorage<boolean>();
+
 export async function runMigrations(db: AppDatabase, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
-  await db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
-  for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
-    if (await db.queryOne("SELECT id FROM schema_migrations WHERE id = $1", [fileName])) continue;
-    await applySqlMigration(db, fileName, readFileSync(join(migrationsDir, fileName), "utf8"), db.dialect);
-  }
+  await migrationScope.run(true, async () => {
+    await db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
+    for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
+      if (await db.queryOne("SELECT id FROM schema_migrations WHERE id = $1", [fileName])) continue;
+      await applySqlMigration(db, fileName, readFileSync(join(migrationsDir, fileName), "utf8"), db.dialect);
+    }
+  });
 }
 
 export function databasePathFromUrl(databaseUrl: string): string {
@@ -141,6 +159,23 @@ class SqliteDatabase implements AppDatabase {
   async close(): Promise<void> { this.#db.close(); }
 }
 
+function postgresPoolOptions(overrides: PostgresPoolOptions = {}): Required<PostgresPoolOptions> {
+  const envNumber = (name: string, fallback: number): number => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
+  return {
+    max: overrides.max ?? envNumber("POSTGRES_POOL_MAX", 10),
+    connectionTimeoutMillis: overrides.connectionTimeoutMillis ?? envNumber("POSTGRES_CONNECT_TIMEOUT_MS", 5_000),
+    idleTimeoutMillis: overrides.idleTimeoutMillis ?? envNumber("POSTGRES_IDLE_TIMEOUT_MS", 30_000),
+    queryTimeoutMillis: overrides.queryTimeoutMillis ?? envNumber("POSTGRES_QUERY_TIMEOUT_MS", 30_000),
+    statementTimeoutMillis: overrides.statementTimeoutMillis ?? envNumber("POSTGRES_STATEMENT_TIMEOUT_MS", 0),
+    shutdownTimeoutMillis: overrides.shutdownTimeoutMillis ?? envNumber("POSTGRES_SHUTDOWN_TIMEOUT_MS", 5_000),
+  };
+}
+
 class PostgresDatabase implements AppDatabase {
   readonly dialect = "postgres" as const;
   readonly #worker: Worker;
@@ -148,8 +183,12 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
+  readonly #pool: Required<PostgresPoolOptions>;
+  #closed = false;
+  #closePromise?: Promise<void>;
 
-  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
+  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema), poolOverrides?: PostgresPoolOptions) {
+    this.#pool = postgresPoolOptions(poolOverrides);
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
     this.#worker.on("message", (response: WorkerResponse & { requestId?: string }) => {
       if (!response.requestId) return;
@@ -162,7 +201,18 @@ class PostgresDatabase implements AppDatabase {
       for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
       this.#pending.clear();
     });
-    this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose });
+    // A crashed or terminated worker must never leave callers waiting forever.
+    this.#worker.on("exit", () => {
+      const error = new Error("Postgres worker exited.");
+      for (const pending of this.#pending.values()) pending.reject(error);
+      this.#pending.clear();
+    });
+    this.#ready = this.#post({
+      operation: "init", databaseUrl, schema, dropSchemaOnClose,
+      max: this.#pool.max, connectionTimeoutMillis: this.#pool.connectionTimeoutMillis,
+      idleTimeoutMillis: this.#pool.idleTimeoutMillis, statementTimeoutMillis: this.#pool.statementTimeoutMillis,
+      queryTimeoutMs: this.#pool.queryTimeoutMillis, shutdownTimeoutMs: this.#pool.shutdownTimeoutMillis,
+    });
   }
 
   openTelemetryPool(): Pool {
@@ -175,7 +225,7 @@ class PostgresDatabase implements AppDatabase {
 
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     await this.#ready;
-    const result = await this.#withConnectionOperation(() => this.#async({ operation: "query", sql, params, transactionId: this.#activeTransactionId(), lockId: this.#advisory.getStore()?.lockId }));
+    const result = await this.#withConnectionOperation(() => this.#async({ operation: "query", sql, params, queryTimeoutMs: this.#queryTimeoutMs(), transactionId: this.#activeTransactionId(), lockId: this.#advisory.getStore()?.lockId }));
     return (result.rows ?? []) as T[];
   }
 
@@ -185,7 +235,7 @@ class PostgresDatabase implements AppDatabase {
 
   async execute(sql: string, params: unknown[] = []): Promise<ExecuteResult> {
     await this.#ready;
-    const result = await this.#withConnectionOperation(() => this.#async({ operation: "query", sql, params, transactionId: this.#activeTransactionId(), lockId: this.#advisory.getStore()?.lockId }));
+    const result = await this.#withConnectionOperation(() => this.#async({ operation: "query", sql, params, queryTimeoutMs: this.#queryTimeoutMs(), transactionId: this.#activeTransactionId(), lockId: this.#advisory.getStore()?.lockId }));
     return { changes: result.rowCount ?? 0 };
   }
 
@@ -196,25 +246,26 @@ class PostgresDatabase implements AppDatabase {
     }
     await this.#ready;
     return await this.#withConnectionOperation(async () => {
-      const transactionId = String((await this.#async({ operation: "begin", lockId: this.#advisory.getStore()?.lockId })).transactionId);
+      const transactionId = String((await this.#async({ operation: "begin", queryTimeoutMs: this.#queryTimeoutMs(), lockId: this.#advisory.getStore()?.lockId })).transactionId);
       return await this.#transaction.run(transactionId, async () => {
         try {
           const result = await action(this);
           try {
-            await this.#async({ operation: "commit", transactionId });
+            await this.#async({ operation: "commit", queryTimeoutMs: this.#queryTimeoutMs(), transactionId });
           } catch (commitError) {
-            // The action completed, but the commit may or may not have been applied when
-            // the connection was lost mid-commit. Report an unknown outcome so the caller
-            // reconciles instead of retrying committed work as a definite failure.
-            if (isConnectionLossError(commitError)) {
+            // The action completed, but the commit may or may not have been applied when the
+            // connection was lost mid-commit. Only a commit that was actually dispatched can have
+            // an unknowable outcome; a client pg already knew was dead ("not queryable") never sent
+            // the commit, so it is a definite rollback that must retry instead of reconciling.
+            if (isCommitOutcomeUnknown(commitError)) {
               throw new TransactionOutcomeUnknownError(undefined, { cause: commitError });
             }
-            await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);
+            await this.#async({ operation: "rollback", queryTimeoutMs: this.#queryTimeoutMs(), transactionId }).catch(() => undefined);
             throw commitError;
           }
           return result;
         } catch (error) {
-          await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);
+          await this.#async({ operation: "rollback", queryTimeoutMs: this.#queryTimeoutMs(), transactionId }).catch(() => undefined);
           throw error;
         }
       });
@@ -224,28 +275,44 @@ class PostgresDatabase implements AppDatabase {
   async withAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<T> {
     await this.#ready;
     const current = this.#advisory.getStore();
-    const lockId = String((await this.#withConnectionOperation(() => this.#async({ operation: "lock", key, transactionId: this.#activeTransactionId(), lockId: current?.lockId }))).lockId);
+    const lockId = String((await this.#withConnectionOperation(() => this.#async({ operation: "lock", key, queryTimeoutMs: this.#queryTimeoutMs(), transactionId: this.#activeTransactionId(), lockId: current?.lockId }))).lockId);
     try {
       return current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action);
-    } finally { await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId })); }
+    } finally { await this.#withConnectionOperation(() => this.#async({ operation: "unlock", queryTimeoutMs: this.#queryTimeoutMs(), lockId })); }
   }
 
   async tryWithAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<{ value: T } | undefined> {
     await this.#ready;
     const current = this.#advisory.getStore();
     const { lockId } = await this.#withConnectionOperation(() =>
-      this.#async({ operation: "lock", key, tryLock: true, transactionId: this.#activeTransactionId(), lockId: current?.lockId }));
+      this.#async({ operation: "lock", key, tryLock: true, queryTimeoutMs: this.#queryTimeoutMs(), transactionId: this.#activeTransactionId(), lockId: current?.lockId }));
     if (!lockId) return undefined;
     try {
       return { value: current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action) };
     } finally {
-      await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId }));
+      await this.#withConnectionOperation(() => this.#async({ operation: "unlock", queryTimeoutMs: this.#queryTimeoutMs(), lockId }));
     }
   }
 
   async close(): Promise<void> {
-    try { await this.#ready; await this.#async({ operation: "close" }); }
-    finally { await this.#worker.terminate(); }
+    if (this.#closePromise) return await this.#closePromise;
+    this.#closePromise = this.#doClose();
+    return await this.#closePromise;
+  }
+
+  async #doClose(): Promise<void> {
+    this.#closed = true;
+    try {
+      await this.#ready.catch(() => undefined);
+      await this.#post({ operation: "close", shutdownTimeoutMs: this.#pool.shutdownTimeoutMillis });
+    } finally {
+      await this.#worker.terminate().catch(() => undefined);
+    }
+  }
+
+  /** The client-side per-query time budget, disabled while migrations run. */
+  #queryTimeoutMs(): number {
+    return migrationScope.getStore() ? 0 : this.#pool.queryTimeoutMillis;
   }
 
   async #withConnectionOperation<T>(action: () => Promise<T>): Promise<T> {
@@ -260,6 +327,11 @@ class PostgresDatabase implements AppDatabase {
   }
 
   #async(request: WorkerRequest): Promise<WorkerResponse> {
+    if (this.#closed) return Promise.reject(new Error("Database is closed."));
+    return this.#post(request);
+  }
+
+  #post(request: WorkerRequest): Promise<WorkerResponse> {
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
@@ -275,8 +347,9 @@ class PostgresDatabase implements AppDatabase {
 type WorkerRequest = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
-  dropSchemaOnClose?: boolean;
-  tryLock?: boolean;
+  dropSchemaOnClose?: boolean; tryLock?: boolean;
+  queryTimeoutMs?: number; shutdownTimeoutMs?: number;
+  max?: number; connectionTimeoutMillis?: number; idleTimeoutMillis?: number; statementTimeoutMillis?: number;
 };
 type WorkerResponse = {
   ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;

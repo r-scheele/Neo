@@ -11,6 +11,14 @@ export class TransactionOutcomeUnknownError extends Error {
   }
 }
 
+/** Raised when a query was abandoned because it exceeded its client-side time budget. */
+export class PostgresQueryTimeoutError extends Error {
+  constructor(message = "The PostgreSQL query exceeded its time budget.") {
+    super(message);
+    this.name = "PostgresQueryTimeoutError";
+  }
+}
+
 const CONNECTION_LOSS_CODES = new Set([
   "08000", // connection_exception
   "08001", // sqlclient_unable_to_establish_sqlconnection
@@ -25,15 +33,33 @@ const CONNECTION_LOSS_CODES = new Set([
 ]);
 
 /**
+ * Connection-loss messages. Deliberately narrow: an ordinary SQL error that happens to mention
+ * "socket" or "network" (for example `column "socket_id" does not exist` or a constraint named
+ * `network_fk`) must not be misclassified as a broken connection.
+ */
+const CONNECTION_LOSS_MESSAGE = /connection terminated|terminating connection|connection reset|connection refused|not queryable|connection error|socket hang up|network is unreachable|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT/i;
+
+/**
  * True when the error indicates the PostgreSQL client's connection is broken, so the
  * client must not be returned to the pool for reuse. This covers the server's connection
  * exception SQLSTATE codes, pg's synthetic "Connection terminated" and "not queryable"
- * errors, and Node socket errors (ECONNRESET, EPIPE, ETIMEDOUT, ...).
+ * errors, a client-side query time budget, and Node socket errors (ECONNRESET, EPIPE, ...).
  */
 export function isConnectionLossError(error: unknown): boolean {
   const typed = error as { code?: string; name?: string } | null;
   if (typed?.code && CONNECTION_LOSS_CODES.has(typed.code)) return true;
-  if (typed?.name === "ConnectionTerminatedError") return true;
+  if (typed?.name === "ConnectionTerminatedError" || typed?.name === "PostgresQueryTimeoutError") return true;
   const message = error instanceof Error ? error.message : String(error);
-  return /connection terminated|terminating connection|connection reset|connection refused|not queryable|connection error|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket|network/i.test(message);
+  return CONNECTION_LOSS_MESSAGE.test(message);
+}
+
+/**
+ * True when a failed COMMIT leaves the transaction outcome genuinely unknowable. This is the
+ * narrow companion to {@link isConnectionLossError} used by the transaction wrapper: a commit
+ * that pg already knew could not be sent (the client reports the connection is "not queryable")
+ * is a definite rollback, not an unknown outcome, and must retry rather than reconcile.
+ */
+export function isCommitOutcomeUnknown(error: unknown): boolean {
+  if (error instanceof Error && /not queryable/i.test(error.message)) return false;
+  return isConnectionLossError(error);
 }

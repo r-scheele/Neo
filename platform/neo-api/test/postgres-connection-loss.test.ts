@@ -146,7 +146,7 @@ test("worker shutdown completes after a lost connection", { timeout: 20_000 }, a
   }
 });
 
-test("an unknown commit outcome reconciles an outbox command instead of failing or retrying it", { timeout: 20_000 }, async () => {
+test("an unknown commit outcome before any send retries instead of reconciling", { timeout: 20_000 }, async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -161,8 +161,8 @@ test("an unknown commit outcome reconciles an outbox command instead of failing 
     assert.equal(claimed.status, "processing");
 
     const failed = await failOutboxCommand(db, claimed, new TransactionOutcomeUnknownError());
-    assert.equal(failed.status, "reconciling", "an unknown commit outcome must reconcile, not fail or retry");
-    assert.equal(failed.reconciliationStatus, "pending");
+    assert.equal(failed.status, "retry", "a pre-send unknown commit outcome must retry, not reconcile or fail");
+    assert.equal(failed.reconciliationStatus, "none");
   } finally {
     await db.close();
   }

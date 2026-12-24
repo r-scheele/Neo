@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { TransactionOutcomeUnknownError } from "./postgres-errors";
+import { isConnectionLossError, TransactionOutcomeUnknownError } from "./postgres-errors";
 import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
@@ -419,13 +419,13 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
 export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand, error: unknown, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   const durable = usesDurableOutboxDispatch(command);
   const marked = durableOutboxDispatchStarted(command);
-  if (error instanceof TransactionOutcomeUnknownError) {
-    // A lost connection mid-commit leaves the local outcome unknowable. Reconcile instead
-    // of failing (a retry could re-run the committed provider work and send twice).
-    error = new AmbiguousProviderError("Transaction commit outcome is unknown.");
-  }
-  if (durable && (marked || !(error instanceof DurableOutboxPreDispatchError))) {
-    const reference = (!marked || dispatchMarker(command)?.attempt === command.leaseOwner)
+  // Only work that may have reached a provider reconciles. A durable dispatch whose marker is
+  // committed may already be in flight at the provider, so it reconciles; an unknown commit from
+  // any other path (a pre-send internal transaction, a claim, or a lost completion commit is
+  // re-wrapped at the caller with its reference) happened before the provider was contacted and
+  // must retry instead.
+  if (durable && marked) {
+    const reference = dispatchMarker(command)?.attempt === command.leaseOwner
       && error instanceof AmbiguousProviderError && isDispatchReference(error.providerReference)
       ? error.providerReference : undefined;
     error = new AmbiguousProviderError("Provider outcome requires verification.", command.providerReference ?? reference, command.response);
@@ -602,6 +602,11 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
           throw new AmbiguousProviderError(
             "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
           );
+        }
+        if (error instanceof TransactionOutcomeUnknownError) {
+          // The handler returned, so the provider may have received the send; the completion
+          // commit's outcome is unknown. Reconcile and keep the provider reference.
+          throw new AmbiguousProviderError("Provider outcome requires verification.", result?.providerReference);
         }
         throw error;
       }
@@ -1245,6 +1250,11 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
 
 export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
+  // A definite PostgreSQL connection loss is a transient infrastructure failure, not a provider
+  // rejection: retry instead of dead-lettering the job on its first attempt.
+  if (isConnectionLossError(error)) return true;
+  // An unknown transaction commit outcome before any provider send must retry too.
+  if (error instanceof TransactionOutcomeUnknownError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
   return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
