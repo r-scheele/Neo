@@ -194,3 +194,43 @@ test("template quick-reply indexes must be unique non-negative integers", () => 
     PresentationValidationError,
   );
 });
+
+test("B3: template URL button carries a suffix, not a full URL", () => {
+  const result = renderPresentation(appointmentInteraction(), caps, {
+    deliveryEligibility: { mode: "template", template: { name: "t", languageCode: "en", bodyParameters: [], quickReplies: [{ index: 0, choiceKey: "appointments.confirm" }], urlButton: { index: 1, suffix: "confirm" } } },
+    offerId: "o", now: NOW,
+  });
+  assert.equal(result.status, "rendered");
+  if (result.status !== "rendered") throw new Error("unreachable");
+  const urlButton = (result.payload.template?.components ?? []).find((component) => component.type === "button" && component.sub_type === "url");
+  assert.deepEqual(urlButton?.parameters, [{ type: "text", text: "confirm" }]);
+});
+
+test("B3: template URL button rejects a full URL or whitespace suffix", () => {
+  const template = (suffix: string) => ({ name: "t", languageCode: "en", bodyParameters: [], quickReplies: [{ index: 0, choiceKey: "appointments.confirm" }], urlButton: { index: 1, suffix } });
+  for (const suffix of ["https://example.com/x", "has space", ""]) {
+    assert.throws(() => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template(suffix) }, offerId: "o", now: NOW }), PresentationValidationError);
+  }
+});
+
+test("cheap: template body/header parameters are validated", () => {
+  const template = (params: { headerParameters?: string[]; bodyParameters?: string[] }) => ({ name: "t", languageCode: "en", bodyParameters: [] as string[], quickReplies: [{ index: 0, choiceKey: "appointments.confirm" }], ...params });
+  assert.throws(() => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template({ bodyParameters: ["bad\nparam"] }) }, offerId: "o", now: NOW }), PresentationValidationError);
+  assert.throws(() => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template({ headerParameters: ["bad    spaces"] }) }, offerId: "o", now: NOW }), PresentationValidationError);
+  assert.throws(() => renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "template", template: template({ bodyParameters: [""] }) }, offerId: "o", now: NOW }), PresentationValidationError);
+});
+
+test("cheap: duplicate choiceKey across quick replies is rejected", () => {
+  assert.throws(() => renderPresentation(appointmentInteraction(), caps, {
+    deliveryEligibility: { mode: "template", template: { name: "t", languageCode: "en", bodyParameters: [], quickReplies: [{ index: 0, choiceKey: "appointments.confirm" }, { index: 1, choiceKey: "appointments.confirm" }] } },
+    offerId: "o", now: NOW,
+  }), PresentationValidationError);
+});
+
+test("cheap: a template with choices but no quick replies returns an explicit decision", () => {
+  const result = renderPresentation(appointmentInteraction(), caps, {
+    deliveryEligibility: { mode: "template", template: { name: "t", languageCode: "en", bodyParameters: [], quickReplies: [] } },
+    offerId: "o", now: NOW,
+  });
+  assert.equal(result.status, "failed");
+});

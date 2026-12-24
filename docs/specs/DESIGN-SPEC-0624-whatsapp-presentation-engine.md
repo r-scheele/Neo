@@ -96,6 +96,7 @@ Core types (summarised):
 ```ts
 type InteractionScope = { participant: string; workspace: string; goal: string };
 type InteractionChoice = {
+  key: string;                  // unique within the interaction; a template quick reply's `choiceKey` matches this
   label: string;
   description?: string;
   action: { id: string; args: Readonly<Record<string, unknown>> }; // trusted, server-owned
@@ -108,10 +109,10 @@ type Interaction = {
   headerText?: string;
   footer?: string;
   choices: readonly InteractionChoice[];
-  trustedLink?: { url: string; buttonText: string };
+  trustedLink?: { url: string; buttonText: string; showsFullResults?: boolean }; // https, never minted
   publishedFlowReference?: { flowId: string; screen: string; buttonText: string; flowAction?: "navigate" | "data_exchange" };
   scope: InteractionScope;
-  expiresAt?: string;
+  expiresAt?: string;           // required whenever any choice's effect is not "read"
 };
 ```
 
@@ -136,7 +137,11 @@ conversation state. No migration is authored.
 - **Restricted resolution (`isCapabilityAction`):** `external_communication`, `consequential` and
   `financial` choices resolve only by their own control id or an exact (trim + Unicode NFC +
   case-folded) label — never by ordinal, typed number, or partial text. Restricted choices must carry an
-  expiry, and must not use a generic label (`yes`, `no`, `ok`, `sure`, `confirm`, `cancel`).
+  expiry, and must not use a generic label (`yes`, `no`, `ok`, `okay`, `sure`, `confirm`, `cancel`,
+  `y`, `yes please`, …).
+- **Exact label wins; bare-number ambiguity:** an exact full-label match always wins. Otherwise a bare
+  typed number is `ambiguous` when that number also appears as a standalone numeric token inside any
+  choice label (on any page, e.g. `1 bedroom`) and the position would pick a different choice.
 - **Expiry fails closed:** a missing/unparsable `now` or an unparsable `expiresAt` is treated as
   expired.
 - **Never guess:** an ambiguous or unrecognised reply is rejected, not matched by similarity.
@@ -147,8 +152,9 @@ Pure module, no flags, no provider calls, no environment branching. Route suppor
 URL/Flow) is passed in by the caller as `PresentationRouteCapabilities`. Delivery eligibility is an
 authoritative input supplied by the owning programme (#515) as `DeliveryEligibility`:
 `{ mode: "in_session" }` renders as today, `{ mode: "template", template: {...} }` renders a `template`
-payload whose quick replies carry the offer's control ids as their payloads, and
-`{ mode: "blocked", reasonCode }` renders nothing and returns the reason. A Flow is emitted only when a
+payload whose quick replies carry the offer's control ids as their payloads (each quick reply's
+`choiceKey` matches a choice's `key`; its URL button carries the variable URL `suffix`, not a full URL),
+and `{ mode: "blocked", reasonCode }` renders nothing and returns the reason. A Flow is emitted only when a
 published-flow reference and a caller-minted token are both supplied; if the Flow was the sole way
 forward and cannot be rendered, the selector returns an explicit `failed` decision rather than silently
 dropping it. Only a Flow message carries a `deliveryFailureFallback` (the one place `provider-runtime`
@@ -166,7 +172,7 @@ typed replies resolve only against the current conversational offer or the offer
 5. Given an over-long label, the selector falls back to numbered text (preserving descriptions and any trusted link) and never truncates a label; duplicate labels and generic labels on restricted choices are rejected at validation.
 6. Given a rendered payload, `requireMessageContent` (the real provider validation) does not throw and every limit (text 4096, ids 200/256, https, no newlines, no surrogate splits) is enforced.
 7. Given an expired, foreign-scope, version-changed, superseded, or unknown-id reply, the resolver rejects.
-8. Given `"3"`, `"the first one"`, and an exact label, the resolver resolves the corresponding visible choice; an exact label match wins over a position reading.
+8. Given `"3"`, `"the first one"`, and an exact label, the resolver resolves the corresponding visible choice; an exact label match always wins, and a bare number that also appears inside a label (any page) is rejected as ambiguous.
 9. Given a capability action (`isCapabilityAction`), only its control id or an exact label resolves it and the result asks the caller to clear the offer; `"2"` and `"the second one"` are rejected.
 10. Given the appointment fixture metadata and normalised values, the full service→location→date→time→review→confirm/cancel/reschedule loop runs with zero appointment-specific WhatsApp code, deriving the next missing field instead of hand-sequencing.
 

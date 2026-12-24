@@ -12,8 +12,8 @@ export type DeliveryTemplate = Readonly<{
   bodyParameters: readonly string[];
   /** Template quick-reply buttons are fixed at approval; each maps to one choice by key. */
   quickReplies: readonly Readonly<{ index: number; choiceKey: string }>[];
-  /** Optional URL button (the template button is fixed at approval; only the URL varies). */
-  urlButton?: Readonly<{ index: number; url: string }>;
+  /** Optional URL button: the variable suffix appended to the template's approved base URL. */
+  urlButton?: Readonly<{ index: number; suffix: string }>;
 }>;
 
 export type DeliveryEligibility =

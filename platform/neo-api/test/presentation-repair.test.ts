@@ -22,17 +22,19 @@ function offerFor(source: ReturnType<typeof interaction>, renderOpts: Partial<{ 
   return (result as Extract<RenderPresentationResult, { status: "rendered" }>).offer;
 }
 
-test("repair: a numeric label that disagrees with its visible position is ambiguous", () => {
+test("repair: an exact numeric label wins over its position", () => {
   const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4")] }));
-  assert.deepEqual(resolveOfferReply(offer, { text: "2" }, ctx()), { status: "rejected", reason: "ambiguous" });
+  const result = resolveOfferReply(offer, { text: "2" }, ctx());
+  assert.equal(result.status, "resolved");
+  if (result.status === "resolved") assert.equal(result.choice.label, "2");
 });
 
 test("repair: numbers resolve against the current page, not hidden choices", () => {
-  const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
+  const choices = Array.from({ length: 11 }, (_, i) => choice(`Item ${String.fromCharCode(65 + i)}`));
   const offer = offerFor(interaction({ choices }), { offerId: "offer-2", offset: 9 });
   const result = resolveOfferReply(offer, { text: "1" }, ctx({ currentOfferId: "offer-2" }));
   assert.equal(result.status, "resolved");
-  if (result.status === "resolved") assert.equal(result.choice.label, "Option 10");
+  if (result.status === "resolved") assert.equal(result.choice.label, "Item J");
 });
 
 test("repair: 'See more' resolves to pagination", () => {

@@ -174,3 +174,22 @@ test("every rendered interactive payload passes the real provider validation", (
     }
   }
 });
+
+test("B2: a trusted link keeps its URL whole when the body is long", () => {
+  const result = rendered(renderPresentation(
+    interaction({ choices: [choice("Yes")], body: "x".repeat(1000), trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    undefined,
+    opts,
+  ));
+  assert.match(result.payload.interactive?.body ?? "", /https:\/\/example.com\/all$/);
+  assert.ok((result.payload.interactive?.body ?? "").length <= 1024);
+});
+
+test("B2: a URL that cannot fit returns an explicit failed decision", () => {
+  const result = renderPresentation(
+    interaction({ choices: [choice("Yes")], trustedLink: { url: `https://example.com/${"a".repeat(1100)}`, buttonText: "See all" } }),
+    undefined,
+    opts,
+  );
+  assert.equal(result.status, "failed");
+});

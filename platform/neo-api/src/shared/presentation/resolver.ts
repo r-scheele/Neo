@@ -139,15 +139,20 @@ export function resolveOfferReply(
   const labelMatches = visible.filter((choiceIndex) => normalizeLabel(offer.interaction.choices[choiceIndex]!.label) === text);
   const position = positionIndex(text, visible.length);
 
-  // Exact label match. When the text is also a position that points at a DIFFERENT visible
-  // choice (e.g. a numeric label across pages), reject as ambiguous rather than guessing.
-  if (labelMatches.length === 1) {
-    if (position !== undefined && visible[position.index] !== labelMatches[0]!) {
+  // An exact label match always wins (typing "2" means the label "2", not position 2).
+  if (labelMatches.length === 1) return resolvedChoice(offer, labelMatches[0]!, "label");
+  if (labelMatches.length > 1) return { status: "rejected", reason: "ambiguous" };
+
+  // Bare-number ambiguity: when the number also appears inside any choice label (any page)
+  // and the position would pick a different choice, the reply is ambiguous.
+  const bareNumber = /^\d{1,3}$/.exec(text)?.[0];
+  if (bareNumber !== undefined && position !== undefined) {
+    const positionChoice = offer.interaction.choices[visible[position.index]!]!;
+    if (!labelContainsNumber(positionChoice.label, bareNumber)
+        && offer.interaction.choices.some((choice) => labelContainsNumber(choice.label, bareNumber))) {
       return { status: "rejected", reason: "ambiguous" };
     }
-    return resolvedChoice(offer, labelMatches[0]!, "label");
   }
-  if (labelMatches.length > 1) return { status: "rejected", reason: "ambiguous" };
 
   // Positions resolve only against the visible page, numbered as the customer sees them.
   if (position !== undefined) {
@@ -160,4 +165,10 @@ export function resolveOfferReply(
   }
 
   return { status: "rejected", reason: "unrecognized" };
+}
+
+/** True when `number` appears as a standalone numeric token in a choice label. */
+function labelContainsNumber(label: string, number: string): boolean {
+  const tokens: string[] = label.normalize("NFC").toLowerCase().match(/\d+/g) ?? [];
+  return tokens.includes(number);
 }

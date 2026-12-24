@@ -36,13 +36,8 @@ test("tapped control id resolves the choice by control_id", () => {
   }
 });
 
-test("a numeric label that disagrees with its visible position is ambiguous", () => {
+test("an exact numeric label always wins over its position", () => {
   const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4")] }));
-  assert.deepEqual(resolveOfferReply(offer, { text: "2" }, context()), { status: "rejected", reason: "ambiguous" });
-});
-
-test("a numeric label that agrees with its visible position resolves by label", () => {
-  const offer = offerFor(interaction({ choices: [choice("1"), choice("2"), choice("3")] }));
   const result = resolveOfferReply(offer, { text: "2" }, context());
   assert.equal(result.status, "resolved");
   if (result.status === "resolved") {
@@ -171,4 +166,25 @@ test("offerIdFromControlId reads both choice and see-more control ids", () => {
   assert.equal(offerIdFromControlId(choiceId), "offer-1");
   assert.equal(offerIdFromControlId(seeMoreId), "offer-1");
   assert.equal(offerIdFromControlId("not-a-control-id"), undefined);
+});
+
+test("B1: a bare number appearing in any label makes the position ambiguous", () => {
+  const offer = offerFor(interaction({ choices: [choice("Studio"), choice("1 bedroom"), choice("2 bedrooms")] }));
+  assert.deepEqual(resolveOfferReply(offer, { text: "2" }, context()), { status: "rejected", reason: "ambiguous" });
+});
+
+test("B1: an exact label match still wins over a number-in-label", () => {
+  const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4 bedrooms")] }));
+  const result = resolveOfferReply(offer, { text: "2" }, context());
+  assert.equal(result.status, "resolved");
+  if (result.status === "resolved") assert.equal(result.choice.label, "2");
+});
+
+test("B1: numeric labels on a later page are ambiguous by position", () => {
+  const choices = Array.from({ length: 15 }, (_, i) => choice(String(i + 1)));
+  const result = renderPresentation(interaction({ choices }), undefined, { ...opts, offerId: "offer-2", offset: 9 });
+  assert.equal(result.status, "rendered");
+  if (result.status !== "rendered") throw new Error("unreachable");
+  assert.deepEqual(resolveOfferReply(result.offer, { text: "1" }, context({ currentOfferId: "offer-2" })), { status: "rejected", reason: "ambiguous" });
+  assert.deepEqual(resolveOfferReply(result.offer, { text: "2" }, context({ currentOfferId: "offer-2" })), { status: "rejected", reason: "ambiguous" });
 });

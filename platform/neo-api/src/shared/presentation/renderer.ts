@@ -6,7 +6,7 @@ import { assertValidInteraction, PresentationValidationError } from "./interacti
 import type { Interaction, InteractionChoice, InteractionScope, InteractionTrustedLink } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, SEE_MORE_LABEL, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, selectPresentation } from "./selector";
-import type { PresentationRouteCapabilities, SelectionDecision } from "./selector";
+import type { PresentationRouteCapabilities, SelectionDecision, SelectionReason } from "./selector";
 
 export type PresentationOrigin = "conversational" | "notification";
 
@@ -106,9 +106,33 @@ export function offerIdFromControlId(controlId: string): string | undefined {
   return undefined;
 }
 
-/** Appends a trusted link to a body so it is never silently dropped from a native surface. */
-function withLink(body: string, trustedLink: InteractionTrustedLink | undefined): string {
-  return trustedLink === undefined ? body : `${body}\n\n${trustedLink.buttonText}: ${trustedLink.url}`;
+/** Strict truncate that never exceeds `maxLength` (no lone-surrogate split). */
+function truncateStrict(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  if (maxLength <= 3) return value.slice(0, maxLength);
+  let cut = maxLength - 3;
+  if (cut > 0 && isHighSurrogate(value.charCodeAt(cut - 1)) && isLowSurrogate(value.charCodeAt(cut))) cut -= 1;
+  return `${value.slice(0, cut).trimEnd()}...`;
+}
+
+/** Appends a trusted link, reserving room so the URL is always whole; undefined when it cannot fit. */
+function appendWholeLink(body: string, trustedLink: InteractionTrustedLink, limit: number): string | undefined {
+  const linkText = `${trustedLink.buttonText}: ${trustedLink.url}`;
+  const separator = "\n\n";
+  if (linkText.length + separator.length > limit) return undefined;
+  const room = limit - linkText.length - separator.length;
+  const prefix = room > 0 ? truncateStrict(body, room) : "";
+  return `${prefix}${separator}${linkText}`;
+}
+
+function failedDecision(reason: SelectionReason, total: number): RenderPresentationResult {
+  return { status: "failed", decision: { component: "failed", reason, candidates: [], total, paginated: false } };
+}
+
+function validateTemplateParameter(text: string, label: string): void {
+  if (typeof text !== "string" || text.trim() === "" || /[\n\r\t]/.test(text) || / {4,}/.test(text) || text.length > 1024) {
+    throw new PresentationValidationError("invalid_template", `${label} must be a non-empty string without newlines/tabs/4+ spaces and at most 1024 characters.`);
+  }
 }
 
 /** Full text body, preserving header, footer, descriptions and any trusted link. */
@@ -129,12 +153,11 @@ function composedTextBody(interaction: Interaction): string {
   return parts.join("\n\n");
 }
 
-/** Short summary body: header, body, trusted link, and footer — never the full choice list. */
-function summaryTextBody(interaction: Interaction): string {
+/** Short summary body (header, body, footer) without the link; the link is appended whole. */
+function summaryBodyWithoutLink(interaction: Interaction): string {
   const parts: string[] = [];
   if (interaction.headerText !== undefined && interaction.headerText !== "") parts.push(interaction.headerText);
   parts.push(interaction.body);
-  if (interaction.trustedLink !== undefined) parts.push(`${interaction.trustedLink.buttonText}: ${interaction.trustedLink.url}`);
   if (interaction.footer !== undefined && interaction.footer !== "") parts.push(interaction.footer);
   return parts.join("\n\n");
 }
@@ -224,9 +247,13 @@ export function renderPresentation(
   let deliveryFailureFallback: WhatsAppOutboundMessagePayload | undefined;
 
   if (decision.component === "buttons") {
+    const body = interaction.trustedLink !== undefined
+      ? appendWholeLink(interaction.body, interaction.trustedLink, L.body)
+      : truncate(interaction.body, L.body);
+    if (body === undefined) return failedDecision("link_does_not_fit", interaction.choices.length);
     interactive = {
       type: "button",
-      body: truncate(withLink(interaction.body, interaction.trustedLink), L.body),
+      body,
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttons: decision.candidates.map((choiceIndex) => {
@@ -251,9 +278,13 @@ export function renderPresentation(
       controls.push({ kind: "see_more", controlId, nextOffset });
       rows.push({ id: controlId, title: truncate(options.seeMoreLabel ?? SEE_MORE_LABEL, L.listRowTitle) });
     }
+    const listBody = interaction.trustedLink !== undefined
+      ? appendWholeLink(interaction.body, interaction.trustedLink, L.listBody)
+      : truncate(interaction.body, L.listBody);
+    if (listBody === undefined) return failedDecision("link_does_not_fit", interaction.choices.length);
     interactive = {
       type: "list",
-      body: truncate(withLink(interaction.body, interaction.trustedLink), L.listBody),
+      body: listBody,
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttonText: truncate(defaultListButtonText(options.listButtonText), L.listButton),
@@ -275,9 +306,13 @@ export function renderPresentation(
     if (options.flowFailureText === undefined || options.flowFailureText.trim() === "") {
       throw new PresentationValidationError("missing_flow_failure_text", "A Flow component requires flowFailureText to tell the customer how to continue on failure.");
     }
+    const flowBody = interaction.trustedLink !== undefined
+      ? appendWholeLink(interaction.body, interaction.trustedLink, L.body)
+      : truncate(interaction.body, L.body);
+    if (flowBody === undefined) return failedDecision("link_does_not_fit", interaction.choices.length);
     interactive = {
       type: "flow",
-      body: truncate(withLink(interaction.body, interaction.trustedLink), L.body),
+      body: flowBody,
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttonText: truncate(flow.buttonText, L.flowCta),
@@ -304,7 +339,9 @@ export function renderPresentation(
 
   // A summary-with-link is exactly one message; a numbered text fallback paginates at the 4096 limit.
   if (decision.reason === "summary_with_link") {
-    return { status: "rendered", payload: textPayload(truncate(summaryTextBody(interaction), L.textBody)), continuationPayloads: [], offer, decision };
+    const body = appendWholeLink(summaryBodyWithoutLink(interaction), interaction.trustedLink!, L.textBody);
+    if (body === undefined) return failedDecision("link_does_not_fit", interaction.choices.length);
+    return { status: "rendered", payload: textPayload(body), continuationPayloads: [], offer, decision };
   }
   const pages = splitTextPages(composedTextBody(interaction), L.textBody);
   const [payload, ...continuationPayloads] = pages.map(textPayload);
@@ -323,6 +360,9 @@ function renderTemplate(
   if (template.name.trim() === "" || template.languageCode.trim() === "") {
     throw new PresentationValidationError("invalid_template", "A template requires a name and language code.");
   }
+  if (interaction.choices.length > 0 && template.quickReplies.length === 0) {
+    return failedDecision("template_has_no_quick_replies", interaction.choices.length);
+  }
 
   const choiceIndexByKey = new Map<string, number>();
   interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.key, index));
@@ -339,6 +379,7 @@ function renderTemplate(
   }
 
   const sorted = [...template.quickReplies].sort((a, b) => a.index - b.index);
+  const seenChoiceKeys = new Set<string>();
   for (const quickReply of sorted) {
     if (!Number.isInteger(quickReply.index) || quickReply.index < 0) {
       throw new PresentationValidationError("invalid_template", `Template quick reply index must be a non-negative integer: ${String(quickReply.index)}`);
@@ -347,6 +388,10 @@ function renderTemplate(
       throw new PresentationValidationError("invalid_template", `Duplicate template button index: ${quickReply.index}`);
     }
     seenIndexes.add(quickReply.index);
+    if (seenChoiceKeys.has(quickReply.choiceKey)) {
+      throw new PresentationValidationError("invalid_template", `Duplicate template quick reply choice key: ${quickReply.choiceKey}`);
+    }
+    seenChoiceKeys.add(quickReply.choiceKey);
     const choiceIndex = choiceIndexByKey.get(quickReply.choiceKey);
     if (choiceIndex === undefined) {
       throw new PresentationValidationError("unknown_choice_key", `Template quick reply references an unknown choice key: ${quickReply.choiceKey}`);
@@ -359,23 +404,20 @@ function renderTemplate(
 
   const components: Record<string, unknown>[] = [];
   if (template.headerParameters !== undefined && template.headerParameters.length > 0) {
+    template.headerParameters.forEach((text) => validateTemplateParameter(text, "Template header parameter"));
     components.push({ type: "header", parameters: template.headerParameters.map((text) => ({ type: "text", text })) });
   }
   if (template.bodyParameters.length > 0) {
+    template.bodyParameters.forEach((text) => validateTemplateParameter(text, "Template body parameter"));
     components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
   }
   components.push(...quickReplyComponents);
   if (template.urlButton !== undefined) {
-    let url: URL;
-    try {
-      url = new URL(template.urlButton.url);
-    } catch {
-      throw new PresentationValidationError("invalid_template", "Template URL button requires an absolute URL.");
+    const suffix = template.urlButton.suffix;
+    if (suffix === "" || /\s/.test(suffix) || /:\/\//.test(suffix)) {
+      throw new PresentationValidationError("invalid_template", "Template URL button suffix must be non-empty, have no whitespace, and not be a full URL.");
     }
-    if (url.protocol !== "https:") {
-      throw new PresentationValidationError("invalid_template", "Template URL button must be an https URL.");
-    }
-    components.push({ type: "button", sub_type: "url", index: String(template.urlButton.index), parameters: [{ type: "text", text: template.urlButton.url }] });
+    components.push({ type: "button", sub_type: "url", index: String(template.urlButton.index), parameters: [{ type: "text", text: suffix }] });
   }
 
   const payload: WhatsAppOutboundMessagePayload = {

@@ -16,7 +16,9 @@ export type SelectionReason =
   | "summary_with_link"
   | "template"
   | "blocked"
-  | "no_way_forward";
+  | "no_way_forward"
+  | "link_does_not_fit"
+  | "template_has_no_quick_replies";
 
 export type FallbackReason =
   | "overlong_label"
