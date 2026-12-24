@@ -73,6 +73,7 @@ import { createRuntimeWorkerHandlers, parseVerifiedPaymentCallback, receiveLogis
 import { consumeRateLimit, rateLimitClientAddress, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import { neoProviderLifecycleFixtureReceiptResponse } from "./neo-provider-lifecycle-fixture";
 import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
 import { managedOutboxClaimFilter } from "../neo-core/provider-registry";
 import { createManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
@@ -1064,6 +1065,18 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/internal/provider-lifecycle-fixture/reminder/receipt" && managedReminderRuntime) {
+        try {
+          const rawBody = await readBodyBuffer(request);
+          const webResponse = await neoProviderLifecycleFixtureReceiptResponse(db, managedReminderRuntime, rawBody,
+            headerValue(request.headers["x-signature"]), headerValue(request.headers["x-timestamp"]));
+          send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
+        } catch (error) {
+          send(400, "application/json", JSON.stringify({ ok: false, error: "Malformed signed fixture receipt." }));
+        }
+        return;
+      }
+
       const contentType = headerValue(request.headers["content-type"]);
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
@@ -1075,6 +1088,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         contentType,
         providerRegistryRules,
         lifecycleFixture,
+        managedReminderRuntime,
         programmeSandboxPayments,
         linkNeoSubmission: neoRequest?.linkSubmission,
         selectInsightHighlights,
