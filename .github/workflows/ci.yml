@@ -140,3 +140,8 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Run browser regression
         run: npm run test:e2e:whatsapp-lab
+
+      - name: Run deterministic application form fixture
+        env:
+          NEO_BROWSER_FIXTURE_EVIDENCE: ${{ runner.temp }}
+        run: node --test --import tsx test/neo-core-application-forms.test.ts
