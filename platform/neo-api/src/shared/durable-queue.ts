@@ -246,6 +246,14 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
+/**
+ * Reviewed registry-managed commands, identified by domain, type and contract version even when a pin is missing.
+ * A claim without an explicit filter refuses them: only a composition that reads the persisted stop may claim them.
+ */
+export const MANAGED_REGISTRY_COMMANDS = [
+  { domain: "neo-workspace", commandType: "neo_provider_capability", contractVersion: "neo-fixture-reminder-create-v1" },
+] as const;
+
 export type ManagedOutboxClaimFilter = {
   /** Reads the environment permit under a shared lock in the claim transaction; false excludes managed rows. */
   permitted: (transaction: AppDatabase) => Promise<boolean>;
@@ -310,7 +318,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
-    const managedPermitted = options.managedOutbox ? await options.managedOutbox.permitted(transaction) : true;
+    const managed = options.managedOutbox ?? { match: MANAGED_REGISTRY_COMMANDS, permitted: async () => false };
+    const managedPermitted = await managed.permitted(transaction);
     if (transaction.dialect === "postgres") {
       const claimed = await transaction.queryOne<OutboxRow>(
         `WITH candidate AS (
@@ -360,10 +369,10 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
          RETURNING command.*, candidate.lease_exhausted`,
         [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES,
-          managedPermitted || !options.managedOutbox || options.managedOutbox.match.length === 0,
-          JSON.stringify(options.managedOutbox?.match.map(({ domain, commandType, contractVersion }) => ({
+          managedPermitted || managed.match.length === 0,
+          JSON.stringify(managed.match.map(({ domain, commandType, contractVersion }) => ({
             domain, command_type: commandType, command_contract_version: contractVersion,
-          })) ?? [])],
+          })))],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -373,9 +382,9 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       }
       return command;
     }
-    const managedBlocked = options.managedOutbox !== undefined && options.managedOutbox.match.length > 0 && !managedPermitted;
+    const managedBlocked = managed.match.length > 0 && !managedPermitted;
     const managedClauses = managedBlocked
-      ? options.managedOutbox!.match.map((_, index) => {
+      ? managed.match.map((_, index) => {
           const base = 4 + index * 3;
           return `(command.domain = $${base} AND command.command_type = $${base + 1} AND command.command_contract_version = $${base + 2})`;
         }).join(" OR ")
@@ -398,7 +407,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
       [now, now, options.includeScheduledActions === true,
-        ...(managedBlocked ? options.managedOutbox!.match.flatMap(({ domain, commandType, contractVersion }) => [domain, commandType, contractVersion]) : [])],
+        ...(managedBlocked ? managed.match.flatMap(({ domain, commandType, contractVersion }) => [domain, commandType, contractVersion]) : [])],
     );
     if (!row) return undefined;
     const scheduled = row.command_type === NEO_SCHEDULED_COMMAND;

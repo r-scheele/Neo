@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 
-import { drainManagedProviderCommands } from "../src/neo-core/provider-registry";
+import { drainManagedProviderCommands, managedOutboxClaimFilter } from "../src/neo-core/provider-registry";
 import { claimNextOutboxCommand, markDurableOutboxDispatchStarted } from "../src/shared/durable-queue";
 import { createScenario, type Scenario } from "./support/provider-lifecycle-scenario";
 
@@ -14,11 +14,16 @@ after(async () => { await scenario?.close(); });
 const drain = (enabled = true) =>
   drainManagedProviderCommands(scenario.db, "test", { isolatedDatabase: scenario.db, enabled }, scenario.clock);
 
+/** The claim a current worker makes: admission is read from the persisted stop. */
+const currentClaim = (worker: string) => claimNextOutboxCommand(scenario.db, worker, {
+  now: scenario.clock(), managedOutbox: managedOutboxClaimFilter(scenario.db, "test", { isolatedDatabase: scenario.db, enabled: true }),
+});
+
 /** A worker that took a lease and, optionally, committed the marker before it paused or died. */
 async function held(options: { mark: boolean }) {
   await scenario.settleLeftovers();
   const { commandId } = await scenario.queue();
-  const claimed = await claimNextOutboxCommand(scenario.db, "paused-worker", { now: scenario.clock() });
+  const claimed = await currentClaim("paused-worker");
   assert.equal(claimed?.id, commandId);
   if (options.mark) {
     assert.equal(await markDurableOutboxDispatchStarted(scenario.db, claimed!, scenario.clock(), scenario.at(scenario.offset + 30_000),
@@ -45,7 +50,7 @@ test("stop cancels queued and unsent claims, holds marked work to its deadline, 
   // Keep the earlier cases claimable so the queue holds one of each shape at once.
   await scenario.db.execute("UPDATE outbox_commands SET status = 'dead_letter', lease_owner = NULL WHERE status = 'pending'");
   const unsent = (await scenario.queue()).commandId;
-  const claimed = await claimNextOutboxCommand(scenario.db, "paused-worker-2", { now: scenario.clock() });
+  const claimed = await currentClaim("paused-worker-2");
   assert.equal(claimed?.id, unsent);
   const queued = (await scenario.queue()).commandId;
   const startsBefore = await scenario.attempts();

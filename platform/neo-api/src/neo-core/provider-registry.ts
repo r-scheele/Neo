@@ -13,7 +13,7 @@ import {
   providerLifecycleFixtureFor, providerRegistryRules, type FixtureProviderOperation, type ProviderLifecycleFixture,
 } from "./provider-registry-rules";
 import { fixtureCertificationScope, readFixtureProviderCertification } from "../shared/provider-certification";
-import { NEO_PROVIDER_CAPABILITY, type ManagedOutboxClaimFilter, drainManagedOutbox } from "../shared/durable-queue";
+import { type ManagedOutboxClaimFilter, drainManagedOutbox, MANAGED_REGISTRY_COMMANDS } from "../shared/durable-queue";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "./tenant-isolation";
 
 export const PROVIDER_MANIFEST_SOURCES = ["direct", "import", "ai"] as const;
@@ -652,21 +652,13 @@ export function createProviderSelectionResolver(db: AppDatabase, environment: Ap
   };
 }
 
-export const PROVIDER_LIFECYCLE_MANAGED_COMMANDS = [
-  {
-    domain: "neo-workspace",
-    commandType: NEO_PROVIDER_CAPABILITY,
-    contractVersion: PROVIDER_LIFECYCLE_FIXTURE.operations.reminder_create.policy.version,
-  },
-] as const;
-
 /** Environment-permit claim filter for the reviewed fixture's managed reminder. */
 export function managedOutboxClaimFilter(
   db: AppDatabase, environment: AppEnv, fixture?: ProviderLifecycleFixture,
 ): ManagedOutboxClaimFilter {
   const trusted = providerLifecycleFixtureFor(db, environment, fixture);
   return {
-    match: PROVIDER_LIFECYCLE_MANAGED_COMMANDS,
+    match: MANAGED_REGISTRY_COMMANDS,
     permitted: async (transaction) => {
       if (!trusted || trusted.enabled !== true) return false;
       return (await readLifecycleEnvironment(transaction, environment, "SHARE")).admission_stopped === false;
@@ -680,7 +672,7 @@ export async function drainManagedProviderCommands(
 ) {
   const trusted = providerLifecycleFixtureFor(db, environment, fixture);
   return await drainManagedOutbox(db, {
-    match: PROVIDER_LIFECYCLE_MANAGED_COMMANDS,
+    match: MANAGED_REGISTRY_COMMANDS,
     now: clock(),
     mode: async (transaction) => {
       if (!trusted) return { drain: false, cancelUnsent: false };
@@ -708,7 +700,9 @@ export type ManagedStartCheck =
 export async function checkManagedStartAuthority(
   transaction: AppDatabase, environment: AppEnv,
   input: {
-    processEnabled: boolean; authority: ManagedStartAuthority; now: string;
+    processEnabled: boolean; authority: ManagedStartAuthority;
+    /** A function is sampled after every lock is held, so a lock wait cannot keep expired health or evidence alive. */
+    now: string | (() => string);
     continuation?: boolean; lockAuthority: (transaction: AppDatabase) => Promise<boolean>;
   },
 ): Promise<ManagedStartCheck> {
@@ -730,7 +724,8 @@ export async function checkManagedStartAuthority(
   if (target.revocation_fence !== input.authority.fence) return { permitted: false, denial: "fence_changed" };
   const revision = await readLifecycleRevision(transaction, input.authority.targetId, target.selected_revision_id);
   const operations = await lifecycleOperations(transaction, {
-    environment, target, revision, processEnabled: true, admissionStopped: false, now: input.now,
+    environment, target, revision, processEnabled: true, admissionStopped: false,
+    now: typeof input.now === "function" ? input.now() : input.now,
   });
   if (!operations.find((entry) => entry.operation === input.authority.operation)?.eligible) {
     return { permitted: false, denial: "operation_not_eligible" };
@@ -763,6 +758,7 @@ export async function runManagedStartGuard<T>(
   if (!(budget > 0)) return { started: false, denial: "deadline_exceeded" };
   const attemptId = randomUUID();
   const began = performance.now();
+  const current = input.clock ?? (() => new Date(Date.parse(input.now) + (performance.now() - began)).toISOString());
   const remaining = () => Math.floor(Math.min(budget - (performance.now() - began),
     input.clock ? Date.parse(input.deadline) - Date.parse(input.clock()) : budget));
   try {
@@ -773,7 +769,7 @@ export async function runManagedStartGuard<T>(
         await tx.execute("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)", [String(left)]);
       }
       const check = await checkManagedStartAuthority(tx, environment, {
-        processEnabled: input.processEnabled, authority: input.authority, now: input.now,
+        processEnabled: input.processEnabled, authority: input.authority, now: current,
         continuation: input.continuation, lockAuthority: input.lockAuthority,
       });
       if (!check.permitted) throw new ManagedStartDenied(check.denial);

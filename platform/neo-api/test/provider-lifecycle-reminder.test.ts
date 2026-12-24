@@ -4,7 +4,7 @@ import { after, before, test } from "node:test";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { createUser } from "../src/commerce/commerce";
 import type { ProviderManifest } from "../src/neo-core/provider-manifest";
-import { createProviderLifecycle, createProviderRegistry } from "../src/neo-core/provider-registry";
+import { createProviderLifecycle, createProviderRegistry, managedOutboxClaimFilter } from "../src/neo-core/provider-registry";
 import { fixtureProviderRegistryRules, PROVIDER_LIFECYCLE_FIXTURE } from "../src/neo-core/provider-registry-rules";
 import { createManagedReminderRuntime } from "../src/neo-core/provider-lifecycle-reminder";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
@@ -108,7 +108,10 @@ test("managed reminder runtime reviews, enqueues a pinned command and dispatches
   const result = await runDurableWorkerOnce(db, {
     inbox: () => undefined,
     outbox: (command) => runtime.dispatchReminder(command),
-  }, { now: iso(0), clock: () => iso(0) });
+  }, {
+    now: iso(0), clock: () => iso(0),
+    managedOutbox: managedOutboxClaimFilter(db, "test", { isolatedDatabase: db, enabled: true }),
+  });
   assert.equal(result.outbox?.status, "completed");
   assert.ok(result.outbox?.providerReference, "the completed reminder must record a provider reference");
   assert.equal(await countFixtureAttempts(db), baseAttempts + 1);

@@ -64,7 +64,7 @@ function composeReminderBinding(
       const check = await checkManagedStartAuthority(transaction, deps.environment, {
         processEnabled: providerLifecycleFixtureFor(db, deps.environment, deps.fixture)?.enabled === true,
         authority: { targetId: intent.targetId, revisionId: pin.revisionId, operation: "reminder_create", fence: pin.revocationFence },
-        now: clock(), continuation: stage === "mark",
+        now: clock, continuation: stage === "mark",
         lockAuthority: async (tx) => await fixtureExecutionGeneration(tx, {
           environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
         }) === intent.connectionGeneration,
@@ -197,6 +197,8 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     const now = clock();
     const guard = await runManagedStartGuard(db, deps.environment, {
       processEnabled: processEnabled(), authority, now, deadline, clock,
+      // Dispatch is always an already-approved command; the guard permits it only under an explicit suspension allowance.
+      continuation: true,
       lockAuthority: async (transaction) => await fixtureExecutionGeneration(transaction, {
         environment: deps.environment, workspaceId: intent.tenantId, actorUserId: intent.actorId, lock: true,
       }) === intent.connectionGeneration,
