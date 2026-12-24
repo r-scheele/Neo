@@ -36,8 +36,11 @@ export async function recordModelCost(db: AppDatabase, input: {
     return;
   }
   const { inputTokens, cachedInputTokens, outputTokens } = input.usage;
+  const priceOperation = input.provider === "openai"
+    ? (input.model === "gpt-5.6-luna" && inputTokens > 272_000 ? "usage-long-context" : "usage")
+    : input.provider === "deepseek" ? "usage" : undefined;
   for (const [category, tokens] of [["input", inputTokens - cachedInputTokens], ["cached_input", cachedInputTokens], ["output", outputTokens]] as const) {
-    await recordCost(db, { ...common, category, unit: "token", quantity: String(tokens), volumeAccount: "neo-model",
+    await recordCost(db, { ...common, category, priceOperation, unit: "token", quantity: String(tokens), volumeAccount: "neo-model",
       evidence: tokens === 0 ? "non_billable" : "actual" });
   }
 }
@@ -46,12 +49,30 @@ export type WhatsAppCostInput = Omit<CostInput, "capability" | "product" | "oper
   category: "service" | "utility" | "marketing" | "authentication";
   billing: "billable" | "free" | "unknown";
   volumeAccount: string;
+  internationalAuthentication?: boolean;
+  accountTimeZone?: string;
 };
 
 export function recordWhatsAppCost(db: AppDatabase, input: WhatsAppCostInput) {
+  const volumeMonth = input.category === "service" && input.accountTimeZone
+    ? whatsAppServiceMonth(input.occurredAt, input.accountTimeZone) : input.volumeMonth;
+  if (input.category === "service" && input.billing === "billable" && !volumeMonth) {
+    throw new Error("A billed service message needs the Meta account billing month.");
+  }
   return recordCost(db, {
-    ...input, capability: "notifications", product: "whatsapp", operation: "send", unit: "message",
+    ...input, volumeMonth, capability: "notifications", product: "whatsapp",
+    operation: input.category === "authentication" && input.internationalAuthentication ? "send-international" : "send", unit: "message",
     quantity: input.billing === "unknown" ? null : "1",
     evidence: input.billing === "free" ? "non_billable" : input.billing === "billable" ? "actual" : "pending",
   });
+}
+
+function whatsAppServiceMonth(at: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", hourCycle: "h23" }).formatToParts(at);
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)!.value;
+  const first = `${get("year")}-${get("month")}-01`;
+  return get("day") === "01" && Number(get("hour")) < 12
+    ? `${new Date(Date.parse(first) - 1).toISOString().slice(0, 7)}-01`
+    : first;
 }

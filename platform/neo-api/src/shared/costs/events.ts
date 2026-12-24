@@ -32,6 +32,8 @@ export type CostInput = CostAttempt & RateKey & {
   reconciliationRef?: string;
   // An internal, non-secret billing-account label. Customers must not supply it.
   volumeAccount?: string;
+  volumeMonth?: string;
+  priceOperation?: string;
 };
 
 export type CostEvent = {
@@ -104,7 +106,8 @@ async function fx(db: AppDatabase, currency: string | null, date: Date) {
 export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = false) {
   validateReferences(input.sourceOperationId, input.attemptId, input.category, input.capability, input.provider, input.product,
     input.model, input.operation, input.market, input.unit, input.activityId, input.conversationId, input.correlationId,
-    input.receiptRef, input.reconciliationRef, input.volumeAccount);
+    input.receiptRef, input.reconciliationRef, input.volumeAccount, input.priceOperation);
+  if (input.volumeMonth && !/^\d{4}-(0[1-9]|1[0-2])-01$/.test(input.volumeMonth)) throw new Error("Invalid volume month.");
   if (input.quantity !== null) validateCostDecimal(input.quantity);
   if (input.observed) validateCostDecimal(input.observed.amountMinor);
   if (!input.workspaceId && !input.participantId && input.disposition !== "overhead") throw new Error("A direct cost requires an owner.");
@@ -119,7 +122,7 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       : undefined;
     if (existing && (!revision || revision.amount_minor !== null)) return existing;
 
-    const rate = await findCostRate(tx, input, input.occurredAt);
+    const rate = await findCostRate(tx, { ...input, operation: input.priceOperation ?? input.operation }, input.occurredAt);
     const quantity = input.quantity;
     let amount = input.observed?.amountMinor ?? null;
     let free = null;
@@ -129,7 +132,7 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       let preceding = "0";
       if (rate.metered_by_volume) {
         if (!input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
-        preceding = await consumeCostVolume(tx, input, quantity);
+        preceding = await consumeCostVolume(tx, input, quantity, rate.volume_group);
       }
       const priced = await priceCostQuantity(tx, rate, quantity, preceding);
       amount ??= priced.amount;
@@ -166,13 +169,13 @@ async function findReceipt(db: AppDatabase, input: CostInput) {
     input.receiptRef ?? null, input.reconciliationRef ?? null]);
 }
 
-async function consumeCostVolume(db: AppDatabase, input: CostInput, quantity: string) {
-  const bucket = JSON.stringify([input.provider, input.volumeAccount, input.product, input.model ?? "",
-    input.operation, input.market, input.category, input.unit]);
+async function consumeCostVolume(db: AppDatabase, input: CostInput, quantity: string, group: string | null) {
+  const bucket = JSON.stringify([input.provider, input.volumeAccount, group ?? [input.product, input.model ?? "",
+    input.priceOperation ?? input.operation, input.market, input.category, input.unit]]);
   return (await db.queryOne<{ preceding: string }>(`INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity)
     VALUES ($1,$2,$3,$4) ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity+EXCLUDED.quantity
     RETURNING quantity-$4::numeric AS preceding`,
-  [input.environment, bucket, `${input.occurredAt.toISOString().slice(0, 7)}-01`, quantity]))!.preceding;
+  [input.environment, bucket, input.volumeMonth ?? `${input.occurredAt.toISOString().slice(0, 7)}-01`, quantity]))!.preceding;
 }
 
 export function adjustCost(db: AppDatabase, input: CostScope & {

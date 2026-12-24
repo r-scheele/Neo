@@ -91,7 +91,7 @@ export type NeoCoreTableClassification = {
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
     table: "neo_cost_rates", category: "audit", privacySensitiveFields: [],
-    nonSensitiveFields: [...cols("id provider product model operation market category unit currency effective_at expires_at tiers monthly_free_units markup_bps source_url verified_on confidence")],
+    nonSensitiveFields: [...cols("id provider product model operation market category unit currency effective_at expires_at tiers source_record volume_group monthly_free_units markup_bps source_url verified_on confidence")],
     retention: { kind: "while_active", note: "Preserve historical operating cost pricing evidence." },
     deletion: { method: "operator_managed", note: "Immutable reference data without participant links." },
     legalHold: "not_applicable",

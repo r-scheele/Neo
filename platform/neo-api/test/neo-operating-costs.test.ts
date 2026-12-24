@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { readFile } from "node:fs/promises";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { allocateCost } from "../src/shared/costs/allocation";
@@ -8,6 +9,7 @@ import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/meterin
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { findCostFx, findCostRate, priceCostQuantity } from "../src/shared/costs/pricing";
+import { loadProviderPricing } from "../src/shared/costs/pricing-import";
 
 const schema = `neo_test_0517_${crypto.randomUUID().replaceAll("-", "")}`;
 const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
@@ -95,9 +97,9 @@ async function workspace(phoneNumber: string) {
 test("concurrent WhatsApp workspaces share allowance without retrying a counted receipt", async () => {
   const [a, b] = [await workspace("+2348030517002"), await workspace("+2348030517003")];
   await addRate("whatsapp-utility", { provider: "meta", product: "whatsapp", model: "", operation: "send",
-    market: "NG", category: "utility", unit: "message" }, date,
+    market: "ZZ", category: "utility", unit: "message" }, date,
   { free: "1", currency: "NGN", tiers: [{ from: "0", minorPerUnit: "25" }] });
-  const input = { provider: "meta", market: "NG", occurredAt: date, sourceOperationId: "notify", attemptId: "one",
+  const input = { provider: "meta", market: "ZZ", occurredAt: date, sourceOperationId: "notify", attemptId: "one",
     billing: "billable" as const, category: "utility" as const, outcome: "success" as const, volumeAccount: "meta-fixture" };
   const [first, second] = await Promise.all([
     recordWhatsAppCost(db, { ...input, ...a, receiptRef: "notification-a" }),
@@ -169,4 +171,32 @@ test("budget holds serialize concurrent last-capacity attempts, survive a new pe
   assert.equal(await reconcileOperatingReservation(db, { ...base, attemptId: winner }), false);
   assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "oct-overrun", estimateNgnMinor: "1" })).kind, "paused");
   assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "next-month", occurredAt: next })).kind, "reserved");
+});
+
+test("all 40 supplied prices import unchanged and unknown prices can never become free", async () => {
+  const records = JSON.parse(await readFile(new URL("../../../docs/neo-core/0517-provider-pricing.json", import.meta.url), "utf8"));
+  assert.equal(records.length, 40);
+  assert.equal(await loadProviderPricing(db, records), 40);
+  await loadProviderPricing(db, records);
+  const imported = await db.query<{ source_record: unknown }>("SELECT DISTINCT source_record FROM neo_cost_rates WHERE source_record IS NOT NULL");
+  for (const record of records) assert.ok(imported.some((entry) => {
+    try { assert.deepEqual(entry.source_record, record); return true; } catch { return false; }
+  }));
+  assert.equal(imported.length, 40);
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_rates WHERE (confidence='unverified' OR source_record->>'unitPrice' IS NULL) AND source_record IS NOT NULL AND tiers IS NOT NULL"), undefined);
+  const model = { ...key, provider: "openai", model: "gpt-5.6-luna", operation: "usage" };
+  const verified = new Date("2026-12-24T12:00:00Z");
+  const cached = await findCostRate(db, model, verified);
+  assert.ok(cached);
+  assert.equal((await priceCostQuantity(db, cached, "1000000")).amount, "2.000000000000000000");
+  const long = await findCostRate(db, { ...model, operation: "usage-long-context" }, verified);
+  assert.equal((await priceCostQuantity(db, long!, "1000000")).amount, "4.000000000000000000");
+  assert.equal(await findCostRate(db, { ...model, model: "not-in-list" }, verified), undefined);
+  assert.equal(await findCostRate(db, { ...model, provider: "deepseek", model: "deepseek-chat", category: "model_usage" }, verified), undefined);
+  assert.equal(await findCostRate(db, model, new Date("2026-12-23T23:59:59Z")), undefined);
+  const wa = { provider: "meta", product: "whatsapp", operation: "send", unit: "message", market: "NG" };
+  const utility = await findCostRate(db, { ...wa, category: "utility" }, verified);
+  assert.deepEqual(await priceCostQuantity(db, utility!, "2", "99999"), { amount: "1.310000000000000000", free: "0.000000000000000000" });
+  const service = await findCostRate(db, { ...wa, category: "service" }, verified);
+  assert.equal((await priceCostQuantity(db, service!, "2", "999")).amount, "0.670000000000000000");
 });

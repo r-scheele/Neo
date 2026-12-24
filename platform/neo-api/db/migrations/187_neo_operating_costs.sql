@@ -42,12 +42,15 @@ CREATE TABLE neo_cost_rates (
   currency TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   effective_at TIMESTAMPTZ NOT NULL,
   expires_at TIMESTAMPTZ CHECK (expires_at > effective_at),
-  tiers JSONB NOT NULL CHECK (neo_cost_valid_tiers(tiers)),
+  tiers JSONB CHECK (neo_cost_valid_tiers(tiers)),
+  source_record JSONB,
+  volume_group TEXT,
   monthly_free_units NUMERIC(36,18) NOT NULL DEFAULT 0 CHECK (monthly_free_units >= 0 AND monthly_free_units <> 'NaN'),
   markup_bps INTEGER NOT NULL DEFAULT 0 CHECK (markup_bps BETWEEN 0 AND 100000),
   source_url TEXT NOT NULL CHECK (source_url ~ '^https://[^[:space:]]+$'),
   verified_on DATE NOT NULL,
-  confidence TEXT NOT NULL CHECK (confidence IN ('verified', 'estimated')),
+  confidence TEXT NOT NULL CHECK (confidence IN ('verified', 'estimated', 'unverified')),
+  CHECK (confidence <> 'unverified' OR tiers IS NULL),
   UNIQUE (provider, product, model, operation, market, category, unit, effective_at)
 );
 
