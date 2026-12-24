@@ -28,6 +28,8 @@ export type WhatsAppInboundWebhookEvent = {
   channelRoute?: ChannelRoute;
   /** Id of the message this message quotes (`message.context.id`), when present. */
   quotedMessageId?: string;
+  /** Visible label of a tapped template quick reply (`button.text`) or interactive reply title. */
+  buttonText?: string;
 };
 
 export type WhatsAppInteractiveMessage =

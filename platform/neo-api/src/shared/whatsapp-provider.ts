@@ -63,6 +63,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
       providerSequence: event.providerSequence,
       channelAddress: whatsappChannelAddress(event.channelAddress),
       quotedMessageId: event.quotedMessageId,
+      buttonText: event.buttonText,
       rawPayload: event.rawPayload ?? event,
     };
   },
@@ -450,6 +451,7 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     providerSequence: stringValue(message.timestamp),
     channelAddress: context?.channelAddress,
     quotedMessageId: optional(stringValue(recordValue(message.context)?.id)),
+    buttonText: optional(metaButtonText(message)),
   };
 }
 
@@ -622,6 +624,22 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
 
   if (messageType === "order") {
     return "catalog order";
+  }
+
+  return undefined;
+}
+
+/** The visible label of a tapped template quick reply or interactive reply title. */
+function metaButtonText(message: Record<string, unknown>): string | undefined {
+  const messageType = stringValue(message.type);
+
+  if (messageType === "button") {
+    return stringValue(recordValue(message.button)?.text);
+  }
+
+  if (messageType === "interactive") {
+    const interactive = recordValue(message.interactive);
+    return stringValue(recordValue(interactive?.button_reply)?.title) ?? stringValue(recordValue(interactive?.list_reply)?.title);
   }
 
   return undefined;

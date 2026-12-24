@@ -21,6 +21,7 @@ test("button quick-reply webhooks are accepted with payload as body and quoted i
   const event = provider.parseInboundWebhook(rawBody);
   assert.equal(event.messageType, "button");
   assert.equal(event.body, "offer-1.0.abcdef123456");
+  assert.equal(event.buttonText, "Confirm appointment");
   assert.equal(event.quotedMessageId, "wamid.quoted-1");
   assert.equal(provider.verifyWebhookSignature(rawBody, metaSignature("s", rawBody)), true);
 });
