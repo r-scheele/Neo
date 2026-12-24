@@ -90,6 +90,20 @@ export type NeoCoreTableClassification = {
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_cost_rates", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id provider product model operation market category unit currency effective_at expires_at tiers monthly_free_units markup_bps source_url verified_on confidence")],
+    retention: { kind: "while_active", note: "Preserve historical operating cost pricing evidence." },
+    deletion: { method: "operator_managed", note: "Immutable reference data without participant links." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_fx_rates", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id currency effective_on expires_on ngn_minor_per_minor source_url verified_on confidence")],
+    retention: { kind: "while_active", note: "Preserve historical operating cost pricing evidence." },
+    deletion: { method: "operator_managed", note: "Immutable reference data without participant links." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_tasks", category: "workspace_metadata",
     privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
     nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],
