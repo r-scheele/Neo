@@ -206,6 +206,8 @@ type BuyerOrderContinuation = {
 
 type WebRequestContext = {
   resolveProviderCapability?: import("../neo-core/provider-manifest").ProviderManifestRules["resolveCapability"];
+  providerRegistryRules?: import("../neo-core/provider-manifest").ProviderManifestRules;
+  lifecycleFixture?: import("../neo-core/provider-registry-rules").ProviderLifecycleFixture;
   acceptLanguage?: string;
   hostname?: string;
   authorization?: string;
@@ -544,6 +546,7 @@ export async function webResponseForRequest(
     return neoProviderRegistryResponse(db, env, {
       method, parts: parts.slice(2), search: url.searchParams, rawBody: textBody,
       resolveCapability: request?.resolveProviderCapability,
+      rules: request?.providerRegistryRules, lifecycleFixture: request?.lifecycleFixture,
       contentType: request?.contentType, cookie: request?.cookie,
       csrfToken: (id) => csrfTokenForSession(id, env.AUTH_SESSION_SECRET),
       validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),

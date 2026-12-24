@@ -113,9 +113,16 @@ export function providerCapabilityCommandReference(command: CapabilityCommand): 
       || !Number.isSafeInteger(payload.connectionGeneration) || payload.connectionGeneration < 1) {
     throw new CapabilityValidationError("unsupported");
   }
+  const registryRevisionId = command.registryRevisionId;
+  const registryOperationKey = command.registryOperationKey;
+  if ((registryRevisionId === undefined) !== (registryOperationKey === undefined)) {
+    throw new CapabilityValidationError("unsupported");
+  }
   return {
     id: payload.capabilityId as CapabilityReference["id"], version: command.commandContractVersion,
     targetId: command.provider, adapterVersion: payload.adapterVersion, connectionGeneration: payload.connectionGeneration,
+    ...(registryRevisionId !== undefined && registryOperationKey !== undefined
+      ? { registryRevisionId, registryOperationKey } : {}),
   };
 }
 

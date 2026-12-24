@@ -465,7 +465,7 @@ test("participant erasure labels other than redaction stay exactly as reviewed",
       homes_workplaces: "label location_source",
       inbox_events: "conversation_key error_message payload_json result_json trace_id",
       outbox_aggregate_sequences: "aggregate_id",
-      outbox_commands: "aggregate_id canonical_payload_json error_message provider_reference response_json trace_id",
+      outbox_commands: "aggregate_id canonical_payload_json error_message provider_reference registry_operation_key registry_revision_id response_json trace_id",
       platform_pending_confirmations: "actor_id canonical_payload_json confirmation_event_id displayed_summary idempotency_key result_json session_id",
     });
 });

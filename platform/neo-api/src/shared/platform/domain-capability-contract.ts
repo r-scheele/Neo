@@ -32,6 +32,8 @@ export type CapabilityBindingKey = CapabilityReference & {
   targetId: string;
   adapterVersion: VersionedContractId;
   connectionGeneration: number;
+  registryRevisionId?: string;
+  registryOperationKey?: string;
 };
 
 export type ProviderCapabilityContract<TInput, TOutput> = Readonly<CapabilityReference & {
@@ -215,8 +217,8 @@ export function createProviderCapabilityDirectory<T extends CapabilityReference>
 }
 
 export function createProviderCapabilityBindingDirectory<T extends CapabilityBindingKey>(bindings: readonly T[]) {
-  const keyOf = ({ id, version, targetId, adapterVersion, connectionGeneration }: CapabilityBindingKey) =>
-    JSON.stringify([id, version, targetId, adapterVersion, connectionGeneration]);
+  const keyOf = ({ id, version, targetId, adapterVersion, connectionGeneration, registryRevisionId, registryOperationKey }: CapabilityBindingKey) =>
+    JSON.stringify([id, version, targetId, adapterVersion, connectionGeneration, registryRevisionId ?? null, registryOperationKey ?? null]);
   const pinnedBindings = new Map<string, T>();
   for (const binding of bindings) {
     const key = keyOf(binding);

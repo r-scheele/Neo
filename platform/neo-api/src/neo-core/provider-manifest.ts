@@ -44,7 +44,7 @@ export type ProviderManifest = {
 export type ProviderManifestRules = {
   /** Return undefined for an unknown contract. Unexpected directory errors must propagate. */
   resolveCapability?: (reference: ProviderCapabilityRef) => { policyVersion: VersionedContractId } | undefined;
-  nativeSupports: (adapterId: string, operationKey: string) => boolean;
+  nativeSupports: (adapterId: string, operationKey: string, capability: ProviderCapabilityRef) => boolean;
   lookup?: ProviderDnsLookup;
 };
 
@@ -163,8 +163,8 @@ export function readProviderManifest(value: unknown, rules: ProviderManifestRule
   const operations = unique(list(root.operations, "manifest.operations", 1, 32, (item, at): ProviderOperation => {
     const operation = providerObject(item, at, ["key", "capability", "endpoint", "scopes", "policyRef", "enabled", "rename"]);
     const key = text(operation.key, `${at}.key`, FIELD);
-    if (adapter.kind === "native" && !rules.nativeSupports(adapter.id, key)) invalid(`${at}.key`, "No reviewed native adapter supports this operation.");
     const capability = readCapability(operation.capability, `${at}.capability`);
+    if (adapter.kind === "native" && !rules.nativeSupports(adapter.id, key, capability)) invalid(`${at}.key`, "No reviewed native adapter supports this operation.");
     const policy = rules.resolveCapability?.(capability)?.policyVersion;
     if (!policy) invalid(`${at}.capability.version`, "Unknown qualified capability or version.");
     if (text(operation.policyRef, `${at}.policyRef`, VERSION) !== policy) {

@@ -2,7 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
+import { apiUrl, isRemoteDeployedEnv, type AppEnv, type RuntimeEnv } from "./env";
+import type { ProviderManifest } from "../neo-core/provider-manifest";
+import {
+  fixtureManifestSupports, isFixtureProviderOperation, notifyProviderSelection, PROVIDER_LIFECYCLE_FIXTURE,
+  providerLifecycleFixtureFor, type FixtureProviderOperation, type ProviderLifecycleFixture,
+} from "../neo-core/provider-registry-rules";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
@@ -579,5 +584,135 @@ function certificationAuditSnapshot(run: ProviderCertificationRun): unknown {
     revokedAt: run.revokedAt,
     revocationReason: run.revocationReason,
     checks: run.checks.map((check) => ({ name: check.name, status: check.status, observedAt: check.observedAt })),
+  };
+}
+
+type FixtureCertificationScope = {
+  targetId: string;
+  revisionId: string;
+  digest: string;
+  fence: number;
+  operation: FixtureProviderOperation;
+  destination: string;
+};
+
+export function fixtureCertificationScope(input: {
+  targetId: string; revisionId: string; digest: string; fence: number; manifest: ProviderManifest;
+}, operation: string): FixtureCertificationScope | undefined {
+  if (!isFixtureProviderOperation(operation)) return undefined;
+  const declared = input.manifest.operations.find(({ key }) => key === operation);
+  if (!declared || !fixtureManifestSupports(input.manifest, declared)) return undefined;
+  return {
+    targetId: input.targetId, revisionId: input.revisionId, digest: input.digest, fence: input.fence, operation,
+    destination: input.manifest.endpoints.find(({ key }) => key === declared.endpoint)!.origin,
+  };
+}
+
+function fixtureCertificationBindings(scope: FixtureCertificationScope) {
+  const { policy, callbackBinding } = PROVIDER_LIFECYCLE_FIXTURE.operations[scope.operation];
+  return [scope.targetId, scope.revisionId, scope.digest, scope.fence, scope.operation,
+    policy.id, policy.version, scope.destination, PROVIDER_LIFECYCLE_FIXTURE.adapterVersion, null, callbackBinding];
+}
+
+export async function readFixtureProviderCertification(db: AppDatabase, scope: FixtureCertificationScope, now: string) {
+  const row = await db.queryOne<{ status: "passed" | "failed"; expires_at: string; revoked: boolean }>(`
+    SELECT evidence.status, evidence.expires_at, revocation.certification_id IS NOT NULL AS revoked
+    FROM neo_provider_operation_certifications evidence
+    LEFT JOIN neo_provider_operation_certification_revocations revocation ON revocation.certification_id = evidence.id
+    WHERE evidence.target_id = $1 AND evidence.revision_id = $2 AND evidence.revision_digest = $3
+      AND evidence.revocation_fence = $4 AND evidence.operation_key = $5 AND evidence.capability_id = $6
+      AND evidence.capability_version = $7 AND evidence.destination = $8 AND evidence.adapter_version = $9
+      AND evidence.credential_binding IS NOT DISTINCT FROM $10 AND evidence.callback_binding IS NOT DISTINCT FROM $11
+      AND evidence.observed_at <= $12
+    ORDER BY evidence.observed_at DESC, evidence.recorded_at DESC, evidence.id DESC LIMIT 1`,
+    [...fixtureCertificationBindings(scope), now]);
+  if (!row) return { reason: "certification_missing" } as const;
+  if (row.revoked) return { reason: "certification_revoked" } as const;
+  if (row.status !== "passed") return { reason: "certification_failed" } as const;
+  if (Date.parse(row.expires_at) <= Date.parse(now)) return { reason: "certification_expired" } as const;
+  return { reason: "certified", expiresAt: row.expires_at } as const;
+}
+
+function fixtureEvidenceWindow(observed: string, expires: string, now: Date) {
+  const observedAt = validTimestamp(observed, "Fixture observation time");
+  const expiresAt = validTimestamp(expires, "Fixture expiry time");
+  const age = Date.parse(expiresAt) - Date.parse(observedAt);
+  if (Date.parse(observedAt) > now.getTime() || age <= 0 || age > MAX_CERTIFICATION_AGE_MS) {
+    throw new Error("Invalid fixture evidence window.");
+  }
+  return { observedAt, expiresAt };
+}
+
+// Fixture evidence writers and lifecycle transitions serialize on the same environment and target rows.
+export function createFixtureProviderEvidence(db: AppDatabase, environment: AppEnv, fixture: ProviderLifecycleFixture, clock = () => new Date()) {
+  async function write<T>(targetId: string, change: (tx: AppDatabase) => Promise<T>) {
+    if (!providerLifecycleFixtureFor(db, environment, fixture)) throw new Error("Fixture evidence is unavailable.");
+    const result = await db.transaction(async (tx) => {
+      const environmentRow = await tx.queryOne(
+        "SELECT environment FROM neo_provider_lifecycle_environments WHERE environment = $1 FOR UPDATE", [environment]);
+      const target = await tx.queryOne("SELECT id FROM neo_provider_targets WHERE id = $1 AND environment = $2 FOR UPDATE", [targetId, environment]);
+      if (!environmentRow || !target) throw new Error("Fixture evidence target is unavailable.");
+      const result = await change(tx);
+      await tx.execute("UPDATE neo_provider_lifecycle_environments SET selection_generation = selection_generation + 1 WHERE environment = $1", [environment]);
+      return result;
+    }, { requireTopLevel: true });
+    await notifyProviderSelection(db, environment);
+    return result;
+  }
+
+  return {
+    async record(input: {
+      targetId: string; revisionId: string; operation: FixtureProviderOperation;
+      checks: ProviderCertificationCheck[]; observedAt: string; expiresAt: string;
+    }) {
+      return await write(input.targetId, async (tx) => {
+        const { observedAt, expiresAt } = fixtureEvidenceWindow(input.observedAt, input.expiresAt, clock());
+        const checks = normalizeChecks(input.checks, [...PROVIDER_CERTIFICATION_CHECKS]);
+        if (checks.some((check) => !["passed", "failed"].includes(check.status) || check.observedAt > observedAt)) {
+          throw new Error("Invalid fixture check observation.");
+        }
+        const stored = await tx.queryOne<{ digest: string; manifest: ProviderManifest; revocation_fence: number }>(`
+          SELECT revision.digest, revision.manifest, target.revocation_fence
+          FROM neo_provider_revisions revision JOIN neo_provider_targets target ON target.id = revision.target_id
+          WHERE revision.target_id = $1 AND revision.id = $2`, [input.targetId, input.revisionId]);
+        const scope = stored?.manifest.environment === environment && fixtureCertificationScope({
+          targetId: input.targetId, revisionId: input.revisionId, digest: stored.digest,
+          fence: stored.revocation_fence, manifest: stored.manifest,
+        }, input.operation);
+        if (!scope) throw new Error("Fixture evidence scope is unavailable.");
+        const status = checks.some((check) => check.status === "failed") ? "failed" : "passed";
+        const result = await tx.queryOne<{ id: string }>(`
+          INSERT INTO neo_provider_operation_certifications (target_id, revision_id, revision_digest, revocation_fence,
+            operation_key, capability_id, capability_version, destination, adapter_version, credential_binding,
+            callback_binding, status, checks, observed_at, expires_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id`,
+          [...fixtureCertificationBindings(scope), status,
+            JSON.stringify(checks.map(({ name, status, observedAt }) => ({ name, status, observedAt }))), observedAt, expiresAt]);
+        return result!.id;
+      });
+    },
+
+    async revoke(targetId: string, certificationId: string) {
+      return await write(targetId, async (tx) => {
+        const evidence = await tx.queryOne(
+          "SELECT id FROM neo_provider_operation_certifications WHERE target_id = $1 AND id = $2 FOR UPDATE", [targetId, certificationId]);
+        if (!evidence) throw new Error("Fixture evidence scope is unavailable.");
+        const result = await tx.execute(`
+          INSERT INTO neo_provider_operation_certification_revocations (certification_id)
+          VALUES ($1) ON CONFLICT DO NOTHING`, [certificationId]);
+        return result.changes === 1;
+      });
+    },
+
+    async health(targetId: string, input: { ready: boolean; observedAt: string; expiresAt: string }) {
+      await write(targetId, async (tx) => {
+        const { observedAt, expiresAt } = fixtureEvidenceWindow(input.observedAt, input.expiresAt, clock());
+        const result = await tx.execute(`
+          UPDATE neo_provider_targets SET health_ready = $2, health_observed_at = $3, health_expires_at = $4
+          WHERE id = $1 AND (health_observed_at IS NULL OR health_observed_at <= $3)`,
+          [targetId, input.ready, observedAt, expiresAt]);
+        if (!result.changes) throw new Error("Newer fixture health has already been observed.");
+      });
+    },
   };
 }

@@ -35,6 +35,9 @@ type OutboxRow = {
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
   lease_exhausted?: boolean;
   privacy_erased_at?: string | null;
+  registry_revision_id?: string | null;
+  registry_operation_key?: string | null;
+  registry_revocation_fence?: number | null;
 };
 
 export type InboxEvent<T = unknown, TEventType extends string = InboxEventType> = {
@@ -53,6 +56,7 @@ export type OutboxCommand<T = unknown, TCommandType extends string = OutboxComma
   traceId: string; completedAt?: string; createdAt: string; updatedAt: string;
   expiredFinalClaim?: true;
   privacyErasedAt?: string;
+  registryRevisionId?: string; registryOperationKey?: string; registryRevocationFence?: number;
 };
 
 export class TransientProviderError extends Error {
@@ -137,6 +141,7 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
 export async function enqueueOutboxCommand<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, input: {
   tenantId?: string; domain?: string; commandContractVersion?: string; commandType: TCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
   idempotencyKey: string; orderingSequence: number; priority?: number; provider: string; traceId?: string; now?: string; maxAttempts?: number; notBefore?: string;
+  registryRevisionId?: string; registryOperationKey?: string; registryRevocationFence?: number;
 }): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }> {
   return await db.transaction(async (transaction) => {
     const existing = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
@@ -159,17 +164,20 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
     if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
     // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the
     // transaction usable (callers may be inside an outer transaction), and the loser returns the stored command.
+    const hasPin = input.registryRevisionId !== undefined || input.registryOperationKey !== undefined
+      || input.registryRevocationFence !== undefined;
     const inserted = await transaction.execute(
       `INSERT INTO outbox_commands (
         id, tenant_id, domain, command_contract_version, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
         ordering_sequence, priority, provider, status, attempts, max_attempts, next_attempt_at, reconciliation_status,
-        trace_id, created_at, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, 'none', $16, $17, $18)
+        trace_id, created_at, updated_at${hasPin ? ", registry_revision_id, registry_operation_key, registry_revocation_fence" : ""}
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, 'none', $16, $17, $18${hasPin ? ", $19, $20, $21" : ""})
       ON CONFLICT (idempotency_key) DO NOTHING`,
       [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
         input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
         required(input.idempotencyKey, "Outbox idempotency key"), sequenceRow.next, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
-        notBefore, await queuedExecutionTraceId(transaction, input.tenantId ?? "neo"), now, now],
+        notBefore, await queuedExecutionTraceId(transaction, input.tenantId ?? "neo"), now, now,
+        ...(hasPin ? [input.registryRevisionId ?? null, input.registryOperationKey ?? null, input.registryRevocationFence ?? null] : [])],
     );
     if (Number(inserted.changes) !== 1) {
       const stored = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
@@ -238,13 +246,22 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
+export type ManagedOutboxClaimFilter = {
+  /** Reads the environment permit under a shared lock in the claim transaction; false excludes managed rows. */
+  permitted: (transaction: AppDatabase) => Promise<boolean>;
+  /** Reviewed domain + command type + contract version identifying managed commands even when a pin is missing. */
+  match: readonly { domain: string; commandType: string; contractVersion: string }[];
+};
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string;
+  managedOutbox?: ManagedOutboxClaimFilter;
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
+    const managedPermitted = options.managedOutbox ? await options.managedOutbox.permitted(transaction) : true;
     if (transaction.dialect === "postgres") {
       const claimed = await transaction.queryOne<OutboxRow>(
         `WITH candidate AS (
@@ -257,6 +274,14 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND command.privacy_erased_at IS NULL
            AND ($6 OR command.command_type <> 'neo_scheduled_action')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
+           AND ($10::boolean OR NOT EXISTS (
+             SELECT 1 FROM jsonb_to_recordset($11::jsonb) AS managed(
+               domain text, command_type text, command_contract_version text
+             )
+             WHERE managed.domain = command.domain
+               AND managed.command_type = command.command_type
+               AND managed.command_contract_version = command.command_contract_version
+           ))
            AND NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -285,7 +310,11 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
          RETURNING command.*, candidate.lease_exhausted`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES],
+        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES,
+          managedPermitted || !options.managedOutbox || options.managedOutbox.match.length === 0,
+          JSON.stringify(options.managedOutbox?.match.map(({ domain, commandType, contractVersion }) => ({
+            domain, command_type: commandType, command_contract_version: contractVersion,
+          })) ?? [])],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -295,12 +324,20 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       }
       return command;
     }
+    const managedBlocked = options.managedOutbox !== undefined && options.managedOutbox.match.length > 0 && !managedPermitted;
+    const managedClauses = managedBlocked
+      ? options.managedOutbox!.match.map((_, index) => {
+          const base = 4 + index * 3;
+          return `(command.domain = $${base} AND command.command_type = $${base + 1} AND command.command_contract_version = $${base + 2})`;
+        }).join(" OR ")
+      : "";
     const row = await transaction.queryOne<OutboxRow>(
       `SELECT command.* FROM outbox_commands command
        WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
           OR (command.status = 'processing' AND command.lease_expires_at <= $2))
        AND ($3 OR command.command_type <> 'neo_scheduled_action')
        AND command.command_type <> 'neo_browser_step'
+       ${managedBlocked ? `AND NOT (${managedClauses})` : ""}
        AND NOT EXISTS (
          SELECT 1 FROM outbox_commands earlier
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -311,7 +348,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
-      [now, now, options.includeScheduledActions === true],
+      [now, now, options.includeScheduledActions === true,
+        ...(managedBlocked ? options.managedOutbox!.match.flatMap(({ domain, commandType, contractVersion }) => [domain, commandType, contractVersion]) : [])],
     );
     if (!row) return undefined;
     const scheduled = row.command_type === NEO_SCHEDULED_COMMAND;
@@ -547,6 +585,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
 }, options: {
   workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void;
+  managedOutbox?: ManagedOutboxClaimFilter;
 } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
   const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
@@ -565,6 +604,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   }
   const outbox = await claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
+    managedOutbox: options.managedOutbox,
   });
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
     await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
@@ -1216,6 +1256,10 @@ function mapOutbox(row: OutboxRow): OutboxCommand {
     ...(row.privacy_erased_at && DURABLE_DISPATCH_COMMAND_TYPES.includes(row.command_type) ? { privacyErasedAt: row.privacy_erased_at } : {}),
     errorType: row.error_type ?? undefined, errorMessage: row.error_message ?? undefined, traceId: storedExecutionTraceId(row.trace_id, row.id),
     completedAt: row.completed_at ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
+    ...(row.registry_revision_id
+      ? { registryRevisionId: row.registry_revision_id, registryOperationKey: row.registry_operation_key ?? undefined,
+          registryRevocationFence: row.registry_revocation_fence ?? undefined }
+      : {}),
     ...(row.lease_exhausted ? { expiredFinalClaim: true } : {}) };
 }
 
