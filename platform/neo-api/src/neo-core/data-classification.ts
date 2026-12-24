@@ -110,7 +110,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_notification_intents", category: "workspace_metadata",
     privacySensitiveFields: fields("id participant_id workspace_id task_id deduplication_key supersede_key intent delivery_id seen_at"),
-    nonSensitiveFields: fields("route_id purpose delivery_mode expires_at created_at ordinal suppressed_reason"),
+    nonSensitiveFields: fields("route_id purpose delivery_mode expires_at digest_due_at created_at ordinal suppressed_reason"),
     retention: { kind: "while_active", note: "Keep bounded structured updates for participant history." },
     deletion: { method: "participant_erase", note: "Delete the participant’s intents." },
     legalHold: "not_applicable",
@@ -118,7 +118,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_notification_templates", category: "workspace_metadata",
     privacySensitiveFields: fields(""),
-    nonSensitiveFields: fields("provider account_id environment name language version purpose category status variables quick_replies last_verified_at"),
+    nonSensitiveFields: fields("provider account_id environment name language version purpose event_types category status variables quick_replies last_verified_at"),
     retention: { kind: "while_active", note: "Keep operator-managed template versions and verification state." },
     deletion: { method: "operator_managed", note: "Templates contain no participant data. Operators retire them." },
     legalHold: "not_applicable",
@@ -133,7 +133,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_notification_preferences", category: "workspace_metadata",
-    privacySensitiveFields: fields("participant_id opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
+    privacySensitiveFields: fields("participant_id last_receipt_order opted_out marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
     nonSensitiveFields: fields(""),
     retention: { kind: "while_active", note: "Keep while the participant uses Neo." },
     deletion: { method: "participant_erase", note: "Delete the participant’s preferences." },

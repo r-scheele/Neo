@@ -5,7 +5,7 @@ import type { ChannelRouteDirectory } from "../platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
 import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
-import { notificationParticipant } from "./preferences";
+import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
 
 const callbackPrefix = "neo-notification:";
 
@@ -66,7 +66,7 @@ const receiptOrder = { started: 0, unknown: 0, rejected: 5, accepted: 1, failed:
 
 export async function receiveVerifiedNotificationStatuses(
   db: AppDatabase, receipts: readonly MetaWhatsAppStatusReceipt[], routes: ChannelRouteDirectory | undefined,
-  environment: string | undefined, now: string,
+  environment: string | undefined, now: string, rawBody?: string,
 ) {
   let found = false;
   for (const receipt of receipts) {
@@ -95,6 +95,9 @@ export async function receiveVerifiedNotificationStatuses(
       );
       if (!attempt || (attempt.reference && attempt.reference !== receipt.providerReference) || attempt.state === "rejected") return false;
       const state: ReceiptState = receipt.status === "sent" ? "accepted" : receipt.status;
+      if (state === "failed" && rawBody && reportsMarketingOptOut(rawBody, receipt)) {
+        await recordProviderMarketingOptOut(tx, owner.participantId);
+      }
       if (receiptOrder[state] > receiptOrder[attempt.state]) {
         const changed = await tx.execute(
           `UPDATE neo_notification_attempts SET state = $2, provider_reference = $3, updated_at = $4 WHERE id = $1
@@ -122,4 +125,21 @@ export async function receiveVerifiedNotificationStatuses(
     found ||= recognized;
   }
   return found;
+}
+
+function reportsMarketingOptOut(rawBody: string, receipt: MetaWhatsAppStatusReceipt) {
+  try {
+    const body = JSON.parse(rawBody) as { entry?: Array<{ id: string; changes?: Array<{
+      value?: {
+        metadata?: { phone_number_id?: string };
+        statuses?: Array<{ id: string; recipient_id: string; biz_opaque_callback_data: string; errors?: Array<{ code: number }> }>;
+      };
+    }> }> };
+    return body.entry?.some((entry) => entry.id === receipt.address.businessAccountId && entry.changes?.some(({ value }) =>
+      value?.metadata?.phone_number_id === receipt.address.phoneNumberId && value.statuses?.some((status) =>
+        status.id === receipt.providerReference && status.recipient_id === receipt.recipient
+        && status.biz_opaque_callback_data === receipt.callbackData && status.errors?.some((error) => error.code === 131050)))) === true;
+  } catch {
+    return false;
+  }
 }

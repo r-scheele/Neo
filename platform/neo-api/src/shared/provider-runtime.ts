@@ -1,4 +1,4 @@
-import { recordVerifiedNotificationInbound } from "./notifications/preferences";
+import { applyVerifiedNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { NEO_REGISTRATION_DOMAIN, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
 
 import type { AuditActor } from "./audit";
-import { authorizeClosedBetaInbound, isClosedBetaPhoneAuthorized, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
+import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
 import { hasNeoSandboxBilling, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
@@ -226,6 +226,20 @@ export async function deliverWhatsAppOutboxCommand(
     throw error;
   }
 
+  if (command.aggregateType === "retention_notification") {
+    const blocked = await withLegacyNotificationPolicy(db, command.aggregateId, async (tx, optedOut) => {
+      const current = await getOutboxCommand(tx, command.id);
+      if (!optedOut || current.status !== "processing") return optedOut || current.status !== "processing";
+      await tx.execute(
+        `UPDATE outbox_commands SET status = 'cancelled', error_type = 'NotificationOptOut',
+           lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $1 AND status = 'processing'`,
+        [command.id, new Date().toISOString()],
+      );
+      return true;
+    }).catch(() => { throw new TransientProviderError("Retention notification policy requires a retry."); });
+    if (blocked) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "opted_out" } };
+  }
+
   let delivery;
   try {
     delivery = await provider.sendMessage({
@@ -432,7 +446,6 @@ type WhatsAppCallbackInput = {
   traceId?: string;
   now?: string;
   closedBeta?: ClosedBetaPolicy;
-  homesNotificationBeta?: ClosedBetaPolicy;
   allowMockNotificationRoute?: boolean;
   registrationProgrammes?: Parameters<typeof sanitizeNeoRegistrationInbound>[1];
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
@@ -467,7 +480,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
       throw new WebhookReceiptError(503, "WhatsApp delivery receipts could not be recorded.");
     });
     const notificationStatus = await receiveVerifiedNotificationStatuses(
-      db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(),
+      db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
       if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;
@@ -489,18 +502,38 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
       });
     }
   }
-  let event: WhatsAppInboundWebhookEvent;
-  let route: ChannelRoute | undefined;
-  let notificationInbound: WhatsAppInboundWebhookEvent | undefined;
+  let events: WhatsAppInboundWebhookEvent[];
   try {
-    event = input.provider.parseInboundWebhook(input.rawBody);
+    const provider = input.provider as WhatsAppProvider & {
+      parseInboundWebhookBatch?: (rawBody: string) => WhatsAppInboundWebhookEvent[];
+    };
+    events = provider.parseInboundWebhookBatch?.(input.rawBody) ?? [provider.parseInboundWebhook(input.rawBody)];
+    if (!events.length) throw new Error("No WhatsApp messages in the signed envelope.");
+  } catch (error) {
+    throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
+  }
+  let first: WhatsAppInboxReceipt | undefined;
+  for (const event of events) {
+    const receipt = await receiveVerifiedWhatsAppMessage(db, input, event);
+    first ??= receipt;
+  }
+  return first;
+}
+
+async function receiveVerifiedWhatsAppMessage(
+  db: AppDatabase, input: WhatsAppCallbackInput, verified: WhatsAppInboundWebhookEvent,
+) {
+  let event = verified;
+  let route: ChannelRoute | undefined;
+  let notificationIngress: VerifiedNotificationIngress | undefined;
+  try {
     if (input.channelRoutes) {
       // The test adapter signs the mock envelope for a configured WhatsApp route.
       const routeProvider = input.allowMockNotificationRoute && input.provider.name === "mock"
         && (input.environment === "local" || input.environment === "test") ? "meta" : input.provider.name;
       route = resolveInboundRoute(input.channelRoutes, routeProvider, input.environment, event);
     }
-    notificationInbound = event;
+    if (db.dialect === "postgres" && route) notificationIngress = verifiedNotificationIngress(route, verified);
     if (route?.domain === NEO_REGISTRATION_DOMAIN) {
       event = sanitizeNeoRegistrationInbound({ ...event, channelRoute: route }, input.registrationProgrammes ?? []);
     } else {
@@ -523,26 +556,18 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     conversationKey: route ? `${route.routeId}:${event.fromPhoneNumber}` : event.fromPhoneNumber,
     occurredAt: event.occurredAt,
     providerSequence: event.providerSequence,
-    payload: event,
+    payload: { ...event, notificationIngress },
     payloadHashSource: input.rawBody,
     traceId: input.traceId,
     now: input.now,
   });
-  if (db.dialect === "postgres" && route && notificationInbound && ["commerce", "homes"].includes(route.domain)
-    && canonicalParticipantPhoneKeyOf(notificationInbound.fromPhoneNumber)) {
-    const verifiedRoute = route;
-    const verifiedEvent = notificationInbound;
-    return await withCanonicalParticipantLock(db, verifiedEvent.fromPhoneNumber, async (tx) => {
-      const received = await receive(tx);
-      if (!received.duplicate) {
-        const beta = verifiedRoute.domain === "homes" ? input.homesNotificationBeta : input.closedBeta;
-        const canProvision = !beta?.enabled || await isClosedBetaPhoneAuthorized(tx, beta, verifiedEvent.fromPhoneNumber);
-        await recordVerifiedNotificationInbound(tx, verifiedRoute, verifiedEvent, received.event.id, received.event.createdAt, canProvision);
-      }
-      return received;
-    });
-  }
-  return await receive(db);
+  if (!notificationIngress) return await receive(db);
+  const { phone } = notificationIngress;
+  const receipt = await withCanonicalParticipantLock(db, phone, receive);
+  // Inbox acceptance survives a bookkeeping failure. Dispatch consumes the same durable facts
+  // under the participant lock before any provider reservation and fails closed on pending work.
+  await applyVerifiedNotificationIngress(db, phone).catch(() => undefined);
+  return receipt;
 }
 
 async function receiveRegistrationReceipts(db: AppDatabase, input: {
@@ -940,7 +965,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
       try {
-        return await dispatchDomainInbox(db, queueDirectory, event);
+        const result = await dispatchDomainInbox(db, queueDirectory, event);
+        const ingress = (event.payload as { notificationIngress?: VerifiedNotificationIngress }).notificationIngress;
+        if (ingress) await applyVerifiedNotificationIngress(db, ingress.phone).catch(() => undefined);
+        return result;
       } catch (error) {
         // Erasure emptied the message after this check; the turn stopped before it created or sent anything.
         if (error instanceof InboundMessageErasedError) return { outcome: "privacy_erased" };

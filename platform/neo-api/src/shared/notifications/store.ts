@@ -68,6 +68,10 @@ export async function publishNotificationIntent(db: AppDatabase, input: Notifica
       await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'opted_out' WHERE id = $1", [id]);
     } else if (intent.delivery.mode === "immediate" || intent.delivery.mode === "scheduled") {
       await queueNotificationDelivery(tx, [{ id, intent, suppressed_reason: null }], now, intent.delivery.mode === "scheduled" ? intent.delivery.at : now);
+    } else {
+      const period = digestPeriod(now, preferences.timezone ?? intent.timezone, preferences.digestMinute,
+        intent.delivery.mode === "weekly_digest" ? preferences.weeklyDay : undefined);
+      await tx.execute("UPDATE neo_notification_intents SET digest_due_at = $2 WHERE id = $1", [id, period.due === now ? now : period.end]);
     }
     return { id, duplicate: false };
   });
@@ -105,7 +109,7 @@ async function queueNotificationDelivery(
 }
 
 type DigestScope = {
-  participant_id: string; task_id: string | null; purpose: string; delivery_mode: "daily_digest" | "weekly_digest";
+  participant_id: string; task_id: string | null; purpose: string; language: string; delivery_mode: "daily_digest" | "weekly_digest";
 };
 
 export async function sweepNotificationDigests(db: AppDatabase, now: string, limit = 20) {
@@ -115,9 +119,14 @@ export async function sweepNotificationDigests(db: AppDatabase, now: string, lim
      WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND expires_at <= $1`, [now],
   );
   const scopes = await db.query<DigestScope>(
-    `SELECT participant_id, task_id, purpose, delivery_mode FROM neo_notification_intents
-     WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND delivery_mode IN ('daily_digest', 'weekly_digest')
-     GROUP BY participant_id, task_id, purpose, delivery_mode ORDER BY min(created_at), participant_id, task_id, purpose, delivery_mode`,
+    `SELECT participant_id, task_id, purpose, delivery_mode, language
+     FROM (
+       SELECT participant_id, task_id, purpose, delivery_mode, intent->>'language' AS language, digest_due_at
+       FROM neo_notification_intents
+       WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at IS NOT NULL AND digest_due_at <= $1
+       ORDER BY digest_due_at, ordinal LIMIT $2
+     ) due GROUP BY participant_id, task_id, purpose, delivery_mode, language
+     ORDER BY min(digest_due_at), participant_id, task_id, purpose, delivery_mode, language LIMIT $3`, [now, limit * 20, limit],
   );
   let created = 0;
   for (const scope of scopes) {
@@ -128,18 +137,23 @@ export async function sweepNotificationDigests(db: AppDatabase, now: string, lim
 }
 
 async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) {
-  const bucket = JSON.stringify([scope.task_id, scope.purpose, scope.delivery_mode]);
+  const bucket = JSON.stringify([scope.task_id, scope.purpose, scope.delivery_mode, scope.language]);
   return await db.transaction(async (tx) => {
     const participant = await notificationParticipant(tx, scope.participant_id);
     if (!participant) return false;
     return await tx.withAdvisoryLock(`canonical-participant:${participant.phone}`, async () => {
       if ((await notificationParticipant(tx, scope.participant_id))?.phone !== participant.phone) return false;
+      const bucketFilter = `participant_id = $1 AND task_id IS NOT DISTINCT FROM $2 AND purpose = $3 AND delivery_mode = $4
+           AND intent->>'language' = $5 AND delivery_id IS NULL AND suppressed_reason IS NULL`;
+      const args = [scope.participant_id, scope.task_id, scope.purpose, scope.delivery_mode, scope.language];
+      const movePendingTo = async (next: string) => await tx.execute(
+        `UPDATE neo_notification_intents SET digest_due_at = $7
+         WHERE ${bucketFilter} AND digest_due_at <= $6`, [...args, now, next],
+      );
       const items = await tx.query<StoredNotificationIntent & { created_at: Date }>(
         `SELECT id, intent, suppressed_reason, created_at FROM neo_notification_intents
-         WHERE participant_id = $1 AND task_id IS NOT DISTINCT FROM $2 AND purpose = $3 AND delivery_mode = $4
-           AND delivery_id IS NULL AND suppressed_reason IS NULL AND expires_at > $5 AND created_at <= $5
-         ORDER BY ordinal LIMIT 100 FOR UPDATE`,
-        [scope.participant_id, scope.task_id, scope.purpose, scope.delivery_mode, now],
+         WHERE ${bucketFilter} AND expires_at > $6 AND digest_due_at <= $6
+         ORDER BY digest_due_at, ordinal LIMIT 100 FOR UPDATE`, [...args, now],
       );
       const first = items[0]?.intent;
       if (!first) return false;
@@ -151,11 +165,15 @@ async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) 
          WHERE participant_id = $1 AND period_scope = $2 ORDER BY created_at DESC, id DESC LIMIT 1`,
         [first.participantId, bucket],
       );
-      if (last && Date.parse(now) < last.end.getTime()) return false;
+      if (last && Date.parse(now) < last.end.getTime()) {
+        await movePendingTo(last.end.toISOString());
+        return false;
+      }
       const ready = items.filter(({ intent, created_at }) => created_at.getTime() <= Date.parse(period.due) && intent.routeId === first.routeId
         && intent.workspaceId === first.workspaceId && intent.language === first.language && intent.cost.currency === first.cost.currency);
-      if (!ready.length) return false;
-      return await queueNotificationDelivery(tx, ready, now, now, { ...period, scope: bucket });
+      const queued = ready.length > 0 && await queueNotificationDelivery(tx, ready, now, now, { ...period, scope: bucket });
+      await movePendingTo(period.end);
+      return queued;
     });
   });
 }

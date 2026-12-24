@@ -11,12 +11,14 @@ import { AmbiguousProviderError, getOutboxCommand, ProviderResponseError, replay
 import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
+import { queueDueRetentionAlert, scheduleRetentionAlert } from "../src/shared/retention-notifications";
+import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import type { MetaWhatsAppStatusReceipt } from "../src/shared/whatsapp-provider";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
 import {
-  dispatchNotification, NotificationRejectedError, recordNotificationQueueFailure, type NotificationAdapter, type NotificationRuntime,
+  closeUnknownNotification, dispatchNotification, NotificationRejectedError, recordNotificationQueueFailure, type NotificationAdapter, type NotificationRuntime,
 } from "../src/shared/notifications/dispatch";
 import {
   applyNotificationCommand, getNotificationPermission, getNotificationPreferences, parseNotificationCommand,
@@ -109,7 +111,7 @@ async function fixture(db: AppDatabase) {
     });
     // The base provider does not yet surface the optional #819 label.
     const provider = options.buttonText ? {
-      ...meta, parseInboundWebhook: (rawBody: string) => ({ ...meta.parseInboundWebhook(rawBody), buttonText: options.buttonText }),
+      ...meta, parseInboundWebhook: (rawBody: string) => ({ ...meta.parseInboundWebhook(rawBody), messageType: "interactive" as const, buttonText: options.buttonText }),
     } : meta;
     return await receiveWhatsAppCallback(db, {
       provider, rawBody: raw, signature: options.noSignature ? undefined : signature(raw), channelRoutes: routes,
@@ -126,6 +128,7 @@ async function fixture(db: AppDatabase) {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const draft = {
   name: "neo_task_update", language: "en", version: 1, purpose: "task_updates", category: "utility",
+  eventTypes: ["task_progress", "task_action_required"],
   variables: [{ field: "count", maxLength: 6, sensitivity: "public" }], quickReplies: [{ index: 0, choiceKey: "stop" }],
 } as const;
 
@@ -675,7 +678,7 @@ for (const [code, reason] of [[131050, "provider_opt_out"], [131049, "provider_f
     if (code === 131050) {
       const later = await f.publish({ purpose: "price_drop_alerts" });
       await f.tick();
-      await state(f, later.id, "suppressed", "consent_required");
+      await state(f, later.id, "suppressed", "provider_opt_out");
       assert.equal(calls, 1);
     }
   }));
@@ -685,6 +688,7 @@ test("superseding updates suppress older work and provider route absence holds h
   await f.allow();
   await f.inbound(start);
   const earlier = await f.publish({ supersedeKey: "status" });
+  f.setNow(shift(start, 1000));
   const later = await f.publish({ supersedeKey: "status" });
   await f.tick();
   await state(f, earlier.id, "suppressed", "superseded");
@@ -789,4 +793,281 @@ test("enabled local worker sends through a registered, signed mock WhatsApp rout
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+}));
+
+test("repair: signed STOP variants are whole-message matches and cover marketing purposes", () => {
+  for (const body of ["STOP.", "Stop!", "STOP please", "stop all", "unsubscribe", "opt out", "stop notifications", "stop messages"]) {
+    assert.equal(parseNotificationCommand(body)?.kind, "stop_all", body);
+  }
+  assert.deepEqual(parseNotificationCommand("stop price alerts"), { kind: "stop_purpose", purpose: "price_drop_alerts" });
+  assert.equal(parseNotificationCommand("stop shopping search"), undefined);
+});
+
+test("repair: durable inbox accepts STOP while notification bookkeeping fails and blocks the next attempt", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  await f.db.execute("ALTER TABLE neo_notification_preferences RENAME TO temporarily_unavailable_preferences");
+  try {
+    const receipt = await f.inbound(start, { body: "STOP.", eventId: "wamid.bookkeeping-failed" });
+    assert.ok(receipt?.event.id);
+    await f.tick();
+    assert.equal(f.sends.length, 0);
+  } finally {
+    await f.db.execute("ALTER TABLE temporarily_unavailable_preferences RENAME TO neo_notification_preferences");
+  }
+  f.setNow(shift(start, minute));
+  await f.tick();
+  await state(f, id, "suppressed", "opted_out");
+  assert.equal(f.sends.length, 0);
+}));
+
+test("repair: the local inbox accepts both messages in a verified batch and applies STOP", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  const envelope = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{
+    field: "messages", value: { metadata: { phone_number_id: route.addressId }, messages: ["Hello", "STOP"].map((body, index) => ({
+      from: phone.slice(1), id: `wamid.batched-${index}`, type: "text",
+      timestamp: String(Date.parse(start) / 1000), text: { body },
+    })) },
+  }] }] });
+  const provider = {
+    ...meta, parseInboundWebhookBatch: (body: string) => {
+      const source = JSON.parse(body);
+      return source.entry[0].changes[0].value.messages.map((_: unknown, index: number) => {
+        const copy = JSON.parse(body);
+        copy.entry[0].changes[0].value.messages = [source.entry[0].changes[0].value.messages[index]];
+        return meta.parseInboundWebhook(JSON.stringify(copy));
+      });
+    },
+  };
+  await receiveWhatsAppCallback(f.db, { provider, rawBody: envelope, signature: signature(envelope),
+    channelRoutes: routes, environment: "test", now: start, receiveApplicationStatuses: async () => false });
+  const rows = await f.db.query<{ provider_event_id: string }>(
+    "SELECT provider_event_id FROM inbox_events WHERE provider_event_id LIKE '%:wamid.batched-%' ORDER BY receipt_order");
+  assert.equal(rows.length, 2);
+  await f.tick();
+  await state(f, id, "suppressed", "opted_out");
+  assert.equal(f.sends.length, 0);
+}));
+
+test("repair: transient preparation failures retry and never reach the provider", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  f.runtime.hasBudget = async () => { throw Object.assign(new Error("serialization failure"), { code: "40001" }); };
+  const pass = await f.tick();
+  assert.equal(pass.outbox?.status, "retry");
+  assert.equal(f.sends.length, 0);
+  f.runtime.hasBudget = async () => true;
+  f.setNow(shift(start, minute));
+  await f.tick();
+  await state(f, id, "accepted");
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair: an in-flight adapter can receive STOP without waiting for the provider", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const first = await f.publish();
+  const second = await f.publish({ delivery: { mode: "scheduled", at: shift(start, minute) } });
+  let receivedBeforeProviderFinished = false;
+  f.setSend(async () => {
+    receivedBeforeProviderFinished = await Promise.race([
+      f.inbound(start, { body: "STOP" }).then(() => true),
+      delay(2000, false),
+    ]);
+    return { providerReference: "wamid.in-flight" };
+  });
+  await f.tick();
+  assert.equal(receivedBeforeProviderFinished, true);
+  await state(f, first.id, "accepted");
+  f.setNow(shift(start, minute));
+  await f.tick();
+  await state(f, second.id, "suppressed", "opted_out");
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair: async Meta 131050 receipts revoke marketing and preserve utility consent", () => withDb(async (f) => {
+  await f.allow();
+  await f.allow("price_drop_alerts");
+  await f.inbound(start);
+  const first = await f.publish({ purpose: "price_drop_alerts" });
+  const reference = "wamid.marketing-opt-out";
+  f.setSend(async () => ({ providerReference: reference }));
+  await f.tick();
+  await state(f, first.id, "accepted");
+  const later = await f.publish({ purpose: "price_drop_alerts" });
+  const receipt = receiptFor(f, "failed", reference);
+  const raw = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{
+    field: "messages", value: { metadata: { phone_number_id: route.addressId }, statuses: [{
+      id: receipt.providerReference, recipient_id: receipt.recipient, status: receipt.status,
+      biz_opaque_callback_data: receipt.callbackData, errors: [{ code: 131050 }],
+    }] },
+  }] }] });
+  await receiveWhatsAppCallback(f.db, { provider: meta, rawBody: raw, signature: signature(raw), channelRoutes: routes,
+    environment: "test", now: f.now, receiveApplicationStatuses: async () => false });
+  await state(f, first.id, "failed", "provider_delivery_failed");
+  await f.tick();
+  await state(f, later.id, "suppressed", "provider_opt_out");
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).marketingOptedOut, true);
+  assert.equal((await getNotificationPermission(f.db, f.participantId, "purpose", "task_updates"))?.granted, true);
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair: template selection cannot use a different event or rank unrelated names by version", () => withDb(async (f) => {
+  await f.allow();
+  const eventTypes = ["task_progress"] as const;
+  const laterName = { ...draft, eventTypes, name: "z_task_progress", version: 10, variables: [...draft.variables], quickReplies: [] };
+  const earlierName = { ...laterName, name: "a_task_progress", version: 1 };
+  for (const definition of [laterName, earlierName]) await proposeNotificationTemplate(f.db, route, definition);
+  await saveNotificationTemplateSnapshot(f.db, route, [laterName, earlierName].map((item) => ({
+    name: item.name, language: item.language, version: item.version, category: item.category, status: "approved",
+    bodyVariableCount: 1, quickReplyIndices: [],
+  })), start);
+  const different = await f.publish({ eventType: "task_action_required", data: { action: "review" }, priority: "action_required" });
+  await f.tick();
+  await state(f, different.id, "held", "template_unavailable");
+  assert.equal(f.sends.length, 0);
+  const matching = await f.publish();
+  await f.tick();
+  const selected = f.sends[0].eligibility;
+  assert.ok(selected.mode === "template");
+  assert.equal(selected.template.name, earlierName.name);
+  await state(f, matching.id, "accepted");
+}));
+
+test("repair: signed global STOP cancels queued legacy notifications and blocks new ones", () => withDb(async (f) => {
+  const activation = { alertsEnabled: true, privacyFulfilmentComplete: true, templateApproved: true, exactTargetCertified: true };
+  await setBuyerNotificationConsent(f.db, { buyerId: f.participantId, purpose: "checkout_reminder",
+    granted: true, templateName: "checkout_fixture", templateVersion: "1" });
+  const input = { buyerId: f.participantId, activation, now: start, fact: {
+    triggerType: "quote_expiry" as const, cartId: "fixture-cart", quoteId: "fixture-quote", expiresAt: shift(start, minute),
+  } };
+  const pending = await scheduleRetentionAlert(f.db, input);
+  const queued = await queueDueRetentionAlert(f.db, { deliveryId: pending.delivery!.id, provider: "meta", activation, now: start });
+  await f.inbound(start, { body: "unsubscribe" });
+  const command = await getOutboxCommand(f.db, queued.delivery.outboxCommandId!);
+  assert.equal(command.status, "cancelled");
+  assert.deepEqual((await scheduleRetentionAlert(f.db, { ...input, fact: { ...input.fact, quoteId: "later-quote" } })).blockedReasons,
+    ["neo_notification_opt_out"]);
+  assert.equal((await f.tick()).outbox, undefined);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("repair: digest scheduling keeps languages separate and indexes the next due slot", () => withDb(async (f) => {
+  await f.allow();
+  f.setNow("2026-12-22T07:59:00.000Z");
+  const first = await f.publish({ delivery: { mode: "daily_digest" } });
+  const second = await f.publish({ delivery: { mode: "daily_digest" }, language: "fr" });
+  const due = await f.db.queryOne<{ digest_due_at: Date }>("SELECT digest_due_at FROM neo_notification_intents WHERE id = $1", [first.id]);
+  assert.equal(due?.digest_due_at.toISOString(), "2026-12-22T08:00:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 0);
+  f.setNow("2026-12-22T08:05:00.000Z");
+  await f.inbound(f.now);
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 2);
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(f.sends.map(({ intents }) => intents[0].language).sort(), ["en", "fr"]);
+  await state(f, first.id, "accepted");
+  await state(f, second.id, "accepted");
+}));
+
+test("repair: resume releases deferred sends and actions that expire in a pause stay visible", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const lateSummary = parseNotificationCommand("send my summaries at 10 pm")!;
+  assert.match(await applyNotificationCommand(f.db, f.participantId, lateSummary, start), /wait until quiet hours end/);
+  await setNotificationPreferences(f.db, f.participantId, { pausedUntil: shift(start, 5 * minute) });
+  const expiring = await f.publish({ priority: "action_required", expiresAt: shift(start, minute) });
+  const deferred = await f.publish();
+  await f.tick();
+  await f.tick();
+  assert.equal(f.sends.length, 0);
+  await state(f, expiring.id, "held", "expires_before_eligible");
+  await state(f, deferred.id, "deferred", "paused");
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("resume")!, start);
+  await f.tick();
+  await state(f, deferred.id, "accepted");
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair: operations can close a genuinely unknown attempt without any resend", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  f.setSend(async () => { throw new AmbiguousProviderError("Fixture lost provider response"); });
+  const result = await f.tick();
+  await state(f, id, "unknown", "provider_outcome_unknown");
+  assert.equal(await closeUnknownNotification(f.db, f.sends[0].deliveryId, { actorType: "system", actorId: "operator-fixture" }, start), true);
+  await state(f, id, "failed", "provider_outcome_unresolved");
+  assert.equal((await getOutboxCommand(f.db, result.outbox!.id)).status, "dead_letter");
+  await f.tick();
+  assert.equal(f.sends.length, 1);
+  await receiveVerifiedNotificationStatuses(f.db, [receiptFor(f, "delivered", "wamid.late-recovery")], routes, "test", start);
+  await state(f, id, "delivered");
+}));
+
+test("repair: a raw interactive Stop on Homes blocks an existing non-Nigerian destination", () => withDb(async (f) => {
+  const international = "+12025550145";
+  const participant = (await resolveCanonicalParticipant(f.db, canonicalEntryFromVerifiedRoute(route, international)!))!.userId;
+  const homesRoute = defineChannelRoute({ ...secondRoute, domain: "homes", tenantId: "neo-homes" });
+  await setNotificationPurposeConsent(f.db, participant, "task_updates", true);
+  const { id } = await f.publish({ participantId: participant });
+  const raw = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: homesRoute.accountId, changes: [{
+    field: "messages", value: { metadata: { phone_number_id: homesRoute.addressId }, messages: [{
+      from: international.slice(1), id: "wamid.homes-stop", type: "interactive",
+      timestamp: String(Date.parse(start) / 1000), interactive: { type: "button_reply", button_reply: { id: "opaque-control", title: "Stop" } },
+    }] },
+  }] }] });
+  await receiveWhatsAppCallback(f.db, { provider: meta, rawBody: raw, signature: signature(raw),
+    channelRoutes: createChannelRouteDirectory(homesRoute), environment: "test", now: start, receiveApplicationStatuses: async () => false });
+  await f.tick();
+  assert.equal((await getNotificationActivity(f.db, participant, id))?.reasonCode, "opted_out");
+  assert.equal(f.sends.length, 0);
+  assert.equal(await f.db.queryOne("SELECT 1 FROM homes_participants LIMIT 1"), undefined);
+}));
+
+test("repair: an expired reservation before transport can retry safely", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const adapter = f.runtime.adapters.get(route.routeId)!;
+  f.runtime.adapters = new Map([[route.routeId, {
+    prepare(input) {
+      f.setNow(shift(start, 31_000));
+      return adapter.prepare(input);
+    },
+  }]]);
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "deferred", "lease_expired_before_send");
+  assert.equal(f.sends.length, 0);
+  f.runtime.adapters = new Map([[route.routeId, adapter]]);
+  await f.tick();
+  await state(f, id, "accepted");
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair: an indexed due sweep skips a thousand idle digest scopes", () => withDb(async (f) => {
+  const intent = f.make({ delivery: { mode: "daily_digest" } });
+  await f.db.execute(
+    `INSERT INTO neo_notification_intents (id, participant_id, task_id, route_id, purpose, deduplication_key,
+       delivery_mode, expires_at, digest_due_at, created_at, intent)
+     SELECT 'idle-' || i, $1, 'task-' || i, $2, $3, 'idle-' || i, 'daily_digest', $4, $5, $6, $7
+     FROM generate_series(1, 1000) i`,
+    [f.participantId, route.routeId, intent.purpose, shift(start, 2 * day), shift(start, day), start, JSON.stringify(intent)],
+  );
+  assert.equal(await sweepNotificationDigests(f.db, start), 0);
+  assert.equal(await f.db.queryOne("SELECT 1 FROM neo_notification_deliveries LIMIT 1"), undefined);
+  await f.db.execute("ANALYZE neo_notification_intents");
+  const plan = await f.db.transaction(async (tx) => {
+    await tx.execute("SET LOCAL enable_seqscan = off");
+    return tx.query(
+      `EXPLAIN SELECT participant_id FROM neo_notification_intents
+       WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at IS NOT NULL AND digest_due_at <= $1
+       ORDER BY digest_due_at, ordinal LIMIT 20`, [start],
+    );
+  });
+  assert.match(JSON.stringify(plan), /idx_neo_notification_intent_sweep/);
 }));

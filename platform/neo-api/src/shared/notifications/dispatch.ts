@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { insertAuditLogAsync, type AuditActor } from "../audit";
 import type { AppDatabase } from "../db";
 import {
   AmbiguousProviderError, completeOutboxCommand, deferOutboxCommand, failOutboxCommand,
-  getOutboxCommand, lockMessageClaim, NEO_NOTIFICATION, TransientProviderError, type OutboxCommand,
+  getOutboxCommand, isRetryableDurablePreDispatchDatabaseError, lockMessageClaim, NEO_NOTIFICATION, TransientProviderError, type OutboxCommand,
 } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
-import { notificationCategory, NOTIFICATION_PURPOSES, type NotificationIntent } from "./contract";
+import { notificationCategory, type NotificationIntent } from "./contract";
 import { decideNotificationDelivery, notificationSuppression, type DeliveryEligibility } from "./policy";
-import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding } from "./preferences";
+import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding, recordProviderMarketingOptOut, syncNotificationInbox } from "./preferences";
 import {
   getNotificationTask, NOTIFICATION_COMMAND_VERSION, NOTIFICATION_DOMAIN,
   notificationWorkspaceAllowed, type NotificationDeliveryRow, type StoredNotificationIntent,
@@ -96,107 +97,125 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     return;
   }
 
-  const observation = await db.withAdvisoryLock(`canonical-participant:${participant.phone}`, async () => {
-    const prepared = await db.transaction(async (tx) => {
-      if (!await canUseClaim(tx, command, clock())) return;
-      const current = await loadDelivery(tx, command.id);
-      if (!current) return;
-      const previous = await tx.queryOne<Attempt>(
-        `SELECT id, state, provider_reference FROM neo_notification_attempts
-         WHERE delivery_id = $1 AND state <> 'rejected' ORDER BY started_at DESC, id DESC LIMIT 1`, [current.id],
-      );
-      if (previous) {
-        const now = clock();
-        if (previous.state === "started" || previous.state === "unknown") {
-          await markAttemptUnknown(tx, current.id, previous.id, previous.provider_reference, now);
-          await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", previous.provider_reference ?? undefined), now);
-        } else {
-          await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
-        }
-        return;
+  const participantLock = `canonical-participant:${participant.phone}`;
+  const prepared = await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+    if (!await canUseClaim(tx, command, clock())) return;
+    const current = await loadDelivery(tx, command.id);
+    if (!current) return;
+    const previous = await tx.queryOne<Attempt>(
+      `SELECT id, state, provider_reference FROM neo_notification_attempts
+       WHERE delivery_id = $1 AND state <> 'rejected' ORDER BY started_at DESC, id DESC LIMIT 1`, [current.id],
+    );
+    if (previous) {
+      const now = clock();
+      if (previous.state === "started" || previous.state === "unknown") {
+        await markAttemptUnknown(tx, current.id, previous.id, previous.provider_reference, now);
+        await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", previous.provider_reference ?? undefined), now);
+      } else {
+        await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
       }
-      if (command.attempts > command.maxAttempts) {
-        const now = clock();
-        await failOutboxCommand(tx, command as OutboxCommand, new Error("Dispatch attempts exhausted."), now);
-        await updateDelivery(tx, current.id, "failed", "dispatch_error", now);
-        return;
-      }
-      return await prepareAttempt(tx, command, current, participant.phone, runtime, clock);
-    }, { requireTopLevel: true });
-    if (!prepared) return;
-    const dispatchAt = clock();
-    if (dispatchAt >= (command.leaseExpiresAt ?? "")) return;
-    if (!prepared.stillEligible(dispatchAt)) {
-      await db.transaction(async (tx) => {
-        if (!await canUseClaim(tx, command, dispatchAt)) return;
-        await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
-          [prepared.attemptId, dispatchAt]);
-        await updateDelivery(tx, delivery.id, "deferred", "policy_changed", dispatchAt, true);
-        await deferOutboxCommand(tx, command as OutboxCommand, dispatchAt, dispatchAt, { reasonCode: "policy_changed" });
-      });
       return;
     }
-    let result: { outcome: SendOutcome; reason?: string; providerReference?: string; retry?: boolean };
-    try {
-      const { providerReference } = await prepared.send();
-      if (!/^[A-Za-z0-9._:=+-]{1,512}$/.test(providerReference)) throw new AmbiguousProviderError("Notification response has no safe provider reference.");
-      result = { outcome: "accepted", providerReference };
-    } catch (error) {
-      if (error instanceof NotificationRejectedError) {
-        result = { outcome: error.retryable ? "rejected" : "failed", reason: error.reason, retry: error.retryable };
-      } else {
-        const reference = error instanceof AmbiguousProviderError ? error.providerReference : undefined;
-        result = { outcome: "unknown", providerReference: reference && /^[A-Za-z0-9._:=+-]{1,512}$/.test(reference) ? reference : undefined };
-      }
-    }
-
-    const settled = await db.transaction(async (tx) => {
+    if (command.attempts > command.maxAttempts) {
       const now = clock();
-      if (!await canUseClaim(tx, command, now)) return false;
-      if (result.outcome === "accepted") {
-        await tx.execute(
-          "UPDATE neo_notification_attempts SET state = 'accepted', provider_reference = $2, updated_at = $3 WHERE id = $1",
-          [prepared.attemptId, result.providerReference, now],
-        );
-        await updateDelivery(tx, delivery.id, "accepted", null, now);
-        await completeOutboxCommand(tx, command.id, { providerReference: result.providerReference, now });
-      } else if (result.outcome === "unknown") {
-        await markAttemptUnknown(tx, delivery.id, prepared.attemptId, result.providerReference ?? null, now);
-        await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", result.providerReference), now);
-      } else {
-        await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1", [prepared.attemptId, now]);
-        if (result.reason === "provider_opt_out" && prepared.category === "marketing") {
-          await tx.execute(
-            `UPDATE neo_notification_permissions SET granted = FALSE
-             WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = ANY($2::text[])`,
-            [delivery.participant_id, NOTIFICATION_PURPOSES.filter((purpose) => notificationCategory(purpose) === "marketing")],
-          );
-        }
-        const error = result.retry ? new TransientProviderError(result.reason ?? "provider_rejected") : new Error(result.reason);
-        const failed = await failOutboxCommand(tx, command as OutboxCommand, error, now);
-        await updateDelivery(tx, delivery.id, failed.status === "retry" ? "deferred" : "failed", result.reason ?? null, now, true);
-      }
-      return true;
-    }).catch(async () => {
-      await db.transaction(async (tx) => {
-        const now = clock();
-        if (!await canUseClaim(tx, command, now)) return;
-        await markAttemptUnknown(tx, delivery.id, prepared.attemptId, null, now);
-        await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt."), now);
-      }).catch(() => { throw new AmbiguousProviderError("Notification outcome requires a receipt."); });
-      result = { outcome: "unknown" };
-      return true;
-    });
-    if (!settled) return;
-    return {
-      notificationId: delivery.id, attemptId: prepared.attemptId, participantId: delivery.participant_id,
-      taskId: prepared.taskId, category: prepared.category, windowOpen: prepared.windowOpen, outcome: result.outcome,
-    };
+      await failOutboxCommand(tx, command as OutboxCommand, new Error("Dispatch attempts exhausted."), now);
+      await updateDelivery(tx, current.id, "failed", "dispatch_error", now);
+      return;
+    }
+    const caughtUp = await syncNotificationInbox(tx, current.participant_id, participant.phone)
+      .catch(() => { throw new TransientProviderError("Notification inbox processing requires a retry."); });
+    if (!caughtUp) {
+      const now = clock();
+      await updateDelivery(tx, current.id, "deferred", "inbox_pending", now);
+      await deferOutboxCommand(tx, command as OutboxCommand, new Date(Date.parse(now) + 1_000).toISOString(), now);
+      return;
+    }
+    return await prepareAttempt(tx, command, current, participant.phone, runtime, clock);
+  }, { requireTopLevel: true })).catch((error: unknown) => {
+    if (isRetryableDurablePreDispatchDatabaseError(error)) throw new TransientProviderError("Notification preparation requires a retry.");
+    throw error;
   });
-  if (observation) {
-    // The attempt is durable before this integration hook runs. Hook errors must never retry a send.
-    await Promise.resolve().then(() => runtime.onSendOutcome?.(observation)).catch(() => undefined);
+  if (!prepared) return;
+  const dispatchAt = clock();
+  const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
+  if (leaseExpired || !prepared.stillEligible(dispatchAt)) {
+    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+      // This worker never invoked transport. A matching fence may abandon its own unused marker.
+      if (!await lockMessageClaim(tx, command)) return;
+      await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
+        [prepared.attemptId, dispatchAt]);
+      const reason = leaseExpired ? "lease_expired_before_send" : "policy_changed";
+      await updateDelivery(tx, delivery.id, "deferred", reason, dispatchAt, true);
+      await deferOutboxCommand(tx, command as OutboxCommand, dispatchAt, dispatchAt, { reasonCode: reason });
+    }));
+    return;
   }
+  // The durable reservation is the send boundary. The transport runs with no participant
+  // lock or database transaction held, so new STOP messages and receipts can be accepted.
+  let result: { outcome: SendOutcome; reason?: string; providerReference?: string; retry?: boolean };
+  try {
+    const { providerReference } = await prepared.send();
+    if (!/^[A-Za-z0-9._:=+-]{1,512}$/.test(providerReference)) throw new AmbiguousProviderError("Notification response has no safe provider reference.");
+    result = { outcome: "accepted", providerReference };
+  } catch (error) {
+    if (error instanceof NotificationRejectedError) {
+      result = { outcome: error.retryable ? "rejected" : "failed", reason: error.reason, retry: error.retryable };
+    } else {
+      const reference = error instanceof AmbiguousProviderError ? error.providerReference : undefined;
+      result = { outcome: "unknown", providerReference: reference && /^[A-Za-z0-9._:=+-]{1,512}$/.test(reference) ? reference : undefined };
+    }
+  }
+
+  const settled = await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+    const now = clock();
+    if (!await canUseClaim(tx, command, now)) return false;
+    const recorded = await tx.queryOne<Attempt>(
+      "SELECT id, state, provider_reference FROM neo_notification_attempts WHERE id = $1 FOR UPDATE", [prepared.attemptId],
+    );
+    if (!recorded) return false;
+    if (recorded.state === "accepted" || recorded.state === "delivered" || recorded.state === "read") {
+      await completeOutboxCommand(tx, command.id, { providerReference: recorded.provider_reference ?? undefined, now });
+      result = { outcome: "accepted", providerReference: recorded.provider_reference ?? undefined };
+    } else if (recorded.state === "failed") {
+      await failOutboxCommand(tx, command as OutboxCommand, new Error("provider_delivery_failed"), now);
+      result = { outcome: "failed", reason: "provider_delivery_failed", providerReference: recorded.provider_reference ?? undefined };
+    } else if (result.outcome === "accepted") {
+      await tx.execute(
+        "UPDATE neo_notification_attempts SET state = 'accepted', provider_reference = $2, updated_at = $3 WHERE id = $1",
+        [prepared.attemptId, result.providerReference, now],
+      );
+      await updateDelivery(tx, delivery.id, "accepted", null, now);
+      await completeOutboxCommand(tx, command.id, { providerReference: result.providerReference, now });
+    } else if (result.outcome === "unknown") {
+      await markAttemptUnknown(tx, delivery.id, prepared.attemptId, result.providerReference ?? null, now);
+      await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", result.providerReference), now);
+    } else {
+      await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1", [prepared.attemptId, now]);
+      if (result.reason === "provider_opt_out" && prepared.category === "marketing") {
+        await recordProviderMarketingOptOut(tx, delivery.participant_id);
+      }
+      const error = result.retry ? new TransientProviderError(result.reason ?? "provider_rejected") : new Error(result.reason);
+      const failed = await failOutboxCommand(tx, command as OutboxCommand, error, now);
+      await updateDelivery(tx, delivery.id, failed.status === "retry" ? "deferred" : "failed", result.reason ?? null, now, true);
+    }
+    return true;
+  })).catch(async () => {
+    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+      const now = clock();
+      if (!await canUseClaim(tx, command, now)) return;
+      await markAttemptUnknown(tx, delivery.id, prepared.attemptId, null, now);
+      await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt."), now);
+    })).catch(() => { throw new AmbiguousProviderError("Notification outcome requires a receipt."); });
+    result = { outcome: "unknown" };
+    return true;
+  });
+  if (!settled) return;
+  const observation = {
+    notificationId: delivery.id, attemptId: prepared.attemptId, participantId: delivery.participant_id,
+    taskId: prepared.taskId, category: prepared.category, windowOpen: prepared.windowOpen, outcome: result.outcome,
+  };
+  // The attempt is durable before this integration hook runs. Hook errors must never retry a send.
+  await Promise.resolve().then(() => runtime.onSendOutcome?.(observation)).catch(() => undefined);
 }
 
 async function prepareAttempt(
@@ -243,6 +262,7 @@ async function prepareAttempt(
   for (const item of items) {
     let reason = item.suppressed_reason ?? notificationSuppression({
       intent: item.intent, now, identityValid: identityValid && workspaceAllowed, optedOut: preferences.optedOut,
+      marketingOptedOut: preferences.marketingOptedOut,
       consent: grant?.granted === true, taskRelevant, superseded: item.superseded,
       entitled: entitlement.get(item.id) === true,
     });
@@ -288,7 +308,10 @@ async function prepareAttempt(
     const { blocked } = decision;
     if (blocked.disposition === "defer") {
       const lastExpiry = allowed.reduce((max, intent) => intent.expiresAt > max ? intent.expiresAt : max, "");
-      if (blocked.until >= lastExpiry) return await finishWithoutSend(tx, command, delivery.id, "suppressed", "expires_before_eligible", decisionTime);
+      if (blocked.until >= lastExpiry) {
+        const keep = allowed.some((intent) => intent.priority === "action_required");
+        return await finishWithoutSend(tx, command, delivery.id, keep ? "held" : "suppressed", "expires_before_eligible", decisionTime);
+      }
       await updateDelivery(tx, delivery.id, "deferred", blocked.reasonCode, decisionTime);
       await deferOutboxCommand(tx, command as OutboxCommand, blocked.until, decisionTime, { reasonCode: blocked.reasonCode });
       return;
@@ -348,7 +371,7 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
     const delivery = await loadDelivery(tx, command.id);
     if (!delivery) return;
     const current = await getOutboxCommand(tx, command.id);
-    if (current.status === "retry" || current.status === "dead_letter") {
+    if (current.status === "retry" || current.status === "dead_letter" || current.status === "reconciling") {
       const active = await tx.queryOne<Attempt>(
         "SELECT id, state, provider_reference FROM neo_notification_attempts WHERE delivery_id = $1 AND state = 'started' LIMIT 1",
         [delivery.id],
@@ -359,11 +382,34 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
         await tx.execute(
           `UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', lease_owner = NULL,
              lease_expires_at = NULL, error_type = 'AmbiguousProviderError', error_message = 'Notification outcome requires a receipt.'
-           WHERE id = $1 AND status IN ('retry', 'dead_letter')`, [command.id],
+           WHERE id = $1 AND status IN ('retry', 'dead_letter', 'reconciling')`, [command.id],
         );
       } else if (delivery.state === "queued" || delivery.state === "deferred") {
         await updateDelivery(tx, delivery.id, current.status === "retry" ? "deferred" : "failed", "dispatch_error", now);
       }
     }
+  });
+}
+
+/** Operations can close an unresolved attempt while preserving late signed delivery evidence. */
+export async function closeUnknownNotification(
+  db: AppDatabase, deliveryId: string, actor: AuditActor, now: string,
+): Promise<boolean> {
+  return await db.transaction(async (tx) => {
+    const row = await tx.queryOne<{ outbox_id: string }>(
+      `SELECT delivery.outbox_id FROM neo_notification_deliveries delivery
+       JOIN outbox_commands command ON command.id = delivery.outbox_id
+       WHERE delivery.id = $1 AND delivery.state = 'unknown' AND command.status = 'reconciling'
+       FOR UPDATE OF command, delivery`, [deliveryId],
+    );
+    if (!row) return false;
+    await tx.execute(
+      `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed',
+         error_type = 'NotificationOutcomeClosedUnknown', updated_at = $2 WHERE id = $1`, [row.outbox_id, now],
+    );
+    await updateDelivery(tx, deliveryId, "failed", "provider_outcome_unresolved", now);
+    await insertAuditLogAsync(tx, { actor, action: "notification.closed_unknown", entityType: "outbox_command",
+      entityId: row.outbox_id, before: { state: "unknown" }, after: { state: "failed", reasonCode: "provider_outcome_unresolved" } });
+    return true;
   });
 }

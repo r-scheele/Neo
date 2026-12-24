@@ -10,6 +10,7 @@ type QuickReply = { index: number; choiceKey: string };
 type TemplateScope = { provider: string; accountId: string; environment: string };
 type TemplateDefinition = {
   name: string; language: string; version: number; purpose: NotificationPurpose; category: TemplateCategory;
+  eventTypes: readonly NotificationIntent["eventType"][];
   variables: Variable[]; quickReplies: QuickReply[];
 };
 export type NotificationTemplate = TemplateScope & TemplateDefinition & { status: TemplateStatus; lastVerifiedAt?: string };
@@ -30,6 +31,9 @@ function validDefinition(definition: TemplateDefinition) {
   return typeof definition.name === "string" && /^[a-z0-9_]{1,120}$/.test(definition.name) && isLanguage(definition.language)
     && isInteger(definition.version, 1, 2_147_483_647) && isPurpose(definition.purpose)
     && definition.category === notificationCategory(definition.purpose)
+    && Array.isArray(definition.eventTypes) && definition.eventTypes.length > 0
+    && definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required")
+    && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
       && ["count", "phase", "action"].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
@@ -46,13 +50,13 @@ export async function proposeNotificationTemplate(db: AppDatabase, scope: Templa
     throw new Error("Invalid notification template definition.");
   }
   const args = [scope.provider, scope.accountId, scope.environment, definition.name, definition.language, definition.version,
-    definition.purpose, definition.category, JSON.stringify(definition.variables), JSON.stringify(definition.quickReplies)];
+    definition.purpose, definition.category, JSON.stringify(definition.variables), JSON.stringify(definition.quickReplies), JSON.stringify([...definition.eventTypes].sort())];
   const result = await db.queryOne<{ same: boolean }>(
     `INSERT INTO neo_notification_templates (provider, account_id, environment, name, language, version,
-        purpose, category, variables, quick_replies, status)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'draft')
+        purpose, category, variables, quick_replies, event_types, status)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'draft')
       ON CONFLICT (provider, account_id, environment, name, language, version) DO UPDATE SET name = EXCLUDED.name
-      RETURNING purpose = $7 AND category = $8 AND variables = $9::jsonb AND quick_replies = $10::jsonb AS same`, args,
+      RETURNING purpose = $7 AND category = $8 AND variables = $9::jsonb AND quick_replies = $10::jsonb AND event_types = $11::jsonb AS same`, args,
   );
   if (!result?.same) throw new Error("Notification template version conflicts with the saved definition.");
 }
@@ -100,7 +104,7 @@ export async function saveNotificationTemplateSnapshot(
 export function loadNotificationTemplates(db: AppDatabase, scope: TemplateScope, lock = false) {
   return db.query<Omit<NotificationTemplate, "lastVerifiedAt"> & { lastVerifiedAt: Date | null }>(
     `SELECT provider, account_id AS "accountId", environment, name, language, version, purpose, category, status, variables,
-      quick_replies AS "quickReplies", last_verified_at AS "lastVerifiedAt"
+      quick_replies AS "quickReplies", event_types AS "eventTypes", last_verified_at AS "lastVerifiedAt"
      FROM neo_notification_templates WHERE provider = $1 AND account_id = $2 AND environment = $3
      ORDER BY version DESC, name${lock ? " FOR UPDATE" : ""}`,
     [scope.provider, scope.accountId, scope.environment],
@@ -117,9 +121,10 @@ export function selectNotificationTemplate(
   const [first] = intents;
   if (!first || intents.some((intent) => intent.sensitivity !== "public")) return;
   const scoped = templates.filter((candidate) => sameScope(candidate, route) && candidate.language === first.language);
-  for (const template of scoped.sort((a, b) => b.version - a.version || a.name.localeCompare(b.name, "en"))) {
+  for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
     const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
     if (template.purpose !== first.purpose || template.status !== "approved" || !validDefinition(template)
+      || intents.some((intent) => !template.eventTypes.includes(intent.eventType))
       || !(age >= 0 && age < maxAgeMs)
       || scoped.some((other) => other.name === template.name && other.version > template.version)) continue;
     const digest = first.delivery.mode === "daily_digest" || first.delivery.mode === "weekly_digest";

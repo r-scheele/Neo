@@ -1,5 +1,5 @@
 import type { ChannelRoute } from "../platform/channel-routing";
-import type { NotificationIntent } from "./contract";
+import { notificationCategory, type NotificationIntent } from "./contract";
 import { isNotificationWindowOpen, notificationDay, quietUntil } from "./time";
 import { selectNotificationTemplate, type NotificationTemplate, type NotificationTemplateSelection } from "./templates";
 
@@ -17,13 +17,13 @@ export type NotificationDecision =
   | { eligibility: Extract<DeliveryEligibility, { mode: "blocked" }>; blocked: PolicyBlock };
 
 export type NotificationPreferences = {
-  optedOut: boolean; pausedUntil?: string; timezone?: string;
+  optedOut: boolean; marketingOptedOut: boolean; pausedUntil?: string; timezone?: string;
   deliveryPreference: "all" | "action_required" | "on_demand"; includeNoChange: boolean;
   quietFrom: number; quietTo: number; dailyCap: number; digestMinute: number; weeklyDay: number;
 };
 
 export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
-  optedOut: false, deliveryPreference: "all", includeNoChange: false, quietFrom: 20 * 60, quietTo: 8 * 60, dailyCap: 3, digestMinute: 9 * 60, weeklyDay: 1,
+  optedOut: false, marketingOptedOut: false, deliveryPreference: "all", includeNoChange: false, quietFrom: 20 * 60, quietTo: 8 * 60, dailyCap: 3, digestMinute: 9 * 60, weeklyDay: 1,
 };
 
 const block = (blocked: PolicyBlock): NotificationDecision => ({
@@ -32,10 +32,11 @@ const block = (blocked: PolicyBlock): NotificationDecision => ({
 
 export function notificationSuppression(input: {
   intent: NotificationIntent; now: string; optedOut: boolean; consent: boolean; taskRelevant: boolean;
-  identityValid: boolean; superseded: boolean; entitled: boolean;
+  identityValid: boolean; superseded: boolean; entitled: boolean; marketingOptedOut?: boolean;
 }) {
   if (!input.identityValid) return "destination_unavailable";
   if (input.optedOut) return "opted_out";
+  if (input.marketingOptedOut && notificationCategory(input.intent.purpose) === "marketing") return "provider_opt_out";
   if (!input.consent) return "consent_required";
   if (!input.taskRelevant) return "task_unavailable";
   if (input.intent.requiresEntitlement && !input.entitled) return "entitlement_required";
@@ -54,7 +55,7 @@ export function decideNotificationDelivery(input: {
   const [first] = intents;
   if (!first) return block({ disposition: "suppress", reasonCode: "no_eligible_items" });
   const suppression = intents.map((intent) => notificationSuppression({
-    ...input, intent, optedOut: preferences.optedOut,
+    ...input, intent, optedOut: preferences.optedOut, marketingOptedOut: preferences.marketingOptedOut,
   })).find(Boolean);
   if (suppression) return block({ disposition: "suppress", reasonCode: suppression });
   if (input.duplicate) return block({ disposition: "suppress", reasonCode: "duplicate" });

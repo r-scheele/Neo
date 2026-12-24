@@ -10,6 +10,8 @@ CREATE TABLE neo_notification_windows (
 CREATE TABLE neo_notification_preferences (
   participant_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   opted_out BOOLEAN NOT NULL DEFAULT FALSE,
+  marketing_opted_out BOOLEAN NOT NULL DEFAULT FALSE,
+  last_receipt_order BIGINT NOT NULL DEFAULT 0,
   paused_until TIMESTAMPTZ,
   timezone TEXT,
   delivery_preference TEXT NOT NULL DEFAULT 'all' CHECK (delivery_preference IN ('all', 'action_required', 'on_demand')),
@@ -20,6 +22,11 @@ CREATE TABLE neo_notification_preferences (
   digest_minute INTEGER NOT NULL DEFAULT 540 CHECK (digest_minute BETWEEN 0 AND 1439),
   weekly_day INTEGER NOT NULL DEFAULT 1 CHECK (weekly_day BETWEEN 0 AND 6)
 );
+
+CREATE INDEX idx_neo_notification_verified_inbox
+  ON inbox_events ((payload_json::jsonb->'notificationIngress'->>'phone'), receipt_order)
+  WHERE event_type = 'whatsapp_message' AND privacy_erased_at IS NULL
+    AND payload_json::jsonb ? 'notificationIngress';
 
 CREATE TABLE neo_notification_permissions (
   participant_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -38,6 +45,7 @@ CREATE TABLE neo_notification_templates (
   language TEXT NOT NULL,
   version INTEGER NOT NULL CHECK (version > 0),
   purpose TEXT NOT NULL,
+  event_types JSONB NOT NULL CHECK (jsonb_typeof(event_types) = 'array' AND jsonb_array_length(event_types) > 0),
   category TEXT NOT NULL CHECK (category IN ('utility', 'marketing', 'authentication')),
   status TEXT NOT NULL CHECK (status IN ('draft', 'pending', 'approved', 'rejected', 'paused', 'disabled', 'unavailable')),
   variables JSONB NOT NULL CHECK (jsonb_typeof(variables) = 'array'),
@@ -78,6 +86,7 @@ CREATE TABLE neo_notification_intents (
   supersede_key TEXT,
   delivery_mode TEXT NOT NULL CHECK (delivery_mode IN ('immediate', 'scheduled', 'daily_digest', 'weekly_digest')),
   expires_at TIMESTAMPTZ NOT NULL,
+  digest_due_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL,
   ordinal BIGINT GENERATED ALWAYS AS IDENTITY,
   intent JSONB NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
@@ -87,7 +96,9 @@ CREATE TABLE neo_notification_intents (
   UNIQUE (participant_id, deduplication_key)
 );
 CREATE INDEX idx_neo_notification_intent_delivery ON neo_notification_intents (delivery_id, ordinal);
-CREATE INDEX idx_neo_notification_intent_sweep ON neo_notification_intents (participant_id, delivery_mode, created_at)
+CREATE INDEX idx_neo_notification_intent_sweep ON neo_notification_intents (digest_due_at, ordinal)
+  WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at IS NOT NULL;
+CREATE INDEX idx_neo_notification_intent_expiry ON neo_notification_intents (expires_at)
   WHERE delivery_id IS NULL AND suppressed_reason IS NULL;
 CREATE INDEX idx_neo_notification_intent_supersede
   ON neo_notification_intents (participant_id, purpose, supersede_key, ordinal DESC) WHERE supersede_key IS NOT NULL;
