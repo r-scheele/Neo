@@ -10,17 +10,22 @@ import type { CapabilityPresentationMetadata } from "../src/shared/presentation/
  * appointment-specific code in the repository.
  */
 
-export const appointmentContract = defineProviderCapability<Record<string, unknown>, Record<string, unknown>>({
-  id: "appointments.book",
-  version: "appointments-book-v1",
+const followUp = (id: `${string}.${string}`) => defineProviderCapability<Record<string, unknown>, Record<string, unknown>>({
+  id,
+  version: `${id}-v1`,
   ownerDomain: "appointments",
   effect: "consequential",
-  permissions: ["appointments.book"],
-  policyVersion: "appointments-book-policy-v1",
-  resultSchemaVersion: "appointments-book-result-v1",
+  permissions: [id],
+  policyVersion: `${id}-policy-v1`,
+  resultSchemaVersion: `${id}-result-v1`,
   input: (value) => value as Record<string, unknown>,
   output: (value) => value as Record<string, unknown>,
 });
+
+export const appointmentContract = followUp("appointments.book");
+export const appointmentConfirmContract = followUp("appointments.confirm");
+export const appointmentCancelContract = followUp("appointments.cancel");
+export const appointmentRescheduleContract = followUp("appointments.reschedule");
 
 export const appointmentMetadata: CapabilityPresentationMetadata = {
   contract: appointmentContract,
@@ -43,8 +48,8 @@ export const appointmentMetadata: CapabilityPresentationMetadata = {
     },
   ],
   followUps: [
-    { key: "appointments.confirm", label: "Confirm appointment", effect: "consequential" },
-    { key: "appointments.cancel", label: "Cancel appointment", effect: "consequential" },
-    { key: "appointments.reschedule", label: "Reschedule", effect: "consequential" },
+    { label: "Confirm appointment", contract: appointmentConfirmContract },
+    { label: "Cancel appointment", contract: appointmentCancelContract },
+    { label: "Reschedule", contract: appointmentRescheduleContract },
   ],
 };

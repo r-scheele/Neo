@@ -1,7 +1,7 @@
 import type { ChannelRoute } from "./platform/channel-routing";
 import type { MerchantNinVerificationOutcome } from "./nin-verification";
 
-export type MessageType = "text" | "image" | "video" | "audio" | "document" | "location" | "interactive" | "button" | "template" | "flow" | "order";
+export type MessageType = "text" | "image" | "video" | "audio" | "document" | "location" | "interactive" | "template" | "flow" | "order";
 
 export type WhatsAppInboundWebhookEvent = {
   eventId: string;

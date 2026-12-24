@@ -11,18 +11,12 @@ export const WHATSAPP_PRESENTATION_LIMITS = Object.freeze({
   buttons: 3,
   /** Max reply-button title characters (Meta; repo media-button path also checks it). */
   buttonTitle: 20,
-  /** Max reply-button id characters (Meta; repo media-button path also checks it). */
-  buttonId: 256,
   /** Max list rows total, including any "See more" row (enforced in repo). */
   listRows: 10,
-  /** Max list sections (enforced in repo). */
-  listSections: 10,
   /** Max list-row title characters (Meta). */
   listRowTitle: 24,
   /** Max list-row description characters (Meta). */
   listRowDescription: 72,
-  /** Max list-row id characters (Meta). */
-  listRowId: 200,
   /** Max list button ("Choose") text characters (Meta). */
   listButton: 20,
   /** Max header text characters (Meta). */

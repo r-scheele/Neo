@@ -58,7 +58,7 @@ test("11+ choices -> paginated list with 9 candidates on the first page", () => 
 test("11+ choices with a trusted link -> single summary text, not pagination", () => {
   const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
   const decision = selectPresentation(
-    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all", showsFullResults: true } }),
     caps,
     WINDOW_OPEN,
   );
@@ -69,7 +69,7 @@ test("11+ choices with a trusted link -> single summary text, not pagination", (
 });
 
 test("over-long non-restricted label -> numbered text fallback", () => {
-  const decision = selectPresentation(interaction({ choices: [choice("a".repeat(25), { effect: "prepare" })] }), caps, WINDOW_OPEN);
+  const decision = selectPresentation(interaction({ choices: [choice("a".repeat(25))] }), caps, WINDOW_OPEN);
   assert.equal(decision.component, "text");
   assert.equal(decision.reason, "numbered_text_fallback");
   assert.equal(decision.fallbackReason, "overlong_label");
@@ -87,6 +87,16 @@ test("over-long restricted label -> numbered text fallback with protected reason
 
 test("duplicate labels are rejected at validation", () => {
   assert.throws(() => selectPresentation(interaction({ choices: [choice("Yes"), choice("Yes")] }), caps, WINDOW_OPEN), PresentationValidationError);
+});
+
+test("generic labels like 'yes please', 'okay', and 'y' are rejected on restricted choices", () => {
+  for (const label of ["yes please", "okay", "y", "Yes, please"]) {
+    assert.throws(
+      () => selectPresentation(interaction({ choices: [choice(label, { effect: "financial" })], expiresAt: "2026-12-25T00:00:00.000Z" }), caps, WINDOW_OPEN),
+      PresentationValidationError,
+      `label "${label}" should be rejected`,
+    );
+  }
 });
 
 test("blocked delivery -> blocked with the reason code", () => {

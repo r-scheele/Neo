@@ -7,9 +7,13 @@
 export type DeliveryTemplate = Readonly<{
   name: string;
   languageCode: string;
+  /** Optional header text parameters (the template header is fixed at approval). */
+  headerParameters?: readonly string[];
   bodyParameters: readonly string[];
   /** Template quick-reply buttons are fixed at approval; each maps to one choice by key. */
   quickReplies: readonly Readonly<{ index: number; choiceKey: string }>[];
+  /** Optional URL button (the template button is fixed at approval; only the URL varies). */
+  urlButton?: Readonly<{ index: number; url: string }>;
 }>;
 
 export type DeliveryEligibility =

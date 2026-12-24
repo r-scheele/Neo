@@ -19,6 +19,11 @@ export type InteractionAction = Readonly<{
 }>;
 
 export type InteractionChoice = Readonly<{
+  /**
+   * Unique key within this interaction. This is what a template quick reply's `choiceKey`
+   * matches on (not `action.id`, which may repeat for a field with several options).
+   */
+  key: string;
   label: string;
   description?: string;
   action: InteractionAction;
@@ -29,6 +34,8 @@ export type InteractionChoice = Readonly<{
 export type InteractionTrustedLink = Readonly<{
   url: string;
   buttonText: string;
+  /** When true, the link itself shows the full result set, so over-long lists collapse to it. */
+  showsFullResults?: boolean;
 }>;
 
 /** A reference to an existing published Flow (the caller mints the per-send token). */
@@ -50,7 +57,7 @@ export type Interaction = Readonly<{
   trustedLink?: InteractionTrustedLink;
   publishedFlowReference?: PublishedFlowReference;
   scope: InteractionScope;
-  /** Required whenever any choice is a capability action (restricted); optional otherwise. */
+  /** Required whenever any choice has an effect other than "read"; optional otherwise. */
   expiresAt?: string;
 }>;
 
@@ -66,7 +73,9 @@ const CAPABILITY_EFFECTS: readonly CapabilityEffect[] = [
 export const RESERVED_PAGINATION_LABELS: readonly string[] = ["see more", "more", "next"];
 
 /** Generic confirmations that a restricted action must never expose as its bare label. */
-export const GENERIC_ACTION_LABELS: readonly string[] = ["yes", "no", "ok", "sure", "confirm", "cancel"];
+export const GENERIC_ACTION_LABELS: readonly string[] = [
+  "yes", "no", "ok", "okay", "sure", "confirm", "cancel", "y", "n", "yeah", "yep", "yes please",
+];
 
 export class PresentationValidationError extends Error {
   constructor(readonly code: string, message?: string) {
@@ -89,6 +98,12 @@ export function normalizeLabel(value: string): string {
 
 export function normalizeReplyText(value: string): string {
   return normalizeLabel(value);
+}
+
+/** True when a normalised label is a bare affirmation/negation ("yes please", "okay", "y", …). */
+export function isGenericActionLabel(normalized: string): boolean {
+  const stripped = normalized.replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
+  return GENERIC_ACTION_LABELS.includes(stripped);
 }
 
 function nonEmpty(value: unknown, label: string): string {
@@ -154,16 +169,23 @@ export function assertValidInteraction(interaction: Interaction): void {
   }
 
   const labels = new Set<string>();
-  let hasRestrictedChoice = false;
+  const keys = new Set<string>();
+  let hasNonReadChoice = false;
   for (const choice of interaction.choices) {
     const label = nonEmpty(choice.label, "choice.label");
     noNewlines(label, "choice.label");
+    nonEmpty(choice.key, "choice.key");
     nonEmpty(choice.action.id, "choice.action.id");
     jsonSafe(choice.action.args, "choice.action.args");
     if (!isCapabilityEffect(choice.effect)) {
       throw new PresentationValidationError("invalid_interaction", `choice.effect is not a CapabilityEffect: ${String(choice.effect)}`);
     }
-    if (isCapabilityAction(choice.effect)) hasRestrictedChoice = true;
+    if (choice.effect !== "read") hasNonReadChoice = true;
+
+    if (keys.has(choice.key)) {
+      throw new PresentationValidationError("invalid_interaction", `Duplicate choice key: ${choice.key}`);
+    }
+    keys.add(choice.key);
 
     const normalized = normalizeLabel(label);
     if (labels.has(normalized)) {
@@ -173,13 +195,13 @@ export function assertValidInteraction(interaction: Interaction): void {
     if (RESERVED_PAGINATION_LABELS.includes(normalized)) {
       throw new PresentationValidationError("invalid_interaction", `Choice label is reserved for pagination: ${label}`);
     }
-    if (isCapabilityAction(choice.effect) && GENERIC_ACTION_LABELS.includes(normalized)) {
+    if (isCapabilityAction(choice.effect) && isGenericActionLabel(normalized)) {
       throw new PresentationValidationError("invalid_interaction", `A restricted choice must use a specific label, not "${label}".`);
     }
   }
 
-  if (hasRestrictedChoice && interaction.expiresAt === undefined) {
-    throw new PresentationValidationError("invalid_interaction", "An interaction with restricted choices requires an expiry.");
+  if (hasNonReadChoice && interaction.expiresAt === undefined) {
+    throw new PresentationValidationError("invalid_interaction", "An interaction with any non-read choice requires an expiry.");
   }
 
   if (interaction.trustedLink !== undefined) {

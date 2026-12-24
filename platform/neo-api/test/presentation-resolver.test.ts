@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderPresentation } from "../src/shared/presentation/renderer";
+import { offerIdFromControlId, renderPresentation } from "../src/shared/presentation/renderer";
 import { resolveOfferReply } from "../src/shared/presentation/resolver";
 import type { PresentationOffer, RenderPresentationResult } from "../src/shared/presentation/renderer";
 import type { PresentationReplyContext } from "../src/shared/presentation/resolver";
@@ -36,8 +36,13 @@ test("tapped control id resolves the choice by control_id", () => {
   }
 });
 
-test("exact label wins over position (typing 2 means the label 2)", () => {
+test("a numeric label that disagrees with its visible position is ambiguous", () => {
   const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4")] }));
+  assert.deepEqual(resolveOfferReply(offer, { text: "2" }, context()), { status: "rejected", reason: "ambiguous" });
+});
+
+test("a numeric label that agrees with its visible position resolves by label", () => {
+  const offer = offerFor(interaction({ choices: [choice("1"), choice("2"), choice("3")] }));
   const result = resolveOfferReply(offer, { text: "2" }, context());
   assert.equal(result.status, "resolved");
   if (result.status === "resolved") {
@@ -83,8 +88,8 @@ test("partial text is never guessed", () => {
 
 test("restricted choices never resolve by number or ordinal", () => {
   const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial" }), choice("Cancel appointment", { effect: "consequential" })], expiresAt: "2026-12-25T00:00:00.000Z" }));
-  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context()), { status: "rejected", reason: "restricted_requires_exact" });
-  assert.deepEqual(resolveOfferReply(offer, { text: "the first one" }, context()), { status: "rejected", reason: "restricted_requires_exact" });
+  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context()), { status: "rejected", reason: "restricted_requires_exact", label: "Pay now" });
+  assert.deepEqual(resolveOfferReply(offer, { text: "the first one" }, context()), { status: "rejected", reason: "restricted_requires_exact", label: "Pay now" });
 });
 
 test("restricted choices resolve by exact label and by control id, and ask to clear the offer", () => {
@@ -146,4 +151,24 @@ test("resolving returns a choice but never authorises or executes it", () => {
     assert.deepEqual(result.choice.action.args, { amount: 100 });
     assert.equal(result.choice.effect, "financial");
   }
+});
+
+test("a custom see-more label resolves when typed", () => {
+  const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
+  const result = renderPresentation(interaction({ choices }), undefined, { ...opts, seeMoreLabel: "More choices" });
+  assert.equal(result.status, "rendered");
+  if (result.status !== "rendered") throw new Error("unreachable");
+  assert.deepEqual(resolveOfferReply(result.offer, { text: "More choices" }, context()), { status: "paginate", nextOffset: 9 });
+});
+
+test("offerIdFromControlId reads both choice and see-more control ids", () => {
+  const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
+  const result = renderPresentation(interaction({ choices }), undefined, opts);
+  assert.equal(result.status, "rendered");
+  if (result.status !== "rendered") throw new Error("unreachable");
+  const choiceId = result.offer.controls.find((control) => control.kind === "choice")!.controlId;
+  const seeMoreId = result.offer.controls.find((control) => control.kind === "see_more")!.controlId;
+  assert.equal(offerIdFromControlId(choiceId), "offer-1");
+  assert.equal(offerIdFromControlId(seeMoreId), "offer-1");
+  assert.equal(offerIdFromControlId("not-a-control-id"), undefined);
 });

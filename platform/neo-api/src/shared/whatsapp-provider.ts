@@ -28,7 +28,7 @@ const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 
-const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "button", "template", "flow", "order"];
+const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
 
 export const mockWhatsAppProvider: WhatsAppProvider = {
   name: "mock",
@@ -458,9 +458,14 @@ type MetaMessageContext = {
   rawPayload: unknown;
 };
 
+/** Template quick replies arrive as a top-level "button"; normalise them to "interactive". */
+function normalizeInboundMessageType(type: string): MessageType {
+  return type === "button" ? "interactive" : type as MessageType;
+}
+
 function normalizeMetaMessageContext(context: MetaMessageContext): WhatsAppInboundWebhookEvent {
   const message = context.message;
-  const messageType = stringValue(message.type) ?? "text";
+  const messageType = normalizeInboundMessageType(stringValue(message.type) ?? "text");
   assertMessageType(messageType);
 
   const providerMessageId = required(stringValue(message.id), "Meta WhatsApp message id");

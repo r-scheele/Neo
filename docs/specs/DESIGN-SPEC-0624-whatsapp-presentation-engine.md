@@ -54,7 +54,7 @@ in code. This spec centralises all of them and adds the missing render/resolve s
 
 ### Preserved behaviors
 
-None — additive module; no existing file is modified.
+None — additive module; existing files are only extended with additive optional fields and batch inbound parsing.
 
 ## 3. Design
 

@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
+import { isCapabilityAction } from "../platform/domain-capability-contract";
 import type { WhatsAppInteractiveMessage, WhatsAppOutboundMessagePayload } from "../whatsapp-contracts";
 import type { DeliveryEligibility } from "./delivery-eligibility";
 import { assertValidInteraction, PresentationValidationError } from "./interaction";
-import type { Interaction, InteractionAction, InteractionScope } from "./interaction";
+import type { Interaction, InteractionChoice, InteractionScope, InteractionTrustedLink } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, SEE_MORE_LABEL, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, selectPresentation } from "./selector";
 import type { PresentationRouteCapabilities, SelectionDecision } from "./selector";
+
+export type PresentationOrigin = "conversational" | "notification";
 
 export type RenderPresentationOptions = Readonly<{
   /** Authoritative delivery eligibility from the owning programme (#515). */
@@ -14,6 +17,8 @@ export type RenderPresentationOptions = Readonly<{
   offerId: string;
   /** ISO instant for `issuedAt` and expiry bookkeeping. */
   now: string;
+  /** Where the offer originates; notification taps are never superseded by later offers. */
+  origin?: PresentationOrigin;
   /** Caller-minted Flow token; required to render a `flow` component. */
   flowToken?: string;
   /** "How to continue" copy for the flow delivery-failure fallback; required for `flow`. */
@@ -34,11 +39,14 @@ export type PresentationOffer = Readonly<{
   version: string;
   purpose: string;
   scope: InteractionScope;
+  origin: PresentationOrigin;
   expiresAt?: string;
   interaction: Interaction;
   controls: readonly PresentationControlBinding[];
   /** Choice indices that a typed reply may resolve against this round (numbered list / controls). */
   resolvableChoices: readonly number[];
+  /** Rendered "See more" label, so a custom label still resolves when typed. */
+  seeMoreLabel?: string;
   pagination?: Readonly<{ offset: number; pageSize: number; total: number }>;
 }>;
 
@@ -75,9 +83,9 @@ function stableStringify(value: unknown): string {
   return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
 }
 
-/** Opaque control id bound to the offer, the subject version, and the action content. */
-function choiceControlId(offerId: string, index: number, version: string, action: InteractionAction): string {
-  const digest = createHash("sha256").update(`${version}\u0000${action.id}\u0000${stableStringify(action.args)}`).digest("hex").slice(0, 12);
+/** Opaque control id bound to the offer, the subject version, the choice key, and the action. */
+function choiceControlId(offerId: string, index: number, version: string, choice: InteractionChoice): string {
+  const digest = createHash("sha256").update(`${version}\u0000${choice.key}\u0000${choice.action.id}\u0000${stableStringify(choice.action.args)}`).digest("hex").slice(0, 12);
   return `${offerId}.${index}.${digest}`;
 }
 
@@ -86,13 +94,21 @@ function seeMoreControlId(offerId: string, nextOffset: number): string {
 }
 
 /**
- * Reads the offer id back out of a choice control id (`<offerId>.<index>.<digest>`), so the
- * caller can load the exact offer a notification tap belongs to. Returns undefined for
- * anything that is not a choice control id (e.g. a "See more" id).
+ * Reads the offer id back out of a control id, so the caller can load the exact offer a
+ * notification tap belongs to. Handles choice ids (`<offerId>.<index>.<digest>`) and
+ * "See more" ids (`<offerId>.see_more.<offset>`).
  */
 export function offerIdFromControlId(controlId: string): string | undefined {
-  const match = /^(.*)\.(\d{1,})\.([0-9a-f]{12})$/.exec(controlId);
-  return match ? match[1] : undefined;
+  const choice = /^(.*)\.(\d{1,})\.([0-9a-f]{12})$/.exec(controlId);
+  if (choice) return choice[1];
+  const seeMore = /^(.*)\.see_more\.(\d{1,})$/.exec(controlId);
+  if (seeMore) return seeMore[1];
+  return undefined;
+}
+
+/** Appends a trusted link to a body so it is never silently dropped from a native surface. */
+function withLink(body: string, trustedLink: InteractionTrustedLink | undefined): string {
+  return trustedLink === undefined ? body : `${body}\n\n${trustedLink.buttonText}: ${trustedLink.url}`;
 }
 
 /** Full text body, preserving header, footer, descriptions and any trusted link. */
@@ -103,7 +119,8 @@ function composedTextBody(interaction: Interaction): string {
   if (interaction.choices.length > 0) {
     const numbered = interaction.choices.map((choice, index) => {
       const description = choice.description?.trim();
-      return `${index + 1}. ${choice.label}${description ? ` — ${description}` : ""}`;
+      const line = `${index + 1}. ${choice.label}${description ? ` — ${description}` : ""}`;
+      return isCapabilityAction(choice.effect) ? `${line} — reply "${choice.label}"` : line;
     }).join("\n");
     parts.push(numbered);
   }
@@ -149,20 +166,29 @@ function defaultListButtonText(value: string | undefined): string {
   return text === "" ? "Choose" : text;
 }
 
-function buildOffer(interaction: Interaction, options: RenderPresentationOptions, controls: PresentationControlBinding[], decision: SelectionDecision): PresentationOffer {
+function buildOffer(
+  interaction: Interaction,
+  options: RenderPresentationOptions,
+  controls: PresentationControlBinding[],
+  decision: SelectionDecision,
+  origin: PresentationOrigin,
+): PresentationOffer {
   const resolvableChoices = decision.reason === "numbered_text_fallback"
     ? interaction.choices.map((_, index) => index)
     : controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
+  const seeMoreLabel = decision.paginated ? truncate(options.seeMoreLabel ?? SEE_MORE_LABEL, L.listRowTitle) : undefined;
   return {
     offerId: options.offerId,
     issuedAt: options.now,
     version: interaction.version,
     purpose: interaction.purpose,
     scope: interaction.scope,
+    origin,
     ...(interaction.expiresAt !== undefined ? { expiresAt: interaction.expiresAt } : {}),
     interaction,
     controls,
     resolvableChoices,
+    ...(seeMoreLabel ? { seeMoreLabel } : {}),
     ...(decision.paginated ? { pagination: { offset: decision.candidates[0] ?? 0, pageSize: LIST_PAGE_CONTENT_ROWS, total: decision.total } } : {}),
   };
 }
@@ -186,8 +212,10 @@ export function renderPresentation(
   if (decision.component === "blocked") return { status: "blocked", reasonCode: decision.blockedReasonCode!, decision };
   if (decision.component === "failed") return { status: "failed", decision };
 
+  const origin: PresentationOrigin = options.origin ?? (options.deliveryEligibility.mode === "template" ? "notification" : "conversational");
+
   if (decision.component === "template") {
-    return renderTemplate(interaction, options, decision);
+    return renderTemplate(interaction, options, decision, origin);
   }
 
   const offset = decision.candidates[0] ?? 0;
@@ -198,12 +226,12 @@ export function renderPresentation(
   if (decision.component === "buttons") {
     interactive = {
       type: "button",
-      body: truncate(interaction.body, L.body),
+      body: truncate(withLink(interaction.body, interaction.trustedLink), L.body),
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttons: decision.candidates.map((choiceIndex) => {
         const choice = interaction.choices[choiceIndex]!;
-        const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
+        const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice);
         controls.push({ kind: "choice", controlId, choiceIndex });
         return { id: controlId, title: choice.label };
       }),
@@ -211,7 +239,7 @@ export function renderPresentation(
   } else if (decision.component === "list") {
     const rows = decision.candidates.map((choiceIndex) => {
       const choice = interaction.choices[choiceIndex]!;
-      const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
+      const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice);
       controls.push({ kind: "choice", controlId, choiceIndex });
       const description = choice.description === undefined || choice.description.trim() === "" ? undefined : truncate(choice.description, L.listRowDescription);
       return { id: controlId, title: choice.label, ...(description ? { description } : {}) };
@@ -225,7 +253,7 @@ export function renderPresentation(
     }
     interactive = {
       type: "list",
-      body: truncate(interaction.body, L.listBody),
+      body: truncate(withLink(interaction.body, interaction.trustedLink), L.listBody),
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttonText: truncate(defaultListButtonText(options.listButtonText), L.listButton),
@@ -249,7 +277,7 @@ export function renderPresentation(
     }
     interactive = {
       type: "flow",
-      body: truncate(interaction.body, L.body),
+      body: truncate(withLink(interaction.body, interaction.trustedLink), L.body),
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttonText: truncate(flow.buttonText, L.flowCta),
@@ -258,10 +286,10 @@ export function renderPresentation(
       screen: flow.screen,
       ...(flow.flowAction ? { flowAction: flow.flowAction } : {}),
     };
-    deliveryFailureFallback = textPayload(options.flowFailureText);
+    deliveryFailureFallback = textPayload(truncate(options.flowFailureText, L.textBody));
   }
 
-  const offer = buildOffer(interaction, options, controls, decision);
+  const offer = buildOffer(interaction, options, controls, decision, origin);
 
   if (interactive !== undefined) {
     return {
@@ -276,7 +304,7 @@ export function renderPresentation(
 
   // A summary-with-link is exactly one message; a numbered text fallback paginates at the 4096 limit.
   if (decision.reason === "summary_with_link") {
-    return { status: "rendered", payload: textPayload(summaryTextBody(interaction)), continuationPayloads: [], offer, decision };
+    return { status: "rendered", payload: textPayload(truncate(summaryTextBody(interaction), L.textBody)), continuationPayloads: [], offer, decision };
   }
   const pages = splitTextPages(composedTextBody(interaction), L.textBody);
   const [payload, ...continuationPayloads] = pages.map(textPayload);
@@ -287,6 +315,7 @@ function renderTemplate(
   interaction: Interaction,
   options: RenderPresentationOptions,
   decision: SelectionDecision,
+  origin: PresentationOrigin,
 ): RenderPresentationResult {
   const eligibility = options.deliveryEligibility;
   if (eligibility.mode !== "template") throw new Error("unreachable");
@@ -296,18 +325,26 @@ function renderTemplate(
   }
 
   const choiceIndexByKey = new Map<string, number>();
-  interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.action.id, index));
+  interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.key, index));
 
   const controls: PresentationControlBinding[] = [];
   const quickReplyComponents: Record<string, unknown>[] = [];
   const seenIndexes = new Set<number>();
+
+  if (template.urlButton !== undefined) {
+    if (!Number.isInteger(template.urlButton.index) || template.urlButton.index < 0) {
+      throw new PresentationValidationError("invalid_template", `Template URL button index must be a non-negative integer: ${String(template.urlButton.index)}`);
+    }
+    seenIndexes.add(template.urlButton.index);
+  }
+
   const sorted = [...template.quickReplies].sort((a, b) => a.index - b.index);
   for (const quickReply of sorted) {
     if (!Number.isInteger(quickReply.index) || quickReply.index < 0) {
       throw new PresentationValidationError("invalid_template", `Template quick reply index must be a non-negative integer: ${String(quickReply.index)}`);
     }
     if (seenIndexes.has(quickReply.index)) {
-      throw new PresentationValidationError("invalid_template", `Duplicate template quick reply index: ${quickReply.index}`);
+      throw new PresentationValidationError("invalid_template", `Duplicate template button index: ${quickReply.index}`);
     }
     seenIndexes.add(quickReply.index);
     const choiceIndex = choiceIndexByKey.get(quickReply.choiceKey);
@@ -315,21 +352,36 @@ function renderTemplate(
       throw new PresentationValidationError("unknown_choice_key", `Template quick reply references an unknown choice key: ${quickReply.choiceKey}`);
     }
     const choice = interaction.choices[choiceIndex]!;
-    const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
+    const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice);
     controls.push({ kind: "choice", controlId, choiceIndex });
     quickReplyComponents.push({ type: "button", sub_type: "quick_reply", index: String(quickReply.index), parameters: [{ type: "payload", payload: controlId }] });
   }
 
   const components: Record<string, unknown>[] = [];
+  if (template.headerParameters !== undefined && template.headerParameters.length > 0) {
+    components.push({ type: "header", parameters: template.headerParameters.map((text) => ({ type: "text", text })) });
+  }
   if (template.bodyParameters.length > 0) {
     components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
   }
   components.push(...quickReplyComponents);
+  if (template.urlButton !== undefined) {
+    let url: URL;
+    try {
+      url = new URL(template.urlButton.url);
+    } catch {
+      throw new PresentationValidationError("invalid_template", "Template URL button requires an absolute URL.");
+    }
+    if (url.protocol !== "https:") {
+      throw new PresentationValidationError("invalid_template", "Template URL button must be an https URL.");
+    }
+    components.push({ type: "button", sub_type: "url", index: String(template.urlButton.index), parameters: [{ type: "text", text: template.urlButton.url }] });
+  }
 
   const payload: WhatsAppOutboundMessagePayload = {
     messageType: "template",
     template: { name: template.name, languageCode: template.languageCode, components },
   };
-  const offer = buildOffer(interaction, options, controls, decision);
+  const offer = buildOffer(interaction, options, controls, decision, origin);
   return { status: "rendered", payload, continuationPayloads: [], offer, decision };
 }

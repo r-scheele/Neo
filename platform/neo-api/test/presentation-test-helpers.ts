@@ -14,13 +14,15 @@ export const WINDOW_CLOSED = { deliveryEligibility: { mode: "blocked", reasonCod
 
 export function choice(
   label: string,
-  options: { description?: string; effect?: CapabilityEffect; id?: string; args?: Record<string, unknown> } = {},
+  options: { description?: string; effect?: CapabilityEffect; id?: string; key?: string; args?: Record<string, unknown> } = {},
 ): InteractionChoice {
+  const actionId = options.id ?? `action.${label}`;
   return {
+    key: options.key ?? actionId,
     label,
     ...(options.description !== undefined ? { description: options.description } : {}),
-    action: { id: options.id ?? `action.${label}`, args: options.args ?? {} },
-    effect: options.effect ?? "prepare",
+    action: { id: actionId, args: options.args ?? {} },
+    effect: options.effect ?? "read",
   };
 }
 

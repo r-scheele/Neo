@@ -66,7 +66,7 @@ test("paginated list second page has no See more", () => {
 test("a paginated list with a trusted link renders a single summary message", () => {
   const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
   const result = rendered(renderPresentation(
-    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all", showsFullResults: true } }),
     undefined,
     opts,
   ));
@@ -79,7 +79,7 @@ test("a paginated list with a trusted link renders a single summary message", ()
 
 test("one interaction renders at most one message", () => {
   const cases = [
-    interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)), trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)), trustedLink: { url: "https://example.com/all", buttonText: "See all", showsFullResults: true } }),
     interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)) }),
     interaction({ choices: [choice("A"), choice("B")] }),
     interaction({ trustedLink: { url: "https://example.com/pay", buttonText: "Pay" } }),
@@ -91,7 +91,7 @@ test("one interaction renders at most one message", () => {
 });
 
 test("renders a numbered text fallback body with full labels", () => {
-  const result = rendered(renderPresentation(interaction({ choices: [choice("a".repeat(25), { effect: "prepare" })] }), undefined, opts));
+  const result = rendered(renderPresentation(interaction({ choices: [choice("a".repeat(25))] }), undefined, opts));
   assert.equal(result.payload.messageType, "text");
   assert.match(result.payload.body!, /1\. a{25}/);
   assert.deepEqual(result.continuationPayloads, []);

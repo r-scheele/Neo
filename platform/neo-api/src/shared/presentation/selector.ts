@@ -124,9 +124,9 @@ export function selectPresentation(
 
   if (listEligible) {
     if (total > L.listRows) {
-      // More than one list page. If a trusted link is supplied, collapse to a single
-      // short summary message with that link (each message may be billable). Never mint a link.
-      if (interaction.trustedLink !== undefined) {
+      // More than one list page. Collapse to a single short summary message only when the
+      // caller declares the link shows the full results (each message may be billable). Never mint a link.
+      if (interaction.trustedLink?.showsFullResults === true) {
         return { component: "text", reason: "summary_with_link", candidates: [], total, paginated: false };
       }
       const page = range(offset, Math.min(total, offset + LIST_PAGE_CONTENT_ROWS));

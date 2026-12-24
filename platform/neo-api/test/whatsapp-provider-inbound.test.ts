@@ -26,7 +26,7 @@ test("button quick-reply webhooks are accepted with payload as body and quoted i
     }] } }] }],
   });
   const event = provider.parseInboundWebhook(rawBody);
-  assert.equal(event.messageType, "button");
+  assert.equal(event.messageType, "interactive");
   assert.equal(event.body, "offer-1.0.abcdef123456");
   assert.equal(event.buttonText, "Confirm appointment");
   assert.equal(event.quotedMessageId, "wamid.quoted-1");
@@ -40,7 +40,7 @@ test("button webhooks fall back to text when there is no payload", () => {
     entry: [{ changes: [{ field: "messages", value: { messages: [{ id: "wamid.btn-2", from: "2348012345678", type: "button", button: { text: "Open menu" } }] } }] }],
   });
   const event = provider.parseInboundWebhook(rawBody);
-  assert.equal(event.messageType, "button");
+  assert.equal(event.messageType, "interactive");
   assert.equal(event.body, "Open menu");
 });
 

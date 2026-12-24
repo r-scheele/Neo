@@ -22,11 +22,9 @@ function offerFor(source: ReturnType<typeof interaction>, renderOpts: Partial<{ 
   return (result as Extract<RenderPresentationResult, { status: "rendered" }>).offer;
 }
 
-test("repair: exact label wins over position when they disagree", () => {
+test("repair: a numeric label that disagrees with its visible position is ambiguous", () => {
   const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4")] }));
-  const result = resolveOfferReply(offer, { text: "2" }, ctx());
-  assert.equal(result.status, "resolved");
-  if (result.status === "resolved") assert.equal(result.choice.label, "2");
+  assert.deepEqual(resolveOfferReply(offer, { text: "2" }, ctx()), { status: "rejected", reason: "ambiguous" });
 });
 
 test("repair: numbers resolve against the current page, not hidden choices", () => {
@@ -46,7 +44,7 @@ test("repair: 'See more' resolves to pagination", () => {
 
 test("repair: external_communication is restricted (no number/ordinal)", () => {
   const offer = offerFor(interaction({ choices: [choice("Send", { effect: "external_communication" })], expiresAt: "2026-12-25T00:00:00.000Z" }));
-  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, ctx()), { status: "rejected", reason: "restricted_requires_exact" });
+  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, ctx()), { status: "rejected", reason: "restricted_requires_exact", label: "Send" });
 });
 
 test("repair: generic label on a restricted choice is rejected at validation", () => {

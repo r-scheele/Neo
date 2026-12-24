@@ -14,20 +14,20 @@ import type { CapabilityPresentationMetadata } from "../src/shared/presentation/
 import { PresentationValidationError } from "../src/shared/presentation/interaction";
 import { SCOPE } from "./presentation-test-helpers";
 
-const contract = defineProviderCapability<Record<string, unknown>, Record<string, unknown>>({
-  id: "appointments.book",
-  version: "appointments-book-v1",
+const capability = (id: `${string}.${string}`, effect: "consequential" | "read" = "consequential") => defineProviderCapability<Record<string, unknown>, Record<string, unknown>>({
+  id,
+  version: `${id}-v1`,
   ownerDomain: "appointments",
-  effect: "consequential",
-  permissions: ["appointments.book"],
-  policyVersion: "appointments-book-policy-v1",
-  resultSchemaVersion: "appointments-book-result-v1",
+  effect,
+  permissions: [id],
+  policyVersion: `${id}-policy-v1`,
+  resultSchemaVersion: `${id}-result-v1`,
   input: (value) => value as Record<string, unknown>,
   output: (value) => value as Record<string, unknown>,
 });
 
 const metadata: CapabilityPresentationMetadata = {
-  contract,
+  contract: capability("appointments.book"),
   title: "Book appointment",
   body: "Review and confirm.",
   fields: [
@@ -35,18 +35,19 @@ const metadata: CapabilityPresentationMetadata = {
     { key: "date", label: "Which date?", required: true },
   ],
   followUps: [
-    { key: "appointments.confirm", label: "Confirm appointment", effect: "consequential" },
-    { key: "appointments.cancel", label: "Cancel appointment", effect: "consequential" },
+    { label: "Confirm appointment", contract: capability("appointments.confirm") },
+    { label: "Cancel appointment", contract: capability("appointments.cancel") },
   ],
 };
 
 const options = { version: "v1", scope: SCOPE, expiresAt: "2026-12-25T00:00:00.000Z" };
 
-test("deriveNextInteraction builds follow-up choices with the contract effect and trusted action ids", () => {
+test("deriveNextInteraction builds follow-up choices with the contract effect and ids", () => {
   const derived = deriveNextInteraction(metadata, { service: "Consultation", date: "2026-12-30" }, options);
   assert.equal(derived.purpose, "appointments.book");
   assert.equal(derived.choices.length, 2);
   assert.equal(derived.choices[0]!.action.id, "appointments.confirm");
+  assert.equal(derived.choices[0]!.key, "appointments.confirm");
   assert.deepEqual(derived.choices[0]!.action.args, { service: "Consultation", date: "2026-12-30" });
   assert.equal(derived.choices[0]!.effect, "consequential");
 });
@@ -79,6 +80,13 @@ test("only scalar values reach args", () => {
   );
 });
 
+test("NaN values are rejected", () => {
+  assert.throws(
+    () => deriveNextInteraction(metadata, { service: "Consultation", date: Number.NaN }, options),
+    (error: unknown) => error instanceof PresentationValidationError && error.code === "non_scalar",
+  );
+});
+
 test("nextRequiredField returns the first missing required field in declared order", () => {
   assert.equal(nextRequiredField(metadata, {}), "service");
   assert.equal(nextRequiredField(metadata, { service: "Consultation" }), "date");
@@ -95,12 +103,13 @@ test("invalid metadata is rejected (empty options)", () => {
   assert.throws(() => assertValidPresentationMetadata(bad), PresentationValidationError);
 });
 
-test("deriveFieldInteraction derives option choices with a prepare effect and trusted ids", () => {
+test("deriveFieldInteraction derives option choices with a prepare effect, trusted ids, and unique keys", () => {
   const derived = deriveFieldInteraction(metadata, "service", options);
   assert.equal(derived.choices.length, 2);
   assert.equal(derived.choices[0]!.label, "Consultation");
   assert.equal(derived.choices[0]!.effect, "prepare");
   assert.equal(derived.choices[0]!.action.id, "appointments.book.select.service");
+  assert.equal(derived.choices[0]!.key, "appointments.book.select.service.Consultation");
   assert.deepEqual(derived.choices[0]!.action.args, { service: "Consultation" });
 });
 

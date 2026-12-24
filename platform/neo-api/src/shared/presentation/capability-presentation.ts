@@ -1,12 +1,12 @@
-import type { CapabilityEffect, ProviderCapabilityContract } from "../platform/domain-capability-contract";
+import type { ProviderCapabilityContract } from "../platform/domain-capability-contract";
 import { assertValidInteraction, isCapabilityEffect, PresentationValidationError } from "./interaction";
 import type { Interaction, InteractionChoice, InteractionScope } from "./interaction";
 
 /**
  * Declarative presentation metadata for a capability operation: its required inputs, where
  * each input's options come from, and the trusted follow-up actions that may be offered next.
- * The operation's effect and id come from a real `ProviderCapabilityContract`; follow-up
- * action ids are server-owned. A raw provider response can never create an action.
+ * The operation's and each follow-up's id and effect come from real `ProviderCapabilityContract`s,
+ * never from a self-declaration. A raw provider response can never create an action.
  */
 
 export type PresentationOptionValue = Readonly<{ value: string; label: string }>;
@@ -26,11 +26,10 @@ export type PresentationField = Readonly<{
 }>;
 
 export type PresentationFollowUp = Readonly<{
-  /** Trusted action id, drawn from the capability contract. */
-  key: string;
   label: string;
   description?: string;
-  effect: CapabilityEffect;
+  /** The real capability contract; the action id (`contract.id`) and effect come from it. */
+  contract: ProviderCapabilityContract<unknown, unknown>;
 }>;
 
 export type CapabilityPresentationMetadata = Readonly<{
@@ -50,17 +49,23 @@ function nonEmpty(value: unknown, label: string): string {
 }
 
 function isScalar(value: unknown): value is string | number | boolean {
-  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+  if (typeof value === "number") return Number.isFinite(value);
+  return typeof value === "string" || typeof value === "boolean";
+}
+
+function assertContract(contract: unknown, label: string): void {
+  if (contract === undefined || contract === null || typeof contract !== "object") {
+    throw new PresentationValidationError("invalid_metadata", `${label} must be a ProviderCapabilityContract.`);
+  }
+  const record = contract as { id?: unknown; effect?: unknown };
+  nonEmpty(record.id, `${label}.id`);
+  if (!isCapabilityEffect(record.effect)) {
+    throw new PresentationValidationError("invalid_metadata", `${label}.effect is not a CapabilityEffect.`);
+  }
 }
 
 export function assertValidPresentationMetadata(metadata: CapabilityPresentationMetadata): void {
-  if (metadata.contract === undefined || metadata.contract === null) {
-    throw new PresentationValidationError("invalid_metadata", "metadata.contract is required.");
-  }
-  nonEmpty(metadata.contract.id, "metadata.contract.id");
-  if (!isCapabilityEffect(metadata.contract.effect)) {
-    throw new PresentationValidationError("invalid_metadata", "metadata.contract.effect is not a CapabilityEffect.");
-  }
+  assertContract(metadata.contract, "metadata.contract");
   nonEmpty(metadata.title, "metadata.title");
   nonEmpty(metadata.body, "metadata.body");
   if (!Array.isArray(metadata.fields) || !Array.isArray(metadata.followUps)) {
@@ -89,13 +94,10 @@ export function assertValidPresentationMetadata(metadata: CapabilityPresentation
 
   const followUpKeys = new Set<string>();
   for (const followUp of metadata.followUps) {
-    nonEmpty(followUp.key, "followUp.key");
     nonEmpty(followUp.label, "followUp.label");
-    if (followUpKeys.has(followUp.key)) throw new PresentationValidationError("invalid_metadata", `duplicate followUp key: ${followUp.key}`);
-    followUpKeys.add(followUp.key);
-    if (!isCapabilityEffect(followUp.effect)) {
-      throw new PresentationValidationError("invalid_metadata", `followUp ${followUp.key} effect is not a CapabilityEffect: ${String(followUp.effect)}`);
-    }
+    assertContract(followUp.contract, "followUp.contract");
+    if (followUpKeys.has(followUp.contract.id)) throw new PresentationValidationError("invalid_metadata", `duplicate followUp contract id: ${followUp.contract.id}`);
+    followUpKeys.add(followUp.contract.id);
   }
 }
 
@@ -110,10 +112,10 @@ export type DeriveInteractionOptions = Readonly<{
 
 /**
  * Derives the next Interaction (the follow-up/confirmation offer) from normalised values.
- * Only declared field keys are accepted, values must be scalars, and a value for a field
- * with an option source must be a member of its options. Required fields must be present.
- * A raw provider response with undeclared keys, non-scalars, or unknown option values is
- * rejected before any action id is minted; provider data can only ever reach `args`.
+ * Only declared field keys are accepted, values must be finite scalars, and a value for a
+ * field with an option source must be a member of its options. Required fields must be
+ * present. A raw provider response with undeclared keys, non-scalars, NaN, or unknown option
+ * values is rejected before any action id is minted; provider data can only ever reach `args`.
  */
 export function deriveNextInteraction(
   metadata: CapabilityPresentationMetadata,
@@ -136,7 +138,7 @@ export function deriveNextInteraction(
     }
     if (value !== undefined && value !== null) {
       if (!isScalar(value)) {
-        throw new PresentationValidationError("non_scalar", `Field "${field.key}" must be a scalar value.`);
+        throw new PresentationValidationError("non_scalar", `Field "${field.key}" must be a finite scalar value.`);
       }
       if (field.optionSource !== undefined && (typeof value !== "string" || !field.optionSource.options.some((option) => option.value === value))) {
         throw new PresentationValidationError("not_an_option", `Field "${field.key}" value is not one of the offered options.`);
@@ -146,10 +148,11 @@ export function deriveNextInteraction(
 
   const args: Readonly<Record<string, unknown>> = { ...normalizedValues };
   const choices: InteractionChoice[] = metadata.followUps.map((followUp) => ({
+    key: followUp.contract.id,
     label: followUp.label,
     ...(followUp.description !== undefined && followUp.description !== "" ? { description: followUp.description } : {}),
-    action: { id: followUp.key, args },
-    effect: followUp.effect,
+    action: { id: followUp.contract.id, args },
+    effect: followUp.contract.effect,
   }));
 
   const interaction: Interaction = {
@@ -183,7 +186,8 @@ export function nextRequiredField(
 /**
  * Derives the Interaction that collects one declared input from its option source. Selecting
  * an option stages a value (`effect: "prepare"`): it never authorises an action, and the
- * staged value is carried only in `args`, never in the action id.
+ * staged value is carried only in `args`, never in the action id. Each option gets a unique
+ * choice key so a template quick reply cannot collide.
  */
 export function deriveFieldInteraction(
   metadata: CapabilityPresentationMetadata,
@@ -201,6 +205,7 @@ export function deriveFieldInteraction(
   }
 
   const choices: InteractionChoice[] = field.optionSource.options.map((option) => ({
+    key: `${metadata.contract.id}.select.${field.key}.${option.value}`,
     label: option.label,
     action: { id: `${metadata.contract.id}.select.${field.key}`, args: { [field.key]: option.value } },
     effect: "prepare",

@@ -40,7 +40,7 @@ export type RejectionReason =
 export type PresentationResolution =
   | { status: "resolved"; choice: ResolvedChoice; by: "control_id" | "number" | "ordinal" | "label"; clearOffer: boolean }
   | { status: "paginate"; nextOffset: number }
-  | { status: "rejected"; reason: RejectionReason };
+  | { status: "rejected"; reason: RejectionReason; label?: string };
 
 const ORDINALS: Readonly<Record<string, number>> = {
   first: 0, "1st": 0,
@@ -77,11 +77,6 @@ function positionIndex(normalized: string, total: number): { index: number; kind
   return undefined;
 }
 
-/** The choice indices a typed reply may resolve against this round. */
-function visibleChoiceIndices(offer: PresentationOffer): number[] {
-  return [...offer.resolvableChoices];
-}
-
 function resolvedChoice(offer: PresentationOffer, choiceIndex: number, by: "control_id" | "number" | "ordinal" | "label"): PresentationResolution {
   const choice = offer.interaction.choices[choiceIndex]!;
   return {
@@ -116,43 +111,50 @@ export function resolveOfferReply(
   if (context.goal !== offer.scope.goal) return { status: "rejected", reason: "foreign_goal" };
   if (context.subjectVersion !== offer.version) return { status: "rejected", reason: "subject_version_changed" };
 
-  // A tapped control id identifies its own offer: the caller loads that offer (via
-  // `offerIdFromControlId`) and resolves the tap against it. A later conversational offer
-  // must not supersede it. Expiry, scope, and version checks above still apply.
-  if (input.tappedId !== undefined && input.tappedId !== "") {
+  const isTap = input.tappedId !== undefined && input.tappedId !== "";
+  // Typed replies and taps on conversational offers are superseded by a later offer. A
+  // notification-origin offer's tap self-identifies (via offerIdFromControlId) and is not.
+  if ((!isTap || offer.origin === "conversational") && context.currentOfferId !== offer.offerId) {
+    return { status: "rejected", reason: "superseded" };
+  }
+
+  if (isTap) {
     const binding = offer.controls.find((control) => control.controlId === input.tappedId);
     if (binding === undefined) return { status: "rejected", reason: "unknown_id" };
     if (binding.kind === "see_more") return { status: "paginate", nextOffset: binding.nextOffset };
     return resolvedChoice(offer, binding.choiceIndex, "control_id");
   }
 
-  // Typed replies resolve only against the current conversational offer (or the offer of the
-  // quoted message, which the caller passes as currentOfferId). A later offer supersedes.
-  if (context.currentOfferId !== offer.offerId) return { status: "rejected", reason: "superseded" };
-
   const text = normalizeReplyText(input.text ?? "");
   if (text === "") return { status: "rejected", reason: "unrecognized" };
 
-  // Reserved pagination aliases route to the next page when one exists.
-  if (RESERVED_PAGINATION_LABELS.includes(text)) {
+  // Reserved pagination aliases (and a custom "See more" label) route to the next page.
+  if (RESERVED_PAGINATION_LABELS.includes(text) || (offer.seeMoreLabel !== undefined && normalizeLabel(offer.seeMoreLabel) === text)) {
     const seeMore = offer.controls.find((control) => control.kind === "see_more");
     return seeMore ? { status: "paginate", nextOffset: seeMore.nextOffset } : { status: "rejected", reason: "unrecognized" };
   }
 
-  const visible = visibleChoiceIndices(offer);
+  const visible = [...offer.resolvableChoices];
 
-  // Exact label matches first (typing "2" means the label "2", not position 2).
   const labelMatches = visible.filter((choiceIndex) => normalizeLabel(offer.interaction.choices[choiceIndex]!.label) === text);
-  if (labelMatches.length === 1) return resolvedChoice(offer, labelMatches[0]!, "label");
+  const position = positionIndex(text, visible.length);
+
+  // Exact label match. When the text is also a position that points at a DIFFERENT visible
+  // choice (e.g. a numeric label across pages), reject as ambiguous rather than guessing.
+  if (labelMatches.length === 1) {
+    if (position !== undefined && visible[position.index] !== labelMatches[0]!) {
+      return { status: "rejected", reason: "ambiguous" };
+    }
+    return resolvedChoice(offer, labelMatches[0]!, "label");
+  }
   if (labelMatches.length > 1) return { status: "rejected", reason: "ambiguous" };
 
   // Positions resolve only against the visible page, numbered as the customer sees them.
-  const position = positionIndex(text, visible.length);
   if (position !== undefined) {
     const choiceIndex = visible[position.index]!;
     const choice = offer.interaction.choices[choiceIndex]!;
     if (isCapabilityAction(choice.effect)) {
-      return { status: "rejected", reason: "restricted_requires_exact" };
+      return { status: "rejected", reason: "restricted_requires_exact", label: choice.label };
     }
     return resolvedChoice(offer, choiceIndex, position.kind);
   }

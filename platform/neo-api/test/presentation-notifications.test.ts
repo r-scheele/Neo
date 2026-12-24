@@ -99,7 +99,7 @@ test("a template requires a name and language code", () => {
 });
 
 test("a tapped control id identifies its own offer and is not superseded by a later offer", () => {
-  const notifResult = renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "in_session" }, offerId: "offer-notif", now: NOW });
+  const notifResult = renderPresentation(appointmentInteraction(), caps, { deliveryEligibility: { mode: "in_session" }, origin: "notification", offerId: "offer-notif", now: NOW });
   assert.equal(notifResult.status, "rendered");
   if (notifResult.status !== "rendered") throw new Error("unreachable");
   const tapId = notifResult.offer.controls[0]!.controlId;

@@ -30,7 +30,7 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
     const definition = appointmentMetadata.fields.find((candidate) => candidate.key === field)!;
     const offerId = `offer-step-${step}`;
     if (definition.optionSource) {
-      const interaction = deriveFieldInteraction(appointmentMetadata, field, { version, scope });
+      const interaction = deriveFieldInteraction(appointmentMetadata, field, { version, scope, expiresAt: "2026-12-25T00:00:00.000Z" });
       const result = renderPresentation(interaction, caps, { deliveryEligibility: { mode: "in_session" }, offerId, now });
       assert.equal(result.status, "rendered");
       if (result.status !== "rendered") throw new Error("unreachable");
@@ -84,8 +84,8 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
   assert.equal(rescheduled.status, "resolved");
   if (rescheduled.status === "resolved") assert.equal(rescheduled.choice.action.id, "appointments.reschedule");
 
-  // Restricted actions never resolve by number.
-  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context("offer-review")), { status: "rejected", reason: "restricted_requires_exact" });
+  // Restricted actions never resolve by number, and the rejection names what to type.
+  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context("offer-review")), { status: "rejected", reason: "restricted_requires_exact", label: "Confirm appointment" });
 });
 
 test("the appointment fixture contains no appointment-specific WhatsApp code", () => {
