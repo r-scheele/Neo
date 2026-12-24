@@ -287,34 +287,8 @@ export class EnvError extends Error {
   }
 }
 
-export type PostgresPoolSettings = {
-  max: number; connectionTimeoutMillis: number; idleTimeoutMillis: number;
-  queryTimeoutMillis: number; statementTimeoutMillis: number; shutdownTimeoutMillis: number;
-};
-
-/** PostgreSQL pool tuning. A timeout of 0 disables it, except for shutdown, which is always bounded. */
-export function readPostgresPoolSettings(source: EnvSource, issues: string[]): PostgresPoolSettings {
-  const integer = (field: string, fallback: number, minimum: number, maximum = 2_147_483_647): number => {
-    const raw = blankToUndefined(source[field]);
-    if (raw === undefined) return fallback;
-    const value = Number(raw);
-    if (/^\d+$/.test(raw) && value >= minimum && value <= maximum) return value;
-    issues.push(`${field} must be a whole number from ${minimum} to ${maximum}.`);
-    return fallback;
-  };
-  return {
-    max: integer("POSTGRES_POOL_MAX", 10, 1, 1_000),
-    connectionTimeoutMillis: integer("POSTGRES_CONNECT_TIMEOUT_MS", 5_000, 0),
-    idleTimeoutMillis: integer("POSTGRES_IDLE_TIMEOUT_MS", 30_000, 0),
-    queryTimeoutMillis: integer("POSTGRES_QUERY_TIMEOUT_MS", 30_000, 0),
-    statementTimeoutMillis: integer("POSTGRES_STATEMENT_TIMEOUT_MS", 0, 0),
-    shutdownTimeoutMillis: integer("POSTGRES_SHUTDOWN_TIMEOUT_MS", 5_000, 1),
-  };
-}
-
 export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   const issues: string[] = [];
-  readPostgresPoolSettings(source, issues);
   const appEnv = readAppEnv(source.APP_ENV, issues);
   if (appEnv !== "staging" && hasStagingEnvironmentMarkers(source)) {
     issues.push("APP_ENV must be explicitly set to staging when staging settings are present.");

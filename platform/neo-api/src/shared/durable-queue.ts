@@ -4,7 +4,6 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { isConnectionLossError, isDatabaseError, TransactionOutcomeUnknownError } from "./postgres-errors";
 import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
@@ -61,14 +60,6 @@ export class TransientProviderError extends Error {
 }
 
 export class TemporaryRegistrationRejection extends TransientProviderError {}
-
-/** The database failed while checking whether a send is allowed, so this message was not sent. */
-export class SendCheckFailedError extends Error {
-  constructor(options: { cause: unknown }) {
-    super("The send could not be checked.", options);
-    this.name = "SendCheckFailedError";
-  }
-}
 
 export class DurableOutboxPreDispatchError extends Error {
   constructor(readonly code: string, readonly retryable = false) {
@@ -427,9 +418,7 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
 export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand, error: unknown, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   const durable = usesDurableOutboxDispatch(command);
   const marked = durableOutboxDispatchStarted(command);
-  // Dispatch commits its marker before it sends, so a connection lost without one preceded any send.
-  const unstarted = durable && !marked && (isConnectionLossError(error) || error instanceof TransactionOutcomeUnknownError);
-  if (durable && (marked || !(unstarted || error instanceof DurableOutboxPreDispatchError))) {
+  if (durable && (marked || !(error instanceof DurableOutboxPreDispatchError))) {
     const reference = (!marked || dispatchMarker(command)?.attempt === command.leaseOwner)
       && error instanceof AmbiguousProviderError && isDispatchReference(error.providerReference)
       ? error.providerReference : undefined;
@@ -465,7 +454,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     });
   }
   const preDispatch = error instanceof DurableOutboxPreDispatchError ? error : undefined;
-  const retryable = durable ? unstarted || preDispatch?.retryable === true : isTransientProviderFailure(error);
+  const retryable = durable ? preDispatch?.retryable === true : isTransientProviderFailure(error);
   const terminal = command.attempts >= command.maxAttempts || !retryable;
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = durable
@@ -607,10 +596,6 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
           throw new AmbiguousProviderError(
             "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
           );
-        }
-        // The handler returned, so unless it skipped the send it may have sent: reconcile and keep the reference.
-        if (isDatabaseError(error) && !result?.providerReference?.startsWith("superseded:")) {
-          throw new AmbiguousProviderError("Provider outcome requires verification.", result?.providerReference);
         }
         throw error;
       }
@@ -1254,8 +1239,6 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
 
 export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
-  // A handler may have sent before its database failed, so that failure never retries the job.
-  if (isDatabaseError(error)) return false;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
   return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);

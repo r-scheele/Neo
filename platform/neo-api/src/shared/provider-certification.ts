@@ -10,8 +10,6 @@ import type { LogisticsProvider } from "./shipments";
 import type { UploadStorage } from "./uploads";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "./whatsapp-contracts";
 import type { NinVerificationProvider } from "./nin-verification";
-import { SendCheckFailedError } from "./durable-queue";
-import { isConnectionLossError, isDatabaseError } from "./postgres-errors";
 
 export const PROVIDER_CAPABILITIES = ["whatsapp", "meta_catalogue", "payment", "refund", "logistics", "object_storage", "identity", "payout"] as const;
 export type ProviderCapability = (typeof PROVIDER_CAPABILITIES)[number];
@@ -352,12 +350,7 @@ export function assertProviderCertificationEvidenceTarget(
 
 export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
-    try {
-      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
-    } catch (error) {
-      if (isDatabaseError(error) || isConnectionLossError(error)) throw new SendCheckFailedError({ cause: error });
-      throw error;
-    }
+    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
   };
   return {
