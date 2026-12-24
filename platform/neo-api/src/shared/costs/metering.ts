@@ -4,13 +4,24 @@ import { recordCost, type CostInput } from "./events";
 import { findCostRate, findCostFx, priceCostQuantity } from "./pricing";
 
 // Cost observations must never undo an authoritative provider settlement.
-export async function observeOperatingCost(db: AppDatabase, source: string, observe: () => Promise<unknown>) {
+export async function observeOperatingCost(db: AppDatabase, input: {
+  workspaceId: string; participantId?: string; source: string; capability: string;
+  sourceOperationId: string; correlationId?: string; occurredAt: Date;
+}, observe: () => Promise<unknown>) {
+  const key = [input.workspaceId, input.source, input.sourceOperationId];
   await db.execute("SAVEPOINT neo_operating_cost_observation");
   try {
     await observe();
+    await db.execute("DELETE FROM neo_cost_metering_gaps WHERE workspace_id=$1 AND source=$2 AND source_operation_id=$3", key);
   } catch (error) {
     await db.execute("ROLLBACK TO SAVEPOINT neo_operating_cost_observation");
-    console.warn("neo.operating_cost.observation_failed", { source, ...operationErrorMetadata(error) });
+    await db.execute(`INSERT INTO neo_cost_metering_gaps
+      (workspace_id,source,source_operation_id,participant_id,capability,correlation_id,occurred_at)
+      SELECT $1,$2,$3,$4,$5,$6,$7
+      WHERE $4::text IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=$4 AND identity_state <> 'erased' FOR SHARE)
+      ON CONFLICT (workspace_id,source,source_operation_id) DO NOTHING`,
+    [...key, input.participantId ?? null, input.capability, input.correlationId ?? null, input.occurredAt.toISOString()]);
+    console.warn("neo.operating_cost.observation_failed", { source: input.source, ...operationErrorMetadata(error) });
   } finally {
     await db.execute("RELEASE SAVEPOINT neo_operating_cost_observation");
   }
@@ -92,7 +103,7 @@ export function recordWhatsAppCost(db: AppDatabase, input: WhatsAppCostInput) {
     operation: input.category === "authentication" && input.internationalAuthentication ? "send-international" : "send", unit: "message",
     quantity: input.billing === "unknown" ? null : "1",
     evidence: input.billing === "free" ? "non_billable" : input.billing === "billable" ? "actual" : "pending",
-  });
+  }, input.billing !== "unknown");
 }
 
 function whatsAppServiceMonth(at: Date, timeZone: string) {

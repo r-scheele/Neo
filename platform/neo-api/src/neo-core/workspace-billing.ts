@@ -663,11 +663,13 @@ export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: 
       settledUnits: actual.tokens, settledCostNanos: actual.costNanos,
       ...(usage && { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens }),
     }, now);
-    await observeOperatingCost(tx, "model_settlement", () => recordModelCost(tx, {
+    const cost = {
       workspaceId: scope.workspaceId, participantId: scope.actorUserId, sourceOperationId: scope.operationId,
       correlationId: scope.turnKey, operation: scope.operation, provider: costProvider, model: quote.model,
       occurredAt: new Date(reserved.recorded_at), outcome, usage,
-    }));
+    };
+    await observeOperatingCost(tx, { ...cost, source: "model_settlement", capability: "planner" },
+      () => recordModelCost(tx, cost));
   });
 }
 

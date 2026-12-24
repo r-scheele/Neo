@@ -4,7 +4,9 @@ import { createUser } from "../src/commerce/commerce";
 import { createNeoTask, settleNeoTask } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { reserveOperatingCost } from "../src/shared/costs/budgets";
-import { recordCost, type CostInput } from "../src/shared/costs/events";
+import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
+import { allocateCost } from "../src/shared/costs/allocation";
+import { observeOperatingCost } from "../src/shared/costs/metering";
 import { readOperatingCostReport } from "../src/shared/costs/reports";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { postJournalTransaction, reverseJournalTransaction } from "../src/shared/finance/ledger";
@@ -93,8 +95,11 @@ test("reports reconcile real revenue and failed work to completed tasks, disting
 
   await reverseJournalTransaction(db, { ...journal, transactionId: posted.id, sourceType: "refund", sourceId: "test",
     sourceEventId: "cost-test-reversed", idempotencyKey: "cost-test-reversed", occurredAt: next.toISOString() });
-  const zero = await query();
+  const zero = await readOperatingCostReport(db, { ...params, until: new Date("2026-12-01") });
   assert.equal(zero.economics.recognisedRevenueNgnMinor, "0");
+  assert.equal((await readOperatingCostReport(db, { ...params, from: next, until: new Date("2026-12-01") })).economics.recognisedRevenueNgnMinor, "-40");
+  assert.equal((await query()).economics.recognisedRevenueNgnMinor, "40");
+  assert.equal((await readOperatingCostReport(db, { ...params, capability: "job_discovery" })).economics.recognisedRevenueNgnMinor, null);
   assert.equal(zero.economics.marginPercent, null);
   assert.equal(zero.economics.contributionNgnMinor, "-300.000000000000000000");
   const alone = await readOperatingCostReport(db, { ...params, ...foreign });
@@ -107,4 +112,36 @@ test("reports reconcile real revenue and failed work to completed tasks, disting
   assert.equal(today.from, "2040-01-01T00:00:00.000Z");
   const month = await readOperatingCostReport(db, { ...owner, period: "month", asOf: new Date("2040-05-15T02:00:00Z") });
   assert.equal(month.from, "2040-05-01T00:00:00.000Z");
+});
+
+test("H3 a corrected shared event restates recipient amounts on the same basis", async () => {
+  const owner = await workspace("+2348030517020");
+  const other = await workspace("+2348030517021");
+  const event = await recordCost(db, { environment: "test", product: "discovery", operation: "read", market: "NG", category: "call",
+    unit: "request", provider: "report-shared", sourceOperationId: "shared", attemptId: "one", capability: "discovery", occurredAt: date,
+    quantity: "1", evidence: "actual", outcome: "success", disposition: "overhead", observed: { currency: "NGN", amountMinor: "1" } });
+  await allocateCost(db, { environment: "test", rootEventId: event.id, expectedVersion: 0, basis: "equal", recipients: [owner, other], unallocatedWeight: 1 });
+  await adjustCost(db, { environment: "test", eventId: event.id, reconciliationRef: "shared-correction", currency: "NGN", amountMinor: "2" });
+  const report = await readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf: new Date("2040-01-01") });
+  assert.equal(report.totals.allocatedNgnMinor, "0.666666666666666666");
+});
+
+test("M4 reports include durable evidence of a failed observation", async () => {
+  const owner = await workspace("+2348030517022");
+  await db.transaction((tx) => observeOperatingCost(tx, { ...owner, source: "fixture", capability: "discovery",
+    sourceOperationId: "gap-1", occurredAt: date }, async () => { throw new Error("Synthetic observation failure."); }));
+  const report = await readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf: new Date("2040-01-01") });
+  assert.equal(report.meteringGaps, 1);
+});
+
+test("M8 customer group references are stable without returning the participant ID", async () => {
+  const owner = await workspace("+2348030517023");
+  await recordCost(db, { ...owner, participantId: owner.actorUserId, product: "discovery", operation: "read", market: "NG",
+    category: "call", unit: "request", provider: "report-opaque", sourceOperationId: "opaque", attemptId: "one", capability: "discovery",
+    occurredAt: date, quantity: "1", evidence: "actual", outcome: "success", observed: { currency: "NGN", amountMinor: "1" } });
+  const query = () => readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf: new Date("2040-01-01") });
+  const ref = (await query()).groups.find((row) => row.group === "customer")?.key;
+  assert.ok(ref);
+  assert.notEqual(ref, owner.actorUserId);
+  assert.equal((await query()).groups.find((row) => row.group === "customer")?.key, ref);
 });

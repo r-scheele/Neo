@@ -5,7 +5,7 @@ import { insertAuditLogAsync } from "../shared/audit";
 import { boundOperatingCost, reconcileOperatingReservation, reserveOperatingCost } from "../shared/costs/budgets";
 import { adjustCost, findCurrentCost, recordCost, type CostInput } from "../shared/costs/events";
 import { observeOperatingCost } from "../shared/costs/metering";
-import { findCostRateVersion, priceCostQuantity } from "../shared/costs/pricing";
+import { firecrawlRateKey, findCostRateVersion, priceCostQuantity } from "../shared/costs/pricing";
 import type { AppDatabase } from "../shared/db";
 import { DeferredCommandError, enqueueOutboxCommand, isRetryablePostgresError, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
@@ -433,8 +433,8 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
 }
 
 async function firecrawlCostInput(db: AppDatabase, row: Row) {
-  const workspace = await db.queryOne<{ environment: AppEnv; market: string; task_id: string | null; started_at: string | Date | null }>(`
-    SELECT w.environment,w.country_code AS market,t.id AS task_id,r.occurred_at AS started_at FROM neo_workspaces w
+  const workspace = await db.queryOne<{ environment: AppEnv; task_id: string | null; started_at: string | Date | null }>(`
+    SELECT w.environment,t.id AS task_id,r.occurred_at AS started_at FROM neo_workspaces w
     LEFT JOIN neo_tasks t ON t.tenant_id=w.id AND t.id=$2
     LEFT JOIN neo_cost_reservations r ON r.workspace_id=w.id AND r.environment=w.environment
       AND r.source_operation_id=$3 AND r.attempt_id='read' AND r.category='read'
@@ -442,18 +442,17 @@ async function firecrawlCostInput(db: AppDatabase, row: Row) {
   if (!workspace) return;
   return {
     workspaceId: row.workspace_id, participantId: row.participant_user_id ?? undefined,
-    taskId: workspace.task_id ?? undefined, environment: workspace.environment, market: workspace.market,
-    activityId: row.id, sourceOperationId: row.id, attemptId: "read", category: "read",
-    capability: "public_read", provider: "firecrawl", product: "firecrawl", operation: row.operation,
-    unit: "credit", occurredAt: new Date(workspace.started_at ?? row.submitted_at), volumeAccount: row.provider_id,
+    taskId: workspace.task_id ?? undefined, environment: workspace.environment, ...firecrawlRateKey(row.operation),
+    activityId: row.id, sourceOperationId: row.id, attemptId: "read",
+    capability: "public_read", occurredAt: new Date(workspace.started_at ?? row.submitted_at), volumeAccount: row.provider_id,
   };
 }
 
 async function meterFirecrawl(db: AppDatabase, row: Row, state: State, cost: Cost | null, version?: number) {
   if (row.source_erased || row.state === "queued" || row.cached_read_id) return;
-  await observeOperatingCost(db, "firecrawl_settlement", async () => {
-    const key = await firecrawlCostInput(db, row);
-    if (!key) return;
+  const key = await firecrawlCostInput(db, row);
+  if (!key) return;
+  await observeOperatingCost(db, { ...key, source: "firecrawl_settlement" }, async () => {
     const outcome: CostInput["outcome"] = state === "unknown" ? "unknown" : state === "complete" ? "success" : "failure";
     const evidence: CostInput["evidence"] = !cost ? "pending"
       : cost.basis === "estimated" ? "estimated" : cost.basis === "waived" ? "non_billable" : "actual";

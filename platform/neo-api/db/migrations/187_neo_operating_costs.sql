@@ -51,8 +51,10 @@ CREATE TABLE neo_cost_rates (
   verified_on DATE NOT NULL,
   confidence TEXT NOT NULL CHECK (confidence IN ('verified', 'estimated', 'unverified')),
   CHECK (confidence <> 'unverified' OR tiers IS NULL),
-  UNIQUE (provider, product, model, operation, market, category, unit, effective_at)
+  import_sequence BIGINT GENERATED ALWAYS AS IDENTITY
 );
+CREATE INDEX idx_neo_cost_rate_lookup ON neo_cost_rates
+  (provider,product,model,operation,market,category,unit,effective_at DESC,verified_on DESC,import_sequence DESC);
 
 CREATE TABLE neo_cost_fx_rates (
   id TEXT PRIMARY KEY,
@@ -113,7 +115,7 @@ CREATE TABLE neo_cost_events (
   corrects_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
   revision INTEGER NOT NULL DEFAULT 0,
   CONSTRAINT neo_cost_revision_shape CHECK ((corrects_id IS NULL AND revision = 0 AND state <> 'adjusted')
-    OR (corrects_id IS NOT NULL AND revision > 0 AND state IN ('adjusted', 'missing') AND reconciliation_ref IS NOT NULL)),
+    OR (corrects_id IS NOT NULL AND revision > 0 AND state IN ('adjusted', 'actual', 'estimated', 'missing') AND reconciliation_ref IS NOT NULL)),
   CONSTRAINT neo_cost_amount_state CHECK ((state IN ('pending', 'missing')) = (amount_minor IS NULL)),
   CONSTRAINT neo_cost_owner_required CHECK (disposition = 'overhead' OR workspace_id IS NOT NULL OR participant_id IS NOT NULL),
   CONSTRAINT neo_cost_native_ngn CHECK (currency IS DISTINCT FROM 'NGN' OR fx_ratio IS NOT DISTINCT FROM 1),
@@ -167,12 +169,18 @@ WHERE NOT EXISTS (
   SELECT 1 FROM neo_cost_events later WHERE later.corrects_id=coalesce(event.corrects_id,event.id) AND later.revision > event.revision
 );
 
+CREATE FUNCTION neo_cost_weighted_share(amount NUMERIC, weight BIGINT, total_weight BIGINT)
+RETURNS NUMERIC(48,18) LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT div(amount * 1000000000000000000 * weight, total_weight) * 0.000000000000000001;
+$$;
+
 CREATE TABLE neo_cost_allocation_versions (
   id UUID PRIMARY KEY,
   event_id UUID NOT NULL REFERENCES neo_cost_events(id) ON DELETE CASCADE,
   version INTEGER NOT NULL CHECK (version > 0),
   basis TEXT NOT NULL CHECK (basis IN ('equal', 'weighted')),
   unallocated_weight BIGINT NOT NULL CHECK (unallocated_weight >= 0),
+  total_weight BIGINT NOT NULL CHECK (total_weight > unallocated_weight),
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   UNIQUE (event_id, version)
 );
@@ -260,18 +268,35 @@ CREATE TABLE neo_cost_reservations (
   soft_limit_ids UUID[] NOT NULL,
   settled_event_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
   settled_at TIMESTAMPTZ,
-  CHECK ((settled_event_id IS NULL) = (settled_at IS NULL)),
+  release_reason TEXT CHECK (release_reason ~ '^[a-z][a-z0-9_]{0,79}$'),
+  released_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  CHECK ((settled_event_id IS NULL AND release_reason IS NULL) = (settled_at IS NULL)),
+  CHECK (settled_event_id IS NULL OR release_reason IS NULL),
   UNIQUE (environment,scope_key,source_operation_id,attempt_id,category)
 );
-CREATE INDEX idx_neo_cost_held_scope ON neo_cost_reservations (environment,scope_key) WHERE settled_event_id IS NULL;
+CREATE INDEX idx_neo_cost_held_scope ON neo_cost_reservations (environment,scope_key) WHERE settled_at IS NULL;
 CREATE INDEX idx_neo_cost_held_participant ON neo_cost_reservations (participant_id) WHERE participant_id IS NOT NULL;
 CREATE INDEX idx_neo_cost_limit_participant ON neo_cost_budget_limits (participant_id) WHERE participant_id IS NOT NULL;
 
 CREATE TRIGGER neo_cost_budget_limits_immutable BEFORE UPDATE OR DELETE ON neo_cost_budget_limits
   FOR EACH ROW EXECUTE FUNCTION neo_cost_protect_scoped_evidence();
 
+CREATE TABLE neo_cost_metering_gaps (
+  workspace_id TEXT NOT NULL REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  participant_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  source_operation_id TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  correlation_id TEXT,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (workspace_id,source,source_operation_id)
+);
+
 CREATE OR REPLACE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  DELETE FROM neo_cost_metering_gaps WHERE participant_id = OLD.id;
+  UPDATE neo_cost_reservations SET released_by_user_id=NULL WHERE released_by_user_id=OLD.id;
   DELETE FROM neo_cost_reservations WHERE participant_id = OLD.id;
   DELETE FROM neo_cost_budget_limits WHERE participant_id = OLD.id;
   DELETE FROM neo_cost_allocation_shares WHERE participant_id = OLD.id;
@@ -279,4 +304,22 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+CREATE TRIGGER neo_cost_rates_no_truncate BEFORE TRUNCATE ON neo_cost_rates
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_fx_rates_no_truncate BEFORE TRUNCATE ON neo_cost_fx_rates
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_events_no_truncate BEFORE TRUNCATE ON neo_cost_events
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_allocation_versions_no_truncate BEFORE TRUNCATE ON neo_cost_allocation_versions
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_allocation_shares_no_truncate BEFORE TRUNCATE ON neo_cost_allocation_shares
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_limits_no_truncate BEFORE TRUNCATE ON neo_cost_budget_limits
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_reservations_no_truncate BEFORE TRUNCATE ON neo_cost_reservations
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_volumes_no_truncate BEFORE TRUNCATE ON neo_cost_volumes
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
+CREATE TRIGGER neo_cost_gaps_no_truncate BEFORE TRUNCATE ON neo_cost_metering_gaps
+  FOR EACH STATEMENT EXECUTE FUNCTION neo_cost_immutable();
 -- neo:dialect=end

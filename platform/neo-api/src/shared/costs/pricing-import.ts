@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppDatabase } from "../db";
-import type { RateKey } from "./pricing";
+import { firecrawlRateKey, type RateKey } from "./pricing";
 
 type SourcePrice = {
   provider: string;
@@ -23,7 +23,7 @@ type SourcePrice = {
 };
 
 type Tier = { from: string; minorPerUnit: string };
-type CompiledPrice = { key: RateKey; tiers?: Tier[]; free?: string; volumeGroup?: string };
+type CompiledPrice = { key: RateKey; tiers?: Tier[]; free?: string; volumeGroup?: string; confidence?: SourcePrice["confidence"] };
 const decimal = /^[0-9]{1,18}(\.[0-9]{1,12})?$/;
 const date = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -83,9 +83,9 @@ function compile(record: SourcePrice): CompiledPrice[] {
       ...(priced && long ? [{ key: { ...key, operation: "usage-long-context" }, tiers: flat(long, -4) }] : [])];
   }
   if (record.provider === "Firecrawl" && record.billingCategory === "credits") {
-    // The listed credit rate applies to the named plan only.
+    // The free-plan list price is a reference estimate until account-specific costs are reconciled.
     const operation = record.operation === "batch scrape" ? "batch" : record.operation.split(" ", 1)[0];
-    return [{ key: { ...raw, provider: "firecrawl", product: "firecrawl-free-payg", operation, category: "read" },
+    return [{ key: firecrawlRateKey(operation), confidence: priced ? "estimated" : record.confidence,
       tiers: priced ? flat(record.unitPrice!) : undefined, free: allowance(record.freeAllowance), volumeGroup: "firecrawl-free-payg" }];
   }
   const maps = record.tiers.filter((tier) => tier.fromRequests != null);
@@ -120,7 +120,7 @@ export function loadProviderPricing(db: AppDatabase, data: unknown) {
           ON CONFLICT (id) DO NOTHING`,
         [id, p.provider, p.product, p.model ?? "", p.operation, p.market, p.category, p.unit, record.currency,
           record.effectiveFrom ?? record.verifiedOn, record.effectiveTo, rule.tiers ? JSON.stringify(rule.tiers) : null,
-          rule.free ?? "0", record.markupBps ?? 0, record.sourceUrl, record.verifiedOn, record.confidence, evidence, rule.volumeGroup ?? null]);
+          rule.free ?? "0", record.markupBps ?? 0, record.sourceUrl, record.verifiedOn, rule.confidence ?? record.confidence, evidence, rule.volumeGroup ?? null]);
       }
     }
     return records.length;

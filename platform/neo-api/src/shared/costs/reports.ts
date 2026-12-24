@@ -32,6 +32,7 @@ type OperatingCostReport = {
   totals: CostTotals;
   groups: Array<{ group: ReportGroup; key: string | null } & CostTotals>;
   reservations: { reservedNgnMinor: string | null; held: number; unpriced: number };
+  meteringGaps: number;
   unpricedUsage: Array<{ provider: string; unit: string; quantity: string | null; count: number }>;
   budgetTargets: Array<{
     category: string | null; capability: string | null; provider: string | null; period: "day" | "month";
@@ -92,17 +93,22 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
           AND ($6::text IS NULL OR e.capability=$6) AND ($7::text IS NULL OR e.correlation_id=$7)
           AND (e.workspace_id=$1 OR (e.disposition='overhead' AND EXISTS (
             SELECT 1 FROM neo_cost_allocation_versions v JOIN neo_cost_allocation_shares s ON s.version_id=v.id
-            WHERE v.event_id=e.id AND s.workspace_id=$1)))
+            JOIN neo_cost_events b ON b.id=v.event_id
+            WHERE coalesce(b.corrects_id,b.id)=coalesce(e.corrects_id,e.id) AND s.workspace_id=$1)))
       ), current AS (
         SELECT DISTINCT ON (root_id) * FROM revisions e
         WHERE NOT EXISTS (
           SELECT 1 FROM neo_cost_events newer WHERE newer.corrects_id=e.root_id AND newer.revision>e.revision AND newer.recorded_at <= $5
         ) ORDER BY root_id,revision DESC
       ), allocated AS MATERIALIZED (
-        SELECT e.id,s.workspace_id,s.participant_id,s.task_id,s.amount_minor,s.ngn_minor
+        SELECT e.id,s.workspace_id,s.participant_id,s.task_id,
+          neo_cost_weighted_share(e.amount_minor,s.weight,v.total_weight) AS amount_minor,
+          neo_cost_weighted_share(e.ngn_minor,s.weight,v.total_weight) AS ngn_minor
         FROM current e
-        JOIN LATERAL (SELECT v.id FROM neo_cost_allocation_versions v WHERE v.event_id=e.id AND v.recorded_at <= $5
-          ORDER BY v.version DESC LIMIT 1) v ON true
+        JOIN LATERAL (SELECT v.id,v.total_weight FROM neo_cost_allocation_versions v
+          JOIN neo_cost_events b ON b.id=v.event_id AND coalesce(b.corrects_id,b.id)=e.root_id
+          WHERE b.revision<=e.revision AND v.recorded_at <= $5
+          ORDER BY b.revision DESC,v.version DESC LIMIT 1) v ON true
         JOIN neo_cost_allocation_shares s ON s.version_id=v.id
       ), spend AS MATERIALIZED (
         SELECT e.participant_id,e.task_id,e.capability,e.budget_category,e.provider,e.model,e.state,e.outcome,e.retry,e.disposition,
@@ -117,7 +123,7 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), totals AS (SELECT ${totalsSql} FROM spend),
       grouped AS (
         SELECT dimension."group",dimension.key,${totalsSql} FROM spend
-        CROSS JOIN LATERAL (VALUES ('customer',participant_id),('capability',capability),
+        CROSS JOIN LATERAL (VALUES ('customer',CASE WHEN participant_id IS NOT NULL THEN encode(sha256(convert_to(jsonb_build_array($1::text,participant_id)::text,'UTF8')),'hex') END),('capability',capability),
           ('provider',provider),('model',nullif(model,'')),('budget_category',budget_category)) dimension("group",key)
         WHERE dimension.key IS NOT NULL GROUP BY dimension."group",dimension.key
       ), task_roots AS (
@@ -133,21 +139,27 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), task_costs AS (
         SELECT t.root_id AS id, CASE WHEN bool_and(s.ngn_minor IS NOT NULL) THEN sum(s.ngn_minor) END AS amount
         FROM spend s JOIN task_roots t ON t.id=s.task_id GROUP BY t.root_id
-      ), cohort AS (
-        SELECT id FROM completed UNION SELECT id FROM task_costs
       ), originals AS (
-        SELECT c.id AS task_id,j.id FROM cohort c JOIN financial_journal_transactions j ON j.source_type='neo_task' AND j.source_id=c.id
-        WHERE j.reversal_of_transaction_id IS NULL AND j.occurred_at::timestamptz < $4 AND j.created_at::timestamptz <= $5
+        SELECT t.root_id AS task_id,j.id,j.occurred_at::timestamptz AS recognised_at
+        FROM task_roots t JOIN financial_journal_transactions j ON j.source_type='neo_task' AND j.source_id=t.id
+        WHERE j.reversal_of_transaction_id IS NULL AND j.created_at::timestamptz <= $5
+          AND $6::text IS NULL AND $7::text IS NULL
       ), ledger_refs AS (
-        SELECT task_id,id FROM originals
+        SELECT task_id,id FROM originals WHERE recognised_at >= $3 AND recognised_at < $4
         UNION ALL SELECT o.task_id,r.id FROM originals o JOIN financial_journal_transactions r ON r.reversal_of_transaction_id=o.id
-        WHERE r.occurred_at::timestamptz <= $5 AND r.created_at::timestamptz <= $5
+        WHERE r.occurred_at::timestamptz >= $3 AND r.occurred_at::timestamptz < $4 AND r.created_at::timestamptz <= $5
       ), revenue AS (
         SELECT refs.task_id,
           CASE WHEN bool_and(a.currency='NGN') THEN sum(CASE WHEN e.direction='credit' THEN e.amount::numeric ELSE -e.amount::numeric END) END AS amount
         FROM ledger_refs refs JOIN financial_journal_entries e ON e.journal_transaction_id=refs.id
         JOIN financial_accounts a ON e.account_id=a.id
         WHERE a.owner_type='platform' AND a.owner_id='neo' AND a.account_class='revenue' GROUP BY refs.task_id
+      ), cohort AS (
+        SELECT id FROM completed UNION SELECT id FROM task_costs UNION SELECT task_id FROM revenue
+      ), gaps AS (
+        SELECT count(*)::int AS count FROM neo_cost_metering_gaps g WHERE g.workspace_id=$1
+          AND g.occurred_at >= $3 AND g.occurred_at < $4 AND g.recorded_at <= $5
+          AND ($6::text IS NULL OR g.capability=$6) AND ($7::text IS NULL OR g.correlation_id=$7)
       ), ranked AS (
         SELECT t.amount,row_number() OVER (ORDER BY t.amount) AS rank,count(*) OVER () AS n FROM completed c
         JOIN task_costs t ON t.id=c.id WHERE t.amount IS NOT NULL
@@ -161,14 +173,14 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), economics AS (
         SELECT o.completed_count AS completions,o.priced_count AS "completedTasksWithCost",
           f.revenue::text AS "recognisedRevenueNgnMinor",f.covered AS "tasksWithRevenue",f.missing AS "tasksMissingRevenue",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"=0
+          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.count=0
             THEN (f.revenue-t."ngnMinor"::numeric)::text END AS "contributionNgnMinor",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"=0 AND f.revenue>0
+          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.count=0 AND f.revenue>0
             THEN round((f.revenue-t."ngnMinor"::numeric)*100/f.revenue, 6)::text END AS "marginPercent",
-          CASE WHEN t.missing+t.pending+t."missingFx"=0
+          CASE WHEN t.missing+t.pending+t."missingFx"+g.count=0
             THEN round(t."ngnMinor"::numeric/nullif(o.completed_count,0), 18)::text END AS "costPerSuccessfulOutcomeNgnMinor",
           o.median AS "medianSuccessfulOutcomeNgnMinor",o.p95 AS "p95SuccessfulOutcomeNgnMinor"
-        FROM outcomes o CROSS JOIN earnings f CROSS JOIN totals t
+        FROM outcomes o CROSS JOIN earnings f CROSS JOIN totals t CROSS JOIN gaps g
       )
       , reservations AS (
         SELECT sum(r.reserved_ngn_minor)::text AS "reservedNgnMinor",count(*)::int AS held,
@@ -187,12 +199,12 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
           AND ($6::text IS NULL OR capability IS NULL OR capability=$6)
         ORDER BY task_id,participant_id,budget_category,capability,provider,period,effective_at DESC
       )
-      SELECT to_jsonb(totals) AS totals,to_jsonb(economics) AS economics,to_jsonb(reservations) AS reservations,
+      SELECT to_jsonb(totals) AS totals,to_jsonb(economics) AS economics,to_jsonb(reservations) AS reservations,gaps.count AS "meteringGaps",
         coalesce((SELECT jsonb_agg(g ORDER BY g."group",g.key) FROM grouped g),'[]'::jsonb) AS groups,
         coalesce((SELECT jsonb_agg(u ORDER BY u.provider,u.unit) FROM unpriced u),'[]'::jsonb) AS "unpricedUsage",
         coalesce((SELECT jsonb_agg(to_jsonb(p) - 'expires_at') FROM target_versions p
           WHERE (p.expires_at IS NULL OR p.expires_at>$5) AND (p."softNgnMinor" IS NOT NULL OR p."hardNgnMinor" IS NOT NULL)),'[]'::jsonb) AS "budgetTargets"
-      FROM totals,economics,reservations`,
+      FROM totals,economics,reservations,gaps`,
     [workspaceId, environment, from, until, iso, input.capability ?? null, input.correlationId ?? null]);
     return { from, until, asOf: iso, ...report! };
   }, { requireTopLevel: true });

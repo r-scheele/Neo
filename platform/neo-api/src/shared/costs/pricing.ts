@@ -31,7 +31,7 @@ export function findCostRate(db: AppDatabase, key: RateKey, occurredAt: Date) {
       SELECT * FROM neo_cost_rates
       WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4 AND market=$5 AND category=$6
         AND unit=$7 AND effective_at <= $8
-      ORDER BY effective_at DESC LIMIT 1
+      ORDER BY effective_at DESC, verified_on DESC, import_sequence DESC LIMIT 1
     ) rate WHERE tiers IS NOT NULL AND confidence <> 'unverified' AND (expires_at IS NULL OR expires_at > $8)`,
   [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit, occurredAt.toISOString()]);
 }
@@ -50,8 +50,8 @@ export function findCostFx(db: AppDatabase, currency: string, occurredAt: Date) 
 export async function priceCostQuantity(db: AppDatabase, rate: CostRate, quantity: string, precedingUnits = "0") {
   const price = await db.queryOne<{ amount: string; free: string }>(`
     WITH volume AS (
-      SELECT greatest($3::numeric - monthly_free_units, 0) AS paid_start,
-        greatest($3::numeric + $2::numeric - monthly_free_units, 0) AS paid_end,
+      SELECT greatest($3::numeric, monthly_free_units) AS paid_start,
+        greatest($3::numeric + $2::numeric, monthly_free_units) AS paid_end,
         least($2::numeric, greatest(monthly_free_units - $3::numeric, 0)) AS free,
         markup_bps, tiers
       FROM neo_cost_rates WHERE id=$1
@@ -65,4 +65,8 @@ export async function priceCostQuantity(db: AppDatabase, rate: CostRate, quantit
       greatest(paid_start, lower_bound), 0) * price) * (10000 + markup_bps) * 0.0001, 18) AS amount, free::numeric(36,18) AS free
     FROM bands CROSS JOIN volume GROUP BY markup_bps, free`, [rate.id, quantity, precedingUnits]);
   return price!;
+}
+
+export function firecrawlRateKey(operation: string) {
+  return { provider: "firecrawl", product: "firecrawl", operation, market: "global", category: "read", unit: "credit" };
 }

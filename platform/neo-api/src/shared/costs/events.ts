@@ -92,15 +92,13 @@ function inputKey(input: CostAttempt) {
   return [input.environment, costScopeKey(input), input.sourceOperationId, input.attemptId, input.category];
 }
 
-function findRecordedCost(db: AppDatabase, input: CostAttempt) {
-  return db.queryOne<CostEvent>(`SELECT ${eventFields} FROM neo_cost_events
-    WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5 AND corrects_id IS NULL`,
-  inputKey(input));
-}
-
 export function findCurrentCost(db: AppDatabase, input: CostAttempt) {
   return db.queryOne<CostEvent & { root_id: string }>(`SELECT ${eventFields},root_id FROM neo_current_cost_events
     WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5`, inputKey(input));
+}
+
+function costEventFields({ root_id: _rootId, ...event }: CostEvent & { root_id: string }): CostEvent {
+  return event;
 }
 
 async function fx(db: AppDatabase, currency: string | null, date: Date) {
@@ -122,15 +120,28 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
   return db.transaction(async (tx) => {
     await lockCostScope(tx, input);
     const matchingReceipt = await findReceipt(tx, input);
-    if (matchingReceipt) return matchingReceipt;
-    const existing = await findRecordedCost(tx, input);
-    const revision = existing && resolveUnpriced && input.reconciliationRef
-      ? await tx.queryOne<{ revision: number; amount_minor: string | null }>(
-        "SELECT revision,amount_minor FROM neo_current_cost_events WHERE root_id=$1 AND participant_id IS NOT DISTINCT FROM $2 AND occurred_at=$3", [existing.id, input.participantId ?? null, input.occurredAt.toISOString()])
-      : undefined;
-    if (existing && (!revision || revision.amount_minor !== null)) return existing;
+    const latest = await findCurrentCost(tx, input);
+    const rootId = latest?.root_id;
+    const current = latest ? costEventFields(latest) : undefined;
+    const terminalEvidence = input.outcome !== "unknown" && input.evidence !== "pending";
+    const canResolve = current && current.amount_minor === null && terminalEvidence && (resolveUnpriced || current.state === "pending");
+    if (matchingReceipt && (!canResolve || matchingReceipt.id !== rootId || matchingReceipt.revision !== 0)) {
+      return matchingReceipt.id === rootId && current ? current : matchingReceipt;
+    }
+    if (current && !canResolve) return current;
+    const prior = canResolve ? await tx.queryOne<{ occurred_at: string | Date; same_measurement: boolean }>(
+      `SELECT root.occurred_at,
+         (latest.quantity IS NOT DISTINCT FROM $7::numeric AND latest.outcome=$8) AS same_measurement
+       FROM neo_cost_events root JOIN neo_cost_events latest ON latest.id=$6
+       WHERE root.id=$1 AND root.participant_id IS NOT DISTINCT FROM $2
+         AND root.task_id IS NOT DISTINCT FROM $3 AND root.provider=$4 AND root.unit=$5`,
+      [rootId, input.participantId ?? null, input.taskId ?? null, input.provider, input.unit,
+        current.id, input.quantity, input.outcome]) : undefined;
+    if (canResolve && !prior) throw new Error("Operating cost settlement does not match the original scope.");
+    const occurredAt = prior ? new Date(prior.occurred_at) : input.occurredAt;
+    const reconciliationRef = input.reconciliationRef ?? (canResolve ? `settlement:${rootId}:${current.revision + 1}` : undefined);
 
-    const rate = await findCostRate(tx, { ...input, operation: input.priceOperation ?? input.operation }, input.occurredAt);
+    const rate = await findCostRate(tx, { ...input, operation: input.priceOperation ?? input.operation }, occurredAt);
     const quantity = input.quantity;
     let amount = input.observed?.amountMinor ?? null;
     let free = null;
@@ -140,7 +151,7 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       let preceding = "0";
       if (rate.metered_by_volume) {
         if (!input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
-        preceding = await consumeCostVolume(tx, input, quantity, rate.volume_group);
+        preceding = await consumeCostVolume(tx, { ...input, occurredAt }, quantity, rate.volume_group);
       }
       const priced = await priceCostQuantity(tx, rate, quantity, preceding);
       amount ??= priced.amount;
@@ -148,10 +159,9 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     }
     // A confirmed waiver has zero operating cost even if no rate is on file.
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
-    const conversion = await fx(tx, currency, input.occurredAt);
-    if (existing && amount === null && quantity === null) return existing;
-    const state = amount === null ? !existing && input.evidence === "pending" ? "pending" : "missing"
-      : existing ? "adjusted"
+    const conversion = await fx(tx, currency, occurredAt);
+    if (current?.state === "missing" && amount === null && prior?.same_measurement) return current;
+    const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
@@ -164,8 +174,8 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       input.activityId ?? null, input.conversationId ?? null, input.correlationId ?? null, input.sourceOperationId, input.attemptId,
       input.retry ?? false, input.capability, input.provider, input.product, input.model ?? "", input.operation, input.market,
       input.category, input.unit, quantity, free, currency, amount, rate?.id ?? null, conversion.id, conversion.ratio,
-      conversion.on, input.occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
-      input.receiptRef ?? null, input.reconciliationRef ?? null, existing?.id ?? null, revision ? revision.revision + 1 : 0,
+      conversion.on, occurredAt.toISOString(), input.disposition ?? "direct", state, input.outcome,
+      matchingReceipt ? null : input.receiptRef ?? null, reconciliationRef ?? null, rootId ?? null, current ? current.revision + 1 : 0,
       input.budgetCategory ?? input.category, input.avoidedNgnMinor ?? null]))!;
   });
 }

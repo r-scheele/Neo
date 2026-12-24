@@ -46,7 +46,7 @@ test("pricing versions preserve past rates and use exact marginal tiers and date
   const historical = await findCostRate(db, key, new Date("2026-10-31T23:00:00Z"));
   assert.equal(historical?.id, "cached-v1");
   assert.deepEqual(await priceCostQuantity(db, historical!, "125"), {
-    amount: "0.000107500000000000", free: "10.000000000000000000",
+    amount: "0.000102500000000000", free: "10.000000000000000000",
   });
   assert.equal((await findCostRate(db, key, next))?.id, "cached-v2");
   assert.equal(await findCostRate(db, key, new Date("2026-12-01T00:00:00Z")), undefined);
@@ -161,7 +161,7 @@ test("budget holds serialize concurrent last-capacity attempts, survive a new pe
   assert.deepEqual(allowed?.softLimitIds, [policy]);
   assert.equal((await reserveOperatingCost(db, { ...base, attemptId: winner })).kind, "replay");
   assert.equal((await reserveOperatingCost(peer, { ...base, ...separate, attemptId: "isolated",
-    estimateNgnMinor: null })).kind, "reserved");
+    estimateNgnMinor: null })).kind, "unlimited");
   assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "missing", estimateNgnMinor: null })).kind, "paused");
   const pending = await settleOperatingCost(db, { ...base, attemptId: winner, quantity: null,
     evidence: "pending", outcome: "unknown" });
@@ -229,4 +229,137 @@ test("late measured usage keeps its native quantity while currency pricing is mi
   assert.equal(resolved.amount_minor, null);
   assert.equal(resolved.quantity, "12.000000000000000000");
   assert.equal((await db.queryOne<{ id: string }>("SELECT id FROM neo_current_cost_events WHERE root_id=$1", [pending.id]))?.id, resolved.id);
+});
+
+const reviewDate = new Date("2027-02-03T03:00:00Z");
+async function reviewBudget(suffix: string) {
+  const owner = await workspace(`+2348030517${suffix}`);
+  const input = { ...owner, ...key, provider: "review-fixture", category: "read", capability: "discovery",
+    sourceOperationId: "review", attemptId: "first", occurredAt: reviewDate, estimateNgnMinor: "90" };
+  const enable = () => db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month',$3,100)`, [crypto.randomUUID(), owner.workspaceId, "2027-02-01"]);
+  return { input, owner, enable };
+}
+
+test("H1 settled estimates and completed unpriced work release their holds", async () => {
+  const { input, enable } = await reviewBudget("011");
+  await enable();
+  await reserveOperatingCost(db, input);
+  await settleOperatingCost(db, { ...input, outcome: "success", quantity: "1", evidence: "estimated",
+    observed: { currency: "NGN", amountMinor: "20" } });
+  const second = { ...input, attemptId: "second", estimateNgnMinor: "80" };
+  assert.equal((await reserveOperatingCost(db, second)).kind, "reserved");
+  await settleOperatingCost(db, { ...second, outcome: "success", quantity: "2", evidence: "actual" });
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_reservations WHERE workspace_id=$1 AND settled_at IS NULL", [input.workspaceId]), undefined);
+});
+
+test("H1 unconfigured work creates no hold", async () => {
+  const { input } = await reviewBudget("012");
+  await reserveOperatingCost(db, input);
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_reservations WHERE workspace_id=$1", [input.workspaceId]), undefined);
+});
+
+test("H1 billing operators can release a stuck hold with an audited reason", async () => {
+  const { input, owner, enable } = await reviewBudget("013");
+  await enable();
+  await reserveOperatingCost(db, input);
+  const { releaseOperatingReservation } = await import("../src/shared/costs/budgets");
+  assert.equal(await releaseOperatingReservation(db, { ...input, actorUserId: owner.actorUserId, reason: "provider_confirmed_no_charge" }), true);
+  assert.equal((await db.queryOne<{ reason: string }>("SELECT release_reason AS reason FROM neo_cost_reservations WHERE workspace_id=$1", [input.workspaceId]))?.reason, "provider_confirmed_no_charge");
+});
+
+test("H2 an older operation timestamp cannot hide spend already committed this period", async () => {
+  const { input, enable } = await reviewBudget("014");
+  await enable();
+  await recordCost(db, { ...input, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "90" } });
+  assert.equal((await reserveOperatingCost(db, { ...input, attemptId: "backdated",
+    occurredAt: new Date("2027-02-02T03:00:00Z"), estimateNgnMinor: "11" })).kind, "paused");
+});
+
+test("M1 unpriced model usage blocks further work under a limit", async () => {
+  const { input, enable } = await reviewBudget("015");
+  await enable();
+  await recordCost(db, { ...input, outcome: "success", quantity: "1", evidence: "actual" });
+  const result = await reserveOperatingCost(db, { ...input, attemptId: "second" });
+  assert.equal(result.kind, "paused");
+});
+
+test("M2 pending settlement becomes actual and closes the hold", async () => {
+  const { input, enable } = await reviewBudget("016");
+  await enable();
+  await reserveOperatingCost(db, input);
+  await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: null, evidence: "pending" });
+  const event = await settleOperatingCost(db, { ...input, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "33" } });
+  assert.equal(event.state, "actual");
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_reservations WHERE workspace_id=$1 AND settled_at IS NULL", [input.workspaceId]), undefined);
+});
+
+test("M2 WhatsApp can reconcile a pending attempt with the same receipt", async () => {
+  const { owner } = await reviewBudget("017");
+  const input = { ...owner, provider: "meta", market: "ZZ", occurredAt: date, sourceOperationId: "wa-settle", attemptId: "one",
+    category: "utility" as const, volumeAccount: "wa-settle", receiptRef: "same-wa-receipt" };
+  await recordWhatsAppCost(db, { ...input, billing: "unknown", outcome: "unknown" });
+  const actual = await recordWhatsAppCost(db, { ...input, billing: "billable", outcome: "success" });
+  assert.equal(actual.state, "actual");
+  assert.equal(actual.amount_minor, "0.000000000000000000");
+  assert.equal((await recordWhatsAppCost(db, { ...input, billing: "billable", outcome: "success" })).id, actual.id);
+});
+
+test("M3 a late estimate keeps its estimate classification", async () => {
+  const { input } = await reviewBudget("018");
+  const pending = { ...input, outcome: "unknown", quantity: null, evidence: "pending" } as const;
+  await recordCost(db, pending);
+  assert.equal((await recordCost(db, { ...pending, outcome: "success", quantity: "1", evidence: "estimated",
+    reconciliationRef: "late-estimate", observed: { currency: "NGN", amountMinor: "20" } }, true)).state, "estimated");
+});
+
+test("M5 verification and price changes append rate versions", async () => {
+  const [record] = JSON.parse(await readFile(new URL("../../../docs/neo-core/0517-provider-pricing.json", import.meta.url), "utf8"));
+  const verifiedAgain = { ...record, verifiedOn: "2026-12-25" };
+  const revised = { ...verifiedAgain, unitPrice: "0.1234" };
+  await loadProviderPricing(db, [record, verifiedAgain, revised, revised]);
+  const versions = await db.query<{ id: string }>("SELECT id FROM neo_cost_rates WHERE provider='meta' AND market='NG' AND category='marketing'");
+  assert.equal(versions.length, 3);
+  const lookup = { provider: "meta", product: "whatsapp", operation: "send", category: "marketing", market: "NG", unit: "message" };
+  const rate = await findCostRate(db, lookup, new Date("2026-12-26"));
+  assert.ok(rate);
+  assert.equal((await priceCostQuantity(db, rate, "1")).amount, "12.340000000000000000");
+});
+
+test("M6 sourced Firecrawl rates match the runtime key", async () => {
+  const { firecrawlRateKey } = await import("../src/shared/costs/pricing");
+  const rate = await findCostRate(db, firecrawlRateKey("scrape"), new Date("2026-12-26"));
+  assert.ok(rate);
+  assert.ok(Number(rate.monthly_free_units) > 0);
+});
+
+test("M7 next tier starts at gross volume including free units", async () => {
+  const rate = await findCostRate(db, key, date);
+  assert.ok(rate);
+  assert.equal((await priceCostQuantity(db, rate, "1", "100")).amount, "0.000000500000000000");
+});
+
+test("L1 cost evidence rejects truncate even when requested with cascade", async () => {
+  await db.transaction(async (tx) => {
+    await tx.execute("TRUNCATE neo_cost_events CASCADE");
+    assert.fail("Immutable cost events were truncated.");
+  }).catch((error) => { assert.equal(error.code, "23514"); });
+});
+
+test("M2 an unpriced completion can replay and later settle with a verified amount", async () => {
+  const { input, enable } = await reviewBudget("019");
+  await enable();
+  await reserveOperatingCost(db, input);
+  await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: null, evidence: "pending" });
+  const completion = { ...input, outcome: "success", quantity: null, evidence: "missing" } as const;
+  const missing = await settleOperatingCost(db, completion);
+  assert.equal(missing.state, "missing");
+  assert.equal((await settleOperatingCost(db, completion)).id, missing.id);
+  assert.equal(await db.queryOne("SELECT id FROM neo_cost_reservations WHERE workspace_id=$1 AND settled_at IS NULL", [input.workspaceId]), undefined);
+  const actual = await settleOperatingCost(db, { ...completion, quantity: "2", evidence: "actual",
+    observed: { amountMinor: "30", currency: "NGN" } });
+  assert.equal(actual.state, "actual");
+  assert.equal(actual.amount_minor, "30.000000000000000000");
 });

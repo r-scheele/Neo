@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolveNeoCoreTenantContext } from "../../neo-core/tenant-isolation";
 import type { AppDatabase } from "../db";
 import { costScopeKey, lockCostScope, recordCost, validateCostDecimal, type CostAttempt, type CostInput } from "./events";
 import { findCostFx, findCostRate, type RateKey } from "./pricing";
@@ -34,13 +35,16 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
           AND (budget_category IS NULL OR budget_category=$9)
         ORDER BY participant_id,task_id,capability,budget_category,provider,period,effective_at DESC
       ), active AS (
-        SELECT l.*, date_trunc(period, $3::timestamptz, 'UTC') AS starts_at FROM latest l
+        SELECT l.*, date_trunc(period, $3::timestamptz, 'UTC') AS starts_at,
+          (date_trunc(period, $3::timestamptz AT TIME ZONE 'UTC') +
+            CASE period WHEN 'month' THEN interval '1 month' ELSE interval '1 day' END) AT TIME ZONE 'UTC' AS ends_at
+        FROM latest l
         WHERE (expires_at IS NULL OR expires_at > $3) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
       ), held AS (
         SELECT r.*, coalesce(e.ngn_minor,0) AS observed
         FROM neo_cost_reservations r LEFT JOIN neo_current_cost_events e
           USING (environment,scope_key,source_operation_id,attempt_id,category)
-        WHERE r.environment=$1 AND r.scope_key=$2 AND r.settled_event_id IS NULL
+        WHERE r.environment=$1 AND r.scope_key=$2 AND r.settled_at IS NULL
       ), incurred AS (
         SELECT e.* FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
           AND NOT EXISTS (SELECT 1 FROM held h WHERE h.source_operation_id=e.source_operation_id AND h.attempt_id=e.attempt_id AND h.category=e.category)
@@ -49,8 +53,8 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
           coalesce(spending.amount,0) + coalesce(holds.amount,0) + $8::numeric AS projected
         FROM active l
         CROSS JOIN LATERAL (
-          SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL AND e.product <> 'model'),false) AS unknown
-          FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at <= $3
+          SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL),false) AS unknown
+          FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at < l.ends_at
             AND (l.participant_id IS NULL OR e.participant_id=l.participant_id)
             AND (l.task_id IS NULL OR e.task_id=l.task_id)
             AND (l.capability IS NULL OR e.capability=l.capability)
@@ -69,6 +73,7 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
         coalesce(projected >= soft_ngn_minor,false) AS soft,unknown FROM projected ORDER BY id`,
     [environment, scope, input.occurredAt.toISOString(), input.participantId ?? null, input.taskId ?? null,
       input.capability, input.provider, input.estimateNgnMinor, input.budgetCategory ?? input.category]);
+    if (!limits.length) return { kind: "unlimited" } as const;
     const denied = limits.find((limit) => limit.unknown || limit.hard);
     if (denied) return { kind: "paused", reason: denied.unknown ? "unpriced" : "hard_limit", policyId: denied.id } as const;
     const id = randomUUID();
@@ -103,18 +108,36 @@ export function reconcileOperatingReservation(db: AppDatabase, input: CostAttemp
     const updated = await tx.execute(`UPDATE neo_cost_reservations r SET settled_event_id=e.id, settled_at=clock_timestamp()
       FROM neo_current_cost_events e
       WHERE r.environment=$1 AND r.scope_key=$2 AND r.source_operation_id=$3 AND r.attempt_id=$4 AND r.category=$5
-        AND r.settled_event_id IS NULL AND r.environment=e.environment AND r.scope_key=e.scope_key
+        AND r.settled_at IS NULL AND r.environment=e.environment AND r.scope_key=e.scope_key
         AND r.source_operation_id=e.source_operation_id AND r.attempt_id=e.attempt_id AND r.category=e.category
         AND r.participant_id IS NOT DISTINCT FROM e.participant_id AND r.task_id IS NOT DISTINCT FROM e.task_id
-        AND e.ngn_minor IS NOT NULL AND e.state IN ('actual','adjusted')`, key(input));
+        AND (e.outcome <> 'unknown' OR e.state='adjusted') AND e.state <> 'pending'`, key(input));
     return updated.changes === 1;
   });
 }
 
 export function settleOperatingCost(db: AppDatabase, input: CostInput) {
   return db.transaction(async (tx) => {
-    const event = await recordCost(tx, input);
+    const event = await recordCost(tx, input, true);
     await reconcileOperatingReservation(tx, input);
     return event;
+  });
+}
+
+/** Billing operators may close a stuck hold after verifying the provider attempt. */
+export function releaseOperatingReservation(db: AppDatabase, input: CostAttempt & {
+  workspaceId: string; actorUserId: string; reason: string;
+}) {
+  if (!/^[a-z][a-z0-9_]{0,79}$/.test(input.reason)) throw new Error("A release reason code is required.");
+  return db.transaction(async (tx) => {
+    await resolveNeoCoreTenantContext(tx, {
+      workspaceId: input.workspaceId, actorUserId: input.actorUserId, permission: "workspace.manage_billing",
+      scope: { type: "workspace", ref: input.workspaceId },
+    });
+    await lockCostScope(tx, input);
+    const result = await tx.execute(`UPDATE neo_cost_reservations SET settled_at=clock_timestamp(), release_reason=$6,
+      released_by_user_id=$7 WHERE environment=$1 AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4
+        AND category=$5 AND settled_at IS NULL`, [...key(input), input.reason, input.actorUserId]);
+    return result.changes === 1;
   });
 }
