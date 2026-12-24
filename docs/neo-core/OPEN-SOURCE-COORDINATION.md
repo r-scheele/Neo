@@ -84,6 +84,8 @@ A dependency-free scenario calculator and its labelled data file now implement t
 - **Unmeasured inputs still hypothetical / zero:** production request/CPU/token/message/order/egress/storage/OCR/voice/browser volumes; hosted Firecrawl/Tavily/Apify prices and commercial terms (blocked by #694; web-retrieval provider volume is zero pending approval); messaging and external-provider contract rates (placeholders); GPU/self-host break-even; browser memory per session (#171/#529); documents/OCR (#642); malware scanning (#643); voice latency; NGN FX; and measured customer revenue/plan cohorts (#415/#517/#712/#713). Replace hypothetical inputs with measured values before any spend, pricing or savings decision.
 - **Next action:** consume #517/#415/#712/#713 measured data when published, update the data file with dated evidence, and keep #713 as the owner of approved margin forecasting; do not invent production spend.
 
+Known understatement: database compute stays at the Supabase Micro instance in every scenario, including 1,000,000 customers. Size it from measured load before using the large-scale totals.
+
 ## Cross-thread modifications required
 
 - **#758 / #774:** #810 adds a minimal GET/HEAD conditional-304 bodyless exception in `guarded-https.ts` (never follows `Location`, unchanged redirect/address/header/size controls) and tests it; #758 owner should review in the #810 PR. Continue #774 call-site migration separately.

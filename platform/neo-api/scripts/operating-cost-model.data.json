@@ -105,7 +105,7 @@
         "url": "https://supabase.com/pricing",
         "date": "2026-12-24"
       },
-      "note": "Pro includes $10/month compute credit covering one Micro instance, 8 GB disk and 100,000 MAU per project."
+      "note": "Pro includes $10/month compute credit covering one Micro instance, 8 GB disk and 100,000 MAU per project. The MAU charge above 100,000 applies to Supabase Auth, which Neo does not use, so it is not modelled. Database compute stays at Micro in every scenario; larger instances are unsized, so PostgreSQL cost is understated at scale."
     },
     "supabase_pro_project_count": {
       "label": "Supabase Pro projects",
