@@ -45,7 +45,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
     let skipped = 0;
     for (const value of values) {
       try {
-        events.push(redactSensitiveIdentityEvent(normalizeMockInboundEvent(value)));
+        events.push(normalizeMockInboundEvent(value));
       } catch {
         skipped += 1;
       }
@@ -498,7 +498,7 @@ function parseMetaInboundWebhookBatch(rawBody: string): WhatsAppInboundWebhookEv
   let skipped = 0;
   for (const context of metaMessageContexts(payload)) {
     try {
-      events.push(redactSensitiveIdentityEvent(normalizeMetaMessageContext(context)));
+      events.push(normalizeMetaMessageContext(context));
     } catch {
       skipped += 1;
     }

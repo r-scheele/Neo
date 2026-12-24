@@ -86,13 +86,13 @@ test("batch parsing preserves order across multiple entries and changes", () => 
   assert.deepEqual(events.map((event) => event.body), ["one", "two", "three", "four"]);
 });
 
-test("batch parsing redacts sensitive identity in each event", () => {
+test("batch parsing does not redact; the caller redacts after its hook", () => {
   const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
   const rawBody = metaEnvelope([
     { id: "wamid.otp", from: "2348012345678", type: "text", text: { body: "Your OTP is 123456" } },
   ]);
   const [event] = provider.parseInboundWebhookBatch!(rawBody);
-  assert.equal(event?.body, "Your OTP is [REDACTED SECRET]");
+  assert.equal(event?.body, "Your OTP is 123456");
 });
 
 test("each batch event scopes its rawPayload to only its own message", () => {
@@ -153,4 +153,21 @@ test("batch parsing reports skips without logging private content", () => {
   assert.equal(warnings.length, 1);
   assert.match(String(warnings[0]), /skipped 1/);
   assert.doesNotMatch(String(warnings[0]), /NIN|12345678901|carrier_pigeon|2348012345678/);
+});
+
+test("Meta batch parse deep-equals single parse, including an identity-verification message", () => {
+  const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
+  const rawBody = metaEnvelope([
+    { id: "wamid.identity", from: "2348012345678", type: "text", text: { body: "My NIN is 12345678901" } },
+  ]);
+  const single = provider.parseInboundWebhook(rawBody);
+  const batch = provider.parseInboundWebhookBatch!(rawBody);
+  assert.deepEqual(batch[0], single);
+});
+
+test("mock batch parse deep-equals mock single parse", () => {
+  const event = { eventId: "e1", providerMessageId: "m1", fromPhoneNumber: "+2348011111111", messageType: "text", body: "My NIN is 12345678901" };
+  const single = mockWhatsAppProvider.parseInboundWebhook(JSON.stringify(event));
+  const batch = mockWhatsAppProvider.parseInboundWebhookBatch!(JSON.stringify([event]));
+  assert.deepEqual(batch[0], single);
 });
