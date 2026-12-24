@@ -54,7 +54,7 @@ CREATE TABLE neo_cost_rates (
   import_sequence BIGINT GENERATED ALWAYS AS IDENTITY
 );
 CREATE INDEX idx_neo_cost_rate_lookup ON neo_cost_rates
-  (provider,product,model,operation,market,category,unit,effective_at DESC,verified_on DESC,import_sequence DESC);
+  (provider,product,model,operation,market,category,unit,effective_at DESC,import_sequence DESC);
 
 CREATE TABLE neo_cost_fx_rates (
   id TEXT PRIMARY KEY,

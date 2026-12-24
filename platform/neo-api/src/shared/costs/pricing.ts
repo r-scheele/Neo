@@ -32,7 +32,7 @@ export function findCostRate(db: AppDatabase, key: RateKey, occurredAt: Date) {
       SELECT * FROM neo_cost_rates
       WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4 AND market=$5 AND category=$6
         AND unit=$7 AND effective_at <= $8
-      ORDER BY effective_at DESC, verified_on DESC, import_sequence DESC LIMIT 1
+      ORDER BY effective_at DESC, import_sequence DESC LIMIT 1
     ) rate WHERE tiers IS NOT NULL AND confidence <> 'unverified' AND (expires_at IS NULL OR expires_at > $8)`,
   [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit, occurredAt.toISOString()]);
 }

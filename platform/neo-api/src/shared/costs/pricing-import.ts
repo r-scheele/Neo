@@ -111,7 +111,16 @@ export function loadProviderPricing(db: AppDatabase, data: unknown) {
       for (const rule of compile(record)) {
         const p = rule.key;
         const evidence = JSON.stringify(record);
-        const id = createHash("sha256").update(JSON.stringify([evidence, p])).digest("hex");
+        const effective = record.effectiveFrom ?? record.verifiedOn;
+        // For one effective date the last import wins, so a return to an earlier price appends it again.
+        const active = await tx.queryOne<{ id: string; same: boolean | null }>(`
+          SELECT id, source_record = $9::jsonb AS same FROM neo_cost_rates
+          WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4 AND market=$5 AND category=$6 AND unit=$7
+            AND effective_at = $8::date::timestamp AT TIME ZONE 'UTC'
+          ORDER BY import_sequence DESC LIMIT 1`,
+        [p.provider, p.product, p.model ?? "", p.operation, p.market, p.category, p.unit, effective, evidence]);
+        if (active?.same) continue;
+        const id = createHash("sha256").update(JSON.stringify([evidence, p, active?.id])).digest("hex");
         await tx.execute(`INSERT INTO neo_cost_rates (
           id,provider,product,model,operation,market,category,unit,currency,effective_at,expires_at,tiers,monthly_free_units,
           markup_bps,source_url,verified_on,confidence,source_record,volume_group)
@@ -119,7 +128,7 @@ export function loadProviderPricing(db: AppDatabase, data: unknown) {
             $12::jsonb,$13,$14,$15,$16,$17,$18::jsonb,$19)
           ON CONFLICT (id) DO NOTHING`,
         [id, p.provider, p.product, p.model ?? "", p.operation, p.market, p.category, p.unit, record.currency,
-          record.effectiveFrom ?? record.verifiedOn, record.effectiveTo, rule.tiers ? JSON.stringify(rule.tiers) : null,
+          effective, record.effectiveTo, rule.tiers ? JSON.stringify(rule.tiers) : null,
           rule.free ?? "0", record.markupBps ?? 0, record.sourceUrl, record.verifiedOn, rule.confidence ?? record.confidence, evidence, rule.volumeGroup ?? null]);
       }
     }

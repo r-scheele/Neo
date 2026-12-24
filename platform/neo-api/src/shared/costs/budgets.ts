@@ -30,16 +30,20 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
       WITH latest AS (
         SELECT DISTINCT ON (participant_id,task_id,capability,budget_category,provider,period) *
         FROM neo_cost_budget_limits
-        WHERE environment=$1 AND scope_key=$2 AND effective_at <= $3 AND (participant_id IS NULL OR participant_id=$4)
+        -- A limit that began after the work was dated still applies when the work is dispatched under it.
+        WHERE environment=$1 AND scope_key=$2 AND effective_at <= greatest($3::timestamptz, statement_timestamp())
+          AND (participant_id IS NULL OR participant_id=$4)
           AND (task_id IS NULL OR task_id=$5) AND (capability IS NULL OR capability=$6) AND (provider IS NULL OR provider=$7)
           AND (budget_category IS NULL OR budget_category=$9)
         ORDER BY participant_id,task_id,capability,budget_category,provider,period,effective_at DESC
       ), active AS (
-        SELECT l.*, date_trunc(period, $3::timestamptz, 'UTC') AS starts_at,
-          (date_trunc(period, $3::timestamptz AT TIME ZONE 'UTC') +
+        SELECT l.*, date_trunc(period, at, 'UTC') AS starts_at,
+          (date_trunc(period, at AT TIME ZONE 'UTC') +
             CASE period WHEN 'month' THEN interval '1 month' ELSE interval '1 day' END) AT TIME ZONE 'UTC' AS ends_at
-        FROM latest l
-        WHERE (expires_at IS NULL OR expires_at > $3) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
+        FROM latest l CROSS JOIN LATERAL (
+          SELECT CASE WHEN l.effective_at > $3::timestamptz THEN statement_timestamp() ELSE $3::timestamptz END AS at
+        ) moment
+        WHERE (expires_at IS NULL OR expires_at > at) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
       ), held AS (
         SELECT r.*, coalesce(e.ngn_minor,0) AS observed
         FROM neo_cost_reservations r LEFT JOIN neo_current_cost_events e
@@ -47,10 +51,11 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
         WHERE r.environment=$1 AND r.scope_key=$2 AND r.settled_at IS NULL
       ), incurred AS (
         -- An operator release covers the unpriced evidence recorded up to that decision.
-        SELECT e.*, EXISTS (SELECT 1 FROM neo_cost_reservations d WHERE d.environment=e.environment AND d.scope_key=e.scope_key
-          AND d.source_operation_id=e.source_operation_id AND d.attempt_id=e.attempt_id AND d.category=e.category
-          AND d.release_reason IS NOT NULL AND e.recorded_at <= d.settled_at) AS released
-        FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
+        SELECT e.*, d.reserved_at AS dispatched_at,
+          coalesce(d.release_reason IS NOT NULL AND e.recorded_at <= d.settled_at,false) AS released
+        FROM neo_current_cost_events e LEFT JOIN neo_cost_reservations d
+          USING (environment,scope_key,source_operation_id,attempt_id,category)
+        WHERE e.environment=$1 AND e.scope_key=$2
           AND NOT EXISTS (SELECT 1 FROM held h WHERE h.source_operation_id=e.source_operation_id AND h.attempt_id=e.attempt_id AND h.category=e.category)
       ), projected AS (
         SELECT l.id,l.soft_ngn_minor,l.hard_ngn_minor, ($8::numeric IS NULL OR spending.unknown OR holds.unknown
@@ -66,7 +71,9 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
         FROM active l
         CROSS JOIN LATERAL (
           SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL AND NOT e.released),false) AS unknown
-          FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at < l.ends_at
+          FROM incurred e WHERE (e.occurred_at >= l.starts_at AND e.occurred_at < l.ends_at
+              OR e.occurred_at < l.effective_at AND e.dispatched_at >= greatest(l.starts_at,l.effective_at)
+                AND e.dispatched_at < l.ends_at)
             AND (l.participant_id IS NULL OR e.participant_id=l.participant_id)
             AND (l.task_id IS NULL OR e.task_id=l.task_id)
             AND (l.capability IS NULL OR e.capability=l.capability)

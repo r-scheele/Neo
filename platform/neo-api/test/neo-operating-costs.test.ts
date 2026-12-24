@@ -537,3 +537,32 @@ test("N3 a metering gap pauses the limits it can affect until an operator resolv
   assert.equal((await reserveOperatingCost(db, planner)).kind, "reserved");
   assert.equal((await readOperatingCostReport(db, { ...owner, ...reportWindow })).meteringGaps, 1);
 });
+
+test("N7 the last import of a price wins, including a return to an earlier one", async () => {
+  const record = { provider: "n7-provider", product: "api", model: "", operation: "call", market: "global", billingCategory: "read",
+    unit: "request", currency: "NGN", unitPrice: "1", tiers: [], freeAllowance: null, effectiveFrom: "2026-10-01",
+    effectiveTo: null, sourceUrl: "https://pricing.example.test/n7", verifiedOn: "2026-10-01", confidence: "verified" };
+  const changed = { ...record, unitPrice: "2", verifiedOn: "2026-10-02" };
+  const price = async () => (await priceCostQuantity(db, (await findCostRate(db, { provider: "n7-provider", product: "api",
+    operation: "call", market: "global", category: "read", unit: "request" }, next))!, "1")).amount;
+  for (const [imported, amount] of [[record, "100"], [changed, "200"], [record, "100"], [changed, "200"]] as const) {
+    await loadProviderPricing(db, [imported]);
+    await loadProviderPricing(db, [imported]);
+    assert.equal(await price(), `${amount}.000000000000000000`);
+  }
+  assert.deepEqual(await db.queryOne("SELECT count(*)::int AS count FROM neo_cost_rates WHERE provider='n7-provider'"), { count: 4 });
+});
+
+test("N7 work dated before a limit began but dispatched after it is limited", async () => {
+  const { input, owner } = await reviewBudget("047");
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month',$3,100)`, [crypto.randomUUID(), owner.workspaceId, ago(1).toISOString()]);
+  const backdated = { ...input, occurredAt: ago(48), estimateNgnMinor: "90" };
+  assert.equal((await reserveOperatingCost(db, { ...backdated, estimateNgnMinor: "101" })).kind, "paused");
+  assert.equal((await reserveOperatingCost(db, backdated)).kind, "reserved");
+  await settleOperatingCost(db, { ...backdated, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "90" } });
+  assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "second", estimateNgnMinor: "11" })).kind, "paused");
+  assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "third", estimateNgnMinor: "10" })).kind, "reserved");
+});
