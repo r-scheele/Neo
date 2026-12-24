@@ -155,7 +155,7 @@ export function renderCostDashboardHtml(
     ? `<div class="warning" role="alert"><strong>Completeness warning.</strong> Some figures are not available because the evidence is incomplete: ${completeness.map(escapeHtml).join(", ")}.</div>` : "";
   const form = selectionForm(selection, workspaces);
   const groupsHtml = groupSections(report.groups);
-  const customersHtml = customerSection(customers, complete, selection);
+  const customersHtml = customerSection(report, customers, complete, selection);
   const body = `<h1>Operating costs</h1>${form}${warning}
     <section><h2>Window</h2><p>From <strong>${escapeHtml(report.from)}</strong> to <strong>${escapeHtml(report.until)}</strong> · snapshot ${escapeHtml(report.asOf)}</p></section>
     ${totalsHtml(totals, reservations)}
@@ -244,11 +244,12 @@ function economicsHtml(economics: CostReport["economics"]): string {
 function groupSections(groups: CostGroup[]): string {
   const byGroup = new Map<string, CostGroup[]>();
   for (const group of groups) {
+    if (group.group === "customer") continue; // customers get their own richer section below
     const list = byGroup.get(group.group) ?? [];
     list.push(group);
     byGroup.set(group.group, list);
   }
-  const labels: Record<string, string> = { customer: "Customer", capability: "Capability", provider: "Provider", model: "Model", budget_category: "Budget category" };
+  const labels: Record<string, string> = { capability: "Capability", provider: "Provider", model: "Model", budget_category: "Budget category" };
   const sections: string[] = [];
   for (const [group, rows] of byGroup) {
     rows.sort((a, b) => Number(b.ngnMinor ?? 0) - Number(a.ngnMinor ?? 0));
@@ -270,27 +271,36 @@ function keyCell(group: string, key: string | null): string {
   return escapeHtml(value || NOT_AVAILABLE);
 }
 
-function customerSection(customers: CustomerEconomicsRow[], complete: boolean, selection: CostSelection): string {
-  if (!customers.length) {
-    return `<section><h2>Customers</h2><p>No customer cost recorded${selection.capability || selection.correlationId ? " (revenue and contribution are unavailable with a capability or correlation filter)" : ""}.</p></section>`;
-  }
-  const sorted = [...customers].sort((a, b) => Number(b.costNgnMinor ?? 0) - Number(a.costNgnMinor ?? 0));
-  const top = sorted.slice(0, 10).map((c) => c.customerRef);
-  const negatives = complete ? sorted.filter((c) => c.negativeContribution) : [];
-  const rows = sorted.map((row) => {
-    const highCost = top.includes(row.customerRef) ? " high-cost" : "";
-    const negative = complete && row.negativeContribution ? " negative" : "";
-    return `<tr class="${highCost}${negative}"><td><code>${escapeHtml(row.customerRef.slice(0, 16))}…</code></td>
-      <td>${formatNaira(row.costNgnMinor)}</td><td>${complete ? formatNaira(row.revenueNgnMinor) : NOT_AVAILABLE}</td>
-      <td>${complete ? formatNaira(row.contributionNgnMinor) : NOT_AVAILABLE}</td><td>${count(row.unpricedCostEvents)}</td></tr>`;
+function customerSection(report: CostReport, customers: CustomerEconomicsRow[], complete: boolean, selection: CostSelection): string {
+  const filtered = Boolean(selection.capability || selection.correlationId);
+  type Row = { ref: string; cost: string | null; revenue: string | null; contribution: string | null; negative: boolean; unpriced: number };
+  const rows: Row[] = filtered
+    ? report.groups.filter((g) => g.group === "customer").map((g) => ({
+      ref: g.key ?? "", cost: g.ngnMinor, revenue: null, contribution: null, negative: false,
+      unpriced: g.missing + g.pending + g.missingFx,
+    }))
+    : customers.map((c) => ({
+      ref: c.customerRef, cost: c.costNgnMinor, revenue: c.revenueNgnMinor, contribution: c.contributionNgnMinor,
+      negative: c.negativeContribution, unpriced: c.unpricedCostEvents,
+    }));
+  if (!rows.length) return `<section><h2>Customers</h2><p>No customer cost recorded.</p></section>`;
+  const sorted = [...rows].sort((a, b) => Number(b.cost ?? 0) - Number(a.cost ?? 0));
+  const top = sorted.slice(0, 10).map((c) => c.ref);
+  const negatives = complete ? sorted.filter((c) => c.negative) : [];
+  const body = sorted.map((row) => {
+    const highCost = top.includes(row.ref) ? " high-cost" : "";
+    const negative = complete && row.negative ? " negative" : "";
+    return `<tr class="${highCost}${negative}"><td><code>${escapeHtml(row.ref.slice(0, 16))}…</code></td>
+      <td>${formatNaira(row.cost)}</td><td>${complete && !filtered ? formatNaira(row.revenue) : NOT_AVAILABLE}</td>
+      <td>${complete && !filtered ? formatNaira(row.contribution) : NOT_AVAILABLE}</td><td>${count(row.unpriced)}</td></tr>`;
   }).join("");
   const highCostList = top.map((ref) => `<li><code>${escapeHtml(ref.slice(0, 16))}…</code></li>`).join("");
   const negativeList = negatives.map((row) =>
-    `<li><code>${escapeHtml(row.customerRef.slice(0, 16))}…</code> · cost ${formatNaira(row.costNgnMinor)} · revenue ${formatNaira(row.revenueNgnMinor)} · contribution ${formatNaira(row.contributionNgnMinor)}</li>`).join("");
+    `<li><code>${escapeHtml(row.ref.slice(0, 16))}…</code> · cost ${formatNaira(row.cost)} · revenue ${formatNaira(row.revenue)} · contribution ${formatNaira(row.contribution)}</li>`).join("");
   return `<section><h2>Customers</h2>
-    ${complete ? "" : `<p>Revenue and contribution are ${escapeHtml(NOT_AVAILABLE)} until recognised revenue is complete.</p>`}
+    ${complete ? "" : `<p>Revenue and contribution are ${escapeHtml(NOT_AVAILABLE)} ${filtered ? "with a capability or correlation filter" : "until recognised revenue is complete"}.</p>`}
     <div class="table" tabindex="0"><table><thead><tr><th scope="col">Customer</th><th scope="col">Cost</th><th scope="col">Revenue</th><th scope="col">Contribution</th><th scope="col">Unpriced events</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>
+    <tbody>${body}</tbody></table></div>
     <h3>High-cost customers</h3><ul>${highCostList || "<li>None</li>"}</ul>
     <h3>Negative-contribution customers</h3><ul>${negativeList || `<li>${complete ? "None" : NOT_AVAILABLE}</li>`}</ul></section>`;
 }
@@ -390,5 +400,5 @@ function htmlShell(title: string, body: string): string {
 
 function failure(status: number, message: string): WebResponse {
   return { status, headers, contentType: "text/html; charset=utf-8",
-    body: htmlShell("Operating costs", `<main><p class="warning" role="alert">${escapeHtml(message)}</p><p><a href="/admin/operating-costs">Back to operating costs</a></p></main>`) };
+    body: htmlShell("Operating costs", `<p class="warning" role="alert">${escapeHtml(message)}</p><p><a href="/admin/operating-costs">Back to operating costs</a></p>`) };
 }
