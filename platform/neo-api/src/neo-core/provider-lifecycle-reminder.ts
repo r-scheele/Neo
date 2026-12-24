@@ -1,6 +1,5 @@
 import type { AppDatabase } from "../shared/db";
 import type { AppEnv } from "../shared/env";
-import type { AuditActor } from "../shared/audit";
 import { NEO_PROVIDER_CAPABILITY, type OutboxCommand } from "../shared/durable-queue";
 import {
   bindProviderCapability, providerCapabilityCommandReference,
@@ -11,8 +10,8 @@ import {
   defineDomainQueueRegistration, type DomainQueueRegistration,
 } from "../shared/platform/domain-queue";
 import { insertFixtureAttemptStart, readFixtureAttemptReceipt } from "./provider-fixture-attempts";
-import { fixtureExecutionGeneration } from "./provider-fixture-authority";
-import { createFixtureReceiptSigner, type FixtureReceiptSigner } from "./provider-fixture-receipt";
+import { fixtureExecutionGeneration, fixtureOperatorRecoveryPermits, fixtureRecoveryPermits } from "./provider-fixture-authority";
+import { createFixtureReceiptSigner } from "./provider-fixture-receipt";
 import {
   createProviderSelectionResolver, executeManagedFixtureRead,
   runManagedStartGuard, type ManagedStartAuthority, type ProviderSelectionScope,
@@ -36,7 +35,7 @@ export type ManagedReminderDependencies = {
 };
 
 /** Deterministic pause points for the isolated acceptance harness. Unset outside tests. */
-export type ManagedPausePoint = "before_read_guard" | "before_mark" | "after_mark" | "after_start";
+export type ManagedPausePoint = "before_read_guard" | "before_mark" | "after_mark" | "after_start" | "after_evidence";
 
 type ReminderSelection = { targetId: string; revisionId: string; fence: number };
 
@@ -89,11 +88,10 @@ export type ManagedReminderRuntime = {
   confirmReminder(scope: ManagedReminderScope, input: { title: string; dueAt: string }, approval: { id: string; token: string; eventId: string }): Promise<unknown>;
   dispatchReminder(command: OutboxCommand): Promise<{ providerReference: string; response: unknown } | void>;
   readCalendar(scope: ManagedReminderScope & { calendarId: string }): ReturnType<typeof executeManagedFixtureRead>;
-  recoverReminder(input: {
-    commandId: string; actor: AuditActor; note: string;
-    resolveReceipt?: Parameters<typeof runManagedProviderRecovery>[0]["resolveReceipt"];
-  }): Promise<ManagedRecoveryResult>;
-  verifyReceipt(rawBody: string | Buffer, signature: string, timestamp: string): ReturnType<FixtureReceiptSigner["verify"]>;
+  /** Read-only lookup of the original fixture receipt under the operator's recovery authority. */
+  recoverReminder(input: { commandId: string; workspaceId: string; actorUserId: string; note: string }): Promise<ManagedRecoveryResult>;
+  /** Signed callback. Throws before any lookup when the signature, timestamp or body does not verify. */
+  ingestReceipt(rawBody: Buffer, signature: string, timestamp: string): Promise<ManagedRecoveryResult>;
   workspaceQueue: DomainQueueRegistration;
 };
 
@@ -117,7 +115,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     fixture: deps.fixture, authorizeGrant, clock: () => new Date(clock()),
   });
   const bindings = new Map<string, BoundReminder>();
-  const signer = createFixtureReceiptSigner();
+  const signer = createFixtureReceiptSigner(deps.fixture?.receiptPrivateKeyPem);
   const processEnabled = () => providerLifecycleFixtureFor(db, deps.environment, deps.fixture)?.enabled === true;
 
   function bindingFor(selection: ReminderSelection, generation: number): BoundReminder {
@@ -188,7 +186,9 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
       verifyCommand: verifyClaim,
       start: (tx, attempt) => startAttempt(tx, attempt, intent, originalAttempt),
     });
-    return guard.started ? { attemptId: guard.attemptId } : undefined;
+    if (!guard.started) return undefined;
+    await deps.pause?.("after_start");
+    return { attemptId: guard.attemptId };
   };
 
   const workspaceQueue = defineDomainQueueRegistration({
@@ -234,10 +234,15 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
         },
       });
     },
-    recoverReminder(input) {
-      return runManagedProviderRecovery({
-        db, commandId: input.commandId, clock,
-        resolveReceipt: input.resolveReceipt ?? (async (command, pin, attempt) => {
+    async recoverReminder(input) {
+      const operator = { environment: deps.environment, workspaceId: input.workspaceId, actorUserId: input.actorUserId };
+      // Refuse before revealing whether the command exists.
+      if (!await fixtureOperatorRecoveryPermits(db, operator)) {
+        return { outcome: "unknown", commandId: input.commandId, reason: "authority_withdrawn" };
+      }
+      return await runManagedProviderRecovery({
+        db, commandId: input.commandId, workspaceId: input.workspaceId, clock,
+        resolveReceipt: async (command, pin, attempt) => {
           const row = await readFixtureAttemptReceipt(db, {
             workspaceId: command.tenantId, targetId: command.provider, revisionId: pin.revisionId,
             operationKey: pin.operation, originalAttempt: attempt, revocationFence: pin.fence,
@@ -247,13 +252,41 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
             reference: row.attemptId, observedAt: clock(),
             connectionGeneration: providerCapabilityCommandReference(command).connectionGeneration,
           };
-        }),
-        lockRecoveryAuthority: async (transaction, command) => Boolean(
-          await transaction.queryOne("SELECT id FROM neo_workspaces WHERE id = $1 FOR SHARE", [command.tenantId])),
-        actor: input.actor, note: input.note,
+        },
+        lockRecoveryAuthority: async (transaction) => await fixtureOperatorRecoveryPermits(transaction, { ...operator, lock: true }),
+        afterEvidence: async () => await deps.pause?.("after_evidence"),
+        actor: { actorType: "admin", actorId: input.actorUserId }, note: input.note,
       });
     },
-    verifyReceipt: (rawBody, signature, timestamp) => signer.verify(rawBody, signature, timestamp),
+    async ingestReceipt(rawBody, signature, timestamp) {
+      const receipt = signer.verify(rawBody, signature, timestamp, clock());
+      const command = await db.queryOne<{ id: string }>(
+        `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND domain = 'neo-workspace' AND command_type = $2
+           AND response_json::jsonb ->> 'attempt' = $3`,
+        [receipt.workspaceId, NEO_PROVIDER_CAPABILITY, receipt.originalAttempt]);
+      if (!command) return { outcome: "unknown", commandId: "", reason: "not_found" };
+      return await runManagedProviderRecovery({
+        db, commandId: command.id, workspaceId: receipt.workspaceId, clock,
+        resolveReceipt: async (stored, pin, attempt) => {
+          if (receipt.targetId !== stored.provider || receipt.revisionId !== pin.revisionId
+              || receipt.operationKey !== pin.operation || receipt.revocationFence !== pin.fence
+              || receipt.originalAttempt !== attempt
+              || receipt.connectionGeneration !== providerCapabilityCommandReference(stored).connectionGeneration) return undefined;
+          return { reference: receipt.attemptId, observedAt: receipt.observedAt, connectionGeneration: receipt.connectionGeneration };
+        },
+        // The callback carries no session: recovery authority is the approving actor's grant for this workspace.
+        lockRecoveryAuthority: async (transaction, stored) => {
+          const approval = await transaction.queryOne<{ actor_id: string }>(
+            "SELECT actor_id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = 'neo-workspace' FOR SHARE",
+            [stored.actionId, stored.tenantId]);
+          return Boolean(approval) && await fixtureRecoveryPermits(transaction, {
+            environment: deps.environment, workspaceId: stored.tenantId, actorUserId: approval!.actor_id, lock: true,
+          });
+        },
+        afterEvidence: async () => await deps.pause?.("after_evidence"),
+        actor: { actorType: "system", actorId: "provider-lifecycle-fixture" }, note: "Verified fixture reminder receipt",
+      });
+    },
     workspaceQueue,
   };
 }

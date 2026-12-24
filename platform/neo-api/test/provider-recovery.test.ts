@@ -5,7 +5,7 @@ import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge 
 import { createUser } from "../src/commerce/commerce";
 import type { ProviderManifest } from "../src/neo-core/provider-manifest";
 import {
-  canonicalReceiptJson, createFixtureReceiptSigner, type FixtureReminderReceipt,
+  createFixtureReceiptSigner, type FixtureReminderReceipt,
 } from "../src/neo-core/provider-fixture-receipt";
 import {
   managedRecoveryPin, runManagedProviderRecovery, type ManagedRecoveryPin,
@@ -119,7 +119,7 @@ test("managed recovery settles a pinned marked reminder via a matched read-only 
   await failOutboxCommand(db, await getOutboxCommand(db, commandId), new AmbiguousProviderError("indeterminate"), iso(0));
 
   const result = await runManagedProviderRecovery({
-    db, commandId, clock: () => iso(0),
+    db, commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-1" }),
     lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
@@ -140,16 +140,16 @@ test("signed fixture receipt ingestion verifies the callback and rejects tampere
     attemptId: "fixture-attempt-2", workspaceId, targetId, revisionId, operationKey: "reminder_create",
     revocationFence: 0, originalAttempt: "worker-1", connectionGeneration: 1, observedAt: iso(-1000),
   };
-  const body = canonicalReceiptJson(receipt);
-  const { signature, timestamp } = signer.sign(receipt);
-  assert.deepEqual(signer.verify(body, signature, timestamp), receipt);
-  assert.throws(() => signer.verify(`${body}x`, signature, timestamp), /did not verify/);
-  assert.throws(() => signer.verify(body, "synthetic-bad-signature", timestamp), /did not verify/);
-  assert.throws(() => signer.verify(body, "", timestamp), /signing metadata is required/);
-  assert.throws(() => signer.verify(body, signature, ""), /signing metadata is required/);
-  const badReceipt: FixtureReminderReceipt = { ...receipt, operationKey: "calendar_read" };
-  const badBody = canonicalReceiptJson(badReceipt);
-  assert.throws(() => signer.verify(badBody, signer.sign(badReceipt).signature, timestamp), /operation is unsupported/);
+  const { body, signature, timestamp } = signer.sign(receipt, iso(0));
+  assert.deepEqual(signer.verify(body, signature, timestamp, iso(0)), receipt);
+  assert.throws(() => signer.verify(`${body}x`, signature, timestamp, iso(0)), /did not verify/);
+  assert.throws(() => signer.verify(body, "synthetic-bad-signature", timestamp, iso(0)), /did not verify/);
+  assert.throws(() => signer.verify(body, signature, iso(1), iso(1)), /did not verify/);
+  assert.throws(() => signer.verify(body, signature, timestamp, iso(16 * 60_000)), /stale/);
+  assert.throws(() => signer.verify(body, "", timestamp, iso(0)), /signing metadata is required/);
+  assert.throws(() => signer.verify(body, signature, "", iso(0)), /signing metadata is required/);
+  const bad = signer.sign({ ...receipt, operationKey: "calendar_read" }, iso(0));
+  assert.throws(() => signer.verify(bad.body, bad.signature, bad.timestamp, iso(0)), /operation is unsupported/);
 });
 
 test("signed receipt ingestion settles the original attempt through the verified callback", async () => {
@@ -160,14 +160,13 @@ test("signed receipt ingestion settles the original attempt through the verified
     attemptId: "fixture-attempt-3", workspaceId, targetId, revisionId, operationKey: "reminder_create",
     revocationFence: 0, originalAttempt: attempt, connectionGeneration: 1, observedAt: iso(-1000),
   };
-  const body = canonicalReceiptJson(receipt);
-  const { signature, timestamp } = signer.sign(receipt);
+  const { body, signature, timestamp } = signer.sign(receipt, iso(0));
   await failOutboxCommand(db, await getOutboxCommand(db, commandId), new AmbiguousProviderError("indeterminate"), iso(0));
 
   const result = await runManagedProviderRecovery({
-    db, commandId, clock: () => iso(0),
+    db, commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: async (command, pin, originalAttempt) => {
-      const verified = signer.verify(body, signature, timestamp);
+      const verified = signer.verify(body, signature, timestamp, iso(0));
       if (verified.workspaceId !== command.tenantId || verified.targetId !== command.provider
           || verified.revisionId !== pin.revisionId || verified.operationKey !== pin.operation
           || verified.revocationFence !== pin.fence || verified.originalAttempt !== originalAttempt
@@ -192,7 +191,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   });
   await failOutboxCommand(db, await getOutboxCommand(db, settled.commandId), new AmbiguousProviderError("indeterminate"), iso(0));
   const first = await runManagedProviderRecovery({
-    db, commandId: settled.commandId, clock: () => iso(0),
+    db, commandId: settled.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-4" }),
     lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
@@ -201,7 +200,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
     `SELECT action FROM audit_logs WHERE entity_type = 'outbox_command' AND entity_id = $1
        AND action = 'outbox.reconciliation_succeeded'`, [settled.commandId])).length;
   const replay = await runManagedProviderRecovery({
-    db, commandId: settled.commandId, clock: () => iso(0),
+    db, commandId: settled.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-4" }),
     lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   });
@@ -214,7 +213,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   const mismatched = await pinnedReminder({ mark: true });
   await failOutboxCommand(db, await getOutboxCommand(db, mismatched.commandId), new AmbiguousProviderError("indeterminate"), iso(0));
   assert.equal((await runManagedProviderRecovery({
-    db, commandId: mismatched.commandId, clock: () => iso(0),
+    db, commandId: mismatched.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
 
@@ -227,7 +226,7 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   });
   await failOutboxCommand(db, await getOutboxCommand(db, withdrawn.commandId), new AmbiguousProviderError("indeterminate"), iso(0));
   assert.equal((await runManagedProviderRecovery({
-    db, commandId: withdrawn.commandId, clock: () => iso(0),
+    db, commandId: withdrawn.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: ledgerResolveReceipt({ attemptId: "fixture-attempt-5" }),
     lockRecoveryAuthority: async () => false, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
@@ -238,14 +237,14 @@ test("managed recovery returns duplicate on replay and leaves mismatched, unpinn
   // Missing pin and missing marker.
   const unpinned = await pinnedReminder({ pin: false, mark: true });
   assert.equal((await runManagedProviderRecovery({
-    db, commandId: unpinned.commandId, clock: () => iso(0),
+    db, commandId: unpinned.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
   assert.equal(managedRecoveryPin(await getOutboxCommand(db, unpinned.commandId)), undefined);
 
   const unmarked = await pinnedReminder({ pin: true, mark: false });
   assert.equal((await runManagedProviderRecovery({
-    db, commandId: unmarked.commandId, clock: () => iso(0),
+    db, commandId: unmarked.commandId, workspaceId, clock: () => iso(0),
     resolveReceipt: async () => undefined, lockRecoveryAuthority: async () => true, actor, note: "Verified fixture reminder receipt",
   })).outcome, "unknown");
 });

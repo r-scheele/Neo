@@ -30,7 +30,12 @@ export function resolvePinnedProviderCapability(
 }
 
 // The fixture is composed in-process with its own isolated database. Manifest input cannot opt in.
-export type ProviderLifecycleFixture = Readonly<{ isolatedDatabase: AppDatabase; enabled: boolean }>;
+export type ProviderLifecycleFixture = Readonly<{
+  isolatedDatabase: AppDatabase;
+  enabled: boolean;
+  /** Ephemeral Ed25519 key for the fixture's signed receipts. Without it, no callback can verify. */
+  receiptPrivateKeyPem?: string;
+}>;
 
 export function providerLifecycleFixtureFor(db: AppDatabase, environment: AppEnv, fixture?: ProviderLifecycleFixture) {
   return (environment === "local" || environment === "test") && fixture?.isolatedDatabase === db && db.dialect === "postgres"

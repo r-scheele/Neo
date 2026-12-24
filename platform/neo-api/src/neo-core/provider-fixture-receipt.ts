@@ -7,8 +7,8 @@ import { capabilityInstant, capabilityReference } from "../shared/platform/domai
 /**
  * Ephemeral, fixture-only signing material for the reviewed `neo-fixture-reminder-receipt-v1` callback.
  *
- * The reminder start (fixture-owned) signs the immutable receipt identity; the isolated recovery process verifies
- * the signature against this signer's public key before decoding or parsing the body. Test support only: a live
+ * The fixture composition supplies one Ed25519 key. The fixture signs `timestamp.body`; the recovery process
+ * verifies the exact received bytes and timestamp against the public key before decoding or parsing the body. Test support only: a live
  * credential-backed adapter would resolve verification through the existing operator secret or #164 sealed
  * credential service, never through this module.
  */
@@ -72,11 +72,18 @@ export function decodeFixtureReminderReceipt(value: unknown): FixtureReminderRec
   };
 }
 
+export type SignedFixtureReceipt = { body: Buffer; signature: string; timestamp: string };
+
 export type FixtureReceiptSigner = {
   publicKeyPem: string;
-  sign(receipt: FixtureReminderReceipt): { signature: string; timestamp: string };
-  verify(rawBody: string | Buffer, signature: string, timestamp: string): FixtureReminderReceipt;
+  sign(receipt: FixtureReminderReceipt, timestamp: string): SignedFixtureReceipt;
+  verify(rawBody: string | Buffer, signature: string, timestamp: string, now: string): FixtureReminderReceipt;
 };
+
+/** The timestamp is part of the signed bytes, so a captured receipt cannot be re-dated. */
+function signedBytes(body: Buffer, timestamp: string): Buffer {
+  return Buffer.concat([Buffer.from(`${timestamp}.`), body]);
+}
 
 export function createFixtureReceiptSigner(privateKeyPem?: string): FixtureReceiptSigner {
   const keys = privateKeyPem
@@ -85,22 +92,22 @@ export function createFixtureReceiptSigner(privateKeyPem?: string): FixtureRecei
   const publicKeyPem = keys.publicKey.export({ type: "spki", format: "pem" }) as string;
   return {
     publicKeyPem,
-    sign(receipt) {
-      const timestamp = new Date().toISOString();
-      const signature = sign(null, Buffer.from(canonicalReceiptJson(receipt)), keys.privateKey).toString("base64url");
-      return { signature, timestamp };
+    sign(receipt, timestamp) {
+      const body = Buffer.from(canonicalReceiptJson(receipt));
+      return { body, timestamp, signature: sign(null, signedBytes(body, timestamp), keys.privateKey).toString("base64url") };
     },
-    verify(rawBody, signature, timestamp) {
+    verify(rawBody, signature, timestamp, now) {
       if (typeof signature !== "string" || !signature || typeof timestamp !== "string" || !timestamp) {
         throw new Error("Fixture receipt signing metadata is required.");
       }
-      const observed = Date.parse(timestamp);
-      if (!Number.isFinite(observed) || Math.abs(Date.now() - observed) > SIGNATURE_MAX_AGE_MS) {
+      const body = typeof rawBody === "string" ? Buffer.from(rawBody) : rawBody;
+      if (!verify(null, signedBytes(body, timestamp), keys.publicKey, Buffer.from(signature, "base64url"))) {
+        throw new Error("Fixture receipt signature did not verify.");
+      }
+      const signedAt = Date.parse(timestamp);
+      if (!Number.isFinite(signedAt) || Math.abs(Date.parse(now) - signedAt) > SIGNATURE_MAX_AGE_MS) {
         throw new Error("Fixture receipt signature is stale.");
       }
-      const body = typeof rawBody === "string" ? Buffer.from(rawBody) : rawBody;
-      const valid = verify(null, body, keys.publicKey, Buffer.from(signature, "base64url"));
-      if (!valid) throw new Error("Fixture receipt signature did not verify.");
       return decodeFixtureReminderReceipt(JSON.parse(body.toString("utf8")));
     },
   };

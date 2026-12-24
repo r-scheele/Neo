@@ -1,14 +1,18 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
 
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../../src/commerce/admin-auth";
 import { createUser } from "../../src/commerce/commerce";
+import { createAppServer } from "../../src/entry/dev-server";
+import { createFixtureReceiptSigner, type FixtureReminderReceipt } from "../../src/neo-core/provider-fixture-receipt";
 import { createManagedReminderRuntime, type ManagedReminderDependencies } from "../../src/neo-core/provider-lifecycle-reminder";
 import type { ProviderManifest } from "../../src/neo-core/provider-manifest";
 import { createProviderLifecycle, createProviderRegistry, managedOutboxClaimFilter } from "../../src/neo-core/provider-registry";
 import { fixtureProviderRegistryRules, PROVIDER_LIFECYCLE_FIXTURE, type ProviderLifecycleFixture } from "../../src/neo-core/provider-registry-rules";
 import { createNeoWorkspace } from "../../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../../src/shared/db";
-import { getOutboxCommand, runDurableWorkerOnce } from "../../src/shared/durable-queue";
+import { durableOutboxDispatchMarker, getOutboxCommand, runDurableWorkerOnce } from "../../src/shared/durable-queue";
+import { readEnv } from "../../src/shared/env";
 import { createFixtureProviderEvidence, PROVIDER_CERTIFICATION_CHECKS } from "../../src/shared/provider-certification";
 import { ensureProviderLifecycleFixtureAttempts, grantFixtureAuthority } from "./provider-lifecycle-fixture";
 
@@ -31,7 +35,9 @@ export async function createScenario(label: string) {
   let offset = 0;
   const clock = () => new Date(base + offset).toISOString();
   const at = (ms: number) => new Date(base + ms).toISOString();
-  const fixture: ProviderLifecycleFixture = { isolatedDatabase: db, enabled: true };
+  const receiptPrivateKeyPem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+  const fixture = { isolatedDatabase: db, enabled: true, receiptPrivateKeyPem } satisfies ProviderLifecycleFixture & { receiptPrivateKeyPem: string };
+  const signer = createFixtureReceiptSigner(receiptPrivateKeyPem);
 
   let phones = 0;
   async function operator() {
@@ -173,10 +179,76 @@ export async function createScenario(label: string) {
     return Number(row!.count);
   }
 
+  /** Start once and lose the acknowledgement: one ledger row, a marked attempt in reconciliation, no reference. */
+  async function lostAcknowledgement(input: { workspaceId?: string } = {}) {
+    await settleLeftovers();
+    const run = runtime({ pause: async (point) => { if (point === "after_start") throw new Error("acknowledgement lost"); } });
+    const queued = await queue(run, scope(input));
+    await workOnce(run);
+    return queued;
+  }
+
+  /** The fixture's own receipt for the committed start of one command. */
+  async function receiptFor(commandId: string): Promise<FixtureReminderReceipt> {
+    const command = await getOutboxCommand(db, commandId);
+    const marker = durableOutboxDispatchMarker(command)!;
+    const row = await db.queryOne<{ attemptId: string }>(
+      `SELECT attempt_id AS "attemptId" FROM neo_provider_fixture_attempts WHERE original_attempt = $1`, [marker.attempt]);
+    return {
+      attemptId: row!.attemptId, workspaceId: command.tenantId, targetId: command.provider,
+      revisionId: command.registryRevisionId!, operationKey: "reminder_create",
+      revocationFence: command.registryRevocationFence!, originalAttempt: marker.attempt,
+      connectionGeneration: (command.payload as { connectionGeneration: number }).connectionGeneration, observedAt: clock(),
+    };
+  }
+
+  /** The real HTTP composition for the web role, with the isolated fixture injected. */
+  async function serve() {
+    const env = readEnv({
+      APP_ENV: "test", APP_URL: "http://127.0.0.1", DATABASE_URL: testPostgresDatabaseUrl(),
+      AUTH_SESSION_SECRET: SCENARIO_SECRET, PROCESS_ROLE: "web", NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED: "true",
+    });
+    const server = createAppServer({ db, env, providerLifecycleFixture: fixture, fixtureClock: clock });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("No loopback port.");
+    const url = `http://127.0.0.1:${address.port}/internal/provider-lifecycle-fixture`;
+
+    async function post(path: string, body: Record<string, unknown>, as: { cookie: string; sessionId: string } | null = admin) {
+      const csrfToken = as
+        ? `${as.sessionId}.${createHmac("sha256", SCENARIO_SECRET).update(`csrf:${as.sessionId}`).digest("base64url")}` : "";
+      const response = await fetch(`${url}${path}`, {
+        method: "POST", headers: { ...(as ? { cookie: as.cookie } : {}), "content-type": "application/json" },
+        body: JSON.stringify({ csrfToken, ...body }),
+      });
+      return { status: response.status, data: await response.json() as { ok: boolean; error?: string; result?: Record<string, string> } };
+    }
+
+    async function deliver(raw: Buffer, headers: { signature?: string; timestamp?: string }) {
+      const response = await fetch(`${url}/reminder/receipt`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(headers.signature ? { "x-signature": headers.signature } : {}),
+          ...(headers.timestamp ? { "x-timestamp": headers.timestamp } : {}),
+        },
+        body: raw,
+      });
+      return { status: response.status, data: await response.json() as { ok: boolean; error?: string; result?: Record<string, string> } };
+    }
+
+    return {
+      post, deliver,
+      close: () => new Promise<void>((done) => { server.closeAllConnections(); server.close(() => done()); }),
+    };
+  }
+
   return {
+    signer, lostAcknowledgement, receiptFor, serve, settleLeftovers,
     db, schema, admin, operator, clock, at, fixture, registry, lifecycle, evidence, checks, manifest, publishRevision,
     revisionId, get targetId() { return targetId; }, workspaceId, workspace, runtime, scope, reminder, review, confirm, queue,
-    workOnce, settleLeftovers, attempts, setStop, transition,
+    workOnce, attempts, setStop, transition,
     command: (commandId: string) => getOutboxCommand(db, commandId),
     advance(ms: number) { offset += ms; },
     get offset() { return offset; },

@@ -65,3 +65,9 @@ export async function fixtureRecoveryPermits(db: AppDatabase, input: FixtureAuth
     [input.workspaceId, input.environment])) return false;
   return await fixtureGrantGeneration(db, input, "recover") !== undefined;
 }
+
+/** An operator recovers with current membership and their own recovery grant. */
+export async function fixtureOperatorRecoveryPermits(db: AppDatabase, input: FixtureAuthorityScope): Promise<boolean> {
+  return await fixtureMembershipPermits(db, input) && await fixtureRecoveryPermits(db, input);
+}
+

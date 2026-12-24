@@ -1,9 +1,7 @@
 import { createHmac } from "node:crypto";
 import { adminSessionContext } from "../commerce/admin-auth";
 import type { AppDatabase } from "../shared/db";
-import { NEO_PROVIDER_CAPABILITY } from "../shared/durable-queue";
 import type { ManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
-import type { FixtureReminderReceipt } from "../neo-core/provider-fixture-receipt";
 import type { WebResponse } from "./web";
 
 /**
@@ -68,6 +66,17 @@ export async function neoProviderLifecycleFixtureResponse(
     return fail(403, "Security check failed. Refresh the page and try again.");
   }
   const workspaceId = text(input.workspaceId);
+  const [noun, verb, action] = parts;
+  if (noun === "reminder" && action === "recover") {
+    if (!verb || !workspaceId) return fail(400, "A reminder command id and workspace are required.");
+    const result = await runtime.recoverReminder({
+      commandId: verb, workspaceId, actorUserId: session.user.id, note: text(input.note) || "Fixture reminder recovery",
+    });
+    if (result.outcome === "unknown" && result.reason === "authority_withdrawn") return fail(403, "Recovery is not permitted.");
+    if (result.outcome === "unknown" && result.reason === "not_found") return fail(404, "No reminder attempt in this workspace.");
+    return json(200, { ok: true, result });
+  }
+
   const targetId = text(input.targetId);
   const scope = {
     actorUserId: session.user.id, workspaceId, targetId,
@@ -78,7 +87,6 @@ export async function neoProviderLifecycleFixtureResponse(
     return fail(400, "A complete workspace scope is required.");
   }
 
-  const [noun, verb, commandId] = parts;
   if (noun === "calendar" && verb === "read") {
     return json(200, { ok: true, ...await runtime.readCalendar({ ...scope, calendarId: text(input.calendarId) }) });
   }
@@ -105,46 +113,19 @@ export async function neoProviderLifecycleFixtureResponse(
         { id: text(approved.id), token: text(approved.token), eventId: text(approved.eventId) }),
     });
   }
-  if (noun === "reminder" && verb === "recover") {
-    if (!commandId) return fail(400, "A reminder command id is required.");
-    return json(200, {
-      ok: true,
-      result: await runtime.recoverReminder({
-        commandId, note: text(input.note) || "Fixture reminder recovery",
-        actor: { actorType: "admin", actorId: session.user.id },
-      }),
-    });
-  }
   return undefined;
 }
 
-/** Signed reminder receipt callback: verify the raw bytes before any lookup or recovery. */
+/** Signed reminder receipt callback: the raw bytes and metadata verify before any lookup or recovery. */
 export async function neoProviderLifecycleFixtureReceiptResponse(
-  db: AppDatabase, runtime: ManagedReminderRuntime, rawBody: Buffer, signature: string | undefined, timestamp: string | undefined,
+  runtime: ManagedReminderRuntime, rawBody: Buffer, signature: string | undefined, timestamp: string | undefined,
 ): Promise<WebResponse> {
-  let receipt: FixtureReminderReceipt;
+  let result;
   try {
-    receipt = runtime.verifyReceipt(rawBody, signature ?? "", timestamp ?? "");
-  } catch (error) {
-    return fail(401, error instanceof Error ? error.message : "Invalid fixture reminder receipt.");
+    result = await runtime.ingestReceipt(rawBody, signature ?? "", timestamp ?? "");
+  } catch {
+    return fail(401, "Invalid fixture reminder receipt.");
   }
-  const command = await db.queryOne<{ id: string }>(
-    `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND command_type = $2
-       AND response_json::jsonb ->> 'attempt' = $3`,
-    [receipt.workspaceId, NEO_PROVIDER_CAPABILITY, receipt.originalAttempt],
-  );
-  if (!command) return fail(404, "No reminder attempt matches the verified receipt.");
-  const result = await runtime.recoverReminder({
-    commandId: command.id, note: "Verified fixture reminder receipt",
-    actor: { actorType: "system", actorId: "provider-lifecycle-fixture" },
-    resolveReceipt: async (cmd, pin, attempt) => {
-      const generation = (cmd.payload as { connectionGeneration?: number }).connectionGeneration;
-      if (receipt.workspaceId !== cmd.tenantId || receipt.targetId !== cmd.provider
-          || receipt.revisionId !== pin.revisionId || receipt.operationKey !== pin.operation
-          || receipt.revocationFence !== pin.fence || receipt.originalAttempt !== attempt
-          || receipt.connectionGeneration !== generation) return undefined;
-      return { reference: receipt.attemptId, observedAt: receipt.observedAt, connectionGeneration: receipt.connectionGeneration };
-    },
-  });
+  if (result.outcome === "unknown" && result.reason === "not_found") return fail(404, "No reminder attempt matches the verified receipt.");
   return json(200, { ok: true, result });
 }

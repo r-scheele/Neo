@@ -1056,7 +1056,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       if (request.method === "POST" && url.pathname === "/internal/provider-lifecycle-fixture/reminder/receipt" && managedReminderRuntime) {
         try {
           const rawBody = await readBodyBuffer(request);
-          const webResponse = await neoProviderLifecycleFixtureReceiptResponse(db, managedReminderRuntime, rawBody,
+          const webResponse = await neoProviderLifecycleFixtureReceiptResponse(managedReminderRuntime, rawBody,
             headerValue(request.headers["x-signature"]), headerValue(request.headers["x-timestamp"]));
           send(webResponse.status, webResponse.contentType, webResponse.body, webResponse.headers);
         } catch (error) {
