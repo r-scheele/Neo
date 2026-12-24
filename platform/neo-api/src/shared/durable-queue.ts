@@ -866,7 +866,9 @@ async function runScheduledOutbox(
         await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error);
+      // A task wake has no external send and its settlement is transactional, so a dropped connection is safe to retry.
+      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error)
+        || command.commandType === NEO_TASK_WAKE_COMMAND && isDatabaseConnectionLoss(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
       await work.recordFailure(failed, now);
@@ -1255,6 +1257,13 @@ export function isRetryablePostgresError(error: unknown): boolean {
 export function isRetryableDurablePreDispatchDatabaseError(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   return isRetryablePostgresError(error) || code === "08006" || code === "57P01" || code === "53300" || code === "57014";
+}
+
+function isDatabaseConnectionLoss(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  // The driver reports an already dropped socket by message alone.
+  return /^(?:08\w{3}|57P0[123]|EPIPE|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/.test(code ?? "")
+    || /connection terminated|not queryable/i.test(errorMessage(error));
 }
 
 export function isTransientProviderFailure(error: unknown): boolean {

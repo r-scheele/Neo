@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, mkdtemp, readdir, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,7 +20,8 @@ import {
 } from "../src/neo-core/task-wakes";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import {
-  claimNextOutboxCommand, getOutboxCommand, NEO_TASK_WAKE_COMMAND, replayOutboxCommand, runDurableWorkerOnce,
+  claimNextOutboxCommand, enqueueOutboxCommand, getOutboxCommand, NEO_SCHEDULED_COMMAND, NEO_TASK_WAKE_COMMAND,
+  replayOutboxCommand, runDurableWorkerOnce,
 } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
@@ -719,5 +720,225 @@ test("restored authority lets a fenced event wait time out once and its sibling 
     assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
     const facts = await db.query<{ kind: string }>("SELECT kind FROM neo_task_evidence WHERE task_id = $1", [target.id]);
     assert.deepEqual(facts.map(({ kind }) => kind), ["wait_timeout"]);
+  });
+});
+
+async function workspaceOwner(db: AppDatabase, userId: string, name: string) {
+  const workspace = await createNeoWorkspace(db, { actorUserId: userId, name, environment: "test" });
+  return { kind: "workspace", workspaceId: workspace.id, actorUserId: userId } as const;
+}
+
+function saveAs(db: AppDatabase, owner: NeoTaskActor, target: Task, rule: Rule, expectedRevision = 0) {
+  return saveNeoTaskWake(db, owner, { taskId: target.id, expectedTaskVersion: target.version, expectedRevision, rule }, start);
+}
+
+function setWorkspace(db: AppDatabase, workspaceId: string, status: "active" | "archived") {
+  return db.execute("UPDATE neo_workspaces SET status = $2, archived_at = $3 WHERE id = $1",
+    [workspaceId, status, status === "archived" ? start : null]);
+}
+
+test("refused workspaces and owners cannot fill the bounded sweep", async () => {
+  await withDb(async (db) => {
+    const lead = await createUser(db, { phoneNumber: "+2348019700023", roles: ["merchant_owner"] });
+    for (let index = 0; index < 20; index++) {
+      const owner = await workspaceOwner(db, lead.id, `Archived Wake ${index}`);
+      const target = await task(db, { owner, deadlineAt: index % 2 ? monday : undefined });
+      await saveAs(db, owner, target, { kind: "immediate" });
+      await setWorkspace(db, owner.workspaceId, "archived");
+    }
+    const healthy = await task(db);
+    await save(db, healthy, { kind: "one_off", at: monday });
+    assert.deepEqual(await sweepNeoTaskWakes(db, monday), { queued: 1, failures: 0 });
+    assert.deepEqual((await worker(db, monday)).outbox?.response, { outcome: "ready" });
+
+    for (let index = 0; index < 20; index++) {
+      const target = await task(db, { owner: other, deadlineAt: index % 2 ? monday : undefined });
+      await saveAs(db, other, target, { kind: "immediate" });
+    }
+    const suspended = "UPDATE users SET identity_state = $1 WHERE phone_number = '+2348019700002'";
+    await db.execute(suspended, ["suspended"]);
+    const next = await task(db);
+    await save(db, next, { kind: "one_off", at: deadline });
+    assert.deepEqual(await sweepNeoTaskWakes(db, deadline), { queued: 1, failures: 0 });
+    await db.execute(suspended, ["active"]);
+    assert.deepEqual(await sweepNeoTaskWakes(db, deadline), { queued: 20, failures: 0 });
+  });
+});
+
+test("a dead-lettered expiry fails its exhausted rule instead of being reselected", async () => {
+  await withDb(async (db) => {
+    const target = await task(db, { deadlineAt: deadline });
+    await save(db, target, { kind: "immediate" });
+    await sweepNeoTaskWakes(db, start);
+    await worker(db, start);
+    assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+    const claimed = await claimNextOutboxCommand(db, "crash", { now: deadline, leaseMs: 1, includeTaskWakes: true });
+    await db.execute("UPDATE outbox_commands SET attempts = max_attempts WHERE id = $1", [claimed!.id]);
+    assert.equal((await worker(db, late)).outbox?.status, "dead_letter");
+    assert.equal((await getNeoTaskWake(db, actor, target.id))?.status, "failed");
+  });
+});
+
+test("a lost database connection retries a local wake and leaves sending commands alone", async () => {
+  await withDb(async (db) => {
+    const target = await task(db, { wait: "scheduled" });
+    await save(db, target, { kind: "immediate" });
+    await sweepNeoTaskWakes(db, start);
+    await db.execute(`CREATE SEQUENCE test_drop_once;
+      CREATE FUNCTION test_drop_connection() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF nextval('test_drop_once') = 1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF; RETURN NEW; END $$;
+      CREATE TRIGGER test_drop_connection BEFORE UPDATE ON outbox_commands
+      FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION test_drop_connection();`);
+    const lost = (await worker(db, start)).outbox!;
+    assert.equal(lost.status, "retry");
+    assert.equal((await getNeoTask(db, actor, target.id)).state, "waiting_timer");
+    assert.deepEqual((await worker(db, monday)).outbox?.response, { outcome: "ready" });
+    assert.equal((await getNeoTask(db, actor, target.id)).state, "running");
+    assert.equal((await db.query("SELECT id FROM neo_task_evidence WHERE task_id = $1", [target.id])).length, 1);
+
+    // A dropped idle socket surfaces from the driver without a SQLSTATE.
+    const dropped = [new Error("Connection terminated unexpectedly"),
+      new Error("Client has encountered a connection error and is not queryable"),
+      Object.assign(new Error("Synthetic disconnect"), { code: "08006" })];
+    for (const [index, error] of dropped.entries()) {
+      const current = await getNeoTask(db, actor, target.id);
+      await save(db, { ...target, version: current.version },
+        { kind: "one_off", at: `2025-06-02T07:0${index + 1}:00Z` }, start, index + 1);
+      await sweepNeoTaskWakes(db, monday);
+      const failed = await runDurableWorkerOnce(db, { ...handlers, taskWakeOutbox: async (tx, command, run) => {
+        await run({ execute: async () => { throw error; }, recordFailure: async () => {} });
+      } }, { now: monday, workerId: "task-wake-test" });
+      assert.equal(failed.outbox?.status, "retry", error.message);
+      assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "ready" });
+    }
+
+    const { command } = await enqueueOutboxCommand(db, {
+      tenantId: "neo", domain: "neo-task", commandContractVersion: "synthetic@1", commandType: NEO_SCHEDULED_COMMAND,
+      aggregateType: "synthetic", aggregateId: "synthetic-send", payload: {}, idempotencyKey: "synthetic-send",
+      orderingSequence: 1, provider: "local", now: late,
+    });
+    const scheduled = await runDurableWorkerOnce(db, { ...handlers, scheduledOutbox: {
+      lockScope: async () => {},
+      execute: async () => { throw Object.assign(new Error("Synthetic disconnect"), { code: "57P01" }); },
+      recordFailure: async () => {},
+    } }, { now: late, workerId: "task-wake-test" });
+    assert.equal(scheduled.outbox?.id, command.id);
+    assert.equal(scheduled.outbox?.status, "dead_letter");
+  });
+});
+
+test("a refused one-off or deadline claim keeps its slot until the task can take it", async () => {
+  await withDb(async (db) => {
+    const lead = await createUser(db, { phoneNumber: "+2348019700033", roles: ["merchant_owner"] });
+    const member = await createUser(db, { phoneNumber: "+2348019700034", roles: ["merchant_owner"] });
+    const leadActor = await workspaceOwner(db, lead.id, "Refused Claim Workspace");
+    const { workspaceId } = leadActor;
+    const owner = { ...leadActor, actorUserId: member.id };
+    const memberId = randomUUID();
+    await db.execute(
+      `INSERT INTO neo_workspace_members (id, workspace_id, user_id, role_id, status, joined_at, updated_at)
+       SELECT $4, $1, $2, id, 'active', $3, $3 FROM neo_workspace_roles WHERE workspace_id = $1 AND key = 'administrator'`,
+      [workspaceId, member.id, start, memberId],
+    );
+    await db.execute("INSERT INTO neo_workspace_member_scopes VALUES ($1, 'workspace', $2)", [memberId, workspaceId]);
+    const role = (roleKey: "administrator" | "reviewer") => changeNeoWorkspaceMemberRole(db, {
+      actorUserId: lead.id, workspaceId, memberId, roleKey, now: start,
+    });
+    const root = await task(db, { root: true, owner: leadActor });
+    const unresolved = async (kind: "effect_unknown" | "effect_resolved") => {
+      const id = randomUUID();
+      await db.execute(
+        `INSERT INTO neo_task_evidence (task_id, id, kind, execution_epoch, received_at, effect_id, unknown_fact_id, ancestor_epochs)
+         SELECT id, $2, $3, execution_epoch, $4, 'synthetic-effect',
+           CASE WHEN $3 = 'effect_resolved' THEN (SELECT fact.id FROM neo_task_evidence fact
+             WHERE fact.task_id = $1 AND fact.kind = 'effect_unknown') END,
+           neo_task_ancestor_epochs(parent_id) FROM neo_tasks WHERE id = $1`, [root.id, id, kind, start],
+      );
+      return { kind, id } as const;
+    };
+
+    let parent = root;
+    const scenarios: { name: string; rule: Rule; refuse: (target: Task) => Promise<unknown>; restore?: () => Promise<unknown>; outcome: string }[] = [
+      { name: "role removed", rule: { kind: "one_off", at: start }, outcome: "ready",
+        refuse: () => role("reviewer"), restore: () => role("administrator") },
+      { name: "workspace archived", rule: { kind: "deadline", at: start }, outcome: "timeout",
+        refuse: () => setWorkspace(db, workspaceId, "archived"), restore: () => setWorkspace(db, workspaceId, "active") },
+      { name: "parent reconciling", rule: { kind: "immediate" }, outcome: "ready",
+        refuse: async () => { parent = await change(db, parent, { operation: "reconcile", evidence: await unresolved("effect_unknown") }, start, leadActor); },
+        restore: async () => { parent = await change(db, parent, { operation: "resolve", evidence: await unresolved("effect_resolved") }, start, leadActor); } },
+      { name: "one-off enters timer wait", rule: { kind: "one_off", at: start }, outcome: "ready",
+        refuse: (target) => change(db, target, { operation: "wait", reason: "scheduled" }, start, owner) },
+      { name: "deadline enters timer wait", rule: { kind: "deadline", at: start }, outcome: "timeout",
+        refuse: (target) => change(db, target, { operation: "wait", reason: "scheduled" }, start, owner) },
+      { name: "last recurrence", rule: { kind: "daily", local: "2025-06-02T08:00", maxOccurrences: 1, endsAt: late }, outcome: "ready",
+        refuse: (target) => change(db, target, { operation: "wait", reason: "scheduled" }, start, owner) },
+    ];
+    for (const { name, rule, refuse, restore, outcome } of scenarios) {
+      const target = await task(db, { parentId: root.id, owner });
+      const saved = await saveAs(db, owner, target, rule);
+      assert.equal((await sweepNeoTaskWakes(db, start)).queued, 1, name);
+      await refuse(target);
+      assert.deepEqual((await worker(db, start)).outbox?.response, { outcome: "fenced" }, name);
+      if (restore) {
+        assert.equal((await sweepNeoTaskWakes(db, start)).queued, 0, name);
+        await restore();
+      }
+      assert.equal((await getNeoTaskWake(db, leadActor, target.id, start))?.status, "active", name);
+      assert.equal((await sweepNeoTaskWakes(db, start)).queued, 1, name);
+      assert.deepEqual((await worker(db, start)).outbox?.response, { outcome }, name);
+      assert.equal((await getNeoTask(db, leadActor, target.id)).state, "running", name);
+      const settled = await getNeoTaskWake(db, leadActor, target.id, start);
+      assert.equal(settled?.status, "exhausted", name);
+      assert.equal(settled?.revision, saved.revision, name);
+      assert.equal(settled?.lastOutcome, outcome, name);
+      assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 0, name);
+    }
+  });
+});
+
+test("a refused expiry is claimed again once the workspace can settle it", async () => {
+  await withDb(async (db) => {
+    const lead = await createUser(db, { phoneNumber: "+2348019700043", roles: ["merchant_owner"] });
+    const owner = await workspaceOwner(db, lead.id, "Refused Expiry Workspace");
+    const target = await task(db, { owner, deadlineAt: deadline });
+    await saveAs(db, owner, target, { kind: "one_off", at: late });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+      await setWorkspace(db, owner.workspaceId, "archived");
+      assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "fenced" });
+      assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 0);
+      await setWorkspace(db, owner.workspaceId, "active");
+    }
+    assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+    assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "expired" });
+    assert.equal((await getNeoTask(db, owner, target.id)).state, "expired");
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+  });
+});
+
+test("the rollback drain query lists accepted replies that no sweep has handed off", async () => {
+  const runbook = await readFile(new URL("../../../docs/neo-core/OPERATOR-RUNBOOK.md", import.meta.url), "utf8");
+  const query = runbook.split("## Recover local task wakes")[1]?.match(/```sql\n([\s\S]*?)```/)?.[1];
+  assert.ok(query, "The task wake runbook has a drain query");
+  await withDb(async (db) => {
+    const { ingress, issue } = signalIngress();
+    const pending = async () => (await db.query<{ task_id: string }>(query)).map((row) => row.task_id).sort();
+    const rule = registration("unswept-reply");
+    const open = await task(db, { wait: "vendor", deadlineAt: late });
+    const early = await task(db);
+    const targets = [open, early];
+    for (const target of targets) {
+      const saved = await save(db, target, rule);
+      assert.equal(await ingress(db, issue(await stamped(db, target, rule, saved, monday))), "accepted");
+    }
+    assert.deepEqual(await pending(), targets.map(({ id }) => id).sort());
+    await assert.rejects(change(db, open, { operation: "expire" }, late), /wake signal/);
+
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    assert.deepEqual((await worker(db, monday)).outbox?.response, { outcome: "signal" });
+    assert.deepEqual(await pending(), [early.id]);
+    await transitionNeoTask(db, actor, { taskId: early.id, requestId: randomUUID(),
+      expectedVersion: early.version, action: { operation: "cancel" } }, monday);
+    assert.deepEqual(await pending(), []);
   });
 });

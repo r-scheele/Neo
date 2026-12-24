@@ -200,6 +200,14 @@ async function queueOccurrence(tx: AppDatabase, scope: Scope, rule: RuleRow, inp
   return true;
 }
 
+async function claimKey(tx: AppDatabase, rule: RuleRow, kind: "timer" | "expire", due: string, key: string) {
+  const refused = await tx.queryOne<{ count: number }>(
+    `SELECT count(*)::int AS count FROM neo_task_wake_occurrences
+     WHERE rule_id = $1 AND revision = $2 AND kind = $3 AND due_at = $4 AND status = 'fenced'`, [rule.id, rule.revision, kind, due],
+  );
+  return refused!.count ? `${key}:${refused!.count}` : key;
+}
+
 async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: string) {
   const { task } = scope;
   if ((rule.status !== "active" && rule.status !== "exhausted") || terminal.has(task.state)
@@ -223,7 +231,8 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
     }
   }
   if (deadline && deadline <= now && !await pendingChildSignal(tx, task.id, deadline)) {
-    return queueOccurrence(tx, scope, rule, { kind: "expire", due: deadline, key: `expire:${rule.revision}:${deadline}`, missed: 0 }, now);
+    const key = await claimKey(tx, rule, "expire", deadline, `expire:${rule.revision}:${deadline}`);
+    return queueOccurrence(tx, scope, rule, { kind: "expire", due: deadline, key, missed: 0 }, now);
   }
   if (!scope.canWake || !nextDueAt || rule.rule.kind === "event" || nextDueAt > now || (deadline && deadline <= now)
     || !(task.state === "running" || task.state === "waiting_timer") || !await predecessorsAvailable(tx, task.id, now)) return false;
@@ -247,7 +256,7 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
   const skip = "missed" in rule.rule && rule.rule.missed === "skip"
     && due !== undefined && Date.parse(now) - Date.parse(due) >= NEO_TASK_WAKE_GRACE_MS;
   const queued = Boolean(due && !skip && await queueOccurrence(tx, scope, rule, {
-    kind: "timer", due, key: `time:${due}`, missed: candidates - 1,
+    kind: "timer", due, key: await claimKey(tx, rule, "timer", due, `time:${due}`), missed: candidates - 1,
   }, now));
   const advanced = await tx.execute(
     `UPDATE neo_task_wake_rules SET next_index = $2, next_due_at = $3, status = $4
@@ -279,6 +288,12 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
       JOIN neo_tasks task ON task.id = rule.task_id
       WHERE rule.status IN ('active', 'exhausted') AND NOT neo_task_terminal(task.state)
         AND NOT neo_task_erased_scope(task.id)
+        -- Mirror the stored-owner refusals. A refused task would otherwise hold a page slot on every sweep.
+        AND CASE WHEN task.tenant_id IS NULL
+          THEN EXISTS (SELECT 1 FROM users owner WHERE owner.id = task.participant_id AND owner.identity_state = 'active'
+            AND canonical_participant_phone_key(owner.phone_number) = owner.phone_number)
+          ELSE EXISTS (SELECT 1 FROM neo_workspaces workspace WHERE workspace.id = task.tenant_id AND workspace.status = 'active')
+        END
         AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = rule.id AND occurrence.status = 'queued')
         AND (
           (task.deadline_at <= $1 AND NOT neo_task_wake_signal_before_expiry(task.id, task.deadline_at))
@@ -317,9 +332,19 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
 
 async function finishOccurrence(tx: AppDatabase, occurrence: Occurrence, rule: RuleRow, outcome: WakeOutcome) {
   await tx.execute("UPDATE neo_task_wake_occurrences SET status = $2 WHERE id = $1 AND status = 'queued'", [occurrence.id, outcome]);
-  if (occurrence.revision === rule.revision && (outcome === "failed" || !rule.next_due_at || rule.rule.kind === "event" && outcome !== "fenced")) {
+  if (occurrence.revision !== rule.revision) return { outcome };
+  // A refused timer delivered nothing. With no later slot, keep this one due. Pause still suppresses elapsed ticks.
+  if (occurrence.kind === "timer" && outcome === "fenced" && !rule.next_due_at && (await tx.execute(
+    `UPDATE neo_task_wake_rules SET next_index = next_index - 1, next_due_at = $2
+     WHERE id = $1 AND status = 'active' AND (rule->>'kind' = 'deadline'
+       OR NOT EXISTS (SELECT 1 FROM neo_tasks task WHERE task.id = task_id AND task.state = 'paused'))`,
+    [rule.id, occurrence.due_at],
+  )).changes) return { outcome };
+  if (outcome === "failed" || !rule.next_due_at || rule.rule.kind === "event" && outcome !== "fenced") {
+    // A dead-lettered expiry can belong to an exhausted rule, which the sweep would otherwise keep selecting.
     await tx.execute(
-      "UPDATE neo_task_wake_rules SET status = $2, next_due_at = NULL WHERE id = $1 AND status = 'active'",
+      `UPDATE neo_task_wake_rules SET status = $2, next_due_at = NULL
+       WHERE id = $1 AND (status = 'active' OR (status = 'exhausted' AND $2 = 'failed'))`,
       [rule.id, outcome === "failed" ? "failed" : "exhausted"],
     );
   }
