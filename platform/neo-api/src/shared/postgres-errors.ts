@@ -19,6 +19,22 @@ export class PostgresQueryTimeoutError extends Error {
   }
 }
 
+const databaseErrors = new WeakSet<Error>();
+
+/** Records that an error came from the database, not from a provider. */
+export function databaseError<T extends Error>(error: T): T {
+  databaseErrors.add(error);
+  return error;
+}
+
+/**
+ * A database error says nothing about whether a provider was already called, so it must never
+ * be classified as a retryable send failure.
+ */
+export function isDatabaseError(error: unknown): boolean {
+  return error instanceof TransactionOutcomeUnknownError || error instanceof Error && databaseErrors.has(error);
+}
+
 const CONNECTION_LOSS_CODES = new Set([
   "08000", // connection_exception
   "08001", // sqlclient_unable_to_establish_sqlconnection

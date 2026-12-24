@@ -23,7 +23,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, SendCheckFailedError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -232,6 +232,8 @@ export async function deliverWhatsAppOutboxCommand(
     });
   } catch (error) {
     if (error instanceof ProviderResponseError) throw error;
+    // This command sends one message, so a failed check before it is safe to retry.
+    if (error instanceof SendCheckFailedError) throw new TransientProviderError("WhatsApp delivery check needs a retry.");
     if (isAmbiguousProviderFailure(error)) {
       throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
     }
@@ -884,15 +886,20 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
+        let sent: string | undefined;
         try {
           return await deliverHomesDomainNotification(db, typed, {
             ...provider,
             async sendMessage(message) {
               await requireAllowance();
-              return await provider.sendMessage(message);
+              const delivery = await provider.sendMessage(message);
+              sent = delivery.providerMessageId;
+              return delivery;
             },
           }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
+          // Some kinds send inside a transaction. Once sent, a later failure must never send again.
+          if (sent !== undefined) throw new AmbiguousProviderError("Provider outcome requires verification.", sent);
           if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
           }

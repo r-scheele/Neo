@@ -137,7 +137,8 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       const fn = request.tryLock
         ? request.transactionId ? "pg_try_advisory_xact_lock" : "pg_try_advisory_lock"
         : request.transactionId ? "pg_advisory_xact_lock" : "pg_advisory_lock";
-      const result = await timedQuery(client, `SELECT ${fn}(hashtext($1)) AS acquired`, [key], timeoutMs);
+      // Waiting for another holder is expected, so only a try-lock is bound by the query budget.
+      const result = await timedQuery(client, `SELECT ${fn}(hashtext($1)) AS acquired`, [key], request.tryLock ? timeoutMs : 0);
       if (request.tryLock && !result.rows[0]?.acquired) {
         if (!held) releaseClient(client);
         return {};
@@ -151,10 +152,14 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const lockId = required(request.lockId, "Lock id");
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
-    let failure: unknown;
-    try { if (!lock.transactional) await timedQuery(lock.client, "SELECT pg_advisory_unlock(hashtext($1))", [lock.key], timeoutMs); }
-    catch (error) { failure = error; throw error; }
-    finally { locks.delete(lockId); if (lock.owned) releaseClient(lock.client, failure); }
+    try {
+      if (!lock.transactional) await timedQuery(lock.client, "SELECT pg_advisory_unlock(hashtext($1))", [lock.key], timeoutMs);
+      if (lock.owned) releaseClient(lock.client);
+    } catch (error) {
+      if (!lock.owned) throw error;
+      // Ending the session frees the lock, so a failed unlock must not replace the action's outcome.
+      if (checkedOut.delete(lock.client)) lock.client.release(true);
+    } finally { locks.delete(lockId); }
     return {};
   }
   if (request.operation === "close") {

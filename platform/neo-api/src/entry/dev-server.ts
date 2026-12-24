@@ -128,14 +128,6 @@ export function durableWorkerFailureCode(error: unknown): string {
   return typeof code === "string" && ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "40001", "40P01", "53200"].includes(code) ? code : "unclassified";
 }
 
-/** How long shutdown waits for an in-flight worker pass before force-closing (configurable). */
-function workerShutdownGraceMs(): number {
-  const raw = process.env.WORKER_SHUTDOWN_GRACE_MS;
-  if (raw === undefined || raw === "") return 5_000;
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? value : 5_000;
-}
-
 /**
  * Runs one worker pass. A failed pass is retried on the next tick; it must never take the process
  * down. Only the error name and a stable code are logged: messages can carry queue or personal data.
@@ -1103,22 +1095,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     shuttingDown = true;
     if (workerInterval) clearInterval(workerInterval);
     if (checkpointInterval) clearInterval(checkpointInterval);
-    // Bounded shutdown: never wait forever for a worker pass that is stuck on a stalled database
-    // connection. After the grace period the server closes regardless; the worker's own bounded
-    // close() then force-destroys the stuck connection.
-    const deadline = Date.now() + workerShutdownGraceMs();
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
+    const closeWhenIdle = () => {
+      if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
       void stopTelemetry().then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }
       });
-    };
-    const closeWhenIdle = () => {
-      if (workerRunning && Date.now() < deadline) { setTimeout(closeWhenIdle, 5); return; }
-      finish();
     };
     closeWhenIdle();
     return server;

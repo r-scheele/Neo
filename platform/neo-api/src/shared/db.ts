@@ -5,9 +5,9 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { Pool } from "pg";
 
-import { readEnv } from "./env";
+import { EnvError, envSourceFromDotEnv, readEnv, readPostgresPoolSettings, type PostgresPoolSettings } from "./env";
 import { applySqlMigration } from "./migration-sql";
-import { isCommitOutcomeUnknown, TransactionOutcomeUnknownError } from "./postgres-errors";
+import { databaseError, isCommitOutcomeUnknown, TransactionOutcomeUnknownError } from "./postgres-errors";
 import { isPostgresDatabaseUrl } from "./postgres-migrations";
 
 export type DatabaseDialect = "postgres" | "sqlite";
@@ -27,27 +27,14 @@ export interface AppDatabase {
 
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 
-export type PostgresPoolOptions = {
-  max?: number;
-  connectionTimeoutMillis?: number;
-  idleTimeoutMillis?: number;
-  /** Client-side time budget per query; 0 disables it. Migrations always run without this budget. */
-  queryTimeoutMillis?: number;
-  /** Server-side statement_timeout; 0 disables it. */
-  statementTimeoutMillis?: number;
-  /** Bound for rolling back open transactions and ending the pool during close(). */
-  shutdownTimeoutMillis?: number;
-};
-
 export type OpenDatabaseOptions = {
   schema?: string;
   dropSchemaOnClose?: boolean;
-  pool?: PostgresPoolOptions;
 };
 
 export function openDatabase(databaseUrl: string = runtimeDatabaseUrl(), options: OpenDatabaseOptions = {}): AppDatabase {
   if (!isPostgresDatabaseUrl(databaseUrl)) throw new Error("PostgreSQL is required for application and test databases.");
-  return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose, options.pool);
+  return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose);
 }
 
 export function testPostgresDatabaseUrl(): string {
@@ -159,21 +146,11 @@ class SqliteDatabase implements AppDatabase {
   async close(): Promise<void> { this.#db.close(); }
 }
 
-function postgresPoolOptions(overrides: PostgresPoolOptions = {}): Required<PostgresPoolOptions> {
-  const envNumber = (name: string, fallback: number): number => {
-    const raw = process.env[name];
-    if (raw === undefined || raw === "") return fallback;
-    const value = Number(raw);
-    return Number.isFinite(value) && value >= 0 ? value : fallback;
-  };
-  return {
-    max: overrides.max ?? envNumber("POSTGRES_POOL_MAX", 10),
-    connectionTimeoutMillis: overrides.connectionTimeoutMillis ?? envNumber("POSTGRES_CONNECT_TIMEOUT_MS", 5_000),
-    idleTimeoutMillis: overrides.idleTimeoutMillis ?? envNumber("POSTGRES_IDLE_TIMEOUT_MS", 30_000),
-    queryTimeoutMillis: overrides.queryTimeoutMillis ?? envNumber("POSTGRES_QUERY_TIMEOUT_MS", 30_000),
-    statementTimeoutMillis: overrides.statementTimeoutMillis ?? envNumber("POSTGRES_STATEMENT_TIMEOUT_MS", 0),
-    shutdownTimeoutMillis: overrides.shutdownTimeoutMillis ?? envNumber("POSTGRES_SHUTDOWN_TIMEOUT_MS", 5_000),
-  };
+function postgresPoolSettings(): PostgresPoolSettings {
+  const issues: string[] = [];
+  const settings = readPostgresPoolSettings(envSourceFromDotEnv(), issues);
+  if (issues.length) throw new EnvError(issues);
+  return settings;
 }
 
 class PostgresDatabase implements AppDatabase {
@@ -183,12 +160,13 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
-  readonly #pool: Required<PostgresPoolOptions>;
+  readonly #pool: PostgresPoolSettings;
   #closed = false;
+  #exited = false;
   #closePromise?: Promise<void>;
 
-  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema), poolOverrides?: PostgresPoolOptions) {
-    this.#pool = postgresPoolOptions(poolOverrides);
+  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
+    this.#pool = postgresPoolSettings();
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
     this.#worker.on("message", (response: WorkerResponse & { requestId?: string }) => {
       if (!response.requestId) return;
@@ -198,12 +176,13 @@ class PostgresDatabase implements AppDatabase {
       response.ok ? pending.resolve(response) : pending.reject(workerError(response));
     });
     this.#worker.on("error", (error) => {
-      for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
+      for (const pending of this.#pending.values()) pending.reject(databaseError(error instanceof Error ? error : new Error(String(error))));
       this.#pending.clear();
     });
     // A crashed or terminated worker must never leave callers waiting forever.
     this.#worker.on("exit", () => {
-      const error = new Error("Postgres worker exited.");
+      this.#exited = true;
+      const error = databaseError(new Error("Postgres worker exited."));
       for (const pending of this.#pending.values()) pending.reject(error);
       this.#pending.clear();
     });
@@ -304,7 +283,7 @@ class PostgresDatabase implements AppDatabase {
     this.#closed = true;
     try {
       await this.#ready.catch(() => undefined);
-      await this.#post({ operation: "close", shutdownTimeoutMs: this.#pool.shutdownTimeoutMillis });
+      if (!this.#exited) await this.#post({ operation: "close", shutdownTimeoutMs: this.#pool.shutdownTimeoutMillis });
     } finally {
       await this.#worker.terminate().catch(() => undefined);
     }
@@ -327,11 +306,12 @@ class PostgresDatabase implements AppDatabase {
   }
 
   #async(request: WorkerRequest): Promise<WorkerResponse> {
-    if (this.#closed) return Promise.reject(new Error("Database is closed."));
+    if (this.#closed) return Promise.reject(databaseError(new Error("Database is closed.")));
     return this.#post(request);
   }
 
   #post(request: WorkerRequest): Promise<WorkerResponse> {
+    if (this.#exited) return Promise.reject(databaseError(new Error("Postgres worker exited.")));
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
@@ -380,5 +360,5 @@ function workerError(response: WorkerResponse): Error & { code?: string } {
   const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string };
   error.name = response.error?.name ?? "PostgresError";
   error.code = response.error?.code;
-  return error;
+  return databaseError(error);
 }

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
-import { claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand } from "../src/shared/durable-queue";
+import { openDatabase, openTestDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
 import { isConnectionLossError, TransactionOutcomeUnknownError } from "../src/shared/postgres-errors";
 
 const databaseUrl = testPostgresDatabaseUrl();
@@ -31,63 +30,62 @@ async function installSlowCommitTrigger(db: ReturnType<typeof openTestDatabase>)
   await db.execute("CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON commit_loss DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_commit_fn()");
 }
 
-test("a backend terminated during a query fails the transaction promptly and reuses no connection", { timeout: 20_000 }, async () => {
+// The worker runs jobs as a transaction under an advisory lock, so both kill points use that shape.
+test("a backend terminated during a query reports that failure, reuses no connection and lets shutdown complete", { timeout: 20_000 }, async () => {
   const db = openTestDatabase();
   const observer = openDatabase(databaseUrl);
   try {
-    await db.execute("CREATE TABLE during_query (id int)");
     const signal = pidSignal();
-    const transaction = db.transaction(async (tx) => {
-      const pid = Number((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
-      signal.report(pid);
+    const locked = db.withAdvisoryLock("during-query", () => db.transaction(async (tx) => {
+      signal.report(Number((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid));
       await tx.query("SELECT pg_sleep(10)");
-      return "unreachable";
-    });
+    }));
     const pid = await signal.promise;
     await delay(300);
     assert.equal((await observer.queryOne<{ terminated: boolean }>("SELECT pg_terminate_backend($1) AS terminated", [pid]))?.terminated, true);
 
-    const result = await settle(transaction, 5_000);
+    const result = await settle(locked, 5_000);
     assert.equal(result.status, "rejected", "the transaction must fail, not hang or resolve");
-    assert.ok(isConnectionLossError(result.error), `expected a connection-loss error, got ${String(result.error)}`);
+    assert.equal((result.error as { code?: string }).code, "57P01", "the query's failure, not the unlock's, is reported");
 
-    // The pool still works and never hands out the terminated backend.
     const after = await settle(db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"), 2_000);
     assert.equal(after.status, "resolved");
     assert.notEqual(after.value!.pid, pid);
+    assert.equal((await settle(db.close(), 5_000)).status, "resolved", "close() must complete after a lost connection");
   } finally {
     await settle(db.close(), 5_000);
     await observer.close();
   }
 });
 
-test("a backend terminated between two queries fails the transaction promptly and reuses no connection", { timeout: 20_000 }, async () => {
+test("a backend terminated between queries fails an open transaction, but not one that already committed", { timeout: 20_000 }, async () => {
   const db = openTestDatabase();
   const observer = openDatabase(databaseUrl);
+  const kill = async (pid: number) => {
+    assert.equal((await observer.queryOne<{ terminated: boolean }>("SELECT pg_terminate_backend($1, 5000) AS terminated", [pid]))?.terminated, true);
+  };
+  const backend = async (database: typeof db) => Number((await database.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
   try {
     await db.execute("CREATE TABLE between_queries (id int)");
-    const signal = pidSignal();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const transaction = db.transaction(async (tx) => {
-      const pid = Number((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
-      signal.report(pid);
-      await gate;
-      await tx.query("SELECT 1");
+    let lost = 0;
+    const open = await settle(db.withAdvisoryLock("between-queries", () => db.transaction(async (tx) => {
+      lost = await backend(tx);
+      await kill(lost);
       await tx.execute("INSERT INTO between_queries VALUES (1)");
-      return "unreachable";
-    });
-    const pid = await signal.promise;
-    assert.equal((await observer.queryOne<{ terminated: boolean }>("SELECT pg_terminate_backend($1) AS terminated", [pid]))?.terminated, true);
-    release();
+    })), 5_000);
+    assert.equal(open.status, "rejected", "the transaction must fail, not hang or resolve");
+    assert.ok(isConnectionLossError(open.error), `expected a connection-loss error, got ${String(open.error)}`);
 
-    const result = await settle(transaction, 5_000);
-    assert.equal(result.status, "rejected", "the transaction must fail, not hang or resolve");
-    assert.ok(isConnectionLossError(result.error), `expected a connection-loss error, got ${String(result.error)}`);
-
-    const after = await settle(db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"), 2_000);
-    assert.equal(after.status, "resolved");
-    assert.notEqual(after.value!.pid, pid);
+    // Killed after COMMIT, before the unlock: the work is durable and must be reported as such.
+    const committed = await settle(db.withAdvisoryLock("between-queries", async () => {
+      await db.transaction(async (tx) => { await tx.execute("INSERT INTO between_queries VALUES (2)"); });
+      lost = await backend(db);
+      await kill(lost);
+      return "committed";
+    }), 5_000);
+    assert.deepEqual(committed, { status: "resolved", value: "committed" });
+    assert.notEqual(await backend(db), lost);
+    assert.deepEqual(await db.query("SELECT id FROM between_queries"), [{ id: 2 }]);
   } finally {
     await settle(db.close(), 5_000);
     await observer.close();
@@ -120,50 +118,5 @@ test("a backend terminated during commit reports an unknown outcome and reuses n
   } finally {
     await settle(db.close(), 5_000);
     await observer.close();
-  }
-});
-
-test("worker shutdown completes after a lost connection", { timeout: 20_000 }, async () => {
-  const db = openTestDatabase();
-  const observer = openDatabase(databaseUrl);
-  try {
-    await db.execute("CREATE TABLE shutdown (id int)");
-    const signal = pidSignal();
-    const transaction = db.transaction(async (tx) => {
-      const pid = Number((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
-      signal.report(pid);
-      await tx.query("SELECT pg_sleep(10)");
-    });
-    const pid = await signal.promise;
-    await delay(300);
-    await observer.queryOne("SELECT pg_terminate_backend($1)", [pid]);
-    await settle(transaction, 5_000);
-
-    const closed = await settle(db.close(), 5_000);
-    assert.equal(closed.status, "resolved", "close() must complete after a lost connection");
-  } finally {
-    await observer.close();
-  }
-});
-
-test("an unknown commit outcome before any send retries instead of reconciling", { timeout: 20_000 }, async () => {
-  const db = openTestDatabase();
-  try {
-    await runMigrations(db);
-    const enqueued = await enqueueOutboxCommand(db, {
-      domain: "commerce", commandType: "whatsapp_send", aggregateType: "order", aggregateId: "order-1",
-      idempotencyKey: "commit-loss-once", orderingSequence: 0, provider: "meta",
-      payload: { to: "+2348000000001", text: "hello" },
-    });
-    assert.equal(enqueued.duplicate, false);
-    const claimed = await claimNextOutboxCommand(db, "worker-1");
-    assert.ok(claimed, "the enqueued command must be claimable");
-    assert.equal(claimed.status, "processing");
-
-    const failed = await failOutboxCommand(db, claimed, new TransactionOutcomeUnknownError());
-    assert.equal(failed.status, "retry", "a pre-send unknown commit outcome must retry, not reconcile or fail");
-    assert.equal(failed.reconciliationStatus, "none");
-  } finally {
-    await db.close();
   }
 });

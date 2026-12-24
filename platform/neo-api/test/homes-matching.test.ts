@@ -1462,3 +1462,62 @@ test("long cost disclosures stay complete in app data and cannot create oversize
     assert.equal(snapshot.charges.length, 30);
   } finally { await db.close(); }
 });
+
+/** Runs one worker pass over the queued Homes notifications, then another after every lease has expired. */
+async function deliverTwice(db: AppDatabase, provider: WhatsAppProvider) {
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true, automatedCommerceWritesEnabled: true,
+  });
+  await runDurableWorkerOnce(db, handlers);
+  await runDurableWorkerOnce(db, handlers, { now: new Date(Date.now() + 3_600_000).toISOString() });
+}
+
+for (const at of ["update", "commit"] as const) {
+  test(`a match alert whose connection is lost at the post-send ${at} reconciles and sends once`, async (context) => {
+    context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+    const db = openTestDatabase();
+    await runMigrations(db);
+    try {
+      const listing = await seedListing(db, "+2348000000071", "Gwarinpa, Abuja", 9.0765, 7.3986);
+      await seedSearch(db, "+2348000000072", "Gwarinpa, Abuja", 4_000_000_00, true);
+      await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "listing-published", traceId: "trace-match", now: "2026-08-03T12:00:00.000Z" });
+      const alert = await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts");
+      context.mock.timers.setTime(Date.parse((await getOutboxCommand(db, alert!.outbox_command_id)).nextAttemptAt));
+      await db.execute("CREATE FUNCTION kill_backend() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5); RETURN NEW; END $$");
+      await db.execute(at === "commit"
+        ? "CREATE CONSTRAINT TRIGGER kill_delivery AFTER UPDATE ON homes_match_alerts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status = 'delivered') EXECUTE FUNCTION kill_backend()"
+        : "CREATE TRIGGER kill_delivery BEFORE UPDATE ON homes_match_alerts FOR EACH ROW WHEN (NEW.status = 'delivered') EXECUTE FUNCTION kill_backend()");
+      let sends = 0;
+      await deliverTwice(db, { ...mockWhatsAppProvider, sendMessage: () => ({ providerMessageId: `wamid.alert-${++sends}`, rawPayload: {} }) });
+      assert.equal(sends, 1);
+      const stored = await getOutboxCommand(db, alert!.outbox_command_id);
+      assert.equal(stored.status, "reconciling");
+      assert.equal(stored.providerReference, "wamid.alert-1");
+    } finally { await db.close(); }
+  });
+}
+
+test("an introduction whose transaction is lost during the send reconciles and sends once", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  const observer = openDatabase(testPostgresDatabaseUrl());
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const sent: string[] = [];
+    await deliverTwice(db, { ...mockWhatsAppProvider, sendMessage: async (message: WhatsAppOutboundMessage) => {
+      sent.push(message.toPhoneNumber);
+      await observer.query("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND pid <> pg_backend_pid()");
+      return { providerMessageId: "wamid.introduction", rawPayload: {} };
+    } });
+    assert.equal(sent.length, 1);
+    const stored = await getOutboxCommand(db, pair.ids[0]!);
+    assert.equal(stored.status, "reconciling");
+    assert.equal(stored.providerReference, "wamid.introduction");
+  } finally {
+    await db.close();
+    await observer.close();
+  }
+});
