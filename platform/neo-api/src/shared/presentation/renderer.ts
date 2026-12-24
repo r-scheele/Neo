@@ -37,6 +37,8 @@ export type PresentationOffer = Readonly<{
   expiresAt?: string;
   interaction: Interaction;
   controls: readonly PresentationControlBinding[];
+  /** Choice indices that a typed reply may resolve against this round (numbered list / controls). */
+  resolvableChoices: readonly number[];
   pagination?: Readonly<{ offset: number; pageSize: number; total: number }>;
 }>;
 
@@ -110,6 +112,16 @@ function composedTextBody(interaction: Interaction): string {
   return parts.join("\n\n");
 }
 
+/** Short summary body: header, body, trusted link, and footer — never the full choice list. */
+function summaryTextBody(interaction: Interaction): string {
+  const parts: string[] = [];
+  if (interaction.headerText !== undefined && interaction.headerText !== "") parts.push(interaction.headerText);
+  parts.push(interaction.body);
+  if (interaction.trustedLink !== undefined) parts.push(`${interaction.trustedLink.buttonText}: ${interaction.trustedLink.url}`);
+  if (interaction.footer !== undefined && interaction.footer !== "") parts.push(interaction.footer);
+  return parts.join("\n\n");
+}
+
 /** Splits a long text body into pages <= limit, preferring newline boundaries. */
 function splitTextPages(body: string, limit: number): string[] {
   if (body.length <= limit) return [body];
@@ -138,6 +150,9 @@ function defaultListButtonText(value: string | undefined): string {
 }
 
 function buildOffer(interaction: Interaction, options: RenderPresentationOptions, controls: PresentationControlBinding[], decision: SelectionDecision): PresentationOffer {
+  const resolvableChoices = decision.reason === "numbered_text_fallback"
+    ? interaction.choices.map((_, index) => index)
+    : controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
   return {
     offerId: options.offerId,
     issuedAt: options.now,
@@ -147,6 +162,7 @@ function buildOffer(interaction: Interaction, options: RenderPresentationOptions
     ...(interaction.expiresAt !== undefined ? { expiresAt: interaction.expiresAt } : {}),
     interaction,
     controls,
+    resolvableChoices,
     ...(decision.paginated ? { pagination: { offset: decision.candidates[0] ?? 0, pageSize: LIST_PAGE_CONTENT_ROWS, total: decision.total } } : {}),
   };
 }
@@ -258,7 +274,10 @@ export function renderPresentation(
     };
   }
 
-  // Plain text / numbered text fallback, paginated at the 4096 text-body limit.
+  // A summary-with-link is exactly one message; a numbered text fallback paginates at the 4096 limit.
+  if (decision.reason === "summary_with_link") {
+    return { status: "rendered", payload: textPayload(summaryTextBody(interaction)), continuationPayloads: [], offer, decision };
+  }
   const pages = splitTextPages(composedTextBody(interaction), L.textBody);
   const [payload, ...continuationPayloads] = pages.map(textPayload);
   return { status: "rendered", payload: payload!, continuationPayloads, offer, decision };

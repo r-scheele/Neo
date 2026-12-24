@@ -63,6 +63,33 @@ test("paginated list second page has no See more", () => {
   assert.equal(result.offer.controls.every((c) => c.kind === "choice"), true);
 });
 
+test("a paginated list with a trusted link renders a single summary message", () => {
+  const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
+  const result = rendered(renderPresentation(
+    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    undefined,
+    opts,
+  ));
+  assert.equal(result.payload.messageType, "text");
+  assert.equal(result.continuationPayloads.length, 0);
+  assert.match(result.payload.body ?? "", /https:\/\/example.com\/all/);
+  assert.doesNotMatch(result.payload.body ?? "", /Option 11/);
+  assert.deepEqual(result.offer.resolvableChoices, []);
+});
+
+test("one interaction renders at most one message", () => {
+  const cases = [
+    interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)), trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)) }),
+    interaction({ choices: [choice("A"), choice("B")] }),
+    interaction({ trustedLink: { url: "https://example.com/pay", buttonText: "Pay" } }),
+  ];
+  for (const source of cases) {
+    const result = rendered(renderPresentation(source, undefined, { ...opts, flowToken: "tok", flowFailureText: "Reply to continue." }));
+    assert.equal(result.continuationPayloads.length, 0, `expected a single message for ${result.payload.messageType}`);
+  }
+});
+
 test("renders a numbered text fallback body with full labels", () => {
   const result = rendered(renderPresentation(interaction({ choices: [choice("a".repeat(25), { effect: "prepare" })] }), undefined, opts));
   assert.equal(result.payload.messageType, "text");

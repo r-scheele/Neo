@@ -55,6 +55,19 @@ test("11+ choices -> paginated list with 9 candidates on the first page", () => 
   assert.equal(decision.candidates.length, 9);
 });
 
+test("11+ choices with a trusted link -> single summary text, not pagination", () => {
+  const choices = Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`));
+  const decision = selectPresentation(
+    interaction({ choices, trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    caps,
+    WINDOW_OPEN,
+  );
+  assert.equal(decision.component, "text");
+  assert.equal(decision.reason, "summary_with_link");
+  assert.equal(decision.paginated, false);
+  assert.deepEqual(decision.candidates, []);
+});
+
 test("over-long non-restricted label -> numbered text fallback", () => {
   const decision = selectPresentation(interaction({ choices: [choice("a".repeat(25), { effect: "prepare" })] }), caps, WINDOW_OPEN);
   assert.equal(decision.component, "text");

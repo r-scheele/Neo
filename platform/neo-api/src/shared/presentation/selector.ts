@@ -13,6 +13,7 @@ export type SelectionReason =
   | "cta_link_supplied"
   | "flow_supplied"
   | "numbered_text_fallback"
+  | "summary_with_link"
   | "template"
   | "blocked"
   | "no_way_forward";
@@ -123,6 +124,11 @@ export function selectPresentation(
 
   if (listEligible) {
     if (total > L.listRows) {
+      // More than one list page. If a trusted link is supplied, collapse to a single
+      // short summary message with that link (each message may be billable). Never mint a link.
+      if (interaction.trustedLink !== undefined) {
+        return { component: "text", reason: "summary_with_link", candidates: [], total, paginated: false };
+      }
       const page = range(offset, Math.min(total, offset + LIST_PAGE_CONTENT_ROWS));
       return { component: "list", reason: "list_choices", candidates: page, total, paginated: true };
     }

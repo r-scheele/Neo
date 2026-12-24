@@ -77,10 +77,9 @@ function positionIndex(normalized: string, total: number): { index: number; kind
   return undefined;
 }
 
-/** The choice indices actually shown to the customer this round (controls, else the full list). */
+/** The choice indices a typed reply may resolve against this round. */
 function visibleChoiceIndices(offer: PresentationOffer): number[] {
-  const fromControls = offer.controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
-  return fromControls.length > 0 ? fromControls : offer.interaction.choices.map((_, index) => index);
+  return [...offer.resolvableChoices];
 }
 
 function resolvedChoice(offer: PresentationOffer, choiceIndex: number, by: "control_id" | "number" | "ordinal" | "label"): PresentationResolution {
