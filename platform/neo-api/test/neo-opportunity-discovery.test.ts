@@ -760,10 +760,24 @@ test("locations, links and experience are read only where they are explicit", ()
     ["Nigeria, Kenya", {}], ["Lagos, Nigeria and London, UK", {}], ["Nigeria & Ghana", {}], ["Nigeria - Kenya", {}], ["Lagos, Nigeria (or Kenya)", { countries: ["KE", "NG"] }],
     ["Hybrid - Lagos, London, UK", { workplace: "hybrid" }], ["Lagos, London, UK", {}], ["Hybrid – New York – London, UK", { workplace: "hybrid" }], ["Lagos to Accra, Ghana", {}],
     ["Austin, TX, USA", { countries: ["US"] }], ["Ikeja, Lagos State, Nigeria", { countries: ["NG"] }], ["London, England, UK", { countries: ["GB"] }],
+    ["Austin, Texas, United States", { countries: ["US"] }], ["Toronto, Ontario, Canada", { countries: ["CA"] }], ["Ikeja, Lagos, Nigeria", { countries: ["NG"] }],
+    ["Atlanta, Georgia, United States", { countries: ["US"] }], ["Minna, Niger, Nigeria", { countries: ["NG"] }], ["St. John's, Newfoundland and Labrador, Canada", { countries: ["CA"] }],
+    ["Remote - Austin, Texas, United States", { workplace: "remote", countries: ["US"] }], ["Lagos, New York, United States", {}], ["Niger, Nigeria", {}], ["Austin, Toronto, Ontario, Canada", {}],
     ["Port of Spain, Trinidad and Tobago", { countries: ["TT"] }], ["Bosnia and Herzegovina", { countries: ["BA"] }],
   ];
   for (const [location, expected] of cases) assert.deepEqual(readLocations([location]), { location, ...expected }, location);
   assert.deepEqual(readLocations([undefined]), {});
+
+  // A country the source supplies settles a line the text leaves open, but not a line that plainly lists several places.
+  const context = { issuerName: "Acme", authoritative: true, linkHosts: ["jobs.lever.co", "jobs.ashbyhq.com"] };
+  for (const [location, name, code, expected] of [
+    ["Munich, Bavaria, Germany", "Germany", "DE", ["DE"]], ["Austin, Texas, United States", "United States", "US", ["US"]], ["Lagos, London, UK", "United Kingdom", "GB", ["GB"]],
+    ["Lagos, London, UK", undefined, undefined, undefined], ["Lagos, Nigeria and London, UK", "United Kingdom", "GB", undefined],
+  ] as const) {
+    const lever = mapJsonRecord("lever", { id: "1", text: "Nurse", hostedUrl: "https://jobs.lever.co/acme/1", categories: { location }, country: code }, context);
+    const ashby = mapJsonRecord("ashby", { title: "Nurse", isListed: true, jobUrl: "https://jobs.ashbyhq.com/acme/1", location, address: { postalAddress: { addressCountry: name } } }, context);
+    for (const parsed of [lever, ashby]) assert.deepEqual("rejected" in parsed ? parsed.rejected : parsed.facts.countries, expected, location);
+  }
 
   assert.equal(publicLink("https://jobs.example/a/?utm_source=x&id=2&b=1#top", ["jobs.example"]), "https://jobs.example/a?b=1&id=2");
   for (const unsafe of ["http://jobs.example/a", "https://user@jobs.example/", "https://jobs.example:8443/", "https://jobs.example.evil.example/", "javascript:alert(1)", 5]) {
@@ -795,9 +809,12 @@ test("locations, links and experience are read only where they are explicit", ()
       "You must have at least 8 years of experience for the senior role", "If you apply for the senior role, you must have at least 8 years of experience", "Must have at least 5 years of experience if based abroad",
       "Requirements\nMinimum 3 years experience\nBenefits\nMinimum 6 years experience", "You must have at least 3 years of experience.\nYou must have at least 6 years of experience",
       "We require at least 4 years of experience", "Minimum of 3 years experience is not required", "At least 3 years experience isn't needed", "No experience needed, at least 2 years experience helps",
+      "Minimum 6 years of experience required, preferably in fintech", "You must have at least 6 years of experience, ideally in B2B SaaS",
+      "We are looking for someone with 6+ years of experience", "You bring 6+ years of experience to help us scale", "Our team has an opening for someone with 6+ years of experience",
+      "Our team has 20 years of experience and wants someone with 6+ years of experience", "Ideally at least 7 years of experience",
       "At least 18 years and some experience", "At least 21 years of age and at least 2 years of driving experience",
     ].map((description): [string, "unclear"] => [description, "unclear"]),
-    ...["Our team has 20 years of experience", "Ideally at least 7 years of experience", "Founded 10 years ago", "", "Applicants must be at least 18 years old with customer service experience"]
+    ...["Our team has 20 years of experience", "We have over 20 years of combined experience.", "Founded 10 years ago", "", "Applicants must be at least 18 years old with customer service experience"]
       .map((description): [string, undefined] => [description, undefined]),
   ];
   for (const [description, expected] of experience) assert.equal(readExperience(description), expected, description);

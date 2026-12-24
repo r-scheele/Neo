@@ -87,7 +87,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
       const locations = [...new Set([text(categories?.location, 300), ...(list(categories?.allLocations) ?? []).map((item) => text(item, 300))])]
         .filter((item) => item !== undefined);
       const read = readLocations(locations);
-      const country = locations.length <= 1 && !severalPlaces(locations[0]) ? countryCode(raw.country) : undefined;
+      const country = locations.length <= 1 && !listsPlaces(locations[0]) ? countryCode(raw.country) : undefined;
       const range = object(raw.salaryRange);
       const sections = (list(raw.lists) ?? []).map((item) =>
         [text(object(item)?.text, 300), plainText(object(item)?.content, DESCRIPTION_CHARS)].filter(Boolean).join("\n"));
@@ -116,7 +116,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
       const names = places.map((place) => text(place?.location, 300));
       const countries = places.map((place, index) => {
         const address = object(place?.address);
-        if (severalPlaces(names[index])) return undefined;
+        if (listsPlaces(names[index])) return undefined;
         return countryCode((object(address?.postalAddress) ?? address)?.addressCountry) ?? readLocations([names[index]]).countries?.[0];
       });
       const salaries = (list(object(raw.compensation)?.summaryComponents) ?? []).map(object)
@@ -309,15 +309,37 @@ function countryCode(value: unknown): string | undefined {
 }
 
 const namedCountry = (value: string) => COUNTRY_NAMES.get(value.trim().toLowerCase().replace(/^the /, ""));
-/** True when one location text lists, or may list, more than one place, so no single country describes it. */
+/** States and provinces, for lines such as "Austin, Texas, United States". A country without a list here is still read from "Berlin, Germany". */
+const REGIONS: Record<string, ReadonlySet<string>> = Object.fromEntries(Object.entries({
+  US: "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|District of Columbia|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming",
+  CA: "Alberta|British Columbia|Manitoba|New Brunswick|Newfoundland and Labrador|Northwest Territories|Nova Scotia|Nunavut|Ontario|Prince Edward Island|Quebec|Québec|Saskatchewan|Yukon",
+  GB: "England|Scotland|Wales|Northern Ireland",
+  NG: "Abia|Adamawa|Akwa Ibom|Anambra|Bauchi|Bayelsa|Benue|Borno|Cross River|Delta|Ebonyi|Edo|Ekiti|Enugu|FCT|Federal Capital Territory|Gombe|Imo|Jigawa|Kaduna|Kano|Katsina|Kebbi|Kogi|Kwara|Lagos|Nasarawa|Niger|Ogun|Ondo|Osun|Oyo|Plateau|Rivers|Sokoto|Taraba|Yobe|Zamfara",
+}).map(([country, names]) => [country, new Set(names.toLowerCase().split("|"))]));
+const locationParts = (value: string | undefined) => (value ?? "").split(/[,;|•·()]|\s[-–—/]\s/).map((part) => part.trim()).filter(Boolean);
+/** The place of the region in "city, region, country", or -1. "Niger, Nigeria" has no city, so it may be two countries. */
+function regionIndex(parts: readonly string[]): number {
+  const index = parts.length - 2;
+  const country = namedCountry(parts.at(-1) ?? "");
+  return country && index > 0 && REGIONS[country]?.has(parts[index]!.toLowerCase()) ? index : -1;
+}
+/** True when a location text plainly lists more than one place. Then even a country the source supplies may describe only one of them. */
+function listsPlaces(value: string | undefined): boolean {
+  const parts = locationParts(value);
+  const region = regionIndex(parts);
+  const others = parts.filter((_, index) => index !== region);
+  return new Set(others.map(namedCountry).filter(Boolean)).size > 1 || others.some((part) => !namedCountry(part) && /\b(?:and|or|to)\b|[&/+]/i.test(part));
+}
+/** True when the text lists, or may list, more than one place, so the text alone names no single country. */
 function severalPlaces(value: string | undefined): boolean {
-  const parts = (value ?? "").split(/[,;|•·()]|\s[-–—/]\s/).map((part) => part.trim()).filter(Boolean);
-  const named = parts.map(namedCountry);
-  // "Lagos, London, UK" may be two towns. A stated region, "Austin, TX, US" or "Ikeja, Lagos State, Nigeria", is not a second one.
-  const towns = parts.filter((part, index) => !named[index]
-    && !/^[A-Z]{2,3}$/.test(part) && !/^(?:england|scotland|wales|.*\b(?:state|province|region|county)|(?:fully )?remote(?: only)?|hybrid|on-?site)$/i.test(part));
-  return new Set(named.filter(Boolean)).size > 1 || new Set(towns.map((part) => part.toLowerCase())).size > 1
-    || parts.some((part, index) => !named[index] && /\b(?:and|or|to)\b|[&/+]/i.test(part));
+  const parts = locationParts(value);
+  const region = regionIndex(parts);
+  // "Lagos, London, UK" may be two towns, and so may "Lagos, New York, United States". "Austin, TX, US" and "Ikeja, Lagos State, Nigeria" are one.
+  const towns = new Set(parts.filter((part, index) => index !== region && !namedCountry(part)
+    && !/^[A-Z]{2,3}$/.test(part) && !/^(?:.*\b(?:state|province|region|county)|(?:fully )?remote(?: only)?|hybrid|on-?site)$/i.test(part)).map((part) => part.toLowerCase()));
+  const country = namedCountry(parts.at(-1) ?? "");
+  const abroad = region >= 0 && [...towns].some((town) => Object.entries(REGIONS).some(([code, names]) => code !== country && names.has(town)));
+  return listsPlaces(value) || towns.size > 1 || abroad;
 }
 
 /** Reads only what a location line states outright. A place Neo cannot name leaves every country unknown. */
@@ -364,6 +386,8 @@ const PREFERENCE = /\b(?:prefer\w*|nice[- ]to[- ]have|good[- ]to[- ]have|ideal\w
 const ALTERNATIVE = /\b(?:equivalent\w*|in lieu|substitut\w*|waive\w*|alternatively|optional\w*|not required)\b/i;
 /** Beside a minimum, these make it a wish. */
 const MILD = /\b(?:helpful|useful|beneficial|welcomed?|instead)\b/i;
+/** The employer's own years, said and nothing more: "Our team has 20 years of experience". */
+const EMPLOYER_YEARS = /^(?:we|our (?:team|company|firm|founders?|staff)) (?:have|has|brings?) (?:over |more than )?\d{1,2}\s*\+?\s*years?['’]? (?:of )?(?:[\w-]+ ){0,2}experience$/i;
 
 /**
  * The one minimum a description clearly requires. A customer is rejected on it, so any other mention of years of
@@ -381,8 +405,7 @@ export function readExperience(description: string | undefined): number | "uncle
       // An age limit is not experience.
       const sentence = part.replace(/\b\d{1,2}\s*\+?\s*years?\s+(?:old|of age)\b/gi, " ").replace(/\baged?\s+\d{1,2}\s*\+?(?:\s*years?)?\b/gi, " ")
         .replace(/\s+/g, " ").replace(/[\s.!]+$/, "").trim();
-      if (!/\bexperience\b/i.test(sentence) || !/\b\d{1,2}\s*\+?\s*years?\b/i.test(sentence) || PREFERENCE.test(sentence)) continue;
-      if (/\b(?:we|our|us)\b/i.test(sentence) && !/\b(?:minimum|at least)\b/i.test(sentence)) continue;
+      if (!/\bexperience\b/i.test(sentence) || !/\b\d{1,2}\s*\+?\s*years?\b/i.test(sentence) || EMPLOYER_YEARS.test(sentence)) continue;
       const stated = [...REQUIRED, ...(REQUIREMENTS_HEADING.test(lines[index - 1] ?? "") ? [LISTED] : [])].map((form) => form.exec(sentence)).find(Boolean);
       if (stated && !doubtful && !/\b(?:or|not?|never|without|unless|cannot|we|our|us)\b|n['’]t\b/i.test(sentence)) required.add(Number(stated[1]));
       else unclear = true;
