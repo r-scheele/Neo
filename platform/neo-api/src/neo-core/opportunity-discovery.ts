@@ -7,7 +7,7 @@ import { enqueueOutboxCommand, TransientProviderError } from "../shared/durable-
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
 import { canonicalJsonString } from "./application-definition";
 import {
-  JSON_CONTRACTS, LEVER_PAGE_SIZE, mapFeedEntry, mapJsonRecord, nameKey, OPPORTUNITY_CONTRACT_VERSION,
+  identifiesOpening, JSON_CONTRACTS, LEVER_PAGE_SIZE, mapFeedEntry, mapJsonRecord, nameKey, OPPORTUNITY_CONTRACT_VERSION,
   type OpportunityFacts, type ParsedListing, type SourceKind,
 } from "./opportunity-contracts";
 import { createPublicReader, type PublicFeed, type PublicReadResult } from "./public-read";
@@ -32,7 +32,7 @@ type Checkpoint = { version: string; runId: string; hash: string; etag?: string;
 type Listing = Extract<ParsedListing, { facts: OpportunityFacts }>;
 type ListingRow = {
   id: string; external_id: string; opportunity_id: string; content_hash: string; state: "open" | "withdrawn"; version: number;
-  requisition_key: string | null; missing_since: Date | null;
+  requisition_key: string | null; canonical_url: string | null;
 };
 export type RunOutcome = "complete" | "unchanged" | "partial" | "failed" | "denied" | "rate_limited" | "not_permitted" | "quota";
 /** Plain usage counts. #517 owns turning them into cost events. */
@@ -97,7 +97,6 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
       throw new NeoOpportunityError("invalid_input", "A grant needs its terms evidence and a review date.");
     }
     await operatorAction(operator, async (tx, actor) => {
-      await lockCatalogue(tx);
       const before = await lockSource(tx, input.sourceId);
       if (!before) throw new NeoOpportunityError("not_found", "Source not found.");
       await recordDecision(tx, actor, { ...input, reason: "operator" }, now());
@@ -112,17 +111,28 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
   async function requestRefresh(sourceId: string): Promise<"queued" | "already_queued" | "fresh" | "not_permitted"> {
     const at = now();
     // Almost every request stops here, so it costs one query.
-    const source = await db.queryOne<Pick<SourceRow, "refresh_sequence" | "next_fetch_at"> & { permitted: boolean; queued: boolean }>(
-      `SELECT refresh_sequence, next_fetch_at, EXISTS (SELECT 1 FROM (${LATEST_PERMISSION} = 'discovery' ORDER BY sequence DESC LIMIT 1) permission WHERE ${inForce("$2")}) AS permitted,
-         EXISTS (SELECT 1 FROM outbox_commands WHERE idempotency_key = 'neo-opportunity-refresh:' || source.id || ':' || source.refresh_sequence) AS queued
-       FROM neo_opportunity_sources source WHERE source.id = $1`, [sourceId, iso(at)]);
+    const source = await db.queryOne<Pick<SourceRow, "refresh_sequence" | "next_fetch_at" | "min_interval_seconds" | "consecutive_failures">
+      & { permitted: boolean; command: string | null; command_at: string | null }>(
+      `SELECT refresh_sequence, next_fetch_at, min_interval_seconds, consecutive_failures, command.status AS command, command.updated_at AS command_at, EXISTS (SELECT 1 FROM (${LATEST_PERMISSION} = 'discovery' ORDER BY sequence DESC LIMIT 1) permission WHERE ${inForce("$2")}) AS permitted
+       FROM neo_opportunity_sources source
+       LEFT JOIN outbox_commands command ON command.idempotency_key = 'neo-opportunity-refresh:' || source.id || ':' || source.refresh_sequence
+       WHERE source.id = $1`, [sourceId, iso(at)]);
     if (!source) throw new NeoOpportunityError("not_found", "Source not found.");
     if (!source.permitted) return "not_permitted";
     if (source.next_fetch_at && source.next_fetch_at.getTime() > at) return "fresh";
-    if (source.queued) return "already_queued";
+    if (source.command === "dead_letter" || source.command === "cancelled") {
+      // That command will never run. Give up on it and start the next one, after the same back-off as any other failed read.
+      const next = Date.parse(source.command_at!) + backoff(source, source.consecutive_failures + 1);
+      await db.execute(`UPDATE neo_opportunity_sources SET refresh_sequence = refresh_sequence + 1, consecutive_failures = consecutive_failures + 1,
+        next_fetch_at = $3, checkpoint = NULL WHERE id = $1 AND refresh_sequence = $2`, [sourceId, source.refresh_sequence, iso(next)]);
+      return await requestRefresh(sourceId);
+    }
+    if (source.command) return "already_queued";
     const { duplicate } = await enqueueOutboxCommand(db, {
       domain: OPPORTUNITY_DOMAIN, commandContractVersion: COMMAND_CONTRACT, commandType: REFRESH, provider: "internal",
-      aggregateType: "neo_opportunity_source", aggregateId: sourceId, orderingSequence: 1, now: iso(at),
+      aggregateType: "neo_opportunity_source", orderingSequence: 1,
+      // Its own ordering group, because the queue never runs a command behind a dead letter of the same group.
+      aggregateId: `${sourceId}:${source.refresh_sequence}`, now: iso(at),
       payload: { sourceId, sequence: source.refresh_sequence },
       idempotencyKey: `neo-opportunity-refresh:${sourceId}:${source.refresh_sequence}`,
     });
@@ -133,7 +143,6 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
   async function scheduleDue(): Promise<number> {
     const at = now();
     await db.transaction(async (tx) => {
-      await lockCatalogue(tx);
       const lapsed = await tx.query<{ id: string }>(
         "SELECT id FROM neo_opportunities WHERE status = 'open' AND permitted_until <= $1 LIMIT 1000", [iso(at)]);
       await project(tx, lapsed.map(({ id }) => id), at);
@@ -211,6 +220,8 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
       read.listings.push(...(kind === "feed"
         ? (result.value as PublicFeed).entries.map((entry) => mapFeedEntry(entry, context))
         : records.map((record) => mapJsonRecord(kind, record, context))));
+      const total = kind === "feed" ? undefined : JSON_CONTRACTS[kind].total?.(result.value);
+      if (total !== undefined && total !== records.length) return { ...read, outcome: "partial", reason: "total_mismatch" };
       hashes.push(result.contentHash);
       if (kind !== "lever" || records.length < LEVER_PAGE_SIZE) {
         const hash = sha256(hashes);
@@ -239,7 +250,7 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
     const at = now();
     const { counts } = read;
     let { outcome, reason } = read;
-    await lockCatalogue(tx);
+    let detached: string[] = [];
     const run = await tx.queryOne<{ source_id: string }>("SELECT source_id FROM neo_opportunity_runs WHERE id = $1", [runId]);
     const source = (await lockSource(tx, run!.source_id))!;
     // A decision made while the read was in flight discards what it returned.
@@ -259,16 +270,17 @@ export function createOpportunityDiscovery(db: AppDatabase, dependencies: { now?
     } else if (outcome === "complete" || outcome === "partial") {
       const applied = await applyListings(tx, source, runId, read.listings, outcome === "complete", at);
       Object.assign(counts, applied.counts);
+      detached = applied.detached;
       if (applied.unidentified) [outcome, reason] = ["partial", "invalid_records"];
       if (!applied.valid && counts.rejected) [outcome, reason] = ["failed", "invalid_records"];
       checkpoint = outcome === "complete"
         ? { version: OPPORTUNITY_CONTRACT_VERSION, runId, hash: read.hash!, ...read.validators } : null;
     }
-    await projectSource(tx, source.id, at);
+    await projectSource(tx, source.id, at, detached);
     const settled = outcome === "complete" || outcome === "unchanged" || outcome === "not_permitted";
     const failures = settled ? 0 : source.consecutive_failures + 1;
     const interval = source.min_interval_seconds * 1_000;
-    const next = Math.max(at + (settled ? interval : Math.max(interval, Math.min(DAY_MS, interval * 2 ** Math.min(failures, 10)))), read.retryAt ?? 0);
+    const next = Math.max(at + (settled ? interval : backoff(source, failures)), read.retryAt ?? 0);
     await tx.execute(`UPDATE neo_opportunity_sources SET refresh_sequence = refresh_sequence + 1, next_fetch_at = $2,
       consecutive_failures = $3, checkpoint = $4::jsonb WHERE id = $1`,
     [source.id, outcome === "not_permitted" ? source.next_fetch_at : iso(next), failures, checkpoint && JSON.stringify(checkpoint)]);
@@ -308,7 +320,15 @@ function endpointFor(input: { kind: SourceKind; board?: string; feedUrl?: string
   throw new NeoOpportunityError("invalid_input", "The source needs its official board name or an HTTPS feed address.");
 }
 
-/** Catalogue writers take this lock first and the source row second, so two sources cannot create one opening twice. */
+function backoff(source: Pick<SourceRow, "min_interval_seconds">, failures: number): number {
+  const interval = source.min_interval_seconds * 1_000;
+  return Math.max(interval, Math.min(DAY_MS, interval * 2 ** Math.min(failures, 10)));
+}
+
+/**
+ * Held only while new listings are linked to records, so two sources cannot create one opening twice.
+ * Every writer takes its source row first, then this lock if it needs it, then record rows in ID order.
+ */
 async function lockCatalogue(tx: AppDatabase) {
   await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('neo-opportunity-catalogue', 0))");
 }
@@ -343,6 +363,18 @@ async function recordDecision(tx: AppDatabase, actor: { actorType: "admin" | "sy
   await insertAuditLogAsync(tx, { actor, action: `opportunity.permission.${input.decision}`, entityType: "neo_opportunity_source", entityId: sourceId, before: null, after });
 }
 
+function groupBy<Row, Key>(rows: readonly Row[], keyOf: (row: Row) => Key): Map<Key, Row[]> {
+  const groups = new Map<Key, Row[]>();
+  for (const row of rows) {
+    const group = groups.get(keyOf(row));
+    if (group) group.push(row);
+    else groups.set(keyOf(row), [row]);
+  }
+  return groups;
+}
+
+const WRITE_BATCH = 500;
+type Keyed = { externalId: string; originalUrl: string | null; facts: OpportunityFacts; hash: string; requisition: string | null; url: string | null; duplicate: string | null };
 const VERSION_COLUMNS = "(listing_id, version, change, content_hash, record, observed_at)";
 
 /** `condition` is code-owned SQL whose parameters start at $3. */
@@ -371,75 +403,50 @@ async function applyListings(tx: AppDatabase, source: SourceRow, runId: string, 
     }
   }
   const existing = new Map((await tx.query<ListingRow>(
-    "SELECT id, external_id, opportunity_id, content_hash, state, version, requisition_key, missing_since FROM neo_opportunity_listings WHERE source_id = $1", [source.id]))
+    "SELECT id, external_id, opportunity_id, content_hash, state, version, requisition_key, canonical_url FROM neo_opportunity_listings WHERE source_id = $1", [source.id]))
     .map((row) => [row.external_id, row]));
   const keys = [...valid.values()].map(({ externalId, originalUrl, facts }) => ({
     externalId, originalUrl: originalUrl ?? null, facts, hash: sha256(facts),
     requisition: source.authoritative && facts.requisitionId ? `${source.issuer_key}:${facts.requisitionId.toLowerCase()}` : null,
-    // A bare site root is not the address of one opening.
-    url: facts.url && !/^https:\/\/[^/]+\/?$/.test(facts.url) ? facts.url : null,
-    duplicate: facts.employer ? `${nameKey(facts.employer)}|${nameKey(facts.title)}` : null,
+    url: facts.url ?? null,
+    // Hashed, because a long name can outgrow an index row.
+    duplicate: facts.employer ? sha256([nameKey(facts.employer), nameKey(facts.title)]) : null,
   }));
-  type Keyed = (typeof keys)[number];
-  // A key shared by two records of one source does not identify one opening.
-  const shared = (field: "requisition" | "url") => {
-    const count = new Map<string, number>();
-    for (const item of keys) if (item[field]) count.set(item[field], (count.get(item[field]) ?? 0) + 1);
-    return (item: Keyed) => item[field] !== null && count.get(item[field])! > 1;
-  };
-  const sharedRequisition = shared("requisition");
-  const sharedUrl = shared("url");
-
-  async function matching(column: "requisition_key" | "canonical_url", value: string, item: Keyed) {
-    return (await tx.query<{ opportunity_id: string }>(`SELECT DISTINCT listing.opportunity_id FROM neo_opportunity_listings listing
-      WHERE listing.${column} = $1 AND listing.source_id <> $2
-        AND NOT EXISTS (SELECT 1 FROM neo_opportunity_listings own WHERE own.source_id = $2
-          AND (own.opportunity_id = listing.opportunity_id OR (own.${column} = $1 AND own.external_id <> $3)))
-        AND NOT EXISTS (SELECT 1 FROM neo_opportunity_listings other WHERE other.opportunity_id = listing.opportunity_id
-          AND other.requisition_key <> $4)
-      ORDER BY 1 LIMIT 2`, [value, source.id, item.externalId, item.requisition])).map((row) => row.opportunity_id);
-  }
-
-  async function resolve(item: Keyed): Promise<string> {
-    const candidates = new Set([
-      ...(item.requisition && !sharedRequisition(item) ? await matching("requisition_key", item.requisition, item) : []),
-      ...(item.url && !sharedUrl(item) ? await matching("canonical_url", item.url, item) : []),
-    ]);
-    if (candidates.size === 1) return [...candidates][0]!;
-    const probable = [...candidates][0] ?? (item.duplicate ? (await tx.queryOne<{ opportunity_id: string }>(
-      `SELECT opportunity_id FROM neo_opportunity_listings WHERE duplicate_key = $1 AND source_id <> $2
-         AND (requisition_key IS NULL OR $3::text IS NULL OR requisition_key = $3) ORDER BY first_seen_at, id LIMIT 1`,
-      [item.duplicate, source.id, item.requisition]))?.opportunity_id : undefined);
-    const id = randomUUID();
-    await tx.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, possible_duplicate_of, created_at)
-      VALUES ($1, 'closed', '{}', '{}', $2, $3)`, [id, probable ?? null, iso(at)]);
-    return id;
-  }
 
   const unchanged: string[] = [];
   const detached: string[] = [];
-  let changed = 0;
+  const changes: Array<{ item: Keyed; row?: ListingRow; moved: boolean }> = [];
   for (const item of keys) {
     const row = existing.get(item.externalId);
     if (row?.state === "open" && row.content_hash === item.hash) { unchanged.push(row.id); continue; }
-    changed += 1;
     // A post moved to another requisition is another opening.
     const moved = Boolean(row?.requisition_key && item.requisition && row.requisition_key !== item.requisition);
     if (row && moved) detached.push(row.opportunity_id);
-    const id = row?.id ?? randomUUID();
-    const version = (row?.version ?? 0) + 1;
-    const opportunity = row && !moved ? row.opportunity_id : await resolve(item);
-    const record = JSON.stringify(item.facts);
-    await tx.execute(`INSERT INTO neo_opportunity_listings (id, source_id, external_id, opportunity_id, requisition_key, canonical_url, duplicate_key,
-        original_url, record, content_hash, version, state, first_seen_at, last_verified_at, last_run_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, 'open', $12, $12, $13)
-      ON CONFLICT (id) DO UPDATE SET opportunity_id = EXCLUDED.opportunity_id, requisition_key = EXCLUDED.requisition_key,
-        canonical_url = EXCLUDED.canonical_url, duplicate_key = EXCLUDED.duplicate_key, original_url = EXCLUDED.original_url, record = EXCLUDED.record,
-        content_hash = EXCLUDED.content_hash, version = EXCLUDED.version, state = 'open', missing_since = NULL,
-        last_verified_at = EXCLUDED.last_verified_at, last_run_id = EXCLUDED.last_run_id`,
-    [id, source.id, item.externalId, opportunity, item.requisition, item.url, item.duplicate, item.originalUrl, record, item.hash, version, iso(at), runId]);
-    await tx.execute(`INSERT INTO neo_opportunity_listing_versions ${VERSION_COLUMNS} VALUES ($1, $2, $3, $4, $5::jsonb - 'description', $6)`,
-      [id, version, !row ? "published" : row.state === "withdrawn" ? "reopened" : "changed", item.hash, record, iso(at)]);
+    changes.push({ item, row, moved });
+  }
+  const unlinked = changes.filter(({ row, moved }) => !row || moved).map(({ item }) => item);
+  const links = unlinked.length ? await linkListings(tx, source, unlinked, keys, existing, at) : new Map<string, string>();
+  for (let start = 0; start < changes.length; start += WRITE_BATCH) {
+    const rows = changes.slice(start, start + WRITE_BATCH).map(({ item, row, moved }) => ({
+      id: row?.id ?? randomUUID(), external_id: item.externalId, opportunity_id: row && !moved ? row.opportunity_id : links.get(item.externalId)!,
+      requisition_key: item.requisition, canonical_url: item.url, duplicate_key: item.duplicate, original_url: item.originalUrl, record: item.facts,
+      content_hash: item.hash, version: (row?.version ?? 0) + 1, change: !row ? "published" : row.state === "withdrawn" ? "reopened" : "changed",
+    }));
+    await tx.execute(`WITH item AS (
+        SELECT * FROM jsonb_to_recordset($1::jsonb) AS item(id text, external_id text, opportunity_id text, requisition_key text, canonical_url text,
+          duplicate_key text, original_url text, record jsonb, content_hash text, version int, change text)
+      ), listing AS (
+        INSERT INTO neo_opportunity_listings (id, source_id, external_id, opportunity_id, requisition_key, canonical_url, duplicate_key,
+          original_url, record, content_hash, version, state, first_seen_at, last_verified_at, last_run_id)
+        SELECT id, $2, external_id, opportunity_id, requisition_key, canonical_url, duplicate_key, original_url, record, content_hash, version, 'open', $3, $3, $4 FROM item
+        ON CONFLICT (id) DO UPDATE SET opportunity_id = EXCLUDED.opportunity_id, requisition_key = EXCLUDED.requisition_key,
+          canonical_url = EXCLUDED.canonical_url, duplicate_key = EXCLUDED.duplicate_key, original_url = EXCLUDED.original_url, record = EXCLUDED.record,
+          content_hash = EXCLUDED.content_hash, version = EXCLUDED.version, state = 'open', missing_since = NULL,
+          last_verified_at = EXCLUDED.last_verified_at, last_run_id = EXCLUDED.last_run_id
+        RETURNING id
+      ) INSERT INTO neo_opportunity_listing_versions ${VERSION_COLUMNS}
+      SELECT item.id, item.version, item.change, item.content_hash, item.record - 'description', $3 FROM item JOIN listing USING (id)`,
+    [JSON.stringify(rows), source.id, iso(at), runId]);
   }
   await tx.execute("UPDATE neo_opportunity_listings SET last_verified_at = $2, last_run_id = $3, missing_since = NULL WHERE id = ANY($1::text[])",
     [unchanged, iso(at), runId]);
@@ -450,13 +457,69 @@ async function applyListings(tx: AppDatabase, source: SourceRow, runId: string, 
     await tx.execute(`UPDATE neo_opportunity_listings SET missing_since = $2
       WHERE source_id = $1 AND state = 'open' AND missing_since IS NULL AND external_id <> ALL($3::text[])`, [source.id, iso(at), [...seen]]);
   }
-  await project(tx, detached, at);
-  return { counts: { parsed: parsed.length, rejected, changed, withdrawn }, valid: valid.size, unidentified };
+  return { counts: { parsed: parsed.length, rejected, changed: changes.length, withdrawn }, valid: valid.size, unidentified, detached };
 }
 
-async function projectSource(tx: AppDatabase, sourceId: string, at: number) {
+/**
+ * Finds or creates the record each new listing belongs to. Listings merge only on one issuer requisition or
+ * one link that names an opening. Weaker likenesses create a record that points at its possible duplicate.
+ */
+async function linkListings(
+  tx: AppDatabase, source: SourceRow, items: readonly Keyed[], all: readonly Keyed[], existing: ReadonlyMap<string, ListingRow>, at: number,
+): Promise<Map<string, string>> {
+  await lockCatalogue(tx);
+  const given = (values: Array<string | null>) => [...new Set(values.filter((value) => value !== null))];
+  const others = await tx.query<{ opportunity_id: string; requisition_key: string | null; canonical_url: string | null }>(
+    `SELECT opportunity_id, requisition_key, canonical_url FROM neo_opportunity_listings
+     WHERE source_id <> $1 AND (requisition_key = ANY($2::text[]) OR canonical_url = ANY($3::text[])) ORDER BY first_seen_at, id`,
+    [source.id, given(items.map(({ requisition }) => requisition)), given(items.map(({ url }) => url))]);
+  const alike = await tx.query<{ opportunity_id: string; duplicate_key: string; requisition_key: string | null }>(
+    `SELECT DISTINCT ON (duplicate_key, requisition_key) opportunity_id, duplicate_key, requisition_key FROM neo_opportunity_listings
+     WHERE source_id <> $1 AND duplicate_key = ANY($2::text[]) ORDER BY duplicate_key, requisition_key, first_seen_at, id`,
+    [source.id, given(items.map(({ duplicate }) => duplicate))]);
+  const requisitions = groupBy(await tx.query<{ opportunity_id: string; requisition_key: string }>(
+    "SELECT DISTINCT opportunity_id, requisition_key FROM neo_opportunity_listings WHERE opportunity_id = ANY($1::text[]) AND requisition_key IS NOT NULL",
+    [given(others.map((row) => row.opportunity_id))]), (row) => row.opportunity_id);
+  const byRequisition = groupBy(others, (row) => row.requisition_key);
+  const byUrl = groupBy(others, (row) => row.canonical_url);
+  const byDuplicate = groupBy(alike, (row) => row.duplicate_key);
+
+  // A key shared by two records of one source does not identify one opening, and one source has one listing per record.
+  const current = new Set(all.map(({ externalId }) => externalId));
+  const uses = new Map<string, number>();
+  for (const key of [
+    ...all.flatMap(({ requisition, url }) => [requisition, url]),
+    ...[...existing.values()].filter((row) => !current.has(row.external_id)).flatMap((row) => [row.requisition_key, row.canonical_url]),
+  ]) if (key) uses.set(key, (uses.get(key) ?? 0) + 1);
+  const taken = new Set([...existing.values()].map((row) => row.opportunity_id));
+
+  const links = new Map<string, string>();
+  const created: Array<{ id: string; probable: string | null }> = [];
+  for (const item of items) {
+    const usable = (rows: typeof others | undefined, key: string | null) => key && uses.get(key) === 1
+      ? given((rows ?? []).map((row) => row.opportunity_id)).filter((id) => !taken.has(id)
+        && !(item.requisition && requisitions.get(id)?.some((row) => row.requisition_key !== item.requisition))) : [];
+    const sameUrl = usable(byUrl.get(item.url), item.url);
+    const candidates = given([...usable(byRequisition.get(item.requisition), item.requisition), ...(item.url && identifiesOpening(item.url) ? sameUrl : [])]);
+    let id = candidates.length === 1 ? candidates[0]! : undefined;
+    if (!id) {
+      id = randomUUID();
+      const similar = item.duplicate ? byDuplicate.get(item.duplicate)?.find((row) =>
+        !row.requisition_key || !item.requisition || row.requisition_key === item.requisition)?.opportunity_id : undefined;
+      created.push({ id, probable: candidates[0] ?? similar ?? sameUrl[0] ?? null });
+    }
+    taken.add(id);
+    links.set(item.externalId, id);
+  }
+  await tx.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, possible_duplicate_of, created_at)
+    SELECT id, 'closed', '{}', '{}', probable, $2 FROM jsonb_to_recordset($1::jsonb) AS item(id text, probable text)`, [JSON.stringify(created), iso(at)]);
+  return links;
+}
+
+/** `detached` are records a listing of this source just left. One call covers both, so rows are locked once and in order. */
+async function projectSource(tx: AppDatabase, sourceId: string, at: number, detached: readonly string[] = []) {
   const rows = await tx.query<{ id: string }>("SELECT DISTINCT opportunity_id AS id FROM neo_opportunity_listings WHERE source_id = $1", [sourceId]);
-  await project(tx, rows.map(({ id }) => id), at);
+  await project(tx, [...new Set([...rows.map(({ id }) => id), ...detached])], at);
 }
 
 const CONFLICT_FIELDS = ["deadline", "salary", "workplace", "countries", "eligibleCountries", "employmentType", "experienceYears"];
@@ -467,6 +530,8 @@ const CONFLICT_FIELDS = ["deadline", "salary", "workplace", "countries", "eligib
  */
 async function project(tx: AppDatabase, ids: readonly string[], at: number) {
   if (!ids.length) return;
+  // Two sources can share a record. The second writer waits here, and its projection below then sees the first one's changes.
+  await tx.query("SELECT id FROM neo_opportunities WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE", [ids]);
   await tx.execute(`WITH usable AS (
       SELECT listing.*, source.authoritative, source.stale_after_seconds, permission.permitted_until,
         source.authoritative = bool_or(source.authoritative) OVER (PARTITION BY listing.opportunity_id) AS preferred

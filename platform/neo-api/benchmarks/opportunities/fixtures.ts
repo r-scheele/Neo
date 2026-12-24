@@ -98,7 +98,9 @@ export function rssFeed(items: Array<{ id: string; title: string; link: string; 
 }
 
 /** Labelled by hand from the stated facts. `suitable` marks an opening a person would want kept. */
-export type LabelledMatch = { name: string; facts: Partial<OpportunityFacts>; preferences?: OpportunityPreferences; verdict: Verdict; reasons: string[]; suitable: boolean };
+export type LabelledMatch = { name: string; facts: Partial<OpportunityFacts>;
+  /** Text as a source states it, read by the location and experience readers over `facts`. */
+  stated?: { location?: string; description?: string }; preferences?: OpportunityPreferences; verdict: Verdict; reasons: string[]; suitable: boolean };
 export const LABELLED_NOW = Date.parse("2026-12-24T12:00:00.000Z");
 export const LABELLED_PREFERENCES: OpportunityPreferences = {
   roles: ["software engineer"], countries: ["NG"], places: ["Lagos"], workplaces: ["remote", "hybrid", "on_site"], employmentTypes: ["full_time", "contract"],
@@ -139,5 +141,9 @@ export const LABELLED_MATCHES: readonly LabelledMatch[] = [
   { name: "employer the customer excluded", facts: { ...base, employer: "UMBRELLA Limited" }, verdict: "ineligible", reasons: ["excluded_employer"], suitable: false },
   { name: "employer not known", facts: { ...base, employer: undefined }, verdict: "uncertain", reasons: ["excluded_employer_unknown"], suitable: true },
   { name: "different words for the same work", facts: { ...base, title: "Backend Developer" }, verdict: "eligible", reasons: [], suitable: true },
+  { name: "age limit beside experience", facts: base, stated: { description: "Applicants must be at least 18 years old with customer service experience" }, verdict: "eligible", reasons: [], suitable: true },
+  { name: "experience said not to be required", facts: base, stated: { description: "Minimum of 6 years experience is not required" }, verdict: "uncertain", reasons: ["experience_unknown"], suitable: true },
+  { name: "several countries in one line", facts: base, stated: { location: "Lagos, Nigeria, Kenya" }, verdict: "uncertain", reasons: ["country_unknown"], suitable: true },
+  { name: "two towns joined by a word", facts: base, stated: { location: "Lagos, Nigeria and London, UK" }, verdict: "uncertain", reasons: ["country_unknown"], suitable: true },
   { name: "customer without preferences", facts: { ...base, location: "Berlin, Germany", countries: ["DE"] }, preferences: {}, verdict: "eligible", reasons: [], suitable: true },
 ];

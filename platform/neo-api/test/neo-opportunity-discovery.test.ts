@@ -7,7 +7,7 @@ import {
   startFixtureServer, syntheticOperator,
 } from "../benchmarks/opportunities/fixtures";
 import { createUser } from "../src/commerce/commerce";
-import { mapJsonRecord, publicLink, readExperience, readLocations, type SourceKind } from "../src/neo-core/opportunity-contracts";
+import { identifiesOpening, mapFeedEntry, mapJsonRecord, publicLink, readExperience, readLocations, type SourceKind } from "../src/neo-core/opportunity-contracts";
 import { activePermission, createOpportunityDiscovery } from "../src/neo-core/opportunity-discovery";
 import { assessOpportunity, markOpportunity, matchOpportunities, parsePreferences, savePreferences } from "../src/neo-core/opportunity-matching";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -403,10 +403,193 @@ test("a post moved to a new requisition leaves the shared record", async () => {
   board(greenhouseJob(5, { requisition_id: "REQ-1", absolute_url: "https://boards.greenhouse.io/mirror/jobs/5" }));
   await refresh(second);
   assert.equal(await count("neo_opportunities"), 1);
-  board(greenhouseJob(5, { requisition_id: "REQ-NEW", absolute_url: "https://boards.greenhouse.io/mirror/jobs/5" }));
+  board(greenhouseJob(5, { requisition_id: "REQ-900", absolute_url: "https://boards.greenhouse.io/mirror/jobs/5" }));
   clock += 2 * HOUR;
   await refresh(second);
-  assert.deepEqual((await db.query<{ requisition: string }>("SELECT facts->>'requisitionId' AS requisition FROM neo_opportunities ORDER BY 1")).map((row) => row.requisition), ["REQ-1", "REQ-NEW"]);
+  assert.deepEqual((await db.query<{ requisition: string }>("SELECT facts->>'requisitionId' AS requisition FROM neo_opportunities ORDER BY 1")).map((row) => row.requisition), ["REQ-1", "REQ-900"]);
+});
+
+for (const [name, bad] of [
+  ["a deadline past year 9999", { application_deadline: "9999-12-31T23:59:59-05:00" }],
+  ["a deadline in year 0", { application_deadline: "0000-01-01T00:00:00Z" }],
+  ["a publication date in year 0", { first_published: "0000-01-01T00:00:00Z" }],
+  ["a link too long once encoded", { absolute_url: `https://boards.greenhouse.io/${"求".repeat(1_900)}` }],
+] as const) {
+  test(`${name} rejects its own record and nothing else`, async () => {
+    const source = await approved("greenhouse");
+    board(greenhouseJob(1), greenhouseJob(2, bad));
+    const run = await refresh(source);
+    assert.deepEqual([run.outcome, run.parsed, run.rejected], ["complete", 2, 1]);
+    assert.deepEqual(await db.query("SELECT external_id FROM neo_opportunity_listings"), [{ external_id: "1" }]);
+  });
+}
+
+test("names that grow when normalised, and hidden direction marks, are stored safely", async () => {
+  const source = await approved("greenhouse", { issuerName: "ﷺ".repeat(200) });
+  // Random letters keep PostgreSQL from compressing the value under its index limit.
+  const wide = Array.from({ length: 300 }, (_, index) => String.fromCodePoint(0x4E00 + (index * 7_919) % 20_000)).join("");
+  board(greenhouseJob(1, { title: wide }), greenhouseJob(2, { title: "Nurse \u202Eesrun" }));
+  assert.equal((await refresh(source)).outcome, "complete");
+  assert.equal((await db.queryOne<{ title: string }>("SELECT record->>'title' AS title FROM neo_opportunity_listings WHERE external_id = '2'"))!.title, "Nurse esrun");
+  const entry = { id: "1", title: "Nurse", url: "https://feeds.neo.test/1", summary: "", publishedAt: "+010000-01-01T00:00:00.000Z" };
+  assert.deepEqual(mapFeedEntry(entry as unknown as Parameters<typeof mapFeedEntry>[0], { issuerName: "x", authoritative: false, linkHosts: ["feeds.neo.test"] }), { externalId: "1", rejected: "invalid" });
+});
+
+test("a dead-lettered refresh backs off and then starts again", async () => {
+  board(greenhouseJob(1));
+  const source = await approved("greenhouse");
+  assert.equal(await discovery().requestRefresh(source), "queued");
+  await db.execute("UPDATE outbox_commands SET status = 'dead_letter', updated_at = $1 WHERE domain = 'neo-opportunity'", [new Date(clock).toISOString()]);
+  assert.deepEqual(await Promise.all([1, 2, 3].map(() => discovery().requestRefresh(source))), ["fresh", "fresh", "fresh"]);
+  assert.deepEqual(await db.queryOne("SELECT refresh_sequence, consecutive_failures FROM neo_opportunity_sources"), { refresh_sequence: 1, consecutive_failures: 1 });
+  clock += 2 * HOUR;
+  assert.equal(await discovery().scheduleDue(), 1);
+  assert.equal((await work()).outbox?.status, "completed");
+  assert.equal(await count("neo_opportunity_listings"), 1);
+  // Replaying the abandoned command later changes nothing.
+  assert.equal(await discovery().refresh(source, 0), undefined);
+  assert.equal(server.requests.length, 1);
+});
+
+const separate = async (sql = "SELECT count(*)::int AS open, count(possible_duplicate_of)::int AS flagged FROM neo_opportunities WHERE status = 'open'") => await db.queryOne(sql);
+test("placeholder requisition IDs never merge openings", async () => {
+  for (const [index, placeholder] of ["N/A", "TBD", "0", "-"].entries()) {
+    for (const [offset, title] of ["Nurse", "Welder"].entries()) {
+      board(greenhouseJob(index * 10 + offset + 1, { title: `${title} ${index}`, requisition_id: placeholder }));
+      await refresh(await approved("greenhouse"));
+    }
+  }
+  assert.deepEqual(await separate(), { open: 8, flagged: 0 });
+  assert.equal((await db.query("SELECT 1 FROM neo_opportunities WHERE facts ? 'requisitionId'")).length, 0);
+});
+
+test("a careers page shared by two sources flags a possible duplicate and never merges", async () => {
+  for (const title of ["Nurse", "Welder"]) {
+    respond = (_request, response) => {
+      response.writeHead(200, { "content-type": "application/rss+xml" }).end(rssFeed([{ id: title, title, link: "https://feeds.neo.test/careers" }]));
+    };
+    await refresh(await approved("feed"));
+  }
+  assert.deepEqual(await separate(), { open: 2, flagged: 1 });
+});
+
+test("hash-routed openings on one page stay apart", async () => {
+  for (const [index, title] of ["Nurse", "Welder"].entries()) {
+    board(greenhouseJob(index + 1, { title, requisition_id: null, absolute_url: `https://boards.greenhouse.io/careers#/job/${index + 1}` }));
+    await refresh(await approved("greenhouse"));
+  }
+  assert.deepEqual(await separate(), { open: 2, flagged: 0 });
+});
+
+test("a board that returns fewer jobs than it declares closes nothing", async () => {
+  const source = await approved("greenhouse");
+  const jobs = Array.from({ length: 20 }, (_, index) => greenhouseJob(index + 1));
+  board(...jobs);
+  assert.equal((await refresh(source)).outcome, "complete");
+  respond = (_request, response) => sendJson(response, { jobs: jobs.slice(0, 1), meta: { total: 20 } });
+  for (let read = 0; read < 3; read += 1) {
+    clock += 25 * HOUR;
+    const run = await refresh(source);
+    assert.deepEqual([run.outcome, run.reason, run.withdrawn], ["partial", "total_mismatch", 0]);
+  }
+  assert.equal((await db.query("SELECT 1 FROM neo_opportunity_listings WHERE state = 'open' AND missing_since IS NULL")).length, 20);
+});
+
+test("a denial and a routine refresh do not wait while another source links new listings", async (t) => {
+  const [denied, routine] = [await approved("greenhouse"), await approved("greenhouse")];
+  board(greenhouseJob(1));
+  await refresh(routine);
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  t.after(() => peer.close());
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let holding!: Promise<void>;
+  await new Promise<void>((locked, failed) => {
+    holding = peer.transaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('neo-opportunity-catalogue', 0))");
+      locked();
+      await released;
+    });
+    holding.catch(failed);
+  });
+  const finished = Promise.all([decide(denied, "denied"), refresh(routine), discovery().scheduleDue()]).then(() => "finished");
+  const timeout = new Promise((resolve) => { setTimeout(resolve, 5_000, "waited").unref(); });
+  const first = await Promise.race([finished, timeout]);
+  release();
+  await Promise.all([holding, finished]);
+  assert.equal(first, "finished");
+});
+
+test("decisions and refreshes of sources that share records do not deadlock or lose a denial", async () => {
+  const jobs = Array.from({ length: 30 }, (_, index) => greenhouseJob(index + 1));
+  const pair = [await approved("greenhouse"), await approved("greenhouse")];
+  for (let round = 0; round < 4; round += 1) {
+    board(...jobs.map((job) => ({ ...job, title: `Role ${round}` })));
+    clock += 2 * HOUR;
+    await Promise.all([refresh(pair[0]!), refresh(pair[1]!), decide(pair[1]!, round % 2 ? "granted" : "denied"), discovery().scheduleDue()]);
+    // Leaves both sources granted for the next round.
+    if (round % 2 === 0) {
+      await decide(pair[0]!, "denied");
+      assert.equal((await db.query("SELECT 1 FROM neo_opportunities WHERE status = 'open'")).length, 0);
+      await Promise.all(pair.map((id) => decide(id)));
+    }
+  }
+  assert.equal((await db.query("SELECT 1 FROM neo_opportunities WHERE status = 'open'")).length, 30);
+});
+
+/** Writes records straight into the catalogue, for sizes and mixtures no fixture source holds. */
+async function seed(records: Array<{ facts: object; conflicts?: string[] }>) {
+  await db.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, conflicts, last_verified_at, fresh_until, permitted_until, search, created_at)
+    SELECT 'seeded-' || n, 'open', item->'facts', '{}', ARRAY(SELECT jsonb_array_elements_text(COALESCE(item->'conflicts', '[]'))), $2::timestamptz, $2::timestamptz + interval '1 day',
+      $2::timestamptz + interval '1 day', setweight(to_tsvector('english', item->'facts'->>'title'), 'A'), $2::timestamptz
+    FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS record(item, n)`, [JSON.stringify(records), new Date(clock).toISOString()]);
+}
+
+test("openings the customer cannot take never crowd out the ones they can", async () => {
+  const job = { title: "Backend Engineer", workplace: "on_site", publishedAt: "2026-12-20T00:00:00.000Z" };
+  await seed([
+    ...Array.from({ length: 2_500 }, () => ({ facts: { ...job, title: "Backend Backend Engineer", countries: ["DE"] } })),
+    ...Array.from({ length: 3 }, () => ({ facts: { ...job, countries: ["NG"], publishedAt: "2026-12-01T00:00:00.000Z" } })),
+  ]);
+  const found = await match(await customer({ roles: ["backend"], countries: ["NG"] }));
+  assert.deepEqual([found.counts, found.truncated, found.matches.length], [{ evaluated: 2_503, eligible: 3, uncertain: 0, ineligible: 2_500 }, false, 3]);
+});
+
+test("a match reads at most 2,000 candidates and says when more remained", async () => {
+  await seed(Array.from({ length: 2_001 }, () => ({ facts: { title: "Nurse" } })));
+  const found = await match(await customer({}));
+  assert.deepEqual([found.counts.evaluated, found.counts.eligible, found.truncated], [2_000, 2_000, true]);
+});
+
+test("the SQL rejections agree with the assessment on every mixture of facts and preferences", async () => {
+  let state = 523;
+  const random = (size: number) => { state = (state * 1_103_515_245 + 12_345) % 2_147_483_648; return Math.floor(state / 65_536) % size; };
+  const maybe = <T>(...values: T[]): T | undefined => values[random(values.length + 1)];
+  const defined = (value: object) => Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
+  await approved("greenhouse", { issuerName: "Umbrella Ltd" });
+  const conflictable = ["deadline", "salary", "workplace", "countries", "eligibleCountries", "employmentType", "experienceYears"];
+  const records = Array.from({ length: 1_500 }, () => ({
+    facts: defined({
+      title: "Nurse", employer: maybe("Umbrella Ltd", "Acme"), countries: maybe(["NG"], ["DE"], ["DE", "NG"]), eligibleCountries: maybe(["*"], ["NG"], ["US"]),
+      workplace: maybe("remote", "hybrid", "on_site"), employmentType: maybe("full_time", "contract"), experienceYears: maybe(0, 3, 4, 8), unclear: maybe(["experienceYears"], ["deadline"]),
+      salary: maybe(...["month", "year", "hour"].flatMap((interval) => [{ max: 100_000, currency: "NGN", interval }, { min: 1, max: 8_400_000, currency: "NGN", interval }, { min: 5, currency: "NGN", interval }, { max: 5, currency: "USD", interval }])),
+    }),
+    conflicts: random(3) ? [] : [conflictable[random(conflictable.length)]!],
+  }));
+  await seed(records);
+  for (const preferences of [
+    {}, { countries: ["NG"] }, { workplaces: ["remote"] }, { employmentTypes: ["contract"] }, { experienceYears: 3 }, { excludedEmployers: ["UMBRELLA limited"] },
+    { minimumSalary: { amount: 700_000, currency: "NGN", interval: "month" } }, { minimumSalary: { amount: 100_000, currency: "NGN", interval: "year" } }, { minimumSalary: { amount: 6, currency: "USD", interval: "hour" } },
+    { countries: ["NG", "US"], workplaces: ["remote", "on_site"], employmentTypes: ["full_time"], experienceYears: 4, minimumSalary: { amount: 8_400_000, currency: "NGN", interval: "year" } },
+  ]) {
+    const expected = { evaluated: records.length, eligible: 0, uncertain: 0, ineligible: 0 };
+    for (const { facts, conflicts } of records) {
+      expected[assessOpportunity({ facts: facts as unknown as Parameters<typeof assessOpportunity>[0]["facts"], conflicts, freshUntil: clock + HOUR }, parsePreferences(preferences), clock).verdict] += 1;
+    }
+    const person = await customer(preferences);
+    assert.deepEqual((await match(person)).counts, expected, JSON.stringify(preferences));
+  }
 });
 
 test("two sources read at the same time create one record", async () => {
@@ -414,7 +597,7 @@ test("two sources read at the same time create one record", async () => {
   let calls = 0;
   respond = (_request, response) => {
     calls += 1;
-    sendJson(response, greenhouseBoard(Array.from({ length: 20 }, (_, index) => greenhouseJob(calls * 100 + index, { requisition_id: `REQ-${index}` }))));
+    sendJson(response, greenhouseBoard(Array.from({ length: 20 }, (_, index) => greenhouseJob(calls * 100 + index, { requisition_id: `REQ-${index + 1}` }))));
   };
   await Promise.all(pair.map((id) => refresh(id)));
   assert.deepEqual([await count("neo_opportunity_listings"), await count("neo_opportunities")], [40, 20]);
@@ -547,6 +730,8 @@ test("locations, links and experience are read only where they are explicit", ()
     ["Paris, France; London, UK", { countries: ["FR", "GB"] }],
     ["San Francisco, CA", {}], ["Atlanta, Georgia", {}], ["Newark, New Jersey", {}],
     ["London, UK", { countries: ["GB"] }], ["Lagos", {}],
+    ["Nigeria, Kenya", {}], ["Lagos, Nigeria and London, UK", {}], ["Nigeria & Ghana", {}], ["Nigeria - Kenya", {}], ["Lagos, Nigeria (or Kenya)", { countries: ["KE", "NG"] }],
+    ["Port of Spain, Trinidad and Tobago", { countries: ["TT"] }], ["Bosnia and Herzegovina", { countries: ["BA"] }],
   ];
   for (const [location, expected] of cases) assert.deepEqual(readLocations([location]), { location, ...expected }, location);
   assert.deepEqual(readLocations([undefined]), {});
@@ -556,17 +741,35 @@ test("locations, links and experience are read only where they are explicit", ()
     assert.equal(publicLink(unsafe, ["jobs.example"]), undefined);
   }
 
+  // A hash route is a page of its own. A position on the page is not.
+  assert.equal(publicLink("https://jobs.example/careers#/job/1", ["jobs.example"]), "https://jobs.example/careers#/job/1");
+  assert.equal(publicLink("https://jobs.example/a#utm_source=x1", ["jobs.example"]), "https://jobs.example/a");
+  for (const path of ["jobs/12", "jobs/nurse-4411", "view?id=1", "careers?gh_jid=77", "careers#/job/1", "0f8fad5b-d9cb-469f-a165-70867728950e"]) {
+    assert.equal(identifiesOpening(`https://jobs.example/${path}`), true, path);
+  }
+  for (const path of ["", "careers", "careers/2026", "careers?page=2", "careers?department=4", "departments/12", "v2", "caf%C3%A9", "careers#/jobs", "careers/page/2"]) {
+    assert.equal(identifiesOpening(`https://jobs.example/${path}`), false, path);
+  }
+
   const experience: Array<[string, number | "unclear" | undefined]> = [
     ["At least 5 years of experience with SQL", 5], ["Minimum of 2 years experience.\nAt least 2 years' experience", 2],
     ["5+ years of experience", "unclear"], ["At least 5 years of experience or a degree", "unclear"], ["Minimum 3 years experience.\nMinimum 6 years experience", "unclear"],
     ["We require at least 4 years of experience", "unclear"], ["Our team has 20 years of experience", undefined], ["Ideally at least 7 years of experience", undefined],
     ["Founded 10 years ago", undefined], ["", undefined],
+    ["Applicants must be at least 18 years old with customer service experience", undefined], ["At least 21 years of age and at least 2 years of driving experience", 2],
+    ["Minimum of 3 years experience is not required", "unclear"], ["At least 3 years experience isn't needed", "unclear"], ["No experience needed, at least 2 years experience helps", "unclear"],
+    ["At least 18 years and some experience", "unclear"], ["At least 4 years of professional software engineering experience", 4], ["At least 3 years' experience", 3],
   ];
   for (const [description, expected] of experience) assert.equal(readExperience(description), expected, description);
 });
 
 test("labelled openings get their expected verdict and no suitable one is rejected", () => {
-  for (const { name, facts, preferences, verdict, reasons, suitable } of LABELLED_MATCHES) {
+  for (const { name, facts: given, stated, preferences, verdict, reasons, suitable } of LABELLED_MATCHES) {
+    const facts = { ...given };
+    if (stated?.location) Object.assign(facts, { countries: undefined }, readLocations([stated.location]));
+    const experience = readExperience(stated?.description);
+    if (experience === "unclear") facts.unclear = ["experienceYears"];
+    else if (experience !== undefined) facts.experienceYears = experience;
     const result = assessOpportunity({ facts: { title: "Untitled", ...facts }, freshUntil: LABELLED_NOW + HOUR }, parsePreferences(preferences ?? LABELLED_PREFERENCES), LABELLED_NOW);
     assert.deepEqual([result.verdict, result.reasons.map(({ code }) => code)], [verdict, reasons], name);
     if (suitable) assert.notEqual(result.verdict, "ineligible", name);

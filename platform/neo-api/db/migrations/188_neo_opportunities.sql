@@ -85,6 +85,8 @@ CREATE TABLE neo_opportunities (
   created_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX neo_opportunities_open ON neo_opportunities (permitted_until) WHERE status = 'open';
+-- A pending list left by a large ingest would make the planner prefer reading every stored document.
+CREATE INDEX neo_opportunities_search ON neo_opportunities USING gin (search) WITH (fastupdate = off) WHERE status = 'open';
 CREATE INDEX neo_opportunities_duplicate ON neo_opportunities (possible_duplicate_of) WHERE possible_duplicate_of IS NOT NULL;
 
 -- One source's current record of an opportunity.

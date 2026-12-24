@@ -16,9 +16,11 @@ The queue is not registered in the default workers and no source is registered, 
 - **Permission.** Discovery and submission are separate and denied by default. A grant needs its terms evidence and a review date, and ends on that date. Only the latest decision counts. Neo checks it before every request and again before saving, so a decision made during a read discards the result.
 - **Refusals.** A `401`, `403` or `451` records a denial. No other route is tried, and only a new operator grant reopens the source. A `429` and other failures back off.
 - **Shared reads.** Any number of requests for a source share one queued command until it settles. The minimum interval and daily request quota apply to the source, not to each customer.
-- **Changes.** Conditional requests and content hashes skip unchanged records. A listing closes when the source marks it unlisted, or after two complete reads in a row without it. A partial or failed read closes nothing. Feeds usually hold only recent entries, so absence from a feed counts only if the source is registered as `exhaustive`.
-- **Duplicates.** Listings merge on the issuer's requisition ID or a validated canonical URL. Anything less certain stays separate and is flagged as a possible duplicate. An issuer's own source outranks a repost. Disagreements between issuer sources are recorded, and matching treats those fields as uncertain.
-- **Matching.** Missing or conflicting facts produce `uncertain`. Expired, stale and unpermitted records are never shown as eligible. One match reads at most 2,000 open records and sets `truncated` when there were more.
+- **Changes.** Conditional requests and content hashes skip unchanged records. A listing closes when the source marks it unlisted, or after two complete reads in a row without it. A partial or failed read closes nothing, and neither does a Greenhouse board that returns fewer jobs than it declares. Feeds usually hold only recent entries, so absence from a feed counts only if the source is registered as `exhaustive`.
+- **Bad records.** A record with a date outside 1970 to 2199, or a link over 2,048 characters once encoded, is rejected on its own. The rest of the source is saved.
+- **Duplicates.** Listings merge on the issuer's requisition ID or a validated link that names one opening. Placeholders such as `N/A` are not IDs, and a shared careers page is not one opening. Weaker likenesses stay separate and may be flagged as possible duplicates. An issuer's own source outranks a repost. Disagreements between issuer sources are recorded, and matching treats those fields as uncertain.
+- **Matching.** Missing or conflicting facts produce `uncertain`. SQL first removes every opening the customer certainly cannot take, using the same rules as `assessOpportunity`. Expired, stale and unpermitted records are never shown as eligible. One match then reads the 2,000 most relevant of the rest and sets `truncated` when there were more.
+- **Locks.** A save or a permission decision locks its own source and then the records it touches. The catalogue-wide lock is held only while new listings are linked, so a denial never waits for it.
 - **Counters.** Each run stores requests, bytes, and parsed, rejected, changed and withdrawn records. Each match returns its verdict counts. [#517](https://github.com/r-scheele/Neo/issues/517) owns cost events.
 
 ## Operator actions
@@ -29,7 +31,7 @@ There is no HTTP or admin screen yet. `createOpportunityDiscovery` takes a curre
 2. `decidePermission` grants or denies one scope. Use it to deny a source at once, or to grant it again after a refusal is resolved with the publisher.
 3. `scheduleDue` queues permitted sources that are due and drops records whose permission has lapsed. No scheduler calls it yet.
 
-If the database fails repeatedly, the refresh command ends as a dead letter and the source waits. Replay the command from the durable queue. Repeating a settled refresh does nothing.
+If the database fails repeatedly, the refresh command ends as a dead letter. The next request for that source drops it, backs off like any failed read, and then queues a new one. Replaying the old command does nothing.
 
 ## Checks
 
@@ -39,13 +41,16 @@ node --test --test-concurrency=1 --import tsx test/neo-opportunity-discovery.tes
 NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test node --import tsx scripts/benchmark-discovery.ts
 ```
 
-The benchmark runs 1, 40 and 1,000 synthetic customers against local fixtures and fails if source requests grow with customers. `benchmarks/opportunities/fixtures.ts` holds the fixtures and the labelled matches.
+The benchmark runs 1, 40 and 1,000 synthetic customers against local fixtures and fails if source requests grow with customers. It also times two 2,500-job boards, a denial during each, and matching against 20,000 openings. `benchmarks/opportunities/fixtures.ts` holds the fixtures and the labelled matches.
 
 ## Limits
 
 - Fixtures follow the vendors' public documentation. No live board has been read.
 - [Greenhouse](https://developers.greenhouse.io/job-board.html) does not document pay, workplace or employment type on its list endpoint, so these stay unknown. A board over 2 MB fails without closing anything.
-- [Lever](https://github.com/lever/postings-api) does not document its salary interval values. Unrecognised ones stay unknown. One run reads at most 500 postings.
+- [Lever](https://github.com/lever/postings-api) does not document its salary interval values. Unrecognised ones stay unknown. One run reads at most 500 postings, so a larger board never finishes a complete read. Its removed jobs are not closed. They become uncertain and drop out after 30 days.
 - [Ashby](https://developers.ashbyhq.com/docs/public-job-posting-api) documents no job ID, so the job URL identifies a listing.
+- Links between records are not revisited. If a requisition ID is added later, one opening can keep two records. A feed entry pointed at another job stays with its first one. Relinking must also carry over a customer's applied and dismissed marks.
+- Titles and descriptions are untrusted text. Hidden direction marks are removed, but markup such as `<script>` is kept as text, so anything that displays it must escape it.
+- Experience and location text is read conservatively. "Nigeria, Kenya" leaves the country unknown, and an unclear experience line becomes a question.
 - None of the three documents `ETag` support. Neo sends validators only after a source returns them.
 - Missing here: the other #524 categories, structured skills, operator merge and split, scam moderation, and any submission. The submission permission is recorded, but nothing uses it.

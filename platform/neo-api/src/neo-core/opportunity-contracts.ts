@@ -47,6 +47,8 @@ const DESCRIPTION_CHARS = 8_000;
 type JsonContract = {
   endpoint: (board: string) => string;
   records: (body: unknown) => unknown[] | undefined;
+  /** How many records the source says it holds, where it says so. */
+  total?: (body: unknown) => unknown;
   map: (raw: Record<string, unknown>, context: ListingContext) => ParsedListing;
 };
 
@@ -59,6 +61,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
   greenhouse: {
     endpoint: (board) => `https://boards-api.greenhouse.io/v1/boards/${board}/jobs?content=true`,
     records: (body) => list(object(body)?.jobs),
+    total: (body) => object(object(body)?.meta)?.total,
     map(raw, context) {
       const externalId = identifier(raw.id);
       // A prospect post has a null internal_job_id and is not an opening.
@@ -68,7 +71,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
       const encoded = plainText(raw.content, 200_000);
       return listing(externalId, raw.absolute_url, context, {
         title: text(raw.title, 300),
-        requisitionId: text(raw.requisition_id, 100),
+        requisitionId: requisition(raw.requisition_id),
         ...readLocations([location]),
         ...readInstant("deadline", raw.application_deadline),
         publishedAt: instant(raw.first_published),
@@ -84,7 +87,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
       const locations = [...new Set([text(categories?.location, 300), ...(list(categories?.allLocations) ?? []).map((item) => text(item, 300))])]
         .filter((item) => item !== undefined);
       const read = readLocations(locations);
-      const country = locations.length <= 1 ? countryCode(raw.country) : undefined;
+      const country = locations.length <= 1 && !severalPlaces(locations[0]) ? countryCode(raw.country) : undefined;
       const range = object(raw.salaryRange);
       const sections = (list(raw.lists) ?? []).map((item) =>
         [text(object(item)?.text, 300), plainText(object(item)?.content, DESCRIPTION_CHARS)].filter(Boolean).join("\n"));
@@ -113,6 +116,7 @@ export const JSON_CONTRACTS: Record<Exclude<SourceKind, "feed">, JsonContract> =
       const names = places.map((place) => text(place?.location, 300));
       const countries = places.map((place, index) => {
         const address = object(place?.address);
+        if (severalPlaces(names[index])) return undefined;
         return countryCode((object(address?.postalAddress) ?? address)?.addressCountry) ?? readLocations([names[index]]).countries?.[0];
       });
       const salaries = (list(object(raw.compensation)?.summaryComponents) ?? []).map(object)
@@ -150,7 +154,7 @@ export function mapJsonRecord(kind: Exclude<SourceKind, "feed">, raw: unknown, c
 function listing(
   externalId: string | undefined, link: unknown, context: ListingContext, facts: { [Key in keyof OpportunityFacts]: OpportunityFacts[Key] | undefined },
 ): ParsedListing {
-  if (!externalId || !facts.title) return { externalId, rejected: "invalid" };
+  if (!externalId || !facts.title || !storable(link, facts)) return { externalId, rejected: "invalid" };
   const url = publicLink(link, context.linkHosts);
   const experience = readExperience(facts.description);
   const unclear = [...(facts.unclear ?? []), ...(experience === "unclear" ? ["experienceYears" as const] : [])];
@@ -168,6 +172,15 @@ function listing(
   };
 }
 
+const MAX_URL_LENGTH = 2_048;
+/** False for values PostgreSQL cannot hold or index. One such record must not fail its whole source. */
+function storable(link: unknown, facts: { deadline?: string; publishedAt?: string }): boolean {
+  // ISO strings sort by time, and a year outside 0 to 9999 starts with a sign, which sorts first.
+  const dated = [facts.deadline, facts.publishedAt].every((at) => at === undefined || (at >= "1970" && at < "2200"));
+  // Encoding can make a link nine times longer than the source wrote it.
+  return dated && (typeof link !== "string" || (URL.parse(link)?.href ?? link).length <= MAX_URL_LENGTH);
+}
+
 function object(value: unknown) {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -179,6 +192,8 @@ function text(value: unknown, maximum: number, multiline = false): string | unde
   if (typeof value !== "string") return undefined;
   const cleaned = value.slice(0, maximum * 4)
     .replace(/[\u0000-\u0008\u000B-\u001F\u007F\uD800-\uDFFF]/gu, " ")
+    // Direction overrides can make a title read as something else.
+    .replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
     .replace(multiline ? /[^\S\n]+/g : /\s+/g, " ").trim().slice(0, maximum)
     // PostgreSQL rejects a lone surrogate in JSONB, and the cut above can leave one.
     .replace(/[\uD800-\uDFFF]/gu, "").trim();
@@ -197,6 +212,12 @@ function plainText(value: unknown, maximum: number): string | undefined {
 
 function identifier(value: unknown): string | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? String(value) : text(value, 500);
+}
+
+/** "N/A", "TBD" or "0" is not an ID, and boards reuse such values for unrelated openings. */
+function requisition(value: unknown): string | undefined {
+  const id = text(value, 100);
+  return id && id.length > 1 && /[1-9]/.test(id) ? id : undefined;
 }
 
 function instant(value: unknown): string | undefined {
@@ -234,16 +255,34 @@ const TRACKING = /^(?:utm_.*|gclid|fbclid|msclkid|mc_cid|mc_eid|gh_src|lever-sou
 
 /** An approved HTTPS link with tracking removed and every other query value kept. */
 export function publicLink(value: unknown, hosts: readonly string[]): string | undefined {
-  if (typeof value !== "string" || value.length > 2_048) return undefined;
+  if (typeof value !== "string" || value.length > MAX_URL_LENGTH) return undefined;
   const url = URL.parse(value.trim());
   if (!url || url.protocol !== "https:" || url.username || url.password || url.port || !hosts.includes(url.hostname)) return undefined;
-  url.hash = "";
+  // "#top" is a position on a page. "#/job/1" is a page of its own in a hash-routed site.
+  if (!/[/=!]|\d/.test(url.hash) || /^#(?:utm_|:~:)/i.test(url.hash)) url.hash = "";
   if (url.search) {
     for (const name of new Set(url.searchParams.keys())) if (TRACKING.test(name)) url.searchParams.delete(name);
     url.searchParams.sort();
   }
   if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "") || "/";
-  return url.href;
+  return url.href.length <= MAX_URL_LENGTH ? url.href : undefined;
+}
+
+/**
+ * Whether a canonical link names one opening. It needs an ID-like last path part, job query value or hash route.
+ * A careers page, a department page or a words-only address may hold many openings.
+ */
+export function identifiesOpening(link: string): boolean {
+  const url = new URL(link);
+  const path = url.pathname.split("/");
+  const route = url.hash.split("/");
+  const generic = /^(?:departments?|locations?|categor(?:y|ies)|teams?|offices?|pages?|search)$/i;
+  const parts = [
+    generic.test(path.at(-2) ?? "") ? "" : path.at(-1)!, generic.test(route.at(-2) ?? "") ? "" : route.at(-1)!,
+    ...[...url.searchParams].filter(([name]) => /^(?:id|p|.*(?:jid|job|vacancy|position|posting|opening|requisition)[_-]?(?:id|no|number|code)?)$/i.test(name)).map(([, value]) => value),
+  ];
+  // Percent codes, years and version numbers contain digits without naming anything.
+  return parts.some((part) => /\d/.test(part.replace(/%[0-9A-F]{2}/gi, "").replace(/(?<!\d)20\d{2}(?!\d)|^v\d+$/gi, "")));
 }
 
 const COUNTRY_CODES = new Set<string>();
@@ -259,7 +298,7 @@ const COUNTRY_NAMES = new Map<string, string>([
     if (!name || Intl.getCanonicalLocales(`und-${code}`)[0] !== `und-${code}` || ["EU", "EZ", "UN", "QO", "XA", "XB", "ZZ"].includes(code)) continue;
     COUNTRY_CODES.add(code);
     // "Atlanta, Georgia" is not in the country.
-    if (name !== "Georgia") COUNTRY_NAMES.set(name.toLowerCase(), code);
+    if (name !== "Georgia") for (const spelling of [name, name.replace(" & ", " and ")]) COUNTRY_NAMES.set(spelling.toLowerCase(), code);
   }
 }
 export const isCountryCode = (value: unknown): boolean => typeof value === "string" && COUNTRY_CODES.has(value);
@@ -268,6 +307,14 @@ function countryCode(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const name = value.trim();
   return isCountryCode(name) ? name : COUNTRY_NAMES.get(name.toLowerCase().replace(/^the /, ""));
+}
+
+const namedCountry = (value: string) => COUNTRY_NAMES.get(value.trim().toLowerCase().replace(/^the /, ""));
+/** True when one location text lists more than one place, so no single country describes it. */
+function severalPlaces(value: string | undefined): boolean {
+  const parts = (value ?? "").split(/[,;|•()]|\s[-–—/]\s/);
+  const named = parts.map(namedCountry);
+  return new Set(named.filter(Boolean)).size > 1 || parts.some((part, index) => !named[index] && /\b(?:and|or)\b|[&/+]/i.test(part));
 }
 
 /** Reads only what a location line states outright. A place Neo cannot name leaves every country unknown. */
@@ -286,10 +333,11 @@ export function readLocations(values: ReadonlyArray<string | undefined>): Pick<O
     : /^(?:anywhere|worldwide|global|globally|anywhere in the world)$/i.test(places[0]!) ? "*" : countryCode(only);
   const countries = places.map((place) => {
     const name = place.replace(/ only$/i, "");
+    if (severalPlaces(name)) return undefined;
     // A bare two-letter part such as "San Francisco, CA" is as likely to be a state as a country.
     const part = name.split(/,| - | – /).at(-1)!.trim();
     if (isCountryCode(part) && part !== "US") return undefined;
-    return COUNTRY_NAMES.get(part.toLowerCase().replace(/^the /, ""));
+    return namedCountry(part);
   });
   return {
     location,
@@ -306,14 +354,18 @@ export function readLocations(values: ReadonlyArray<string | undefined>): Pick<O
 export function readExperience(description: string | undefined): number | "unclear" | undefined {
   const required = new Set<number>();
   let unclear = false;
-  for (const sentence of (description ?? "").split(/[\n;•]|\.\s/)) {
+  for (const line of (description ?? "").split(/[\n;•]|\.\s/)) {
+    // An age limit is not experience.
+    const sentence = line.replace(/\b\d{1,2}\s*\+?\s*years?\s+(?:old|of age)\b/gi, " ").replace(/\baged?\s+\d{1,2}\s*\+?(?:\s*years?)?\b/gi, " ");
     if (!/\bexperience\b/i.test(sentence) || !/\b\d{1,2}\s*\+?\s*years?\b/i.test(sentence)) continue;
     // Preferences and statements about the employer are not requirements.
     if (/\b(?:prefer\w*|nice to have|ideal\w*|bonus|a plus|desirable|advantage\w*)\b/i.test(sentence)) continue;
-    const stated = [...sentence.matchAll(/\b(?:minimum(?: of)?|at least)\s+(\d{1,2})\s*\+?\s*years?\b/gi)];
+    // The years must belong to the experience, with only describing words between them.
+    const stated = [...sentence.matchAll(/\b(?:minimum(?: of)?|at least)\s+(\d{1,2})\s*\+?\s*years?\b['’]?\s+(?:of\s+)?(?:(?!(?:and|or|with|in|old|age)\b)[\w/&+#.-]+\s+){0,5}experience\b/gi)];
+    const negated = /\b(?:not?|never|without|unless|optional|waived|cannot)\b|n['’]t\b/i.test(sentence);
     const aboutEmployer = /\b(?:we|our|us)\b/i.test(sentence);
     if (aboutEmployer && !stated.length) continue;
-    if (stated.length === 1 && !aboutEmployer && !/\b(?:or|equivalent)\b/i.test(sentence)) required.add(Number(stated[0]![1]));
+    if (stated.length === 1 && !aboutEmployer && !negated && !/\b(?:or|equivalent)\b/i.test(sentence)) required.add(Number(stated[0]![1]));
     else unclear = true;
   }
   if (unclear || required.size > 1) return "unclear";

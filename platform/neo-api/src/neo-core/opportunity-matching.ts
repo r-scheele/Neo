@@ -64,7 +64,7 @@ export function assessOpportunity(candidate: Candidate, preferences: Opportunity
   } else if (wanted?.length && !facts.eligibleCountries) {
     const here = facts.countries?.some((code) => wanted.includes(code));
     // A remote job's stated place says nothing about who else may do it. Nor does a place without a known workplace.
-    const elsewhere = facts.workplace === "on_site" || facts.workplace === "hybrid" ? false : undefined;
+    const elsewhere = !conflicts.includes("workplace") && (facts.workplace === "on_site" || facts.workplace === "hybrid") ? false : undefined;
     check("country", facts.countries ? here || elsewhere : undefined, "countries");
   }
   if (preferences.places?.length && facts.workplace !== "remote") {
@@ -85,15 +85,16 @@ export function assessOpportunity(candidate: Candidate, preferences: Opportunity
   };
 }
 
-function meetsSalary(offered: Salary | undefined, wanted: NonNullable<OpportunityPreferences["minimumSalary"]>): boolean | undefined {
-  if (!offered || offered.currency !== wanted.currency) return undefined;
+/** The wanted minimum for each pay interval it converts to. */
+function salaryFloors({ amount, interval }: NonNullable<OpportunityPreferences["minimumSalary"]>): Partial<Record<Salary["interval"], number>> {
   // A year is exactly twelve months. Hours, days and weeks depend on a contract Neo has not seen.
-  const months = { month: 12, year: 1 } as Partial<Record<Salary["interval"], number>>;
-  const factor = offered.interval === wanted.interval ? 1
-    : months[offered.interval] && months[wanted.interval] ? months[offered.interval]! / months[wanted.interval]! : undefined;
-  if (factor === undefined) return undefined;
-  if (offered.max !== undefined) return offered.max * factor >= wanted.amount;
-  return offered.min! * factor >= wanted.amount || undefined;
+  return interval === "month" ? { month: amount, year: amount * 12 } : interval === "year" ? { month: amount / 12, year: amount } : { [interval]: amount };
+}
+function meetsSalary(offered: Salary | undefined, wanted: NonNullable<OpportunityPreferences["minimumSalary"]>): boolean | undefined {
+  const floor = offered && offered.currency === wanted.currency ? salaryFloors(wanted)[offered.interval] : undefined;
+  if (!offered || floor === undefined) return undefined;
+  if (offered.max !== undefined) return offered.max >= floor;
+  return offered.min! >= floor || undefined;
 }
 
 export function parsePreferences(input: unknown): OpportunityPreferences {
@@ -153,12 +154,26 @@ export async function markOpportunity(db: AppDatabase, participantId: string, op
 export type OpportunityMatch = Assessment & { opportunityId: string; facts: OpportunityFacts; relevance: number; lastVerifiedAt: string };
 export type MatchResult = {
   counts: { evaluated: number; eligible: number; uncertain: number; ineligible: number };
-  /** True when the catalogue held more open records than one match reads. The least relevant were left out. */
+  /** True when more records passed every certain rejection than one match reads. The least relevant were left out. */
   truncated: boolean;
   matches: OpportunityMatch[];
 };
 const MAX_CANDIDATES = 2_000;
 const UNVERIFIED_DAYS = 30;
+
+/**
+ * The rejections of `assessOpportunity` in SQL, so that a record the participant cannot take never uses a place
+ * among the candidates. It must reject exactly what that function calls ineligible.
+ */
+const REJECTED = `COALESCE(mark.mark IS NOT NULL
+  OR opportunity.facts->>'employer' = ANY($5::text[])
+  OR (NOT 'workplace' = ANY(conflicts) AND cardinality($6::text[]) > 0 AND facts->>'workplace' <> ALL($6::text[]))
+  OR (NOT 'employmentType' = ANY(conflicts) AND cardinality($7::text[]) > 0 AND facts->>'employmentType' <> ALL($7::text[]))
+  OR (cardinality($8::text[]) > 0 AND CASE WHEN jsonb_exists(facts, 'eligibleCountries')
+    THEN NOT 'eligibleCountries' = ANY(conflicts) AND NOT jsonb_exists_any(facts->'eligibleCountries', $8::text[] || '*'::text)
+    ELSE NOT conflicts && '{countries,workplace}' AND facts->>'workplace' IN ('on_site', 'hybrid') AND NOT jsonb_exists_any(facts->'countries', $8::text[]) END)
+  OR (NOT 'experienceYears' = ANY(conflicts) AND (facts->>'experienceYears')::numeric > $9::numeric AND NOT COALESCE(jsonb_exists(facts->'unclear', 'experienceYears'), false))
+  OR (NOT 'salary' = ANY(conflicts) AND facts->'salary'->>'currency' = $10 AND (facts->'salary'->>'max')::numeric < ($11::jsonb->>(facts->'salary'->>'interval'))::numeric), false)`;
 
 /** Matches the shared catalogue for one participant. It makes no request to a source, a model or a paid provider. */
 export async function matchOpportunities(db: AppDatabase, participantId: string, options: { limit?: number; now?: number } = {}): Promise<MatchResult> {
@@ -166,27 +181,47 @@ export async function matchOpportunities(db: AppDatabase, participantId: string,
   const saved = await db.queryOne<{ preferences: OpportunityPreferences }>(`SELECT saved.preferences FROM users participant
     JOIN neo_opportunity_preferences saved ON saved.participant_id = participant.id WHERE ${AVAILABLE}`, [participantId]);
   if (!saved) throw new NeoOpportunityError("unavailable", "Confirmed job preferences are required.");
-  const roles = (saved.preferences.roles ?? []).map((role) => `"${nameKey(role)}"`).join(" OR ");
+  const { preferences } = saved;
+  const roles = (preferences.roles ?? []).map((role) => `"${nameKey(role)}"`).join(" OR ");
+  // Names are compared as `nameKey` does, which SQL cannot. Every stated employer is a source's issuer name.
+  const excluded = new Set((preferences.excludedEmployers ?? []).map(nameKey));
+  const employers = excluded.size
+    ? (await db.query<{ issuer_name: string }>("SELECT DISTINCT issuer_name FROM neo_opportunity_sources")).map((row) => row.issuer_name).filter((name) => excluded.has(nameKey(name))) : [];
+  const { minimumSalary } = preferences;
   const rows = await db.query<{
     id: string; facts: OpportunityFacts; conflicts: string[]; fresh_until: Date | null; last_verified_at: Date;
-    mark: "applied" | "dismissed" | null; applied_similar: boolean; relevance: number;
-  }>(`SELECT opportunity.id, opportunity.facts, opportunity.conflicts, opportunity.fresh_until, opportunity.last_verified_at, mark.mark,
+    applied_similar: boolean; relevance: number; total: number; kept: number;
+  }>(`WITH current AS MATERIALIZED (
+      SELECT opportunity.id, facts->>'publishedAt' AS published, ${REJECTED} AS rejected
+      FROM neo_opportunities opportunity LEFT JOIN neo_opportunity_marks mark ON mark.participant_id = $1 AND mark.opportunity_id = opportunity.id
+      WHERE status = 'open' AND permitted_until > $3 AND (deadline_at IS NULL OR deadline_at > $3) AND last_verified_at > $3::timestamptz - $4 * interval '1 day'
+    ), hit AS MATERIALIZED (
+      -- Every word without its phrase order, which the index answers alone. Reading a stored document costs far more.
+      SELECT id FROM neo_opportunities WHERE status = 'open'
+        AND search @@ (SELECT regexp_replace(websearch_to_tsquery('english', $2)::text, '<(->|[0-9]+)>', '&', 'g')::tsquery)
+    ), relevant AS MATERIALIZED (
+      SELECT id, ts_rank_cd(search, query) AS relevance FROM websearch_to_tsquery('english', $2) query, neo_opportunities
+      WHERE id IN (SELECT id FROM hit JOIN current USING (id) WHERE NOT rejected) AND search @@ query
+    ), candidate AS (
+      SELECT id, published, COALESCE(relevance, 0) AS relevance FROM current LEFT JOIN relevant USING (id) WHERE NOT rejected
+      ORDER BY 3 DESC, published DESC NULLS LAST, id LIMIT $12
+    ), size AS (SELECT count(*)::int AS total, count(*) FILTER (WHERE NOT rejected)::int AS kept FROM current)
+    SELECT opportunity.id, opportunity.facts, opportunity.conflicts, opportunity.fresh_until, opportunity.last_verified_at, candidate.relevance, size.total, size.kept,
       EXISTS (SELECT 1 FROM neo_opportunity_marks applied JOIN neo_opportunities duplicate ON duplicate.id = applied.opportunity_id
         WHERE applied.participant_id = $1 AND applied.mark = 'applied'
-          AND (duplicate.id = opportunity.possible_duplicate_of OR duplicate.possible_duplicate_of = opportunity.id)) AS applied_similar,
-      ts_rank_cd(opportunity.search, websearch_to_tsquery('english', $2)) AS relevance
-    FROM neo_opportunities opportunity LEFT JOIN neo_opportunity_marks mark ON mark.participant_id = $1 AND mark.opportunity_id = opportunity.id
-    WHERE opportunity.status = 'open' AND opportunity.permitted_until > $3 AND (opportunity.deadline_at IS NULL OR opportunity.deadline_at > $3)
-      AND opportunity.last_verified_at > $3::timestamptz - $4 * interval '1 day'
-    ORDER BY relevance DESC, opportunity.facts->>'publishedAt' DESC NULLS LAST, opportunity.id LIMIT $5`,
-  [participantId, roles, new Date(now).toISOString(), UNVERIFIED_DAYS, MAX_CANDIDATES + 1]);
-  const truncated = rows.length > MAX_CANDIDATES;
-  const counts = { evaluated: 0, eligible: 0, uncertain: 0, ineligible: 0 };
+          AND (duplicate.id = opportunity.possible_duplicate_of OR duplicate.possible_duplicate_of = opportunity.id)) AS applied_similar
+    FROM size LEFT JOIN candidate ON true LEFT JOIN neo_opportunities opportunity ON opportunity.id = candidate.id
+    ORDER BY candidate.relevance DESC, candidate.published DESC NULLS LAST, candidate.id`,
+  [participantId, roles, new Date(now).toISOString(), UNVERIFIED_DAYS, employers, preferences.workplaces ?? [], preferences.employmentTypes ?? [],
+    preferences.countries ?? [], preferences.experienceYears ?? null, minimumSalary?.currency ?? null, JSON.stringify(minimumSalary ? salaryFloors(minimumSalary) : {}), MAX_CANDIDATES]);
+  const { total, kept } = rows[0]!;
+  const counts = { evaluated: total - kept, eligible: 0, uncertain: 0, ineligible: total - kept };
   const found: OpportunityMatch[] = [];
-  for (const row of rows.slice(0, MAX_CANDIDATES)) {
+  // With no candidate the one row holds only the counts.
+  for (const row of rows.filter(({ id }) => id !== null)) {
     const assessment = assessOpportunity({
-      facts: row.facts, conflicts: row.conflicts, freshUntil: row.fresh_until?.getTime() ?? null, mark: row.mark, appliedToSimilar: row.applied_similar,
-    }, saved.preferences, now);
+      facts: row.facts, conflicts: row.conflicts, freshUntil: row.fresh_until?.getTime() ?? null, appliedToSimilar: row.applied_similar,
+    }, preferences, now);
     counts.evaluated += 1;
     counts[assessment.verdict] += 1;
     if (assessment.verdict !== "ineligible") {
@@ -195,5 +230,5 @@ export async function matchOpportunities(db: AppDatabase, participantId: string,
   }
   // Rows arrive by relevance and the sort is stable.
   found.sort((left, right) => Number(right.verdict === "eligible") - Number(left.verdict === "eligible"));
-  return { counts, truncated, matches: found.slice(0, options.limit ?? 50) };
+  return { counts, truncated: kept > MAX_CANDIDATES, matches: found.slice(0, options.limit ?? 50) };
 }
