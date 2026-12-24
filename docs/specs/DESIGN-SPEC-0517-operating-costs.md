@@ -24,7 +24,7 @@ A metering gap is unknown spend and pauses the limits it can affect. A gap that 
 
 `readOperatingCostReport(db, { actorUserId, workspaceId, period, asOf?, capability?, correlationId?, from?, until? })` requires `workspace.view_audit`. Use `today`, `month` or `custom`; custom requires both dates and uses a half-open UTC range. `asOf` controls late revisions, reversals and report cutoffs. The workspace and environment are resolved server-side.
 
-The internal page at `/admin/operating-costs` requires an ops or super admin who holds both `workspace.view_audit` and `workspace.manage_billing` in the workspace. Today, month and custom dates are all Africa/Lagos calendar days. It shows contribution and margin together or not at all, in HTML and CSV: they are withheld when the report cannot compute contribution, under capability or correlation filters, and when any task's cost has no customer or several. Each customer keeps their recorded revenue, and revenue that no single customer owns is listed separately.
+The internal page at `/admin/operating-costs` requires an ops or super admin who holds both `workspace.view_audit` and `workspace.manage_billing` in the workspace. Today, month and custom dates are all Africa/Lagos calendar days. It shows contribution and margin together, in HTML and CSV, except that margin is not available when revenue is zero or negative. Both are withheld when the report cannot compute contribution, under capability or correlation filters, and when any task's cost has no customer or several. Each customer keeps their recorded revenue, and revenue that no single customer owns is listed separately.
 
 The response includes:
 

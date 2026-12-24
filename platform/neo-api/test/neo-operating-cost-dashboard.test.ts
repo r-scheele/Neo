@@ -30,6 +30,7 @@ test("parseCostSelection allows from == until and validates custom ranges", () =
   assert.equal(parseCostSelection(new URLSearchParams("period=custom&from=2026-11-01&until=2026-10-01")).ok, false);
   const sameDay = parseCostSelection(new URLSearchParams("period=custom&from=2026-10-01&until=2026-10-01&workspace=ws-1"));
   assert.equal(sameDay.ok, true);
+  assert.equal(parseCostSelection(new URLSearchParams("period=custom&from=2026-02-30&until=2026-03-02")).ok, false);
 });
 
 test("encodeCsvCell leaves plain negative numbers unprefixed but still escapes formulas", () => {
@@ -357,6 +358,17 @@ test("revenue on a task with no cost evidence is never presented as profit or dr
   assert.match(body, /Completeness warning[^<]*<\/strong>[^<]*1 tasks have revenue but no cost evidence/);
   assert.match(economics, /<dt>Contribution<\/dt><dd>not available/);
   assert.match(body, /Revenue not attributed to a customer: ₦50\.00/);
+});
+
+test("a task with untagged cost is never attributed to one customer", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const task = await completeTask(admin.id, ws.id, "m-task");
+  await recordCost(db, cost(ws.id)({ ...spend("m-1", "100"), participantId: customerA.id, taskId: task.id }));
+  await recordCost(db, cost(ws.id)({ ...spend("m-2", "900"), participantId: undefined, taskId: task.id }));
+  await postRevenue(task.id, 500, `rev-m-${ws.id}`);
+  const rows = await csvRows(admin.id, ws.id);
+  assert.equal(rows.find((row) => row.section === "total")!.contribution_minor, "not available");
+  assert.equal(rows.find((row) => row.section === "unattributed")?.revenue_minor, "500");
 });
 
 test("a task whose only cost is an allocated share is attributed to that customer", async () => {

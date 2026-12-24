@@ -56,7 +56,9 @@ export function parseCostSelection(search: URLSearchParams): ParseResult {
     if (!fromRaw || !untilRaw) return { ok: false, error: "A custom range needs both a from and an until date." };
     from = new Date(fromRaw);
     until = new Date(untilRaw);
-    if (![fromRaw, untilRaw].every((raw) => /^\d{4}-\d{2}-\d{2}$/.test(raw) && Number.isFinite(Date.parse(raw)))) {
+    // Date.parse rolls 30 February into March, so the day has to survive a round trip.
+    if (![fromRaw, untilRaw].every((raw) => /^\d{4}-\d{2}-\d{2}$/.test(raw) && Number.isFinite(Date.parse(raw))
+      && new Date(raw).toISOString().startsWith(raw))) {
       return { ok: false, error: "The from and until values must be valid dates." };
     }
     if (from.getTime() > until.getTime()) {
@@ -191,7 +193,7 @@ function customerView(report: CostReport, revenue: CustomerRevenue | null): Cust
       cost,
       revenue: rev ?? null,
       contribution: rev !== undefined && cost !== null ? subtractMinor(rev, cost) : null,
-      negative: cost !== null && scaleMinor(cost) > 0n && (rev === undefined || scaleMinor(rev) < scaleMinor(cost)),
+      negative: cost !== null && scaleMinor(rev ?? "0") < scaleMinor(cost),
       unpriced: group ? group.missing + group.pending + group.missingFx : 0,
     };
   });

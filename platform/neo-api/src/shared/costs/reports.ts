@@ -188,7 +188,10 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
         JOIN neo_cost_allocation_shares s ON s.version_id=l.id AND s.workspace_id=$1
         JOIN task_roots t ON t.id=s.task_id
       ), attribution AS (
-        SELECT root_id AS task_id,count(DISTINCT participant_id) AS owners,min(participant_id) AS participant_id
+        -- An untagged line beside a customer's makes the owner as uncertain as two customers do.
+        SELECT root_id AS task_id,count(DISTINCT participant_id)
+          + (count(DISTINCT participant_id) > 0 AND bool_or(participant_id IS NULL))::int AS owners,
+          min(participant_id) AS participant_id
         FROM task_lines GROUP BY root_id
       ), attributed_revenue AS (
         SELECT CASE WHEN a.owners=1 THEN a.participant_id END AS participant_id,sum(r.amount) AS amount
