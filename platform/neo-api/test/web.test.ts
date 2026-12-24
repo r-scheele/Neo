@@ -40,7 +40,7 @@ import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../src/commerce/seller-auth";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/shared/privacy";
 import { createOrderReview, reviewForOrder } from "../src/commerce/reviews";
-import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import type { SellerCatalogImportProvider } from "../src/commerce/seller-catalog-import";
 import { createShipment, processTrackingWebhook, shipmentForOrder, type LogisticsProvider } from "../src/shared/shipments";
@@ -4394,6 +4394,36 @@ test("WhatsApp webhook verification returns the Meta challenge", async () => {
 
       assert.equal(response.status, 200);
       assert.equal(body, "neo-challenge");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("disabled WhatsApp Commerce rejects checkout and skips seller verification before and after queueing", async () => {
+  await withWebDbAsync(async (db) => {
+    const server = createAppServer({
+      db,
+      env: { ...testEnv, COMMERCE_WHATSAPP_ENABLED: false, META_APP_SECRET: "test-flow", META_WHATSAPP_FLOW_PRIVATE_KEY: "configured" },
+    });
+    try {
+      const baseUrl = await listen(server);
+      const checkout = await fetch(`${baseUrl}/webhooks/whatsapp/flows`, { method: "POST", body: "{}" });
+      assert.equal(checkout.status, 404);
+      const rawBody = JSON.stringify({
+        eventId: "disabled-seller-flow", providerMessageId: "disabled-seller-flow",
+        fromPhoneNumber: "+2348000000099", messageType: "flow", body: "flow completed",
+        flowResponse: { flow_type: "seller_identity", flow_token: "expired" },
+        identityVerificationRequestId: "previously-queued",
+      });
+      const receipt = await fetch(`${baseUrl}/webhooks/whatsapp`, {
+        method: "POST", body: rawBody,
+        headers: { "content-type": "application/json", "x-neo-whatsapp-signature": createMockWhatsAppSignature(rawBody) },
+      });
+      assert.equal(receipt.status, 200);
+      const { inboxEventId } = await receipt.json() as { inboxEventId: string };
+      await waitUntil(async () => (await db.queryOne<{ status: string }>("SELECT status FROM inbox_events WHERE id = $1", [inboxEventId]))?.status === "completed", 5000);
+      assert.equal(await db.queryOne("SELECT id FROM merchant_identity_verification_requests"), undefined);
     } finally {
       await close(server);
     }

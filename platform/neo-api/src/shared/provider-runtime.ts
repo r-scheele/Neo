@@ -43,6 +43,7 @@ import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-rou
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
+import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
@@ -85,6 +86,9 @@ export type RuntimeWorkerDependencies = {
   paymentRefundsEnabled?: boolean;
   payoutEncryptionSecret?: string;
   automatedCommerceWritesEnabled: boolean;
+  commerceEnabled?: boolean;
+  webLookupEnabled?: boolean;
+  webLookupProvider?: WebLookupProvider;
   stagingCommerceEnv?: RuntimeEnv;
   assistantDialoguePolicyEnabled?: boolean;
   assistantGroundedResponseEnabled?: boolean;
@@ -661,7 +665,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       if (!betaAuthorization.authorized) {
         return { version: "neo-platform-turn-result-v1", domain: "commerce", contractVersion: "neo-commerce-whatsapp-turn-v1", outcome: "closed_beta_not_invited", payload: { outcome: "closed_beta_not_invited", ignored: true } };
       }
-      if (inbound.identityVerificationRequestId) {
+      if (dependencies.commerceEnabled !== false && inbound.identityVerificationRequestId) {
         if (!dependencies.ninVerificationProvider || !dependencies.identityHashSecret) throw new Error("NIN verification runtime is not configured.");
         const identityVerification = await completeMerchantNinVerification(db, {
           requestId: inbound.identityVerificationRequestId,
@@ -703,6 +707,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         uploadStorage: dependencies.uploadStorage,
         payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
         automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
+        commerceEnabled: dependencies.commerceEnabled,
+        webLookupEnabled: dependencies.webLookupEnabled,
+        webLookupProvider: dependencies.webLookupProvider,
         stagingCommerceEnv: dependencies.stagingCommerceEnv,
         assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
         assistantGroundedResponseEnabled: dependencies.assistantGroundedResponseEnabled,
