@@ -682,7 +682,8 @@ function durableOutboxDispatchStarted(command: OutboxCommand<unknown, string>): 
     && command.response !== null && "dispatchState" in command.response && command.response.dispatchState === "started";
 }
 
-type DispatchMarker = { attempt: string; deadline: string };
+export type DurableDispatchMarker = { attempt: string; deadline: string };
+type DispatchMarker = DurableDispatchMarker;
 const MAX_DURABLE_DISPATCH_MS = 300_000;
 const preparingDispatch = new AsyncLocalStorage<boolean>();
 
@@ -695,6 +696,11 @@ function dispatchMarker(command: OutboxCommand<unknown, string>): DispatchMarker
   if (!durableOutboxDispatchStarted(command) || typeof marker?.attempt !== "string"
       || typeof marker.deadline !== "string") return undefined;
   return { attempt: marker.attempt, deadline: marker.deadline };
+}
+
+/** Read the committed dispatch marker's attempt and deadline, for recovery settlement. */
+export function durableOutboxDispatchMarker(command: OutboxCommand<unknown, string>): DurableDispatchMarker | undefined {
+  return dispatchMarker(command);
 }
 
 /** True means the marker committed. Compare the current clock with the deadline again before sending. */
