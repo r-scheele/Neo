@@ -790,13 +790,16 @@ export async function runManagedStartGuard<T>(
         // The approval and command locks can wait long enough for health or certification to expire.
         evidenceExpiresAt = await permit();
       }
-      // The evidence re-read takes time too, so every expiry is compared with one instant sampled after the last read.
-      const at = Date.parse(current());
-      if (commandExpiresAt && at >= Date.parse(commandExpiresAt)) throw new ManagedStartDenied("command_changed");
-      if (at >= Date.parse(evidenceExpiresAt)) throw new ManagedStartDenied("operation_not_eligible");
-      if (!(remaining() > 0)) throw new ManagedStartExpired();
+      // Every expiry is compared with one instant, after the last read and again after the insert, before commit.
+      const assertCurrent = () => {
+        const at = Date.parse(current());
+        if (commandExpiresAt && at >= Date.parse(commandExpiresAt)) throw new ManagedStartDenied("command_changed");
+        if (at >= Date.parse(evidenceExpiresAt)) throw new ManagedStartDenied("operation_not_eligible");
+        if (!(remaining() > 0)) throw new ManagedStartExpired();
+      };
+      assertCurrent();
       const started = await input.start(tx, { attemptId, now: input.now, deadline: input.deadline });
-      if (!(remaining() > 0)) throw new ManagedStartExpired();
+      assertCurrent();
       return started;
     }, { requireTopLevel: true });
     return { started: true, result, attemptId };

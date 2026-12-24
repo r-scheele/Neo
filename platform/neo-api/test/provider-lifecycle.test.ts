@@ -570,6 +570,17 @@ test("managed start guard commits one synthetic attempt or zero on refusal, roll
     },
   }), /forced rollback/);
   assert.equal(await countFixtureAttempts(db), 1);
+  // A lease that runs out while the start is being written must roll the start back.
+  let at = iso(0);
+  assert.deepEqual(await runManagedStartGuard(db, "test", {
+    processEnabled: true, authority, now: iso(0), deadline: iso(30_000), clock: () => at,
+    lockAuthority: async () => true, verifyCommand: async () => iso(10_000),
+    start: async (tx, attempt) => {
+      await insertAttempt(tx, attempt, "lease-expired-during-insert");
+      at = iso(10_000);
+    },
+  }), { started: false, denial: "command_changed" });
+  assert.equal(await countFixtureAttempts(db), 1);
   await admission(true);
   assert.deepEqual(await run(), { started: false, denial: "admission_stopped" });
   await admission(false);
