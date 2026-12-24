@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
+import { TransactionOutcomeUnknownError } from "./postgres-errors";
 import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
@@ -418,6 +419,11 @@ export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: 
 export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand, error: unknown, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   const durable = usesDurableOutboxDispatch(command);
   const marked = durableOutboxDispatchStarted(command);
+  if (error instanceof TransactionOutcomeUnknownError) {
+    // A lost connection mid-commit leaves the local outcome unknowable. Reconcile instead
+    // of failing (a retry could re-run the committed provider work and send twice).
+    error = new AmbiguousProviderError("Transaction commit outcome is unknown.");
+  }
   if (durable && (marked || !(error instanceof DurableOutboxPreDispatchError))) {
     const reference = (!marked || dispatchMarker(command)?.attempt === command.leaseOwner)
       && error instanceof AmbiguousProviderError && isDispatchReference(error.providerReference)

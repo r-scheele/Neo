@@ -7,6 +7,7 @@ import { Pool } from "pg";
 
 import { readEnv } from "./env";
 import { applySqlMigration } from "./migration-sql";
+import { isConnectionLossError, TransactionOutcomeUnknownError } from "./postgres-errors";
 import { isPostgresDatabaseUrl } from "./postgres-migrations";
 
 export type DatabaseDialect = "postgres" | "sqlite";
@@ -199,7 +200,18 @@ class PostgresDatabase implements AppDatabase {
       return await this.#transaction.run(transactionId, async () => {
         try {
           const result = await action(this);
-          await this.#async({ operation: "commit", transactionId });
+          try {
+            await this.#async({ operation: "commit", transactionId });
+          } catch (commitError) {
+            // The action completed, but the commit may or may not have been applied when
+            // the connection was lost mid-commit. Report an unknown outcome so the caller
+            // reconciles instead of retrying committed work as a definite failure.
+            if (isConnectionLossError(commitError)) {
+              throw new TransactionOutcomeUnknownError(undefined, { cause: commitError });
+            }
+            await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);
+            throw commitError;
+          }
           return result;
         } catch (error) {
           await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);

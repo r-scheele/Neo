@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { parentPort } from "node:worker_threads";
 import { Pool, types, type PoolClient } from "pg";
 
+import { isConnectionLossError } from "./postgres-errors";
+
 types.setTypeParser(20, (value) => Number(value));
 
 type Request = {
@@ -68,15 +70,16 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const client = held?.client ?? await activePool.connect();
     const transactionId = randomUUID();
     try { await client.query("BEGIN"); transactions.set(transactionId, { client, owned: !held }); return { transactionId }; }
-    catch (error) { if (!held) client.release(); throw error; }
+    catch (error) { if (!held) releaseClient(client, error); throw error; }
   }
   if (request.operation === "commit" || request.operation === "rollback") {
     const id = required(request.transactionId, "Transaction id");
     const transaction = transactions.get(id);
     if (!transaction) throw new Error("Postgres transaction is not active.");
-    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); }
-    finally { transactions.delete(id); if (transaction.owned) transaction.client.release(); }
-    return {};
+    let failure: unknown;
+    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); return {}; }
+    catch (error) { failure = error; throw error; }
+    finally { transactions.delete(id); if (transaction.owned) releaseClient(transaction.client, failure); }
   }
   if (request.operation === "lock") {
     const held = request.transactionId ? transactions.get(request.transactionId) : request.lockId ? locks.get(request.lockId) : undefined;
@@ -96,14 +99,16 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       locks.set(lockId, { client, key, owned: !held, transactional: Boolean(request.transactionId) });
       return { lockId };
     }
-    catch (error) { if (!held) client.release(); throw error; }
+    catch (error) { if (!held) releaseClient(client, error); throw error; }
   }
   if (request.operation === "unlock") {
     const lockId = required(request.lockId, "Lock id");
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
+    let failure: unknown;
     try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); }
-    finally { locks.delete(lockId); if (lock.owned) lock.client.release(); }
+    catch (error) { failure = error; throw error; }
+    finally { locks.delete(lockId); if (lock.owned) releaseClient(lock.client, failure); }
     return {};
   }
   if (request.operation === "close") {
@@ -134,6 +139,15 @@ function requiredPool(): Pool {
 function required(value: string | undefined, label: string): string {
   if (!value) throw new Error(`${label} is required.`);
   return value;
+}
+
+/** Release a pooled client, destroying it when its connection was lost so it is never reused. */
+function releaseClient(client: PoolClient, error?: unknown): void {
+  if (error !== undefined && isConnectionLossError(error)) {
+    client.release(error instanceof Error ? error : new Error(String(error)));
+    return;
+  }
+  client.release();
 }
 
 function assertIdentifier(value: string): void {
