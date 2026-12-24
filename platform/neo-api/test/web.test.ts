@@ -35,6 +35,7 @@ import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerific
 import { riskFlagsForMerchantContext } from "../src/shared/risk";
 import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../src/commerce/seller-auth";
+import { renderDataDeletionPage, renderPrivacyPolicyPage, renderTermsPage } from "../src/shared/legal-pages";
 import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone } from "../src/shared/privacy";
 import { createOrderReview, reviewForOrder } from "../src/commerce/reviews";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -57,10 +58,7 @@ import {
   renderOrderTrackingPage,
   renderProductDetailPage,
   renderReturnCaseStatusPage,
-  renderDataDeletionPage,
   renderDocumentationHomePage,
-  renderPrivacyPolicyPage,
-  renderTermsPage,
   renderSellerCataloguePage,
   renderSellerDashboardPage,
   renderSellerOrderDetailPage,
@@ -262,6 +260,8 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.equal(deletion?.status, 200);
     assert.match(String(deletion?.body), /Delete my Neo data/);
     assert.match(String(deletion?.body), /within 30 days/);
+    assert.match(String(privacy?.body), /href="\/privacy" aria-current="page"/);
+    assert.match(String(terms?.body), /href="\/docs">Docs<\/a>/);
     assert.equal(logo?.status, 200);
     assert.equal(logo?.contentType, "image/png");
     assert.ok(Buffer.isBuffer(logo?.body));
@@ -275,9 +275,13 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(page, /href="\/terms"/);
     assert.match(page, /href="\/data-deletion"/);
     assert.match(page, /Neo Commerce Labs Ltd/);
-    assert.match(page, /body:has\(\.legal\)/);
-    assert.match(page, /class="neo-web neo-app-shell"/);
-    assert.match(page, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-5"/);
+    assert.match(page, /<h1>[^<]+<\/h1>/);
+    assert.match(page, /<html lang="en-NG">/);
+    assert.match(page, /href="#main"[\s\S]*id="main"/);
+    // One look with the homepage: its two fonts, and none of the retired labels, blue, or panels.
+    assert.match(page, /\/assets\/fonts\/ojuju\/Ojuju\.woff2/);
+    assert.match(page, /\/assets\/fonts\/source-sans-3\/SourceSans3\.woff2/);
+    assert.doesNotMatch(page, /neo-web-system\.css|class="eyebrow"|126b8e|Geist Sans/);
   }
 
   assert.match(renderDocumentationHomePage({

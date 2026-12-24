@@ -78,14 +78,10 @@ body.neo-web {
   to { transform: translateX(-50%); }
 }
 
-.neo-web .hero-copy > *,
-.neo-docs .docs-hero > * { animation: neo-rise .7s cubic-bezier(.16,1,.3,1) both; }
-.neo-web .hero-copy > :nth-child(2),
-.neo-docs .docs-hero > :nth-child(2) { animation-delay: .1s; }
-.neo-web .hero-copy > :nth-child(3),
-.neo-docs .docs-hero > :nth-child(3) { animation-delay: .2s; }
-.neo-web .hero-copy > :nth-child(4),
-.neo-docs .docs-hero > :nth-child(4) { animation-delay: .3s; }
+.neo-web .hero-copy > * { animation: neo-rise .7s cubic-bezier(.16,1,.3,1) both; }
+.neo-web .hero-copy > :nth-child(2) { animation-delay: .1s; }
+.neo-web .hero-copy > :nth-child(3) { animation-delay: .2s; }
+.neo-web .hero-copy > :nth-child(4) { animation-delay: .3s; }
 .neo-web .hero-figure,
 .neo-web .product-visual { position: relative; animation: neo-proof-reveal 1s cubic-bezier(.16,1,.3,1) both; }
 .neo-web .hero-figure::after,
@@ -182,8 +178,6 @@ body.neo-web {
 .product-section.commerce .neo-web-lockup small { color: var(--neo-commerce); }
 .product-section.homes .neo-web-lockup small { color: var(--neo-homes); }
 
-.neo-docs .docs-brand.neo-web-lockup > span:last-child { display:inline-flex; gap:4px; align-items:baseline; }
-.neo-docs .docs-brand.neo-web-lockup small { display:inline; color:var(--neo-parent); font:inherit; text-transform:none; letter-spacing:-.02em; }
 
 .neo-grid-canvas .hero { gap:clamp(64px,7vw,104px); min-height:690px; padding:clamp(96px,11vw,148px) 0 92px; }
 .neo-grid-canvas .products-intro { padding:clamp(120px,14vw,184px) 0 76px; }
@@ -242,10 +236,6 @@ body.neo-app-shell {
 .neo-app-shell a:focus-visible,
 .neo-app-shell button:focus-visible { outline: 3px solid rgba(18,107,142,.28); outline-offset: 3px; }
 .neo-app-shell .site-footer { width: min(var(--neo-shell),100%); border-color: var(--neo-line); }
-body.neo-app-shell:has(.legal) { --paper: var(--neo-canvas); --panel: var(--neo-surface); background: var(--neo-canvas); }
-body.neo-app-shell:has(.legal) .site-brand { width: 100%; margin: 0; border: 0; border-bottom: 1px solid var(--neo-line); border-radius: 0; background: rgba(255,255,255,.94); }
-body.neo-app-shell:has(.legal) .legal { width:min(960px,calc(100% - 32px)); margin:32px auto 0; border:1px solid var(--neo-line); border-radius:var(--neo-radius-lg); padding:64px clamp(28px,8vw,90px); background:var(--neo-surface); box-shadow:var(--neo-shadow-md); }
-body.neo-app-shell:has(.legal) .legal h1 { font-size:clamp(3.4rem,7vw,5.5rem); font-weight:520; letter-spacing:-.055em; line-height:.98; }
 
 body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-light:var(--neo-surface); --paper-deep:var(--neo-surface-soft); --ink:var(--neo-ink); --muted:var(--neo-muted); --line:var(--neo-line); background:var(--neo-canvas); }
 .neo-lab .site-frame { width:100%; min-height:100vh; margin:0; border:0; border-radius:0; background:var(--neo-surface); box-shadow:none; }
@@ -398,8 +388,6 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 
 @supports (animation-timeline: view()) {
   .neo-web .product-section,
-  .neo-docs .feature-card,
-  .neo-docs .docs-article > section,
   .neo-app-shell .product-card,
   .neo-app-shell .seller-panel {
     animation: neo-rise .8s cubic-bezier(.16,1,.3,1) both;
@@ -440,12 +428,9 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 
 @media (max-width: 640px) {
   :root { --neo-gutter: 18px; }
-  .neo-docs .header-actions > a { display:none !important; }
   .neo-grid-canvas { background-image: none; }
   .neo-app-shell main { padding: 28px 18px; }
   .neo-app-shell .site-brand { min-height: 64px; padding: 13px 18px; }
-  body.neo-app-shell:has(.legal) .site-brand { padding:13px 18px; }
-  body.neo-app-shell:has(.legal) .legal { width:100%; margin:0; border:0; border-radius:0; padding:42px 20px; box-shadow:none; }
   .neo-lab .site-frame { width:100%; margin:0; border-radius:0; }
   .neo-lab .workspace { background-image:none; }
 }
@@ -458,7 +443,6 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
     transition-duration: .01ms !important;
   }
   .neo-web .hero-copy > *,
-  .neo-docs .docs-hero > *,
   .neo-web .hero-figure,
   .neo-web .product-visual,
   .neo-web .hero-branch,
