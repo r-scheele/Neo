@@ -1,4 +1,5 @@
 import { createAppServer } from "../../src/entry/dev-server";
+import type { ManagedPausePoint } from "../../src/neo-core/provider-lifecycle-reminder";
 import { openDatabase } from "../../src/shared/db";
 import { readEnv } from "../../src/shared/env";
 
@@ -17,13 +18,40 @@ const env = readEnv({
   NEO_PROVIDER_LIFECYCLE_FIXTURE_ENABLED: "true",
 });
 
-const clock = () => process.env.NEO_FIXTURE_CLOCK_ISO!;
+// The parent owns the clock and the pause points over IPC; neither exists on the web route.
+let now = process.env.NEO_FIXTURE_CLOCK_ISO!;
+const clock = () => now;
+const armed = new Set<ManagedPausePoint>();
+let release: (() => void) | undefined;
+const passFinished: (() => void)[] = [];
+process.on("message", (message: { type: "clock"; iso: string } | { type: "arm"; point: ManagedPausePoint } | { type: "release" }) => {
+  if (message.type === "clock") now = message.iso;
+  if (message.type === "arm") armed.add(message.point);
+  let settled = Promise.resolve();
+  if (message.type === "release") {
+    // A released worker acknowledges once its held pass has finished, so the parent can assert what it did.
+    if (env.PROCESS_ROLE === "worker") settled = new Promise((done) => passFinished.push(done));
+    release?.();
+  }
+  void settled.then(() => process.send?.({ type: "ack" }));
+});
+const pause = async (point: ManagedPausePoint) => {
+  if (!armed.delete(point)) return;
+  const released = new Promise<void>((done) => { release = done; });
+  process.send?.({ type: "paused", point });
+  await released;
+};
 const db = openDatabase(env.DATABASE_URL, { schema: process.env.NEO_TEST_POSTGRES_SCHEMA, dropSchemaOnClose: false });
 const server = createAppServer({
   db,
   env,
-  providerLifecycleFixture: { isolatedDatabase: db, enabled: true },
+  providerLifecycleFixture: {
+    isolatedDatabase: db, enabled: true,
+    ...(process.env.NEO_FIXTURE_RECEIPT_KEY ? { receiptPrivateKeyPem: process.env.NEO_FIXTURE_RECEIPT_KEY } : {}),
+  },
   fixtureClock: clock,
+  fixturePause: pause,
+  onWorkerStateChange: (running) => { if (!running) passFinished.splice(0).forEach((done) => done()); },
 });
 server.once("close", () => void db.close());
 

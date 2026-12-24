@@ -76,7 +76,7 @@ import { webResponseForRequest } from "./web";
 import { neoProviderLifecycleFixtureReceiptResponse } from "./neo-provider-lifecycle-fixture";
 import { fixtureProviderRegistryRules, providerLifecycleFixtureFor, type ProviderLifecycleFixture } from "../neo-core/provider-registry-rules";
 import { drainManagedProviderCommands, managedOutboxClaimFilter } from "../neo-core/provider-registry";
-import { createManagedReminderRuntime } from "../neo-core/provider-lifecycle-reminder";
+import { createManagedReminderRuntime, type ManagedPausePoint } from "../neo-core/provider-lifecycle-reminder";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
@@ -147,7 +147,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; fixtureClock?: () => string; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; providerLifecycleFixture?: ProviderLifecycleFixture }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; fixtureClock?: () => string; fixturePause?: (point: ManagedPausePoint) => Promise<void>; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; providerLifecycleFixture?: ProviderLifecycleFixture }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -173,6 +173,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     environment: env.APP_ENV,
     fixture: lifecycleFixture,
     ...(input.fixtureClock ? { clock: input.fixtureClock } : {}),
+    ...(input.fixturePause ? { pause: input.fixturePause } : {}),
   }) : undefined;
   // The selection listener is owned by the server; a start failure leaves the bounded poll in place.
   const selectionListener = managedReminderRuntime?.start().catch(() => undefined);

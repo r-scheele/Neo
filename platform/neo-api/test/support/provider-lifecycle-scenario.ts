@@ -257,7 +257,7 @@ export async function createScenario(label: string) {
   }
 
   return {
-    signer, lostAcknowledgement, receiptFor, serve, settleLeftovers,
+    signer, receiptPrivateKeyPem, lostAcknowledgement, receiptFor, serve, settleLeftovers,
     db, schema, admin, operator, clock, at, fixture, registry, lifecycle, evidence, checks, manifest, publishRevision,
     revisionId, get targetId() { return targetId; }, workspaceId, workspace, deletableWorkspace, runtime, scope, reminder, review, confirm, queue,
     workOnce, attempts, setStop, transition,

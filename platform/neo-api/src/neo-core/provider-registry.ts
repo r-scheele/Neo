@@ -800,6 +800,8 @@ export type ManagedFixtureReadResult =
 export async function executeManagedFixtureRead(input: {
   db: AppDatabase; environment: AppEnv; fixture?: ProviderLifecycleFixture;
   clock?: () => string; launchBudgetMs?: number;
+  /** Acceptance pause between eligible selection and the final guard. Unset outside tests. */
+  beforeGuard?: () => Promise<void>;
   workspaceId: string; actorUserId: string; targetId: string; calendarId: string;
   authorizeGrant: (db: AppDatabase, scope: ProviderSelectionScope) => Promise<boolean>;
   lockAuthority: (transaction: AppDatabase) => Promise<boolean>;
@@ -827,6 +829,7 @@ export async function executeManagedFixtureRead(input: {
   const authority: ManagedStartAuthority = {
     targetId: selected.targetId, revisionId: selected.revisionId, operation: "calendar_read", fence: selected.fence,
   };
+  await input.beforeGuard?.();
   const guard = await runManagedStartGuard(input.db, input.environment, {
     processEnabled, authority, now, deadline, clock, lockAuthority: input.lockAuthority,
     start: (transaction, attempt) => input.startAttempt(transaction, attempt, authority),

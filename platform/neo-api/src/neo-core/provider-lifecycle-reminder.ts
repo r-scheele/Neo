@@ -244,6 +244,7 @@ export function createManagedReminderRuntime(db: AppDatabase, deps: ManagedRemin
     readCalendar(scope) {
       return executeManagedFixtureRead({
         db, environment: deps.environment, fixture: deps.fixture, clock,
+        beforeGuard: async () => await deps.pause?.("before_read_guard"),
         workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, targetId: scope.targetId, calendarId: scope.calendarId,
         authorizeGrant, lockAuthority: async (transaction) => await fixtureExecutionGeneration(transaction, {
           environment: deps.environment, workspaceId: scope.workspaceId, actorUserId: scope.actorUserId, lock: true,
