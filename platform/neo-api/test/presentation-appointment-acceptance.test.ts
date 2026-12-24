@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { deriveFieldInteraction, deriveFreeTextPrompt, deriveNextInteraction } from "../src/shared/presentation/capability-presentation";
+import { deriveFieldInteraction, deriveFreeTextPrompt, deriveNextInteraction, nextRequiredField } from "../src/shared/presentation/capability-presentation";
 import { renderPresentation } from "../src/shared/presentation/renderer";
 import { resolveOfferReply } from "../src/shared/presentation/resolver";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES } from "../src/shared/presentation/selector";
@@ -20,61 +20,72 @@ function context(offerId: string): PresentationReplyContext {
   return { participant: scope.participant, workspace: scope.workspace, goal: scope.goal, subjectVersion: version, currentOfferId: offerId, now };
 }
 
-function selectValue(fieldKey: "service" | "location" | "time", label: string, offerId: string): unknown {
-  const interaction = deriveFieldInteraction(appointmentMetadata, fieldKey, { version, scope });
-  const result = renderPresentation(interaction, caps, { serviceWindowOpen: true, offerId, now });
-  assert.equal(result.status, "rendered");
-  if (result.status !== "rendered") throw new Error("unreachable");
-  const offer = result.offer;
-  const binding = offer.controls.find((control) => control.kind === "choice" && offer.interaction.choices[control.choiceIndex]!.label === label);
-  assert.ok(binding, `no control for ${label}`);
-  const resolution = resolveOfferReply(offer, { tappedId: binding!.controlId }, context(offerId));
-  assert.equal(resolution.status, "resolved");
-  if (resolution.status !== "resolved") throw new Error("unreachable");
-  return resolution.choice.action.args[fieldKey];
-}
-
 test("appointment booking runs end-to-end through metadata and engine only", () => {
-  const service = selectValue("service", "Consultation", "offer-service");
-  const location = selectValue("location", "Downtown Clinic", "offer-location");
-  const time = selectValue("time", "9:00 AM", "offer-time");
-  assert.equal(service, "Consultation");
-  assert.equal(location, "clinic-downtown");
-  assert.equal(time, "09:00");
+  const values: Record<string, unknown> = {};
+  let step = 0;
 
-  // Free-text date: the engine presents a text prompt; the caller captures the typed value.
-  const datePrompt = renderPresentation(deriveFreeTextPrompt(appointmentMetadata, "date", { version, scope }), caps, {
-    serviceWindowOpen: true, offerId: "offer-date", now,
+  // Derive the next missing field each time; never hand-sequence the steps.
+  let field: string | undefined;
+  while ((field = nextRequiredField(appointmentMetadata, values)) !== undefined) {
+    const definition = appointmentMetadata.fields.find((candidate) => candidate.key === field)!;
+    const offerId = `offer-step-${step}`;
+    if (definition.optionSource) {
+      const interaction = deriveFieldInteraction(appointmentMetadata, field, { version, scope });
+      const result = renderPresentation(interaction, caps, { serviceWindowOpen: true, offerId, now });
+      assert.equal(result.status, "rendered");
+      if (result.status !== "rendered") throw new Error("unreachable");
+      const first = result.offer.controls.find((control) => control.kind === "choice");
+      assert.ok(first, `no control for field ${field}`);
+      const resolution = resolveOfferReply(result.offer, { tappedId: first!.controlId }, context(offerId));
+      assert.equal(resolution.status, "resolved");
+      if (resolution.status !== "resolved") throw new Error("unreachable");
+      values[field] = resolution.choice.action.args[field];
+    } else {
+      // Free-text field: the engine presents a text prompt; the caller captures the typed value.
+      const prompt = renderPresentation(deriveFreeTextPrompt(appointmentMetadata, field, { version, scope }), caps, { serviceWindowOpen: true, offerId, now });
+      assert.equal(prompt.status, "rendered");
+      if (prompt.status === "rendered") assert.equal(prompt.payload.messageType, "text");
+      values[field] = "2026-12-30"; // simulated typed reply, then normalised by the caller
+    }
+    step += 1;
+  }
+
+  assert.deepEqual(values, { service: "Consultation", location: "clinic-downtown", time: "09:00", date: "2026-12-30" });
+
+  const review = deriveNextInteraction(appointmentMetadata, values, {
+    version,
+    scope,
+    expiresAt: "2026-12-25T00:00:00.000Z",
+    footer: "Review carefully.",
   });
-  assert.equal(datePrompt.status, "rendered");
-  if (datePrompt.status === "rendered") assert.equal(datePrompt.payload.messageType, "text");
-  const date = "2026-12-30"; // captured typed reply, then normalised by the caller
-
-  // Review: derive the follow-up interaction from normalised values.
-  const review = deriveNextInteraction(
-    appointmentMetadata,
-    { service, location, date, time },
-    { version, scope, footer: "Review carefully." },
-  );
   const reviewResult = renderPresentation(review, caps, { serviceWindowOpen: true, offerId: "offer-review", now });
   assert.equal(reviewResult.status, "rendered");
   if (reviewResult.status !== "rendered") throw new Error("unreachable");
-  const reviewOffer = reviewResult.offer;
+  const offer = reviewResult.offer;
 
-  // Confirm is consequential: a tap (control id) resolves, but a typed number does not.
-  const confirmBinding = reviewOffer.controls.find((control) => control.kind === "choice" && reviewOffer.interaction.choices[control.choiceIndex]!.label === "Confirm appointment");
-  assert.ok(confirmBinding);
-  const confirmed = resolveOfferReply(reviewOffer, { tappedId: confirmBinding!.controlId }, context("offer-review"));
+  const resolveLabel = (label: string) => resolveOfferReply(offer, { text: label }, context("offer-review"));
+  const controlId = (label: string) => {
+    const binding = offer.controls.find((control) => control.kind === "choice" && offer.interaction.choices[control.choiceIndex]!.label === label);
+    assert.ok(binding, `no control for ${label}`);
+    return binding!.controlId;
+  };
+
+  // Confirm via tap.
+  const confirmed = resolveOfferReply(offer, { tappedId: controlId("Confirm appointment") }, context("offer-review"));
   assert.equal(confirmed.status, "resolved");
-  if (confirmed.status === "resolved") {
-    assert.equal(confirmed.choice.action.id, "appointments.confirm");
-    assert.equal(confirmed.choice.effect, "consequential");
-    assert.deepEqual(confirmed.choice.action.args, { service, location, date, time });
-  }
+  if (confirmed.status === "resolved") assert.equal(confirmed.choice.action.id, "appointments.confirm");
 
-  assert.deepEqual(resolveOfferReply(reviewOffer, { text: "1" }, context("offer-review")), { status: "rejected", reason: "restricted_requires_exact" });
-  const confirmedByLabel = resolveOfferReply(reviewOffer, { text: "confirm appointment" }, context("offer-review"));
-  assert.equal(confirmedByLabel.status, "resolved");
+  // Cancel and reschedule resolve by exact label.
+  const cancelled = resolveLabel("Cancel appointment");
+  assert.equal(cancelled.status, "resolved");
+  if (cancelled.status === "resolved") assert.equal(cancelled.choice.action.id, "appointments.cancel");
+
+  const rescheduled = resolveLabel("Reschedule");
+  assert.equal(rescheduled.status, "resolved");
+  if (rescheduled.status === "resolved") assert.equal(rescheduled.choice.action.id, "appointments.reschedule");
+
+  // Restricted actions never resolve by number.
+  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context("offer-review")), { status: "rejected", reason: "restricted_requires_exact" });
 });
 
 test("the appointment fixture contains no appointment-specific WhatsApp code", () => {

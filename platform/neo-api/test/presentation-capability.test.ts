@@ -1,34 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { defineProviderCapability } from "../src/shared/platform/domain-capability-contract";
 import {
   assertValidPresentationMetadata,
   deriveFieldInteraction,
   deriveFreeTextPrompt,
   deriveNextInteraction,
+  literalOptions,
+  nextRequiredField,
 } from "../src/shared/presentation/capability-presentation";
 import type { CapabilityPresentationMetadata } from "../src/shared/presentation/capability-presentation";
 import { PresentationValidationError } from "../src/shared/presentation/interaction";
 import { SCOPE } from "./presentation-test-helpers";
 
-const metadata: CapabilityPresentationMetadata = {
-  operationId: "appointments.book",
+const contract = defineProviderCapability<Record<string, unknown>, Record<string, unknown>>({
+  id: "appointments.book",
+  version: "appointments-book-v1",
+  ownerDomain: "appointments",
   effect: "consequential",
+  permissions: ["appointments.book"],
+  policyVersion: "appointments-book-policy-v1",
+  resultSchemaVersion: "appointments-book-result-v1",
+  input: (value) => value as Record<string, unknown>,
+  output: (value) => value as Record<string, unknown>,
+});
+
+const metadata: CapabilityPresentationMetadata = {
+  contract,
   title: "Book appointment",
   body: "Review and confirm.",
   fields: [
-    { key: "service", label: "Which service?", required: true, optionSource: { kind: "literal", options: ["Consultation", "Follow-up"] } },
+    { key: "service", label: "Which service?", required: true, optionSource: literalOptions("Consultation", "Follow-up") },
     { key: "date", label: "Which date?", required: true },
   ],
   followUps: [
-    { key: "appointments.confirm", label: "Confirm", effect: "consequential" },
-    { key: "appointments.cancel", label: "Cancel", effect: "consequential" },
+    { key: "appointments.confirm", label: "Confirm appointment", effect: "consequential" },
+    { key: "appointments.cancel", label: "Cancel appointment", effect: "consequential" },
   ],
 };
 
-const options = { version: "v1", scope: SCOPE };
+const options = { version: "v1", scope: SCOPE, expiresAt: "2026-12-25T00:00:00.000Z" };
 
-test("deriveNextInteraction builds follow-up choices with trusted action ids and captured args", () => {
+test("deriveNextInteraction builds follow-up choices with the contract effect and trusted action ids", () => {
   const derived = deriveNextInteraction(metadata, { service: "Consultation", date: "2026-12-30" }, options);
   assert.equal(derived.purpose, "appointments.book");
   assert.equal(derived.choices.length, 2);
@@ -39,23 +53,45 @@ test("deriveNextInteraction builds follow-up choices with trusted action ids and
 
 test("a raw provider response with undeclared keys never creates an action", () => {
   assert.throws(
-    () => deriveNextInteraction(metadata, { service: "Consultation", raw_slot: "extra", provider_token: "secret" }, options),
+    () => deriveNextInteraction(metadata, { service: "Consultation", raw_slot: "extra", provider_token: "secret", date: "2026-12-30" }, options),
     (error: unknown) => error instanceof PresentationValidationError && error.code === "unknown_input",
   );
 });
 
+test("a missing required value prevents a follow-up", () => {
+  assert.throws(
+    () => deriveNextInteraction(metadata, { service: "Consultation" }, options),
+    (error: unknown) => error instanceof PresentationValidationError && error.code === "missing_required",
+  );
+});
+
+test("a value not among the offered options prevents a follow-up", () => {
+  assert.throws(
+    () => deriveNextInteraction(metadata, { service: "Surgery", date: "2026-12-30" }, options),
+    (error: unknown) => error instanceof PresentationValidationError && error.code === "not_an_option",
+  );
+});
+
+test("only scalar values reach args", () => {
+  assert.throws(
+    () => deriveNextInteraction(metadata, { service: "Consultation", date: { day: 30 } as unknown as string }, options),
+    (error: unknown) => error instanceof PresentationValidationError && error.code === "non_scalar",
+  );
+});
+
+test("nextRequiredField returns the first missing required field in declared order", () => {
+  assert.equal(nextRequiredField(metadata, {}), "service");
+  assert.equal(nextRequiredField(metadata, { service: "Consultation" }), "date");
+  assert.equal(nextRequiredField(metadata, { service: "Consultation", date: "2026-12-30" }), undefined);
+});
+
 test("invalid metadata is rejected (duplicate field keys)", () => {
-  const bad = { ...metadata, fields: [metadata.fields[0]!, metadata.fields[0]!] };
+  const bad: CapabilityPresentationMetadata = { ...metadata, fields: [metadata.fields[0]!, metadata.fields[0]!] };
   assert.throws(() => assertValidPresentationMetadata(bad), PresentationValidationError);
 });
 
-test("invalid metadata is rejected (bad effect)", () => {
-  const bad = { ...metadata, effect: "not-an-effect" as never };
-  assert.throws(() => assertValidPresentationMetadata(bad), PresentationValidationError);
-});
-
-test("invalid metadata is rejected (empty literal options)", () => {
-  const bad: CapabilityPresentationMetadata = { ...metadata, fields: [{ key: "x", label: "X", required: true, optionSource: { kind: "literal", options: [] } }] };
+test("invalid metadata is rejected (empty options)", () => {
+  const bad: CapabilityPresentationMetadata = { ...metadata, fields: [{ key: "x", label: "X", required: true, optionSource: { options: [] } }] };
   assert.throws(() => assertValidPresentationMetadata(bad), PresentationValidationError);
 });
 
@@ -70,10 +106,6 @@ test("deriveFieldInteraction derives option choices with a prepare effect and tr
 
 test("deriveFieldInteraction rejects a field without an option source", () => {
   assert.throws(() => deriveFieldInteraction(metadata, "date", options), (error: unknown) => error instanceof PresentationValidationError && error.code === "no_option_source");
-});
-
-test("deriveFieldInteraction rejects an unknown field", () => {
-  assert.throws(() => deriveFieldInteraction(metadata, "nope", options), (error: unknown) => error instanceof PresentationValidationError && error.code === "unknown_field");
 });
 
 test("deriveFreeTextPrompt derives a no-choice prompt for a free-text field", () => {

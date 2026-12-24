@@ -1,3 +1,4 @@
+import { isCapabilityAction } from "../platform/domain-capability-contract";
 import type { CapabilityEffect } from "../platform/domain-capability-contract";
 
 /**
@@ -49,7 +50,7 @@ export type Interaction = Readonly<{
   trustedLink?: InteractionTrustedLink;
   publishedFlowReference?: PublishedFlowReference;
   scope: InteractionScope;
-  /** Optional ISO instant after which the offer is rejected as expired. */
+  /** Required whenever any choice is a capability action (restricted); optional otherwise. */
   expiresAt?: string;
 }>;
 
@@ -60,6 +61,12 @@ const CAPABILITY_EFFECTS: readonly CapabilityEffect[] = [
   "consequential",
   "financial",
 ];
+
+/** Labels that always route to pagination; a choice may never use one. */
+export const RESERVED_PAGINATION_LABELS: readonly string[] = ["see more", "more", "next"];
+
+/** Generic confirmations that a restricted action must never expose as its bare label. */
+export const GENERIC_ACTION_LABELS: readonly string[] = ["yes", "no", "ok", "sure", "confirm", "cancel"];
 
 export class PresentationValidationError extends Error {
   constructor(readonly code: string, message?: string) {
@@ -72,15 +79,8 @@ export function isCapabilityEffect(value: unknown): value is CapabilityEffect {
   return typeof value === "string" && (CAPABILITY_EFFECTS as readonly string[]).includes(value);
 }
 
-/** Resolution restriction: these choices resolve only by their own control id or an exact label. */
-export function isRestrictedResolutionEffect(effect: CapabilityEffect): boolean {
-  return effect === "consequential" || effect === "financial";
-}
-
-/** Presentation protection: never truncate these labels; fall back to numbered text instead. */
-export function isProtectedPresentationEffect(effect: CapabilityEffect): boolean {
-  return effect !== "read" && effect !== "prepare";
-}
+/** Restricted resolution set == every capability action (external_communication, consequential, financial). */
+export const isRestrictedResolutionEffect = isCapabilityAction;
 
 /** NFC + trim + lowercase + collapse whitespace. Used for label and reply matching. */
 export function normalizeLabel(value: string): string {
@@ -117,6 +117,26 @@ function validInstant(value: string | undefined): string | undefined {
   return value;
 }
 
+function noNewlines(value: string, label: string): void {
+  if (/[\r\n]/.test(value)) {
+    throw new PresentationValidationError("invalid_interaction", `${label} must not contain newlines.`);
+  }
+}
+
+function httpsUrl(value: string, label: string): string {
+  nonEmpty(value, label);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new PresentationValidationError("invalid_interaction", `${label} must be an absolute https URL.`);
+  }
+  if (url.protocol !== "https:") {
+    throw new PresentationValidationError("invalid_interaction", `${label} must be an https URL.`);
+  }
+  return value;
+}
+
 /** Throws `PresentationValidationError` when an interaction is structurally invalid. */
 export function assertValidInteraction(interaction: Interaction): void {
   nonEmpty(interaction.version, "interaction.version");
@@ -126,19 +146,44 @@ export function assertValidInteraction(interaction: Interaction): void {
   nonEmpty(interaction.scope.workspace, "interaction.scope.workspace");
   nonEmpty(interaction.scope.goal, "interaction.scope.goal");
   validInstant(interaction.expiresAt);
+  if (interaction.headerText !== undefined && interaction.headerText !== "") {
+    noNewlines(interaction.headerText, "interaction.headerText");
+  }
   if (!Array.isArray(interaction.choices)) {
     throw new PresentationValidationError("invalid_interaction", "interaction.choices must be an array.");
   }
+
+  const labels = new Set<string>();
+  let hasRestrictedChoice = false;
   for (const choice of interaction.choices) {
-    nonEmpty(choice.label, "choice.label");
+    const label = nonEmpty(choice.label, "choice.label");
+    noNewlines(label, "choice.label");
     nonEmpty(choice.action.id, "choice.action.id");
     jsonSafe(choice.action.args, "choice.action.args");
     if (!isCapabilityEffect(choice.effect)) {
       throw new PresentationValidationError("invalid_interaction", `choice.effect is not a CapabilityEffect: ${String(choice.effect)}`);
     }
+    if (isCapabilityAction(choice.effect)) hasRestrictedChoice = true;
+
+    const normalized = normalizeLabel(label);
+    if (labels.has(normalized)) {
+      throw new PresentationValidationError("invalid_interaction", `Duplicate choice label: ${label}`);
+    }
+    labels.add(normalized);
+    if (RESERVED_PAGINATION_LABELS.includes(normalized)) {
+      throw new PresentationValidationError("invalid_interaction", `Choice label is reserved for pagination: ${label}`);
+    }
+    if (isCapabilityAction(choice.effect) && GENERIC_ACTION_LABELS.includes(normalized)) {
+      throw new PresentationValidationError("invalid_interaction", `A restricted choice must use a specific label, not "${label}".`);
+    }
   }
+
+  if (hasRestrictedChoice && interaction.expiresAt === undefined) {
+    throw new PresentationValidationError("invalid_interaction", "An interaction with restricted choices requires an expiry.");
+  }
+
   if (interaction.trustedLink !== undefined) {
-    nonEmpty(interaction.trustedLink.url, "interaction.trustedLink.url");
+    httpsUrl(interaction.trustedLink.url, "interaction.trustedLink.url");
     nonEmpty(interaction.trustedLink.buttonText, "interaction.trustedLink.buttonText");
   }
   if (interaction.publishedFlowReference !== undefined) {

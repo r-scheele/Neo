@@ -1,4 +1,5 @@
-import { isRestrictedResolutionEffect, normalizeLabel, normalizeReplyText } from "./interaction";
+import { isCapabilityAction } from "../platform/domain-capability-contract";
+import { normalizeLabel, normalizeReplyText, RESERVED_PAGINATION_LABELS } from "./interaction";
 import type { InteractionChoice } from "./interaction";
 import type { PresentationOffer } from "./renderer";
 
@@ -37,7 +38,7 @@ export type RejectionReason =
   | "restricted_requires_exact";
 
 export type PresentationResolution =
-  | { status: "resolved"; choice: ResolvedChoice; by: "control_id" | "number" | "ordinal" | "label" }
+  | { status: "resolved"; choice: ResolvedChoice; by: "control_id" | "number" | "ordinal" | "label"; clearOffer: boolean }
   | { status: "paginate"; nextOffset: number }
   | { status: "rejected"; reason: RejectionReason };
 
@@ -54,7 +55,7 @@ const ORDINALS: Readonly<Record<string, number>> = {
   tenth: 9, "10th": 9,
 };
 
-/** Maps a normalised reply to a 0-based position, or undefined when it is not a position. */
+/** Maps a normalised reply to a 0-based position within `total`, or undefined when it is not a position. */
 function positionIndex(normalized: string, total: number): { index: number; kind: "number" | "ordinal" } | undefined {
   let s = normalized.replace(/^the\s+/, "");
 
@@ -76,30 +77,41 @@ function positionIndex(normalized: string, total: number): { index: number; kind
   return undefined;
 }
 
-type ResolvedBy = "control_id" | "number" | "ordinal" | "label";
+/** The choice indices actually shown to the customer this round (controls, else the full list). */
+function visibleChoiceIndices(offer: PresentationOffer): number[] {
+  const fromControls = offer.controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
+  return fromControls.length > 0 ? fromControls : offer.interaction.choices.map((_, index) => index);
+}
 
-function resolvedChoice(offer: PresentationOffer, choiceIndex: number, by: ResolvedBy): PresentationResolution {
+function resolvedChoice(offer: PresentationOffer, choiceIndex: number, by: "control_id" | "number" | "ordinal" | "label"): PresentationResolution {
   const choice = offer.interaction.choices[choiceIndex]!;
   return {
     status: "resolved",
     choice: { choiceIndex, action: choice.action, effect: choice.effect, label: choice.label },
     by,
+    clearOffer: isCapabilityAction(choice.effect),
   };
 }
 
 /**
  * Resolves a participant reply to a trusted choice. Pure and stateless: it never executes
- * or authorises the action — the caller still routes consequential/financial choices through
- * the existing confirmation service.
+ * or authorises the action — the caller still routes restricted choices through the existing
+ * confirmation service (which also owns replay protection for effects). When a restricted
+ * choice resolves, `clearOffer` is true so the caller can retire the offer.
  */
 export function resolveOfferReply(
   offer: PresentationOffer,
   input: PresentationReplyInput,
   context: PresentationReplyContext,
 ): PresentationResolution {
-  if (offer.expiresAt !== undefined && Date.parse(context.now) >= Date.parse(offer.expiresAt)) {
-    return { status: "rejected", reason: "expired" };
+  // Expiry fails closed: a missing/unparsable now, or an unparsable expiry, is expired.
+  const nowMs = Date.parse(context.now);
+  if (!Number.isFinite(nowMs)) return { status: "rejected", reason: "expired" };
+  if (offer.expiresAt !== undefined) {
+    const expiresMs = Date.parse(offer.expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs >= expiresMs) return { status: "rejected", reason: "expired" };
   }
+
   if (context.participant !== offer.scope.participant) return { status: "rejected", reason: "foreign_participant" };
   if (context.workspace !== offer.scope.workspace) return { status: "rejected", reason: "foreign_workspace" };
   if (context.goal !== offer.scope.goal) return { status: "rejected", reason: "foreign_goal" };
@@ -116,22 +128,29 @@ export function resolveOfferReply(
   const text = normalizeReplyText(input.text ?? "");
   if (text === "") return { status: "rejected", reason: "unrecognized" };
 
-  // Typed number / ordinal (never allowed for restricted consequential/financial choices).
-  const position = positionIndex(text, offer.interaction.choices.length);
-  if (position !== undefined) {
-    const choice = offer.interaction.choices[position.index]!;
-    if (isRestrictedResolutionEffect(choice.effect)) {
-      return { status: "rejected", reason: "restricted_requires_exact" };
-    }
-    return resolvedChoice(offer, position.index, position.kind);
+  // Reserved pagination aliases route to the next page when one exists.
+  if (RESERVED_PAGINATION_LABELS.includes(text)) {
+    const seeMore = offer.controls.find((control) => control.kind === "see_more");
+    return seeMore ? { status: "paginate", nextOffset: seeMore.nextOffset } : { status: "rejected", reason: "unrecognized" };
   }
 
-  // Exact, unambiguous label. Partial text and fuzzy matches are never guessed.
-  const matches: number[] = [];
-  offer.interaction.choices.forEach((choice, index) => {
-    if (normalizeLabel(choice.label) === text) matches.push(index);
-  });
-  if (matches.length === 1) return resolvedChoice(offer, matches[0]!, "label");
-  if (matches.length > 1) return { status: "rejected", reason: "ambiguous" };
+  const visible = visibleChoiceIndices(offer);
+
+  // Exact label matches first (typing "2" means the label "2", not position 2).
+  const labelMatches = visible.filter((choiceIndex) => normalizeLabel(offer.interaction.choices[choiceIndex]!.label) === text);
+  if (labelMatches.length === 1) return resolvedChoice(offer, labelMatches[0]!, "label");
+  if (labelMatches.length > 1) return { status: "rejected", reason: "ambiguous" };
+
+  // Positions resolve only against the visible page, numbered as the customer sees them.
+  const position = positionIndex(text, visible.length);
+  if (position !== undefined) {
+    const choiceIndex = visible[position.index]!;
+    const choice = offer.interaction.choices[choiceIndex]!;
+    if (isCapabilityAction(choice.effect)) {
+      return { status: "rejected", reason: "restricted_requires_exact" };
+    }
+    return resolvedChoice(offer, choiceIndex, position.kind);
+  }
+
   return { status: "rejected", reason: "unrecognized" };
 }

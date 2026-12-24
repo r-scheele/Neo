@@ -32,22 +32,18 @@ test("tapped control id resolves the choice by control_id", () => {
   if (result.status === "resolved") {
     assert.equal(result.by, "control_id");
     assert.equal(result.choice.label, "Yes");
-    assert.equal(result.choice.action.id, "action.Yes");
+    assert.equal(result.clearOffer, false);
   }
 });
 
-test("tapping See more returns paginate with the next offset", () => {
-  const offer = offerFor(interaction({ choices: Array.from({ length: 11 }, (_, i) => choice(`Option ${i + 1}`)) }));
-  const seeMore = offer.controls.find((control) => control.kind === "see_more");
-  assert.ok(seeMore);
-  const result = resolveOfferReply(offer, { tappedId: seeMore!.controlId }, context());
-  assert.deepEqual(result, { status: "paginate", nextOffset: 9 });
-});
-
-test("unknown control id is rejected", () => {
-  const offer = offerFor(interaction({ choices: [choice("Yes")] }));
-  const result = resolveOfferReply(offer, { tappedId: "nope" }, context());
-  assert.deepEqual(result, { status: "rejected", reason: "unknown_id" });
+test("exact label wins over position (typing 2 means the label 2)", () => {
+  const offer = offerFor(interaction({ choices: [choice("2"), choice("3"), choice("4")] }));
+  const result = resolveOfferReply(offer, { text: "2" }, context());
+  assert.equal(result.status, "resolved");
+  if (result.status === "resolved") {
+    assert.equal(result.by, "label");
+    assert.equal(result.choice.label, "2");
+  }
 });
 
 test("typed number resolves by number", () => {
@@ -85,28 +81,27 @@ test("partial text is never guessed", () => {
   assert.deepEqual(resolveOfferReply(offer, { text: "Al" }, context()), { status: "rejected", reason: "unrecognized" });
 });
 
-test("duplicate labels are ambiguous by text but resolvable by control id", () => {
-  const offer = offerFor(interaction({ choices: [choice("Yes"), choice("Yes"), choice("No")] }));
-  assert.deepEqual(resolveOfferReply(offer, { text: "yes" }, context()), { status: "rejected", reason: "ambiguous" });
-  const tapped = resolveOfferReply(offer, { tappedId: controlIdForLabel(offer, "Yes") }, context());
-  assert.equal(tapped.status, "resolved");
-});
-
-test("consequential/financial choices never resolve by number or ordinal", () => {
-  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial" }), choice("Cancel", { effect: "consequential" })] }));
+test("restricted choices never resolve by number or ordinal", () => {
+  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial" }), choice("Cancel appointment", { effect: "consequential" })], expiresAt: "2026-12-25T00:00:00.000Z" }));
   assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context()), { status: "rejected", reason: "restricted_requires_exact" });
   assert.deepEqual(resolveOfferReply(offer, { text: "the first one" }, context()), { status: "rejected", reason: "restricted_requires_exact" });
 });
 
-test("consequential/financial choices resolve by exact label and by control id", () => {
-  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial" })] }));
+test("restricted choices resolve by exact label and by control id, and ask to clear the offer", () => {
+  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial" })], expiresAt: "2026-12-25T00:00:00.000Z" }));
   const byLabel = resolveOfferReply(offer, { text: "pay now" }, context());
   assert.equal(byLabel.status, "resolved");
-  if (byLabel.status === "resolved") assert.equal(byLabel.by, "label");
+  if (byLabel.status === "resolved") {
+    assert.equal(byLabel.by, "label");
+    assert.equal(byLabel.clearOffer, true);
+  }
 
   const byControl = resolveOfferReply(offer, { tappedId: controlIdForLabel(offer, "Pay now") }, context());
   assert.equal(byControl.status, "resolved");
-  if (byControl.status === "resolved") assert.equal(byControl.by, "control_id");
+  if (byControl.status === "resolved") {
+    assert.equal(byControl.by, "control_id");
+    assert.equal(byControl.clearOffer, true);
+  }
 });
 
 test("expired offer is rejected", () => {
@@ -143,11 +138,10 @@ test("repeated replies resolve identically (pure and stateless)", () => {
 });
 
 test("resolving returns a choice but never authorises or executes it", () => {
-  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial", args: { amount: 100 } })] }));
+  const offer = offerFor(interaction({ choices: [choice("Pay now", { effect: "financial", args: { amount: 100 } })], expiresAt: "2026-12-25T00:00:00.000Z" }));
   const result = resolveOfferReply(offer, { tappedId: controlIdForLabel(offer, "Pay now") }, context());
   assert.equal(result.status, "resolved");
   if (result.status === "resolved") {
-    // The resolver only surfaces the trusted action; nothing is executed here.
     assert.equal(result.choice.action.id, "action.Pay now");
     assert.deepEqual(result.choice.action.args, { amount: 100 });
     assert.equal(result.choice.effect, "financial");

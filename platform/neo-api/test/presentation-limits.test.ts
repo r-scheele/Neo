@@ -16,6 +16,8 @@ test("limits are the single source of truth and match Meta + the code-enforced s
   assert.equal(L.footer, 60);
   assert.equal(L.body, 1024);
   assert.equal(L.listBody, 4096);
+  assert.equal(L.textBody, 4096);
+  assert.equal(L.offerId, 64);
 });
 
 test("a paginated list page holds 9 content rows plus one See more row within the 10-row total", () => {

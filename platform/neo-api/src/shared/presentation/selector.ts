@@ -1,8 +1,9 @@
-import { assertValidInteraction, isProtectedPresentationEffect, normalizeLabel } from "./interaction";
+import { isCapabilityAction } from "../platform/domain-capability-contract";
+import { assertValidInteraction } from "./interaction";
 import type { Interaction } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 
-export type PresentationComponent = "text" | "buttons" | "list" | "cta_url" | "flow" | "deferred";
+export type PresentationComponent = "text" | "buttons" | "list" | "cta_url" | "flow" | "deferred" | "failed";
 
 export type SelectionReason =
   | "no_choices"
@@ -11,10 +12,10 @@ export type SelectionReason =
   | "cta_link_supplied"
   | "flow_supplied"
   | "numbered_text_fallback"
-  | "needs_approved_template";
+  | "needs_approved_template"
+  | "no_way_forward";
 
 export type FallbackReason =
-  | "duplicate_labels"
   | "overlong_label"
   | "protected_label_too_long"
   | "unsupported_surface";
@@ -62,6 +63,13 @@ function range(start: number, end: number): number[] {
   return out;
 }
 
+/** NaN / negative / out-of-range offsets are clamped to a valid (non-empty) start index. */
+function sanitizeOffset(value: number | undefined, total: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
+  if (total <= 0 || n <= 0) return 0;
+  return Math.min(n, total - 1);
+}
+
 export function selectPresentation(
   interaction: Interaction,
   capabilities: PresentationRouteCapabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
@@ -69,7 +77,7 @@ export function selectPresentation(
 ): SelectionDecision {
   assertValidInteraction(interaction);
   const total = interaction.choices.length;
-  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const offset = sanitizeOffset(options.offset, total);
 
   if (!options.serviceWindowOpen) {
     return { component: "deferred", reason: "needs_approved_template", candidates: [], total, paginated: false };
@@ -82,26 +90,31 @@ export function selectPresentation(
     if (interaction.trustedLink !== undefined && capabilities.supportsCtaUrl) {
       return { component: "cta_url", reason: "cta_link_supplied", candidates: [], total: 0, paginated: false };
     }
+    if (interaction.trustedLink !== undefined) {
+      // CTA unsupported: the trusted link is preserved in the text body.
+      return { component: "text", reason: "no_choices", candidates: [], total: 0, paginated: false };
+    }
+    if (interaction.publishedFlowReference !== undefined) {
+      // Flow was the only way forward and it cannot be rendered: do not silently drop it.
+      return { component: "failed", reason: "no_way_forward", candidates: [], total: 0, paginated: false };
+    }
     return { component: "text", reason: "no_choices", candidates: [], total: 0, paginated: false };
   }
 
   const choices = interaction.choices;
-  const labels = choices.map((choice) => normalizeLabel(choice.label));
-  const hasDuplicates = new Set(labels).size !== labels.length;
   const hasDescriptions = choices.some((choice) => choice.description !== undefined && choice.description.trim() !== "");
 
-  // Reply buttons: up to 3, short and unique labels, no descriptions.
+  // Reply buttons: up to 3, short labels, no descriptions. (Uniqueness is validated up front.)
   const buttonsEligible = total <= L.buttons
     && choices.every((choice) => choice.label.length <= L.buttonTitle)
     && !hasDescriptions
-    && !hasDuplicates
     && capabilities.supportsButtons;
 
   if (buttonsEligible) {
     return { component: "buttons", reason: "short_buttons", candidates: range(0, total), total, paginated: false };
   }
 
-  // List: labels up to the row-title limit; duplicate labels are allowed (rows are id-keyed).
+  // List: labels up to the row-title limit (id-keyed, so labels need not be unique).
   const listEligible = choices.every((choice) => choice.label.length <= L.listRowTitle) && capabilities.supportsLists;
 
   if (listEligible) {
@@ -113,15 +126,9 @@ export function selectPresentation(
   }
 
   // Numbered text fallback. The window is open here, so a service message is legal.
-  const overlongProtected = choices.some((choice) => isProtectedPresentationEffect(choice.effect) && choice.label.length > L.listRowTitle);
+  const overlongProtected = choices.some((choice) => isCapabilityAction(choice.effect) && choice.label.length > L.listRowTitle);
   const overlong = choices.some((choice) => choice.label.length > L.listRowTitle);
-  const fallbackReason: FallbackReason = overlongProtected
-    ? "protected_label_too_long"
-    : overlong
-      ? "overlong_label"
-      : hasDuplicates
-        ? "duplicate_labels"
-        : "unsupported_surface";
+  const fallbackReason: FallbackReason = overlongProtected ? "protected_label_too_long" : overlong ? "overlong_label" : "unsupported_surface";
 
   return { component: "text", reason: "numbered_text_fallback", candidates: [], total, paginated: false, fallbackReason };
 }

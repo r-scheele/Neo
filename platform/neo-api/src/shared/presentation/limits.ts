@@ -1,5 +1,5 @@
 /**
- * Single source of truth for WhatsApp interactive-message limits.
+ * Single source of truth for WhatsApp message limits.
  *
  * "enforced in repo" marks limits the repository's own provider validator checks
  * (`src/shared/whatsapp-provider.ts` `validateInteractiveMessage` / `metaOutboundPayload`);
@@ -33,8 +33,12 @@ export const WHATSAPP_PRESENTATION_LIMITS = Object.freeze({
   body: 1024,
   /** Max interactive body characters for list surfaces (Meta). */
   listBody: 4096,
+  /** Max plain-text body characters (Meta). */
+  textBody: 4096,
   /** Advised max Flow CTA text characters (Meta). */
   flowCta: 30,
+  /** Max caller-supplied offer id length; keeps derived control ids within row/button id caps. */
+  offerId: 64,
 } as const);
 
 /**

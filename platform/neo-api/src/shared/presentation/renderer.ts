@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import type { WhatsAppInteractiveMessage, WhatsAppOutboundMessagePayload } from "../whatsapp-contracts";
-import { assertValidInteraction } from "./interaction";
-import type { Interaction, InteractionScope } from "./interaction";
+import { assertValidInteraction, PresentationValidationError } from "./interaction";
+import type { Interaction, InteractionAction, InteractionScope } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, SEE_MORE_LABEL, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, selectPresentation } from "./selector";
 import type { PresentationRouteCapabilities, SelectionDecision } from "./selector";
@@ -8,12 +9,14 @@ import type { PresentationRouteCapabilities, SelectionDecision } from "./selecto
 export type RenderPresentationOptions = Readonly<{
   /** WhatsApp 24-hour customer service window state; required and never assumed open. */
   serviceWindowOpen: boolean;
-  /** Opaque, caller-minted offer id (must not contain private data). */
+  /** Opaque, caller-minted offer id (bounded; must not contain private data). */
   offerId: string;
   /** ISO instant for `issuedAt` and expiry bookkeeping. */
   now: string;
   /** Caller-minted Flow token; required to render a `flow` component. */
   flowToken?: string;
+  /** "How to continue" copy for the flow delivery-failure fallback; required for `flow`. */
+  flowFailureText?: string;
   listButtonText?: string;
   seeMoreLabel?: string;
   offset?: number;
@@ -37,32 +40,90 @@ export type PresentationOffer = Readonly<{
 }>;
 
 export type RenderPresentationResult =
-  | { status: "rendered"; payload: WhatsAppOutboundMessagePayload; deliveryFailureFallback?: WhatsAppOutboundMessagePayload; offer: PresentationOffer; decision: SelectionDecision }
-  | { status: "deferred"; decision: SelectionDecision };
+  | { status: "rendered"; payload: WhatsAppOutboundMessagePayload; continuationPayloads: readonly WhatsAppOutboundMessagePayload[]; deliveryFailureFallback?: WhatsAppOutboundMessagePayload; offer: PresentationOffer; decision: SelectionDecision }
+  | { status: "deferred"; decision: SelectionDecision }
+  | { status: "failed"; decision: SelectionDecision };
 
-/** Truncates prose (not labels) to a limit, matching the repo's `shortText` ellipsis convention. */
+/** Truncates prose (not labels) without splitting a surrogate pair. */
 function truncate(value: string, maxLength: number): string {
-  return value.length <= maxLength ? value : `${value.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`;
+  if (value.length <= maxLength) return value;
+  let cut = Math.max(0, maxLength - 3);
+  if (cut > 0 && isHighSurrogate(value.charCodeAt(cut - 1)) && isLowSurrogate(value.charCodeAt(cut))) cut -= 1;
+  return `${value.slice(0, cut).trimEnd()}...`;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 function truncateOptional(value: string | undefined, maxLength: number): string | undefined {
   return value === undefined || value === "" ? undefined : truncate(value, maxLength);
 }
 
-/** Opaque control id bound to the offer. Carries no private data: only the offer id + kind + index. */
-function controlIdFor(offerId: string, kind: "choice" | "see_more", index: number): string {
-  return `${offerId}.${kind}.${index}`;
+/** Canonical JSON with sorted keys, so a control-id digest is stable across key order. */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
 }
 
-/** Numbered text body: the interaction body plus a 1-based list of full labels. */
-function numberedTextBody(interaction: Interaction): string {
-  if (interaction.choices.length === 0) return interaction.body;
-  const numbered = interaction.choices.map((choice, index) => `${index + 1}. ${choice.label}`).join("\n");
-  return `${interaction.body}\n\n${numbered}`;
+/** Opaque control id bound to the offer, the subject version, and the action content. */
+function choiceControlId(offerId: string, index: number, version: string, action: InteractionAction): string {
+  const digest = createHash("sha256").update(`${version}\u0000${action.id}\u0000${stableStringify(action.args)}`).digest("hex").slice(0, 12);
+  return `${offerId}.${index}.${digest}`;
+}
+
+function seeMoreControlId(offerId: string, nextOffset: number): string {
+  return `${offerId}.see_more.${nextOffset}`;
+}
+
+/** Full text body, preserving header, footer, descriptions and any trusted link. */
+function composedTextBody(interaction: Interaction): string {
+  const parts: string[] = [];
+  if (interaction.headerText !== undefined && interaction.headerText !== "") parts.push(interaction.headerText);
+  parts.push(interaction.body);
+  if (interaction.choices.length > 0) {
+    const numbered = interaction.choices.map((choice, index) => {
+      const description = choice.description?.trim();
+      return `${index + 1}. ${choice.label}${description ? ` — ${description}` : ""}`;
+    }).join("\n");
+    parts.push(numbered);
+  }
+  if (interaction.trustedLink !== undefined) parts.push(`${interaction.trustedLink.buttonText}: ${interaction.trustedLink.url}`);
+  if (interaction.footer !== undefined && interaction.footer !== "") parts.push(interaction.footer);
+  return parts.join("\n\n");
+}
+
+/** Splits a long text body into pages <= limit, preferring newline boundaries. */
+function splitTextPages(body: string, limit: number): string[] {
+  if (body.length <= limit) return [body];
+  const pages: string[] = [];
+  let remaining = body;
+  while (remaining.length > limit) {
+    let cut = remaining.lastIndexOf("\n", limit);
+    if (cut <= 0) {
+      cut = limit;
+      if (isHighSurrogate(remaining.charCodeAt(cut - 1)) && isLowSurrogate(remaining.charCodeAt(cut))) cut -= 1;
+    }
+    pages.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining !== "") pages.push(remaining);
+  return pages;
 }
 
 function textPayload(body: string): WhatsAppOutboundMessagePayload {
   return { messageType: "text", body };
+}
+
+function defaultListButtonText(value: string | undefined): string {
+  const text = (value ?? "Choose").trim();
+  return text === "" ? "Choose" : text;
 }
 
 export function renderPresentation(
@@ -71,24 +132,25 @@ export function renderPresentation(
   options: RenderPresentationOptions,
 ): RenderPresentationResult {
   assertValidInteraction(interaction);
+  if (typeof options.offerId !== "string" || options.offerId.trim() === "" || options.offerId.length > L.offerId) {
+    throw new PresentationValidationError("invalid_offer_id", "offerId must be a non-empty string of at most 64 characters.");
+  }
 
-  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
   const decision = selectPresentation(interaction, capabilities, {
     serviceWindowOpen: options.serviceWindowOpen,
-    offset,
+    offset: options.offset,
     flowToken: options.flowToken,
   });
 
-  if (decision.component === "deferred") {
-    return { status: "deferred", decision };
-  }
+  if (decision.component === "deferred") return { status: "deferred", decision };
+  if (decision.component === "failed") return { status: "failed", decision };
 
+  const offset = decision.candidates[0] ?? 0;
   const controls: PresentationControlBinding[] = [];
   let interactive: WhatsAppInteractiveMessage | undefined;
+  let deliveryFailureFallback: WhatsAppOutboundMessagePayload | undefined;
 
-  if (decision.component === "text") {
-    // No native controls; the numbered text body is the message.
-  } else if (decision.component === "buttons") {
+  if (decision.component === "buttons") {
     interactive = {
       type: "button",
       body: truncate(interaction.body, L.body),
@@ -96,7 +158,7 @@ export function renderPresentation(
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
       buttons: decision.candidates.map((choiceIndex) => {
         const choice = interaction.choices[choiceIndex]!;
-        const controlId = controlIdFor(options.offerId, "choice", choiceIndex);
+        const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
         controls.push({ kind: "choice", controlId, choiceIndex });
         return { id: controlId, title: choice.label };
       }),
@@ -104,7 +166,7 @@ export function renderPresentation(
   } else if (decision.component === "list") {
     const rows = decision.candidates.map((choiceIndex) => {
       const choice = interaction.choices[choiceIndex]!;
-      const controlId = controlIdFor(options.offerId, "choice", choiceIndex);
+      const controlId = choiceControlId(options.offerId, choiceIndex, interaction.version, choice.action);
       controls.push({ kind: "choice", controlId, choiceIndex });
       const description = choice.description === undefined || choice.description.trim() === "" ? undefined : truncate(choice.description, L.listRowDescription);
       return { id: controlId, title: choice.label, ...(description ? { description } : {}) };
@@ -112,16 +174,16 @@ export function renderPresentation(
     const hasMore = decision.paginated && offset + decision.candidates.length < decision.total;
     if (hasMore) {
       const nextOffset = offset + decision.candidates.length;
-      const controlId = controlIdFor(options.offerId, "see_more", nextOffset);
+      const controlId = seeMoreControlId(options.offerId, nextOffset);
       controls.push({ kind: "see_more", controlId, nextOffset });
-      rows.push({ id: controlId, title: options.seeMoreLabel ?? SEE_MORE_LABEL });
+      rows.push({ id: controlId, title: truncate(options.seeMoreLabel ?? SEE_MORE_LABEL, L.listRowTitle) });
     }
     interactive = {
       type: "list",
       body: truncate(interaction.body, L.listBody),
       ...(truncateOptional(interaction.headerText, L.header) ? { headerText: truncateOptional(interaction.headerText, L.header) } : {}),
       ...(truncateOptional(interaction.footer, L.footer) ? { footerText: truncateOptional(interaction.footer, L.footer) } : {}),
-      buttonText: truncate(options.listButtonText ?? "Choose", L.listButton),
+      buttonText: truncate(defaultListButtonText(options.listButtonText), L.listButton),
       sections: [{ rows }],
     };
   } else if (decision.component === "cta_url") {
@@ -137,6 +199,9 @@ export function renderPresentation(
     };
   } else if (decision.component === "flow") {
     const flow = interaction.publishedFlowReference!;
+    if (options.flowFailureText === undefined || options.flowFailureText.trim() === "") {
+      throw new PresentationValidationError("missing_flow_failure_text", "A Flow component requires flowFailureText to tell the customer how to continue on failure.");
+    }
     interactive = {
       type: "flow",
       body: truncate(interaction.body, L.body),
@@ -148,14 +213,8 @@ export function renderPresentation(
       screen: flow.screen,
       ...(flow.flowAction ? { flowAction: flow.flowAction } : {}),
     };
-  } else {
-    // Exhaustive: every component except "deferred" is handled above.
-    throw new Error(`Unsupported presentation component: ${decision.component satisfies never}`);
+    deliveryFailureFallback = textPayload(options.flowFailureText);
   }
-
-  const payload: WhatsAppOutboundMessagePayload = interactive !== undefined
-    ? { messageType: "interactive", interactive }
-    : textPayload(numberedTextBody(interaction));
 
   const offer: PresentationOffer = {
     offerId: options.offerId,
@@ -169,8 +228,19 @@ export function renderPresentation(
     ...(decision.paginated ? { pagination: { offset, pageSize: LIST_PAGE_CONTENT_ROWS, total: decision.total } } : {}),
   };
 
-  // Delivery-failure fallback is always text so choices remain visible if the interactive is rejected.
-  const deliveryFailureFallback = textPayload(numberedTextBody(interaction));
+  if (interactive !== undefined) {
+    return {
+      status: "rendered",
+      payload: { messageType: "interactive", interactive },
+      continuationPayloads: [],
+      ...(deliveryFailureFallback ? { deliveryFailureFallback } : {}),
+      offer,
+      decision,
+    };
+  }
 
-  return { status: "rendered", payload, deliveryFailureFallback, offer, decision };
+  // Plain text / numbered text fallback, paginated at the 4096 text-body limit.
+  const pages = splitTextPages(composedTextBody(interaction), L.textBody);
+  const [payload, ...continuationPayloads] = pages.map(textPayload);
+  return { status: "rendered", payload: payload!, continuationPayloads, offer, decision };
 }

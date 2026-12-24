@@ -122,38 +122,48 @@ conversation state. No migration is authored.
 
 ### 3.4 Security, privacy, and trust boundaries
 
-- **Opaque control ids, no private data:** control ids are derived as `${offerId}.${kind}.${index}`
-  where `offerId` is an opaque caller-supplied token. Participant ids, phone numbers, amounts, and
-  other private data never appear in a wire control id.
+- **Opaque control ids, no private data:** control ids are derived as
+  `${offerId}.${index}.${digest}` where `offerId` is a bounded opaque caller-supplied token and the
+  digest binds the subject version and action content, so an old tap cannot map to a different action.
+  Participant ids, phone numbers, amounts, and other private data never appear in a wire control id.
 - **Actions come from trusted sources only:** a choice's `action.id`/`action.args` come from the
-  server-side metadata or an already-validated `Interaction`; the engine never fabricates an action id
-  from provider fields.
-- **Resolving never authorises:** the resolver returns the selected choice's `{ id, args, effect }`;
-  the existing confirmation service remains the only place that authorises and executes a consequential
-  or financial action.
-- **Consequential/financial resolution:** those choices resolve only by their own control id or an
-  exact (trim + Unicode NFC + case-folded) label — never by ordinal, typed number, or partial text.
+  server-side capability contract or an already-validated `Interaction`; the engine never fabricates an
+  action id from provider fields.
+- **Resolving never authorises:** the resolver returns the selected choice's `{ id, args, effect }`
+  and a `clearOffer` flag for restricted actions; the existing confirmation service remains the only
+  place that authorises and executes an action, and replay protection for effects stays with that
+  service.
+- **Restricted resolution (`isCapabilityAction`):** `external_communication`, `consequential` and
+  `financial` choices resolve only by their own control id or an exact (trim + Unicode NFC +
+  case-folded) label — never by ordinal, typed number, or partial text. Restricted choices must carry an
+  expiry, and must not use a generic label (`yes`, `no`, `ok`, `sure`, `confirm`, `cancel`).
+- **Expiry fails closed:** a missing/unparsable `now` or an unparsable `expiresAt` is treated as
+  expired.
 - **Never guess:** an ambiguous or unrecognised reply is rejected, not matched by similarity.
 
 ### 3.5 Environments, feature flags, and provider boundaries
 
 Pure module, no flags, no provider calls, no environment branching. Route support (buttons/lists/CTA
-URL/Flow) is passed in by the caller as `PresentationRouteCapabilities` so a route can opt out of a
-surface (e.g. no Flow). The renderer's `flow` output is only emitted when a token is supplied by the
-caller; otherwise the engine falls back to numbered text.
+URL/Flow) is passed in by the caller as `PresentationRouteCapabilities`. The 24-hour service window is
+an explicit required input: when closed the selector returns `deferred` (needs an approved template) and
+nothing is rendered. A Flow is emitted only when a published-flow reference and a caller-minted token
+are both supplied; if the Flow was the sole way forward and cannot be rendered, the selector returns an
+explicit `failed` decision rather than silently dropping it. Only a Flow message carries a
+`deliveryFailureFallback` (the one place `provider-runtime` actually sends it), and that fallback must
+tell the customer how to continue.
 
 ## 4. Acceptance scenarios
 
 1. Given 0 choices, the selector returns `text` (`platform/neo-api/test/presentation-selector.test.ts`).
 2. Given 1–3 short choices with no descriptions, the selector returns `buttons`.
 3. Given 4+ choices or a descriptive choice, the selector returns `list`.
-4. Given 11+ list-eligible choices, the renderer emits a 10-row list whose last row is `See more`, and the resolver returns `paginate` for that id.
-5. Given an over-long or duplicate label, or a consequential/financial label that would not fit, the selector falls back to numbered text and never truncates a label.
-6. Given a rendered payload, `requireMessageContent` (the real provider validation) does not throw.
+4. Given 11+ list-eligible choices, the renderer emits a 10-row list whose last row is `See more`, and the resolver returns `paginate` for that id or for the typed `See more`/`more`/`next`.
+5. Given an over-long label, the selector falls back to numbered text (preserving descriptions and any trusted link) and never truncates a label; duplicate labels and generic labels on restricted choices are rejected at validation.
+6. Given a rendered payload, `requireMessageContent` (the real provider validation) does not throw and every limit (text 4096, ids 200/256, https, no newlines, no surrogate splits) is enforced.
 7. Given an expired, foreign-scope, version-changed, superseded, or unknown-id reply, the resolver rejects.
-8. Given `"3"`, `"the first one"`, and an exact label, the resolver resolves the corresponding choice.
-9. Given a consequential/financial choice, only its control id or an exact label resolves it; `"2"` and `"the second one"` are rejected.
-10. Given the appointment fixture metadata and normalised values, the full service→location→date→time→review→confirm loop runs with zero appointment-specific WhatsApp code.
+8. Given `"3"`, `"the first one"`, and an exact label, the resolver resolves the corresponding visible choice; an exact label match wins over a position reading.
+9. Given a capability action (`isCapabilityAction`), only its control id or an exact label resolves it and the result asks the caller to clear the offer; `"2"` and `"the second one"` are rejected.
+10. Given the appointment fixture metadata and normalised values, the full service→location→date→time→review→confirm/cancel/reschedule loop runs with zero appointment-specific WhatsApp code, deriving the next missing field instead of hand-sequencing.
 
 ## 5. Unknowns proved
 
@@ -165,7 +175,7 @@ caller; otherwise the engine falls back to numbered text.
 ## 6. Architecture and contract references
 
 - `platform/neo-api/src/shared/whatsapp-contracts.ts` — `WhatsAppOutboundMessagePayload`, `WhatsAppInteractiveMessage`, `deliveryFailureFallback`.
-- `platform/neo-api/src/shared/platform/domain-capability-contract.ts` — `CapabilityEffect`.
+- `platform/neo-api/src/shared/platform/domain-capability-contract.ts` — `CapabilityEffect`, `isCapabilityAction`, `ProviderCapabilityContract` / `defineProviderCapability`.
 - `platform/neo-api/src/shared/conversation-response.ts` — `GroundedResponseSurface` (context; this module is the lower-level render/resolve layer beneath it).
 
 ## 7. Alternatives considered
