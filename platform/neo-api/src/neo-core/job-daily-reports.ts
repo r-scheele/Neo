@@ -150,12 +150,16 @@ export async function publishJobDailyReport(
   if (!report) {
     if (reportDate > localDate(now, timezone)) throw new Error("Report date is in the future.");
     const results = await collectResults(source, request);
-    await db.execute(
-      `INSERT INTO neo_job_daily_reports (participant_id, task_id, report_date, outcome, provenance,
-         discovered, prepared, submitted, failed, needs_input, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (task_id, report_date) DO NOTHING`,
-      [participantId, taskId, reportDate, results.outcome, ...results.values, now],
-    );
+    // Collection can take long enough for the account to be erased, so ownership is checked again.
+    await withNotificationParticipant(db, participantId, async (tx) => {
+      if (!await getNotificationTask(tx, participantId, taskId)) throw new Error("Job report task not found.");
+      await tx.execute(
+        `INSERT INTO neo_job_daily_reports (participant_id, task_id, report_date, outcome, provenance,
+           discovered, prepared, submitted, failed, needs_input, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (task_id, report_date) DO NOTHING`,
+        [participantId, taskId, reportDate, results.outcome, ...results.values, now],
+      );
+    });
   } else if (report.outcome === "discovery_unavailable") {
     const results = await collectResults(source, request);
     if (results.outcome === "verified") {
@@ -173,7 +177,8 @@ export async function publishJobDailyReport(
       });
     }
   }
-  report = (await getJobDailyReport(db, participantId, taskId, reportDate))!;
+  report = await getJobDailyReport(db, participantId, taskId, reportDate);
+  if (!report) throw new Error("Job report not found.");
   refuseFixture(report.provenance);
   const unavailable = report.outcome === "discovery_unavailable";
   const replacement = !unavailable && await publishedReport(db, participantId, verifiedKey);

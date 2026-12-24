@@ -39,8 +39,9 @@ function validDefinition(definition: TemplateDefinition) {
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
       && ["count", "phase", "action", ...JOB_REPORT_FIELDS].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
       && ["public", "private"].includes(variable.sensitivity))
-    // One value repeated across slots reads as several different facts.
-    && new Set(definition.variables.map(({ field }) => field)).size === definition.variables.length
+    // In a job report, one value repeated across slots reads as several different facts.
+    && (definition.name !== JOB_REPORT_TEMPLATE_NAME
+      || new Set(definition.variables.map(({ field }) => field)).size === definition.variables.length)
     && Array.isArray(definition.quickReplies) && definition.quickReplies.length <= 10
     && definition.quickReplies.every((reply) => hasOnlyKeys(reply, ["index", "choiceKey"])
       && isInteger(reply.index, 0, 9) && isKey(reply.choiceKey))
@@ -127,7 +128,8 @@ export function selectNotificationTemplate(
   for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
     const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
     // A job report is only ever told through its own template.
-    if (report && template.name !== JOB_REPORT_TEMPLATE_NAME) continue;
+    // The template words counts, so an outage must never fill it with zeros.
+    if (report && (report.outage || template.name !== JOB_REPORT_TEMPLATE_NAME)) continue;
     if (template.purpose !== first.purpose || template.status !== "approved" || !validDefinition(template)
       || intents.some((intent) => !template.eventTypes.includes(intent.eventType))
       || !(age >= 0 && age < maxAgeMs)

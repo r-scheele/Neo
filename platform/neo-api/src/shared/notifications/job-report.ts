@@ -29,7 +29,7 @@ export type JobReportSnapshot = {
   taskId: string; reportDate: string; outcome: "verified" | "discovery_unavailable";
   discovered: number; prepared: number; submitted: number; failed: number; needsInput: number;
 };
-export type JobReportCopy = { body: string; values: Record<typeof JOB_REPORT_FIELDS[number], string> };
+export type JobReportCopy = { body: string; outage: boolean; values: Record<typeof JOB_REPORT_FIELDS[number], string> };
 
 export function jobReportCopy(report: JobReportSnapshot): JobReportCopy {
   const [year, month, day] = report.reportDate.split("-").map(Number);
@@ -42,7 +42,7 @@ export function jobReportCopy(report: JobReportSnapshot): JobReportCopy {
   const detail = report.outcome === "discovery_unavailable" ? UNAVAILABLE
     : report.discovered === 0 ? NO_JOBS
     : counts([report.discovered, report.prepared, report.submitted, report.failed, report.needsInput]);
-  return { body: `Job report ${values.reportRef}, ${values.reportDate}.\n${detail}`, values };
+  return { body: `Job report ${values.reportRef}, ${values.reportDate}.\n${detail}`, outage: report.outcome === "discovery_unavailable", values };
 }
 
 const CORRELATION_PREFIX = "job-report:";
@@ -70,7 +70,9 @@ export async function loadJobReportCopy(db: AppDatabase, intent: NotificationInt
   const key = intent.purpose === "job_updates" && intent.eventType === "task_progress"
     ? parseJobReportCorrelationId(intent.correlationId) : undefined;
   if (!key) return undefined;
-  if (key.taskId !== intent.taskId || !/^\d{4}-\d\d-\d\d$/.test(key.reportDate)) return null;
+  const day = Date.parse(key.reportDate);
+  if (key.taskId !== intent.taskId || !/^\d{4}-\d\d-\d\d$/.test(key.reportDate) || !Number.isFinite(day)
+    || new Date(day).toISOString().slice(0, 10) !== key.reportDate) return null;
   const report = await db.queryOne<JobReportSnapshot & { provenance: string }>(
     `SELECT task_id AS "taskId", report_date::text AS "reportDate", outcome, provenance, discovered, prepared,
        submitted, failed, needs_input AS "needsInput"

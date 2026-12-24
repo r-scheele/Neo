@@ -24,4 +24,13 @@ BEGIN
 END $$;
 CREATE TRIGGER neo_job_daily_reports_forget_task AFTER DELETE ON neo_tasks
   FOR EACH ROW EXECUTE FUNCTION neo_job_daily_reports_forget_task();
+CREATE FUNCTION neo_job_daily_reports_require_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM neo_tasks WHERE id = NEW.task_id AND participant_id = NEW.participant_id) THEN
+    RAISE EXCEPTION 'A job report must belong to the owner of its task.' USING ERRCODE = 'foreign_key_violation';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER neo_job_daily_reports_require_owner BEFORE INSERT ON neo_job_daily_reports
+  FOR EACH ROW EXECUTE FUNCTION neo_job_daily_reports_require_owner();
 -- neo:dialect=end

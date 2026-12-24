@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createUser } from "../src/commerce/commerce";
 import { jobReportText } from "../../../whatsapp/neo-commerce/src/job-report-presentation";
 import { countJobApplications, findJobReportForChoice, getJobDailyReport, listLatestJobReports } from "../src/neo-core/job-daily-reports";
 import { erasePersonalNeoTasks, stopPersonalNeoTasks } from "../src/neo-core/task-privacy";
@@ -225,10 +226,10 @@ test("account erasure deletes the saved job reports", () => journey(async (neo, 
 }));
 
 const attempts = (neo: JobReportHarness) => neo.db.query<{ state: string }>("SELECT state FROM neo_notification_attempts");
-const generic = (neo: JobReportHarness, key: string, taskId: string) => publishNotificationIntent(neo.db, {
+const generic = (neo: JobReportHarness, key: string, taskId: string, deduplicationKey = key) => publishNotificationIntent(neo.db, {
   version: 1, participantId: neo.participantId, taskId, routeId: journeyRoute.routeId, purpose: "job_updates",
   eventType: "task_progress", data: { phase: "completed", count: 3 }, priority: "normal", delivery: { mode: "immediate" },
-  expiresAt: "2026-12-23T17:00:00.000Z", deduplicationKey: key, correlationId: key, language: "en", sensitivity: "public",
+  expiresAt: "2026-12-23T17:00:00.000Z", deduplicationKey, correlationId: key, language: "en", sensitivity: "public",
   cost: { estimatedMinor: null, currency: "NGN" },
 }, neo.now);
 
@@ -375,7 +376,7 @@ test("the disclosure guard accepts only the closed report wording and values", (
 
 test("a template cannot repeat one value across several slots", () => journey(async (neo) => {
   await assert.rejects(proposeNotificationTemplate(neo.db, journeyRoute, {
-    name: "neo_five_counts", language: "en", version: 1, purpose: "job_updates", category: "utility", eventTypes: ["task_progress"],
+    name: "neo_job_daily_report", language: "en", version: 1, purpose: "job_updates", category: "utility", eventTypes: ["task_progress"],
     variables: [{ field: "count", maxLength: 6, sensitivity: "public" }, { field: "count", maxLength: 6, sensitivity: "public" }], quickReplies: [],
   }), /Invalid notification template/);
 }));
@@ -389,4 +390,39 @@ test("erasing tasks also deletes their saved reports", () => journey(async (neo,
     await erasePersonalNeoTasks(tx, neo.participantId);
   });
   assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
+}));
+
+test("an account erased while results are collected gets no saved report", () => journey(async (neo, taskId) => {
+  const slow = fixtureJobResults(usualDay);
+  const collect = slow.collect;
+  slow.collect = async (input) => {
+    const opened = await createPrivacyDeletionRequest(neo.db, { userId: neo.participantId, phoneNumber: neo.phone });
+    await reviewPrivacyRequest(neo.db, {
+      actor: { actorType: "admin", actorId: "local-admin" }, requestId: opened.request.id, status: "completed",
+      notes: "Local erasure check.", executionEnabled: true, uploadStorage: {} as UploadStorage,
+    });
+    return await collect(input);
+  };
+  await assert.rejects(neo.report(taskId, date, slow), /not found/);
+  assert.deepEqual(await neo.db.query("SELECT 1 FROM neo_job_daily_reports"), []);
+}));
+
+test("the database refuses a report for a missing task or another person's", () => journey(async (neo, taskId) => {
+  const insert = (participant: string, task: string) => neo.db.execute(`INSERT INTO neo_job_daily_reports
+    (participant_id, task_id, report_date, outcome, provenance, created_at) VALUES ($1, $2, $3, 'verified', 'fixture', $4)`,
+  [participant, task, date, sixPm]);
+  await assert.rejects(insert(neo.participantId, "no-such-task"));
+  const other = await createUser(neo.db, { phoneNumber: "+2348030000999", roles: ["buyer"] });
+  await assert.rejects(insert(other.id, taskId), /owner of its task/);
+}));
+
+test("a saved outage never fills the template, and an impossible date is held", () => journey(async (neo, taskId) => {
+  await neo.report(taskId, date, fixtureJobResults(() => "unavailable"));
+  const outage = await generic(neo, `job-report:${taskId}:${date}`, taskId, "imitation");
+  const impossible = await generic(neo, `job-report:${taskId}:2026-02-30`, taskId);
+  await neo.tick();
+  await neo.tick();
+  assert.equal(neo.sent.length, 0, JSON.stringify(neo.sent));
+  assert.equal((await neo.activity(outage.id))!.reasonCode, "template_unavailable");
+  assert.equal((await neo.activity(impossible.id))!.reasonCode, "report_snapshot_missing");
 }));
