@@ -1,0 +1,295 @@
+// Job-application journey layer of operating-cost-model.mjs. Run it with `operating-cost-model.mjs --journey`.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { calculatePaymentFeeNgN, validateProvenance } from "./operating-cost-model.mjs";
+
+export const journeyDataPath = () => join(dirname(fileURLToPath(import.meta.url)), "operating-cost-model.journey.json");
+
+export const STRATEGIES = {
+  A: "Hosted Firecrawl for search, reads and browser",
+  B: "Local reader and feeds, paid browser comparator",
+  C: "Local reader, shared discovery, own Playwright",
+  D: "C plus a bounded paid fallback",
+};
+const FIRECRAWL_PLANS = ["hobby", "standard", "growth", "scale"];
+const MONTH_DAYS = 30;
+
+const isAmount = (value) => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+const sum = (values) => values.reduce((total, value) => total + value, 0);
+// NaN carries "unknown" through the arithmetic; it leaves the model as null, never as zero.
+const whole = (value) => Math.ceil(Math.round(value * 1e6) / 1e6);
+const known = (value) => (Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : null);
+
+export function validateJourney(model) {
+  if (model?.schemaVersion !== 1) throw new Error("journey schemaVersion must be 1");
+  for (const [id, input] of [...Object.entries(model.inputs), ["fx.ngnPerUsd", model.fx.ngnPerUsd]]) {
+    const hasValue = "value" in input;
+    if (hasValue === "scenarios" in input) throw new Error(`input ${id} needs exactly one of value or scenarios`);
+    const values = hasValue ? [input.value] : model.scenarioNames.map((name) => input.scenarios[name]);
+    if (!values.every(isAmount)) throw new Error(`input ${id} values must be non-negative numbers or null`);
+    validateProvenance(input, `input ${id}`);
+  }
+  return model;
+}
+
+export function loadJourney(filePath = journeyDataPath()) {
+  return validateJourney(JSON.parse(readFileSync(filePath, "utf8")));
+}
+
+function reader(model, scenario) {
+  return (id) => {
+    const input = model.inputs[id];
+    if (!input) throw new Error(`unknown journey input ${id}`);
+    const value = input.scenarios ? input.scenarios[scenario] : input.value;
+    return value === null ? NaN : value;
+  };
+}
+
+// Cheapest published plan plus top-ups. Past Scale credits this is list-price extrapolation.
+function firecrawlUsd(v, credits) {
+  if (credits === 0) return 0;
+  return Math.min(...FIRECRAWL_PLANS.map((plan) =>
+    v(`fc_${plan}_price`) + Math.ceil(Math.max(0, credits - v(`fc_${plan}_credits`)) / v(`fc_${plan}_block`)) * 5));
+}
+
+const toUsd = (v, server, amount) => amount * (server.currency === "EUR" ? v("usd_per_eur") : 1);
+const serverUsd = (v, server) => toUsd(v, server, v(`${server.id}_price`));
+
+// One fleet per role: idle time is paid for, spares are explicit, and no server is billed to two roles.
+function cheapestFleet(model, v, slotsPerServer, demand, spares) {
+  if (!Number.isFinite(demand)) return { usd: NaN };
+  let best;
+  for (const server of model.servers) {
+    const slots = slotsPerServer(server);
+    if (slots === 0) continue;
+    const count = Number.isFinite(slots) ? Math.max(1, Math.ceil(demand / slots)) + spares : NaN;
+    const usd = count * serverUsd(v, server);
+    // An unpriced or unmeasured candidate cannot be ruled out as cheapest.
+    if (!Number.isFinite(usd)) return { usd: NaN };
+    if (!best || usd < best.usd) best = { server: server.id, candidate: server, count, slotsPerServer: slots, usd };
+  }
+  return best ?? { usd: NaN };
+}
+
+export function browserSlots(v, server) {
+  const memory = (server.memoryBytes * v("utilisation_target") - v("os_reserve_bytes")) / v("browser_peak_memory_bytes");
+  const cpu = (server.vcpu * v("utilisation_target")) / (v("browser_cpu_seconds_per_attempt") / v("browser_seconds_per_attempt"));
+  return Math.max(0, Math.floor(Math.min(memory, cpu)));
+}
+
+export function calculateJourney(model, { scenario = "expected", strategy = "C", customers = 40, ngnRate, planPriceNgn = 25000, economyModel = "economy" } = {}) {
+  if (!STRATEGIES[strategy]) throw new Error(`unknown strategy ${strategy}`);
+  if (!model.scenarioNames.includes(scenario)) throw new Error(`unknown scenario ${scenario}`);
+  if (!Number.isSafeInteger(customers) || customers <= 0) throw new Error("customers must be a positive integer");
+  const fx = ngnRate ?? model.fx.ngnPerUsd.value ?? model.fx.ngnPerUsd.scenarios[scenario];
+  if (!(fx > 0)) throw new Error("ngnRate must be positive");
+  const v = reader(model, scenario);
+
+  const ownReader = strategy !== "A";
+  const ownBrowser = strategy === "C" || strategy === "D";
+  const sharing = strategy === "C" || strategy === "D" ? v("shared_discovery_ratio") * (1 - 1 / customers) : 0;
+  const confirmed = v("confirmed_applications");
+  const attempts = confirmed + v("failed_attempts");
+  const totalAttempts = attempts * customers;
+  const totalReads = v("detail_reads") * customers * (1 - sharing);
+  const retry = 1 + v("retry_share");
+  const lines = [];
+  const add = (category, capability, id, usd) => lines.push({ category, capability, id, usd });
+  const addNgn = (category, capability, id, ngn) => add(category, capability, id, ngn / fx);
+
+  // Discovery and browser work.
+  const browserMinutes = (totalAttempts * retry * Math.max(60, v("browser_seconds_per_attempt"))) / 60;
+  const interactCredits = browserMinutes * ((1 - v("fc_prompt_share")) * v("fc_interact_code_credits") + v("fc_prompt_share") * v("fc_interact_prompt_credits"));
+  const searchCredits = ((v("search_results") * customers) / 10) * v("fc_credits_per_10_results");
+  const readCredits = v("detail_reads") * customers * (v("fc_credits_per_page") + v("fc_json_share") * v("fc_json_extra_credits"));
+  let credits = 0;
+  if (strategy === "A") credits = searchCredits + readCredits + interactCredits;
+  if (strategy === "B") credits = interactCredits;
+  if (strategy === "D") credits = (searchCredits + readCredits + interactCredits) * v("paid_fallback_share");
+  if (strategy !== "C") {
+    add(strategy === "B" ? "browser" : "discovery", strategy === "B" ? "job_application" : "job_discovery",
+      strategy === "D" ? "paid-fallback" : "firecrawl", firecrawlUsd(v, whole(credits)));
+  }
+
+  let browser;
+  const requiredSessions = whole((totalAttempts * retry * v("browser_seconds_per_attempt") * v("peak_factor"))
+    / (MONTH_DAYS * v("schedule_window_hours") * 3600));
+  if (ownBrowser) {
+    browser = cheapestFleet(model, v, (server) => browserSlots(v, server), requiredSessions, v("browser_spare_servers"));
+    add("browser", "job_application", "browser-servers", browser.usd);
+  }
+
+  // Application/worker servers also carry the local reader's CPU, so it is not billed separately.
+  const readerCpuSeconds = ownReader ? totalReads * retry * v("reader_cpu_seconds_per_page") : 0;
+  const app = cheapestFleet(model, v, (server) => {
+    const readerShare = (readerCpuSeconds * v("peak_factor")) / (MONTH_DAYS * 86400 * server.vcpu * v("utilisation_target"));
+    const needed = customers / v("customers_per_app_server") + readerShare;
+    return customers / needed;
+  }, customers, v("app_spare_servers"));
+  const db = cheapestFleet(model, v, () => v("customers_per_db_server"), customers, v("db_spare_servers"));
+  add("infrastructure", "job_discovery", "app-and-reader-servers", app.usd);
+  add("infrastructure", "job_application", "postgresql-servers", db.usd);
+  add("infrastructure", "job_application", "database-backups", db.usd * v("backup_price_share"));
+  const serverSpend = app.usd + db.usd + (ownBrowser ? browser.usd : 0);
+  add("infrastructure", "job_application", "monitoring", serverSpend * v("monitoring_share"));
+
+  const readerBytes = ownReader ? totalReads * retry * v("reader_bytes_per_page") : 0;
+  const browserBytes = ownBrowser ? totalAttempts * retry * v("browser_bytes_per_attempt") : 0;
+  const storageGb = (totalAttempts * v("artefact_bytes_per_attempt") * v("artefact_retention_months")) / 1e9;
+  add("infrastructure", "job_application", "artefact-storage", storageGb * v("r2_storage_price"));
+  const emails = v("emails_per_customer") * customers;
+  const beyondFree = emails - v("resend_free_emails");
+  // `beyondFree * 0` keeps an unknown volume or allowance unknown instead of falling through to the paid price.
+  add("infrastructure", "notification", "email", beyondFree <= 0 ? 0 : beyondFree * 0 + v("resend_pro_price") + (Math.max(0, emails - v("resend_pro_emails")) / 1000) * v("resend_overage_price"));
+  // Only browser traffic is large enough to exceed an allowance; reader traffic shares the app fleet's.
+  for (const [id, fleet, bytes] of [["browser-bandwidth", ownBrowser ? browser : null, browserBytes], ["app-bandwidth", app, readerBytes]]) {
+    if (!fleet?.candidate) continue;
+    const overTb = Math.max(0, bytes - fleet.count * fleet.candidate.includedTransferBytes) / 1e12;
+    add(id === "browser-bandwidth" ? "browser" : "infrastructure", id === "browser-bandwidth" ? "job_application" : "job_discovery", id,
+      overTb === 0 ? 0 : toUsd(v, fleet.candidate, overTb * v(fleet.candidate.overageInput)));
+  }
+
+  // AI. Tokens are per customer-month.
+  const tokens = {
+    job_application: [
+      attempts * (v("tailor_input_tokens") + v("form_ai_share") * v("form_input_tokens") + v("verify_input_tokens")),
+      attempts * (v("tailor_output_tokens") + v("form_ai_share") * v("form_output_tokens") + v("verify_output_tokens")),
+    ],
+    job_discovery: [
+      v("detail_reads") * v("match_review_share") * v("match_input_tokens"),
+      v("detail_reads") * v("match_review_share") * v("match_output_tokens"),
+    ],
+    conversation: [v("conversation_turns") * v("conversation_input_tokens"), v("conversation_turns") * v("conversation_output_tokens")],
+  };
+  const price = (tier, input, output) => {
+    const cached = v("cached_input_share");
+    const name = tier === "economy" ? economyModel : tier;
+    return (input * ((1 - cached) * v(`${name}_input_price`) + cached * v(`${name}_cached_price`)) + output * v(`${name}_output_price`)) / 1e6;
+  };
+  for (const [capability, [input, output]] of Object.entries(tokens)) {
+    const premium = v("premium_share");
+    add("ai", capability, `ai-${capability.replace("_", "-")}`,
+      ((1 - premium) * price("economy", input, output) + premium * price("premium", input, output)) * retry * customers);
+  }
+
+  // WhatsApp bills delivered messages only; the free service allowance is per business number, not per customer.
+  add("whatsapp", "notification", "whatsapp-templates",
+    (v("wa_report_templates") + v("wa_other_templates")) * customers * v("wa_utility_price"));
+  add("whatsapp", "conversation", "whatsapp-service",
+    Math.max(0, v("wa_service_messages") * customers - v("wa_free_service_per_number") * v("wa_numbers")) * v("wa_service_price"));
+
+  const minutes = v("support_base_minutes") + v("failed_attempts") * v("support_failure_share") * v("support_minutes_per_triage");
+  addNgn("support", "job_application", "support", (minutes / 60) * v("support_ngn_per_hour") * customers);
+
+  add("contingency", "job_application", "contingency", sum(lines.map((line) => line.usd)) * v("contingency_share"));
+  const fee = calculateFee(v, planPriceNgn);
+  addNgn("payments", "job_application", "payment-fee", fee * customers);
+
+  const perCustomerNgn = (usd) => known((usd * fx) / customers);
+  const categories = {};
+  for (const category of ["discovery", "browser", "ai", "whatsapp", "infrastructure", "support", "payments", "contingency"]) {
+    categories[category] = perCustomerNgn(sum(lines.filter((line) => line.category === category).map((line) => line.usd)));
+  }
+  const totalUsd = sum(lines.map((line) => line.usd));
+  const perCustomer = perCustomerNgn(totalUsd);
+  return {
+    scenario, strategy, customers, ngnPerUsd: fx, planPriceNgn,
+    ngnPerCustomer: perCustomer,
+    knownSubtotalNgnPerCustomer: perCustomerNgn(sum(lines.map((line) => line.usd).filter(Number.isFinite))),
+    unknownLines: lines.filter((line) => !Number.isFinite(line.usd)).map((line) => line.id),
+    ngnPerConfirmedApplication: perCustomer === null ? null : known(perCustomer / confirmed),
+    contributionMargin: perCustomer === null ? null : known(1 - perCustomer / planPriceNgn),
+    categories,
+    lines: lines.map((line) => ({ ...line, usd: known(line.usd), ngnPerCustomer: perCustomerNgn(line.usd) })),
+    volume: {
+      confirmedApplications: known(confirmed * customers),
+      failedAttempts: known(v("failed_attempts") * customers),
+      uniqueDetailReads: known(totalReads),
+      sharedReadRatio: known(sharing),
+      browserConcurrentSessions: known(requiredSessions),
+      browserHours: known(browserMinutes / 60),
+      cpuSeconds: known(readerCpuSeconds + (ownBrowser ? totalAttempts * retry * v("browser_cpu_seconds_per_attempt") : 0)),
+      browserPeakMemoryBytes: known(ownBrowser ? requiredSessions * v("browser_peak_memory_bytes") : 0),
+      transferBytes: known(readerBytes + browserBytes),
+      storedGb: known(storageGb),
+      firecrawlCredits: known(whole(credits)),
+      firecrawlBeyondScalePlan: credits > v("fc_scale_credits"),
+    },
+    fleet: Object.fromEntries(Object.entries({ browser: ownBrowser ? browser : null, app, db })
+      .filter(([, fleet]) => fleet?.server)
+      .map(([role, fleet]) => [role, { server: fleet.server, count: fleet.count, slotsPerServer: known(fleet.slotsPerServer) }])),
+  };
+}
+
+function calculateFee(v, amountNgN) {
+  const values = { percent: v("paystack_percent"), fixedNgN: v("paystack_fixed_ngn"), capNgN: v("paystack_cap_ngn"), waiverThresholdNgN: v("paystack_waiver_ngn") };
+  if (!Object.values(values).every(Number.isFinite)) return NaN;
+  return calculatePaymentFeeNgN({ amountNgN, ...values }) * (1 + v("payment_fee_vat_share"));
+}
+
+export function journeyReport(model, options = {}) {
+  const run = (extra) => calculateJourney(model, { ...options, ...extra });
+  const grid = [];
+  for (const scenario of model.scenarioNames) {
+    for (const strategy of Object.keys(STRATEGIES)) {
+      for (const customers of model.scales) {
+        const result = run({ scenario, strategy, customers, planPriceNgn: model.plansNgn[0] });
+        const upper = run({ scenario, strategy, customers, planPriceNgn: model.plansNgn[1] });
+        grid.push({ ...result, contributionMarginAtUpperPlan: upper.contributionMargin });
+      }
+    }
+  }
+  const fxSensitivity = model.fxSensitivity.flatMap((ngnRate) => model.scenarioNames.map((scenario) => {
+    const result = run({ scenario, strategy: "C", customers: 40, ngnRate });
+    return { ngnRate, scenario, ngnPerCustomer: result.ngnPerCustomer, contributionMargin: result.contributionMargin };
+  }));
+  const alternativeModel = model.scenarioNames.map((scenario) => {
+    const result = run({ scenario, strategy: "C", customers: 40, economyModel: "alt" });
+    return { scenario, ngnPerCustomer: result.ngnPerCustomer };
+  });
+  return { model: model.model, asOf: model.asOf, fixture: model.fixture, strategies: STRATEGIES, grid, fxSensitivity, alternativeModel };
+}
+
+const money = (value) => (value === null ? "unknown" : Math.round(value).toLocaleString("en-US"));
+const percent = (value) => (value === null ? "unknown" : `${(value * 100).toFixed(1)}%`);
+
+export function formatJourney(model, options = {}) {
+  const report = journeyReport(model, options);
+  const out = [`# ${report.model} (${report.asOf}), fixture ${report.fixture.id}`, "",
+    `NGN per USD: ${options.ngnRate ?? model.scenarioNames.map((s) => `${s} ${model.fx.ngnPerUsd.value ?? model.fx.ngnPerUsd.scenarios[s]}`).join(", ")}. NGN per customer per month. Forecast, not measured spend.`];
+  const row = (cells) => out.push(`| ${cells.join(" | ")} |`);
+  const table = (headers) => { out.push(""); row(headers); row(headers.map(() => "---:")); };
+  const find = (scenario, strategy, customers) => report.grid.find((r) => r.scenario === scenario && r.strategy === strategy && r.customers === customers);
+  for (const scenario of model.scenarioNames) {
+    out.push("", `## ${scenario}`);
+    table(["Customers", ...Object.keys(STRATEGIES), "C per confirmed", "C margin 25k", "C margin 30k"]);
+    for (const customers of model.scales) {
+      const c = find(scenario, "C", customers);
+      row([customers.toLocaleString("en-US"), ...Object.keys(STRATEGIES).map((s) => money(find(scenario, s, customers).ngnPerCustomer)),
+        money(c.ngnPerConfirmedApplication), percent(c.contributionMargin), percent(c.contributionMarginAtUpperPlan)]);
+    }
+  }
+  out.push("", "## Strategy C categories at 40 customers");
+  table(["Category", ...model.scenarioNames]);
+  for (const category of Object.keys(find("expected", "C", 40).categories)) {
+    row([category, ...model.scenarioNames.map((s) => money(find(s, "C", 40).categories[category]))]);
+  }
+  out.push("", "## Strategy C capacity (expected)");
+  table(["Customers", "Browser sessions at peak", "Browser fleet", "App fleet", "DB fleet", "Browser hours", "Transfer GB", "Stored GB", "Unique reads"]);
+  for (const customers of model.scales) {
+    const c = find("expected", "C", customers);
+    const fleet = (role) => (c.fleet[role] ? `${c.fleet[role].count} x ${c.fleet[role].server}` : "unknown");
+    row([customers.toLocaleString("en-US"), money(c.volume.browserConcurrentSessions), fleet("browser"), fleet("app"), fleet("db"),
+      money(c.volume.browserHours), money(c.volume.transferBytes === null ? null : c.volume.transferBytes / 1e9), money(c.volume.storedGb), money(c.volume.uniqueDetailReads)]);
+  }
+  out.push("", "## FX sensitivity, strategy C, 40 customers");
+  table(["NGN per USD", ...model.scenarioNames]);
+  for (const rate of model.fxSensitivity) {
+    row([rate, ...model.scenarioNames.map((s) => money(report.fxSensitivity.find((f) => f.ngnRate === rate && f.scenario === s).ngnPerCustomer))]);
+  }
+  out.push("", `DeepSeek flash (peak) as the economy model, strategy C, 40 customers: ${report.alternativeModel
+    .map((entry) => `${entry.scenario} ${money(entry.ngnPerCustomer)}`).join(", ")}.`);
+  return `${out.join("\n")}\n`;
+}

@@ -115,3 +115,14 @@ Categories and required source inputs:
 - Messaging/payments/logistics: provider fee schedules and per-outcome volumes; external provider contracts, not open-source infrastructure savings.
 
 Each table row must label measured vs estimated, cite dated source/path, and keep NGN conversion configurable. Until those inputs exist, #812 records a cost-model gap rather than a fabricated total; #713 remains owner of approved margin forecasting.
+
+## Cost and benchmark terms (2026-12-24)
+
+Agreed with the notifications and cost thread (`a5e2d8af`).
+
+- **Theirs:** #515, WhatsApp window, templates, consent and digests; #517 with #98 cost events and #711 budgets (one ledger and price registry in `platform/neo-api/src/shared/costs/**`, migration 187); messaging cost; #545 daily summaries; the internal cost dashboard.
+- **Ours:** discovery, retrieval and browser cost reduction; #523, #524 (migration 188) and #529; the #713 forecast and the consolidated NGN 8,000 assessment.
+- #624 stays with its own thread. #528 and #532 are unowned; neither thread claims them without telling the other.
+- Cost is emitted only through `recordCost` / `allocateCost`. Actual, estimated, reserved, missing and adjusted stay distinct. Avoided cost is never booked as a negative expense.
+
+Benchmark fixture `bench-job-monthly-v1`: 30 days, 300 confirmed applications, 60 failed or interrupted attempts, 30 daily reports, customer inactive for more than 24 hours on most days, one unavailable-template day, one delivery retry and one opt-out variant. `correlationId` is `bench-job-monthly-v1`; `sourceOperationId` is `bench-job-monthly-v1:d<01-30>:<kind>:<n>`; `capability` is `job_discovery`, `job_application`, `notification` or `conversation`; environment `local`, synthetic data only. We measure discovery, execution and infrastructure; they measure notification and conversation. Forecast: [job-application economics](JOB-APPLICATION-ECONOMICS.md).

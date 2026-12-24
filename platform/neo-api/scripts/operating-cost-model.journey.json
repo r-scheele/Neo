@@ -1,0 +1,1214 @@
+{
+  "schemaVersion": 1,
+  "model": "neo-job-journey-v1",
+  "asOf": "2026-12-24",
+  "notes": [
+    "Forecast from labelled inputs. Nothing here is production spend or a realised saving.",
+    "Measured inputs replace a hypothetical entry with basis=measured, a single value and source {title, date, path}.",
+    "A null price or quantity makes the dependent line and every total that includes it unknown, never zero.",
+    "Entries with owner=notification-thread are placeholders for the notifications/cost thread (#515/#517).",
+    "Excludes VAT on subscription revenue, salaries other than support, acquisition cost, refunds and chargebacks."
+  ],
+  "fixture": {
+    "id": "bench-job-monthly-v1",
+    "correlationId": "bench-job-monthly-v1",
+    "sourceOperationId": "bench-job-monthly-v1:d<01-30>:<kind>:<n>",
+    "days": 30,
+    "capabilities": [
+      "job_discovery",
+      "job_application",
+      "notification",
+      "conversation"
+    ],
+    "environment": "local",
+    "syntheticOnly": true
+  },
+  "scales": [
+    1,
+    10,
+    40,
+    100,
+    1000,
+    10000,
+    100000
+  ],
+  "scenarioNames": [
+    "optimised",
+    "expected",
+    "adverse"
+  ],
+  "plansNgn": [
+    25000,
+    30000
+  ],
+  "targetsNgn": [
+    8000,
+    6500,
+    5000
+  ],
+  "fxSensitivity": [
+    1400,
+    1500,
+    1600,
+    1700,
+    2000
+  ],
+  "fx": {
+    "ngnPerUsd": {
+      "label": "Planning rate, NGN per USD",
+      "unit": "NGN per USD",
+      "scenarios": {
+        "optimised": 1500,
+        "expected": 1500,
+        "adverse": 1700
+      },
+      "basis": "hypothetical",
+      "note": "1500 matches the brief; adverse assumes 1700. CBN central rate on 2026-12-24 was 1396.96."
+    }
+  },
+  "servers": [
+    {
+      "id": "hz_cpx22",
+      "vcpu": 2,
+      "memoryBytes": 4000000000,
+      "includedTransferBytes": 20000000000000,
+      "currency": "EUR",
+      "overageInput": "hz_transfer_overage"
+    },
+    {
+      "id": "hz_cpx32",
+      "vcpu": 4,
+      "memoryBytes": 8000000000,
+      "includedTransferBytes": 20000000000000,
+      "currency": "EUR",
+      "overageInput": "hz_transfer_overage"
+    },
+    {
+      "id": "hz_cpx42",
+      "vcpu": 8,
+      "memoryBytes": 16000000000,
+      "includedTransferBytes": 20000000000000,
+      "currency": "EUR",
+      "overageInput": "hz_transfer_overage"
+    },
+    {
+      "id": "do_4gb",
+      "vcpu": 2,
+      "memoryBytes": 4000000000,
+      "includedTransferBytes": 4000000000000,
+      "currency": "USD",
+      "overageInput": "do_transfer_overage"
+    },
+    {
+      "id": "do_8gb",
+      "vcpu": 4,
+      "memoryBytes": 8000000000,
+      "includedTransferBytes": 5000000000000,
+      "currency": "USD",
+      "overageInput": "do_transfer_overage"
+    },
+    {
+      "id": "do_16gb",
+      "vcpu": 8,
+      "memoryBytes": 16000000000,
+      "includedTransferBytes": 6000000000000,
+      "currency": "USD",
+      "overageInput": "do_transfer_overage"
+    }
+  ],
+  "inputs": {
+    "confirmed_applications": {
+      "label": "Confirmed applications per customer-month",
+      "unit": "application",
+      "basis": "hypothetical",
+      "note": "Fixture bench-job-monthly-v1 confirms 300; adverse assumes limited suitable vacancies.",
+      "scenarios": {
+        "optimised": 300,
+        "expected": 300,
+        "adverse": 240
+      }
+    },
+    "failed_attempts": {
+      "label": "Additional failed or interrupted attempts",
+      "unit": "attempt",
+      "basis": "hypothetical",
+      "note": "Fixture base is 60; adverse assumes frequent failures.",
+      "scenarios": {
+        "optimised": 60,
+        "expected": 60,
+        "adverse": 150
+      }
+    },
+    "search_results": {
+      "label": "Job search results per customer-month",
+      "unit": "result",
+      "basis": "hypothetical",
+      "note": "Fixture volume.",
+      "value": 1500
+    },
+    "detail_reads": {
+      "label": "Detailed page reads per customer-month",
+      "unit": "request",
+      "basis": "hypothetical",
+      "note": "Fixture volume 600; adverse needs more reads per suitable vacancy.",
+      "scenarios": {
+        "optimised": 600,
+        "expected": 600,
+        "adverse": 900
+      }
+    },
+    "shared_discovery_ratio": {
+      "label": "Share of reads served by shared public discovery at large scale",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Unmeasured. Applied as ratio x (1 - 1/customers), so one customer shares nothing.",
+      "scenarios": {
+        "optimised": 0.8,
+        "expected": 0.5,
+        "adverse": 0.2
+      }
+    },
+    "reader_cpu_seconds_per_page": {
+      "label": "Local reader CPU per page",
+      "unit": "second",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 0.1,
+        "expected": 0.25,
+        "adverse": 1
+      }
+    },
+    "reader_bytes_per_page": {
+      "label": "Local reader bytes per page",
+      "unit": "byte",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 100000,
+        "expected": 300000,
+        "adverse": 1000000
+      }
+    },
+    "browser_seconds_per_attempt": {
+      "label": "Browser session wall time per attempt",
+      "unit": "second",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 90,
+        "expected": 180,
+        "adverse": 420
+      }
+    },
+    "browser_cpu_seconds_per_attempt": {
+      "label": "Browser CPU time per attempt",
+      "unit": "second",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 20,
+        "expected": 50,
+        "adverse": 150
+      }
+    },
+    "browser_peak_memory_bytes": {
+      "label": "Peak memory per concurrent browser session",
+      "unit": "byte",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 450000000,
+        "expected": 700000000,
+        "adverse": 1200000000
+      }
+    },
+    "browser_bytes_per_attempt": {
+      "label": "Browser bytes transferred per attempt",
+      "unit": "byte",
+      "basis": "hypothetical",
+      "note": "Placeholder until the local benchmark records a measured value.",
+      "scenarios": {
+        "optimised": 3000000,
+        "expected": 8000000,
+        "adverse": 25000000
+      }
+    },
+    "schedule_window_hours": {
+      "label": "Daily hours in which applications run",
+      "unit": "hour",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 16,
+        "expected": 10,
+        "adverse": 8
+      }
+    },
+    "peak_factor": {
+      "label": "Peak demand over window average",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 1.5,
+        "expected": 2,
+        "adverse": 3
+      }
+    },
+    "utilisation_target": {
+      "label": "Maximum planned CPU and memory utilisation",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.8,
+        "expected": 0.7,
+        "adverse": 0.6
+      }
+    },
+    "os_reserve_bytes": {
+      "label": "Memory reserved per server for OS and agent",
+      "unit": "byte",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 750000000,
+        "expected": 1000000000,
+        "adverse": 1500000000
+      }
+    },
+    "browser_spare_servers": {
+      "label": "Redundant browser servers",
+      "unit": "server",
+      "basis": "hypothetical",
+      "note": "Optimised relies on queue retry instead of a spare.",
+      "scenarios": {
+        "optimised": 0,
+        "expected": 1,
+        "adverse": 1
+      }
+    },
+    "app_spare_servers": {
+      "label": "Redundant application servers",
+      "unit": "server",
+      "basis": "hypothetical",
+      "note": "N+1.",
+      "value": 1
+    },
+    "db_spare_servers": {
+      "label": "PostgreSQL standby servers",
+      "unit": "server",
+      "basis": "hypothetical",
+      "note": "Primary plus standby.",
+      "value": 1
+    },
+    "customers_per_app_server": {
+      "label": "Customers served by one application/worker server (excluding reader CPU)",
+      "unit": "customer",
+      "basis": "hypothetical",
+      "note": "No load test exists.",
+      "scenarios": {
+        "optimised": 2000,
+        "expected": 1000,
+        "adverse": 500
+      }
+    },
+    "customers_per_db_server": {
+      "label": "Customers served by one PostgreSQL primary",
+      "unit": "customer",
+      "basis": "hypothetical",
+      "note": "No load test exists.",
+      "scenarios": {
+        "optimised": 10000,
+        "expected": 5000,
+        "adverse": 2000
+      }
+    },
+    "backup_price_share": {
+      "label": "Backup charge as share of database server price",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "DigitalOcean lists 20% weekly / 30% daily; applied to every candidate.",
+      "scenarios": {
+        "optimised": 0.2,
+        "expected": 0.2,
+        "adverse": 0.3
+      }
+    },
+    "monitoring_share": {
+      "label": "Monitoring and logging as share of server spend",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.05,
+        "expected": 0.1,
+        "adverse": 0.2
+      }
+    },
+    "hz_cpx22_price": {
+      "label": "Hetzner CPX22 2 vCPU / 4 GB",
+      "unit": "EUR per server-month",
+      "value": 16.99,
+      "basis": "documented",
+      "source": {
+        "title": "Hetzner Cloud Regular Performance (EU, excl. VAT)",
+        "url": "https://www.hetzner.com/cloud/regular-performance/",
+        "date": "2026-12-24"
+      }
+    },
+    "hz_cpx32_price": {
+      "label": "Hetzner CPX32 4 vCPU / 8 GB",
+      "unit": "EUR per server-month",
+      "value": 30.49,
+      "basis": "documented",
+      "source": {
+        "title": "Hetzner Cloud Regular Performance (EU, excl. VAT)",
+        "url": "https://www.hetzner.com/cloud/regular-performance/",
+        "date": "2026-12-24"
+      }
+    },
+    "hz_cpx42_price": {
+      "label": "Hetzner CPX42 8 vCPU / 16 GB",
+      "unit": "EUR per server-month",
+      "value": 59.49,
+      "basis": "documented",
+      "source": {
+        "title": "Hetzner Cloud Regular Performance (EU, excl. VAT)",
+        "url": "https://www.hetzner.com/cloud/regular-performance/",
+        "date": "2026-12-24"
+      }
+    },
+    "do_4gb_price": {
+      "label": "DigitalOcean Basic 2 vCPU / 4 GiB",
+      "unit": "USD per server-month",
+      "value": 24,
+      "basis": "documented",
+      "source": {
+        "title": "DigitalOcean Basic Droplet pricing",
+        "url": "https://www.digitalocean.com/pricing/droplets",
+        "date": "2026-12-24"
+      }
+    },
+    "do_8gb_price": {
+      "label": "DigitalOcean Basic 4 vCPU / 8 GiB",
+      "unit": "USD per server-month",
+      "value": 48,
+      "basis": "documented",
+      "source": {
+        "title": "DigitalOcean Basic Droplet pricing",
+        "url": "https://www.digitalocean.com/pricing/droplets",
+        "date": "2026-12-24"
+      }
+    },
+    "do_16gb_price": {
+      "label": "DigitalOcean Basic 8 vCPU / 16 GiB",
+      "unit": "USD per server-month",
+      "value": 96,
+      "basis": "documented",
+      "source": {
+        "title": "DigitalOcean Basic Droplet pricing",
+        "url": "https://www.digitalocean.com/pricing/droplets",
+        "date": "2026-12-24"
+      }
+    },
+    "usd_per_eur": {
+      "label": "USD per EUR (CBN euro rate over CBN dollar rate)",
+      "unit": "USD per EUR",
+      "value": 1.0703,
+      "basis": "documented",
+      "source": {
+        "title": "Central Bank of Nigeria exchange rates, central rate dated 2026-12-24",
+        "url": "https://www.cbn.gov.ng/api/GetAllExchangeRates",
+        "date": "2026-12-24"
+      }
+    },
+    "hz_transfer_overage": {
+      "label": "Hetzner EU traffic beyond the included allowance",
+      "unit": "EUR per TB",
+      "value": 1,
+      "basis": "documented",
+      "source": {
+        "title": "Hetzner Cloud Regular Performance (EU, excl. VAT)",
+        "url": "https://www.hetzner.com/cloud/regular-performance/",
+        "date": "2026-12-24"
+      }
+    },
+    "do_transfer_overage": {
+      "label": "DigitalOcean traffic beyond the included allowance",
+      "unit": "USD per TB",
+      "basis": "hypothetical",
+      "note": "Unconfirmed: not collected. Cost stays unknown if a DigitalOcean fleet ever exceeds its allowance.",
+      "value": null
+    },
+    "artefact_bytes_per_attempt": {
+      "label": "Stored documents and evidence per attempt",
+      "unit": "byte",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 200000,
+        "expected": 600000,
+        "adverse": 2000000
+      }
+    },
+    "artefact_retention_months": {
+      "label": "Artefact retention",
+      "unit": "month",
+      "basis": "hypothetical",
+      "note": "No retention decision exists for application evidence.",
+      "scenarios": {
+        "optimised": 3,
+        "expected": 6,
+        "adverse": 12
+      }
+    },
+    "r2_storage_price": {
+      "label": "R2 Standard storage (announced higher rate)",
+      "unit": "USD per GB-month",
+      "value": 0.0185,
+      "basis": "documented",
+      "source": {
+        "title": "Cloudflare R2 pricing",
+        "url": "https://developers.cloudflare.com/r2/pricing/",
+        "date": "2026-12-24"
+      }
+    },
+    "emails_per_customer": {
+      "label": "Transactional emails per customer-month",
+      "unit": "request",
+      "basis": "hypothetical",
+      "note": "No email provider is integrated in Neo today.",
+      "scenarios": {
+        "optimised": 10,
+        "expected": 30,
+        "adverse": 60
+      }
+    },
+    "resend_free_emails": {
+      "label": "Resend free monthly emails",
+      "unit": "request",
+      "value": 3000,
+      "basis": "documented",
+      "source": {
+        "title": "Resend pricing",
+        "url": "https://resend.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "resend_pro_price": {
+      "label": "Resend Pro monthly",
+      "unit": "USD per month",
+      "value": 20,
+      "basis": "documented",
+      "source": {
+        "title": "Resend pricing",
+        "url": "https://resend.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "resend_pro_emails": {
+      "label": "Resend Pro included emails",
+      "unit": "request",
+      "value": 50000,
+      "basis": "documented",
+      "source": {
+        "title": "Resend pricing",
+        "url": "https://resend.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "resend_overage_price": {
+      "label": "Resend extra emails",
+      "unit": "USD per 1000",
+      "value": 0.9,
+      "basis": "documented",
+      "source": {
+        "title": "Resend pricing",
+        "url": "https://resend.com/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "economy_input_price": {
+      "label": "Economy model input",
+      "unit": "USD per 1M tokens",
+      "value": 0.2,
+      "basis": "documented",
+      "source": {
+        "title": "OpenAI API pricing, gpt-5.6-luna standard short context",
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "economy_cached_price": {
+      "label": "Economy model cached input",
+      "unit": "USD per 1M tokens",
+      "value": 0.02,
+      "basis": "documented",
+      "source": {
+        "title": "OpenAI API pricing, gpt-5.6-luna standard short context",
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "economy_output_price": {
+      "label": "Economy model output",
+      "unit": "USD per 1M tokens",
+      "value": 1.2,
+      "basis": "documented",
+      "source": {
+        "title": "OpenAI API pricing, gpt-5.6-luna standard short context",
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "premium_input_price": {
+      "label": "Escalation model input",
+      "unit": "USD per 1M tokens",
+      "value": 2,
+      "basis": "documented",
+      "source": {
+        "title": "Claude API pricing, Claude Sonnet 5.6",
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "premium_cached_price": {
+      "label": "Escalation model cached input",
+      "unit": "USD per 1M tokens",
+      "value": 0.1,
+      "basis": "documented",
+      "source": {
+        "title": "Claude API pricing, Claude Sonnet 5.6",
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "premium_output_price": {
+      "label": "Escalation model output",
+      "unit": "USD per 1M tokens",
+      "value": 10,
+      "basis": "documented",
+      "source": {
+        "title": "Claude API pricing, Claude Sonnet 5.6",
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "alt_input_price": {
+      "label": "Alternative economy model input (cache miss, peak)",
+      "unit": "USD per 1M tokens",
+      "value": 0.3,
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek API pricing, deepseek-flash peak",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "alt_cached_price": {
+      "label": "Alternative economy model cached input (peak)",
+      "unit": "USD per 1M tokens",
+      "value": 0.006,
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek API pricing, deepseek-flash peak",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "alt_output_price": {
+      "label": "Alternative economy model output (peak)",
+      "unit": "USD per 1M tokens",
+      "value": 1.2,
+      "basis": "documented",
+      "source": {
+        "title": "DeepSeek API pricing, deepseek-flash peak",
+        "url": "https://api-docs.deepseek.com/quick_start/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "premium_share": {
+      "label": "Share of tokens escalated to the premium model",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0,
+        "expected": 0.03,
+        "adverse": 0.1
+      }
+    },
+    "cached_input_share": {
+      "label": "Share of input tokens billed as cached",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.7,
+        "expected": 0.5,
+        "adverse": 0.2
+      }
+    },
+    "tailor_input_tokens": {
+      "label": "Tailoring input per attempt",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 4000,
+        "expected": 6000,
+        "adverse": 10000
+      }
+    },
+    "tailor_output_tokens": {
+      "label": "Tailoring output per attempt (reused CV sections)",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 700,
+        "expected": 1200,
+        "adverse": 2500
+      }
+    },
+    "form_ai_share": {
+      "label": "Attempts needing AI form interpretation",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.1,
+        "expected": 0.35,
+        "adverse": 0.8
+      }
+    },
+    "form_input_tokens": {
+      "label": "Form interpretation input",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 4000,
+        "expected": 8000,
+        "adverse": 15000
+      }
+    },
+    "form_output_tokens": {
+      "label": "Form interpretation output",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 500,
+        "expected": 1000,
+        "adverse": 2000
+      }
+    },
+    "verify_input_tokens": {
+      "label": "Verification input per attempt",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 500,
+        "expected": 1000,
+        "adverse": 3000
+      }
+    },
+    "verify_output_tokens": {
+      "label": "Verification output per attempt",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 100,
+        "expected": 150,
+        "adverse": 400
+      }
+    },
+    "match_review_share": {
+      "label": "Detail reads needing AI suitability review",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Optimised assumes deterministic eligibility removes half.",
+      "scenarios": {
+        "optimised": 0.5,
+        "expected": 1,
+        "adverse": 1
+      }
+    },
+    "match_input_tokens": {
+      "label": "Suitability review input",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 2000,
+        "expected": 3000,
+        "adverse": 5000
+      }
+    },
+    "match_output_tokens": {
+      "label": "Suitability review output",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 150,
+        "expected": 300,
+        "adverse": 600
+      }
+    },
+    "conversation_turns": {
+      "label": "Customer conversation turns per month",
+      "unit": "request",
+      "basis": "hypothetical",
+      "note": "Owned by the notifications/cost thread; replace with its figure.",
+      "owner": "notification-thread",
+      "scenarios": {
+        "optimised": 60,
+        "expected": 150,
+        "adverse": 300
+      }
+    },
+    "conversation_input_tokens": {
+      "label": "Conversation input per turn",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Owned by the notifications/cost thread.",
+      "owner": "notification-thread",
+      "scenarios": {
+        "optimised": 3000,
+        "expected": 4000,
+        "adverse": 8000
+      }
+    },
+    "conversation_output_tokens": {
+      "label": "Conversation output per turn",
+      "unit": "token",
+      "basis": "hypothetical",
+      "note": "Owned by the notifications/cost thread.",
+      "owner": "notification-thread",
+      "scenarios": {
+        "optimised": 250,
+        "expected": 400,
+        "adverse": 800
+      }
+    },
+    "retry_share": {
+      "label": "Extra billed work from provider retries",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.03,
+        "expected": 0.1,
+        "adverse": 0.25
+      }
+    },
+    "wa_utility_price": {
+      "label": "Nigeria utility template delivered",
+      "unit": "USD per message",
+      "value": 0.0067,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_service_price": {
+      "label": "Nigeria service message delivered",
+      "unit": "USD per message",
+      "value": 0.0067,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_free_service_per_number": {
+      "label": "Free service messages per business number",
+      "unit": "message per month",
+      "value": 1000,
+      "basis": "documented",
+      "source": {
+        "title": "WhatsApp Business Platform USD rate card, Nigeria, effective 2026-10-01",
+        "url": "https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing",
+        "date": "2026-12-24"
+      }
+    },
+    "wa_numbers": {
+      "label": "Business phone numbers",
+      "unit": "number",
+      "basis": "hypothetical",
+      "note": "One production number.",
+      "value": 1
+    },
+    "wa_report_templates": {
+      "label": "Daily report templates delivered per customer-month",
+      "unit": "message",
+      "basis": "hypothetical",
+      "note": "One per day; an unavailable-template day is re-sent later and only delivered messages bill.",
+      "owner": "notification-thread",
+      "value": 30
+    },
+    "wa_other_templates": {
+      "label": "Approval and clarification templates delivered outside the window",
+      "unit": "message",
+      "basis": "hypothetical",
+      "note": "Customer inactive over 24h on most days.",
+      "owner": "notification-thread",
+      "scenarios": {
+        "optimised": 8,
+        "expected": 30,
+        "adverse": 90
+      }
+    },
+    "wa_service_messages": {
+      "label": "Service messages delivered inside the window",
+      "unit": "message",
+      "basis": "hypothetical",
+      "note": "Includes approval prompts and replies.",
+      "owner": "notification-thread",
+      "scenarios": {
+        "optimised": 40,
+        "expected": 90,
+        "adverse": 240
+      }
+    },
+    "support_base_minutes": {
+      "label": "Human support minutes per customer-month",
+      "unit": "minute",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 10,
+        "expected": 15,
+        "adverse": 45
+      }
+    },
+    "support_failure_share": {
+      "label": "Failed attempts needing staff triage",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.05,
+        "expected": 0.1,
+        "adverse": 0.15
+      }
+    },
+    "support_minutes_per_triage": {
+      "label": "Minutes per staff triage",
+      "unit": "minute",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 3,
+        "expected": 3,
+        "adverse": 5
+      }
+    },
+    "support_ngn_per_hour": {
+      "label": "Loaded support cost per hour",
+      "unit": "NGN per hour",
+      "basis": "hypothetical",
+      "note": "No staffing decision exists.",
+      "scenarios": {
+        "optimised": 2500,
+        "expected": 2500,
+        "adverse": 3000
+      }
+    },
+    "paystack_percent": {
+      "label": "Paystack local percentage",
+      "unit": "ratio",
+      "value": 0.015,
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Nigeria pricing article",
+        "url": "https://support.paystack.com/en/articles/2130306",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_fixed_ngn": {
+      "label": "Paystack fixed fee",
+      "unit": "NGN",
+      "value": 100,
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Nigeria pricing article",
+        "url": "https://support.paystack.com/en/articles/2130306",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_cap_ngn": {
+      "label": "Paystack fee cap",
+      "unit": "NGN",
+      "value": 2000,
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Nigeria pricing article",
+        "url": "https://support.paystack.com/en/articles/2130306",
+        "date": "2026-12-24"
+      }
+    },
+    "paystack_waiver_ngn": {
+      "label": "Paystack fixed-fee waiver threshold",
+      "unit": "NGN",
+      "value": 2500,
+      "basis": "documented",
+      "source": {
+        "title": "Paystack Nigeria pricing article",
+        "url": "https://support.paystack.com/en/articles/2130306",
+        "date": "2026-12-24"
+      }
+    },
+    "payment_fee_vat_share": {
+      "label": "VAT added on the processor fee",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Unconfirmed whether the Paystack list price includes VAT; only adverse adds 7.5%.",
+      "scenarios": {
+        "optimised": 0,
+        "expected": 0,
+        "adverse": 0.075
+      }
+    },
+    "contingency_share": {
+      "label": "Contingency on non-payment cost",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0.05,
+        "expected": 0.1,
+        "adverse": 0.15
+      }
+    },
+    "fc_hobby_price": {
+      "label": "Firecrawl hobby monthly",
+      "unit": "USD per month",
+      "value": 19,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_hobby_credits": {
+      "label": "Firecrawl hobby credits",
+      "unit": "credit",
+      "value": 15000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_hobby_block": {
+      "label": "Firecrawl hobby credits per USD 5 top-up",
+      "unit": "credit",
+      "value": 3000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_standard_price": {
+      "label": "Firecrawl standard monthly",
+      "unit": "USD per month",
+      "value": 99,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_standard_credits": {
+      "label": "Firecrawl standard credits",
+      "unit": "credit",
+      "value": 100000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_standard_block": {
+      "label": "Firecrawl standard credits per USD 5 top-up",
+      "unit": "credit",
+      "value": 3500,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_growth_price": {
+      "label": "Firecrawl growth monthly",
+      "unit": "USD per month",
+      "value": 399,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_growth_credits": {
+      "label": "Firecrawl growth credits",
+      "unit": "credit",
+      "value": 500000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_growth_block": {
+      "label": "Firecrawl growth credits per USD 5 top-up",
+      "unit": "credit",
+      "value": 4000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_scale_price": {
+      "label": "Firecrawl scale monthly",
+      "unit": "USD per month",
+      "value": 749,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_scale_credits": {
+      "label": "Firecrawl scale credits",
+      "unit": "credit",
+      "value": 1000000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_scale_block": {
+      "label": "Firecrawl scale credits per USD 5 top-up",
+      "unit": "credit",
+      "value": 5000,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_credits_per_10_results": {
+      "label": "Firecrawl search credits per 10 results",
+      "unit": "credit",
+      "value": 2,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_credits_per_page": {
+      "label": "Firecrawl credits per scraped page",
+      "unit": "credit",
+      "value": 1,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_json_extra_credits": {
+      "label": "Firecrawl extra credits for JSON extraction per page",
+      "unit": "credit",
+      "value": 4,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_interact_code_credits": {
+      "label": "Firecrawl interact credits per browser minute, code only",
+      "unit": "credit",
+      "value": 2,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_interact_prompt_credits": {
+      "label": "Firecrawl interact credits per browser minute, prompted",
+      "unit": "credit",
+      "value": 7,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl pricing",
+        "url": "https://www.firecrawl.dev/pricing.md",
+        "date": "2026-12-24"
+      }
+    },
+    "fc_json_share": {
+      "label": "Reads using Firecrawl JSON extraction",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0,
+        "expected": 0.2,
+        "adverse": 1
+      }
+    },
+    "fc_prompt_share": {
+      "label": "Firecrawl browser minutes using a prompt",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Planning assumption; no production or pilot measurement exists.",
+      "scenarios": {
+        "optimised": 0,
+        "expected": 0.25,
+        "adverse": 1
+      }
+    },
+    "paid_fallback_share": {
+      "label": "Work that strategy D sends to the paid fallback",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Only for approved unsupported operations, never after a denial.",
+      "scenarios": {
+        "optimised": 0.02,
+        "expected": 0.08,
+        "adverse": 0.2
+      }
+    }
+  }
+}
