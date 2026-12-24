@@ -209,6 +209,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
+    // Internal wake: local provider, opaque occurrence ID only, settled in the database.
+    ["platform/neo-api/src/neo-core/task-wakes.ts", "queueOccurrence enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.
     ["platform/neo-api/src/shared/platform/domain-capability-provider.ts", "bindProviderCapability.execute enqueueOutboxCommand"],
     // The certification-wrapped telemetry adapter forwards the prepared send.
