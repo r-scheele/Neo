@@ -30,7 +30,26 @@ function readOptions(argv: string[]): Options {
   return { databaseUrl, adminPhone, validateOnly };
 }
 
+// The demo creates an ops_admin user and writes synthetic money evidence, so it
+// refuses to run anywhere except a local environment against a loopback database.
+function assertSafeTarget(options: Options): void {
+  const appEnv = (process.env.APP_ENV ?? "").trim();
+  if (appEnv && appEnv !== "local") {
+    throw new Error(`seed-operating-costs-demo refuses to run with APP_ENV=${appEnv}; run with APP_ENV=local.`);
+  }
+  let host: string;
+  try {
+    host = new URL(options.databaseUrl).hostname;
+  } catch {
+    throw new Error("seed-operating-costs-demo requires a valid postgres DATABASE_URL.");
+  }
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    throw new Error(`seed-operating-costs-demo refuses to run against a non-loopback database host (${host}).`);
+  }
+}
+
 const options = readOptions(process.argv.slice(2));
+assertSafeTarget(options);
 
 if (options.validateOnly) {
   console.log(JSON.stringify({
