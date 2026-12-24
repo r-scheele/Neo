@@ -4,6 +4,7 @@ import { withCanonicalParticipantLock } from "../identity";
 import type { ChannelRouteDirectory } from "../platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
+import { notificationBody } from "./disclosure";
 import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
 import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
 
@@ -13,10 +14,7 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
   return {
     prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility }) {
       const [first] = intents;
-      const body = intents.length > 1 ? `You have ${intents.length} Neo updates. Open Neo to see them.`
-        : first.eventType === "task_action_required" ? "A Neo task needs your input."
-        : first.data.phase === "completed" ? "A Neo task update is ready."
-        : first.data.phase === "no_change" ? "There is no change to your Neo task." : "A Neo task started.";
+      const body = notificationBody(intents);
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
       const choices = template?.quickReplies.map((reply) => ({ ...reply, id: `${callbackPrefix}${attemptId}:${reply.index}` })) ?? [];
       const components: Array<Record<string, unknown>> = [];
@@ -39,6 +37,7 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         ...(template && { template: { name: template.name, languageCode: template.languageCode, components } }),
       };
       return {
+        content: { body, parameters: template?.bodyParameters ?? [] },
         offer: choices.length ? { id: deliveryId, choices } : undefined,
         async send() {
           try {
@@ -95,7 +94,8 @@ export async function receiveVerifiedNotificationStatuses(
       );
       if (!attempt || (attempt.reference && attempt.reference !== receipt.providerReference) || attempt.state === "rejected") return false;
       const state: ReceiptState = receipt.status === "sent" ? "accepted" : receipt.status;
-      if (state === "failed" && rawBody && reportsMarketingOptOut(rawBody, receipt)) {
+      // Only new evidence counts: a redelivered receipt must not undo a later opt-in.
+      if (state === "failed" && receiptOrder[state] > receiptOrder[attempt.state] && rawBody && reportsMarketingOptOut(rawBody, receipt)) {
         await recordProviderMarketingOptOut(tx, owner.participantId);
       }
       if (receiptOrder[state] > receiptOrder[attempt.state]) {

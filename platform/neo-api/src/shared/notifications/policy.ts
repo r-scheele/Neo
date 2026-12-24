@@ -26,6 +26,9 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   optedOut: false, marketingOptedOut: false, deliveryPreference: "all", includeNoChange: false, quietFrom: 20 * 60, quietTo: 8 * 60, dailyCap: 3, digestMinute: 9 * 60, weeklyDay: 1,
 };
 
+/** No task transition calls into notifications, so a held delivery looks at the task again shortly. */
+const TASK_PAUSE_RECHECK_MS = 60_000;
+
 const block = (blocked: PolicyBlock): NotificationDecision => ({
   eligibility: { mode: "blocked", reasonCode: blocked.reasonCode }, blocked,
 });
@@ -48,7 +51,7 @@ export function decideNotificationDelivery(input: {
   intents: readonly (NotificationIntent & { timezone: string })[]; now: string;
   route?: ChannelRoute; preferences: NotificationPreferences; consent: boolean; identityValid: boolean;
   taskRelevant: boolean; entitled: boolean; superseded: boolean; duplicate: boolean;
-  purposePausedUntil?: string; taskPausedUntil?: string; lastInboundAt?: string; sentToday: number;
+  purposePausedUntil?: string; taskPausedUntil?: string; taskPaused?: boolean; lastInboundAt?: string; sentToday: number;
   providerEligible: boolean; budgetAvailable: boolean; templates: readonly NotificationTemplate[]; maxTemplateAgeMs: number;
 }): NotificationDecision {
   const { now, route, preferences, intents } = input;
@@ -70,6 +73,9 @@ export function decideNotificationDelivery(input: {
   const defer = (until: string, reasonCode: string) => block({ disposition: "defer", until, reasonCode });
   const pausedUntil = pauses.at(-1);
   if (pausedUntil) return defer(pausedUntil, "paused");
+  if (input.taskPaused && !intents.some((intent) => intent.aboutPause)) {
+    return defer(new Date(Date.parse(now) + TASK_PAUSE_RECHECK_MS).toISOString(), "task_paused");
+  }
   const timezone = preferences.timezone ?? first.timezone;
   const quiet = quietUntil(now, timezone, preferences.quietFrom, preferences.quietTo);
   if (quiet) return defer(quiet, "quiet_hours");

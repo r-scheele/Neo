@@ -1021,7 +1021,8 @@ export async function previewDurableOutboxClose(db: AppDatabase, id: string, era
   return {
     providerOutcome: durableProviderOutcome(command),
     providerReference: command.privacyErasedAt ? undefined : command.providerReference,
-    available: usesDurableOutboxDispatch(command) && command.status === "reconciling" && Boolean(command.privacyErasedAt) === erased,
+    available: (usesDurableOutboxDispatch(command) || command.commandType === NEO_NOTIFICATION)
+      && command.status === "reconciling" && Boolean(command.privacyErasedAt) === erased,
     revision: sha256(canonicalJson({ erased, command })),
   };
 }
@@ -1038,20 +1039,23 @@ export async function closeDurableOutboxReconciliationUnknown(
   return closeDurableOutboxUnknown(db, id, actor, note, false, now, revision);
 }
 
+export async function requireOperationsAdmin(tx: AppDatabase, actor: AuditActor) {
+  const operator = actor.actorType !== "admin" ? undefined : await tx.queryOne<{ roles_json: string }>(
+    "SELECT roles_json FROM users WHERE id = $1 AND identity_state = 'active' FOR SHARE", [actor.actorId],
+  );
+  const roles: unknown = operator ? JSON.parse(operator.roles_json) : [];
+  if (!Array.isArray(roles) || !roles.some((role) => role === "ops_admin" || role === "super_admin")) {
+    throw new Error("Only an operations administrator can close a dispatch case.");
+  }
+}
+
 async function closeDurableOutboxUnknown(
   db: AppDatabase, id: string, actor: AuditActor, note: string, erased: boolean, now: string, revision?: string,
 ) {
-  if (actor.actorType !== "admin") throw new Error("Only an operations administrator can close a dispatch case.");
   const reason = required(note, "Operator note");
   if (reason.length > 1000) throw new Error("Operator note must be at most 1000 characters.");
   return db.transaction(async (tx) => {
-    const operator = await tx.queryOne<{ roles_json: string }>(
-      "SELECT roles_json FROM users WHERE id = $1 AND identity_state = 'active' FOR SHARE", [actor.actorId],
-    );
-    const roles: unknown = operator ? JSON.parse(operator.roles_json) : [];
-    if (!Array.isArray(roles) || !roles.some((role) => role === "ops_admin" || role === "super_admin")) {
-      throw new Error("Only an operations administrator can close a dispatch case.");
-    }
+    await requireOperationsAdmin(tx, actor);
     const row = await tx.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
     if (!row || !usesDurableOutboxDispatch({ commandType: row.command_type })
         || Boolean(row.privacy_erased_at) !== erased || row.status !== "reconciling") {

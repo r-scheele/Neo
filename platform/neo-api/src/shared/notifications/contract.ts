@@ -25,6 +25,8 @@ export type NotificationIntent = NotificationEvent & {
   cost: { estimatedMinor: number | null; currency: string };
   correlationId: string;
   requiresEntitlement?: boolean;
+  /** An action-required message about the task's own pause; it is sent while the task is paused. */
+  aboutPause?: true;
 };
 
 export function instant(value: unknown): string | undefined {
@@ -71,7 +73,7 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
   if (!hasOnlyKeys(intent, [
     "version", "eventType", "data", "participantId", "workspaceId", "taskId", "routeId", "purpose", "priority",
     "delivery", "timezone", "deduplicationKey", "groupKey", "supersedeKey", "expiresAt", "sensitivity",
-    "language", "cost", "correlationId", "requiresEntitlement",
+    "language", "cost", "correlationId", "requiresEntitlement", "aboutPause",
   ]) || intent.version !== 1) throw bad();
   if (![intent.participantId, intent.routeId, intent.deduplicationKey, intent.correlationId].every(isKey)
     || ![intent.workspaceId, intent.taskId, intent.groupKey, intent.supersedeKey].every((id) => id === undefined || isKey(id))
@@ -100,6 +102,8 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
   } else {
     throw bad();
   }
+  if (intent.aboutPause !== undefined && (intent.aboutPause !== true || intent.eventType !== "task_action_required"
+    || !intent.taskId || !["immediate", "scheduled"].includes(delivery.mode))) throw bad();
   return { ...intent, timezone, expiresAt, delivery };
 }
 

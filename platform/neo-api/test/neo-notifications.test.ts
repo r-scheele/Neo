@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { promisify } from "node:util";
 import { createAppServer } from "../src/entry/dev-server";
 import { createNeoTask, transitionNeoTask } from "../src/neo-core/tasks";
 import type { ClosedBetaPolicy } from "../src/shared/closed-beta";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { AmbiguousProviderError, getOutboxCommand, ProviderResponseError, replayOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, getOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
-import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../src/shared/identity";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { queueDueRetentionAlert, scheduleRetentionAlert } from "../src/shared/retention-notifications";
 import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
@@ -21,7 +23,7 @@ import {
   closeUnknownNotification, dispatchNotification, NotificationRejectedError, recordNotificationQueueFailure, type NotificationAdapter, type NotificationRuntime,
 } from "../src/shared/notifications/dispatch";
 import {
-  applyNotificationCommand, getNotificationPermission, getNotificationPreferences, parseNotificationCommand,
+  applyNotificationCommand, getNotificationPermission, getNotificationPreferences, notificationCommandReply, parseNotificationCommand,
   setNotificationPause, setNotificationPreferences, setNotificationPurposeConsent,
 } from "../src/shared/notifications/preferences";
 import {
@@ -74,7 +76,8 @@ async function fixture(db: AppDatabase) {
   let now = start;
   const adapter: NotificationAdapter = {
     prepare(input) {
-      return { offer: { id: input.deliveryId }, async send() { sends.push(input); return await send(); } };
+      return { content: { body: "A Neo task update is ready.", parameters: [] }, offer: { id: input.deliveryId },
+        async send() { sends.push(input); return await send(); } };
     },
   };
   const runtime: NotificationRuntime = {
@@ -126,6 +129,13 @@ async function fixture(db: AppDatabase) {
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+async function operationsAdmin(f: Fixture) {
+  await f.db.execute(
+    "INSERT INTO users (id, phone_number, roles_json, created_at, updated_at) VALUES ('ops-fixture', '+2348019600099', $1, $2, $2)",
+    [JSON.stringify(["ops_admin"]), start],
+  );
+  return { actorType: "admin", actorId: "ops-fixture" } as const;
+}
 const draft = {
   name: "neo_task_update", language: "en", version: 1, purpose: "task_updates", category: "utility",
   eventTypes: ["task_progress", "task_action_required"],
@@ -1000,7 +1010,10 @@ test("repair: operations can close a genuinely unknown attempt without any resen
   f.setSend(async () => { throw new AmbiguousProviderError("Fixture lost provider response"); });
   const result = await f.tick();
   await state(f, id, "unknown", "provider_outcome_unknown");
-  assert.equal(await closeUnknownNotification(f.db, f.sends[0].deliveryId, { actorType: "system", actorId: "operator-fixture" }, start), true);
+  const operator = await operationsAdmin(f);
+  await assert.rejects(closeUnknownNotification(f.db, f.sends[0].deliveryId, { actorType: "system", actorId: "other" }, "no record", start),
+    /operations administrator/);
+  assert.equal(await closeUnknownNotification(f.db, f.sends[0].deliveryId, operator, "no record", start), true);
   await state(f, id, "failed", "provider_outcome_unresolved");
   assert.equal((await getOutboxCommand(f.db, result.outbox!.id)).status, "dead_letter");
   await f.tick();
@@ -1070,4 +1083,428 @@ test("repair: an indexed due sweep skips a thousand idle digest scopes", () => w
     );
   });
   assert.match(JSON.stringify(plan), /idx_neo_notification_intent_sweep/);
+}));
+
+const signedBody = (...entry: unknown[]) => JSON.stringify({ object: "whatsapp_business_account", entry });
+const envelope = (messages: unknown[], addressId = route.addressId) => ({
+  id: route.accountId, changes: [{ field: "messages", value: { metadata: { phone_number_id: addressId }, messages } }],
+});
+const textMessage = (id: string, body: string) => ({
+  from: phone.slice(1), id, type: "text", timestamp: String(Date.parse(start) / 1000), text: { body },
+});
+// Same contract as the batch parser owned by the provider: every message, exactly as the single parser returns it.
+const batchMeta = {
+  ...meta,
+  parseInboundWebhookBatch(raw: string) {
+    const source = JSON.parse(raw);
+    return source.entry.flatMap((entry: any) => entry.changes.flatMap((change: any) => change.value.messages.map((message: unknown) =>
+      meta.parseInboundWebhook(signedBody({ id: entry.id, changes: [{ ...change, value: { ...change.value, messages: [message] } }] })))));
+  },
+};
+const receiveSigned = (f: Fixture, raw: string,
+  extra: Partial<Parameters<typeof receiveWhatsAppCallback>[1]> & { receiveApplicationStatuses?: () => Promise<boolean> } = {}) =>
+  receiveWhatsAppCallback(f.db, {
+    provider: batchMeta, rawBody: raw, signature: signature(raw), channelRoutes: routes, environment: "test", now: f.now, ...extra,
+  });
+const storedMessageIds = async (f: Fixture) => (await f.db.query<{ provider_event_id: string }>(
+  "SELECT provider_event_id FROM inbox_events WHERE event_type = 'whatsapp_message' ORDER BY provider_event_id",
+)).map((row) => row.provider_event_id.split(":")[1]);
+
+async function heldParticipantLock(f: Fixture) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let held!: () => void;
+  const acquired = new Promise<void>((resolve) => { held = resolve; });
+  const done = withCanonicalParticipantLock(f.db, phone, async () => { held(); await gate; });
+  await acquired;
+  return { release, done };
+}
+
+test("repair2: inbound NUL or lone-surrogate text is accepted and a later STOP still applies", () => withDb(async (f) => {
+  await f.allow();
+  for (const body of ["hi \u0000 there", "cut \ud83d"]) {
+    assert.equal((await f.inbound(start, { body }))?.event.status, "pending");
+  }
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+  await f.inbound(start, { body: "STOP" });
+  const later = await f.publish();
+  await state(f, later.id, "suppressed", "opted_out");
+}));
+
+test("repair2: migration 186 applies over an existing inbox row with unreadable text", () => withDb(async (f) => {
+  await f.db.execute("DROP TRIGGER IF EXISTS neo_notification_erased_ingress ON inbox_events");
+  await f.db.execute("DROP FUNCTION IF EXISTS neo_notification_drop_erased_ingress");
+  await f.db.execute("DROP INDEX IF EXISTS idx_neo_notification_verified_inbox");
+  for (const table of ["ingress", "attempts", "intents", "deliveries", "templates", "permissions", "preferences", "windows"]) {
+    await f.db.execute(`DROP TABLE IF EXISTS neo_notification_${table} CASCADE`);
+  }
+  await f.db.execute("DELETE FROM schema_migrations WHERE id = '186_neo_notifications.sql'");
+  await receiveInboxEvent(f.db, {
+    provider: "meta", eventType: "whatsapp_message", providerEventId: "before-186", conversationKey: "before-186",
+    payload: { body: "hi \u0000 there", caption: "cut \ud83d" },
+  });
+  await runMigrations(f.db);
+}));
+
+test("repair2: a batched sensitive message reaches the hook unredacted and is stored redacted", () => withDb(async (f) => {
+  const identity = {
+    from: phone.slice(1), id: "wamid.identity", type: "interactive", timestamp: String(Date.parse(start) / 1000),
+    interactive: { type: "nfm_reply", nfm_reply: { name: "flow", body: "Sent",
+      response_json: JSON.stringify({ flow_key: "seller_identity", nin: "12345678901", flow_token: "fixture-token" }) } },
+  };
+  const seen: unknown[] = [];
+  await receiveSigned(f, signedBody(envelope([textMessage("wamid.hello", "Hello"), identity])), {
+    prepareSensitiveEvent: async (event) => { seen.push(event.flowResponse?.nin); return event; },
+  });
+  assert.deepEqual(seen, [undefined, "12345678901"]);
+  assert.deepEqual(await storedMessageIds(f), ["wamid.hello", "wamid.identity"]);
+  const stored = await f.db.query<{ payload_json: string }>("SELECT payload_json FROM inbox_events");
+  assert.ok(stored.every((row) => !row.payload_json.includes("12345678901")));
+}));
+
+for (const order of ["bad-first", "good-first"] as const) {
+  test(`repair2: an unregistered number does not drop the valid messages in a batch (${order})`, () => withDb(async (f) => {
+    await f.allow();
+    const good = envelope([textMessage("wamid.stop", "STOP")]);
+    const bad = envelope([textMessage("wamid.unrouted", "Hello")], "not-registered");
+    const receipt = await receiveSigned(f, signedBody(...(order === "bad-first" ? [bad, good] : [good, bad])));
+    assert.equal(receipt?.duplicate, false);
+    assert.deepEqual(await storedMessageIds(f), ["wamid.stop"]);
+    assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  }));
+}
+
+test("repair2: a batch with only unregistered numbers is still refused", () => withDb(async (f) => {
+  await assert.rejects(receiveSigned(f, signedBody(envelope([textMessage("wamid.unrouted", "Hello")], "not-registered"))), /not registered/);
+}));
+
+test("repair2: one failed message stores the others and still asks for redelivery", () => withDb(async (f) => {
+  const raw = signedBody(envelope([textMessage("wamid.fails", "one"), textMessage("wamid.works", "two")]));
+  await assert.rejects(receiveSigned(f, raw, {
+    prepareSensitiveEvent: async (event) => { if (event.body === "one") throw new Error("fixture stage failure"); return event; },
+  }));
+  assert.deepEqual(await storedMessageIds(f), ["wamid.works"]);
+  await receiveSigned(f, raw);
+  assert.deepEqual(await storedMessageIds(f), ["wamid.fails", "wamid.works"]);
+}));
+
+test("repair2: an empty verified batch is acknowledged and stores no message", () => withDb(async (f) => {
+  const raw = signedBody(envelope([textMessage("wamid.unsupported", "Hello")]));
+  const receipt = await receiveSigned(f, raw, { provider: { ...meta, parseInboundWebhookBatch: () => [] } as typeof meta });
+  assert.equal(receipt?.event.eventType, "whatsapp_status");
+  assert.deepEqual(await storedMessageIds(f), []);
+}));
+
+test("repair2: ingress never waits on the participant lock, and the stored STOP applies before a send", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  const lock = await heldParticipantLock(f);
+  const messages = Promise.all(["STOP", ...Array(9).fill("Hello")].map((body) => f.inbound(start, { body })));
+  const accepted = await Promise.race([messages.then(() => true), delay(8_000, false, { ref: false })]);
+  lock.release();
+  await Promise.all([lock.done, messages]);
+  assert.equal(accepted, true);
+  await f.tick();
+  await state(f, id, "suppressed", "opted_out");
+  assert.equal(f.sends.length, 0);
+}));
+
+test("repair2: the same message delivered twice at once is stored once", () => withDb(async (f) => {
+  const receipts = await Promise.all(Array.from({ length: 4 }, () => f.inbound(start, { body: "STOP", eventId: "wamid.twice" })));
+  assert.equal(receipts.filter((receipt) => !receipt!.duplicate).length, 1);
+  assert.deepEqual(await storedMessageIds(f), ["wamid.twice"]);
+}));
+
+test("repair2: a choice made after a pending STOP is not undone by it", () => withDb(async (f) => {
+  await f.inbound(start);
+  const lock = await heldParticipantLock(f);
+  const stop = f.inbound(start, { body: "STOP" });
+  await Promise.race([stop, delay(5_000, undefined, { ref: false })]);
+  lock.release();
+  await Promise.all([lock.done, stop]);
+  await setNotificationPreferences(f.db, f.participantId, { optedOut: false });
+  await f.allow();
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+}));
+
+for (const [where, needle, code] of [
+  ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "57P01"],
+  ["participant lookup", "FROM users WHERE id = $1 AND identity_state", "40001"],
+  ["delivery lookup", "FROM neo_notification_deliveries WHERE outbox_id", "53300"],
+] as const) {
+  test(`repair2: a transient ${code} at the ${where} retries instead of dead-lettering`, () => withDb(async (f) => {
+    await f.allow();
+    await f.inbound(start);
+    const { id } = await f.publish();
+    let thrown = false;
+    const flaky = new Proxy(f.db, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === "queryOne") return async (sql: string, params?: unknown[]) => {
+        if (!thrown && sql.includes(needle)) { thrown = true; throw Object.assign(new Error("fixture database failure"), { code }); }
+        return await target.queryOne(sql, params);
+      };
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const pass = await runDurableWorkerOnce(f.db, {
+      inbox: () => ({}), notificationsEnabled: true,
+      outbox: (command) => dispatchNotification(flaky, command, f.runtime),
+      afterOutboxFailure: (command) => recordNotificationQueueFailure(f.db, command, f.now),
+    }, { workerId: "flaky", now: f.now, clock: () => f.now });
+    assert.equal(thrown, true);
+    assert.equal(pass.outbox?.status, "retry");
+    f.setNow(shift(start, 5 * minute));
+    await f.tick();
+    await state(f, id, "accepted");
+    assert.equal(f.sends.length, 1);
+  }));
+}
+
+test("repair2: operators can find and close an unknown notification from the queue CLI", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const { id } = await f.publish();
+  f.setSend(async () => { throw new AmbiguousProviderError("Fixture lost provider response"); });
+  const pass = await f.tick();
+  const operator = await operationsAdmin(f);
+  const url = new URL(testPostgresDatabaseUrl());
+  url.searchParams.set("options", `-c search_path=${(await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name}`);
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/queue-ops.ts", ...args], {
+    env: { ...process.env, APP_ENV: "test", DATABASE_URL: url.toString() },
+  })).stdout);
+  const commandId = pass.outbox!.id;
+  assert.deepEqual((await cli("inspect")).unknownNotifications.map((item: { outboxId: string }) => item.outboxId), [commandId]);
+  const preview = await cli("close-unknown", commandId);
+  assert.equal(preview.available, true);
+  const apply = ["close-unknown", commandId, "--apply", "--note=provider has no record", `--revision=${preview.revision}`];
+  await assert.rejects(cli(...apply, "--actor=" + f.participantId), /operations administrator/);
+  await cli(...apply, "--actor=" + operator.actorId);
+  await state(f, id, "failed", "provider_outcome_unresolved");
+  assert.equal((await getOutboxCommand(f.db, commandId)).status, "dead_letter");
+  assert.deepEqual((await cli("inspect")).unknownNotifications, []);
+  assert.equal(f.sends.length, 1);
+}));
+
+test("repair2: only a fresh marketing opt-in clears a provider marketing opt-out", () => withDb(async (f) => {
+  await f.allow("price_drop_alerts");
+  await f.inbound(start);
+  const first = await f.publish({ purpose: "price_drop_alerts" });
+  f.setSend(async () => ({ providerReference: "wamid.opted-out" }));
+  await f.tick();
+  const receipt = receiptFor(f, "failed", "wamid.opted-out");
+  const raw = signedBody({ id: route.accountId, changes: [{ field: "messages", value: {
+    metadata: { phone_number_id: route.addressId }, statuses: [{
+      id: receipt.providerReference, recipient_id: receipt.recipient, status: receipt.status,
+      biz_opaque_callback_data: receipt.callbackData, errors: [{ code: 131050 }],
+    }],
+  } }] });
+  const deliverReceipt = () => receiveSigned(f, raw, { provider: meta, receiveApplicationStatuses: async () => false });
+  await deliverReceipt();
+  await state(f, first.id, "failed", "provider_delivery_failed");
+  await f.inbound(start, { body: "Hello again" });
+  await f.allow("task_updates");
+  await state(f, (await f.publish({ purpose: "price_drop_alerts" })).id, "queued");
+  await f.tick();
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).marketingOptedOut, true);
+
+  await f.allow("price_drop_alerts");
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).marketingOptedOut, false);
+  await deliverReceipt();
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).marketingOptedOut, false);
+  f.setSend(async () => ({ providerReference: "wamid.after-opt-in" }));
+  const fresh = await f.publish({ purpose: "price_drop_alerts" });
+  await f.tick();
+  await state(f, fresh.id, "accepted");
+  assert.equal((await getNotificationPermission(f.db, f.participantId, "purpose", "apartment_match_alerts"))?.granted, undefined);
+}));
+
+test("repair2: stop phrases are whole messages and replies name what was turned off", () => {
+  for (const body of ["please stop", "Stop, please", "Please, stop.", "opt-out", "stop alerts", "Stop all alerts!", "stop\n"]) {
+    assert.deepEqual(parseNotificationCommand(body), { kind: "stop_all" }, body);
+  }
+  for (const body of ["Stop promotions", "Please stop promotions.", "stop promotions please"]) {
+    assert.deepEqual(parseNotificationCommand(body), { kind: "stop_marketing" }, body);
+  }
+  for (const body of ["don't stop", "stop the search", "please stop by tomorrow", "how do I stop alerts?", "bus stop",
+    "stop please stop", "stop alerts for Yaba", "stop promotions and keep the rest", "please", "stopped"]) {
+    assert.equal(parseNotificationCommand(body), undefined, body);
+  }
+  const off = (body: string) => notificationCommandReply(parseNotificationCommand(body)!);
+  assert.equal(off("stop price alerts"), "Price drop alerts are off.");
+  assert.equal(off("stop apartment alerts"), "Apartment alerts are off.");
+  assert.equal(off("stop scholarship alerts"), "Scholarship alerts are off.");
+  assert.equal(off("stop job updates"), "Job updates are off.");
+  assert.equal(off("stop task updates"), "Task updates are off.");
+  assert.equal(off("stop promotions"), "Price drop, apartment and scholarship alerts are off.");
+  assert.equal(notificationCommandReply({ kind: "list" }, ["price_drop_alerts", "apartment_match_alerts"]),
+    "Enabled: price drop alerts, apartment match alerts.");
+});
+
+test("repair2: a signed stop-promotions message turns off marketing and keeps task updates", () => withDb(async (f) => {
+  for (const purpose of ["task_updates", "price_drop_alerts", "apartment_match_alerts"] as const) await f.allow(purpose);
+  await f.inbound(start, { body: "Stop promotions" });
+  const granted = async (purpose: string) => (await getNotificationPermission(f.db, f.participantId, "purpose", purpose))?.granted;
+  assert.equal(await granted("price_drop_alerts"), false);
+  assert.equal(await granted("apartment_match_alerts"), false);
+  assert.equal(await granted("task_updates"), true);
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+}));
+
+test("repair2: moving the summary time earlier applies today, and never sends a second summary that day", () => withDb(async (f) => {
+  await f.allow();
+  await setNotificationPreferences(f.db, f.participantId, { digestMinute: 19 * 60 });
+  f.setNow("2026-12-21T10:00:00.000Z");
+  await f.publish({ delivery: { mode: "daily_digest" } });
+  f.setNow("2026-12-21T18:00:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 1);
+  f.setNow("2026-12-22T07:00:00.000Z");
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("send my summaries at 10 am")!, f.now);
+  await f.publish({ delivery: { mode: "daily_digest" } });
+  f.setNow("2026-12-22T08:59:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 0);
+  f.setNow("2026-12-22T09:00:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 1);
+
+  f.setNow("2026-12-22T11:00:00.000Z");
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("send my summaries at 7 pm")!, f.now);
+  await f.publish({ delivery: { mode: "daily_digest" } });
+  f.setNow("2026-12-22T18:00:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 0);
+  f.setNow("2026-12-23T18:00:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 1);
+}));
+
+test("repair2: unusable participants at the head of the sweep do not starve other summaries", () => withDb(async (f) => {
+  await f.allow();
+  const stored = JSON.stringify({ ...f.make({ delivery: { mode: "daily_digest" } }), timezone: "Africa/Lagos" });
+  await f.db.transaction(async (tx) => {
+    await tx.execute("SET LOCAL session_replication_role = replica");
+    await tx.execute(`INSERT INTO users (id, phone_number, roles_json, created_at, updated_at)
+      SELECT 'sweep-' || i, 'legacy-' || i, '[]', $1, $1 FROM generate_series(1, 3) i`, [start]);
+    await tx.execute(`INSERT INTO neo_notification_intents (id, participant_id, route_id, purpose, deduplication_key,
+        delivery_mode, expires_at, digest_due_at, created_at, intent)
+      SELECT 'dead-' || i, 'sweep-' || i, 'commerce-test', 'task_updates', 'dead', 'daily_digest', $2, $1, $1, $3::jsonb
+      FROM generate_series(1, 3) i`, [shift(start, -day), shift(start, 5 * day), stored]);
+  });
+  f.setNow(shift(start, -5 * 60 * minute));
+  await f.publish({ delivery: { mode: "daily_digest" } });
+  f.setNow(start);
+  let created = 0;
+  for (let i = 0; i < 3; i += 1) created += await sweepNotificationDigests(f.db, f.now, 2);
+  assert.equal(created, 1);
+}));
+
+test("repair2: erasing inbound messages removes their waiting notification rows", () => withDb(async (f) => {
+  const waiting = ["+2348019600021", "+2348019600022"];
+  for (const sender of waiting) await f.inbound(start, { sender });
+  const rows = async () => (await f.db.query<{ phone: string }>("SELECT phone FROM neo_notification_ingress ORDER BY phone")).map((row) => row.phone);
+  assert.deepEqual(await rows(), waiting);
+  await f.db.execute("UPDATE inbox_events SET payload_json = '{}' WHERE conversation_key LIKE $1", [`%${waiting[1]}`]);
+  assert.deepEqual(await rows(), [waiting[0]]);
+  const participant = (await resolveCanonicalParticipant(f.db, canonicalEntryFromVerifiedRoute(route, waiting[0])!))!.userId;
+  await eraseParticipantNotifications(f.db, participant, f.now);
+  assert.deepEqual(await rows(), []);
+}));
+
+const tamperPhase = (f: Fixture, id: string, value: string) => f.db.execute(
+  "UPDATE neo_notification_intents SET intent = jsonb_set(intent, '{data,phase}', to_jsonb($2::text)) WHERE id = $1", [id, value],
+);
+const refusals = async (f: Fixture) => (await f.db.query<{ after_snapshot: string }>(
+  "SELECT after_snapshot FROM audit_logs WHERE action = 'outbound_pii_guard_triggered'",
+)).map((row) => JSON.parse(row.after_snapshot).reason);
+
+test("repair3: a sensitive template parameter is refused before the provider is called", () => withDb(async (f) => {
+  await f.allow();
+  const definition = { ...draft, eventTypes: [...draft.eventTypes], quickReplies: [],
+    variables: [{ field: "phase" as const, maxLength: 32, sensitivity: "public" as const }] };
+  await proposeNotificationTemplate(f.db, route, definition);
+  await saveNotificationTemplateSnapshot(f.db, route, [{ name: definition.name, language: definition.language, version: 1,
+    category: "utility", status: "approved", bodyVariableCount: 1, quickReplyIndices: [] }], start);
+  let calls = 0;
+  f.runtime.adapters = new Map([[route.routeId, createNotificationWhatsAppAdapter({
+    ...meta, async sendMessage() { calls += 1; return { providerMessageId: "wamid.leak", status: "sent" as const, rawPayload: {} }; },
+  })]]);
+  const { id } = await f.publish();
+  await tamperPhase(f, id, otherPhone);
+  await f.tick();
+  assert.equal(calls, 0);
+  await state(f, id, "suppressed", "disclosure_blocked");
+  assert.deepEqual(await refusals(f), ["field_outside_purpose"]);
+}));
+
+test("repair3: free text in an outbound body is refused before the provider is called", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  let calls = 0;
+  f.runtime.adapters = new Map([[route.routeId, { prepare: () => ({
+    content: { body: `Call ${otherPhone} about your viewing.`, parameters: [] },
+    async send() { calls += 1; return { providerReference: "wamid.leak" }; },
+  }) }]]);
+  const { id } = await f.publish();
+  await f.tick();
+  assert.equal(calls, 0);
+  await state(f, id, "suppressed", "disclosure_blocked");
+  assert.deepEqual(await refusals(f), ["field_outside_purpose"]);
+}));
+
+test("repair3: a stored sensitive value is refused before a digest is enqueued", () => withDb(async (f) => {
+  await f.allow();
+  f.setNow("2026-12-22T07:00:00.000Z");
+  const { id } = await f.publish({ delivery: { mode: "daily_digest" } });
+  await tamperPhase(f, id, "6.5244, 3.3792");
+  f.setNow("2026-12-22T08:05:00.000Z");
+  assert.equal(await sweepNotificationDigests(f.db, f.now), 0);
+  await state(f, id, "suppressed", "disclosure_blocked");
+  assert.equal(await f.db.queryOne("SELECT 1 FROM outbox_commands WHERE command_type = 'neo_notification'"), undefined);
+}));
+
+test("repair4: a paused task holds its notifications until resumed, except the one about the pause", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start);
+  const task = await createNeoTask(f.db, f.actor, {
+    requestId: randomUUID(), purpose: "Check a fixture", definition: { version: 1, completion: { kind: "verified_fact" } },
+  }, start);
+  const drain = async () => { for (let round = 0; round < 4; round += 1) await f.tick(); };
+  const queued = await f.publish({ taskId: task.id });
+  const scheduled = await f.publish({ taskId: task.id, delivery: { mode: "scheduled", at: shift(start, minute) } });
+  const paused = await transitionNeoTask(f.db, f.actor, {
+    taskId: task.id, expectedVersion: task.version, requestId: randomUUID(), action: { operation: "pause" },
+  }, start);
+  const review = { taskId: task.id, eventType: "task_action_required", data: { action: "review" }, priority: "action_required" } as const;
+  const unrelated = await f.publish(review);
+  const aboutPause = await f.publish({ ...review, aboutPause: true });
+
+  f.setNow(shift(start, minute));
+  await drain();
+  await state(f, aboutPause.id, "accepted");
+  for (const held of [queued, scheduled, unrelated]) await state(f, held.id, "deferred", "task_paused");
+  f.setNow(shift(start, day));
+  await drain();
+  assert.equal(f.sends.length, 1);
+
+  await transitionNeoTask(f.db, f.actor, {
+    taskId: task.id, expectedVersion: paused.version, requestId: randomUUID(), action: { operation: "resume" },
+  }, f.now);
+  await f.inbound(f.now);
+  await setNotificationPreferences(f.db, f.participantId, { dailyCap: 10 });
+  f.setNow(shift(f.now, minute));
+  await drain();
+  for (const released of [queued, scheduled, unrelated]) await state(f, released.id, "accepted");
+  assert.equal(f.sends.length, 4);
+}));
+
+test("repair4: only an immediate action-required task message can be marked as about the pause", () => withDb(async (f) => {
+  await f.allow();
+  const task = await createNeoTask(f.db, f.actor, {
+    requestId: randomUUID(), purpose: "Check a fixture", definition: { version: 1, completion: { kind: "verified_fact" } },
+  }, start);
+  const review = { eventType: "task_action_required", data: { action: "review" }, priority: "action_required", aboutPause: true } as const;
+  for (const patch of [
+    { ...review }, { ...review, taskId: task.id, delivery: { mode: "daily_digest" } as const },
+    { taskId: task.id, aboutPause: true } as const,
+  ]) await assert.rejects(f.publish(patch), /Invalid notification intent/);
 }));

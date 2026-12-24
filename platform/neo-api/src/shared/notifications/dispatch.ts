@@ -3,11 +3,13 @@ import { insertAuditLogAsync, type AuditActor } from "../audit";
 import type { AppDatabase } from "../db";
 import {
   AmbiguousProviderError, completeOutboxCommand, deferOutboxCommand, failOutboxCommand,
-  getOutboxCommand, isRetryableDurablePreDispatchDatabaseError, lockMessageClaim, NEO_NOTIFICATION, TransientProviderError, type OutboxCommand,
+  getOutboxCommand, isRetryableDurablePreDispatchDatabaseError, lockMessageClaim, NEO_NOTIFICATION, previewDurableOutboxClose,
+  requireOperationsAdmin, TransientProviderError, type OutboxCommand,
 } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
 import { notificationCategory, type NotificationIntent } from "./contract";
+import { guardNotificationContent } from "./disclosure";
 import { decideNotificationDelivery, notificationSuppression, type DeliveryEligibility } from "./policy";
 import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding, recordProviderMarketingOptOut, syncNotificationInbox } from "./preferences";
 import {
@@ -29,7 +31,11 @@ type SendInput = {
 
 export type NotificationAdapter = {
   // Preparing an offer/payload must be local. Only send() may contact the provider.
-  prepare(input: SendInput): { offer?: unknown; send(): Promise<{ providerReference: string }> };
+  // content is every string send() puts in front of the recipient; the disclosure guard checks it first.
+  prepare(input: SendInput): {
+    content: { body: string; parameters: readonly string[] };
+    offer?: unknown; send(): Promise<{ providerReference: string }>;
+  };
 };
 
 export class NotificationRejectedError extends Error {
@@ -64,6 +70,12 @@ export function notificationQueue(runtime: NotificationRuntime) {
   });
 }
 
+/** Nothing has reached the provider yet, so a dropped or busy database is retried. */
+function retryBeforeSend(error: unknown): never {
+  if (isRetryableDurablePreDispatchDatabaseError(error)) throw new TransientProviderError("Notification preparation requires a retry.");
+  throw error;
+}
+
 function canUseClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now: string) {
   return lockMessageClaim(db, command).then((expires) => Boolean(expires && expires > now));
 }
@@ -83,17 +95,17 @@ async function loadDelivery(db: AppDatabase, commandId: string) {
 export async function dispatchNotification(db: AppDatabase, command: OutboxCommand<unknown, string>, runtime: NotificationRuntime) {
   if (command.commandType !== NEO_NOTIFICATION || command.domain !== NOTIFICATION_DOMAIN
     || command.commandContractVersion !== NOTIFICATION_COMMAND_VERSION || !runtime.enabled) return;
-  const delivery = await loadDelivery(db, command.id);
+  const delivery = await loadDelivery(db, command.id).catch(retryBeforeSend);
   if (!delivery) return;
   const clock = runtime.clock ?? (() => new Date().toISOString());
-  const participant = await notificationParticipant(db, delivery.participant_id);
+  const participant = await notificationParticipant(db, delivery.participant_id).catch(retryBeforeSend);
   if (!participant) {
     await db.transaction(async (tx) => {
       const now = clock();
       if (await canUseClaim(tx, command, now) && await loadDelivery(tx, command.id)) {
         await finishWithoutSend(tx, command, delivery.id, "suppressed", "destination_unavailable", now);
       }
-    });
+    }).catch(retryBeforeSend);
     return;
   }
 
@@ -131,10 +143,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       return;
     }
     return await prepareAttempt(tx, command, current, participant.phone, runtime, clock);
-  }, { requireTopLevel: true })).catch((error: unknown) => {
-    if (isRetryableDurablePreDispatchDatabaseError(error)) throw new TransientProviderError("Notification preparation requires a retry.");
-    throw error;
-  });
+  }, { requireTopLevel: true })).catch(retryBeforeSend);
   if (!prepared) return;
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
@@ -191,12 +200,13 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", result.providerReference), now);
     } else {
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1", [prepared.attemptId, now]);
-      if (result.reason === "provider_opt_out" && prepared.category === "marketing") {
-        await recordProviderMarketingOptOut(tx, delivery.participant_id);
-      }
       const error = result.retry ? new TransientProviderError(result.reason ?? "provider_rejected") : new Error(result.reason);
       const failed = await failOutboxCommand(tx, command as OutboxCommand, error, now);
       await updateDelivery(tx, delivery.id, failed.status === "retry" ? "deferred" : "failed", result.reason ?? null, now, true);
+      // After this delivery is settled, so the opt-out suppresses only work still waiting.
+      if (result.reason === "provider_opt_out" && prepared.category === "marketing") {
+        await recordProviderMarketingOptOut(tx, delivery.participant_id);
+      }
     }
     return true;
   })).catch(async () => {
@@ -299,7 +309,7 @@ async function prepareAttempt(
     intents: allowed, now: at, route, preferences, consent: grant?.granted === true,
     identityValid, taskRelevant: taskRelevant && (!task?.deadline || task.deadline.getTime() > Date.parse(at)),
     entitled: true, superseded: false, duplicate: false,
-    purposePausedUntil: grant?.pausedUntil, taskPausedUntil: taskPause?.pausedUntil,
+    purposePausedUntil: grant?.pausedUntil, taskPausedUntil: taskPause?.pausedUntil, taskPaused: task?.state === "paused",
     lastInboundAt: window?.last.toISOString(), sentToday: rate?.count ?? 0, providerEligible: routeValid && Boolean(adapter),
     budgetAvailable, templates, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
   });
@@ -322,6 +332,10 @@ async function prepareAttempt(
   const attemptId = randomUUID();
   const eligibility = decision.eligibility;
   const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility });
+  const disclosure = await guardNotificationContent(tx, {
+    eventId: delivery.id, tenantId: route.tenantId, participantId: first.participantId, ...prepared.content,
+  });
+  if (!disclosure.allowed) return await finishWithoutSend(tx, command, delivery.id, "suppressed", "disclosure_blocked", decisionTime);
   const offer = prepared.offer === undefined ? null : JSON.stringify(prepared.offer);
   if (offer && Buffer.byteLength(offer) > 8192) throw new Error("Notification offer exceeds the storage limit.");
   await tx.execute(
@@ -391,11 +405,26 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
   });
 }
 
-/** Operations can close an unresolved attempt while preserving late signed delivery evidence. */
+/** Deliveries whose outcome is unknown and still wait for a receipt or an operator. */
+export function listUnknownNotifications(db: AppDatabase, limit = 100) {
+  return db.query<{ deliveryId: string; outboxId: string; updatedAt: Date; providerReference: string | null }>(
+    `SELECT delivery.id AS "deliveryId", delivery.outbox_id AS "outboxId", delivery.updated_at AS "updatedAt",
+       attempt.provider_reference AS "providerReference"
+     FROM neo_notification_deliveries delivery
+     JOIN outbox_commands command ON command.id = delivery.outbox_id AND command.status = 'reconciling'
+     JOIN neo_notification_attempts attempt ON attempt.delivery_id = delivery.id AND attempt.state = 'unknown'
+     WHERE delivery.state = 'unknown' ORDER BY delivery.updated_at, delivery.id LIMIT $1`, [limit],
+  );
+}
+
+/** Operations can close an unresolved attempt while preserving late signed delivery evidence. Nothing is resent. */
 export async function closeUnknownNotification(
-  db: AppDatabase, deliveryId: string, actor: AuditActor, now: string,
+  db: AppDatabase, deliveryId: string, actor: AuditActor, note: string, now = new Date().toISOString(), revision?: string,
 ): Promise<boolean> {
+  const reason = note.trim();
+  if (!reason || reason.length > 1000) throw new Error("Operator note must be 1 to 1000 characters.");
   return await db.transaction(async (tx) => {
+    await requireOperationsAdmin(tx, actor);
     const row = await tx.queryOne<{ outbox_id: string }>(
       `SELECT delivery.outbox_id FROM neo_notification_deliveries delivery
        JOIN outbox_commands command ON command.id = delivery.outbox_id
@@ -403,13 +432,17 @@ export async function closeUnknownNotification(
        FOR UPDATE OF command, delivery`, [deliveryId],
     );
     if (!row) return false;
+    if (revision && (await previewDurableOutboxClose(tx, row.outbox_id, false)).revision !== revision) {
+      throw new Error("The command changed. Preview it again.");
+    }
     await tx.execute(
       `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed',
          error_type = 'NotificationOutcomeClosedUnknown', updated_at = $2 WHERE id = $1`, [row.outbox_id, now],
     );
     await updateDelivery(tx, deliveryId, "failed", "provider_outcome_unresolved", now);
     await insertAuditLogAsync(tx, { actor, action: "notification.closed_unknown", entityType: "outbox_command",
-      entityId: row.outbox_id, before: { state: "unknown" }, after: { state: "failed", reasonCode: "provider_outcome_unresolved" } });
+      entityId: row.outbox_id, before: { state: "unknown" },
+      after: { state: "failed", reasonCode: "provider_outcome_unresolved", note: reason } });
     return true;
   });
 }
