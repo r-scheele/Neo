@@ -409,20 +409,31 @@ test("a post moved to a new requisition leaves the shared record", async () => {
   assert.deepEqual((await db.query<{ requisition: string }>("SELECT facts->>'requisitionId' AS requisition FROM neo_opportunities ORDER BY 1")).map((row) => row.requisition), ["REQ-1", "REQ-900"]);
 });
 
-for (const [name, bad] of [
-  ["a deadline past year 9999", { application_deadline: "9999-12-31T23:59:59-05:00" }],
-  ["a deadline in year 0", { application_deadline: "0000-01-01T00:00:00Z" }],
-  ["a publication date in year 0", { first_published: "0000-01-01T00:00:00Z" }],
-  ["a link too long once encoded", { absolute_url: `https://boards.greenhouse.io/${"求".repeat(1_900)}` }],
-] as const) {
-  test(`${name} rejects its own record and nothing else`, async () => {
-    const source = await approved("greenhouse");
-    board(greenhouseJob(1), greenhouseJob(2, bad));
+test("a link too long once encoded rejects its own record and nothing else", async () => {
+  const source = await approved("greenhouse");
+  board(greenhouseJob(1), greenhouseJob(2, { absolute_url: `https://boards.greenhouse.io/${"求".repeat(1_900)}` }));
+  const run = await refresh(source);
+  assert.deepEqual([run.outcome, run.parsed, run.rejected], ["complete", 2, 1]);
+  assert.deepEqual(await db.query("SELECT external_id FROM neo_opportunity_listings"), [{ external_id: "1" }]);
+});
+
+test("a date that stands for no date leaves the job in place with an unclear deadline", async () => {
+  const source = await approved("greenhouse");
+  const person = await customer({ experienceYears: 5 });
+  board(greenhouseJob(1, { application_deadline: "2027-01-05T00:00:00Z" }));
+  await refresh(source);
+  assert.equal((await match(person)).counts.eligible, 1);
+  // The whole board uses such dates, and the edited job must not keep its old deadline.
+  for (const date of ["9999-12-31T23:59:59-05:00", "0000-01-01T00:00:00Z", "0001-01-01T00:00:00Z"]) {
+    clock += 2 * HOUR;
+    board(greenhouseJob(1, { application_deadline: date, first_published: date }), greenhouseJob(2, { application_deadline: date, first_published: date }));
     const run = await refresh(source);
-    assert.deepEqual([run.outcome, run.parsed, run.rejected], ["complete", 2, 1]);
-    assert.deepEqual(await db.query("SELECT external_id FROM neo_opportunity_listings"), [{ external_id: "1" }]);
-  });
-}
+    assert.deepEqual([run.outcome, run.rejected], ["complete", 0], date);
+    const rows = await db.query<{ facts: Record<string, unknown>; deadline_at: Date | null }>("SELECT facts, deadline_at FROM neo_opportunities");
+    assert.deepEqual(rows.map(({ facts, deadline_at }) => [facts.deadline, facts.publishedAt, facts.unclear, deadline_at]), Array(2).fill([undefined, undefined, ["deadline"], null]), date);
+    assert.deepEqual((await match(person)).matches.map(({ verdict, reasons }) => [verdict, reasons[0]!.code]), Array(2).fill(["uncertain", "deadline_unknown"]));
+  }
+});
 
 test("names that grow when normalised, and hidden direction marks, are stored safely", async () => {
   const source = await approved("greenhouse", { issuerName: "ﷺ".repeat(200) });
@@ -432,7 +443,9 @@ test("names that grow when normalised, and hidden direction marks, are stored sa
   assert.equal((await refresh(source)).outcome, "complete");
   assert.equal((await db.queryOne<{ title: string }>("SELECT record->>'title' AS title FROM neo_opportunity_listings WHERE external_id = '2'"))!.title, "Nurse esrun");
   const entry = { id: "1", title: "Nurse", url: "https://feeds.neo.test/1", summary: "", publishedAt: "+010000-01-01T00:00:00.000Z" };
-  assert.deepEqual(mapFeedEntry(entry as unknown as Parameters<typeof mapFeedEntry>[0], { issuerName: "x", authoritative: false, linkHosts: ["feeds.neo.test"] }), { externalId: "1", rejected: "invalid" });
+  assert.deepEqual(mapFeedEntry(entry as unknown as Parameters<typeof mapFeedEntry>[0], { issuerName: "x", authoritative: false, linkHosts: ["feeds.neo.test"] }), {
+    externalId: "1", originalUrl: "https://feeds.neo.test/1", facts: { title: "Nurse", url: "https://feeds.neo.test/1", applyUrl: "https://feeds.neo.test/1" },
+  });
 });
 
 test("a dead-lettered refresh backs off and then starts again", async () => {
@@ -463,15 +476,15 @@ test("placeholder requisition IDs never merge openings", async () => {
   assert.equal((await db.query("SELECT 1 FROM neo_opportunities WHERE facts ? 'requisitionId'")).length, 0);
 });
 
-test("a careers page shared by two sources flags a possible duplicate and never merges", async () => {
-  for (const title of ["Nurse", "Welder"]) {
-    respond = (_request, response) => {
-      response.writeHead(200, { "content-type": "application/rss+xml" }).end(rssFeed([{ id: title, title, link: "https://feeds.neo.test/careers" }]));
-    };
-    await refresh(await approved("feed"));
-  }
-  assert.deepEqual(await separate(), { open: 2, flagged: 1 });
-});
+for (const page of ["careers", "careers?p=2", "careers?id=2", "careers#section-2", "careers/page-2"]) {
+  test(`a shared page (${page}) flags a possible duplicate and never merges`, async () => {
+    for (const [index, title] of ["Nurse", "Driver"].entries()) {
+      board(greenhouseJob(index + 1, { title, requisition_id: null, absolute_url: `https://boards.greenhouse.io/${page}` }));
+      await refresh(await approved("greenhouse"));
+    }
+    assert.deepEqual(await separate(), { open: 2, flagged: 1 });
+  });
+}
 
 test("hash-routed openings on one page stay apart", async () => {
   for (const [index, title] of ["Nurse", "Welder"].entries()) {
@@ -562,7 +575,18 @@ test("a match reads at most 2,000 candidates and says when more remained", async
   assert.deepEqual([found.counts.evaluated, found.counts.eligible, found.truncated], [2_000, 2_000, true]);
 });
 
-test("the SQL rejections agree with the assessment on every mixture of facts and preferences", async () => {
+test("certain matches come before uncertain ones under the limit", async () => {
+  const job = { title: "Backend Engineer", countries: ["NG"], publishedAt: "2026-12-20T00:00:00.000Z" };
+  await seed([
+    ...Array.from({ length: 2_100 }, () => ({ facts: { ...job, title: "Backend Backend Engineer" } })),
+    ...Array.from({ length: 3 }, () => ({ facts: { ...job, workplace: "remote", publishedAt: "2026-12-01T00:00:00.000Z" } })),
+  ]);
+  const found = await match(await customer({ roles: ["backend"], countries: ["NG"], workplaces: ["remote"] }));
+  assert.deepEqual([found.counts, found.truncated], [{ evaluated: 2_000, eligible: 3, uncertain: 1_997, ineligible: 0 }, true]);
+  assert.deepEqual(found.matches.slice(0, 4).map(({ verdict }) => verdict), ["eligible", "eligible", "eligible", "uncertain"]);
+});
+
+test("the SQL sorting agrees with the assessment on every mixture of facts and preferences", async () => {
   let state = 523;
   const random = (size: number) => { state = (state * 1_103_515_245 + 12_345) % 2_147_483_648; return Math.floor(state / 65_536) % size; };
   const maybe = <T>(...values: T[]): T | undefined => values[random(values.length + 1)];
@@ -571,7 +595,7 @@ test("the SQL rejections agree with the assessment on every mixture of facts and
   const conflictable = ["deadline", "salary", "workplace", "countries", "eligibleCountries", "employmentType", "experienceYears"];
   const records = Array.from({ length: 1_500 }, () => ({
     facts: defined({
-      title: "Nurse", employer: maybe("Umbrella Ltd", "Acme"), countries: maybe(["NG"], ["DE"], ["DE", "NG"]), eligibleCountries: maybe(["*"], ["NG"], ["US"]),
+      title: "Nurse", employer: maybe("Umbrella Ltd", "Acme"), location: maybe("Ikeja, LAGOS", "Lagoson", "Berlin"), deadline: maybe("2027-02-01T00:00:00.000Z"), countries: maybe(["NG"], ["DE"], ["DE", "NG"]), eligibleCountries: maybe(["*"], ["NG"], ["US"]),
       workplace: maybe("remote", "hybrid", "on_site"), employmentType: maybe("full_time", "contract"), experienceYears: maybe(0, 3, 4, 8), unclear: maybe(["experienceYears"], ["deadline"]),
       salary: maybe(...["month", "year", "hour"].flatMap((interval) => [{ max: 100_000, currency: "NGN", interval }, { min: 1, max: 8_400_000, currency: "NGN", interval }, { min: 5, currency: "NGN", interval }, { max: 5, currency: "USD", interval }])),
     }),
@@ -579,9 +603,9 @@ test("the SQL rejections agree with the assessment on every mixture of facts and
   }));
   await seed(records);
   for (const preferences of [
-    {}, { countries: ["NG"] }, { workplaces: ["remote"] }, { employmentTypes: ["contract"] }, { experienceYears: 3 }, { excludedEmployers: ["UMBRELLA limited"] },
+    {}, { countries: ["NG"] }, { places: ["Lagos"] }, { workplaces: ["remote"] }, { employmentTypes: ["contract"] }, { experienceYears: 3 }, { excludedEmployers: ["UMBRELLA limited"] },
     { minimumSalary: { amount: 700_000, currency: "NGN", interval: "month" } }, { minimumSalary: { amount: 100_000, currency: "NGN", interval: "year" } }, { minimumSalary: { amount: 6, currency: "USD", interval: "hour" } },
-    { countries: ["NG", "US"], workplaces: ["remote", "on_site"], employmentTypes: ["full_time"], experienceYears: 4, minimumSalary: { amount: 8_400_000, currency: "NGN", interval: "year" } },
+    { countries: ["NG", "US"], places: ["lagos"], excludedEmployers: ["Umbrella"], workplaces: ["remote", "on_site"], employmentTypes: ["full_time"], experienceYears: 4, minimumSalary: { amount: 8_400_000, currency: "NGN", interval: "year" } },
   ]) {
     const expected = { evaluated: records.length, eligible: 0, uncertain: 0, ineligible: 0 };
     for (const { facts, conflicts } of records) {
@@ -589,6 +613,9 @@ test("the SQL rejections agree with the assessment on every mixture of facts and
     }
     const person = await customer(preferences);
     assert.deepEqual((await match(person)).counts, expected, JSON.stringify(preferences));
+    // With room for the eligible ones only, any uncertain record placed among them would push one out.
+    const tight = await matchOpportunities(db, person, { now: clock, candidates: expected.eligible });
+    assert.deepEqual(tight.counts, { ...expected, evaluated: expected.eligible + expected.ineligible, uncertain: 0 }, JSON.stringify(preferences));
   }
 });
 
@@ -731,6 +758,8 @@ test("locations, links and experience are read only where they are explicit", ()
     ["San Francisco, CA", {}], ["Atlanta, Georgia", {}], ["Newark, New Jersey", {}],
     ["London, UK", { countries: ["GB"] }], ["Lagos", {}],
     ["Nigeria, Kenya", {}], ["Lagos, Nigeria and London, UK", {}], ["Nigeria & Ghana", {}], ["Nigeria - Kenya", {}], ["Lagos, Nigeria (or Kenya)", { countries: ["KE", "NG"] }],
+    ["Hybrid - Lagos, London, UK", { workplace: "hybrid" }], ["Lagos, London, UK", {}], ["Hybrid – New York – London, UK", { workplace: "hybrid" }], ["Lagos to Accra, Ghana", {}],
+    ["Austin, TX, USA", { countries: ["US"] }], ["Ikeja, Lagos State, Nigeria", { countries: ["NG"] }], ["London, England, UK", { countries: ["GB"] }],
     ["Port of Spain, Trinidad and Tobago", { countries: ["TT"] }], ["Bosnia and Herzegovina", { countries: ["BA"] }],
   ];
   for (const [location, expected] of cases) assert.deepEqual(readLocations([location]), { location, ...expected }, location);
@@ -744,21 +773,32 @@ test("locations, links and experience are read only where they are explicit", ()
   // A hash route is a page of its own. A position on the page is not.
   assert.equal(publicLink("https://jobs.example/careers#/job/1", ["jobs.example"]), "https://jobs.example/careers#/job/1");
   assert.equal(publicLink("https://jobs.example/a#utm_source=x1", ["jobs.example"]), "https://jobs.example/a");
-  for (const path of ["jobs/12", "jobs/nurse-4411", "view?id=1", "careers?gh_jid=77", "careers#/job/1", "0f8fad5b-d9cb-469f-a165-70867728950e"]) {
+  for (const path of ["jobs/12", "jobs/nurse-4411", "acme/4000012", "view?job_id=1", "careers?gh_jid=77", "careers#/job/1", "0f8fad5b-d9cb-469f-a165-70867728950e"]) {
     assert.equal(identifiesOpening(`https://jobs.example/${path}`), true, path);
   }
-  for (const path of ["", "careers", "careers/2026", "careers?page=2", "careers?department=4", "departments/12", "v2", "caf%C3%A9", "careers#/jobs", "careers/page/2"]) {
+  for (const path of ["", "careers", "careers/2026", "careers?page=2", "careers?department=4", "departments/12", "v2", "caf%C3%A9", "careers#/jobs", "careers/page/2",
+    "careers?p=2", "view?id=1", "careers#section-2", "careers#/section-2", "jobs/section-2", "jobs/b2b", "careers#/page/2024", "teams/12345"]) {
     assert.equal(identifiesOpening(`https://jobs.example/${path}`), false, path);
   }
 
   const experience: Array<[string, number | "unclear" | undefined]> = [
-    ["At least 5 years of experience with SQL", 5], ["Minimum of 2 years experience.\nAt least 2 years' experience", 2],
-    ["5+ years of experience", "unclear"], ["At least 5 years of experience or a degree", "unclear"], ["Minimum 3 years experience.\nMinimum 6 years experience", "unclear"],
-    ["We require at least 4 years of experience", "unclear"], ["Our team has 20 years of experience", undefined], ["Ideally at least 7 years of experience", undefined],
-    ["Founded 10 years ago", undefined], ["", undefined],
-    ["Applicants must be at least 18 years old with customer service experience", undefined], ["At least 21 years of age and at least 2 years of driving experience", 2],
-    ["Minimum of 3 years experience is not required", "unclear"], ["At least 3 years experience isn't needed", "unclear"], ["No experience needed, at least 2 years experience helps", "unclear"],
-    ["At least 18 years and some experience", "unclear"], ["At least 4 years of professional software engineering experience", 4], ["At least 3 years' experience", 3],
+    // Only an explicit demand on the applicant is a minimum.
+    ["You must have at least 5 years of experience with SQL", 5], ["Applicants need a minimum of 2 years' experience.", 2], ["Requirements: at least 3 years of experience in sales", 3],
+    ["At least 4 years of professional software engineering experience is required.", 4], ["Minimum 3 years experience required", 3], ["Requirements\n- At least 5 years of experience with Go", 5],
+    ["Must have at least 2 years of experience.\nYou need at least 2 years of experience", 2],
+    ...[
+      "At least 5 years of experience with SQL", "5+ years of experience", "3-5 years of experience", "You must have at least 5 years of experience or a degree",
+      "Preferred qualifications\nAt least 5 years of experience with Go", "Nice to have\nMinimum 7 years of backend experience", "Desirable:\nYou must have at least 5 years of experience",
+      "Requirements\nAt least 5 years of experience\nor a relevant degree", "Requirements\nAt least 5 years of experience; equivalent education accepted", "You must have at least 5 years of experience.\nA degree may substitute.",
+      "Acme brings at least 20 years of experience to its clients", "The team has at least 10 years of combined experience", "About us\nAt least 20 years of experience in banking",
+      "At least 5 years of experience would be helpful", "At least 5 years of experience is welcome", "Requirements\nAt least 5 years of experience\nThis is useful in the role",
+      "You must have at least 8 years of experience for the senior role", "If you apply for the senior role, you must have at least 8 years of experience", "Must have at least 5 years of experience if based abroad",
+      "Requirements\nMinimum 3 years experience\nBenefits\nMinimum 6 years experience", "You must have at least 3 years of experience.\nYou must have at least 6 years of experience",
+      "We require at least 4 years of experience", "Minimum of 3 years experience is not required", "At least 3 years experience isn't needed", "No experience needed, at least 2 years experience helps",
+      "At least 18 years and some experience", "At least 21 years of age and at least 2 years of driving experience",
+    ].map((description): [string, "unclear"] => [description, "unclear"]),
+    ...["Our team has 20 years of experience", "Ideally at least 7 years of experience", "Founded 10 years ago", "", "Applicants must be at least 18 years old with customer service experience"]
+      .map((description): [string, undefined] => [description, undefined]),
   ];
   for (const [description, expected] of experience) assert.equal(readExperience(description), expected, description);
 });

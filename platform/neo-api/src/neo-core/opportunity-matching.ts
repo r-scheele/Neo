@@ -68,9 +68,8 @@ export function assessOpportunity(candidate: Candidate, preferences: Opportunity
     check("country", facts.countries ? here || elsewhere : undefined, "countries");
   }
   if (preferences.places?.length && facts.workplace !== "remote") {
-    const location = facts.location && ` ${nameKey(facts.location)} `;
     // Place names have no reliable distance here, so a different name is a question and not a rejection.
-    if (!location || !preferences.places.some((place) => location.includes(` ${nameKey(place)} `))) check("place", undefined);
+    if (!namesPlace(facts.location, preferences.places)) check("place", undefined);
   }
   if (preferences.minimumSalary) check("salary", meetsSalary(facts.salary, preferences.minimumSalary), "salary");
   if (facts.unclear?.includes("experienceYears")) check("experience", undefined);
@@ -83,6 +82,11 @@ export function assessOpportunity(candidate: Candidate, preferences: Opportunity
     reasons,
     unstated: (["deadline", "experienceYears", "salary"] as const).filter((field) => facts[field] === undefined && !facts.unclear?.includes(field as "deadline")),
   };
+}
+
+function namesPlace(location: string | undefined, places: readonly string[]): boolean {
+  const words = ` ${nameKey(location ?? "")} `;
+  return places.some((place) => words.includes(` ${nameKey(place)} `));
 }
 
 /** The wanted minimum for each pay interval it converts to. */
@@ -154,7 +158,7 @@ export async function markOpportunity(db: AppDatabase, participantId: string, op
 export type OpportunityMatch = Assessment & { opportunityId: string; facts: OpportunityFacts; relevance: number; lastVerifiedAt: string };
 export type MatchResult = {
   counts: { evaluated: number; eligible: number; uncertain: number; ineligible: number };
-  /** True when more records passed every certain rejection than one match reads. The least relevant were left out. */
+  /** True when more records passed every certain rejection than one match reads. Uncertain ones are left out first, then the least relevant. */
   truncated: boolean;
   matches: OpportunityMatch[];
 };
@@ -163,7 +167,7 @@ const UNVERIFIED_DAYS = 30;
 
 /**
  * The rejections of `assessOpportunity` in SQL, so that a record the participant cannot take never uses a place
- * among the candidates. It must reject exactly what that function calls ineligible.
+ * among the candidates. The assessment still runs on every candidate, and a test keeps the two in step.
  */
 const REJECTED = `COALESCE(mark.mark IS NOT NULL
   OR opportunity.facts->>'employer' = ANY($5::text[])
@@ -175,9 +179,27 @@ const REJECTED = `COALESCE(mark.mark IS NOT NULL
   OR (NOT 'experienceYears' = ANY(conflicts) AND (facts->>'experienceYears')::numeric > $9::numeric AND NOT COALESCE(jsonb_exists(facts->'unclear', 'experienceYears'), false))
   OR (NOT 'salary' = ANY(conflicts) AND facts->'salary'->>'currency' = $10 AND (facts->'salary'->>'max')::numeric < ($11::jsonb->>(facts->'salary'->>'interval'))::numeric), false)`;
 
+/** What `assessOpportunity` calls uncertain among the records left, so that certain matches come first under the limit. */
+const UNCERTAIN = `COALESCE(opportunity.id IN (SELECT id FROM look_alike WHERE id IS NOT NULL)
+  OR fresh_until IS NULL OR fresh_until <= $3
+  OR (jsonb_exists(facts, 'deadline') AND 'deadline' = ANY(conflicts))
+  OR (NOT jsonb_exists(facts, 'deadline') AND COALESCE(jsonb_exists(facts->'unclear', 'deadline'), false))
+  OR ($13::boolean AND NOT jsonb_exists(facts, 'employer'))
+  OR (cardinality($6::text[]) > 0 AND ('workplace' = ANY(conflicts) OR NOT jsonb_exists(facts, 'workplace')))
+  OR (cardinality($7::text[]) > 0 AND ('employmentType' = ANY(conflicts) OR NOT jsonb_exists(facts, 'employmentType')))
+  OR CASE WHEN jsonb_exists(facts, 'eligibleCountries')
+    THEN NOT jsonb_exists(facts->'eligibleCountries', '*') AND (cardinality($8::text[]) = 0 OR 'eligibleCountries' = ANY(conflicts))
+    ELSE cardinality($8::text[]) > 0 AND ('countries' = ANY(conflicts) OR NOT COALESCE(jsonb_exists_any(facts->'countries', $8::text[]), false)) END
+  OR ($14::boolean AND facts->>'workplace' IS DISTINCT FROM 'remote' AND NOT COALESCE(facts->>'location' = ANY($15::text[]), false))
+  OR ($10::text IS NOT NULL AND ('salary' = ANY(conflicts) OR NOT COALESCE(facts->'salary'->>'currency' = $10
+    AND COALESCE(facts->'salary'->>'max', facts->'salary'->>'min')::numeric >= ($11::jsonb->>(facts->'salary'->>'interval'))::numeric, false)))
+  OR COALESCE(jsonb_exists(facts->'unclear', 'experienceYears'), false)
+  OR (jsonb_exists(facts, 'experienceYears') AND ($9::numeric IS NULL OR 'experienceYears' = ANY(conflicts))), true)`;
+
 /** Matches the shared catalogue for one participant. It makes no request to a source, a model or a paid provider. */
-export async function matchOpportunities(db: AppDatabase, participantId: string, options: { limit?: number; now?: number } = {}): Promise<MatchResult> {
+export async function matchOpportunities(db: AppDatabase, participantId: string, options: { limit?: number; now?: number; candidates?: number } = {}): Promise<MatchResult> {
   const now = options.now ?? Date.now();
+  const most = options.candidates ?? MAX_CANDIDATES;
   const saved = await db.queryOne<{ preferences: OpportunityPreferences }>(`SELECT saved.preferences FROM users participant
     JOIN neo_opportunity_preferences saved ON saved.participant_id = participant.id WHERE ${AVAILABLE}`, [participantId]);
   if (!saved) throw new NeoOpportunityError("unavailable", "Confirmed job preferences are required.");
@@ -187,12 +209,19 @@ export async function matchOpportunities(db: AppDatabase, participantId: string,
   const excluded = new Set((preferences.excludedEmployers ?? []).map(nameKey));
   const employers = excluded.size
     ? (await db.query<{ issuer_name: string }>("SELECT DISTINCT issuer_name FROM neo_opportunity_sources")).map((row) => row.issuer_name).filter((name) => excluded.has(nameKey(name))) : [];
-  const { minimumSalary } = preferences;
+  const { minimumSalary, places = [] } = preferences;
+  const locations = places.length ? (await db.query<{ location: string }>(
+    "SELECT DISTINCT facts->>'location' AS location FROM neo_opportunities WHERE status = 'open' AND jsonb_exists(facts, 'location')"))
+    .map((row) => row.location).filter((location) => namesPlace(location, places)) : [];
   const rows = await db.query<{
     id: string; facts: OpportunityFacts; conflicts: string[]; fresh_until: Date | null; last_verified_at: Date;
     applied_similar: boolean; relevance: number; total: number; kept: number;
-  }>(`WITH current AS MATERIALIZED (
-      SELECT opportunity.id, facts->>'publishedAt' AS published, ${REJECTED} AS rejected
+  }>(`WITH look_alike AS MATERIALIZED (
+      SELECT CASE WHEN other.id = applied.opportunity_id THEN other.possible_duplicate_of ELSE other.id END AS id
+      FROM neo_opportunity_marks applied JOIN neo_opportunities other ON other.id = applied.opportunity_id OR other.possible_duplicate_of = applied.opportunity_id
+      WHERE applied.participant_id = $1 AND applied.mark = 'applied'
+    ), current AS MATERIALIZED (
+      SELECT opportunity.id, facts->>'publishedAt' AS published, ${REJECTED} AS rejected, ${UNCERTAIN} AS uncertain
       FROM neo_opportunities opportunity LEFT JOIN neo_opportunity_marks mark ON mark.participant_id = $1 AND mark.opportunity_id = opportunity.id
       WHERE status = 'open' AND permitted_until > $3 AND (deadline_at IS NULL OR deadline_at > $3) AND last_verified_at > $3::timestamptz - $4 * interval '1 day'
     ), hit AS MATERIALIZED (
@@ -203,17 +232,16 @@ export async function matchOpportunities(db: AppDatabase, participantId: string,
       SELECT id, ts_rank_cd(search, query) AS relevance FROM websearch_to_tsquery('english', $2) query, neo_opportunities
       WHERE id IN (SELECT id FROM hit JOIN current USING (id) WHERE NOT rejected) AND search @@ query
     ), candidate AS (
-      SELECT id, published, COALESCE(relevance, 0) AS relevance FROM current LEFT JOIN relevant USING (id) WHERE NOT rejected
-      ORDER BY 3 DESC, published DESC NULLS LAST, id LIMIT $12
+      SELECT id, published, uncertain, COALESCE(relevance, 0) AS relevance FROM current LEFT JOIN relevant USING (id) WHERE NOT rejected
+      ORDER BY uncertain, 4 DESC, published DESC NULLS LAST, id LIMIT $12
     ), size AS (SELECT count(*)::int AS total, count(*) FILTER (WHERE NOT rejected)::int AS kept FROM current)
     SELECT opportunity.id, opportunity.facts, opportunity.conflicts, opportunity.fresh_until, opportunity.last_verified_at, candidate.relevance, size.total, size.kept,
-      EXISTS (SELECT 1 FROM neo_opportunity_marks applied JOIN neo_opportunities duplicate ON duplicate.id = applied.opportunity_id
-        WHERE applied.participant_id = $1 AND applied.mark = 'applied'
-          AND (duplicate.id = opportunity.possible_duplicate_of OR duplicate.possible_duplicate_of = opportunity.id)) AS applied_similar
+      COALESCE(candidate.id IN (SELECT id FROM look_alike WHERE id IS NOT NULL), false) AS applied_similar
     FROM size LEFT JOIN candidate ON true LEFT JOIN neo_opportunities opportunity ON opportunity.id = candidate.id
     ORDER BY candidate.relevance DESC, candidate.published DESC NULLS LAST, candidate.id`,
   [participantId, roles, new Date(now).toISOString(), UNVERIFIED_DAYS, employers, preferences.workplaces ?? [], preferences.employmentTypes ?? [],
-    preferences.countries ?? [], preferences.experienceYears ?? null, minimumSalary?.currency ?? null, JSON.stringify(minimumSalary ? salaryFloors(minimumSalary) : {}), MAX_CANDIDATES]);
+    preferences.countries ?? [], preferences.experienceYears ?? null, minimumSalary?.currency ?? null, JSON.stringify(minimumSalary ? salaryFloors(minimumSalary) : {}), most,
+    excluded.size > 0, places.length > 0, locations]);
   const { total, kept } = rows[0]!;
   const counts = { evaluated: total - kept, eligible: 0, uncertain: 0, ineligible: total - kept };
   const found: OpportunityMatch[] = [];
@@ -230,5 +258,5 @@ export async function matchOpportunities(db: AppDatabase, participantId: string,
   }
   // Rows arrive by relevance and the sort is stable.
   found.sort((left, right) => Number(right.verdict === "eligible") - Number(left.verdict === "eligible"));
-  return { counts, truncated: kept > MAX_CANDIDATES, matches: found.slice(0, options.limit ?? 50) };
+  return { counts, truncated: kept > most, matches: found.slice(0, options.limit ?? 50) };
 }
