@@ -185,22 +185,22 @@ async function syntheticCatalogue(db: ReturnType<typeof openDatabase>) {
   const discovery = createOpportunityDiscovery(db);
   let sources = 0;
   return {
-    /** Adds a source that lists `count` new openings, or existing ones given as `ids`. It grants nothing. */
-    async add(count: number, options: { ids?: string[]; possibleDuplicateOf?: string; requisition?: string } = {}) {
+    /** Adds `count` new openings, or a listing of the existing `ids`, to a new source or to `sourceId`. It grants nothing. */
+    async add(count: number, options: { ids?: string[]; possibleDuplicateOf?: string; requisition?: string; url?: string; sourceId?: string } = {}) {
       const key = `application-fixture-${++sources}`;
-      const sourceId = await discovery.registerSource(operator, {
+      const sourceId = options.sourceId ?? await discovery.registerSource(operator, {
         key, kind: "feed", feedUrl: `https://feeds.neo.test/${key}.xml`, linkHosts: ["jobs.neo.test"], issuerKey: "synthetic.example",
         issuerName: "Synthetic Employer", authoritative: false, maxRequestsPerDay: 1, minIntervalSeconds: 3_600, staleAfterSeconds: 86_400,
       });
       const ids = options.ids ?? Array.from({ length: count }, () => randomUUID());
-      await db.execute("INSERT INTO neo_opportunity_runs (id, source_id, started_at, finished_at, outcome) VALUES ($1, $1, now(), now(), 'complete')", [sourceId]);
+      await db.execute("INSERT INTO neo_opportunity_runs (id, source_id, started_at, finished_at, outcome) VALUES ($1, $1, now(), now(), 'complete') ON CONFLICT DO NOTHING", [sourceId]);
       await db.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, permitted_until, possible_duplicate_of, created_at)
         SELECT id, 'open', '{}', '{}', now() + interval '30 days', $2, now() FROM unnest($1::text[]) id ON CONFLICT DO NOTHING`,
       [ids, options.possibleDuplicateOf ?? null]);
-      await db.execute(`INSERT INTO neo_opportunity_listings (id, source_id, external_id, opportunity_id, requisition_key, record, content_hash, version, state,
+      await db.execute(`INSERT INTO neo_opportunity_listings (id, source_id, external_id, opportunity_id, requisition_key, canonical_url, record, content_hash, version, state,
           first_seen_at, last_verified_at, last_run_id)
-        SELECT gen_random_uuid()::text, $2, id, id, $3, '{}', repeat('0', 64), 1, 'open', now(), now(), $2 FROM unnest($1::text[]) id`,
-      [ids, sourceId, options.requisition ?? null]);
+        SELECT gen_random_uuid()::text, $2, id, id, $3, $4, '{}', repeat('0', 64), 1, 'open', now(), now(), $2 FROM unnest($1::text[]) id`,
+      [ids, sourceId, options.requisition ?? null, options.url ?? null]);
       return { sourceId, ids, id: ids[0]! };
     },
     decide: (sourceId: string, decision: "granted" | "denied", effectiveUntil?: Date, scope: "discovery" | "submission" = "submission") =>

@@ -5,6 +5,7 @@ import type { Browser, Page } from "@playwright/test";
 import type { AppDatabase } from "../shared/db";
 import { createNeoBrowserFixtureRuntime, type NeoBrowserFixtureAdapter } from "./browser-runtime";
 import { submissionTarget } from "./opportunity-discovery";
+import { lockAvailableParticipant } from "./opportunity-matching";
 
 type Actor = { workspaceId: string; actorUserId: string };
 // The owning task resolves `opportunityId` from the catalogue. A request supplies only the packet's binding.
@@ -31,7 +32,7 @@ type Field = {
   repeat?: { group: string; index: number };
 };
 type Reason = "issuer_rejected" | "connection_refused" | "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
-  | "opportunity_unavailable" | "submission_not_permitted" | "possible_duplicate"
+  | "participant_unavailable" | "opportunity_unavailable" | "submission_not_permitted" | "possible_duplicate"
   | "sensitive_declaration" | "login" | "otp" | "captcha" | "assessment";
 type Handoff = { status: "human_handoff"; reason: Reason; field?: string };
 type Prepared = { field: Field; value: Answer; provenance: Provenance }[];
@@ -303,6 +304,7 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
   );
   /** Returns the keys to fence, or why a person must take over. It repeats in the transaction that reserves the dispatch. */
   async function clearOpportunity(tx: AppDatabase, actor: Actor, opportunityId: string): Promise<string[] | Handoff> {
+    if (!await lockAvailableParticipant(tx, actor.actorUserId)) return handoff("participant_unavailable");
     const target = await submissionTarget(tx, opportunityId, now());
     if (!target) return handoff("opportunity_unavailable");
     if (!target.permitted) return handoff("submission_not_permitted");

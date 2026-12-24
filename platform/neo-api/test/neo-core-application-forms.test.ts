@@ -7,6 +7,7 @@ import { chromium, type Browser } from "@playwright/test";
 
 import { markOpportunity } from "../src/neo-core/opportunity-matching";
 import { claimNextOutboxCommand } from "../src/shared/durable-queue";
+import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 import { applicationHarness } from "./support/neo-application-portal";
 
 test("deterministic application forms through the durable browser worker", {
@@ -450,7 +451,8 @@ test("deterministic application forms through the durable browser worker", {
   await t.test("an unknown, closed or lapsed opportunity never starts, and a changed one voids the approval", async () => {
     assert.deepEqual(await startResult(packetFor(randomUUID())), refusal("opportunity_unavailable"));
     const { id } = await granted();
-    for (const change of ["status = 'closed'", "status = 'suppressed'", "status = 'open', permitted_until = now()"]) {
+    for (const change of ["status = 'closed'", "status = 'suppressed'", "status = 'open', permitted_until = now()",
+      "permitted_until = now() + interval '30 days', deadline_at = now(), fresh_until = now()"]) {
       await db.execute(`UPDATE neo_opportunities SET ${change} WHERE id = $1`, [id]);
       assert.deepEqual(await startResult(packetFor(id)), refusal("opportunity_unavailable"));
     }
@@ -577,6 +579,63 @@ test("deterministic application forms through the durable browser worker", {
     await db.execute("DELETE FROM neo_opportunity_listings WHERE opportunity_id = $1", [reposted.id]);
     await db.execute("UPDATE neo_opportunity_listings SET opportunity_id = $2, requisition_key = NULL WHERE opportunity_id = $1", [original.id, merged.id]);
     assert.deepEqual(await startResult(packetFor(merged.id)), refusal("possible_duplicate"));
+  });
+
+  await t.test("one source's repost of an opening goes to a person, and a shared careers page does not", async () => {
+    const url = "https://jobs.neo.test/jobs/4411";
+    const original = await granted({ url });
+    const id = await approved(original.id);
+    await finish();
+    assert.equal((await status(id)).status, "verified");
+    const repost = await listings.add(1, { url, sourceId: original.sourceId });
+    assert.deepEqual(await startResult(packetFor(repost.id)), refusal("possible_duplicate"));
+    // The stored link still identifies the opening once the first listing points elsewhere.
+    await db.execute("UPDATE neo_opportunity_listings SET canonical_url = NULL WHERE opportunity_id = $1", [original.id]);
+    assert.deepEqual(await startResult(packetFor(repost.id)), refusal("possible_duplicate"));
+
+    const careers = await granted({ url: "https://jobs.neo.test/careers" });
+    const another = await listings.add(1, { url: "https://jobs.neo.test/careers", sourceId: careers.sourceId });
+    for (const opening of [careers.id, another.id]) {
+      const run = await approved(opening);
+      await finish();
+      assert.equal((await status(run)).status, "verified");
+    }
+  });
+
+  await t.test("erasure stops an approved application and deletes earlier attempts", async () => {
+    const phoneNumber = "+2348010052903";
+    const leaving = await harness.owner(phoneNumber);
+    const run = async () => {
+      const { id } = await leaving.start();
+      await leaving.tick();
+      await leaving.approve(id);
+      return id;
+    };
+    const drain = async () => { for (let i = 0; i < 4; i++) await leaving.tick(); };
+    const attempts = () => db.query("SELECT run_id FROM neo_application_attempts WHERE actor_user_id = $1", [leaving.actor.actorUserId]);
+    const sent = await run();
+    await drain();
+    assert.equal((await attempts()).length, 1);
+    const requested = await run();
+    const { request } = await createPrivacyDeletionRequest(db, { userId: leaving.actor.actorUserId, phoneNumber });
+    await drain();
+    // An open deletion request already stops the send.
+    assert.equal(leaving.handoffs.get(requested), "participant_unavailable");
+    noPost(requested);
+    await db.execute("UPDATE privacy_requests SET status = 'rejected' WHERE id = $1", [request.id]);
+    const waiting = await run();
+    await db.execute("UPDATE privacy_requests SET status = $2 WHERE id = $1", [request.id, request.status]);
+    const review = { actor: { actorType: "admin" as const, actorId: "synthetic-reviewer" }, requestId: request.id, notes: "Synthetic review" };
+    await reviewPrivacyRequest(db, { ...review, status: "in_review" });
+    const uploadStorage = { async delete() {}, async exists() { return false; } } as unknown as Parameters<typeof reviewPrivacyRequest>[1]["uploadStorage"];
+    const done = await reviewPrivacyRequest(db, { ...review, status: "completed", uploadStorage });
+    assert.equal(done.status, "completed");
+    assert.equal((await db.queryOne("SELECT identity_state FROM users WHERE id = $1", [leaving.actor.actorUserId]))?.identity_state, "erased");
+    await drain();
+    assert.equal(leaving.handoffs.get(waiting), "participant_unavailable");
+    noPost(waiting);
+    assert.equal(fixture.posts.get(sent)?.length, 1);
+    assert.deepEqual(await attempts(), []);
   });
 
   await t.test("an opening the participant already marked as applied is refused", async () => {

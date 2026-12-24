@@ -408,6 +408,27 @@ test("ambiguous duplicates are flagged, never merged, and an application to one 
   assert.equal((await submissionTarget(db, flagged.id, clock))?.permitted, false);
 });
 
+for (const kind of ["greenhouse", "feed"] as const) for (const [path, related] of [["jobs/4412", true], ["careers", false]] as const) {
+  test(`a ${kind} repost under a new ID is ${related ? "related by" : "not related by"} the link ${path}`, async () => {
+    const link = `https://boards.greenhouse.io/acme/${path}`;
+    const source = await approved(kind);
+    for (const id of [1, 2]) {
+      if (kind === "greenhouse") board(greenhouseJob(id, { requisition_id: null, absolute_url: link }));
+      else respond = (_request, response) => response.writeHead(200, { "content-type": "application/rss+xml" })
+        .end(rssFeed([{ id: `guid-${id}`, title: "Backend Engineer", link }]));
+      clock += 2 * HOUR;
+      await refresh(source);
+    }
+    const ids = (await db.query<{ id: string }>("SELECT id FROM neo_opportunities")).map(({ id }) => id).sort();
+    assert.equal(ids.length, 2);
+    for (const id of ids) {
+      const target = await submissionTarget(db, id, clock);
+      assert.deepEqual(target?.related.sort(), related ? ids : [id]);
+      assert.equal(target?.keys.includes(`link:${link}`), related);
+    }
+  });
+}
+
 test("a post moved to a new requisition leaves the shared record", async () => {
   const first = await approved("greenhouse");
   board(greenhouseJob(1));

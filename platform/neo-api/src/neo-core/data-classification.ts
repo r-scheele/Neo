@@ -282,7 +282,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     privacySensitiveFields: ["actor_user_id", "task_id", "opportunity_id", "opportunity_keys", "packet_binding", "dispatch_ref", "issuer_receipt"],
     nonSensitiveFields: ["run_id", "workspace_id", "origin", "receipt_checks", "dispatched_at_ms", "next_receipt_check_ms", "rejection"],
     retention: { kind: "while_active", note: "Synthetic dispatch and receipt references fence duplicate applications. Applicant answers and documents are excluded." },
-    deletion: { method: "cascade_on_workspace_delete", note: "Deleting the fixture run, workspace or user deletes the attempt and its duplicate fence." },
+    deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows. Deleting the fixture run or workspace also deletes them." },
     legalHold: "not_applicable",
   },
   {
