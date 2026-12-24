@@ -1,8 +1,8 @@
 # Public documentation traceability
 
-**Documentation release:** 22 July 2026
+**Documentation release:** 24 December 2026
 
-**Public entry point:** `https://docs.shopwithneo.com`
+**Public entry point:** `https://docs.withneo.app`
 
 **Local entry point:** `http://localhost:3000/docs`
 

@@ -28,9 +28,24 @@ All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent produ
 
 ## Web design language
 
-Every Neo-owned HTML surface uses the shared primitives in `assets/web/neo-web-system.css`. This includes public documentation, protected buyer/seller/operations pages, legal pages, and the local WhatsApp Lab. Each surface keeps its own information architecture and functional controls; the shared file owns the cross-product visual contract.
+Neo has two looks: one for pages people read, and one for shops, orders and tools.
 
-The contract is:
+### Public pages
+
+The homepage, the privacy, terms and data-deletion pages, and the docs guide share one look. `landing/landing-parent.html` holds it for the homepage. `platform/neo-api/src/shared/public-page.ts` holds the same values for `legal-pages.ts` and `documentation.ts`. Change both together. The rules are:
+
+- white page, near-black text, and space instead of boxes, dividers, shadows or panels;
+- Ojuju for the Neo name and page titles only, Source Sans 3 for everything else, and Geist Mono for code only;
+- no small labels above headings, no all-capitals text, no number strips, no card grids and no blue;
+- one highlight: words a person would send to Neo sit in a green message bubble;
+- on wide screens a legal page puts each heading beside its text; on phones they stack;
+- the docs front page is a plain list of every page, and wide tables and diagrams scroll inside their own box on a phone.
+
+The wording of the privacy policy and terms is legal text. A design change never edits it; a wording change needs the owner's approval and a new effective date.
+
+### Shops, orders and tools
+
+Public store, product, checkout and order pages, protected buyer, seller and operations pages, and the local WhatsApp Lab use the shared primitives in `assets/web/neo-web-system.css`. Each surface keeps its own information architecture and functional controls; the shared file owns the visual contract, which is:
 
 - bright white and soft-grey surfaces with fine neutral borders and restrained shadows;
 - self-hosted Geist Sans and Geist Mono under the SIL Open Font License, medium-weight headings, compact uppercase labels, and a clear hierarchy;
@@ -46,7 +61,7 @@ Reference sites may inform spacing, restraint, and interaction patterns, but the
 
 ## Hostname migration boundary
 
-`withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The legacy `shopwithneo.com` host may issue a permanent redirect only after the replacement container, DNS record, and certificate are healthy.
+`withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The older `shopwithneo.com` and `www.shopwithneo.com` hosts permanently redirect there (see [the older address](DEPLOY_COOLIFY.md#the-older-address)).
 
 `homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Neither product has a public page: see [No product pages](NEO_LANDING_CITY.md#no-product-pages).
 

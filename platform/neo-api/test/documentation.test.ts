@@ -30,8 +30,8 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.match(home.body, /Learn how Neo works/);
   assert.match(home.body, /One step at a time/);
   assert.match(home.body, /src="\/assets\/brand\/neo\/neo-mark\.png"/);
-  assert.match(home.body, /class="neo-web neo-docs"/);
-  assert.match(home.body, /href="\/assets\/web\/neo-web-system\.css\?v=20260810-5"/);
+  assert.doesNotMatch(home.body, /neo-web-system\.css|class="eyebrow"|126b8e|data-toggle-nav aria/);
+  for (const page of DOCUMENTATION_PAGES) assert.ok(home.body.includes(`href="/docs/${page.slug}"`), `the front page lists ${page.slug}`);
   assert.match(home.body, /window\.__NEO_DOCS_INDEX__/);
   assert.match(home.contentType, /^text\/html/);
 
@@ -40,7 +40,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
     assert.equal(response.status, 200, page.slug);
     assert.match(response.body, new RegExp(escapeRegExp(page.title)));
     assert.match(response.body, /class="docs-toc"/);
-    assert.match(response.body, /Documentation release 2026-07-25/);
+    assert.match(response.body, /Documentation release 2026-12-24/);
   }
 
   const overview = documentationResponseForPath(env, "/docs/overview", { localPrefix: true });
@@ -51,6 +51,15 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.match(overview.body, /Being tested<\/span> Finding products/);
   assert.doesNotMatch(overview.body, />Working<\/span>/);
   assert.doesNotMatch(overview.body, /WhatsApp-first commerce service|primary interaction surface|task-specific fallback/);
+
+  const runtime = documentationResponseForPath(env, "/docs/runtime-topology", { localPrefix: true });
+  assert.match(runtime.body, /cdn\.jsdelivr\.net\/npm\/mermaid/);
+  // The digit in the name needs quotes, or the browser drops the font and cuts the diagram labels off.
+  assert.match(runtime.body, /fontFamily:"'Source Sans 3'/);
+  // Shrinking a wide diagram to fit makes its text unreadable, so wide ones scroll in their frame instead.
+  for (const kind of ["flowchart", "sequence", "state"]) assert.ok(runtime.body.includes(`${kind}:{useMaxWidth:false}`));
+  assert.match(runtime.body, /<div class="table-scroll" tabindex="0"[^>]*><table>/);
+  assert.doesNotMatch(overview.body, /cdn\.jsdelivr\.net/);
 
   const repository = documentationResponseForPath(env, "/docs/repository", { localPrefix: true });
   assert.match(repository.body, /The app itself/);
@@ -69,6 +78,8 @@ test("documentation renders home, every deep page, and a branded 404", () => {
 
   const apiReference = documentationResponseForPath(env, "/docs/api-reference", { localPrefix: true });
   assert.match(apiReference.body, /id="swagger-ui"/);
+  assert.match(apiReference.body, /<div class="swagger-shell" tabindex="0"/);
+  assert.match(apiReference.body, /\.swagger-shell \{ overflow-x: auto; \}/);
   assert.match(apiReference.body, /swagger-ui-bundle\.js/);
   assert.match(apiReference.body, /\/docs\/openapi\.json/);
 
@@ -81,6 +92,7 @@ test("documentation renders home, every deep page, and a branded 404", () => {
   assert.equal(missing.status, 404);
   assert.match(missing.body, /Documentation page not found/);
   assert.match(missing.body, /<small>Docs<\/small>/);
+  assert.doesNotMatch(missing.body, /aria-label="Page navigation"/);
 });
 
 function escapeRegExp(value: string): string {

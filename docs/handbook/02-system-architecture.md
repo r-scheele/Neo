@@ -141,7 +141,7 @@ The parent, Commerce, app, API, and documentation hostnames may route to one con
 | `docs.withneo.app` | Public-safe engineering and integration documentation |
 | `homes.withneo.app` | Home photos and videos; there is no public Homes page, so the root redirects to `withneo.app` |
 
-`shopwithneo.com` remains a legacy redirect target only after the replacement path is healthy. Local development uses one origin and exposes documentation beneath `/docs`.
+`shopwithneo.com` and `www.shopwithneo.com` are older addresses that permanently redirect to `shop.withneo.app`. Local development uses one origin and exposes documentation beneath `/docs`.
 
 ## Persistence
 

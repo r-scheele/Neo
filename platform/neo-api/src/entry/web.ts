@@ -92,6 +92,7 @@ import {
 import { externalCheckoutDestination } from "../commerce/commerce-supply";
 import type { AppDatabase } from "../shared/db";
 import { documentationPath, documentationResponseForPath } from "../shared/documentation";
+import { renderDataDeletionPage, renderPrivacyPolicyPage, renderTermsPage } from "../shared/legal-pages";
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
@@ -544,13 +545,12 @@ export async function webResponseForRequest(
   }
 
   if (method === "GET" && parts.length === 1) {
-    if (parts[0] === "privacy") return htmlResponse(renderPrivacyPolicyPage());
-    if (parts[0] === "terms") return htmlResponse(renderTermsPage());
-    if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage());
+    if (parts[0] === "privacy") return htmlResponse(renderPrivacyPolicyPage(escapeAttr(documentationPath(env))));
+    if (parts[0] === "terms") return htmlResponse(renderTermsPage(escapeAttr(documentationPath(env))));
+    if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage(escapeAttr(documentationPath(env))));
   }
 
   if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
-
 
   if (parts[0] === "admin") {
     return adminWebResponse(db, env, method, parts, url, textBody, request);
@@ -5845,9 +5845,9 @@ function sitemapXml(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBra
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((path) => `<url><loc>${escapeHtml(new URL(path, `${origin}/`).toString())}</loc></url>`).join("")}</urlset>\n`;
 }
 
-function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "commerce"): string {
-  const brand = neoBrand(brandId);
-  const webProductLabel = brandId === "neo" ? "" : brand.name.replace(/^Neo\s*/, "");
+function pageShell(title: string, body: string): string {
+  const brand = neoBrand("commerce");
+  const webProductLabel = brand.name.replace(/^Neo\s*/, "");
   const description = `${brand.name}: ${title}`;
   return `<!doctype html>
 <html lang="en">
@@ -5981,23 +5981,7 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
     .order-detail-link { display: inline-flex; margin-top: 10px; }
     button.primary, button.secondary { border: 0; cursor: pointer; font: inherit; }
     button.secondary { border: 1px solid var(--line); }
-    .legal { max-width: 780px; margin: 0 auto; padding: 36px 16px; }
-    .legal section { margin-top: 28px; }
-    .legal h2 { font-size: 1.25rem; margin-bottom: 10px; }
-    .legal p, .legal li { color: var(--muted); line-height: 1.65; }
-    .legal ul, .legal ol { padding-left: 22px; }
     .site-footer { width: min(1120px, 100%); margin: 36px auto 0; padding: 20px 16px 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: .9rem; }
-    body:has(.legal) { --ink: #1b1b18; --muted: #62605a; --line: #d4cec2; --paper: #c9c9c3; --panel: #f3efe5; background: var(--paper); }
-    body:has(.legal) .site-brand { width: min(1040px, calc(100% - 32px)); margin-top: 24px; padding: 24px 34px 16px; border: 1px solid rgba(27, 27, 24, .1); border-bottom: 0; border-radius: 28px 28px 0 0; background: var(--panel); }
-    body:has(.legal) .legal { width: min(1040px, calc(100% - 32px)); max-width: none; margin: 0 auto; padding: 48px 90px 68px; border: 1px solid rgba(27, 27, 24, .1); border-top: 0; border-radius: 0 0 28px 28px; background: var(--panel); box-shadow: 0 24px 70px rgba(28, 28, 24, .12); }
-    body:has(.legal) .legal > * { max-width: 780px; }
-    body:has(.legal) .legal h1 { max-width: 880px; font-size: clamp(3.8rem, 7vw, 6.5rem); line-height: .88; letter-spacing: -.075em; }
-    body:has(.legal) .legal .eyebrow { color: #126b8e; letter-spacing: .11em; }
-    body:has(.legal) .legal .lede { margin-top: 22px; font-size: 1.1rem; }
-    body:has(.legal) .legal section { margin-top: 34px; padding-top: 28px; border-top: 1px solid var(--line); }
-    body:has(.legal) .legal h2 { font-size: 1.35rem; letter-spacing: -.025em; }
-    body:has(.legal) .site-footer { width: min(1040px, calc(100% - 32px)); margin-top: 20px; border-top-color: rgba(27, 27, 24, .16); }
-    body:has(.legal) a:focus-visible { outline: 3px solid #126b8e; outline-offset: 4px; }
     @media (min-width: 760px) {
       main { padding: 28px; }
       h1 { font-size: 4rem; }
@@ -6017,18 +6001,10 @@ function pageShell(title: string, body: string, brandId: "neo" | "commerce" = "c
       .catalogue-grid { grid-template-columns: minmax(360px, 1fr) 360px; align-items: start; }
       .order-status-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
-    @media (max-width: 640px) {
-      body:has(.legal) { background: var(--panel); }
-      body:has(.legal) .site-brand { width: 100%; margin: 0; padding: 16px 18px 8px; border: 0; border-radius: 0; }
-      body:has(.legal) .legal { width: 100%; padding: 30px 20px 46px; border: 0; border-radius: 0; box-shadow: none; }
-      body:has(.legal) .legal h1 { font-size: clamp(3rem, 15vw, 4rem); }
-      body:has(.legal) .legal .lede { font-size: 1rem; }
-      body:has(.legal) .site-footer { width: calc(100% - 40px); margin-top: 0; padding-inline: 0; }
-    }
   </style>
 </head>
 <body class="neo-web neo-app-shell">
-<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
+<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo <small>${escapeHtml(webProductLabel)}</small></span></a></header>
 ${body}
 <footer class="site-footer"><span>Neo Commerce Labs Ltd</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>
@@ -6036,69 +6012,6 @@ ${body}
 }
 
 export { renderDocumentationHomePage } from "../shared/documentation";
-
-export function renderPrivacyPolicyPage(): string {
-  return pageShell(
-    "Privacy Policy",
-    `<main class="legal">
-      <p class="eyebrow">Effective 10 July 2026</p>
-      <h1>Neo Privacy Policy</h1>
-      <p class="lede">This notice explains how Neo handles personal information when people use Neo Commerce and Neo Homes through WhatsApp and the web.</p>
-      <section><h2>Information we collect</h2><ul>
-        <li>Names, WhatsApp phone numbers, account roles, and seller business information.</li>
-        <li>WhatsApp messages and the conversation state needed to understand and complete requests.</li>
-        <li>Catalogue, order, delivery-address, payment-status, shipment, review, payout, home-search preference, property-interest, introduction, and support-case information.</li>
-        <li>Receipts or dispute evidence you choose to upload. Neo does not collect or store raw card details.</li>
-        <li>Security, audit, webhook, and service-health records needed to operate and protect the service.</li>
-      </ul></section>
-      <section><h2>How we use information</h2><p>We use this information to run accounts and shops, show useful products and homes, process orders and payments, coordinate delivery, make introductions after both sides agree, provide support, prevent abuse, keep required records, and improve Neo.</p></section>
-      <section><h2>Who receives information</h2><p>We share only what is needed with the buyer or seller involved in a transaction and with service providers that run Neo, including Meta for WhatsApp messaging, OpenAI for constrained conversation planning, Paystack for hosted payments, storage providers, hosting providers, and couriers once live delivery is available. Those providers process information under their own terms and safeguards.</p></section>
-      <section><h2>Retention and security</h2><p>We retain information only as long as needed for the service, fraud prevention, disputes, accounting, and legal obligations. Access is restricted by role, sensitive uploads are private, provider callbacks are signature-checked, and important actions are audited. No internet service can guarantee absolute security.</p></section>
-      <section><h2>Your choices and rights</h2><p>You may ask to access, correct, object to processing of, or delete your personal information. You may also withdraw optional marketing consent. Start a request using the instructions on our <a href="/data-deletion">data deletion page</a>. Some transaction or security records may be retained where the law requires or permits it.</p></section>
-      <section><h2>Changes</h2><p>We may update this notice as Neo and its providers change. The effective date above identifies the current version.</p></section>
-    </main>`,
-    "neo",
-  );
-}
-
-export function renderTermsPage(): string {
-  return pageShell(
-    "Terms of Service",
-    `<main class="legal">
-      <p class="eyebrow">Effective 10 July 2026</p>
-      <h1>Neo Terms of Service</h1>
-      <p class="lede">These terms apply when you use Neo Commerce or Neo Homes through WhatsApp and the web.</p>
-      <section><h2>Marketplace roles</h2><p>Neo provides commerce software and coordinates service providers. Sellers remain responsible for their products, descriptions, prices, stock, fulfilment, required licences, and compliance with applicable law. Buyers must provide accurate order and delivery information.</p></section>
-      <section><h2>Orders and payments</h2><p>An order is subject to stock and seller acceptance. Payments use hosted or provider-managed payment rails; Neo does not store raw card details. Payment confirmation must come from the payment provider or an authorised reconciliation review before fulfilment proceeds.</p></section>
-      <section><h2>Delivery, returns, and disputes</h2><p>Delivery estimates are not guarantees. Product-specific return terms and applicable consumer rights still apply. Buyers should report a problem promptly through the protected order page and provide truthful evidence. Neo may hold payouts while a dispute or fraud review is open.</p></section>
-      <section><h2>Home introductions</h2><p>Home preferences and listing information must be truthful. Neo only makes an introduction when both sides agree. An introduction is not a promise that a home is available, suitable, or secured.</p></section>
-      <section><h2>Acceptable use</h2><p>You must not use Neo for unlawful, deceptive, infringing, abusive, or fraudulent activity; impersonate another person or business; interfere with the service; or attempt to access another user's private information.</p></section>
-      <section><h2>Availability and liability</h2><p>Neo depends on third-party messaging, payment, hosting, storage, and delivery services. We work to keep the service reliable but cannot promise uninterrupted availability. Nothing in these terms removes rights or liabilities that cannot legally be excluded.</p></section>
-      <section><h2>Privacy and changes</h2><p>Our <a href="/privacy">Privacy Policy</a> explains our data practices. We may update these terms as Neo changes and will identify the current version by its effective date.</p></section>
-    </main>`,
-    "neo",
-  );
-}
-
-export function renderDataDeletionPage(): string {
-  return pageShell(
-    "Delete your data",
-    `<main class="legal">
-      <p class="eyebrow">Privacy request</p>
-      <h1>Delete your Neo data</h1>
-      <p class="lede">You can request deletion of personal information connected to your Neo WhatsApp number.</p>
-      <section><h2>How to request deletion</h2><ol>
-        <li>Open the official Neo WhatsApp conversation you used for Neo.</li>
-        <li>Send the exact message <strong>Delete my Neo data</strong> from that same phone number.</li>
-        <li>Complete the identity or order verification requested by Neo support.</li>
-        <li>Keep the confirmation reference sent after your request is accepted.</li>
-      </ol></section>
-      <section><h2>What happens next</h2><p>Neo will assess every required deletion and de-identification category after verification. Your request stays in progress or visibly blocked until every required postcondition is proved; Neo does not label a partial cleanup complete. We normally review requests within 30 days. We may retain limited transaction, dispute, fraud-prevention, audit, or legal records where required or permitted by law. Information held independently by Meta, payment providers, sellers, or other providers is governed by their own deletion processes.</p></section>
-      <section><h2>Need another privacy request?</h2><p>Use the same verified WhatsApp conversation to request access or correction, object to processing, or withdraw optional marketing consent.</p></section>
-    </main>`,
-    "neo",
-  );
-}
 
 function htmlResponse(body: string): WebResponse {
   return { status: 200, contentType: "text/html; charset=utf-8", body };
