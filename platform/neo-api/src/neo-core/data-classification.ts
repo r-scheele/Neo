@@ -152,8 +152,8 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_cost_metering_gaps", category: "audit",
-    privacySensitiveFields: [...cols("workspace_id participant_id source_operation_id correlation_id")],
-    nonSensitiveFields: [...cols("source capability occurred_at recorded_at")],
+    privacySensitiveFields: [...cols("workspace_id participant_id source_operation_id correlation_id task_id resolved_by_user_id")],
+    nonSensitiveFields: [...cols("source capability occurred_at recorded_at provider budget_category resolved_at resolution_reason")],
     retention: { kind: "while_active", note: "Delete the gap once the source observation succeeds." },
     deletion: { method: "participant_erase", note: "Delete identifiable gaps at participant or workspace erasure." },
     legalHold: "not_applicable",

@@ -53,7 +53,15 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
         FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
           AND NOT EXISTS (SELECT 1 FROM held h WHERE h.source_operation_id=e.source_operation_id AND h.attempt_id=e.attempt_id AND h.category=e.category)
       ), projected AS (
-        SELECT l.id,l.soft_ngn_minor,l.hard_ngn_minor, ($8::numeric IS NULL OR spending.unknown OR holds.unknown) AS unknown,
+        SELECT l.id,l.soft_ngn_minor,l.hard_ngn_minor, ($8::numeric IS NULL OR spending.unknown OR holds.unknown
+          -- A failed observation is unknown spend. A gap that does not name a provider or category may belong to any.
+          OR EXISTS (SELECT 1 FROM neo_cost_metering_gaps g WHERE g.workspace_id=$10 AND g.resolved_at IS NULL
+            AND g.occurred_at >= l.starts_at AND g.occurred_at < l.ends_at
+            AND (l.participant_id IS NULL OR g.participant_id=l.participant_id)
+            AND (l.task_id IS NULL OR g.task_id=l.task_id)
+            AND (l.capability IS NULL OR g.capability=l.capability)
+            AND (l.budget_category IS NULL OR g.budget_category IS NULL OR g.budget_category=l.budget_category)
+            AND (l.provider IS NULL OR g.provider IS NULL OR g.provider=l.provider))) AS unknown,
           coalesce(spending.amount,0) + coalesce(holds.amount,0) + $8::numeric AS projected
         FROM active l
         CROSS JOIN LATERAL (
@@ -76,7 +84,7 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
       SELECT id,coalesce(projected > hard_ngn_minor,false) AS hard,
         coalesce(projected >= soft_ngn_minor,false) AS soft,unknown FROM projected ORDER BY id`,
     [environment, scope, input.occurredAt.toISOString(), input.participantId ?? null, input.taskId ?? null,
-      input.capability, input.provider, input.estimateNgnMinor, input.budgetCategory ?? input.category]);
+      input.capability, input.provider, input.estimateNgnMinor, input.budgetCategory ?? input.category, input.workspaceId ?? null]);
     if (!limits.length) return { kind: "unlimited" } as const;
     const denied = limits.find((limit) => limit.unknown || limit.hard);
     if (denied) return { kind: "paused", reason: denied.unknown ? "unpriced" : "hard_limit", policyId: denied.id } as const;
@@ -136,12 +144,9 @@ export function settleOperatingCost(db: AppDatabase, input: CostInput) {
 export function releaseOperatingReservation(db: AppDatabase, input: CostAttempt & {
   workspaceId: string; actorUserId: string; reason: string;
 }) {
-  if (!/^[a-z][a-z0-9_]{0,79}$/.test(input.reason)) throw new Error("A release reason code is required.");
+  validateReason(input.reason);
   return db.transaction(async (tx) => {
-    await resolveNeoCoreTenantContext(tx, {
-      workspaceId: input.workspaceId, actorUserId: input.actorUserId, permission: "workspace.manage_billing",
-      scope: { type: "workspace", ref: input.workspaceId },
-    });
+    await authorizeOperator(tx, input);
     await lockCostScope(tx, input);
     const unpriced = `FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
       AND e.source_operation_id=$3 AND e.attempt_id=$4 AND e.category=$5 AND e.ngn_minor IS NULL`;
@@ -161,5 +166,32 @@ export function releaseOperatingReservation(db: AppDatabase, input: CostAttempt 
         OR EXISTS (SELECT 1 FROM users WHERE id=e.participant_id AND identity_state <> 'erased' FOR SHARE))
       ON CONFLICT (environment,scope_key,source_operation_id,attempt_id,category) DO NOTHING`, [...values, randomUUID()]);
     return recorded.changes === 1;
+  });
+}
+
+/** A billing operator's decision that a failed observation no longer holds operating capacity. Reports keep the gap. */
+export function resolveMeteringGap(db: AppDatabase, input: {
+  workspaceId: string; environment: CostAttempt["environment"]; actorUserId: string;
+  source: string; sourceOperationId: string; reason: string;
+}) {
+  validateReason(input.reason);
+  return db.transaction(async (tx) => {
+    await authorizeOperator(tx, input);
+    await lockCostScope(tx, input);
+    const result = await tx.execute(`UPDATE neo_cost_metering_gaps SET resolved_at=clock_timestamp(), resolution_reason=$4,
+      resolved_by_user_id=$5 WHERE workspace_id=$1 AND source=$2 AND source_operation_id=$3 AND resolved_at IS NULL`,
+    [input.workspaceId, input.source, input.sourceOperationId, input.reason, input.actorUserId]);
+    return result.changes === 1;
+  });
+}
+
+function validateReason(reason: string) {
+  if (!/^[a-z][a-z0-9_]{0,79}$/.test(reason)) throw new Error("A release reason code is required.");
+}
+
+function authorizeOperator(db: AppDatabase, input: { workspaceId: string; actorUserId: string }) {
+  return resolveNeoCoreTenantContext(db, {
+    workspaceId: input.workspaceId, actorUserId: input.actorUserId, permission: "workspace.manage_billing",
+    scope: { type: "workspace", ref: input.workspaceId },
   });
 }

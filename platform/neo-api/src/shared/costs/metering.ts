@@ -7,6 +7,8 @@ import { findCostRate, findCostFx, priceCostQuantity } from "./pricing";
 export async function observeOperatingCost(db: AppDatabase, input: {
   workspaceId: string; participantId?: string; source: string; capability: string;
   sourceOperationId: string; correlationId?: string; occurredAt: Date;
+  // What is known about the unobserved charge, used to match it to operating limits.
+  provider?: string; taskId?: string; category?: string; budgetCategory?: string;
 }, observe: () => Promise<unknown>) {
   const key = [input.workspaceId, input.source, input.sourceOperationId];
   await db.execute("SAVEPOINT neo_operating_cost_observation");
@@ -16,11 +18,12 @@ export async function observeOperatingCost(db: AppDatabase, input: {
   } catch (error) {
     await db.execute("ROLLBACK TO SAVEPOINT neo_operating_cost_observation");
     await db.execute(`INSERT INTO neo_cost_metering_gaps
-      (workspace_id,source,source_operation_id,participant_id,capability,correlation_id,occurred_at)
-      SELECT $1,$2,$3,$4,$5,$6,$7
+      (workspace_id,source,source_operation_id,participant_id,capability,correlation_id,occurred_at,provider,task_id,budget_category)
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
       WHERE $4::text IS NULL OR EXISTS (SELECT 1 FROM users WHERE id=$4 AND identity_state <> 'erased' FOR SHARE)
       ON CONFLICT (workspace_id,source,source_operation_id) DO NOTHING`,
-    [...key, input.participantId ?? null, input.capability, input.correlationId ?? null, input.occurredAt.toISOString()]);
+    [...key, input.participantId ?? null, input.capability, input.correlationId ?? null, input.occurredAt.toISOString(),
+      input.provider ?? null, input.taskId ?? null, input.budgetCategory ?? input.category ?? null]);
     console.warn("neo.operating_cost.observation_failed", { source: input.source, ...operationErrorMetadata(error) });
   } finally {
     await db.execute("RELEASE SAVEPOINT neo_operating_cost_observation");

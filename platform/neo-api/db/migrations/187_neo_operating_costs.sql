@@ -293,11 +293,19 @@ CREATE TABLE neo_cost_metering_gaps (
   correlation_id TEXT,
   occurred_at TIMESTAMPTZ NOT NULL,
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  provider TEXT,
+  task_id TEXT,
+  budget_category TEXT,
+  resolved_at TIMESTAMPTZ,
+  resolution_reason TEXT CHECK (resolution_reason ~ '^[a-z][a-z0-9_]{0,79}$'),
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  CHECK ((resolved_at IS NULL) = (resolution_reason IS NULL)),
   PRIMARY KEY (workspace_id,source,source_operation_id)
 );
 
 CREATE OR REPLACE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  UPDATE neo_cost_metering_gaps SET resolved_by_user_id=NULL WHERE resolved_by_user_id=OLD.id;
   DELETE FROM neo_cost_metering_gaps WHERE participant_id = OLD.id;
   UPDATE neo_cost_reservations SET released_by_user_id=NULL WHERE released_by_user_id=OLD.id;
   DELETE FROM neo_cost_reservations WHERE participant_id = OLD.id;

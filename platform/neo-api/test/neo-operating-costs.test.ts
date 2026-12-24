@@ -4,9 +4,9 @@ import { readFile } from "node:fs/promises";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { allocateCost } from "../src/shared/costs/allocation";
-import { reconcileOperatingReservation, releaseOperatingReservation, reserveOperatingCost, settleOperatingCost } from "../src/shared/costs/budgets";
+import { reconcileOperatingReservation, releaseOperatingReservation, reserveOperatingCost, resolveMeteringGap, settleOperatingCost } from "../src/shared/costs/budgets";
 import { readOperatingCostReport } from "../src/shared/costs/reports";
-import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
+import { observeOperatingCost, recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { findCostFx, findCostRate, priceCostQuantity } from "../src/shared/costs/pricing";
@@ -514,4 +514,26 @@ test("N5 an operator can clear a failed model call that never held capacity", as
   assert.equal(report.reservations.held, 1);
   assert.deepEqual(await db.queryOne(`SELECT release_reason,released_by_user_id FROM neo_cost_reservations
     WHERE source_operation_id='failed-model-call'`), { release_reason: "provider_confirmed_no_charge", released_by_user_id: owner.actorUserId });
+});
+
+test("N3 a metering gap pauses the limits it can affect until an operator resolves it", async () => {
+  const { input, owner } = await reviewBudget("045");
+  const limit = (capability: string, soft: string | null, hard: string | null) => db.execute(`INSERT INTO neo_cost_budget_limits
+    (id,workspace_id,environment,capability,period,effective_at,soft_ngn_minor,hard_ngn_minor)
+    VALUES ($1,$2,'test',$3,'month','2027-02-01',$4,$5)`, [crypto.randomUUID(), owner.workspaceId, capability, soft, hard]);
+  await limit("discovery", null, "1000");
+  await limit("planner", "1000", null);
+  const gap = (capability: string) => db.transaction((tx) => observeOperatingCost(tx, { ...owner, source: "fixture", capability,
+    sourceOperationId: `${capability}-gap`, occurredAt: reviewDate }, async () => { throw new Error("Synthetic observation failure."); }));
+  await gap("planner");
+  assert.equal((await reserveOperatingCost(db, input)).kind, "reserved");
+  const planner = { ...input, attemptId: "planner", capability: "planner" };
+  assert.equal((await reserveOperatingCost(db, planner)).kind, "paused");
+  const resolution = { ...owner, source: "fixture", sourceOperationId: "planner-gap", reason: "provider_confirmed_no_charge" };
+  const outsider = await workspace("+2348030517046");
+  await assert.rejects(resolveMeteringGap(db, { ...resolution, actorUserId: outsider.actorUserId }));
+  assert.equal(await resolveMeteringGap(db, resolution), true);
+  assert.equal(await resolveMeteringGap(db, resolution), false);
+  assert.equal((await reserveOperatingCost(db, planner)).kind, "reserved");
+  assert.equal((await readOperatingCostReport(db, { ...owner, ...reportWindow })).meteringGaps, 1);
 });
