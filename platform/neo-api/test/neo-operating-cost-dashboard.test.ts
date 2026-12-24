@@ -204,6 +204,24 @@ test("a shared task and an untagged task force not available", async () => {
   assert.equal(revenue.rows.length, 0); // shared revenue is not attributed to either customer
 });
 
+test("negative-contribution list includes a customer with cost but no revenue", async () => {
+  const { admin, ws, customerA, customerB } = await baseFixture();
+  const taskA = await completeTask(admin.id, ws.id, "n-task-a");
+  const record = cost(ws.id);
+  await recordCost(db, record({ participantId: customerA.id, taskId: taskA.id, provider: "openai", capability: "reply_generation",
+    model: "gpt-4o-mini", sourceOperationId: "n-1", attemptId: "a", quantity: "1000", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "100" } }));
+  await recordCost(db, record({ participantId: customerB.id, provider: "firecrawl", capability: "job_discovery", model: "firecrawl",
+    sourceOperationId: "n-2", attemptId: "a", quantity: "10", evidence: "actual", outcome: "success",
+    observed: { currency: "NGN", amountMinor: "50" } }));
+  await postRevenue(taskA.id, 90, "rev-n-a");
+  const response = await neoCostAdminResponse(db, { method: "GET",
+    search: new URLSearchParams({ workspace: ws.id, period: "custom", from: "2026-10-01", until: "2026-11-01" }), actorUserId: admin.id });
+  const body = String(response.body);
+  const negativeSection = body.slice(body.indexOf("<h3>Negative-contribution customers</h3>"));
+  assert.equal((negativeSection.match(/<li>/g) ?? []).length, 2); // customer A and the cost-only customer B
+});
+
 test("CSV carries window and workspace, has no duplicate customer rows, and marks unpriced contribution unavailable", async () => {
   const { admin, ws, customerA } = await baseFixture();
   const taskA = await completeTask(admin.id, ws.id, "c-task-a");

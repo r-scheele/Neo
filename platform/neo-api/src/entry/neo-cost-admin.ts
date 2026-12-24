@@ -189,7 +189,7 @@ function customerView(report: CostReport, revenue: CustomerRevenue | null): Cust
       cost,
       revenue: rev ?? null,
       contribution: rev !== undefined && cost !== null ? subtractMinor(rev, cost) : null,
-      negative: rev !== undefined && cost !== null && scaleMinor(rev) < scaleMinor(cost),
+      negative: cost !== null && scaleMinor(cost) > 0n && (rev === undefined || scaleMinor(rev) < scaleMinor(cost)),
       unpriced: group.missing + group.pending + group.missingFx,
     };
   });
