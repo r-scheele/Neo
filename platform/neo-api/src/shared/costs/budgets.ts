@@ -41,7 +41,10 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
           (date_trunc(period, at AT TIME ZONE 'UTC') +
             CASE period WHEN 'month' THEN interval '1 month' ELSE interval '1 day' END) AT TIME ZONE 'UTC' AS ends_at
         FROM latest l CROSS JOIN LATERAL (
-          SELECT CASE WHEN l.effective_at > $3::timestamptz THEN statement_timestamp() ELSE $3::timestamptz END AS at
+          -- A dispatch counts in the period the work is dated in and in the current one, so both must have room.
+          SELECT $3::timestamptz AS at WHERE l.effective_at <= $3::timestamptz
+          UNION ALL SELECT statement_timestamp()
+            WHERE l.effective_at > $3::timestamptz OR l.effective_at <= statement_timestamp()
         ) moment
         WHERE (expires_at IS NULL OR expires_at > at) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
       ), held AS (
@@ -88,8 +91,9 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
             AND (l.budget_category IS NULL OR h.budget_category=l.budget_category) AND (l.provider IS NULL OR h.provider=l.provider)
         ) holds
       )
-      SELECT id,coalesce(projected > hard_ngn_minor,false) AS hard,
-        coalesce(projected >= soft_ngn_minor,false) AS soft,unknown FROM projected ORDER BY id`,
+      SELECT id,coalesce(bool_or(projected > hard_ngn_minor),false) AS hard,
+        coalesce(bool_or(projected >= soft_ngn_minor),false) AS soft, bool_or(unknown) AS unknown
+      FROM projected GROUP BY id ORDER BY id`,
     [environment, scope, input.occurredAt.toISOString(), input.participantId ?? null, input.taskId ?? null,
       input.capability, input.provider, input.estimateNgnMinor, input.budgetCategory ?? input.category, input.workspaceId ?? null]);
     if (!limits.length) return { kind: "unlimited" } as const;

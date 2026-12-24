@@ -171,7 +171,11 @@ test("budget holds serialize concurrent last-capacity attempts, survive a new pe
   assert.equal(await reconcileOperatingReservation(db, { ...base, attemptId: winner }), true);
   assert.equal(await reconcileOperatingReservation(db, { ...base, attemptId: winner }), false);
   assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "oct-overrun", estimateNgnMinor: "1" })).kind, "paused");
-  assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "next-month", occurredAt: next })).kind, "reserved");
+  // The overrun was dispatched just now, so it also holds the current month until the dispatch is dated in October.
+  const later = { ...base, attemptId: "next-month", occurredAt: next };
+  assert.equal((await reserveOperatingCost(db, later)).kind, "paused");
+  await db.execute("UPDATE neo_cost_reservations SET reserved_at=$1 WHERE workspace_id=$2", [date.toISOString(), owner.workspaceId]);
+  assert.equal((await reserveOperatingCost(db, later)).kind, "reserved");
 });
 
 test("all 40 supplied prices import unchanged and unknown prices can never become free", async () => {
@@ -582,6 +586,20 @@ test("R1 a new version of a limit keeps the backdated spend already dispatched i
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "second" })).kind, "paused");
   assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "third", occurredAt: new Date() })).kind, "paused");
+});
+
+test("R1 a backdated dispatch needs room in the current period too, in either order", async () => {
+  for (const [suffix, hours] of [["060", [0, 48]], ["061", [48, 0]]] as const) {
+    const { input, owner } = await reviewBudget(suffix);
+    const ago = (value: number) => new Date(Date.now() - value * 3_600_000);
+    await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+      VALUES ($1,$2,'test','day',$3,100)`, [crypto.randomUUID(), owner.workspaceId, ago(720).toISOString()]);
+    const dispatch = async (attemptId: string, age: number) => (await reserveOperatingCost(db,
+      { ...input, attemptId, occurredAt: ago(age), estimateNgnMinor: "100" })).kind;
+    assert.equal(await dispatch("first", hours[0]), "reserved");
+    assert.equal(await dispatch("second", hours[1]), "paused");
+    assert.equal(await dispatch("third", 72), "paused");
+  }
 });
 
 const allowance = { currency: "NGN", free: "10", tiers: [{ from: "0", minorPerUnit: "5" }] };
