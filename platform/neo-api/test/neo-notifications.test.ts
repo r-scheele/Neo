@@ -730,11 +730,11 @@ test("participant erasure removes private records and cancels pending outbox sen
 
 test("a service window that closes during payload preparation causes a fresh decision before any send", () => withDb(async (f) => {
   await f.allow();
-  await f.inbound(shift(start, -day + minute));
+  await f.inbound(shift(start, -day + 1000));
   const adapter = f.runtime.adapters.get(route.routeId)!;
   f.runtime.adapters = new Map([[route.routeId, {
     prepare(input) {
-      f.setNow(shift(start, minute));
+      f.setNow(shift(start, 1000));
       return adapter.prepare(input);
     },
   }]]);
