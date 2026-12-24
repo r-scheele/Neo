@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { calculateJourney, journeyReport, loadJourney, validateJourney } from "../scripts/operating-cost-journey.mjs";
+import { calculateJourney, ceilingSweep, journeyReport, sweepStatement, loadJourney, validateJourney } from "../scripts/operating-cost-journey.mjs";
 
 const apiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 type Options = NonNullable<Parameters<typeof calculateJourney>[1]>;
@@ -20,8 +20,11 @@ const measured = (value: number | null, unit: string) => ({
 });
 const run = (options: Options = {}) => calculateJourney(loadJourney(), options);
 
+// The full customer-count sweep is exercised by its own test and the CLI run.
+const shortSweep = () => ({ ...loadJourney(), sweepMaxCustomers: 50 });
+
 test("journey fixture, scales and both plan margins match bench-job-monthly-v1", () => {
-  const model = loadJourney();
+  const model = shortSweep();
   const report = journeyReport(model);
   assert.equal(report.fixture.id, "bench-job-monthly-v1");
   assert.deepEqual(model.scales, [1, 10, 40, 100, 1000, 10000, 100000]);
@@ -39,16 +42,17 @@ test("journey fixture, scales and both plan margins match bench-job-monthly-v1",
 
 test("hosted Firecrawl cost picks the cheapest published plan plus top-ups", () => {
   const result = run({ strategy: "A" });
-  // search 300 + reads 600*(1+0.2*4) + 396 billed attempts * 3 min * 3.25 credits = 5,241 per customer.
-  assert.equal(result.volume.firecrawlCredits, 5241 * 40);
-  assert.equal(usd(result, "firecrawl"), 99 + Math.ceil((5241 * 40 - 100000) / 3500) * 5);
+  // search 300 + reads 600*(1+0.2*4) + 396 billed attempts * (1 opening scrape + 3 min * 3.25) = 5,637.
+  assert.equal(result.volume.firecrawlCredits, 5637 * 40);
+  assert.equal(usd(result, "firecrawl"), 99 + Math.ceil((5637 * 40 - 100000) / 3500) * 5);
   assert.equal(usd(result, "browser-servers"), undefined);
 });
 
 test("Firecrawl plans must cover peak concurrency; beyond them the route is unknown", () => {
   // One customer: the free plan plus two top-ups is cheaper than Hobby.
   assert.equal(usd(run({ strategy: "A", customers: 1 }), "firecrawl"), 10);
-  // 132 peak sessions exceed Scale's 100.
+  // 132 peak sessions exceed the 20 established for browser use; 14 at 100 customers do not.
+  assert.ok(usd(run({ strategy: "A", customers: 100 }), "firecrawl"));
   const large = run({ strategy: "A", customers: 1000 });
   assert.equal(usd(large, "firecrawl"), null);
   assert.equal(large.ngnPerCustomer, null);
@@ -67,7 +71,7 @@ test("utility templates are discounted per volume band", () => {
 });
 
 test("reduction routes, fleet cases and sensitivities come from the data file", () => {
-  const model = loadJourney();
+  const model = shortSweep();
   const report = journeyReport(model);
   for (const [index, route] of model.routes.entries()) {
     approx(report.routes[index].at40, calculateJourney(model, { overrides: route.overrides }).ngnPerCustomer!);
@@ -106,14 +110,39 @@ test("a missing price is unknown, never zero", () => {
   }
 });
 
-test("traffic beyond an allowance is priced, or unknown without an overage rate", () => {
+test("outbound traffic is billed against one pooled allowance, or unknown without a rate", () => {
   const model = loadJourney();
-  model.inputs.browser_bytes_per_attempt = measured(1e12, "byte");
-  assert.ok((usd(calculateJourney(model), "browser-bandwidth") as number) > 0);
-  model.servers = model.servers.filter((server: Server) => server.id.startsWith("do_"));
-  assert.ok((usd(calculateJourney(model), "browser-bandwidth") as number) > 0);
+  model.servers = model.servers.filter((server: { id: string }) => server.id.startsWith("do_"));
+  const at = (bytes: number) => {
+    model.inputs.browser_bytes_per_attempt = measured(bytes, "byte");
+    return calculateJourney(model);
+  };
+  const fleetAllowance = (result: Result) => Object.values(result.fleet).reduce((total, fleet) =>
+    total + fleet.count * model.servers.find((server: Server & { includedTransferBytes: number }) => server.id === fleet.server).includedTransferBytes, 0);
+  // Reader traffic draws on the same pool; remove it so the arithmetic is the browser's alone.
+  model.inputs.reader_bytes_per_page = measured(0, "byte");
+  // 40 customers, 396 billed attempts each, 20% outbound.
+  const perByte = 40 * 396 * 0.2;
+  const allowance = fleetAllowance(at(1));
+  // Application and database droplets contribute to the pool the browser traffic draws on.
+  assert.equal(usd(at((allowance * 0.99) / perByte), "pooled-bandwidth"), 0);
+  approx(usd(at((allowance + 100 * 2 ** 30) / perByte), "pooled-bandwidth"), 1, 0.001);
   model.inputs.do_transfer_overage = measured(null, "USD per GiB");
-  assert.equal(usd(calculateJourney(model), "browser-bandwidth"), null);
+  assert.equal(usd(calculateJourney(model), "pooled-bandwidth"), null);
+});
+
+test("target sweep reports the first crossing and the last count at or above it", () => {
+  const model = loadJourney();
+  model.sweepMaxCustomers = 6000;
+  const entry = ceilingSweep(model).find((item: { targetNgn: number }) => item.targetNgn === 8000)!;
+  const cost = (customers: number) => calculateJourney(model, { customers }).ngnPerCustomer!;
+  assert.ok(cost(entry.firstBelow!) < 8000 && cost(entry.lastAtOrAbove!) >= 8000);
+  // The crossing is not monotonic.
+  assert.ok(entry.lastAtOrAbove! > entry.firstBelow!);
+  assert.match(sweepStatement(entry, 6000), /first below at 3,175 customers, intermittent, last at or above it at 5,049/);
+  model.inputs.wa_utility_price = measured(null, "USD per message");
+  model.sweepMaxCustomers = 50;
+  assert.match(sweepStatement(ceilingSweep(model)[0], 50), /unknown/);
 });
 
 test("FX changes NGN for dollar costs only", () => {
@@ -163,12 +192,12 @@ test("browser capacity follows measured drop-ins and sharing needs more than one
 });
 
 test("every journey input affects a calculation and the CLI prints the report", () => {
-  const model = loadJourney();
+  const model = shortSweep();
   const used = new Set<string>();
   model.inputs = new Proxy(model.inputs, { get: (target, key: string) => (used.add(key), target[key]) });
   journeyReport(model);
   // Overage rates and the top two utility bands are only reached beyond these scales (covered above).
-  const unused = Object.keys(model.inputs).filter((id) => !used.has(id) && !/_transfer_overage$|^wa_utility_tier[56]_/.test(id));
+  const unused = Object.keys(model.inputs).filter((id) => !used.has(id) && !/_transfer_overage$|^outbound_byte_share$|^wa_utility_tier[56]_/.test(id));
   assert.deepEqual(unused, []);
   const cli = spawnSync(process.execPath, [join(apiRoot, "scripts", "operating-cost-model.mjs"), "--journey"], { encoding: "utf8" });
   assert.equal(cli.status, 0, cli.stderr);

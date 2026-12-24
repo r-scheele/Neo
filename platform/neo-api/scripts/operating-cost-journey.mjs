@@ -53,11 +53,11 @@ function reader(model, scenario, overrides) {
   };
 }
 
-// Cheapest published plan, plus top-ups, whose concurrency covers the peak. Beyond the largest one the
-// route needs a custom Enterprise quote, so it is unknown. Top-ups past Scale credits are extrapolation.
+// Cheapest published plan, plus top-ups, whose concurrency covers the peak. Beyond the established
+// browser session cap, or the largest plan, the route is unknown. Top-ups past Scale are extrapolation.
 function firecrawlUsd(v, credits, sessions) {
   if (credits === 0) return 0;
-  if (!Number.isFinite(credits) || !Number.isFinite(sessions)) return NaN;
+  if (!Number.isFinite(credits) || !Number.isFinite(sessions) || !(sessions <= v("fc_interact_session_cap"))) return NaN;
   const prices = [];
   for (const plan of FIRECRAWL_PLANS) {
     const concurrency = v(`fc_${plan}_concurrency`);
@@ -132,7 +132,9 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
 
   // Discovery and browser work.
   const browserMinutes = (totalAttempts * retry * Math.max(60, v("browser_seconds_per_attempt"))) / 60;
-  const interactCredits = browserMinutes * ((1 - v("fc_prompt_share")) * v("fc_interact_code_credits") + v("fc_prompt_share") * v("fc_interact_prompt_credits"));
+  // Scrape-bound Interact: every session is opened by a billed scrape, then charged per browser minute.
+  const interactCredits = totalAttempts * retry * v("fc_credits_per_page")
+    + browserMinutes * ((1 - v("fc_prompt_share")) * v("fc_interact_code_credits") + v("fc_prompt_share") * v("fc_interact_prompt_credits"));
   const searchCredits = ((v("search_results") * customers) / 10) * v("fc_credits_per_10_results");
   const readCredits = v("detail_reads") * customers * (v("fc_credits_per_page") + v("fc_json_share") * v("fc_json_extra_credits"));
   let credits = 0;
@@ -175,13 +177,7 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
   const beyondFree = emails - v("resend_free_emails");
   // `beyondFree * 0` keeps an unknown volume or allowance unknown instead of falling through to the paid price.
   add("infrastructure", "notification", "email", beyondFree <= 0 ? 0 : beyondFree * 0 + v("resend_pro_price") + (Math.max(0, emails - v("resend_pro_emails")) / 1000) * v("resend_overage_price"));
-  // Only browser traffic is large enough to exceed an allowance; reader traffic shares the app fleet's.
-  for (const [id, fleet, bytes] of [["browser-bandwidth", ownBrowser ? browser : null, browserBytes], ["app-bandwidth", app, readerBytes]]) {
-    if (!fleet?.candidate) continue;
-    const overBytes = Math.max(0, bytes - fleet.count * fleet.candidate.includedTransferBytes);
-    add(id === "browser-bandwidth" ? "browser" : "infrastructure", id === "browser-bandwidth" ? "job_application" : "job_discovery", id,
-      overBytes === 0 ? 0 : toUsd(v, fleet.candidate, (overBytes / fleet.candidate.overageUnitBytes) * v(fleet.candidate.overageInput)));
-  }
+  addBandwidth(v, [["browser", ownBrowser ? browser : null, browserBytes], ["app", app, readerBytes], ["db", db, 0]], add);
 
   // AI. Tokens are per customer-month.
   const tokens = {
@@ -263,6 +259,53 @@ export function calculateJourney(model, { scenario = "expected", strategy = "C",
   };
 }
 
+// Pooled providers share one allowance across every server in the journey; others are billed per fleet.
+function addBandwidth(v, fleets, add) {
+  const pools = new Map();
+  for (const [role, fleet, bytes] of fleets) {
+    const server = fleet?.candidate;
+    if (!server) continue;
+    const key = server.pooledTransfer ? server.overageInput : role;
+    const pool = pools.get(key) ?? { server, role, bytes: 0, allowance: 0 };
+    pool.bytes += server.outboundOnly ? bytes * v("outbound_byte_share") : bytes;
+    pool.allowance += fleet.count * server.includedTransferBytes;
+    pools.set(key, pool);
+  }
+  for (const { server, role, bytes, allowance } of pools.values()) {
+    const over = Math.max(0, bytes - allowance);
+    const usd = over === 0 ? 0 : toUsd(v, server, (over / server.overageUnitBytes) * v(server.overageInput));
+    add("infrastructure", "job_application", server.pooledTransfer ? "pooled-bandwidth" : `${role}-bandwidth`, usd);
+  }
+}
+
+// Every customer count, because whole-server steps make the cost cross a target more than once.
+export function ceilingSweep(model, scenario = "expected", strategy = "C", options = {}) {
+  const found = model.targetsNgn.map((targetNgn) => ({ scenario, targetNgn, firstBelow: null, lastAtOrAbove: null, unknown: false }));
+  for (let customers = 1; customers <= model.sweepMaxCustomers; customers += 1) {
+    const cost = calculateJourney(model, { ...options, scenario, strategy, customers }).ngnPerCustomer;
+    for (const entry of found) {
+      if (cost === null) entry.unknown = true;
+      else if (cost < entry.targetNgn) entry.firstBelow ??= customers;
+      else entry.lastAtOrAbove = customers;
+    }
+  }
+  const heavy = model.sensitivities.find((item) => item.id === "heavy-live-pages").overrides;
+  return found.map((entry) => ({ ...entry, heavyPagesAtFirstBelow: entry.firstBelow === null ? null
+    : calculateJourney(model, { ...options, scenario, strategy, customers: entry.firstBelow, overrides: heavy }).ngnPerCustomer }));
+}
+
+export function sweepStatement(entry, maxCustomers) {
+  const count = (value) => value.toLocaleString("en-US");
+  const head = `${entry.scenario}, NGN ${count(entry.targetNgn)}`;
+  if (entry.unknown) return `${head}: unknown, because an input is missing.`;
+  if (entry.firstBelow === null) return `${head}: never below at any of 1 to ${count(maxCustomers)} customers.`;
+  const holds = (entry.lastAtOrAbove ?? 0) < entry.firstBelow
+    ? "below at every count from there"
+    : `intermittent, last at or above it at ${count(entry.lastAtOrAbove)}`;
+  return `${head}: first below at ${count(entry.firstBelow)} customers, ${holds}; `
+    + `with heavier live pages the cost at ${count(entry.firstBelow)} is NGN ${count(Math.round(entry.heavyPagesAtFirstBelow))}.`;
+}
+
 function calculateFee(v, amountNgN) {
   const values = { percent: v("paystack_percent"), fixedNgN: v("paystack_fixed_ngn"), capNgN: v("paystack_cap_ngn"), waiverThresholdNgN: v("paystack_waiver_ngn") };
   if (!Object.values(values).every(Number.isFinite)) return NaN;
@@ -305,7 +348,8 @@ export function journeyReport(model, options = {}) {
     const result = run({ scenario, strategy: "C", customers: 40, economyModel: "alt" });
     return { scenario, ngnPerCustomer: result.ngnPerCustomer };
   });
-  return { model: model.model, asOf: model.asOf, fixture: model.fixture, strategies: STRATEGIES, grid, fxSensitivity, alternativeModel, routes, sensitivities, fleetCases, margin, browserDurations };
+  const sweep = model.scenarioNames.flatMap((scenario) => ceilingSweep(model, scenario, "C", options));
+  return { sweep, model: model.model, asOf: model.asOf, fixture: model.fixture, strategies: STRATEGIES, grid, fxSensitivity, alternativeModel, routes, sensitivities, fleetCases, margin, browserDurations };
 }
 
 const money = (value) => (value === null ? "unknown" : Math.round(value).toLocaleString("en-US"));
@@ -327,6 +371,8 @@ export function formatJourney(model, options = {}) {
         money(c.ngnPerConfirmedApplication), percent(c.contributionMargin), percent(c.contributionMarginAtUpperPlan)]);
     }
   }
+  out.push("", `## Targets, strategy C, every customer count from 1 to ${model.sweepMaxCustomers.toLocaleString("en-US")}`, "");
+  for (const entry of report.sweep) out.push(`- ${sweepStatement(entry, model.sweepMaxCustomers)}`);
   out.push("", "## Strategy C categories at 40 customers");
   table(["Category", ...model.scenarioNames]);
   for (const category of Object.keys(find("expected", "C", 40).categories)) {

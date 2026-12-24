@@ -28,17 +28,22 @@ NGN per fully active customer per month, strategy C (local reader, shared discov
 | 10,000 | 3,262 | 7,953 | 44,092 |
 | 100,000 | 3,226 | 7,892 | 43,954 |
 
-| Target | Expected case | Optimised case | Confidence |
-| --- | --- | --- | --- |
-| Below NGN 8,000 | Not at 40. Only from about 3,400 customers, by under NGN 110 up to 100,000 | Yes from about 32 customers | Low |
-| NGN 6,500 | No at any modelled volume | Yes from about 46 customers | Low |
-| NGN 5,000 | No | Yes from about 83 customers | Low |
+**Verdict: none of NGN 8,000, 6,500 or 5,000 is demonstrated at any volume.**
 
-- The NGN 8,000 ceiling is **not demonstrated**. At 40 customers the expected contribution margin is 50.4% at NGN 25,000 and 58.4% at NGN 30,000, against a 68% minimum. Cost per confirmed application is NGN 41 (NGN 27 at 1,000 customers).
-- The large-volume crossing is fragile. With live pages at 700 MB and 50 CPU seconds, 10,000 customers cost NGN 8,611; at NGN 1,600 per USD, NGN 8,350; with 150 failed attempts, NGN 9,943.
+`--journey` sweeps every customer count from 1 to 100,000, because whole-server steps make the cost cross a target more than once:
+
+- expected, NGN 8,000: first below at 3,175 customers, intermittent, last at or above it at 5,049; with heavier live pages the cost at 3,175 is NGN 8,655.
+- expected, NGN 6,500 and NGN 5,000: never below at any of 1 to 100,000 customers.
+- optimised, NGN 8,000 / 6,500 / 5,000: first below at 32 / 46 / 82 customers and below at every count from there; with heavier live pages the cost at those counts is NGN 7,881 / 6,442 / 5,290.
+- adverse: never below any of the three.
+
+Where the expected case is below NGN 8,000, the headroom (at most about NGN 110 up to 100,000 customers) is within the noise of the assumptions: live pages at 700 MB and 50 CPU seconds, the planning assumption before the fixture was measured, remove it. The optimised case shows what would have to be true, not what has been shown.
+
+- At 40 customers the expected contribution margin is 50.4% at NGN 25,000 and 58.4% at NGN 30,000, against a 68% minimum. Cost per confirmed application is NGN 41 (NGN 27 at 1,000 customers).
+- At 10,000 customers, heavier live pages give NGN 8,611, NGN 1,600 per USD gives NGN 8,350 and 150 failed attempts give NGN 9,943.
 - This is **not yet a basis for pricing**. Token counts, live browser duration, support time, message counts and discovery sharing are assumptions, the two measurements come from a fixture, and the margin leaves out the items below.
 - Largest cost in the expected case: at 40 customers, mostly idle servers (infrastructure NGN 3,446 plus browser NGN 1,364) and AI (NGN 3,410). From 1,000 customers AI is largest (NGN 3,410), then WhatsApp (NGN 1,497) and support (NGN 1,375).
-- Without mandatory Firecrawl: Neo requires no subscription today because the adapter is disabled and this journey does not exist. The model says running it ourselves costs less than Firecrawl from about 6 customers (expected), before the engineering and maintenance effort, which is unpriced.
+- Without mandatory Firecrawl: Neo requires no subscription today because the adapter is disabled and this journey does not exist. Where hosted Firecrawl can be priced (up to 20 concurrent sessions), the model says running it ourselves costs less from about 6 customers (expected), before the engineering and maintenance effort, which is unpriced. No comparison is possible above that limit.
 
 ### What the margin leaves out
 
@@ -107,14 +112,14 @@ Expected case, NGN per customer per month:
 | Customers | A hosted Firecrawl | B local reader, paid browser | C own execution | D C plus 8% paid fallback |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 166,962 | 166,962 | 216,471 | 216,471 |
-| 10 | 34,703 | 30,578 | 27,444 | 29,094 |
-| 40 | 21,444 | 18,144 | 12,411 | 13,401 |
-| 100 | 15,927 | 15,349 | 9,950 | 11,006 |
+| 10 | 35,528 | 32,228 | 27,444 | 29,094 |
+| 40 | 22,269 | 19,175 | 12,411 | 13,607 |
+| 100 | 16,669 | 15,349 | 9,950 | 11,171 |
 | 1,000 | unknown | unknown | 8,213 | 8,871 |
 | 10,000 | unknown | unknown | 7,953 | unknown |
 | 100,000 | unknown | unknown | 7,892 | unknown |
 
-A and B use Firecrawl Interact as the paid browser comparator (2 credits per minute code-only, 7 with a prompt). A plan must cover both the credits (with top-ups) and the peak concurrent browsers: Free 2, Hobby 5, Standard 25, Growth 50, Scale 100. Beyond 100 a custom Enterprise quote is needed, so the row is **unknown**, as are totals that depend on it. Top-ups beyond Scale's included credits are extrapolated. The cheapest plan at one customer is Free plus top-ups (USD 10); whether its low rate limits suit production is unconfirmed. In D the free allowance covers the whole fallback at one customer. No strategy E is modelled beyond the fleet cases above; putting browser execution beside the database is not acceptable.
+A, B and D price **scrape-bound Interact** (`POST /v2/scrape/{scrapeId}/interact`), Firecrawl's documented path for acting on a page: 1 credit for the opening scrape of every attempt, then 2 credits per browser minute code-only or 7 with a prompt, one-minute minimum. A plan must cover the credits (with top-ups) and the peak concurrent browsers (Free 2, Hobby 5, Standard 25, Growth 50, Scale 100). The [Browser Sandbox page](https://docs.firecrawl.dev/features/browser) also states that all plans may have up to **20** concurrent browser sessions at launch. That page describes the standalone `POST /v2/interact` sandbox and nothing establishes whether the cap binds scrape-bound Interact, so demand above 20 sessions is **unknown**, as are totals that depend on it. Top-ups beyond Scale's included credits are extrapolated. The cheapest plan at one customer is Free plus top-ups (USD 10); whether its low rate limits suit production is unconfirmed. In D the free allowance covers the whole fallback at one customer. No strategy E is modelled beyond the fleet cases above; putting browser execution beside the database is not acceptable.
 
 Strategy C at 40 customers by exchange rate (NGN per USD):
 
@@ -140,7 +145,7 @@ The brief used 40 customers and NGN 1,500 per USD. Its derivation was not record
 
 | Line | Brief | Finding | Model, expected at 40 |
 | --- | ---: | --- | ---: |
-| Web discovery and browser | 5,025 | Not reproducible (USD 3.35). At current Firecrawl prices the same work at 40 customers is NGN 3,713 optimised, 9,713 expected, 38,208 adverse. It depends mostly on browser minutes and whether they are prompted. | 1,364 (own browser) |
+| Web discovery and browser | 5,025 | Not reproducible (USD 3.35). At current Firecrawl prices, including the opening scrape, the same work at 40 customers is NGN 3,713 optimised and 10,463 expected; adverse needs 29 concurrent sessions, so it is unknown. It depends mostly on browser minutes and whether they are prompted. | 1,364 (own browser) |
 | AI inference | 2,880 | USD 1.92. Plausible but unsupported: no token measurement. | 3,410 |
 | WhatsApp | 905 | Exactly 90 paid messages at USD 0.0067; the rate is confirmed. The count is an assumption, and the 1,000 free service messages are per business number, not per customer. | 1,256 |
 | Hosting, storage, email | 1,000 | NGN 40,000 (USD 26.67) a month for 40 customers does not cover the modelled redundant fleet. | 3,446 |
@@ -159,6 +164,7 @@ All fetched 2026-12-24 from the providers' own pages. The model file carries the
 | --- | --- | --- |
 | Firecrawl Hobby / Standard / Growth / Scale | USD 19 / 99 / 399 / 749 for 15k / 100k / 500k / 1M credits; top-up USD 5 per 3,000 / 3,500 / 4,000 / 5,000 | <https://www.firecrawl.dev/pricing.md> |
 | Firecrawl credits | search 2 per 10 results; scrape 1 per page; JSON +4; Interact 2 or 7 per minute; monitor 1 per page check | same |
+| Firecrawl browser limits | plan concurrency 2 / 5 / 25 / 50 / 100; 20-session launch cap; per-minute `/interact` limits | <https://docs.firecrawl.dev/rate-limits> and <https://docs.firecrawl.dev/features/browser> |
 | `gpt-5.6-luna` | USD 0.20 input, 0.02 cached, 1.20 output per 1M tokens | <https://developers.openai.com/api/docs/pricing> |
 | Claude Sonnet 5.6 | USD 2 input, 0.10 cache read, 10 output | <https://platform.claude.com/docs/en/about-claude/pricing> |
 | DeepSeek flash (peak; off-peak is half) | USD 0.30 input, 0.006 cached, 1.20 output | <https://api-docs.deepseek.com/quick_start/pricing> |
@@ -166,14 +172,15 @@ All fetched 2026-12-24 from the providers' own pages. The model file carries the
 | Paystack local | 1.5% + NGN 100, cap NGN 2,000, NGN 100 waived under NGN 2,500 | <https://support.paystack.com/en/articles/2130306> |
 | Hetzner CPX22 / 32 / 42 | EUR 16.99 / 30.49 / 59.49 a month excluding VAT; 20 TB EU traffic | <https://www.hetzner.com/cloud/regular-performance/> |
 | DigitalOcean Basic 4 / 8 / 16 GiB | USD 24 / 48 / 96 a month | <https://www.digitalocean.com/pricing/droplets> |
-| DigitalOcean outbound overage | USD 0.01 per GiB; inbound free (the model treats all traffic as outbound) | <https://docs.digitalocean.com/products/droplets/details/pricing/> |
+| DigitalOcean outbound overage | USD 0.01 per GiB outbound; inbound free; one allowance pooled across all Droplets (modelled with an assumed outbound share of 10 / 20 / 50%) | <https://docs.digitalocean.com/products/droplets/details/pricing/> |
 | R2 storage | USD 0.0185 per GB-month (announced new rate) | <https://developers.cloudflare.com/r2/pricing/> |
 | Resend | 3,000 free; USD 20 for 50,000; USD 0.90 per further 1,000 | <https://resend.com/pricing> |
 | Exchange rates | 1,396.96 NGN/USD, 1,495.17 NGN/EUR | <https://www.cbn.gov.ng/api/GetAllExchangeRates> |
 
 ### Unconfirmed
 
-- Firecrawl Free plan suitability for production use.
+- Firecrawl Free plan suitability for production use, and the concurrency limit of scrape-bound Interact above 20 sessions.
+- Whether Hetzner counts only outbound traffic or pools it; the model counts all traffic per fleet, which is the higher figure.
 - Whether Paystack's list fee includes VAT.
 - Hetzner stock: the pricing pages marked several plans, including the cheaper CX and CAX lines, unavailable. They are not used. Extra charges such as IPv4 are not included.
 - The model assigns a 20% backup charge to every candidate (hypothetical for Hetzner).

@@ -101,7 +101,9 @@
       "includedTransferBytes": 4294967296000,
       "currency": "USD",
       "overageInput": "do_transfer_overage",
-      "overageUnitBytes": 1073741824
+      "overageUnitBytes": 1073741824,
+      "pooledTransfer": true,
+      "outboundOnly": true
     },
     {
       "id": "do_8gb",
@@ -110,7 +112,9 @@
       "includedTransferBytes": 5368709120000,
       "currency": "USD",
       "overageInput": "do_transfer_overage",
-      "overageUnitBytes": 1073741824
+      "overageUnitBytes": 1073741824,
+      "pooledTransfer": true,
+      "outboundOnly": true
     },
     {
       "id": "do_16gb",
@@ -119,7 +123,9 @@
       "includedTransferBytes": 6442450944000,
       "currency": "USD",
       "overageInput": "do_transfer_overage",
-      "overageUnitBytes": 1073741824
+      "overageUnitBytes": 1073741824,
+      "pooledTransfer": true,
+      "outboundOnly": true
     }
   ],
   "inputs": {
@@ -1373,6 +1379,28 @@
         "expected": 0.25,
         "adverse": 0.5
       }
+    },
+    "fc_interact_session_cap": {
+      "label": "Concurrent sessions established for browser use (launch cap on the Browser Sandbox page; whether it also binds scrape-bound Interact is not documented, so demand above it is unknown)",
+      "unit": "session",
+      "value": 20,
+      "basis": "documented",
+      "source": {
+        "title": "Firecrawl Browser Sandbox rate limits",
+        "url": "https://docs.firecrawl.dev/features/browser",
+        "date": "2026-12-24"
+      }
+    },
+    "outbound_byte_share": {
+      "label": "Share of page traffic that is outbound from the server",
+      "unit": "ratio",
+      "basis": "hypothetical",
+      "note": "Page loads are mostly downloads; no benchmark separates direction. Used where only outbound traffic is billed.",
+      "scenarios": {
+        "optimised": 0.1,
+        "expected": 0.2,
+        "adverse": 0.5
+      }
     }
   },
   "utilityTiers": [
@@ -1502,5 +1530,6 @@
     180,
     420,
     600
-  ]
+  ],
+  "sweepMaxCustomers": 100000
 }

@@ -15,8 +15,12 @@ export type JourneyResult = {
 export function validateJourney(model: any): any;
 export function loadJourney(filePath?: string): any;
 export function calculateJourney(model: any, options?: JourneyOptions): JourneyResult;
+type Sweep = { targetNgn: number; firstBelow: number | null; lastAtOrAbove: number | null };
+export function ceilingSweep(model: any, scenario?: string, strategy?: string): Sweep[];
+export function sweepStatement(entry: Sweep, maxCustomers: number): string;
 export function journeyReport(model: any, options?: JourneyOptions): { fixture: { id: string }; grid: JourneyResult[];
   routes: { id: string; at40: number | null; at1000: number | null }[];
   fleetCases: { fleetCase: string; at40: number | null; at1000: number | null }[];
   sensitivities: { id: string; ngnDeltaAt40: number | null }[];
+  sweep: { scenario: string; targetNgn: number; firstBelow: number | null; lastAtOrAbove: number | null }[];
 };
