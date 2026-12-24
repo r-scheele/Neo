@@ -164,7 +164,8 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), cohort AS (
         SELECT id FROM completed UNION SELECT id FROM task_costs UNION SELECT task_id FROM revenue
       ), gaps AS (
-        SELECT count(*)::int AS count FROM neo_cost_metering_gaps g WHERE g.workspace_id=$1
+        SELECT count(*)::int AS count,count(*) FILTER (WHERE g.resolved_at IS NULL OR g.resolved_at > $5)::int AS unresolved
+        FROM neo_cost_metering_gaps g WHERE g.workspace_id=$1
           AND g.occurred_at >= $3 AND g.occurred_at < $4 AND g.recorded_at <= $5
           AND ($6::text IS NULL OR g.capability=$6) AND ($7::text IS NULL OR g.correlation_id=$7)
       ), ranked AS (
@@ -180,11 +181,11 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), economics AS (
         SELECT o.completed_count AS completions,o.priced_count AS "completedTasksWithCost",
           f.revenue::text AS "recognisedRevenueNgnMinor",f.covered AS "tasksWithRevenue",f.missing AS "tasksMissingRevenue",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.count=0
+          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0
             THEN (f.revenue-t."ngnMinor"::numeric)::text END AS "contributionNgnMinor",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.count=0 AND f.revenue>0
+          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0 AND f.revenue>0
             THEN round((f.revenue-t."ngnMinor"::numeric)*100/f.revenue, 6)::text END AS "marginPercent",
-          CASE WHEN t.missing+t.pending+t."missingFx"+g.count=0
+          CASE WHEN t.missing+t.pending+t."missingFx"+g.unresolved=0
             THEN round(t."ngnMinor"::numeric/nullif(o.completed_count,0), 18)::text END AS "costPerSuccessfulOutcomeNgnMinor",
           o.median AS "medianSuccessfulOutcomeNgnMinor",o.p95 AS "p95SuccessfulOutcomeNgnMinor"
         FROM outcomes o CROSS JOIN earnings f CROSS JOIN totals t CROSS JOIN gaps g

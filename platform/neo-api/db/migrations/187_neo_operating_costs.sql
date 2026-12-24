@@ -96,7 +96,7 @@ CREATE TABLE neo_cost_events (
   unit TEXT NOT NULL,
   quantity NUMERIC(36,18) CHECK (quantity >= 0 AND quantity <> 'NaN'),
   free_quantity NUMERIC(36,18) CHECK (free_quantity BETWEEN 0 AND quantity AND free_quantity <> 'NaN'),
-  -- Position in neo_cost_volumes: bucket, month, units ahead and units counted. NULL when nothing was counted.
+  -- Position in neo_cost_volumes: bucket, month, order, units ahead and units counted. Order 0 means not yet counted.
   volume_position JSONB,
   currency TEXT CHECK (currency ~ '^[A-Z]{3}$'),
   amount_minor NUMERIC(48,18) CHECK (amount_minor IS NULL OR (amount_minor >= 0 AND amount_minor <> 'NaN' AND currency IS NOT NULL)),
@@ -163,6 +163,9 @@ CREATE TABLE neo_cost_volumes (
   bucket_key TEXT NOT NULL,
   month DATE NOT NULL,
   quantity NUMERIC(36,18) NOT NULL CHECK (quantity >= 0 AND quantity <> 'NaN'),
+  -- Order of the last line counted, and units given back by lines that others had already followed.
+  line_sequence BIGINT NOT NULL DEFAULT 0,
+  returned_quantity NUMERIC(36,18) NOT NULL DEFAULT 0,
   PRIMARY KEY (environment, bucket_key, month)
 );
 
@@ -275,6 +278,8 @@ CREATE TABLE neo_cost_reservations (
   reserved_at TIMESTAMPTZ DEFAULT clock_timestamp(),
   release_reason TEXT CHECK (release_reason ~ '^[a-z][a-z0-9_]{0,79}$'),
   released_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  released_at TIMESTAMPTZ,
+  CHECK ((release_reason IS NULL) = (released_at IS NULL)),
   CHECK ((settled_event_id IS NULL AND release_reason IS NULL) = (settled_at IS NULL)),
   UNIQUE (environment,scope_key,source_operation_id,attempt_id,category)
 );

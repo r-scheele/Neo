@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoTask, settleNeoTask } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { reserveOperatingCost } from "../src/shared/costs/budgets";
+import { reserveOperatingCost, resolveMeteringGap } from "../src/shared/costs/budgets";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { allocateCost } from "../src/shared/costs/allocation";
 import { observeOperatingCost } from "../src/shared/costs/metering";
@@ -162,4 +162,43 @@ test("filters and cutoffs apply to the latest revision of a line, never to a sup
   assert.equal((await query("second")).totals.ngnMinor, "7.000000000000000000");
   assert.equal(pending.state, "pending");
   assert.equal((await query("first", new Date(cutoff))).totals.pending, 1);
+});
+
+test("only unresolved gaps leave margin unknown, while the gap count keeps them all", async () => {
+  const owner = await workspace("+2348030517025");
+  const task = await createNeoTask(db, { ...owner, kind: "workspace" }, {
+    purpose: "paid_discovery", requestId: "gap-task", definition: { version: 1, completion: { kind: "verified_fact" } },
+  }, date.toISOString());
+  const base = { taskId: task.id, expectedAncestorEpochs: [] };
+  const started = await settleNeoTask(db, { ...base, requestId: "gap-start", expectedVersion: task.version,
+    action: { operation: "start" } }, date.toISOString());
+  await db.execute(`INSERT INTO neo_task_evidence (task_id,id,kind,execution_epoch,received_at,provider_occurred_at,ancestor_epochs)
+    VALUES ($1,'gap-proof','completion',$2,$3,$3,'[]')`, [task.id, started.epoch, date.toISOString()]);
+  await settleNeoTask(db, { ...base, requestId: "gap-complete", expectedVersion: started.version,
+    action: { operation: "complete", evidence: { kind: "completion", id: "gap-proof" } } }, date.toISOString());
+  await recordCost(db, { ...owner, taskId: task.id, product: "discovery", operation: "read", market: "NG", category: "call",
+    unit: "request", provider: "report-gap", sourceOperationId: "gap-cost", attemptId: "one", capability: "discovery",
+    occurredAt: date, quantity: "1", evidence: "actual", outcome: "success", observed: { currency: "NGN", amountMinor: "10" } });
+  const revenue = { ownerType: "platform", ownerId: "neo", currency: "NGN", accountCode: "neo_service_revenue",
+    accountClass: "revenue", normalSide: "credit" } as const;
+  await postJournalTransaction(db, { transactionType: "cost_test", sourceType: "neo_task", sourceId: task.id,
+    sourceEventId: "gap-revenue", idempotencyKey: "gap-revenue", policyVersion: "test", currency: "NGN",
+    description: "Test evidence", occurredAt: date.toISOString(), entries: [
+      { account: { ...revenue, accountCode: "psp_clearing", accountClass: "asset", normalSide: "debit" },
+        direction: "debit", amount: 40, memo: "Clearing" },
+      { account: revenue, direction: "credit", amount: 40, memo: "Service revenue" },
+    ] });
+  await db.transaction((tx) => observeOperatingCost(tx, { ...owner, source: "fixture", capability: "discovery",
+    sourceOperationId: "gap-margin", occurredAt: date }, async () => { throw new Error("Synthetic observation failure."); }));
+  const query = (asOf = new Date("2040-01-01")) =>
+    readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf });
+  assert.equal((await query()).economics.contributionNgnMinor, null);
+  const unresolved = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await resolveMeteringGap(db, { ...owner, source: "fixture", sourceOperationId: "gap-margin", reason: "invoice_applied" });
+  const settled = await query();
+  assert.equal(settled.economics.contributionNgnMinor, "30.000000000000000000");
+  assert.equal(settled.economics.costPerSuccessfulOutcomeNgnMinor, "10.000000000000000000");
+  assert.equal(settled.meteringGaps, 1);
+  assert.equal((await query(new Date(unresolved))).economics.contributionNgnMinor, null);
 });

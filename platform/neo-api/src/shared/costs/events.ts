@@ -54,7 +54,8 @@ export type CostEvent = {
 const eventFields = "id,state,category,quantity,free_quantity,rate_id,amount_minor,ngn_minor,currency,revision";
 
 // Where a line sits in the shared allowance and tier count of one provider account and month.
-type VolumePosition = { bucket: string; month: string; preceding: string; quantity: string };
+// `sequence` orders the lines of a counter. Zero means the line knows where it would count but has not yet.
+type VolumePosition = { bucket: string; month: string; sequence: number; preceding: string; quantity: string };
 const reference = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}$/;
 const decimal = /^[0-9]{1,18}(\.[0-9]{1,18})?$/;
 export function validateCostDecimal(value: string) {
@@ -168,14 +169,15 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     // A repeat that nothing can price leaves the line and its volume alone.
     if (current && amount === null && !(measured && rate && quantity !== null)
       && (current.amount_minor !== null || current.state === "missing" && prior?.same_measurement)) return current;
-    const counted = latest?.volume_position ?? undefined;
-    let position = counted;
+    let position = latest?.volume_position ?? undefined;
+    const counted = position?.sequence ? position : undefined;
+    const volumeInput = { ...input, occurredAt };
     if (measured && quantity !== null) {
       if (rate?.metered_by_volume && !input.volumeAccount) throw new Error("Volume pricing requires a billing-account label.");
       let preceding: string | null = "0";
       // Usage is counted before a rate exists, so a later rate card cannot grant the same allowance twice.
       if (counted || input.volumeAccount && (!rate || rate.metered_by_volume)) {
-        ({ position, preceding } = await placeCostVolume(tx, { ...input, occurredAt }, rate, quantity, counted));
+        ({ position, preceding } = await placeCostVolume(tx, volumeInput, rate, quantity, counted));
       }
       if (rate && preceding !== null) {
         const priced = await priceCostQuantity(tx, rate, quantity, preceding);
@@ -184,6 +186,11 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
       }
     } else if (counted && input.evidence === "non_billable") {
       position = { ...counted, quantity: "0" };
+    } else if (!position && input.volumeAccount && (!rate || rate.metered_by_volume)) {
+      // Kept so that a later adjustment of this pending or waived line can take its share of the allowance.
+      const key = rateKey(volumeInput);
+      position = { bucket: volumeBucket(volumeInput, await volumeGroup(tx, key, rate), key), month: volumeMonth(volumeInput),
+        sequence: 0, preceding: "0", quantity: "0" };
     }
     // A confirmed waiver has zero operating cost even if no rate is on file.
     const currency = input.observed?.currency ?? rate?.currency ?? (input.evidence === "non_billable" ? "NGN" : null);
@@ -191,7 +198,7 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
     if (current?.state === "missing" && amount === null && prior?.same_measurement) return current;
     // Later evidence without a price never erases a known amount.
     if (current && current.amount_minor !== null && amount === null) return current;
-    if (position) await moveCostVolume(tx, input.environment, position, counted?.quantity ?? "0");
+    if (position?.sequence) await moveCostVolume(tx, input.environment, position, counted?.quantity ?? "0");
     const state = amount === null ? input.evidence === "pending" ? "pending" : "missing"
       : input.evidence === "estimated" || (input.evidence !== "non_billable" && (rate?.confidence === "estimated" && !input.observed || conversion.estimated))
         ? "estimated" : "actual";
@@ -236,19 +243,44 @@ export function repriceCost(db: AppDatabase, input: CostInput, quantity: string)
     let preceding = "0";
     if (rate.metered_by_volume) {
       const counted = current.volume_position;
-      if (!counted) return;
+      if (!counted?.sequence) return;
       const placed = await placeCostVolume(tx, input, rate, counted.quantity, counted);
-      // Nothing counted afterwards, or one price for everything past an allowance this line already started beyond.
-      const order = (await tx.queryOne<{ decided: boolean }>(`
-        SELECT quantity = $4::numeric + $5::numeric OR ($6::boolean AND $4::numeric >= $7::numeric) AS decided
-        FROM neo_cost_volumes WHERE environment=$1 AND bucket_key=$2 AND month=$3`,
-      [input.environment, counted.bucket, counted.month, counted.preceding, counted.quantity, rate.flat, rate.monthly_free_units]))!;
-      if (placed.preceding === null || !order.decided) return;
+      if (placed.preceding === null) return;
+      // With lines counted after this one, only a single price still decides it: the line has to stay past the
+      // allowance even after the units earlier lines have since given back.
+      if (!placed.latest && !(rate.flat && (await tx.queryOne<{ beyond: boolean }>(
+        "SELECT $1::numeric - $2::numeric >= $3::numeric AS beyond",
+        [placed.preceding, placed.returned, rate.monthly_free_units]))!.beyond)) return;
       preceding = placed.preceding;
     }
     const price = await priceCostQuantity(tx, rate, quantity, preceding);
     return { eventId: current.root_id, amountMinor: price.amount, currency: rate.currency };
   });
+}
+
+function rateKey(input: CostInput) {
+  return { ...input, operation: input.priceOperation ?? input.operation };
+}
+
+function volumeMonth(input: CostInput) {
+  return input.volumeMonth ?? `${input.occurredAt.toISOString().slice(0, 7)}-01`;
+}
+
+// Without an effective rate the group of any rate known for this charge applies.
+async function volumeGroup(db: AppDatabase, key: RateKey, rate: CostRate | undefined) {
+  if (rate) return rate.volume_group;
+  return (await db.queryOne<{ volume_group: string | null }>(`
+    SELECT volume_group FROM neo_cost_rates WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4
+      AND market=$5 AND category=$6 AND unit=$7 ORDER BY effective_at DESC,import_sequence DESC LIMIT 1`,
+  [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit]))?.volume_group ?? null;
+}
+
+// Locks one counter until commit. `behind` is what sits ahead of the last line counted, which holds `own` units.
+async function lockCostVolume(db: AppDatabase, environment: AppEnv, bucket: string, month: string, own = "0") {
+  return (await db.queryOne<{ line_sequence: string; behind: string; returned_quantity: string }>(`
+    INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity) VALUES ($1,$2,$3,0)
+    ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity
+    RETURNING line_sequence,quantity-$4::numeric AS behind,returned_quantity`, [environment, bucket, month, own]))!;
 }
 
 function volumeBucket(input: CostInput, group: string | null, key: Omit<RateKey, "provider">) {
@@ -258,22 +290,23 @@ function volumeBucket(input: CostInput, group: string | null, key: Omit<RateKey,
 
 /**
  * Finds the units counted ahead of a line and locks its counter until commit. The count is applied by
- * moveCostVolume. `preceding` is null when the order inside a shared group cannot be known.
+ * moveCostVolume. `preceding` is null when the order inside a shared group cannot be known. `latest` means no
+ * line was counted after this one, so the units ahead of it are read from the counter as they stand now.
  */
 async function placeCostVolume(db: AppDatabase, input: CostInput, rate: CostRate | undefined, quantity: string,
   counted: VolumePosition | undefined) {
-  const key = { ...input, operation: input.priceOperation ?? input.operation };
-  const group = rate ? rate.volume_group : (await db.queryOne<{ volume_group: string | null }>(`
-    SELECT volume_group FROM neo_cost_rates WHERE provider=$1 AND product=$2 AND model=$3 AND operation=$4
-      AND market=$5 AND category=$6 AND unit=$7 ORDER BY effective_at DESC,import_sequence DESC LIMIT 1`,
-  [key.provider, key.product, key.model ?? "", key.operation, key.market, key.category, key.unit]))?.volume_group ?? null;
+  const key = rateKey(input);
+  const group = await volumeGroup(db, key, rate);
   const bucket = counted?.bucket ?? volumeBucket(input, group, key);
-  const month = counted?.month ?? input.volumeMonth ?? `${input.occurredAt.toISOString().slice(0, 7)}-01`;
-  const counter = (await db.queryOne<{ quantity: string }>(`INSERT INTO neo_cost_volumes (environment,bucket_key,month,quantity)
-    VALUES ($1,$2,$3,0) ON CONFLICT (environment,bucket_key,month) DO UPDATE SET quantity=neo_cost_volumes.quantity
-    RETURNING quantity`, [input.environment, bucket, month]))!;
-  const position: VolumePosition = { bucket, month, preceding: counted?.preceding ?? counter.quantity, quantity };
-  if (!group) return { position, preceding: position.preceding };
+  const month = counted?.month ?? volumeMonth(input);
+  const counter = await lockCostVolume(db, input.environment, bucket, month, counted?.quantity);
+  const ownKey = bucket === volumeBucket(input, null, key);
+  // A line under its own key in a shared group is also followed by lines counted under the group.
+  const latest = !counted || !(group && ownKey) && Number(counter.line_sequence) === counted.sequence;
+  const position: VolumePosition = { bucket, month, sequence: counted?.sequence ?? Number(counter.line_sequence) + 1,
+    preceding: latest ? counter.behind : counted!.preceding, quantity };
+  const placed = { position, latest, returned: counter.returned_quantity };
+  if (!group) return { ...placed, preceding: position.preceding as string | null };
   // Usage recorded before any rate named this group is still counted under each member's own key.
   const members = await db.query<Omit<RateKey, "provider" | "model"> & { model: string }>(`
     SELECT DISTINCT product,model,operation,market,category,unit FROM neo_cost_rates WHERE provider=$1 AND volume_group=$2`,
@@ -283,14 +316,15 @@ async function placeCostVolume(db: AppDatabase, input: CostInput, rate: CostRate
     FROM neo_cost_volumes WHERE environment=$1 AND month=$2 AND bucket_key=ANY($3::text[])`,
   [input.environment, month, members.map((member) => volumeBucket(input, null, member)).filter((name) => name !== bucket),
     position.preceding]))!;
-  const ownKey = bucket === volumeBucket(input, null, key);
-  return { position, preceding: ownKey && earlier.others ? null : earlier.total };
+  return { ...placed, preceding: ownKey && earlier.others ? null : earlier.total };
 }
 
 function moveCostVolume(db: AppDatabase, environment: AppEnv, position: VolumePosition, previous: string) {
-  return db.execute(`UPDATE neo_cost_volumes SET quantity=quantity+$4::numeric-$5::numeric
+  return db.execute(`UPDATE neo_cost_volumes SET quantity=quantity+$4::numeric-$5::numeric,
+      returned_quantity=returned_quantity+CASE WHEN line_sequence > $6 THEN greatest($5::numeric-$4::numeric,0) ELSE 0 END,
+      line_sequence=greatest(line_sequence,$6)
     WHERE environment=$1 AND bucket_key=$2 AND month=$3`,
-  [environment, position.bucket, position.month, position.quantity, previous]);
+  [environment, position.bucket, position.month, position.quantity, previous, position.sequence]);
 }
 
 export function adjustCost(db: AppDatabase, input: CostScope & {
@@ -316,10 +350,20 @@ export function adjustCost(db: AppDatabase, input: CostScope & {
       return existing;
     }
     const conversion = await fx(tx, input.currency, new Date(root.occurred_at));
-    const position = (await tx.queryOne<{ volume_position: VolumePosition | null }>(
-      "SELECT volume_position FROM neo_current_cost_events WHERE root_id=$1", [root.id]))!.volume_position;
-    if (position && input.quantity !== undefined) {
-      await moveCostVolume(tx, input.environment, { ...position, quantity: input.quantity }, position.quantity);
+    const current = (await tx.queryOne<{ volume_position: VolumePosition | null; quantity: string | null }>(
+      "SELECT volume_position,quantity FROM neo_current_cost_events WHERE root_id=$1", [root.id]))!;
+    let position = current.volume_position;
+    // A charged amount makes an uncounted quantity billable usage. A zero amount with no quantity confirms a waiver.
+    const units = input.quantity
+      ?? (position && Number(position.quantity) === 0 && Number(input.amountMinor) > 0 ? current.quantity : null);
+    if (position && units !== null && (position.sequence || Number(units) > 0)) {
+      if (!position.sequence) {
+        const counter = await lockCostVolume(tx, input.environment, position.bucket, position.month);
+        position = { ...position, sequence: Number(counter.line_sequence) + 1, preceding: counter.behind };
+      }
+      const previous = position.quantity;
+      position = { ...position, quantity: units };
+      await moveCostVolume(tx, input.environment, position, previous);
     }
     return (await tx.queryOne<CostEvent>(`INSERT INTO neo_cost_events (
       id,environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,attempt_id,
@@ -329,11 +373,9 @@ export function adjustCost(db: AppDatabase, input: CostScope & {
       SELECT $2, environment,workspace_id,participant_id,task_id,activity_id,conversation_id,correlation_id,source_operation_id,
         attempt_id,retry,capability,provider,product,model,operation,market,category,unit,coalesce($3,quantity),
         CASE WHEN $3::numeric IS NULL THEN free_quantity END,$4,$5,rate_id,$6,$7,$8,occurred_at,disposition,'adjusted',
-        outcome,$9,root_id,revision+1,budget_category,avoided_ngn_minor,
-        CASE WHEN $3::numeric IS NULL OR volume_position IS NULL THEN volume_position
-          ELSE jsonb_set(volume_position,'{quantity}',to_jsonb($3::numeric::text)) END
+        outcome,$9,root_id,revision+1,budget_category,avoided_ngn_minor,$10::jsonb
         FROM neo_current_cost_events WHERE root_id=$1 RETURNING ${eventFields}`,
     [root.id, randomUUID(), input.quantity ?? null, input.currency, input.amountMinor, conversion.id,
-      conversion.ratio, conversion.on, input.reconciliationRef]))!;
+      conversion.ratio, conversion.on, input.reconciliationRef, position ? JSON.stringify(position) : null]))!;
   });
 }

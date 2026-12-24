@@ -7,7 +7,7 @@ import { allocateCost } from "../src/shared/costs/allocation";
 import { reconcileOperatingReservation, releaseOperatingReservation, reserveOperatingCost, resolveMeteringGap, settleOperatingCost } from "../src/shared/costs/budgets";
 import { readOperatingCostReport } from "../src/shared/costs/reports";
 import { observeOperatingCost, recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
-import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
+import { adjustCost, recordCost, repriceCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { findCostFx, findCostRate, priceCostQuantity } from "../src/shared/costs/pricing";
 import { loadProviderPricing } from "../src/shared/costs/pricing-import";
@@ -565,4 +565,84 @@ test("N7 work dated before a limit began but dispatched after it is limited", as
     observed: { currency: "NGN", amountMinor: "90" } });
   assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "second", estimateNgnMinor: "11" })).kind, "paused");
   assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "third", estimateNgnMinor: "10" })).kind, "reserved");
+});
+
+test("R1 a new version of a limit keeps the backdated spend already dispatched in its period", async () => {
+  const { input, owner } = await reviewBudget("049");
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+  const limit = (at: Date | string) => db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','day',$3,100)`, [crypto.randomUUID(), owner.workspaceId, new Date(at).toISOString()]);
+  await limit(ago(1));
+  const backdated = { ...input, occurredAt: ago(48), estimateNgnMinor: "90" };
+  await reserveOperatingCost(db, backdated);
+  await settleOperatingCost(db, { ...backdated, outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "90" } });
+  // Stamp the new version with the database clock, after the first dispatch.
+  await limit((await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "second" })).kind, "paused");
+  assert.equal((await reserveOperatingCost(db, { ...backdated, attemptId: "third", occurredAt: new Date() })).kind, "paused");
+});
+
+const allowance = { currency: "NGN", free: "10", tiers: [{ from: "0", minorPerUnit: "5" }] };
+async function metered(provider: string) {
+  await addRate(`${provider}-rate`, { provider, category: "read" }, date, allowance);
+  const input = { ...repair(provider), volumeAccount: `${provider}-account` };
+  const line = (attemptId: string, quantity: string) => recordCost(db, { ...input, attemptId, quantity });
+  const adjust = (eventId: string, quantity: string | undefined, amountMinor: string) => adjustCost(db,
+    { environment: "test", eventId, reconciliationRef: `${provider}-${eventId}`, currency: "NGN", amountMinor, quantity });
+  const reprice = (attemptId: string, quantity: string) => repriceCost(db, { ...input, attemptId, quantity }, quantity);
+  return { input, line, adjust, reprice };
+}
+
+test("R2 a correction is repriced only when the line's position is still known", async () => {
+  const small = await metered("r2-latest");
+  const first = await small.line("a", "5");
+  await small.line("b", "4");
+  await small.adjust(first.id, "3", "0");
+  // Three units are ahead of the last line now, so seven of its nine are free.
+  assert.equal((await small.reprice("b", "9"))?.amountMinor, "10.000000000000000000");
+  await small.line("c", "2");
+  assert.equal(await small.reprice("b", "9"), undefined);
+  // Past the allowance when it was priced, but an earlier line has since given units back.
+  const large = await metered("r2-returned");
+  const earlier = await large.line("a", "12");
+  await large.line("b", "4");
+  await large.line("c", "2");
+  await large.adjust(earlier.id, "3", "0");
+  assert.equal(await large.reprice("b", "9"), undefined);
+});
+
+test("R3 an adjustment to a line that was never counted takes its share of the allowance", async () => {
+  const pending = await metered("r3-pending");
+  const open = await recordCost(db, { ...pending.input, quantity: null, outcome: "unknown", evidence: "pending" });
+  await pending.adjust(open.id, "8", "0");
+  assert.equal((await pending.line("next", "4")).amount_minor, "10.000000000000000000");
+
+  const waived = await metered("r3-waived");
+  const free = await recordCost(db, { ...waived.input, quantity: "8", evidence: "non_billable" });
+  await waived.adjust(free.id, undefined, "40");
+  assert.equal((await waived.line("next", "4")).amount_minor, "10.000000000000000000");
+
+  // Confirming a waiver at zero consumes nothing.
+  const confirmed = await metered("r3-confirmed");
+  const zero = await recordCost(db, { ...confirmed.input, quantity: "8", evidence: "non_billable" });
+  await confirmed.adjust(zero.id, undefined, "0");
+  assert.equal((await confirmed.line("next", "4")).amount_minor, "0.000000000000000000");
+});
+
+test("R4 a second release leaves earlier report cutoffs unchanged", async () => {
+  const { input: base, owner } = await reviewBudget("050");
+  const input = { ...base, occurredAt: date };
+  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month','2026-10-01',100)`, [crypto.randomUUID(), owner.workspaceId]);
+  await reserveOperatingCost(db, input);
+  await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: null, evidence: "pending" });
+  await release(input);
+  const between = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await settleOperatingCost(db, { ...input, outcome: "success", quantity: "3", evidence: "actual" });
+  assert.equal(await release(input, "invoice_pending"), true);
+  const report = await readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf: new Date(between) });
+  assert.equal(report.reservations.held, 0);
 });

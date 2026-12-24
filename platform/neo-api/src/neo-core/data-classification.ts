@@ -113,7 +113,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_cost_volumes", category: "audit", privacySensitiveFields: [],
-    nonSensitiveFields: [...cols("environment bucket_key month quantity")],
+    nonSensitiveFields: [...cols("environment bucket_key month quantity line_sequence returned_quantity")],
     retention: { kind: "while_active", note: "Preserve anonymous provider-account totals for allowance and tier reconciliation." },
     deletion: { method: "operator_managed", note: "No tenant or participant identifiers." },
     legalHold: "not_applicable",
@@ -145,7 +145,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_cost_reservations", category: "audit",
     privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id source_operation_id attempt_id correlation_id policy_ids soft_limit_ids settled_event_id released_by_user_id")],
-    nonSensitiveFields: [...cols("environment capability budget_category provider category occurred_at reserved_at reserved_ngn_minor settled_at release_reason")],
+    nonSensitiveFields: [...cols("environment capability budget_category provider category occurred_at reserved_at reserved_ngn_minor settled_at released_at release_reason")],
     retention: { kind: "while_active", note: "Preserve unresolved holds across periods and policy versions." },
     deletion: { method: "participant_erase", note: "Delete identifiable holds at participant or workspace erasure." },
     legalHold: "not_applicable",
