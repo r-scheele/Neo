@@ -364,7 +364,7 @@ test("a task with untagged cost is never attributed to one customer", async () =
   const { admin, ws, customerA } = await baseFixture();
   const task = await completeTask(admin.id, ws.id, "m-task");
   await recordCost(db, cost(ws.id)({ ...spend("m-1", "100"), participantId: customerA.id, taskId: task.id }));
-  await recordCost(db, cost(ws.id)({ ...spend("m-2", "900"), participantId: undefined, taskId: task.id }));
+  await recordCost(db, { ...cost(ws.id)({ ...spend("m-2", "900"), participantId: customerA.id, taskId: task.id }), participantId: undefined });
   await postRevenue(task.id, 500, `rev-m-${ws.id}`);
   const rows = await csvRows(admin.id, ws.id);
   assert.equal(rows.find((row) => row.section === "total")!.contribution_minor, "not available");
