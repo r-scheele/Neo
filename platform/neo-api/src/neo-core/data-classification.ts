@@ -603,6 +603,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_billing_personal_owners",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["user_id"],
+    retention: { kind: "legal_hold", note: "The detached billing reference remains available to authorized finance records." },
+    deletion: { method: "immutable_audit_minimize", note: "Canonical fulfilment detaches user_id and closes service access; it retains only the opaque owner key." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_billing_service_periods",
+    category: "audit",
+    privacySensitiveFields: ["personal_owner_id", "provider_scope", "charge_id", "task_ref"],
+    retention: { kind: "legal_hold", note: "Retains dates, eligible plan and verified binding for finance reconciliation." },
+    deletion: { method: "immutable_audit_minimize", note: "Erasure stops access, invalidates pending periods and clears the task reference while keeping minimized settlement and cancellation history." },
+    legalHold: "supported",
+  },
+  {
     table: "neo_billing_plan_versions",
     category: "workspace_metadata",
     privacySensitiveFields: [],
@@ -613,17 +629,17 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_workspace_subscriptions",
     category: "workspace_metadata",
-    privacySensitiveFields: [],
+    privacySensitiveFields: ["personal_owner_id"],
     retention: { kind: "while_active", note: "The current subscription is a projection of the accepted billing changes." },
-    deletion: { method: "cascade_on_workspace_delete", note: "Subscription state follows the owning workspace." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace state follows its workspace. Personal access is cancelled and its owner binding detached by canonical fulfilment." },
     legalHold: "not_applicable",
   },
   {
     table: "neo_billing_subscription_events",
     category: "audit",
-    privacySensitiveFields: [],
+    privacySensitiveFields: ["personal_owner_id", "state"],
     retention: { kind: "legal_hold", note: "Retains plan, billing period and state for reconciliation." },
-    deletion: { method: "immutable_audit_minimize", note: "Retains scope, command and review digests without payment credentials." },
+    deletion: { method: "immutable_audit_minimize", note: "Retains command digests and restricted charge and evidence references without payment credentials or personal contact data." },
     legalHold: "supported",
   },
   {
@@ -637,7 +653,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_billing_invoices",
     category: "audit",
-    privacySensitiveFields: [],
+    privacySensitiveFields: ["personal_owner_id"],
     retention: { kind: "legal_hold", note: "Invoice terms remain tied to their authorized workspace and billing period." },
     deletion: { method: "immutable_audit_minimize", note: "Contains no name, address, or account details." },
     legalHold: "supported",
@@ -645,7 +661,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_billing_invoice_receipts",
     category: "audit",
-    privacySensitiveFields: [],
+    privacySensitiveFields: ["personal_owner_id"],
     retention: { kind: "legal_hold", note: "Retains verified receipt references and reconciliation decisions." },
     deletion: { method: "immutable_audit_minimize", note: "Raw provider payloads and payment credentials are excluded." },
     legalHold: "supported",
