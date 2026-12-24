@@ -1,6 +1,5 @@
-import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
-import { readCustomerRevenue, type CustomerRevenue } from "../shared/costs/customer-economics";
-import { readOperatingCostReport } from "../shared/costs/reports";
+import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-core/tenant-isolation";
+import { readOperatingCostReport, type CustomerRevenue } from "../shared/costs/reports";
 import type { AppDatabase } from "../shared/db";
 import type { UserRole } from "../shared/domain";
 import { escapeHtml } from "./neo-programme-pages";
@@ -57,7 +56,7 @@ export function parseCostSelection(search: URLSearchParams): ParseResult {
     if (!fromRaw || !untilRaw) return { ok: false, error: "A custom range needs both a from and an until date." };
     from = new Date(fromRaw);
     until = new Date(untilRaw);
-    if (!Number.isFinite(from.getTime()) || !Number.isFinite(until.getTime())) {
+    if (![fromRaw, untilRaw].every((raw) => /^\d{4}-\d{2}-\d{2}$/.test(raw) && Number.isFinite(Date.parse(raw)))) {
       return { ok: false, error: "The from and until values must be valid dates." };
     }
     if (from.getTime() > until.getTime()) {
@@ -143,7 +142,7 @@ async function listCostWorkspaces(db: AppDatabase, actorUserId: string): Promise
        OR EXISTS (SELECT 1 FROM neo_workspace_members m
                   JOIN neo_workspace_roles r ON r.id=m.role_id AND r.workspace_id=m.workspace_id
                   WHERE m.workspace_id=w.id AND m.user_id=$1 AND m.status='active'
-                    AND r.permissions_json::jsonb ? 'workspace.view_audit')
+                    AND r.permissions_json::jsonb ?& ARRAY['workspace.view_audit','workspace.manage_billing'])
     ORDER BY CASE w.status WHEN 'active' THEN 0 ELSE 1 END, w.created_at ASC, w.id ASC`, [actorUserId]);
   return rows.map((row) => ({ id: row.id, name: row.name }));
 }
@@ -158,8 +157,9 @@ function lagosDay(now: Date): { year: number; month: number; day: number } {
 
 export function resolveWindow(selection: CostSelection, now: Date): { from: Date; until: Date } {
   if (selection.period === "custom") {
-    const from = selection.from!;
-    const untilExclusive = new Date(selection.until!.getTime() + 86_400_000);
+    // Date inputs name Lagos calendar days, like today and month.
+    const from = new Date(selection.from!.getTime() - LAGOS_UTC_OFFSET_MS);
+    const untilExclusive = new Date(selection.until!.getTime() + 86_400_000 - LAGOS_UTC_OFFSET_MS);
     return { from, until: untilExclusive.getTime() > now.getTime() ? now : untilExclusive };
   }
   const { year, month, day } = lagosDay(now);
@@ -180,61 +180,79 @@ type CustomerView = {
 
 function customerView(report: CostReport, revenue: CustomerRevenue | null): CustomerView[] {
   const revenueByRef = new Map((revenue?.rows ?? []).map((row) => [row.customerRef, row.revenueNgnMinor]));
-  return report.groups.filter((group) => group.group === "customer").map((group) => {
-    const ref = group.key ?? "";
+  const groups = new Map(report.groups.filter((group) => group.group === "customer").map((group) => [group.key ?? "", group]));
+  // A customer can earn in a window with no cost of their own in it, so revenue-only customers are listed too.
+  return [...new Set([...groups.keys(), ...revenueByRef.keys()])].map((ref) => {
+    const group = groups.get(ref);
     const rev = revenueByRef.get(ref);
-    const cost = group.ngnMinor;
+    const cost = group ? group.ngnMinor : "0";
     return {
       ref,
       cost,
       revenue: rev ?? null,
       contribution: rev !== undefined && cost !== null ? subtractMinor(rev, cost) : null,
       negative: cost !== null && scaleMinor(cost) > 0n && (rev === undefined || scaleMinor(rev) < scaleMinor(cost)),
-      unpriced: group.missing + group.pending + group.missingFx,
+      unpriced: group ? group.missing + group.pending + group.missingFx : 0,
     };
   });
 }
 
-function attributionComplete(report: CostReport, revenue: CustomerRevenue | null): boolean {
-  return revenue !== null && revenue.ambiguousTasks === 0 && revenue.untaggedTaskCosts === 0;
+/** Contribution and margin are shown or withheld together, identically in HTML and CSV. */
+function headline(report: CostReport, revenue: CustomerRevenue | null) {
+  const { contributionNgnMinor, marginPercent } = report.economics;
+  const complete = contributionNgnMinor !== null && revenue !== null
+    && revenue.ambiguousTasks === 0 && revenue.untaggedTaskCosts === 0;
+  return { complete, contribution: complete ? contributionNgnMinor : null, margin: complete ? marginPercent : null };
+}
+
+const CSV_COLUMNS = [
+  "section", "dimension", "key", "workspace", "from", "until", "as_of", "metering_gaps",
+  "ngn_minor", "event_count", "actual_minor", "estimated_minor", "adjusted_minor", "direct_minor", "allocated_minor",
+  "overhead_minor", "failure_minor", "retry_minor", "avoided_minor", "missing", "pending", "missing_fx", "unpriced_events",
+  "revenue_minor", "contribution_minor", "negative_contribution", "margin_percent", "cost_per_outcome_minor", "median_minor", "p95_minor",
+] as const;
+type CsvRow = Partial<Record<(typeof CSV_COLUMNS)[number], string>>;
+
+function csvTotals(totals: CostReport["totals"]): CsvRow {
+  return {
+    ngn_minor: csvMoney(totals.ngnMinor), event_count: count(totals.eventCount),
+    actual_minor: csvMoney(totals.actualNgnMinor), estimated_minor: csvMoney(totals.estimatedNgnMinor),
+    adjusted_minor: csvMoney(totals.adjustedNgnMinor), direct_minor: csvMoney(totals.directNgnMinor),
+    allocated_minor: csvMoney(totals.allocatedNgnMinor), overhead_minor: csvMoney(totals.overheadNgnMinor),
+    failure_minor: csvMoney(totals.failureNgnMinor), retry_minor: csvMoney(totals.retryNgnMinor),
+    avoided_minor: csvMoney(totals.avoidedNgnMinor), missing: count(totals.missing), pending: count(totals.pending),
+    missing_fx: count(totals.missingFx), unpriced_events: count(totals.missing + totals.pending + totals.missingFx),
+  };
 }
 
 export function renderCostCsv(report: CostReport, revenue: CustomerRevenue | null, selection: CostSelection): string {
-  const rows: string[][] = [[
-    "section", "dimension", "key", "workspace", "from", "until", "as_of", "metering_gaps",
-    "ngn_minor", "event_count", "actual_minor", "estimated_minor", "adjusted_minor", "direct_minor", "allocated_minor",
-    "overhead_minor", "failure_minor", "retry_minor", "avoided_minor", "missing", "pending", "missing_fx", "unpriced_events",
-    "revenue_minor", "contribution_minor", "negative_contribution", "margin_percent", "cost_per_outcome_minor", "median_minor", "p95_minor",
-  ]];
-  const context = [selection.workspaceId, report.from, report.until, report.asOf, count(report.meteringGaps)];
-  const total = report.totals;
-  const complete = report.economics.contributionNgnMinor !== null && attributionComplete(report, revenue);
-  rows.push(["total", "", "", ...context, csvMoney(total.ngnMinor), count(total.eventCount),
-    csvMoney(total.actualNgnMinor), csvMoney(total.estimatedNgnMinor), csvMoney(total.adjustedNgnMinor),
-    csvMoney(total.directNgnMinor), csvMoney(total.allocatedNgnMinor), csvMoney(total.overheadNgnMinor),
-    csvMoney(total.failureNgnMinor), csvMoney(total.retryNgnMinor), csvMoney(total.avoidedNgnMinor),
-    count(total.missing), count(total.pending), count(total.missingFx), count(total.missing + total.pending + total.missingFx),
-    csvMoney(report.economics.recognisedRevenueNgnMinor), complete ? csvMoney(report.economics.contributionNgnMinor) : NOT_AVAILABLE,
-    complete ? "" : NOT_AVAILABLE, csvMoney(report.economics.marginPercent),
-    csvMoney(report.economics.costPerSuccessfulOutcomeNgnMinor), csvMoney(report.economics.medianSuccessfulOutcomeNgnMinor),
-    csvMoney(report.economics.p95SuccessfulOutcomeNgnMinor)]);
+  const context: CsvRow = {
+    workspace: selection.workspaceId, from: report.from, until: report.until, as_of: report.asOf,
+    metering_gaps: count(report.meteringGaps),
+  };
+  const { complete, contribution, margin } = headline(report, revenue);
+  const { economics } = report;
+  const rows: CsvRow[] = [{
+    section: "total", ...csvTotals(report.totals),
+    revenue_minor: csvMoney(economics.recognisedRevenueNgnMinor), contribution_minor: csvMoney(contribution),
+    negative_contribution: complete ? "" : NOT_AVAILABLE, margin_percent: csvMoney(margin),
+    cost_per_outcome_minor: csvMoney(economics.costPerSuccessfulOutcomeNgnMinor),
+    median_minor: csvMoney(economics.medianSuccessfulOutcomeNgnMinor), p95_minor: csvMoney(economics.p95SuccessfulOutcomeNgnMinor),
+  }];
   for (const group of report.groups) {
     if (group.group === "customer") continue; // customers get their own rows below
-    rows.push(["group", group.group, group.key ?? "", ...context, csvMoney(group.ngnMinor), count(group.eventCount),
-      csvMoney(group.actualNgnMinor), csvMoney(group.estimatedNgnMinor), csvMoney(group.adjustedNgnMinor),
-      csvMoney(group.directNgnMinor), csvMoney(group.allocatedNgnMinor), csvMoney(group.overheadNgnMinor),
-      csvMoney(group.failureNgnMinor), csvMoney(group.retryNgnMinor), csvMoney(group.avoidedNgnMinor),
-      count(group.missing), count(group.pending), count(group.missingFx), count(group.missing + group.pending + group.missingFx),
-      "", "", "", "", "", "", ""]);
+    rows.push({ section: "group", dimension: group.group, key: group.key ?? "", ...csvTotals(group) });
   }
   for (const customer of customerView(report, revenue)) {
-    rows.push(["customer", "customer", customer.ref, ...context, csvMoney(customer.cost), "",
-      "", "", "", "", "", "", "", "", "", "", "", count(customer.unpriced),
-      complete ? csvMoney(customer.revenue) : NOT_AVAILABLE,
-      complete ? csvMoney(customer.contribution) : NOT_AVAILABLE,
-      complete ? (customer.negative ? "yes" : "no") : NOT_AVAILABLE, "", "", "", ""]);
+    rows.push({
+      section: "customer", dimension: "customer", key: customer.ref, ngn_minor: csvMoney(customer.cost),
+      unpriced_events: count(customer.unpriced), revenue_minor: csvMoney(customer.revenue),
+      contribution_minor: complete ? csvMoney(customer.contribution) : NOT_AVAILABLE,
+      negative_contribution: complete ? (customer.negative ? "yes" : "no") : NOT_AVAILABLE,
+    });
   }
-  return encodeCsv(rows);
+  if (revenue?.unattributedNgnMinor) rows.push({ section: "unattributed", revenue_minor: revenue.unattributedNgnMinor });
+  return encodeCsv([[...CSV_COLUMNS], ...rows.map((row) => CSV_COLUMNS.map((name) => ({ ...context, ...row })[name] ?? ""))]);
 }
 
 export function renderCostDashboardHtml(
@@ -242,13 +260,13 @@ export function renderCostDashboardHtml(
   workspaces: WorkspaceOption[], completeness: string[],
 ): string {
   const { totals, economics, reservations } = report;
-  const complete = economics.contributionNgnMinor !== null && attributionComplete(report, revenue);
+  const { complete, contribution, margin } = headline(report, revenue);
   const warning = completeness.length
     ? `<div class="warning" role="alert"><strong>Completeness warning.</strong> Some figures are not available because the evidence is incomplete: ${completeness.map(escapeHtml).join(", ")}.</div>` : "";
   const body = `<h1>Operating costs</h1>${selectionForm(selection, workspaces)}${warning}
     <section><h2>Window</h2><p>From <strong>${escapeHtml(report.from)}</strong> to <strong>${escapeHtml(report.until)}</strong> · snapshot ${escapeHtml(report.asOf)}</p></section>
     ${totalsHtml(totals, reservations)}
-    ${economicsHtml(economics)}
+    ${economicsHtml({ ...economics, contributionNgnMinor: contribution, marginPercent: margin })}
     ${groupSections(report.groups)}
     ${customerSection(report, revenue, complete, selection)}
     ${unpricedHtml(report)}
@@ -358,7 +376,9 @@ function groupSections(groups: CostGroup[]): string {
 function customerSection(report: CostReport, revenue: CustomerRevenue | null, complete: boolean, selection: CostSelection): string {
   const filtered = Boolean(selection.capability || selection.correlationId);
   const customers = customerView(report, revenue).sort((a, b) => Number(b.cost ?? 0) - Number(a.cost ?? 0));
-  if (!customers.length) return `<section><h2>Customers</h2><p>No customer cost recorded.</p></section>`;
+  const unattributed = revenue?.unattributedNgnMinor
+    ? `<p>Revenue not attributed to a customer: ${formatNaira(revenue.unattributedNgnMinor)}</p>` : "";
+  if (!customers.length) return `<section><h2>Customers</h2><p>No customer cost recorded.</p>${unattributed}</section>`;
   const showHighCost = customers.length > 10;
   const top = showHighCost ? customers.slice(0, 10).map((c) => c.ref) : [];
   const negatives = complete ? customers.filter((c) => c.negative) : [];
@@ -366,7 +386,7 @@ function customerSection(report: CostReport, revenue: CustomerRevenue | null, co
     const highCost = top.includes(row.ref) ? " high-cost" : "";
     const negative = complete && row.negative ? " negative" : "";
     return `<tr class="${highCost}${negative}"><td><code>${escapeHtml(row.ref.slice(0, 16))}…</code></td>
-      <td>${formatNaira(row.cost)}</td><td>${complete ? formatNaira(row.revenue) : NOT_AVAILABLE}</td>
+      <td>${formatNaira(row.cost)}</td><td>${formatNaira(row.revenue)}</td>
       <td>${complete ? formatNaira(row.contribution) : NOT_AVAILABLE}</td><td>${count(row.unpriced)}</td></tr>`;
   }).join("");
   const highCostList = top.map((ref) => `<li><code>${escapeHtml(ref.slice(0, 16))}…</code></li>`).join("");
@@ -376,9 +396,10 @@ function customerSection(report: CostReport, revenue: CustomerRevenue | null, co
     ? "with a capability or correlation filter"
     : revenue && revenue.untaggedTaskCosts ? `${count(revenue.untaggedTaskCosts)} task costs have no customer`
       : revenue && revenue.ambiguousTasks ? `${count(revenue.ambiguousTasks)} tasks are split across customers`
-        : "until recognised revenue is complete";
+        : "until cost and revenue evidence is complete";
   return `<section><h2>Customers</h2>
-    ${complete ? "" : `<p>Revenue and contribution are ${escapeHtml(NOT_AVAILABLE)} ${escapeHtml(reason)}.</p>`}
+    ${complete ? "" : `<p>Contribution is ${escapeHtml(NOT_AVAILABLE)} ${escapeHtml(reason)}.</p>`}
+    ${unattributed}
     <div class="table" tabindex="0"><table><thead><tr><th scope="col">Customer</th><th scope="col">Cost</th><th scope="col">Revenue</th><th scope="col">Contribution</th><th scope="col">Unpriced events</th></tr></thead>
     <tbody>${body}</tbody></table></div>
     <h3>High-cost customers</h3><ul>${highCostList || `<li>${showHighCost ? "None" : "Fewer than 10 customers"}</li>`}</ul>
@@ -417,15 +438,17 @@ export async function neoCostAdminResponse(
   const now = new Date();
   const window = resolveWindow(resolved, now);
   try {
+    // The report itself only needs view_audit; this money view also needs billing authority.
+    await resolveNeoCoreTenantContext(db, {
+      actorUserId: input.actorUserId, workspaceId, permission: "workspace.manage_billing",
+      scope: { type: "workspace", ref: workspaceId },
+    });
     const report = await readOperatingCostReport(db, {
       actorUserId: input.actorUserId, workspaceId, period: "custom",
       from: window.from, until: window.until, asOf: now,
       capability: resolved.capability, correlationId: resolved.correlationId,
     });
-    const revenue = filtered ? null : await readCustomerRevenue(db, {
-      actorUserId: input.actorUserId, workspaceId, period: "custom",
-      from: new Date(report.from), until: new Date(report.until), asOf: new Date(report.asOf),
-    });
+    const revenue = filtered ? null : report.customers;
     const completeness = completenessNotes(report, revenue);
     if (input.search.get("format") === "csv") {
       const csv = renderCostCsv(report, revenue, resolved);
@@ -452,9 +475,10 @@ function completenessNotes(report: CostReport, revenue: CustomerRevenue | null):
   if (totals.missingFx) notes.push(`${totals.missingFx} cost events have no exchange rate`);
   if (report.meteringGaps) notes.push(`${report.meteringGaps} observation gaps`);
   if (report.economics.tasksMissingRevenue) notes.push(`${report.economics.tasksMissingRevenue} tasks have no recognised revenue`);
+  if (report.economics.revenueTasksWithoutCost) notes.push(`${report.economics.revenueTasksWithoutCost} tasks have revenue but no cost evidence`);
   if (revenue?.ambiguousTasks) notes.push(`${revenue.ambiguousTasks} tasks are split across customers`);
   if (revenue?.untaggedTaskCosts) notes.push(`${revenue.untaggedTaskCosts} task costs have no customer`);
-  if (report.economics.contributionNgnMinor === null) notes.push("contribution and margin are not available");
+  if (!headline(report, revenue).complete) notes.push("contribution and margin are not available");
   return notes;
 }
 

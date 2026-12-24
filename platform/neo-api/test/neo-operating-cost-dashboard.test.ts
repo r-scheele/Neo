@@ -6,7 +6,7 @@ import { createUser } from "../src/commerce/commerce";
 import { createNeoTask, settleNeoTask } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { reserveOperatingCost } from "../src/shared/costs/budgets";
-import { readCustomerRevenue } from "../src/shared/costs/customer-economics";
+import { allocateCost } from "../src/shared/costs/allocation";
 import { recordCost, type CostInput } from "../src/shared/costs/events";
 import { readOperatingCostReport } from "../src/shared/costs/reports";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
@@ -66,8 +66,15 @@ test("resolveWindow uses Africa/Lagos day boundaries and an inclusive custom end
   const month = resolveWindow({ period: "month", workspaceId: "w" }, new Date("2026-10-01T00:30:00Z"));
   assert.equal(month.from.toISOString(), "2026-09-30T23:00:00.000Z"); // 1 Oct in Lagos
   const custom = resolveWindow({ period: "custom", workspaceId: "w", from: new Date("2026-10-01"), until: new Date("2026-10-01") }, now);
-  assert.equal(custom.from.toISOString(), "2026-10-01T00:00:00.000Z");
-  assert.equal(custom.until.toISOString(), "2026-10-02T00:00:00.000Z"); // inclusive end becomes exclusive next day
+  assert.equal(custom.from.toISOString(), "2026-09-30T23:00:00.000Z"); // custom dates are Lagos days too
+  assert.equal(custom.until.toISOString(), "2026-10-01T23:00:00.000Z"); // inclusive end becomes exclusive next Lagos day
+});
+
+test("today as a custom range is valid between 00:00 and 01:00 in Lagos", () => {
+  const day = new Date("2026-10-02");
+  const window = resolveWindow({ period: "custom", workspaceId: "w", from: day, until: day }, new Date("2026-10-01T23:30:00Z"));
+  assert.equal(window.from.toISOString(), "2026-10-01T23:00:00.000Z");
+  assert.equal(window.until.toISOString(), "2026-10-01T23:30:00.000Z");
 });
 
 const db = openTestDatabase();
@@ -169,7 +176,7 @@ test("per-customer revenue reconciles once per unique owner and matches report f
   const report = await readOperatingCostReport(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
   assert.equal(report.economics.recognisedRevenueNgnMinor, "110");
   assert.equal(report.economics.contributionNgnMinor, "-240.000000000000000000");
-  const revenue = await readCustomerRevenue(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  const revenue = (await readOperatingCostReport(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf })).customers;
   assert.equal(revenue.ambiguousTasks, 0);
   assert.equal(revenue.untaggedTaskCosts, 0);
   const customerRefs = report.groups.filter((g) => g.group === "customer");
@@ -199,7 +206,7 @@ test("a shared task and an untagged task force not available", async () => {
     model: "gpt-4o-mini", sourceOperationId: "s-2", attemptId: "a", quantity: "100", evidence: "actual", outcome: "success",
     observed: { currency: "NGN", amountMinor: "100" } }));
   await postRevenue(shared.id, 90, "rev-shared");
-  const revenue = await readCustomerRevenue(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf });
+  const revenue = (await readOperatingCostReport(db, { actorUserId: admin.id, workspaceId: ws.id, period: "custom", from: date, until, asOf })).customers;
   assert.equal(revenue.ambiguousTasks, 1);
   assert.equal(revenue.rows.length, 0); // shared revenue is not attributed to either customer
 });
@@ -257,16 +264,144 @@ test("a member workspace with view_audit appears in the picker", async () => {
   assert.match(String(response.body), new RegExp(`value="${ws2.id}" selected`));
 });
 
-test("seed refuses a production environment or a non-loopback database host", () => {
-  const run = (env: Record<string, string>, args: string[]) => spawnSync("node", ["--import", "tsx", "scripts/seed-operating-costs-demo.ts", ...args], {
-    env: { ...process.env, ...env }, encoding: "utf8", timeout: 60_000,
+test("seed requires APP_ENV=local and the loopback host that pg will actually use", () => {
+  const run = (appEnv: string | undefined, url: string, args: string[] = ["--validate-only"]) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: url };
+    delete env.APP_ENV;
+    if (appEnv !== undefined) env.APP_ENV = appEnv;
+    return spawnSync("node", ["--import", "tsx", "scripts/seed-operating-costs-demo.ts", ...args], { env, encoding: "utf8", timeout: 60_000 });
+  };
+  const loopback = "postgresql://neo:neo@127.0.0.1:5432/db";
+  for (const appEnv of [undefined, "", "production", "staging", " local"]) {
+    const refused = run(appEnv, loopback);
+    assert.notEqual(refused.status, 0, `APP_ENV=${appEnv} must refuse`);
+    assert.match(refused.stderr, /APP_ENV/);
+  }
+  for (const url of ["postgresql://neo:neo@db.example.com:5432/db", `${loopback}?host=db.example.com`]) {
+    const refused = run("local", url);
+    assert.notEqual(refused.status, 0, `${url} must refuse`);
+    assert.match(refused.stderr, /non-loopback/);
+  }
+  for (const url of [loopback, "postgresql://neo:neo@localhost:5432/db", "postgresql://neo:neo@[::1]:5432/db"]) {
+    const accepted = run("local", url);
+    assert.equal(accepted.status, 0, accepted.stderr);
+  }
+});
+
+const range = { period: "custom", from: "2026-10-01", until: "2026-11-01" };
+
+async function dashboard(actorUserId: string, workspace: string, extra: Record<string, string> = {}) {
+  return neoCostAdminResponse(db, { method: "GET", search: new URLSearchParams({ workspace, ...range, ...extra }), actorUserId });
+}
+
+/** CSV rows keyed by header name; fails on any row whose width differs from the header. */
+async function csvRows(actorUserId: string, workspace: string) {
+  const response = await dashboard(actorUserId, workspace, { format: "csv" });
+  assert.equal(response.status, 200);
+  const [header, ...lines] = String(response.body).trimEnd().split("\r\n").map((line) => line.split(","));
+  return lines.map((cells) => {
+    assert.equal(cells.length, header!.length, `row width: ${cells.join(",")}`);
+    return Object.fromEntries(header!.map((name, index) => [name, cells[index]!]));
   });
-  const production = run({ APP_ENV: "production", DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/db" }, ["--validate-only"]);
-  assert.notEqual(production.status, 0);
-  assert.match(production.stderr, /APP_ENV=production/);
-  const remote = run({ APP_ENV: "local" }, ["--validate-only", "--database-url", "postgresql://neo:neo@db.example.com:5432/db"]);
-  assert.notEqual(remote.status, 0);
-  assert.match(remote.stderr, /non-loopback/);
-  const local = run({ APP_ENV: "local", DATABASE_URL: "postgresql://neo:neo@127.0.0.1:5432/db" }, ["--validate-only"]);
-  assert.equal(local.status, 0);
+}
+
+async function economicsSection(actorUserId: string, workspace: string) {
+  const body = String((await dashboard(actorUserId, workspace)).body);
+  const from = body.indexOf("<h2>Economics</h2>");
+  return { body, economics: body.slice(from, body.indexOf("</section>", from)) };
+}
+
+const spend = (sourceOperationId: string, amountMinor: string) => ({
+  provider: "openai", capability: "reply_generation", model: "gpt-4o-mini", sourceOperationId, attemptId: "a",
+  quantity: "1", evidence: "actual" as const, outcome: "success" as const, observed: { currency: "NGN", amountMinor },
+});
+
+test("CSV values sit under their own headers for every row type", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const task = await completeTask(admin.id, ws.id, "h-task");
+  await recordCost(db, cost(ws.id)({ ...spend("h-1", "100"), participantId: customerA.id, taskId: task.id }));
+  await postRevenue(task.id, 200, `rev-h-${ws.id}`);
+  const rows = await csvRows(admin.id, ws.id);
+  const pick = (section: string) => rows.find((row) => row.section === section)!;
+  const total = pick("total");
+  assert.deepEqual([total.workspace, total.event_count, total.revenue_minor, total.margin_percent, total.negative_contribution],
+    [ws.id, "1", "200", "50.000000", ""]);
+  const group = pick("group");
+  assert.deepEqual([group.event_count, group.unpriced_events, group.revenue_minor, group.p95_minor], ["1", "0", "", ""]);
+  const customer = pick("customer");
+  assert.equal(customer.ngn_minor, "100.000000000000000000");
+  assert.equal(customer.unpriced_events, "0");
+  assert.equal(customer.revenue_minor, "200");
+  assert.equal(customer.contribution_minor, "100");
+  assert.equal(customer.negative_contribution, "no");
+  assert.equal(customer.margin_percent, "");
+});
+
+test("revenue on a task with no cost evidence is never presented as profit or dropped", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const taskA = await completeTask(admin.id, ws.id, "u-task-a");
+  const taskB = await completeTask(admin.id, ws.id, "u-task-b");
+  await recordCost(db, cost(ws.id)({ ...spend("u-1", "100"), participantId: customerA.id, taskId: taskA.id }));
+  await postRevenue(taskA.id, 200, `rev-u-a-${ws.id}`);
+  await postRevenue(taskB.id, 5000, `rev-u-b-${ws.id}`);
+  const rows = await csvRows(admin.id, ws.id);
+  const total = rows.find((row) => row.section === "total")!;
+  assert.equal(total.revenue_minor, "5200");
+  assert.equal(total.contribution_minor, "not available");
+  assert.equal(total.margin_percent, "not available");
+  const customer = rows.find((row) => row.section === "customer")!;
+  assert.equal(customer.revenue_minor, "200");
+  assert.equal(customer.contribution_minor, "not available");
+  assert.equal(rows.find((row) => row.section === "unattributed")?.revenue_minor, "5000");
+  const { body, economics } = await economicsSection(admin.id, ws.id);
+  assert.match(body, /Completeness warning[^<]*<\/strong>[^<]*1 tasks have revenue but no cost evidence/);
+  assert.match(economics, /<dt>Contribution<\/dt><dd>not available/);
+  assert.match(body, /Revenue not attributed to a customer: ₦50\.00/);
+});
+
+test("a task whose only cost is an allocated share is attributed to that customer", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const task = await completeTask(admin.id, ws.id, "al-task");
+  const overhead = await recordCost(db, { ...cost(ws.id)({ ...spend("al-1", "100"), participantId: customerA.id }),
+    participantId: undefined, category: "shared", disposition: "overhead" });
+  await allocateCost(db, { environment: "test", workspaceId: ws.id, rootEventId: overhead.id, expectedVersion: 0, basis: "equal",
+    recipients: [{ workspaceId: ws.id, participantId: customerA.id, taskId: task.id }] });
+  await postRevenue(task.id, 900, `rev-al-${ws.id}`);
+  const rows = await csvRows(admin.id, ws.id);
+  const customers = rows.filter((row) => row.section === "customer");
+  assert.equal(customers.length, 1);
+  assert.equal(customers[0]!.revenue_minor, "900");
+  assert.equal(customers[0]!.contribution_minor, "800");
+  assert.equal(customers[0]!.negative_contribution, "no");
+  assert.equal(rows.find((row) => row.section === "total")!.contribution_minor, "800.000000000000000000");
+});
+
+test("contribution and margin are withheld together, in HTML and CSV alike", async () => {
+  const { admin, ws, customerA } = await baseFixture();
+  const task = await completeTask(admin.id, ws.id, "w-task");
+  const record = cost(ws.id);
+  await recordCost(db, { ...record({ ...spend("w-1", "100"), participantId: customerA.id, taskId: task.id }), participantId: undefined });
+  await postRevenue(task.id, 200, `rev-w-${ws.id}`);
+  const total = (await csvRows(admin.id, ws.id)).find((row) => row.section === "total")!;
+  assert.equal(total.contribution_minor, "not available");
+  assert.equal(total.margin_percent, "not available");
+  const { economics } = await economicsSection(admin.id, ws.id);
+  assert.match(economics, /<dt>Contribution<\/dt><dd>not available/);
+  assert.match(economics, /<dt>Margin<\/dt><dd>not available/);
+});
+
+test("an ops admin with view_audit but no billing permission gets 403", async () => {
+  const { admin, ws } = await baseFixture();
+  const viewer = await createUser(db, { phoneNumber: `+234803${String(++fixtureCounter).padStart(4, "0")}98`, name: "Viewer", roles: ["ops_admin"] });
+  const role = await db.queryOne<{ id: string }>("SELECT id FROM neo_workspace_roles WHERE workspace_id=$1 AND key='administrator'", [ws.id]);
+  await db.execute("UPDATE neo_workspace_roles SET permissions_json=(permissions_json::jsonb - 'workspace.manage_billing')::text WHERE id=$1", [role!.id]);
+  const memberId = randomUUID();
+  const now = new Date().toISOString();
+  await db.execute(`INSERT INTO neo_workspace_members (id,workspace_id,user_id,role_id,status,invited_by_user_id,joined_at,updated_at)
+    VALUES ($1,$2,$3,$4,'active',$5,$6,$6)`, [memberId, ws.id, viewer.id, role!.id, admin.id, now]);
+  await db.execute(`INSERT INTO neo_workspace_member_scopes (member_id,scope_type,scope_ref) VALUES ($1,'workspace',$2)`, [memberId, ws.id]);
+  await readOperatingCostReport(db, { actorUserId: viewer.id, workspaceId: ws.id, period: "custom", from: date, until, asOf }); // view_audit holds
+  assert.equal((await dashboard(viewer.id, ws.id)).status, 403);
+  assert.equal((await dashboard(viewer.id, ws.id, { format: "csv" })).status, 403);
+  assert.equal((await dashboard(viewer.id, "")).status, 404); // not offered in the picker either
 });

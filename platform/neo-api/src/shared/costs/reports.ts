@@ -24,6 +24,17 @@ export type CostTotals = {
   missingFx: number;
 };
 
+export type CustomerRevenue = {
+  /** Opaque, workspace-scoped references; never participant ids. */
+  rows: Array<{ customerRef: string; revenueNgnMinor: string }>;
+  /** Root tasks whose cost is attributed to more than one participant. */
+  ambiguousTasks: number;
+  /** Root tasks that have cost lines but no participant attribution at all. */
+  untaggedTaskCosts: number;
+  /** Recognised revenue that no single customer owns; with the rows it adds up to the report total. */
+  unattributedNgnMinor: string | null;
+};
+
 type ReportGroup = "customer" | "capability" | "provider" | "model" | "budget_category";
 type OperatingCostReport = {
   from: string;
@@ -38,7 +49,9 @@ type OperatingCostReport = {
     category: string | null; capability: string | null; provider: string | null; period: "day" | "month";
     softNgnMinor: string | null; hardNgnMinor: string | null;
   }>;
+  customers: CustomerRevenue;
   economics: {
+    revenueTasksWithoutCost: number;
     completions: number;
     completedTasksWithCost: number;
     recognisedRevenueNgnMinor: string | null;
@@ -161,6 +174,37 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
         FROM ledger_refs refs JOIN financial_journal_entries e ON e.journal_transaction_id=refs.id
         JOIN financial_accounts a ON e.account_id=a.id
         WHERE a.owner_type='platform' AND a.owner_id='neo' AND a.account_class='revenue' GROUP BY refs.task_id
+      ), latest_task_shares AS (
+        SELECT DISTINCT ON (s.root_id) v.id FROM shared s
+        JOIN neo_cost_events b ON coalesce(b.corrects_id,b.id)=s.root_id AND b.environment=$2 AND b.recorded_at <= $5
+        JOIN neo_cost_allocation_versions v ON v.event_id=b.id AND v.recorded_at <= $5
+        ORDER BY s.root_id,b.revision DESC,v.version DESC
+      ), task_lines AS (
+        -- Every cost line a task has had up to the cutoff, direct or allocated, whatever window it fell in.
+        SELECT t.root_id,e.participant_id FROM neo_cost_events e JOIN task_roots t ON t.id=e.task_id
+        WHERE e.workspace_id=$1 AND e.environment=$2 AND e.recorded_at <= $5
+        UNION ALL
+        SELECT t.root_id,s.participant_id FROM latest_task_shares l
+        JOIN neo_cost_allocation_shares s ON s.version_id=l.id AND s.workspace_id=$1
+        JOIN task_roots t ON t.id=s.task_id
+      ), attribution AS (
+        SELECT root_id AS task_id,count(DISTINCT participant_id) AS owners,min(participant_id) AS participant_id
+        FROM task_lines GROUP BY root_id
+      ), attributed_revenue AS (
+        SELECT CASE WHEN a.owners=1 THEN a.participant_id END AS participant_id,sum(r.amount) AS amount
+        FROM revenue r LEFT JOIN attribution a ON a.task_id=r.task_id GROUP BY 1
+      ), customers AS (
+        SELECT
+          coalesce((SELECT jsonb_agg(jsonb_build_object(
+            'customerRef',encode(sha256(convert_to(jsonb_build_array($1::text,participant_id)::text,'UTF8')),'hex'),
+            'revenueNgnMinor',amount::text) ORDER BY participant_id)
+            FROM attributed_revenue WHERE participant_id IS NOT NULL AND amount IS NOT NULL),'[]'::jsonb) AS rows,
+          (SELECT count(*)::int FROM attribution WHERE owners>1) AS "ambiguousTasks",
+          (SELECT count(*)::int FROM attribution WHERE owners=0) AS "untaggedTaskCosts",
+          (SELECT amount::text FROM attributed_revenue WHERE participant_id IS NULL) AS "unattributedNgnMinor"
+      ), uncosted AS (
+        SELECT count(*)::int AS count FROM revenue r
+        WHERE r.amount > 0 AND NOT EXISTS (SELECT 1 FROM attribution a WHERE a.task_id=r.task_id)
       ), cohort AS (
         SELECT id FROM completed UNION SELECT id FROM task_costs UNION SELECT task_id FROM revenue
       ), gaps AS (
@@ -181,14 +225,15 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
       ), economics AS (
         SELECT o.completed_count AS completions,o.priced_count AS "completedTasksWithCost",
           f.revenue::text AS "recognisedRevenueNgnMinor",f.covered AS "tasksWithRevenue",f.missing AS "tasksMissingRevenue",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0
+          u.count AS "revenueTasksWithoutCost",
+          CASE WHEN f.missing=0 AND u.count=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0
             THEN (f.revenue-t."ngnMinor"::numeric)::text END AS "contributionNgnMinor",
-          CASE WHEN f.missing=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0 AND f.revenue>0
+          CASE WHEN f.missing=0 AND u.count=0 AND t.missing+t.pending+t."missingFx"+g.unresolved=0 AND f.revenue>0
             THEN round((f.revenue-t."ngnMinor"::numeric)*100/f.revenue, 6)::text END AS "marginPercent",
           CASE WHEN t.missing+t.pending+t."missingFx"+g.unresolved=0
             THEN round(t."ngnMinor"::numeric/nullif(o.completed_count,0), 18)::text END AS "costPerSuccessfulOutcomeNgnMinor",
           o.median AS "medianSuccessfulOutcomeNgnMinor",o.p95 AS "p95SuccessfulOutcomeNgnMinor"
-        FROM outcomes o CROSS JOIN earnings f CROSS JOIN totals t CROSS JOIN gaps g
+        FROM outcomes o CROSS JOIN earnings f CROSS JOIN totals t CROSS JOIN gaps g CROSS JOIN uncosted u
       )
       , reservations AS (
         SELECT sum(r.reserved_ngn_minor)::text AS "reservedNgnMinor",count(*)::int AS held,
@@ -207,12 +252,12 @@ export function readOperatingCostReport(db: AppDatabase, input: Window & {
           AND ($6::text IS NULL OR capability IS NULL OR capability=$6)
         ORDER BY task_id,participant_id,budget_category,capability,provider,period,effective_at DESC
       )
-      SELECT to_jsonb(totals) AS totals,to_jsonb(economics) AS economics,to_jsonb(reservations) AS reservations,gaps.count AS "meteringGaps",
+      SELECT to_jsonb(totals) AS totals,to_jsonb(economics) AS economics,to_jsonb(reservations) AS reservations,to_jsonb(customers) AS customers,gaps.count AS "meteringGaps",
         coalesce((SELECT jsonb_agg(g ORDER BY g."group",g.key) FROM grouped g),'[]'::jsonb) AS groups,
         coalesce((SELECT jsonb_agg(u ORDER BY u.provider,u.unit) FROM unpriced u),'[]'::jsonb) AS "unpricedUsage",
         coalesce((SELECT jsonb_agg(to_jsonb(p) - 'expires_at') FROM target_versions p
           WHERE (p.expires_at IS NULL OR p.expires_at>$5) AND (p."softNgnMinor" IS NOT NULL OR p."hardNgnMinor" IS NOT NULL)),'[]'::jsonb) AS "budgetTargets"
-      FROM totals,economics,reservations,gaps`,
+      FROM totals,economics,reservations,gaps,customers`,
     [workspaceId, environment, from, until, iso, input.capability ?? null, input.correlationId ?? null]);
     return { from, until, asOf: iso, ...report! };
   }, { requireTopLevel: true });

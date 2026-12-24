@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Client } from "pg";
 import { createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
 import { createNeoWorkspace, listNeoWorkspacesForActor } from "../src/neo-core/workspaces";
 import { createNeoTask, settleNeoTask } from "../src/neo-core/tasks";
@@ -33,18 +34,25 @@ function readOptions(argv: string[]): Options {
 // The demo creates an ops_admin user and writes synthetic money evidence, so it
 // refuses to run anywhere except a local environment against a loopback database.
 function assertSafeTarget(options: Options): void {
-  const appEnv = (process.env.APP_ENV ?? "").trim();
-  if (appEnv && appEnv !== "local") {
-    throw new Error(`seed-operating-costs-demo refuses to run with APP_ENV=${appEnv}; run with APP_ENV=local.`);
+  if (process.env.APP_ENV !== "local") {
+    throw new Error(`seed-operating-costs-demo refuses to run with APP_ENV=${process.env.APP_ENV ?? "(unset)"}; run with APP_ENV=local.`);
   }
+  let url: URL;
   let host: string;
   try {
-    host = new URL(options.databaseUrl).hostname;
+    url = new URL(options.databaseUrl);
+    // Ask pg, not the URL: a ?host= parameter or PGHOST changes where it connects.
+    host = new Client({ connectionString: options.databaseUrl }).host;
   } catch {
     throw new Error("seed-operating-costs-demo requires a valid postgres DATABASE_URL.");
   }
-  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+  if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(host)) {
     throw new Error(`seed-operating-costs-demo refuses to run against a non-loopback database host (${host}).`);
+  }
+  // pg keeps the URL brackets on an IPv6 host and cannot resolve them.
+  if (host === "[::1]") {
+    url.searchParams.set("host", "::1");
+    options.databaseUrl = url.toString();
   }
 }
 
