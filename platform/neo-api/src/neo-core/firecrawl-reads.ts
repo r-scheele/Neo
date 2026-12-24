@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { adminSessionContext } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
+import { boundOperatingCost, reconcileOperatingReservation, reserveOperatingCost } from "../shared/costs/budgets";
 import { adjustCost, findRecordedCost, recordCost, type CostInput } from "../shared/costs/events";
 import { observeOperatingCost } from "../shared/costs/metering";
 import { findCostRate, priceCostQuantity } from "../shared/costs/pricing";
@@ -284,10 +285,22 @@ export function createFirecrawlReadService(db: AppDatabase, deps: Dependencies) 
           starting ? waived : null);
         return;
       }
-      const marked = await db.execute(starting
-        ? "UPDATE neo_firecrawl_reads SET state='starting' WHERE id=$1 AND state='queued'"
-        : "UPDATE neo_firecrawl_reads SET polls=polls+1 WHERE id=$1 AND state='polling'", [row.id]);
-      if (!marked.changes) return;
+      const marked = starting ? await db.transaction(async (tx) => {
+        const scope = await firecrawlCostInput(tx, row);
+        if (!scope) return false;
+        const occurredAt = new Date(now());
+        const estimateNgnMinor = await boundOperatingCost(tx, { ...scope, occurredAt, quantity: String(row.reserved_credits) });
+        const budget = await reserveOperatingCost(tx, { ...scope, occurredAt, estimateNgnMinor });
+        if (budget.kind === "paused") {
+          await finish(tx, row, "failed", "budget", waived);
+          return false;
+        }
+        if (budget.kind === "replay") return false;
+        const claimed = await tx.execute("UPDATE neo_firecrawl_reads SET state='starting' WHERE id=$1 AND state='queued'", [row.id]);
+        if (!claimed.changes) throw new ReadError("conflict", true);
+        return true;
+      }) : (await db.execute("UPDATE neo_firecrawl_reads SET polls=polls+1 WHERE id=$1 AND state='polling'", [row.id])).changes === 1;
+      if (!marked) return;
       if (starting) row.state = "starting";
 
       let cost: Cost | null = null;
@@ -451,11 +464,13 @@ async function meterFirecrawl(db: AppDatabase, row: Row, state: State, cost: Cos
         const price = await priceCostQuantity(db, rate, quantity);
         await adjustCost(db, { ...key, eventId: original.id, reconciliationRef: ref, amountMinor: price.amount,
           currency: rate.currency, quantity });
+        await reconcileOperatingReservation(db, key);
         return;
       }
       if (original?.amount_minor != null) return;
     }
     await recordCost(db, { ...key, outcome, evidence, quantity, reconciliationRef: ref }, Boolean(ref));
+    await reconcileOperatingReservation(db, key);
   });
 }
 

@@ -1,0 +1,115 @@
+import { randomUUID } from "node:crypto";
+import type { AppDatabase } from "../db";
+import { costScopeKey, lockCostScope, recordCost, validateCostDecimal, type CostAttempt, type CostInput } from "./events";
+import { findCostFx, findCostRate, type RateKey } from "./pricing";
+
+type ReservationRequest = CostAttempt & {
+  capability: string;
+  provider: string;
+  occurredAt: Date;
+  estimateNgnMinor: string | null;
+};
+
+function key(input: CostAttempt) {
+  return [input.environment, costScopeKey(input), input.sourceOperationId, input.attemptId, input.category];
+}
+
+export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest) {
+  if (input.estimateNgnMinor !== null) validateCostDecimal(input.estimateNgnMinor);
+  if (!input.workspaceId && !input.participantId) throw new Error("An operating reservation requires an owner.");
+  return db.transaction(async (tx) => {
+    await lockCostScope(tx, input);
+    const [environment, scope, operation, attempt, category] = key(input);
+    const existing = await tx.queryOne<{ id: string }>(`SELECT id FROM neo_cost_reservations WHERE environment=$1
+      AND scope_key=$2 AND source_operation_id=$3 AND attempt_id=$4 AND category=$5`, [environment, scope, operation, attempt, category]);
+    if (existing) return { kind: "replay", id: existing.id } as const;
+    const limits = await tx.query<{ id: string; hard: boolean; soft: boolean; unknown: boolean }>(`
+      WITH latest AS (
+        SELECT DISTINCT ON (participant_id,task_id,capability,provider,period) *
+        FROM neo_cost_budget_limits
+        WHERE environment=$1 AND scope_key=$2 AND effective_at <= $3 AND (participant_id IS NULL OR participant_id=$4)
+          AND (task_id IS NULL OR task_id=$5) AND (capability IS NULL OR capability=$6) AND (provider IS NULL OR provider=$7)
+        ORDER BY participant_id,task_id,capability,provider,period,effective_at DESC
+      ), active AS (
+        SELECT l.*, date_trunc(period, $3::timestamptz, 'UTC') AS starts_at FROM latest l
+        WHERE (expires_at IS NULL OR expires_at > $3) AND (soft_ngn_minor IS NOT NULL OR hard_ngn_minor IS NOT NULL)
+      ), held AS (
+        SELECT r.*, coalesce(e.ngn_minor,0) AS observed
+        FROM neo_cost_reservations r LEFT JOIN neo_current_cost_events e
+          USING (environment,scope_key,source_operation_id,attempt_id,category)
+        WHERE r.environment=$1 AND r.scope_key=$2 AND r.settled_event_id IS NULL
+      ), incurred AS (
+        SELECT e.* FROM neo_current_cost_events e WHERE e.environment=$1 AND e.scope_key=$2
+          AND NOT EXISTS (SELECT 1 FROM held h WHERE h.source_operation_id=e.source_operation_id AND h.attempt_id=e.attempt_id AND h.category=e.category)
+      ), projected AS (
+        SELECT l.id,l.soft_ngn_minor,l.hard_ngn_minor, ($8::numeric IS NULL OR spending.unknown OR holds.unknown) AS unknown,
+          coalesce(spending.amount,0) + coalesce(holds.amount,0) + $8::numeric AS projected
+        FROM active l
+        CROSS JOIN LATERAL (
+          SELECT sum(e.ngn_minor) AS amount, coalesce(bool_or(e.ngn_minor IS NULL AND e.product <> 'model'),false) AS unknown
+          FROM incurred e WHERE e.occurred_at >= l.starts_at AND e.occurred_at <= $3
+            AND (l.participant_id IS NULL OR e.participant_id=l.participant_id)
+            AND (l.task_id IS NULL OR e.task_id=l.task_id)
+            AND (l.capability IS NULL OR e.capability=l.capability) AND (l.provider IS NULL OR e.provider=l.provider)
+        ) spending
+        CROSS JOIN LATERAL (
+          SELECT sum(greatest(h.reserved_ngn_minor,h.observed)) AS amount,
+            coalesce(bool_or(h.reserved_ngn_minor IS NULL),false) AS unknown
+          FROM held h WHERE (l.participant_id IS NULL OR h.participant_id=l.participant_id)
+            AND (l.task_id IS NULL OR h.task_id=l.task_id)
+            AND (l.capability IS NULL OR h.capability=l.capability) AND (l.provider IS NULL OR h.provider=l.provider)
+        ) holds
+      )
+      SELECT id,coalesce(projected > hard_ngn_minor,false) AS hard,
+        coalesce(projected >= soft_ngn_minor,false) AS soft,unknown FROM projected ORDER BY id`,
+    [environment, scope, input.occurredAt.toISOString(), input.participantId ?? null, input.taskId ?? null,
+      input.capability, input.provider, input.estimateNgnMinor]);
+    const denied = limits.find((limit) => limit.unknown || limit.hard);
+    if (denied) return { kind: "paused", reason: denied.unknown ? "unpriced" : "hard_limit", policyId: denied.id } as const;
+    const id = randomUUID();
+    const softLimitIds = limits.filter(({ soft }) => soft).map(({ id }) => id);
+    await tx.execute(`INSERT INTO neo_cost_reservations (
+        id,workspace_id,participant_id,task_id,environment,capability,provider,source_operation_id,attempt_id,category,
+        occurred_at,reserved_ngn_minor,policy_ids,soft_limit_ids)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+    [id, input.workspaceId ?? null, input.participantId ?? null, input.taskId ?? null, environment, input.capability,
+      input.provider, operation, attempt, category, input.occurredAt.toISOString(), input.estimateNgnMinor,
+      limits.map((limit) => limit.id), softLimitIds]);
+    return { kind: "reserved", id, softLimitIds } as const;
+  });
+}
+
+export async function boundOperatingCost(db: AppDatabase, input: RateKey & { occurredAt: Date; quantity: string }) {
+  validateCostDecimal(input.quantity);
+  const rate = await findCostRate(db, input, input.occurredAt);
+  if (!rate) return null;
+  const fx = rate.currency === "NGN" ? "1"
+    : (await findCostFx(db, rate.currency, input.occurredAt))?.ngn_minor_per_minor;
+  if (!fx) return null;
+  return (await db.queryOne<{ bound: string }>(`
+    SELECT round(max((tier->>'minorPerUnit')::numeric) * $2::numeric * (10000 + markup_bps) * 0.0001 * $3::numeric,18) AS bound
+    FROM neo_cost_rates, jsonb_array_elements(tiers) tier WHERE id=$1 GROUP BY markup_bps`,
+  [rate.id, input.quantity, fx]))!.bound;
+}
+
+export function reconcileOperatingReservation(db: AppDatabase, input: CostAttempt) {
+  return db.transaction(async (tx) => {
+    await lockCostScope(tx, input);
+    const updated = await tx.execute(`UPDATE neo_cost_reservations r SET settled_event_id=e.id
+      FROM neo_current_cost_events e
+      WHERE r.environment=$1 AND r.scope_key=$2 AND r.source_operation_id=$3 AND r.attempt_id=$4 AND r.category=$5
+        AND r.settled_event_id IS NULL AND r.environment=e.environment AND r.scope_key=e.scope_key
+        AND r.source_operation_id=e.source_operation_id AND r.attempt_id=e.attempt_id AND r.category=e.category
+        AND r.participant_id IS NOT DISTINCT FROM e.participant_id AND r.task_id IS NOT DISTINCT FROM e.task_id
+        AND e.ngn_minor IS NOT NULL AND e.state IN ('actual','adjusted')`, key(input));
+    return updated.changes === 1;
+  });
+}
+
+export function settleOperatingCost(db: AppDatabase, input: CostInput) {
+  return db.transaction(async (tx) => {
+    const event = await recordCost(tx, input);
+    await reconcileOperatingReservation(tx, input);
+    return event;
+  });
+}

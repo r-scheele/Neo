@@ -157,9 +157,10 @@ CREATE TABLE neo_cost_volumes (
 );
 
 CREATE VIEW neo_current_cost_events AS
-SELECT DISTINCT ON (coalesce(corrects_id, id)) event.*, coalesce(corrects_id, id) AS root_id
-FROM neo_cost_events event
-ORDER BY coalesce(corrects_id, id), revision DESC;
+SELECT event.*, coalesce(corrects_id, id) AS root_id FROM neo_cost_events event
+WHERE NOT EXISTS (
+  SELECT 1 FROM neo_cost_events later WHERE later.corrects_id=coalesce(event.corrects_id,event.id) AND later.revision > event.revision
+);
 
 CREATE TABLE neo_cost_allocation_versions (
   id UUID PRIMARY KEY,
@@ -209,6 +210,60 @@ CREATE TRIGGER neo_cost_allocation_shares_immutable BEFORE UPDATE OR DELETE ON n
 
 CREATE OR REPLACE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  DELETE FROM neo_cost_allocation_shares WHERE participant_id = OLD.id;
+  DELETE FROM neo_cost_events WHERE participant_id = OLD.id;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TABLE neo_cost_budget_limits (
+  id UUID PRIMARY KEY,
+  workspace_id TEXT REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  participant_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  scope_key TEXT GENERATED ALWAYS AS (coalesce('workspace:' || workspace_id, 'participant:' || participant_id)) STORED NOT NULL,
+  task_id TEXT,
+  environment TEXT NOT NULL CHECK (environment IN ('local', 'test', 'staging', 'production')),
+  capability TEXT,
+  provider TEXT,
+  period TEXT NOT NULL CHECK (period IN ('day', 'month')),
+  effective_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ CHECK (expires_at > effective_at),
+  soft_ngn_minor NUMERIC(48,18) CHECK (soft_ngn_minor >= 0 AND soft_ngn_minor <> 'NaN'),
+  hard_ngn_minor NUMERIC(48,18) CHECK (hard_ngn_minor >= 0 AND hard_ngn_minor <> 'NaN'),
+  CHECK (soft_ngn_minor <= hard_ngn_minor),
+  UNIQUE NULLS NOT DISTINCT (environment,scope_key,participant_id,task_id,capability,provider,period,effective_at)
+);
+
+CREATE TABLE neo_cost_reservations (
+  id UUID PRIMARY KEY,
+  workspace_id TEXT REFERENCES neo_workspaces(id) ON DELETE CASCADE,
+  participant_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  scope_key TEXT GENERATED ALWAYS AS (coalesce('workspace:' || workspace_id, 'participant:' || participant_id)) STORED NOT NULL,
+  task_id TEXT,
+  environment TEXT NOT NULL CHECK (environment IN ('local', 'test', 'staging', 'production')),
+  capability TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  source_operation_id TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
+  category TEXT NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  reserved_ngn_minor NUMERIC(48,18) CHECK (reserved_ngn_minor >= 0 AND reserved_ngn_minor <> 'NaN'),
+  policy_ids UUID[] NOT NULL,
+  soft_limit_ids UUID[] NOT NULL,
+  settled_event_id UUID REFERENCES neo_cost_events(id) ON DELETE CASCADE,
+  UNIQUE (environment,scope_key,source_operation_id,attempt_id,category)
+);
+CREATE INDEX idx_neo_cost_held_scope ON neo_cost_reservations (environment,scope_key) WHERE settled_event_id IS NULL;
+CREATE INDEX idx_neo_cost_held_participant ON neo_cost_reservations (participant_id) WHERE participant_id IS NOT NULL;
+CREATE INDEX idx_neo_cost_limit_participant ON neo_cost_budget_limits (participant_id) WHERE participant_id IS NOT NULL;
+
+CREATE TRIGGER neo_cost_budget_limits_immutable BEFORE UPDATE OR DELETE ON neo_cost_budget_limits
+  FOR EACH ROW EXECUTE FUNCTION neo_cost_protect_scoped_evidence();
+
+CREATE OR REPLACE FUNCTION neo_cost_erase_participant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM neo_cost_reservations WHERE participant_id = OLD.id;
+  DELETE FROM neo_cost_budget_limits WHERE participant_id = OLD.id;
   DELETE FROM neo_cost_allocation_shares WHERE participant_id = OLD.id;
   DELETE FROM neo_cost_events WHERE participant_id = OLD.id;
   RETURN NEW;

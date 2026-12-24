@@ -135,6 +135,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_cost_budget_limits", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id")],
+    nonSensitiveFields: [...cols("environment capability provider period effective_at expires_at soft_ngn_minor hard_ngn_minor")],
+    retention: { kind: "while_active", note: "Keep policy versions with their owner for budget decisions." },
+    deletion: { method: "participant_erase", note: "Delete incompatible personal policy metadata at erasure or workspace deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_reservations", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id source_operation_id attempt_id policy_ids soft_limit_ids settled_event_id")],
+    nonSensitiveFields: [...cols("environment capability provider category occurred_at reserved_ngn_minor")],
+    retention: { kind: "while_active", note: "Preserve unresolved holds across periods and policy versions." },
+    deletion: { method: "participant_erase", note: "Delete identifiable holds at participant or workspace erasure." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_tasks", category: "workspace_metadata",
     privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
     nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],

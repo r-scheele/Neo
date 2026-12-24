@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { allocateCost } from "../src/shared/costs/allocation";
+import { reconcileOperatingReservation, reserveOperatingCost, settleOperatingCost } from "../src/shared/costs/budgets";
 import { recordModelCost, recordWhatsAppCost } from "../src/shared/costs/metering";
 import { adjustCost, recordCost, type CostInput } from "../src/shared/costs/events";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -138,4 +139,34 @@ test("shared allocation versions carry exact native and NGN remainders", async (
     recipients: [{ ...a, weight: 3 }, { ...b, weight: 1 }] });
   assert.equal(weighted.unallocated_minor, "0.000000000000000000");
   assert.equal(weighted.allocated_minor, "1.000000000000000000");
+});
+
+test("budget holds serialize concurrent last-capacity attempts, survive a new period and settle from actual evidence", async () => {
+  const owner = await workspace("+2348030517007");
+  const separate = await workspace("+2348030517008");
+  const policy = crypto.randomUUID();
+  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,provider,period,effective_at,soft_ngn_minor,hard_ngn_minor)
+    VALUES ($1,$2,'test','fixture','month',$3,80,100)`, [policy, owner.workspaceId, date.toISOString()]);
+  const base = { ...owner, ...key, capability: "discovery", sourceOperationId: "bounded", occurredAt: date,
+    estimateNgnMinor: "100" };
+  const race = await Promise.all([
+    reserveOperatingCost(db, { ...base, attemptId: "first" }),
+    reserveOperatingCost(peer, { ...base, attemptId: "second" }),
+  ]);
+  assert.deepEqual(race.map(({ kind }) => kind).sort(), ["paused", "reserved"]);
+  const winner = race[0].kind === "reserved" ? "first" : "second";
+  const allowed = race.find((decision) => decision.kind === "reserved");
+  assert.deepEqual(allowed?.softLimitIds, [policy]);
+  assert.equal((await reserveOperatingCost(db, { ...base, attemptId: winner })).kind, "replay");
+  assert.equal((await reserveOperatingCost(peer, { ...base, ...separate, attemptId: "isolated",
+    estimateNgnMinor: null })).kind, "reserved");
+  assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "missing", estimateNgnMinor: null })).kind, "paused");
+  const pending = await settleOperatingCost(db, { ...base, attemptId: winner, quantity: null,
+    evidence: "pending", outcome: "unknown" });
+  assert.equal((await reserveOperatingCost(peer, { ...base, attemptId: "next-month", occurredAt: next })).kind, "paused");
+  await adjustCost(db, { ...owner, eventId: pending.id, reconciliationRef: "budget-invoice", currency: "NGN", amountMinor: "105" });
+  assert.equal(await reconcileOperatingReservation(db, { ...base, attemptId: winner }), true);
+  assert.equal(await reconcileOperatingReservation(db, { ...base, attemptId: winner }), false);
+  assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "oct-overrun", estimateNgnMinor: "1" })).kind, "paused");
+  assert.equal((await reserveOperatingCost(db, { ...base, attemptId: "next-month", occurredAt: next })).kind, "reserved");
 });
