@@ -1,3 +1,4 @@
+import { eraseParticipantNotifications } from "./notifications/store";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
@@ -152,6 +153,11 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM closed_beta_enrollments
           WHERE phone_number = $4)
         + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM neo_notification_intents WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_deliveries WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -166,6 +172,7 @@ const identityHandler = defineHandler({
       "DELETE FROM web_checkout_identity_proofs WHERE canonical_participant_phone_key(canonical_phone) = canonical_participant_phone_key($1)",
       [subject.phoneNumber],
     );
+    await eraseParticipantNotifications(db, subject.userId, now);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -223,6 +230,11 @@ const identityHandler = defineHandler({
             OR ((position($4 in COALESCE(before_snapshot, '')) > 0
               OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS}))
         + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM neo_notification_intents WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_deliveries WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );

@@ -1,0 +1,125 @@
+import type { AppDatabase } from "../db";
+import { getOutboxCommand, ProviderResponseError, resolveOutboxReconciliation } from "../durable-queue";
+import { withCanonicalParticipantLock } from "../identity";
+import type { ChannelRouteDirectory } from "../platform/channel-routing";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
+import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
+import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
+import { notificationParticipant } from "./preferences";
+
+const callbackPrefix = "neo-notification:";
+
+export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
+  return {
+    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility }) {
+      const [first] = intents;
+      const body = intents.length > 1 ? `You have ${intents.length} Neo updates. Open Neo to see them.`
+        : first.eventType === "task_action_required" ? "A Neo task needs your input."
+        : first.data.phase === "completed" ? "A Neo task update is ready."
+        : first.data.phase === "no_change" ? "There is no change to your Neo task." : "A Neo task started.";
+      const template = eligibility.mode === "template" ? eligibility.template : undefined;
+      const choices = template?.quickReplies.map((reply) => ({ ...reply, id: `${callbackPrefix}${attemptId}:${reply.index}` })) ?? [];
+      const components: Array<Record<string, unknown>> = [];
+      if (template?.bodyParameters.length) {
+        components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
+      }
+      for (const choice of choices) {
+        components.push({
+          type: "button", sub_type: "quick_reply", index: String(choice.index),
+          parameters: [{ type: "payload", payload: choice.id }],
+        });
+      }
+      const message: WhatsAppOutboundMessage = {
+        toPhoneNumber, messageType: template ? "template" : "text", body,
+        channelAddress: { routeId: route.routeId, businessAccountId: route.accountId, phoneNumberId: route.addressId },
+        commandContext: {
+          commandId: attemptId, idempotencyKey: attemptId, attempt: 1, timeoutMs: 10_000,
+          traceId: first.correlationId, statusCallbackData: callbackPrefix + attemptId,
+        },
+        ...(template && { template: { name: template.name, languageCode: template.languageCode, components } }),
+      };
+      return {
+        offer: choices.length ? { id: deliveryId, choices } : undefined,
+        async send() {
+          try {
+            return { providerReference: (await provider.sendMessage(message)).providerMessageId };
+          } catch (error) {
+            if (error instanceof ProviderResponseError) {
+              const response = error.response as { error?: { code?: number } } | undefined;
+              const code = response?.error?.code;
+              if (code === 131050) throw new NotificationRejectedError("provider_opt_out");
+              if (code === 131049) throw new NotificationRejectedError("provider_frequency_cap");
+              if (error.status && error.status >= 400 && error.status < 500) {
+                throw new NotificationRejectedError("provider_rejected", error.status === 429);
+              }
+            }
+            throw error;
+          }
+        },
+      };
+    },
+  };
+}
+
+type ReceiptState = "accepted" | "delivered" | "read" | "failed";
+const receiptOrder = { started: 0, unknown: 0, rejected: 5, accepted: 1, failed: 2, delivered: 3, read: 4 };
+
+export async function receiveVerifiedNotificationStatuses(
+  db: AppDatabase, receipts: readonly MetaWhatsAppStatusReceipt[], routes: ChannelRouteDirectory | undefined,
+  environment: string | undefined, now: string,
+) {
+  let found = false;
+  for (const receipt of receipts) {
+    const id = receipt.callbackData.startsWith(callbackPrefix) ? receipt.callbackData.slice(callbackPrefix.length) : "";
+    if (!/^[0-9a-f-]{36}$/.test(id) || !environment || !routes) continue;
+    const route = [...routes.values()].find((candidate) => candidate.enabled && candidate.provider === "meta"
+      && candidate.channel === "whatsapp" && candidate.environment === environment
+      && candidate.accountId === receipt.address.businessAccountId && candidate.addressId === receipt.address.phoneNumberId);
+    if (!route) continue;
+    const owner = await db.queryOne<{ participantId: string }>(
+      `SELECT delivery.participant_id AS "participantId" FROM neo_notification_attempts attempt
+       JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
+       WHERE attempt.id = $1 AND delivery.route_id = $2 AND attempt.provider = $3 AND attempt.account_id = $4
+         AND attempt.address_id = $5 AND attempt.environment = $6`,
+      [id, route.routeId, route.provider, route.accountId, route.addressId, route.environment],
+    );
+    if (!owner || (await notificationParticipant(db, owner.participantId))?.phone !== `+${receipt.recipient}`) continue;
+    const recognized = await withCanonicalParticipantLock(db, `+${receipt.recipient}`, async (tx) => {
+      if ((await notificationParticipant(tx, owner.participantId))?.phone !== `+${receipt.recipient}`) return false;
+      const attempt = await tx.queryOne<{
+        deliveryId: string; commandId: string; state: keyof typeof receiptOrder; reference: string | null;
+      }>(
+        `SELECT delivery.id AS "deliveryId", delivery.outbox_id AS "commandId", attempt.state,
+           attempt.provider_reference AS reference FROM neo_notification_attempts attempt
+         JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id WHERE attempt.id = $1 FOR UPDATE OF attempt`, [id],
+      );
+      if (!attempt || (attempt.reference && attempt.reference !== receipt.providerReference) || attempt.state === "rejected") return false;
+      const state: ReceiptState = receipt.status === "sent" ? "accepted" : receipt.status;
+      if (receiptOrder[state] > receiptOrder[attempt.state]) {
+        const changed = await tx.execute(
+          `UPDATE neo_notification_attempts SET state = $2, provider_reference = $3, updated_at = $4 WHERE id = $1
+           AND NOT EXISTS (SELECT 1 FROM neo_notification_attempts other
+             WHERE other.id <> $1 AND other.provider_reference = $3 AND other.provider = $5
+               AND other.account_id = $6 AND other.address_id = $7 AND other.environment = $8)`,
+          [id, state, receipt.providerReference, now, route.provider, route.accountId, route.addressId, route.environment],
+        );
+        if (!changed.changes) return false;
+        await updateDelivery(tx, attempt.deliveryId, state, state === "failed" ? "provider_delivery_failed" : null, now);
+      }
+      const command = await getOutboxCommand(tx, attempt.commandId);
+      if (command.status === "reconciling"
+        || (command.status === "dead_letter" && (state === "delivered" || state === "read")
+          && receiptOrder[state] > receiptOrder[attempt.state])) {
+        const actual = receiptOrder[state] > receiptOrder[attempt.state] ? state : attempt.state;
+        await resolveOutboxReconciliation(tx, attempt.commandId, {
+          outcome: actual === "failed" ? "failed" : "succeeded", providerReference: receipt.providerReference,
+          evidence: { verified: true, contractVersion: command.commandContractVersion, providerReference: receipt.providerReference },
+          actor: { actorType: "system", actorId: "neo-notifications" }, note: "Verified WhatsApp notification receipt", now,
+        });
+      }
+      return true;
+    });
+    found ||= recognized;
+  }
+  return found;
+}

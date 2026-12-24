@@ -1,10 +1,13 @@
+import { recordVerifiedNotificationInbound } from "./notifications/preferences";
+import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
+import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { NEO_REGISTRATION_DOMAIN, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
 
 import type { AuditActor } from "./audit";
-import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
+import { authorizeClosedBetaInbound, isClosedBetaPhoneAuthorized, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import type { AppDatabase } from "./db";
 import { hasNeoSandboxBilling, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
@@ -429,6 +432,7 @@ type WhatsAppCallbackInput = {
   traceId?: string;
   now?: string;
   closedBeta?: ClosedBetaPolicy;
+  homesNotificationBeta?: ClosedBetaPolicy;
   registrationProgrammes?: Parameters<typeof sanitizeNeoRegistrationInbound>[1];
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
@@ -461,8 +465,11 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     const applicationStatus = await input.receiveApplicationStatuses?.(receipts).catch(() => {
       throw new WebhookReceiptError(503, "WhatsApp delivery receipts could not be recorded.");
     });
+    const notificationStatus = await receiveVerifiedNotificationStatuses(
+      db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(),
+    ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
-      if (statusEvent || applicationStatus) return statusEvent;
+      if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;
       const statusRoute = input.channelRoutes
         ? resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: metaWhatsAppChannelAddress(input.rawBody) })
         : undefined;
@@ -483,9 +490,11 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
   }
   let event: WhatsAppInboundWebhookEvent;
   let route: ChannelRoute | undefined;
+  let notificationInbound: WhatsAppInboundWebhookEvent | undefined;
   try {
     event = input.provider.parseInboundWebhook(input.rawBody);
     if (input.channelRoutes) route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event);
+    notificationInbound = event;
     if (route?.domain === NEO_REGISTRATION_DOMAIN) {
       event = sanitizeNeoRegistrationInbound({ ...event, channelRoute: route }, input.registrationProgrammes ?? []);
     } else {
@@ -498,7 +507,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     if (error instanceof WebhookReceiptError) throw error;
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  return await receiveInboxEvent(db, {
+  const receive = (tx: AppDatabase) => receiveInboxEvent(tx, {
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
@@ -513,6 +522,21 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     traceId: input.traceId,
     now: input.now,
   });
+  if (db.dialect === "postgres" && route && notificationInbound && ["commerce", "homes"].includes(route.domain)
+    && canonicalParticipantPhoneKeyOf(notificationInbound.fromPhoneNumber)) {
+    const verifiedRoute = route;
+    const verifiedEvent = notificationInbound;
+    return await withCanonicalParticipantLock(db, verifiedEvent.fromPhoneNumber, async (tx) => {
+      const received = await receive(tx);
+      if (!received.duplicate) {
+        const beta = verifiedRoute.domain === "homes" ? input.homesNotificationBeta : input.closedBeta;
+        const canProvision = !beta?.enabled || await isClosedBetaPhoneAuthorized(tx, beta, verifiedEvent.fromPhoneNumber);
+        await recordVerifiedNotificationInbound(tx, verifiedRoute, verifiedEvent, received.event.id, received.event.createdAt, canProvision);
+      }
+      return received;
+    });
+  }
+  return await receive(db);
 }
 
 async function receiveRegistrationReceipts(db: AppDatabase, input: {
@@ -921,6 +945,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       return await dispatchDomainOutbox(db, queueDirectory, command) as { providerReference?: string; response?: unknown } | void;
     },
     async afterOutboxFailure(command: OutboxCommand, error: unknown) {
+      await recordNotificationQueueFailure(db, command, command.updatedAt);
       if (command.commandType === "payout_transfer") await closeCancelledPayoutCommand(db, command.id);
       if (command.commandType === "whatsapp_send") {
         await enqueueWhatsAppFlowFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);

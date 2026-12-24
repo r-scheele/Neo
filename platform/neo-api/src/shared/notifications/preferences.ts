@@ -1,0 +1,209 @@
+import type { AppDatabase } from "../db";
+import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant, withCanonicalParticipantLock } from "../identity";
+import type { ChannelRoute } from "../platform/channel-routing";
+import type { WhatsAppInboundWebhookEvent } from "../whatsapp-contracts";
+import { DEFAULT_NOTIFICATION_TIMEZONE, hasOnlyKeys, instant, isInteger, isPurpose, isTimezone, type NotificationPurpose } from "./contract";
+import { DEFAULT_NOTIFICATION_PREFERENCES, type NotificationPreferences } from "./policy";
+import { nextMonday } from "./time";
+
+export async function notificationParticipant(db: AppDatabase, participantId: string) {
+  const user = await db.queryOne<{ phone: string }>(
+    `SELECT phone_number AS phone FROM users WHERE id = $1 AND identity_state = 'active'
+       AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants WHERE participant_id = $1)`, [participantId],
+  );
+  return user && canonicalParticipantPhoneKeyOf(user.phone) === user.phone ? user : undefined;
+}
+
+export async function withNotificationParticipant<T>(
+  db: AppDatabase, participantId: string, action: (tx: AppDatabase) => Promise<T>,
+): Promise<T> {
+  const participant = await notificationParticipant(db, participantId);
+  if (!participant) throw new Error("Notification participant not found.");
+  return await withCanonicalParticipantLock(db, participant.phone, async (tx) => {
+    if ((await notificationParticipant(tx, participantId))?.phone !== participant.phone) {
+      throw new Error("Notification participant not found.");
+    }
+    return await action(tx);
+  });
+}
+
+export async function getNotificationPreferences(db: AppDatabase, participantId: string): Promise<NotificationPreferences> {
+  const row = await db.queryOne<Omit<NotificationPreferences, "pausedUntil"> & { pausedUntil: Date | null }>(
+    `SELECT opted_out AS "optedOut", paused_until AS "pausedUntil", timezone, quiet_from AS "quietFrom",
+      quiet_to AS "quietTo", daily_cap AS "dailyCap", digest_minute AS "digestMinute", weekly_day AS "weeklyDay",
+      delivery_preference AS "deliveryPreference", include_no_change AS "includeNoChange"
+     FROM neo_notification_preferences WHERE participant_id = $1`, [participantId],
+  );
+  return row ? { ...row, pausedUntil: row.pausedUntil?.toISOString() } : DEFAULT_NOTIFICATION_PREFERENCES;
+}
+
+type PreferencePatch = Partial<Omit<NotificationPreferences, "pausedUntil">> & { pausedUntil?: string | null };
+
+export async function setNotificationPreferences(db: AppDatabase, participantId: string, patch: PreferencePatch) {
+  if (!hasOnlyKeys(patch, ["optedOut", "pausedUntil", "timezone", "quietFrom", "quietTo", "dailyCap", "digestMinute", "weeklyDay", "deliveryPreference", "includeNoChange"])
+    || (patch.deliveryPreference !== undefined && !["all", "action_required", "on_demand"].includes(patch.deliveryPreference))
+    || (patch.includeNoChange !== undefined && typeof patch.includeNoChange !== "boolean")
+    || (patch.optedOut !== undefined && typeof patch.optedOut !== "boolean")
+    || (patch.pausedUntil != null && !instant(patch.pausedUntil))
+    || (patch.timezone !== undefined && !isTimezone(patch.timezone))
+    || !([patch.quietFrom, patch.quietTo, patch.digestMinute].every((value) => value === undefined || isInteger(value, 0, 1439)))
+    || (patch.dailyCap !== undefined && !isInteger(patch.dailyCap, 0, 100))
+    || (patch.weeklyDay !== undefined && !isInteger(patch.weeklyDay, 0, 6))) throw new Error("Invalid notification preferences.");
+  await withNotificationParticipant(db, participantId, (tx) => writePreferences(tx, participantId, patch));
+}
+
+async function writePreferences(db: AppDatabase, participantId: string, patch: PreferencePatch) {
+  const prefs = { ...await getNotificationPreferences(db, participantId), ...patch };
+  await db.execute(
+    `INSERT INTO neo_notification_preferences
+       (participant_id, opted_out, paused_until, timezone, quiet_from, quiet_to, daily_cap, digest_minute, weekly_day, delivery_preference, include_no_change)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (participant_id) DO UPDATE SET opted_out = EXCLUDED.opted_out, paused_until = EXCLUDED.paused_until,
+       timezone = EXCLUDED.timezone, quiet_from = EXCLUDED.quiet_from, quiet_to = EXCLUDED.quiet_to,
+       daily_cap = EXCLUDED.daily_cap, digest_minute = EXCLUDED.digest_minute, weekly_day = EXCLUDED.weekly_day, delivery_preference = EXCLUDED.delivery_preference, include_no_change = EXCLUDED.include_no_change`,
+    [participantId, prefs.optedOut, prefs.pausedUntil ?? null, prefs.timezone ?? null, prefs.quietFrom, prefs.quietTo,
+      prefs.dailyCap, prefs.digestMinute, prefs.weeklyDay, prefs.deliveryPreference, prefs.includeNoChange],
+  );
+  if (patch.optedOut === true) {
+    await db.execute("UPDATE neo_notification_permissions SET granted = FALSE WHERE participant_id = $1 AND scope = 'purpose'", [participantId]);
+    await suppressOutstanding(db, participantId, "opted_out");
+  }
+}
+
+export async function setNotificationPurposeConsent(
+  db: AppDatabase, participantId: string, purpose: NotificationPurpose, granted: boolean,
+) {
+  if (!isPurpose(purpose) || typeof granted !== "boolean") throw new Error("Invalid notification consent.");
+  await withNotificationParticipant(db, participantId, (tx) => writeConsent(tx, participantId, purpose, granted));
+}
+
+async function writeConsent(db: AppDatabase, participantId: string, purpose: NotificationPurpose, granted: boolean) {
+  await db.execute(
+    `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted) VALUES ($1, 'purpose', $2, $3)
+     ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET granted = EXCLUDED.granted`, [participantId, purpose, granted],
+  );
+  if (!granted) await suppressOutstanding(db, participantId, "consent_required", purpose);
+}
+
+async function suppressOutstanding(db: AppDatabase, participantId: string, reason: string, purpose?: NotificationPurpose) {
+  await db.execute(
+    `UPDATE neo_notification_intents intent SET suppressed_reason = $2
+     WHERE intent.participant_id = $1 AND ($3::text IS NULL OR intent.purpose = $3) AND intent.suppressed_reason IS NULL
+       AND (intent.delivery_id IS NULL OR EXISTS (SELECT 1 FROM neo_notification_deliveries delivery
+         WHERE delivery.id = intent.delivery_id AND delivery.state IN ('queued', 'deferred')
+           AND NOT EXISTS (SELECT 1 FROM neo_notification_attempts attempt
+             WHERE attempt.delivery_id = delivery.id AND attempt.state IN ('started', 'unknown'))))`,
+    [participantId, reason, purpose ?? null],
+  );
+}
+
+export async function setNotificationPause(
+  db: AppDatabase, participantId: string,
+  scope: { purpose: NotificationPurpose } | { taskId: string }, until: string | null,
+) {
+  if (until !== null && !instant(until)) throw new Error("Invalid notification pause timestamp.");
+  await withNotificationParticipant(db, participantId, async (tx) => {
+    const purpose = "purpose" in scope;
+    if (purpose ? !isPurpose(scope.purpose) :
+      !await tx.queryOne("SELECT id FROM neo_tasks WHERE id = $1 AND participant_id = $2", [scope.taskId, participantId])) {
+      throw new Error("Notification pause scope not found.");
+    }
+    await tx.execute(
+      `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, paused_until) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET paused_until = EXCLUDED.paused_until`,
+      [participantId, purpose ? "purpose" : "task", purpose ? scope.purpose : scope.taskId, until],
+    );
+  });
+}
+
+export function getNotificationPermission(db: AppDatabase, participantId: string, scope: "purpose" | "task", key: string) {
+  return db.queryOne<{ granted: boolean; pausedUntil: Date | null }>(
+    `SELECT granted, paused_until AS "pausedUntil" FROM neo_notification_permissions
+     WHERE participant_id = $1 AND scope = $2 AND scope_key = $3`, [participantId, scope, key],
+  ).then((row) => row && ({ ...row, pausedUntil: row.pausedUntil?.toISOString() }));
+}
+
+type Command =
+  | { kind: "stop_all" | "pause_until_monday" | "resume" | "list" | "help" }
+  | { kind: "stop_purpose"; purpose: NotificationPurpose }
+  | { kind: "digest_time"; minute: number };
+
+export function parseNotificationCommand(body: unknown): Command | undefined {
+  if (typeof body !== "string" || body.length > 120) return;
+  const text = body.trim().toLowerCase().replace(/[ \t]+/g, " ");
+  if (text === "stop" || text === "stop all notifications") return { kind: "stop_all" };
+  if (text === "stop job updates") return { kind: "stop_purpose", purpose: "job_updates" };
+  if (text === "stop task updates") return { kind: "stop_purpose", purpose: "task_updates" };
+  if (text === "pause everything until monday") return { kind: "pause_until_monday" };
+  if (text === "resume") return { kind: "resume" };
+  if (text === "what notifications have i enabled" || text === "what notifications have i enabled?") return { kind: "list" };
+  if (text === "help") return { kind: "help" };
+  const match = /^send my summaries at (1[0-2]|[1-9])(?::([0-5]\d))? ?(am|pm)$/.exec(text);
+  if (match) return { kind: "digest_time", minute: (Number(match[1]) % 12 + (match[3] === "pm" ? 12 : 0)) * 60 + Number(match[2] ?? 0) };
+}
+
+export function notificationCommandReply(command: Command, enabled: readonly NotificationPurpose[] = []): string {
+  switch (command.kind) {
+    case "stop_all": return "Proactive notifications are off.";
+    case "stop_purpose": return command.purpose === "job_updates" ? "Job updates are off." : "Task updates are off.";
+    case "pause_until_monday": return "Notifications are paused until Monday.";
+    case "digest_time": return "Your summary time is saved.";
+    case "resume": return "Your temporary notification pause is cleared. Your opt-in choices are still in effect.";
+    case "list": return enabled.length ? `Enabled: ${enabled.map((purpose) => purpose.replace("_", " ")).join(", ")}.` : "You have no proactive notifications enabled.";
+    case "help": return "To turn off proactive notifications, reply STOP. To see your choices, ask what notifications you have enabled.";
+  }
+}
+
+export function notificationRouteBinding(route: ChannelRoute) {
+  return JSON.stringify([route.provider, route.environment, route.accountId, route.addressId, route.tenantId, route.domain]);
+}
+
+export async function recordVerifiedNotificationInbound(
+  tx: AppDatabase, route: ChannelRoute, event: WhatsAppInboundWebhookEvent, inboxEventId: string, now: string, canProvision: boolean,
+) {
+  const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, inboxEventId);
+  if (!context || !canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)) return;
+  const participantId = canProvision ? (await resolveCanonicalParticipant(tx, context))?.userId
+    : (await tx.queryOne<{ id: string }>(
+      "SELECT id FROM users WHERE phone_number = canonical_participant_phone_key($1)", [event.fromPhoneNumber],
+    ))?.id;
+  if (!participantId || !await notificationParticipant(tx, participantId)) return;
+  const at = instant(event.occurredAt);
+  if (at && at <= now) {
+    await tx.execute(
+      `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (participant_id, route_id, route_binding) DO UPDATE
+       SET last_inbound_at = GREATEST(neo_notification_windows.last_inbound_at, EXCLUDED.last_inbound_at)`,
+      [participantId, route.routeId, notificationRouteBinding(route), at],
+    );
+  }
+  const bodyCommand = ["text", "interactive", "template"].includes(event.messageType) ? parseNotificationCommand(event.body) : undefined;
+  const buttonCommand = "buttonText" in event ? parseNotificationCommand(event.buttonText) : undefined;
+  const command = buttonCommand?.kind === "stop_all" || buttonCommand?.kind === "stop_purpose" ? buttonCommand : bodyCommand;
+  // Other commands have a deterministic contract for presentation. At ingress, only apply
+  // whole-message opt-outs so HELP, support and task-local "resume" keep their normal turns.
+  if (command?.kind === "stop_all") await writePreferences(tx, participantId, { optedOut: true });
+  if (command?.kind === "stop_purpose") await writeConsent(tx, participantId, command.purpose, false);
+}
+
+export async function applyNotificationCommand(
+  db: AppDatabase, participantId: string, command: NonNullable<ReturnType<typeof parseNotificationCommand>>, now: string,
+) {
+  return await withNotificationParticipant(db, participantId, async (tx) => {
+    const prefs = await getNotificationPreferences(tx, participantId);
+    if (command.kind === "stop_all") await writePreferences(tx, participantId, { optedOut: true });
+    if (command.kind === "stop_purpose") await writeConsent(tx, participantId, command.purpose, false);
+    if (command.kind === "pause_until_monday") {
+      await writePreferences(tx, participantId, { pausedUntil: nextMonday(now, prefs.timezone ?? DEFAULT_NOTIFICATION_TIMEZONE) });
+    }
+    if (command.kind === "resume") await writePreferences(tx, participantId, { pausedUntil: null });
+    if (command.kind === "digest_time") await writePreferences(tx, participantId, { digestMinute: command.minute });
+    const grants = command.kind === "list" && !prefs.optedOut
+      ? await tx.query<{ purpose: NotificationPurpose }>(
+        `SELECT scope_key AS purpose FROM neo_notification_permissions
+         WHERE participant_id = $1 AND scope = 'purpose' AND granted AND (paused_until IS NULL OR paused_until <= $2)
+         ORDER BY scope_key`, [participantId, now],
+      ) : [];
+    return notificationCommandReply(command, grants.map(({ purpose }) => purpose));
+  });
+}
