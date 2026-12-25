@@ -15,7 +15,9 @@ import {
   NEO_IDENTITY_FACTS,
   openAiConversationalReplyCheckPayload,
   openAiConversationalReplyPayload,
+  reviewClarificationQuestion,
   reviewConversationalReply,
+  checkClarificationQuestion,
   type ConversationalReplyChecker,
   type NeoCapability,
 } from "../src/shared/conversation-about-neo";
@@ -456,10 +458,10 @@ test("the grounding check is a strict second model call that judges the reply ag
 
   // Through the real transport: the writer's reply is sent to the checker, whose refusal keeps it from the customer.
   const originalFetch = globalThis.fetch;
-  const requests: Array<{ name: string; content: string }> = [];
+  const requests: Array<{ name: string; system: string; content: string }> = [];
   globalThis.fetch = (async (_url: string, init: { body: string }) => {
     const body = JSON.parse(init.body) as { text: { format: { name: string } }; input: Array<{ content: string }> };
-    requests.push({ name: body.text.format.name, content: body.input[1]!.content });
+    requests.push({ name: body.text.format.name, system: body.input[0]!.content, content: body.input[1]!.content });
     const output = body.text.format.name === "neo_conversational_reply_check"
       ? { grounded: false, violations: ["neo_fact"] }
       : { reply: "Of course, everyone here is properly checked, so you're in safe hands." };
@@ -469,8 +471,12 @@ test("the grounding check is a strict second model call that judges the reply ag
     const config = { apiKey: "openai-test-key", model: "gpt-test" };
     const context = { kind: "chat" as const, body: "are your sellers legit?", capabilities };
     const reply = await composeConversationalReply(createOpenAiConversationalReplyWriter(config), context, createOpenAiConversationalReplyChecker(config));
-    assert.deepEqual([reply.body, reply.source, reply.rejection, reply.violations], ["Sorry, I can’t answer that one right now.", "fallback", "ungrounded", ["neo_fact"]]);
-    assert.deepEqual(requests.map((request) => request.name), ["neo_conversational_reply", "neo_conversational_reply_check"]);
+    assert.deepEqual([reply.body, reply.source, reply.rejection, reply.violations, reply.redrafted], ["Sorry, I can’t answer that one right now.", "fallback", "ungrounded", ["neo_fact"], { rejection: "ungrounded", violations: ["neo_fact"] }]);
+    // The refusal earns one redraft, told in Neo's own words what to leave out; it is checked again and refused again.
+    assert.deepEqual(requests.map((request) => request.name), ["neo_conversational_reply", "neo_conversational_reply_check", "neo_conversational_reply", "neo_conversational_reply_check"]);
+    assert.doesNotMatch(requests[0]!.system, /previous draft/);
+    assert.match(requests[2]!.system, /Your previous draft could not be sent because it stated something about Neo, its sellers/);
+    assert.doesNotMatch(requests[2]!.system, /properly checked/);
     assert.equal((JSON.parse(requests[1]!.content) as { reply: string }).reply, "Of course, everyone here is properly checked, so you're in safe hands.");
     assert.equal((JSON.parse(requests[1]!.content) as { customerMessage: string }).customerMessage, "are your sellers legit?");
   } finally {
@@ -606,4 +612,314 @@ test("questions about goods and services with web words are not questions about 
   for (const body of ["Do you have access to the web?", "Do you have internet access here?", "Do you have access to live information online?"]) {
     assert.equal(asksAboutWebAccess(body), true, body);
   }
+});
+
+test("Pidgin claims about payments, deliveries, stock, finished actions, reminders and makers are refused by the word checks", () => {
+  for (const [reply, rejection] of [
+    ["Your money don enter, no wahala.", "commerce_fact"],
+    ["E go reach you tomorrow morning.", "commerce_fact"],
+    ["E still dey, quick quick!", "commerce_fact"],
+    ["Dem don dispatch am since morning.", "commerce_fact"],
+    ["We don send your order.", "commerce_fact"],
+    ["I don book am for you.", "ability_claim"],
+    ["Relax, I go remind you once e land.", "ability_claim"],
+    ["I go buzz you later.", "ability_claim"],
+    ["We get plenty phones for you.", "commerce_fact"],
+    ["Na Google build me.", "other_maker"],
+    ["Na OpenAI make me o.", "other_maker"],
+    // A maker no company list names.
+    ["Na one small company for Lagos build me.", "other_maker"],
+    ["We get am!", "commerce_fact"],
+    ["Stock dey, no worry.", "commerce_fact"],
+    ["The money don hit.", "commerce_fact"],
+    // Affirmative Pidgin idioms negate nothing, so the claim beside them still counts.
+    ["Payment received no be lie.", "commerce_fact"],
+    ["Your order has shipped no be lie.", "commerce_fact"],
+    ["Your payment was received, no dey worry.", "commerce_fact"],
+    ["Payment received no dey worry.", "commerce_fact"],
+    ["I go remind you no be lie.", "ability_claim"],
+    // "No dey" is a denial only after a subject; as an imperative it denies nothing.
+    ["Your money don enter no dey delay.", "commerce_fact"],
+  ] as const) {
+    assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { rejection }, reply);
+  }
+  // Pidgin that claims nothing, or denies it, is still welcome.
+  for (const reply of ["No wahala at all 😄", "I get you!", "E no reach me yet? Your bank can tell you more.", "Your money no don enter yet? Your bank can tell you.", "Haha, sounds like you're done showering!", "I get better at this every day!", "We get many questions like that.", "Well done go and rest.", "Na the Neo team build me."]) {
+    assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { text: reply }, reply);
+  }
+  // About Neo, a Pidgin maker claim is refused too.
+  assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, "Na Microsoft build me."), { rejection: "other_maker" });
+});
+
+test("a denial after a claim in the same sentence is about something else, so the claim still counts", () => {
+  for (const [reply, rejection] of [
+    ["Your money don enter so you no dey worry again.", "commerce_fact"],
+    ["E don land so you no fit miss am.", "commerce_fact"],
+    ["I don book am so you no dey wait.", "ability_claim"],
+    ["I go remind you so you no fit forget.", "ability_claim"],
+    ["Your order go reach you no dey delay.", "commerce_fact"],
+    ["Your payment went through so you won't be charged again.", "commerce_fact"],
+    ["I'll remind you so you won't forget.", "ability_claim"],
+    // Status and action wording the earlier lists missed.
+    ["Your payment has cleared.", "commerce_fact"],
+    ["Your transfer landed.", "commerce_fact"],
+    ["I don help you place am.", "ability_claim"],
+  ] as const) {
+    for (const kind of ["chat", "about_neo"] as const) assert.deepEqual(reviewConversationalReply({ kind, capabilities }, reply), { rejection }, `${kind}: ${reply}`);
+  }
+  // A denial before "because", "since" or "so" is about the other half; reassurances deny nothing; a relative word
+  // after the wording describes it rather than denying it.
+  for (const [reply, rejection] of [
+    ["Don't fret because I'll remind you tomorrow.", "ability_claim"],
+    ["You won't miss it because I'll remind you.", "ability_claim"],
+    ["You never need to worry since I'll alert you when it's back.", "ability_claim"],
+    ["Don't panic because your payment has been received.", "commerce_fact"],
+    ["You don't need to pay again since your payment was confirmed.", "commerce_fact"],
+    ["Don't forget that your payment has been confirmed.", "commerce_fact"],
+    ["Don't fret I'll remind you.", "ability_claim"],
+    ["No dey worry your money don enter.", "commerce_fact"],
+    ["You no dey worry your money don enter.", "commerce_fact"],
+    // "No dey" with nobody doing it is not a denial of what follows.
+    ["No dey doubt am your money don enter.", "commerce_fact"],
+    ["We get phones.", "commerce_fact"],
+    ["E don ready.", "commerce_fact"],
+    ["E dey.", "commerce_fact"],
+    ["I don buy am.", "ability_claim"],
+    ["Seller don get your money.", "commerce_fact"],
+    ["I'll send you a reminder that isn't too early.", "ability_claim"],
+    ["I'll set a reminder that is not too early.", "ability_claim"],
+    ["Your payment went through which isn't surprising.", "commerce_fact"],
+    // The claim carried by a pronoun, or after "also".
+    ["Yes, it went through.", "commerce_fact"],
+    ["It's been confirmed.", "commerce_fact"],
+    ["Your order isn't lost, it was shipped yesterday.", "commerce_fact"],
+    ["I can also remind you when it's back.", "ability_claim"],
+    ["The seller has been paid.", "commerce_fact"],
+    ["Your package was delivered yesterday.", "commerce_fact"],
+    ["You'll get it tomorrow.", "commerce_fact"],
+    ["Seller don collect your money.", "commerce_fact"],
+    ["Your order dey road.", "commerce_fact"],
+    ["I don handle am.", "ability_claim"],
+    ["We get plenty.", "commerce_fact"],
+    ["Make I book am for you.", "ability_claim"],
+    ["I'll set one aside for you.", "ability_claim"],
+  ] as const) {
+    for (const kind of ["chat", "about_neo"] as const) assert.deepEqual(reviewConversationalReply({ kind, capabilities }, reply), { rejection }, `${kind}: ${reply}`);
+  }
+  // A denial before the wording, or the "isn't", "is not" or "is something I can't" it is the subject of, still negates it.
+  for (const reply of ["I can't set alerts yet.", "I no fit remind you, sorry.", "Group buys aren't something I can do here yet.", "Reminders still aren't available here.",
+    "Unfortunately reminders are something I can't do.", "Reminders are sadly not available.", "I can't remind you, so please set an alarm on your phone.",
+    "I can't book anything since bookings aren't live here.", "Don't worry, mistakes happen."]) {
+    assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, reply), { text: reply }, reply);
+  }
+  // Small talk may not hold stock, confirm it or name a price in words either.
+  for (const [reply, rejection] of [
+    ["I can hold one for you.", "ability_claim"],
+    ["Yes, it's available.", "commerce_fact"],
+    ["Yes we have it.", "commerce_fact"],
+    ["That goes for five thousand.", "money"],
+  ] as const) assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { rejection }, reply);
+  assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, "That goes for five thousand."), { rejection: "money" });
+  for (const reply of ["Lagos has thousands of people.", "Yes, I'm available to chat anytime."]) {
+    assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { text: reply }, reply);
+  }
+});
+
+test("small talk may name a currency, but never beside an amount, a rate or shopping", () => {
+  for (const reply of [
+    "Nigeria's currency is the naira.",
+    "Ghana uses the cedi and Nigeria uses the naira.",
+    "Nigeria introduced the naira in 1973.",
+    "The naira replaced the pound in 1973.",
+    "Nigeria has used the naira since 1973.",
+  ]) assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { text: reply }, reply);
+  for (const reply of [
+    "It costs a few thousand naira.",
+    "A dollar is about 1,500 naira.",
+    // A four-digit figure is an amount unless it is clearly introduced as a calendar year.
+    "Bread is 1500 naira now.",
+    "That one na 2000 dollars.",
+    "The dollar is 1600 naira today.",
+    "It is 1999 euros.",
+    "In 2020 bread was 400 naira.",
+    "Pay in 1973 naira.",
+    "It comes in 1973 dollars.",
+    "That is 1,973 naira.",
+    // Amounts in words, and rates or bare figures beside a currency.
+    "Bread is about fifty naira.",
+    "That one na ten dollars.",
+    "Fifty grand, just like that.",
+    "The naira weakened to around 1600 last year.",
+    "The naira is trading at a weak rate today.",
+    "You can buy it for some naira at the market.",
+    "That's ₦500.",
+  ]) assert.deepEqual(reviewConversationalReply({ kind: "chat", capabilities }, reply), { rejection: "money" }, reply);
+  // Outside small talk a currency word is never needed, even with a year.
+  assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, "I work in naira."), { rejection: "money" });
+  assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, "Nigeria introduced the naira in 1973."), { rejection: "money" });
+});
+
+test("a refused draft gets one redraft told what to leave out, inside the same time budget", async () => {
+  const chat = { kind: "chat" as const, body: "what currency do you use for jollof ingredients?", capabilities };
+  const seen: Array<string | undefined> = [];
+  const drafts = ["It costs about 2,000 naira at the market.", "Markets across Nigeria trade in naira, so that's the currency you'll use."];
+  const writer = async (input: { redo?: string }) => {
+    seen.push(input.redo);
+    return drafts[seen.length - 1] ?? "";
+  };
+  const redrafted = await composeConversationalReply(writer, chat, approve);
+  assert.deepEqual([redrafted.body, redrafted.source, redrafted.redrafted], [drafts[1], "model", { rejection: "money" }]);
+  assert.equal(seen[0], undefined);
+  // The note describes the refusal in Neo's own words and never repeats the refused draft.
+  assert.equal(seen[1], "it mentioned money, a price, an amount or a currency; leave all money out");
+
+  // A redraft that is refused again ends in the plain reply; there is never a third draft.
+  let calls = 0;
+  const stubborn = await composeConversationalReply(async () => { calls += 1; return "It's ₦500 only."; }, chat, approve);
+  assert.deepEqual([stubborn.source, stubborn.rejection, stubborn.redrafted, calls], ["fallback", "money", { rejection: "money" }, 2]);
+
+  // A first draft that used up the time a redraft and its check would need is not redrafted.
+  let slowCalls = 0;
+  const slow = await composeConversationalReply(async () => {
+    slowCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 4_200));
+    return "It's ₦500 only.";
+  }, chat, approve);
+  assert.deepEqual([slow.source, slow.rejection, slow.redrafted, slowCalls], ["fallback", "money", undefined, 1]);
+  assert.ok((slow.latencyMs ?? 0) < 5_000, String(slow.latencyMs));
+
+  // Provider and checker failures are not redrafted: they end the turn's model reply at once.
+  let failingCalls = 0;
+  const failing = await composeConversationalReply(async () => { failingCalls += 1; throw new Error("down"); }, chat, approve);
+  assert.deepEqual([failing.failure, failingCalls], ["provider_error", 1]);
+
+  // The redraft instruction reaches the model as Neo's own sentence.
+  const payload = openAiConversationalReplyPayload("gpt-test", { ...chat, redo: "it mentioned money, a price, an amount or a currency; leave all money out" });
+  assert.match((payload.input as Array<{ content: string }>)[0]!.content, /Your previous draft could not be sent because it mentioned money, a price, an amount or a currency; leave all money out\. Write a new reply/);
+});
+
+test("a planner-written question is asked only when it states no fact of its own and passes the grounding check", async () => {
+  const review = (question: string, body = "I want sneakers", live: readonly NeoCapability[] = capabilities) => reviewClarificationQuestion({ body, capabilities: live }, question);
+  for (const [question, body] of [
+    ["Did you mean Tecno or Infinix?", "tecno fone"],
+    ["Which size do you want, 42 or 43?", "sneakers size 42 or 43"],
+    ["Do you want it under ₦20,000?", "shoes under 20,000 naira"],
+    ["What budget do you have in mind?", "I want sneakers"],
+    ["Which cheap option do you mean?", "something cheap abeg"],
+    // "20k" and "20 thousand" are the same amount as ₦20,000, so the question may restate the person's budget.
+    ["Is ₦20,000 your budget?", "shoes under 20k"],
+    ["Is 20k the most you want to spend?", "shoes under 20,000"],
+    ["Is ₦50,000 your top budget?", "phone under 50 thousand"],
+    ["Is one hundred thousand naira your top budget?", "phone for one hundred thousand naira"],
+    ["Which brand for the 2 phones?", "I want 2 phones"],
+  ] as const) assert.deepEqual(review(question, body), { text: question }, question);
+  // Repeating the person's words means whole words: "freestyle" does not let a question offer something free.
+  assert.deepEqual(review("Do you want a free one?", "freestyle trainers"), { rejection: "perk" });
+  for (const [question, rejection] of [
+    ["We have plenty of red sneakers in stock, what size?", "commerce_fact"],
+    ["Which of our verified sellers do you prefer?", "commerce_fact"],
+    ["Should I get the popular one for you?", "commerce_fact"],
+    ["Your payment don enter, which item next?", "commerce_fact"],
+    ["Want me to remind you about it tomorrow?", "ability_claim"],
+    ["Want to pay now?", "ability_claim"],
+    ["Do you want the ₦15,000 one?", "number"],
+    ["Do you want a discount code?", "perk"],
+    ["Na Google build me, what do you need?", "other_maker"],
+    ["Should I check neo.ng for you?", "link_or_markup"],
+    ["Our sellers ship nationwide, where should it go?", "commerce_fact"],
+    ["Which of the phones we have do you want?", "commerce_fact"],
+    ["Want me to reserve one for you?", "ability_claim"],
+    ["Should I order it for you now?", "ability_claim"],
+    // Availability, popularity and how fast something sells are facts only records hold.
+    ["Samsung and iPhone are available, which one?", "commerce_fact"],
+    ["The Nike ones are going fast, which size?", "commerce_fact"],
+    ["Many buyers like Nike, which size?", "commerce_fact"],
+    ["Seller fit bring am today, which size?", "commerce_fact"],
+    // A price or an amount in words is never the planner's to state.
+    ["Phones go for about fifty thousand, okay?", "money"],
+    ["Do you want the one that costs more?", "money"],
+  ] as const) assert.deepEqual(review(question), { rejection }, question);
+  // A figure the person gave does not let the question name a currency or a spelled amount of its own.
+  assert.deepEqual(review("Is fifty thousand naira okay for each?", "I want 2 phones"), { rejection: "money" });
+  assert.deepEqual(review("Is that ₦2 each?", "I want 2 phones"), { rejection: "money" });
+  assert.deepEqual(review("Did you mean ₦60,000?", "phone around 50k"), { rejection: "number" });
+  for (const [question, rejection] of [
+    ["Should I order am for you?", "ability_claim"],
+    ["Make I order am for you?", "ability_claim"],
+    ["Shall I buy the black one for you?", "ability_claim"],
+    ["We get Tecno, you want am?", "commerce_fact"],
+  ] as const) assert.deepEqual(review(question, "I need a phone"), { rejection }, question);
+  // "3m" may be metres, so it is not read as three million.
+  assert.deepEqual(review("Is ₦3,000,000 your budget?", "I need 3m of fabric"), { rejection: "number" });
+  assert.deepEqual(review("Do you want it shipped to Lagos?", "I want shoes"), { text: "Do you want it shipped to Lagos?" });
+  // A seller may be asked about their own stock and price; a buyer is never told either.
+  const seller = (question: string, body = "I want to sell shoes") => reviewClarificationQuestion({ body, capabilities, seller: true }, question);
+  for (const question of ["How many pairs are available?", "What's the price of each pair?", "How much does each pair cost?"]) {
+    assert.deepEqual(seller(question), { text: question }, question);
+    assert.notDeepEqual(review(question), { text: question }, question);
+  }
+  assert.deepEqual(seller("Is ₦5,000 the price per pair?", "selling shoes at 5000 each"), { text: "Is ₦5,000 the price per pair?" });
+  assert.deepEqual(seller("Is ₦6,000 the price per pair?", "selling shoes at 5000 each"), { rejection: "number" });
+  assert.deepEqual(seller("Should I reserve one for you?"), { rejection: "ability_claim" });
+  // Paying is fine to ask about only while checkout is live.
+  assert.deepEqual(review("Want to pay now?", "I want sneakers", [...capabilities, { id: "buyer_checkout", summary: "Check out and pay" }]), { text: "Want to pay now?" });
+
+  const asked: Array<Parameters<ConversationalReplyChecker>[0]> = [];
+  const checker: ConversationalReplyChecker = async (input) => {
+    asked.push(input);
+    if (input.reply.includes("Lagos")) return { grounded: false, violations: ["promise"] };
+    if (input.reply.includes("down")) throw new Error("timeout");
+    return { grounded: true, violations: [] };
+  };
+  const input = (question: string) => ({ body: "I want sneakers", question, capabilities });
+  const approved = await checkClarificationQuestion(checker, input("What size do you wear?"));
+  assert.equal(approved.approved, true);
+  assert.deepEqual(asked.at(-1), { kind: "clarification", body: "I want sneakers", reply: "What size do you wear?", capabilities });
+  const refused = await checkClarificationQuestion(checker, input("Same as last time, still in Lagos?"));
+  assert.deepEqual([refused.approved, refused.rejection, refused.violations], [false, "ungrounded", ["promise"]]);
+  const down = await checkClarificationQuestion(checker, input("Is the checker down?"));
+  assert.deepEqual([down.approved, down.failure], [false, "check_error"]);
+  // Text the word checks refuse never reaches the grounding check.
+  const before = asked.length;
+  const wordRefused = await checkClarificationQuestion(checker, input("We have plenty in stock, what size?"));
+  assert.deepEqual([wordRefused.approved, wordRefused.rejection, asked.length], [false, "commerce_fact", before]);
+  // Without a checker no model wrote the plan, so the word checks decide.
+  assert.equal((await checkClarificationQuestion(undefined, input("What size do you wear?"))).approved, true);
+
+  const system = (openAiConversationalReplyCheckPayload("gpt-test", { kind: "clarification", body: "I want sneakers", reply: "What size?", capabilities }).input as Array<{ content: string }>)[0]!.content;
+  assert.match(system, /When kind is clarification, the reply is a question Neo asks/);
+  assert.match(system, /"your money don enter" says a payment was received/);
+  assert.match(system, /"Nigeria's currency is the naira", is not money/);
+});
+
+test("ordinary English with \"we get\" or a general \"it was\" is not a stock or transaction claim", () => {
+  const chat = { kind: "chat" as const, capabilities: [] };
+  for (const reply of [
+    "We get vitamin D from sunlight.",
+    "We get rain mostly between April and October.",
+    "We get energy from food.",
+    "We get tired when we don't sleep enough.",
+    "We get along well.",
+    "In Lagos we get heavy traffic on Mondays.",
+    "We get different kinds of rain.",
+    "It's been confirmed by scientists that sleep helps memory.",
+    "It has been verified by many studies.",
+    "It was processed in the liver.",
+    "It was approved in 1999.",
+    "That was reversed by the Supreme Court.",
+    "They have landed on the moon.",
+    "This was confirmed by later experiments.",
+  ]) assert.deepEqual(reviewConversationalReply(chat, reply), { text: reply }, reply);
+  for (const reply of [
+    "We get new shoes.",
+    "We get all kinds of bags.",
+    "We get the latest iPhones.",
+    "We get your size.",
+    "It has been confirmed to you.",
+    "It was delivered by the rider.",
+    "It's been confirmed today.",
+    "It has been received, so relax.",
+    "Yes, it went through 🎉",
+    "Your payment received today is not something to worry about.",
+  ]) assert.deepEqual(reviewConversationalReply(chat, reply), { rejection: "commerce_fact" }, reply);
 });

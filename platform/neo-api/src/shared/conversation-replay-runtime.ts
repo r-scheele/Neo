@@ -2705,11 +2705,14 @@ function reexecuteBuyerDiscoveryTurn(
     searchQuery,
     executions: frozen.results,
   });
+  // The grounding verdict on a planner-written question is a frozen model outcome, like the planner's own output.
+  const clarificationCheck = record(production.tools.trace, "tool trace").clarificationCheck;
   const toolTrace = {
     ...validation,
     plan: frozen.plan,
     results: frozen.results,
     recommendationCount: search?.matches.length ?? 0,
+    ...(clarificationCheck === undefined ? {} : { clarificationCheck: structuredClone(clarificationCheck) }),
   };
 
   return {
@@ -3141,8 +3144,18 @@ function composeCandidateResponse(input: {
   executions: ConversationToolExecution[];
 }): { state: string; response: GroundedBuyerDiscoveryResponse } {
   if (conversationPlanNeedsClarification(input.plan)) {
-    const question = input.plan.clarificationQuestion.trim() || "What would you like to buy? Choose a category or type a product.";
     const productionComposition = record(input.production.response.composition, "grounded response composition");
+    const plannedQuestion = input.plan.clarificationQuestion.trim().replace(/\s+/g, " ");
+    // Replay cannot call the grounding check, so a candidate's question is asked only when it is the question
+    // production asked, or the exact question production's frozen check approved. Any other question has no verdict
+    // here and fails closed to Neo's own fallback, as an unavailable check does live: the recorded one, or for turns
+    // with no recorded check (Neo's own question, or recordings made before the check) the default question.
+    const frozenCheck = record(input.production.tools.trace, "tool trace").clarificationCheck as { approved?: unknown; question?: unknown; fallback?: unknown } | undefined;
+    const approvedOffline = plannedQuestion === productionComposition.body
+      || (frozenCheck?.approved === true && typeof frozenCheck.question === "string" && plannedQuestion === frozenCheck.question.trim().replace(/\s+/g, " "));
+    const question = plannedQuestion && approvedOffline
+      ? plannedQuestion
+      : typeof frozenCheck?.fallback === "string" ? frozenCheck.fallback : "What would you like to buy? Choose a category or type a product.";
     return {
       state: "buyer_discovery_search",
       response: composeGroundedBuyerDiscoveryResponse({
@@ -3183,6 +3196,8 @@ function composeCandidateResponse(input: {
       semanticDelta: input.acceptedSemanticDelta,
       policyNotice: input.policyNotice,
       nativeCatalogue: productionComposition.surface === "product_list",
+      // Whether anything was listed to browse is read live, not frozen; the recorded surface carries it.
+      browseAvailable: productionComposition.surface !== "text",
       deliveryQuoteBlocked: input.executions.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
     }),
   };
