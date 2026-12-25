@@ -267,8 +267,8 @@ git diff --check
 Keep local checks short:
 
 - While iterating, run only the test files that cover the change. Run the full suite once per finished candidate.
-- Pass independent files to one `node --test --test-concurrency=2` command instead of starting one command per file.
-  Keep the files listed in `fixedResources` in `scripts/test-postgres-sharded.ts` serial, because they share ports.
+- Pass independent files to one `node --test --test-concurrency=2 --import tsx` command instead of starting one command per file.
+  Keep the files listed in `fixedResources` in `scripts/test-postgres-sharded.ts` serial, because they share ports and database names.
 - Start a long command with your tool's background option and act on its completion notice. Do not guess with
   `sleep 300`. If you have to poll, check for the exit status every few seconds and set a time limit.
 - Run one full suite at a time on a shared host. Two at once compete for CPU and disk, and both finish later.
