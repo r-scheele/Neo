@@ -212,16 +212,17 @@ test("with demand off, a tap must not record consent but a decline is honoured",
       tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary",
       sourceEventId: `${phone}-demand-off-accept`, traceId: `trace-demand-off`,
       event: { eventId: `${phone}-demand-off-accept`, providerMessageId: `${phone}-demand-off-accept`, fromPhoneNumber: phone, messageType: "interactive", body: accept.id, rawPayload: {} },
-      provider: mockWhatsAppProvider, now: "2026-08-11T11:00:00.000Z", features: { supply: true, demand: false, matching: true },
+      provider: mockWhatsAppProvider, now: "2026-08-11T10:06:00.000Z", features: { supply: true, demand: false, matching: true },
     });
     assert.notEqual(accepted.outcome, "homes_search_review_ready", "with demand off, an accept tap must not record consent");
+    assert.match(accepted.message.body ?? "", /not available right now/i, "demand off says unavailable, not 'not recognised'");
     assert.equal((await draftState(db, phone))?.notification_consent, false);
 
     const declined = await processHomesConversation(db, {
       tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary",
       sourceEventId: `${phone}-demand-off-decline`, traceId: `trace-demand-off-decline`,
       event: { eventId: `${phone}-demand-off-decline`, providerMessageId: `${phone}-demand-off-decline`, fromPhoneNumber: phone, messageType: "interactive", body: decline.id, rawPayload: {} },
-      provider: mockWhatsAppProvider, now: "2026-08-11T11:01:00.000Z", features: { supply: true, demand: false, matching: true },
+      provider: mockWhatsAppProvider, now: "2026-08-11T10:07:00.000Z", features: { supply: true, demand: false, matching: true },
     });
     assert.equal(declined.outcome, "homes_search_saved_private", "with demand off, a decline is still honoured");
   } finally { await db.close(); }

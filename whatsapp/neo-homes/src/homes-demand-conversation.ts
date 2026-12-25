@@ -566,7 +566,11 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
   });
   if (resolution.status === "resolved") {
     // With demand off, a non-decline tap must not record consent (or any other demand write).
-    if (input.features?.demand === false) return rejectedOfferReply("unknown_id");
+    if (input.features?.demand === false) {
+      return response("homes_search_offer_rejected",
+        homesReply("That option is not available right now. Nothing was changed.", [{ id: "resume", title: "Continue search" }]),
+        0, draft.id);
+    }
     return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: resolvedBody(resolution.choice) } });
   }
   if (resolution.status === "paginate") return undefined;
