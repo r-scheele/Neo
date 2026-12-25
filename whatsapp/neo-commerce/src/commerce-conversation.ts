@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
-import { catalogueOverview, catalogueSummaryForStore, getProductVariant, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
+import { catalogueOverview, catalogueSummaryForStore, getProductVariant, lockVariantStock, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
 import { createExternalCheckoutRoute, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
@@ -30,7 +30,7 @@ import { BuyerCheckoutFlowError, completeBuyerCheckoutFlowSession, createBuyerCh
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../../../platform/neo-api/src/shared/whatsapp-flow-token";
 import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "../../../platform/neo-api/src/commerce/seller-conversation-actions";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/neo-api/src/commerce/seller-auth";
-import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
+import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, cartLockKey, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
 import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
@@ -6644,8 +6644,8 @@ async function advancePendingOrderConfirmation(
 
     const payload = action.payload;
     const payloadItems = pendingOrderItems(payload);
+    const currentCart = payload.cartId ? await getBuyerCart(db, payload.cartId, input.user.id) : undefined;
     if (payload.cartId) {
-      const currentCart = await getBuyerCart(db, payload.cartId, input.user.id);
       const currentCartItems = currentCart?.items
         .map((item) => ({ productVariantId: item.productVariantId, quantity: item.quantity }))
         .sort((left, right) => left.productVariantId.localeCompare(right.productVariantId));
@@ -6660,16 +6660,17 @@ async function advancePendingOrderConfirmation(
         return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because the cart changed. Nothing was created; send the current catalogue cart again.");
       }
     }
+    const itemUnavailable = async (productTitle: string) => {
+      await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
+      return pendingActionRecoveryReply(db, input, existing, `This checkout changed because ${productTitle} or its requested quantity is no longer available. Nothing was created; please search again.`);
+    };
     const currentItems = [];
     for (const item of payloadItems) {
       const current = await publishedCatalogueVariant(db, item.productVariantId);
-      if (!current || current.availableForSale < item.quantity) {
-        await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
-        return pendingActionRecoveryReply(db, input, existing, `This checkout changed because ${item.productTitle} or its requested quantity is no longer available. Nothing was created; please search again.`);
-      }
+      if (!current || current.availableForSale < item.quantity) return itemUnavailable(item.productTitle);
       currentItems.push({ payload: item, current });
     }
-    const current = currentItems[0]?.current;
+    let current = currentItems[0]?.current;
     if (!current) {
       await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
       return pendingActionRecoveryReply(db, input, existing, "This checkout changed because the product or requested quantity is no longer available. Nothing was created; please search again.");
@@ -6692,6 +6693,18 @@ async function advancePendingOrderConfirmation(
       currency: current.product.currency,
       now: input.now,
     });
+    // Price and stock stay locked from here and nothing is written yet. The items are read again behind the lock, so a buyer who
+    // lost the last item or whose price just changed gets a reply, not a failed message. In a transaction the cart lock is held
+    // until the commit too; it comes first, as in createOrderFromCart.
+    const lockStock = () => lockVariantStock(db, payloadItems.map((item) => item.productVariantId), false);
+    await (currentCart ? db.withAdvisoryLock(cartLockKey(currentCart), lockStock) : lockStock());
+    for (const item of currentItems) {
+      const latest = await publishedCatalogueVariant(db, item.payload.productVariantId);
+      if (!latest || latest.availableForSale < item.payload.quantity) return itemUnavailable(item.payload.productTitle);
+      item.current = latest;
+    }
+    current = currentItems[0]!.current;
+
     const commercialStateChanged = currentItems.some((item) =>
       item.current.product.id !== item.payload.productId
       || item.current.storeId !== payload.storeId

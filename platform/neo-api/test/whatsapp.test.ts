@@ -6,10 +6,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
-import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
+import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, reserveInventory, updateProductVariantForStore, type CatalogueSearchResult } from "../src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { createCreatorProfile } from "../src/commerce/creators";
-import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { ProviderResponseError, type DeliveryMode } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createGroupDeal } from "../src/commerce/group-deals";
@@ -19,7 +19,7 @@ import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type C
 import { createMockWhatsAppSignature, createMetaWhatsAppProvider, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, normalizeConversationPlan, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
-import { createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/commerce/orders";
+import { cartLockKey, createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/commerce/orders";
 import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProvider } from "../src/shared/payments";
 import { privacyDeletionRequestForPhone } from "../src/shared/privacy";
 import { reviewForOrder } from "../src/commerce/reviews";
@@ -4265,6 +4265,71 @@ test("price or stock changes invalidate confirmation and generate a new summary"
     const composition = JSON.parse((await db.queryOne<{ response_composition_json: string }>("SELECT response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [refreshed.message.id]))?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse;
     assert.equal(composition.purpose, "checkout_reconfirmation");
     assert.equal(composition.nextStep, "confirm_or_cancel");
+  });
+});
+
+/** The buyer confirms while `hold` is uncommitted in another session, which commits only once the buyer's turn waits for it. */
+async function confirmWhile(db: AppDatabase, fixture: Awaited<ReturnType<typeof stageNativeCheckout>>, hold: (session: AppDatabase) => Promise<unknown>, whileWaiting?: (session: AppDatabase) => Promise<unknown>) {
+  const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    let pending!: ReturnType<typeof fixture.ingest>;
+    let waited = false;
+    await other.transaction(async (session) => {
+      await hold(session);
+      let ended = false;
+      pending = fixture.ingest({ eventId: "confirm-while", providerMessageId: "confirm-while", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+      pending.catch(() => undefined).finally(() => { ended = true; });
+      while (!ended && !waited) {
+        waited = Boolean(await session.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1"));
+        if (!waited) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      await whileWaiting?.(session);
+    });
+    const reply = await pending;
+    assert.ok(waited, "the buyer's turn must have waited for the other session");
+    return reply;
+  } finally {
+    await other.close();
+  }
+}
+
+for (const [name, taken, priceChanged] of [["", 5, false], [", also when the price changed", 5, true], [", also when one of the two wanted is left", 4, false]] as const) test(`a buyer who loses the last item to another buyer is told, and nothing is created${name}`, async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    assert.ok(fixture.action);
+    if (priceChanged) await db.execute("UPDATE product_variants SET price = 5000000 WHERE id = $1", [fixture.variant.id]);
+    const reply = await confirmWhile(db, fixture, (session) => reserveInventory(session, fixture.variant.id, taken));
+    assert.equal(reply.order, undefined);
+    assert.match(reply.outboundMessage?.body ?? "", /Safety Loafer or its requested quantity is no longer available\. Nothing was created/);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [fixture.action.id]))?.status, "invalidated");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  });
+});
+
+test("a buyer who confirms while the seller saves a new price is asked to review it", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    const reply = await confirmWhile(db, fixture, (session) => updateProductVariantForStore(session, fixture.store.id, fixture.variant.id, { sku: fixture.variant.sku, name: fixture.variant.name, price: 5_000_000 }));
+    assert.equal(reply.session.state, "buyer_order_reconfirmation_required");
+    assert.equal(reply.order, undefined);
+    assert.match(reply.outboundMessage?.body ?? "", /NGN 102,500\.00/);
+    const actions = await db.query<{ status: string }>("SELECT status FROM pending_actions ORDER BY created_at, id");
+    assert.deepEqual(actions.map((action) => action.status), ["invalidated", "awaiting_confirmation"]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
+  });
+});
+
+test("a chat checkout takes the cart lock before the stock lock", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db);
+    const cart = (await db.queryOne<{ buyer_id: string }>("SELECT buyer_id FROM carts WHERE status = 'active'"))!;
+    let stockFree = false;
+    const reply = await confirmWhile(db, fixture,
+      (session) => session.withAdvisoryLock(cartLockKey({ buyerId: cart.buyer_id, merchantId: fixture.merchant.id, sourceChannel: "whatsapp" }), async () => undefined),
+      async (session) => { stockFree = (await session.query("SELECT id FROM product_variants WHERE id = $1 FOR UPDATE SKIP LOCKED", [fixture.variant.id])).length === 1; });
+    assert.ok(stockFree, "the stock must still be free while the checkout waits for the cart");
+    assert.equal(reply.order?.status, "awaiting_payment");
   });
 });
 

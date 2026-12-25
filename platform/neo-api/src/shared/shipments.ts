@@ -13,7 +13,7 @@ import {
   isLogisticsProviderName,
   isShipmentStatus,
 } from "./domain";
-import { getOrder, type OrderRecord } from "../commerce/orders";
+import { getOrder, lockOrder, type OrderRecord } from "../commerce/orders";
 import { apiUrl, type RuntimeEnv } from "./env";
 import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
@@ -716,7 +716,7 @@ export async function processTrackingWebhookEvent(
       });
     }
 
-    const beforeOrder = await getOrder(transaction, afterShipment.orderId);
+    const beforeOrder = await lockOrder(transaction, afterShipment.orderId);
     const afterOrder = await syncOrderWithShipmentStatus(transaction, beforeOrder, afterShipment, event.status, actor);
     const trackingEvent = await getTrackingEvent(transaction, trackingEventId);
 

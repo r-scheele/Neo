@@ -705,10 +705,12 @@ export async function setVariantStockForStore(
   await assertVariantBelongsToStore(db, storeId, variantId);
   assertStockQuantity(input.quantityAvailable, "Available stock");
 
-  const current = await getProductVariant(db, variantId);
-  const quantityDelta = input.quantityAvailable - current.quantityAvailable;
+  return await db.transaction(async (transaction) => {
+    const current = await lockVariant(transaction, variantId);
+    const quantityDelta = input.quantityAvailable - current.quantityAvailable;
 
-  return quantityDelta === 0 ? current : await adjustInventory(db, variantId, { quantityDelta, reason: input.reason, actorId: input.actorId });
+    return quantityDelta === 0 ? current : await adjustInventory(transaction, variantId, { quantityDelta, reason: input.reason, actorId: input.actorId });
+  });
 }
 
 export async function publishProductForStore(db: AppDatabase, storeId: string, productId: string): Promise<ProductRecord> {
@@ -722,18 +724,21 @@ export async function hideProductForStore(db: AppDatabase, storeId: string, prod
 }
 
 export async function publishProduct(db: AppDatabase, productId: string): Promise<ProductRecord> {
-  const sellableCount = await db.queryOne<{ count: number }>(
-      `SELECT COUNT(*) AS count
-       FROM product_variants
-       WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
-      [productId],
-    );
+  return await db.transaction(async (transaction) => {
+    await transaction.queryOne("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE", [productId]);
+    const sellableCount = await transaction.queryOne<{ count: number }>(
+        `SELECT COUNT(*) AS count
+         FROM product_variants
+         WHERE product_id = $1 AND status = 'active' AND quantity_available > reserved_quantity`,
+        [productId],
+      );
 
-  if (!sellableCount || sellableCount.count === 0) {
-    throw new Error("Product needs at least one active in-stock variant before publishing.");
-  }
+    if (!sellableCount || sellableCount.count === 0) {
+      throw new Error("Product needs at least one active in-stock variant before publishing.");
+    }
 
-  return await updateProductStatus(db, productId, "published");
+    return await updateProductStatus(transaction, productId, "published");
+  });
 }
 
 export async function hideProduct(db: AppDatabase, productId: string): Promise<ProductRecord> {
@@ -747,6 +752,25 @@ export async function updateProductStatus(db: AppDatabase, productId: string, st
   return await getProduct(db, productId);
 }
 
+/**
+ * Locks these variants, and by default their products, until the transaction ends, and returns the current variants.
+ * Rows are locked in one fixed order (product, then its variants), which keeps deadlocks between orders that share items rare,
+ * not impossible. Postgres then rolls one of the writers back completely.
+ */
+export async function lockVariantStock(db: AppDatabase, variantIds: string[], withProducts = true): Promise<ProductVariantRecord[]> {
+  const rows = await db.query<VariantRow>(
+    `SELECT variant.* FROM product_variants variant JOIN products product ON product.id = variant.product_id
+     WHERE variant.id = ANY($1::text[]) ORDER BY product.id, variant.id
+     FOR NO KEY UPDATE OF ${withProducts ? "product, variant" : "variant"}`,
+    [variantIds],
+  );
+  return rows.map(mapVariant);
+}
+
+async function lockVariant(db: AppDatabase, variantId: string): Promise<ProductVariantRecord> {
+  return (await lockVariantStock(db, [variantId]))[0] ?? await getProductVariant(db, variantId);
+}
+
 export async function adjustInventory(
   db: AppDatabase,
   variantId: string,
@@ -758,17 +782,19 @@ export async function adjustInventory(
 ): Promise<ProductVariantRecord> {
   assertInteger(input.quantityDelta, "Inventory adjustment");
 
-  const before = await getProductVariant(db, variantId);
-  const nextQuantityAvailable = before.quantityAvailable + input.quantityDelta;
+  return await db.transaction(async (transaction) => {
+    const before = await lockVariant(transaction, variantId);
+    const nextQuantityAvailable = before.quantityAvailable + input.quantityDelta;
 
-  if (nextQuantityAvailable < before.reservedQuantity) {
-    throw new Error("Inventory adjustment cannot reduce available stock below reserved quantity.");
-  }
+    if (nextQuantityAvailable < before.reservedQuantity) {
+      throw new Error("Inventory adjustment cannot reduce available stock below reserved quantity.");
+    }
 
-  await updateVariantStock(db, variantId, nextQuantityAvailable, before.reservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
-  await appendInventoryLedger(db, variantId, "manual_adjustment", input.quantityDelta, input.reason, input.actorId);
-  await syncProductStockStatus(db, before.productId);
-  return await getProductVariant(db, variantId);
+    await updateVariantStock(transaction, variantId, nextQuantityAvailable, before.reservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+    await appendInventoryLedger(transaction, variantId, "manual_adjustment", input.quantityDelta, input.reason, input.actorId);
+    await syncProductStockStatus(transaction, before.productId);
+    return await getProductVariant(transaction, variantId);
+  });
 }
 
 export async function reserveInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
@@ -791,39 +817,43 @@ export async function reserveInventory(db: AppDatabase, variantId: string, quant
 export async function releaseReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
   assertPositiveQuantity(quantity, "Release quantity");
 
-  const before = await getProductVariant(db, variantId);
+  return await db.transaction(async (transaction) => {
+    const before = await lockVariant(transaction, variantId);
 
-  if (before.reservedQuantity < quantity) {
-    throw new Error("Cannot release more stock than is reserved.");
-  }
+    if (before.reservedQuantity < quantity) {
+      throw new Error("Cannot release more stock than is reserved.");
+    }
 
-  const nextStatus = before.quantityAvailable > 0 ? "active" : "out_of_stock";
-  await updateVariantStock(db, variantId, before.quantityAvailable, before.reservedQuantity - quantity, nextStatus);
-  await appendInventoryLedger(db, variantId, "order_cancelled", -quantity, "Reserved stock released", actorId);
-  await syncProductStockStatus(db, before.productId);
-  return await getProductVariant(db, variantId);
+    const nextStatus = before.quantityAvailable > 0 ? "active" : "out_of_stock";
+    await updateVariantStock(transaction, variantId, before.quantityAvailable, before.reservedQuantity - quantity, nextStatus);
+    await appendInventoryLedger(transaction, variantId, "order_cancelled", -quantity, "Reserved stock released", actorId);
+    await syncProductStockStatus(transaction, before.productId);
+    return await getProductVariant(transaction, variantId);
+  });
 }
 
 export async function dispatchReservedInventory(db: AppDatabase, variantId: string, quantity: number, actorId?: string): Promise<ProductVariantRecord> {
   assertPositiveQuantity(quantity, "Dispatch quantity");
 
-  const before = await getProductVariant(db, variantId);
+  return await db.transaction(async (transaction) => {
+    const before = await lockVariant(transaction, variantId);
 
-  if (before.reservedQuantity < quantity) {
-    throw new Error("Cannot dispatch more stock than is reserved.");
-  }
+    if (before.reservedQuantity < quantity) {
+      throw new Error("Cannot dispatch more stock than is reserved.");
+    }
 
-  const nextQuantityAvailable = before.quantityAvailable - quantity;
-  const nextReservedQuantity = before.reservedQuantity - quantity;
+    const nextQuantityAvailable = before.quantityAvailable - quantity;
+    const nextReservedQuantity = before.reservedQuantity - quantity;
 
-  if (nextQuantityAvailable < nextReservedQuantity) {
-    throw new Error("Dispatch would make stock negative.");
-  }
+    if (nextQuantityAvailable < nextReservedQuantity) {
+      throw new Error("Dispatch would make stock negative.");
+    }
 
-  await updateVariantStock(db, variantId, nextQuantityAvailable, nextReservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
-  await appendInventoryLedger(db, variantId, "dispatched", -quantity, "Reserved stock dispatched", actorId);
-  await syncProductStockStatus(db, before.productId);
-  return await getProductVariant(db, variantId);
+    await updateVariantStock(transaction, variantId, nextQuantityAvailable, nextReservedQuantity, nextQuantityAvailable === 0 ? "out_of_stock" : "active");
+    await appendInventoryLedger(transaction, variantId, "dispatched", -quantity, "Reserved stock dispatched", actorId);
+    await syncProductStockStatus(transaction, before.productId);
+    return await getProductVariant(transaction, variantId);
+  });
 }
 
 export async function inventoryLedgerForVariant(db: AppDatabase, variantId: string) {
@@ -877,6 +907,7 @@ async function productForVariant(db: AppDatabase, variantId: string): Promise<Pr
   return mapProduct(row);
 }
 
+/** The caller holds the product lock, so the count and the status it writes belong together. */
 async function syncProductStockStatus(db: AppDatabase, productId: string): Promise<void> {
   const product = await getProduct(db, productId);
 
