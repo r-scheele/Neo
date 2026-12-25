@@ -1432,6 +1432,8 @@ test("a model greeting is reused only for the activity state it was written for"
 
 test("buyer entry buttons route deterministically without planner help", async () => {
   await withWhatsAppDb(async (db) => {
+    // A category menu is offered only while something is listed.
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     const planner: ConversationPlanner = {
       name: "entry-buttons-must-bypass-planner",
       plan() {
@@ -2112,6 +2114,8 @@ test("routine human support stays open in parallel while shopping and tracking r
       ["opened", "message_received"],
     );
 
+    // A category menu is offered only while something is listed.
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     const shopBody = mockInboundBody({
       eventId: "wa-event-support-shop",
       providerMessageId: "wa-message-support-shop",
@@ -2126,7 +2130,7 @@ test("routine human support stays open in parallel while shopping and tracking r
     assert.equal(plannerCalls, 0);
     assert.equal(shop.session.automationStatus, "active");
     assert.equal((shop.outboundMessage?.rawPayload as { interactive?: { type?: string } } | undefined)?.interactive?.type, "list");
-    assert.match(shop.outboundMessage?.body ?? "", /Choose a category/i);
+    assert.match(shop.outboundMessage?.body ?? "", /Pick a category/i);
     assert.equal((await openSupportCaseForSession(db, first.session.id))?.id, openCase!.id);
     assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
 
@@ -2169,6 +2173,8 @@ test("routine human support stays open in parallel while shopping and tracking r
 
 test("mandatory conversation support holds remain admin-released and suppress commerce controls", async () => {
   await withWhatsAppDb(async (db) => {
+    // A category menu is offered only while something is listed.
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     const seeded = await ingestMockWhatsApp(db, "support-hold-seed", "Track my order", "+2348011111177", {
       intent: "order_tracking",
       roleContext: "buyer",
@@ -4594,7 +4600,8 @@ test("Nigerian price shorthand survives planning and constrains native catalogue
     assert.equal(unavailable.outboundMessage?.messageType, "interactive");
     const unavailableInteractive = (unavailable.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(unavailableInteractive?.type, "list");
-    assert.deepEqual(unavailableInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    // The menu offers only categories with something for sale: here, the shop's home products.
+    assert.deepEqual(unavailableInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["category:Home", "Deals"]);
   });
 });
 
@@ -4669,9 +4676,10 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     const airFryerInteractive = (airFryer.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(airFryer.session.state, "buyer_discovery_no_results");
     assert.match(await searchQueryFor(airFryer.message.id) ?? "", /air fryer under ₦30,000/i);
-    assert.equal(airFryer.outboundMessage?.messageType, "interactive");
-    assert.equal(airFryerInteractive?.type, "list");
-    assert.deepEqual(airFryerInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    // Nothing is listed in this catalogue, so no category menu is offered: the no-match line is sent as text.
+    assert.equal(airFryer.outboundMessage?.messageType, "text");
+    assert.equal(airFryerInteractive, undefined);
+    assert.match(airFryer.outboundMessage?.body ?? "", /I couldn’t find ‘air fryer under ₦30,000’ in stock right now\.$/);
 
     const browse = await ingest("reported-browse-categories", "Browse categories then");
     const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string }> }> } } | undefined;
@@ -4681,8 +4689,8 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     );
     const browseState = (browse.session.metadata as { commerceState?: { buyer?: Record<string, unknown> } }).commerceState?.buyer ?? {};
     assert.equal(browse.session.state, "buyer_discovery_search");
-    assert.equal(browsePayload?.interactive?.type, "list");
-    assert.deepEqual(browsePayload?.interactive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.equal(browsePayload?.interactive, undefined);
+    assert.match(browse.outboundMessage?.body ?? "", /^Nothing is listed for sale on Neo right now/);
     assert.deepEqual(JSON.parse(browseDecision?.required_tools_json ?? "[]"), []);
     assert.deepEqual((JSON.parse(browseDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
     assert.equal(browseState.productQuery, undefined);
@@ -4785,6 +4793,7 @@ test("an explicit any-price follow-up clears the stale ceiling while keeping the
 
 test("bounded category-browse variants bypass planning without intercepting concrete product requests", async () => {
   await withWhatsAppDb(async (db) => {
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     let plannerCalls = 0;
     const planner: ConversationPlanner = {
       name: "category-browse-boundary-planner",
@@ -4844,7 +4853,7 @@ test("bounded category-browse variants bypass planning without intercepting conc
     assert.match(concrete.outboundMessage?.body ?? "", /Show me books about product categories/);
     const concreteInteractive = (concrete.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(concreteInteractive?.type, "list");
-    assert.deepEqual(concreteInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.deepEqual(concreteInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["category:Home", "Deals"]);
   });
 });
 
@@ -5032,7 +5041,7 @@ test("an unavailable branded request never presents a partial-word product as in
     assert.equal(first.outboundMessage?.messageType, "interactive");
     const firstInteractive = (first.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(firstInteractive?.type, "list");
-    assert.deepEqual(firstInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.deepEqual(firstInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["category:Home", "Deals"]);
 
     const correction = await ingest("fitbit-correction", "I asked for a Fitbit air, you're showing me air fryers");
     assert.equal(correction.session.state, "buyer_discovery_no_results");
@@ -5219,6 +5228,7 @@ test("broad shopping requests show what is actually listed instead of asking wha
 
 test("misspelled broad shopping and suggestion follow-ups stay in contextual discovery", async () => {
   await withWhatsAppDb(async (db) => {
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     const phoneNumber = "+2348022222277";
     const contextualPlanner: ConversationPlanner = {
       name: "contextual-test-llm",
@@ -7749,6 +7759,7 @@ test("Edit Checkout reopens the unified Flow with staged details and cancels the
 
 test("bounded-choice and seller draft actions stay tappable while informational replies stay text", async () => {
   await withWhatsAppDb(async (db) => {
+    await seedListedProducts(db, [["Steel Kettle", "home", 12_000_00]]);
     const productInput = await ingestMockWhatsApp(db, "wa-event-visual-product", "Add product", "+2348030000004", {
       intent: "product_creation",
       roleContext: "seller",
@@ -7797,7 +7808,7 @@ test("bounded-choice and seller draft actions stay tappable while informational 
     assert.equal(noStock.outboundMessage?.messageType, "interactive");
     const noStockInteractive = (noStock.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
     assert.equal(noStockInteractive?.type, "list");
-    assert.deepEqual(noStockInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.deepEqual(noStockInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["category:Home", "Deals"]);
     assert.equal(productInput.outboundMessage?.messageType, "text");
     assert.equal((productInput.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     for (const response of [sellerOrdersDenied, sellerPayoutsDenied, sellerCustomersDenied]) {
@@ -8746,8 +8757,8 @@ test("a polite closing gets a short acknowledgement, no question or buttons, and
     };
     const closed = await ingestMockWhatsApp(db, "wa-event-closing", "Okay, cool I'll let you know what I need help with later", phone, { conversationPlanner: planner });
 
-    assert.deepEqual(closings, ["closing"]);
-    // The model pushed a task, so the deterministic acknowledgement replaced it.
+    // The model pushed a task twice (the first draft and its one redraft), so the deterministic acknowledgement replaced it.
+    assert.deepEqual(closings, ["closing", "closing"]);
     assert.equal(closed.outboundMessage?.body, "No problem. I’m here whenever you need me.");
     assert.equal(closed.outboundMessage?.messageType, "text");
     assert.equal((closed.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
@@ -9124,10 +9135,11 @@ test("small talk and general questions get a real answer, keep the task as it wa
     };
     const trust = await ingestMockWhatsApp(db, "wa-event-chat-trust", "are your sellers legit?", phone, { conversationPlanner: grounded });
     assert.equal(trust.outboundMessage?.body, "Sorry, I can’t answer that one right now.");
-    assert.deepEqual(checked, ["Yes, everyone here has been properly checked, so you're in safe hands."]);
+    // The refusal earns one redraft, which is checked and refused too.
+    assert.deepEqual(checked, ["Yes, everyone here has been properly checked, so you're in safe hands.", "Yes, everyone here has been properly checked, so you're in safe hands."]);
     const trustDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [trust.message.id]);
-    const trustTelemetry = (JSON.parse(trustDecision?.tool_results_json ?? "{}") as { conversationalReply?: { source?: string; modelRejection?: string; modelViolations?: string[] } }).conversationalReply;
-    assert.deepEqual([trustTelemetry?.source, trustTelemetry?.modelRejection, trustTelemetry?.modelViolations], ["fallback", "ungrounded", ["neo_fact"]]);
+    const trustTelemetry = (JSON.parse(trustDecision?.tool_results_json ?? "{}") as { conversationalReply?: { source?: string; modelRejection?: string; modelViolations?: string[]; redrafted?: unknown } }).conversationalReply;
+    assert.deepEqual([trustTelemetry?.source, trustTelemetry?.modelRejection, trustTelemetry?.modelViolations, trustTelemetry?.redrafted], ["fallback", "ungrounded", ["neo_fact"], { rejection: "ungrounded", violations: ["neo_fact"] }]);
     assert.equal((await getChatSession(db, searched.session.id)).state, before.state);
   });
 });
@@ -9562,6 +9574,33 @@ test("disabling Commerce on WhatsApp removes shopping/seller capabilities and ro
     });
     assert.equal(chat.outboundMessage?.body, "Fold the fabric, wrap from back to front, and pleat neatly.");
 
+    // A question the planner wrote is checked here too: an invented claim is replaced by Neo's own question.
+    for (const [index, [question, sent]] of ([
+      ["Do you mean the plenty gadgets we have in stock?", "What would you like Neo to help you with?"],
+      ["Is this for today or for tomorrow?", "Is this for today or for tomorrow?"],
+    ] as const).entries()) {
+      const asked = await send(`wa-cdis-ask-${index}`, "sort it out for me", {
+        conversationPlanner: {
+          name: `cdis-ask-${index}`,
+          plan: () => testPlan({ intent: "unknown", needsClarification: true, clarificationQuestion: question }),
+          checkReply: approveReply,
+        },
+      });
+      assert.equal(asked.outboundMessage?.body, sent);
+    }
+
+    // The shopping-is-off reply replaces the planner's question, so no model check is spent on it.
+    let checks = 0;
+    const redirected = await send("wa-cdis-ask-shop", "I want to buy black sneakers", {
+      conversationPlanner: {
+        name: "cdis-ask-shop",
+        plan: () => testPlan({ intent: "buyer_discovery", roleContext: "buyer", needsClarification: true, clarificationQuestion: "Which size do you wear?" }),
+        checkReply: async () => { checks += 1; return { grounded: true, violations: [] }; },
+      },
+    });
+    assert.match(redirected.outboundMessage?.body ?? "", /^Shopping and selling on Neo aren’t available/);
+    assert.equal(checks, 0);
+
     // 5. Sensitive identity number is safely refused without entering seller verification.
     const nin = await send("wa-cdis-nin", "My NIN is 12345678901");
     assert.match(nin.outboundMessage?.body ?? "", /Please do not share sensitive identity numbers/i);
@@ -9775,5 +9814,170 @@ test("small talk receives this person's earlier messages, and nobody else's", as
     await db.execute("UPDATE message_events SET created_at = '2020-01-02T00:00:00.000Z' WHERE body = $1", ["My name is Bola"]);
     await send("wa-history-old", "Anything new?", "+2348011111122");
     assert.doesNotMatch(JSON.stringify(seen[5]?.history), /Bola/);
+  });
+});
+
+test("browse categories lists only what is for sale now, with live counts, and a picked row searches that category", async () => {
+  await withWhatsAppDb(async (db) => {
+    await seedListedProducts(db, [
+      ["Ankara Wrap Dress", "fashion", 15_000_00],
+      ["Black Leather Loafer", "fashion", 45_000_00],
+      ["Lagos Glow Wig", "beauty", 18_500_00],
+      ["Steel Kettle", "home_appliances", 12_000_00],
+    ]);
+    const phone = "+2348022299001";
+    const browse = await ingestMockWhatsApp(db, "live-category-browse", "Browse categories", phone);
+    const list = (browse.outboundMessage?.rawPayload as { interactive?: { type?: string; body?: string; buttonText?: string; sections?: Array<{ rows?: Array<{ id: string; title: string; description?: string }> }> } } | undefined)?.interactive;
+    assert.equal(list?.type, "list");
+    assert.equal(list?.buttonText, "Browse categories");
+    assert.equal(list?.body, "Here’s what’s on Neo right now, by category: 4 products in all. Pick a category, or type what you’re looking for.");
+    assert.deepEqual(list?.sections?.[0]?.rows, [
+      { id: "category:Fashion", title: "Fashion", description: "2 items for sale" },
+      { id: "category:Beauty", title: "Beauty", description: "1 item for sale" },
+      { id: "category:Home appliances", title: "Home appliances", description: "1 item for sale" },
+      { id: "Deals", title: "Deals", description: "See active group deals" },
+    ]);
+    assert.equal(browse.session.state, "buyer_discovery_search");
+
+    // Tapping a row searches that category, without asking the planner what the tap meant.
+    const picked = await ingestMockWhatsApp(db, "live-category-pick", "category:Fashion", phone, { messageType: "interactive" });
+    assert.deepEqual(picked.recommendations?.map((item) => item.title).sort(), ["Ankara Wrap Dress", "Black Leather Loafer"]);
+    assert.equal((picked.session.metadata as { commerceState?: { buyer?: { productQuery?: string } } }).commerceState?.buyer?.productQuery, "Fashion");
+    const appliances = await ingestMockWhatsApp(db, "live-category-pick-two-words", "category:Home appliances", phone, { messageType: "interactive" });
+    assert.deepEqual(appliances.recommendations?.map((item) => item.title), ["Steel Kettle"]);
+  });
+});
+
+test("the live category menu keeps to WhatsApp's ten rows, short titles and 200-char row IDs", async () => {
+  await withWhatsAppDb(async (db) => {
+    const exact191 = `c${"a".repeat(190)}`;
+    const over200 = `d${"b".repeat(205)}`;
+    const categories = ["kitchen and dining accessories", exact191, over200, "fashion", "beauty", "phones", "books", "toys", "sports", "baby", "garden"];
+    await seedListedProducts(db, categories.map((category, index) => [`Item ${index}`, category, 1_000_00 * (index + 1)] as const));
+    const browse = await ingestMockWhatsApp(db, "live-category-overflow", "Browse categories", "+2348022299002");
+    const list = (browse.outboundMessage?.rawPayload as { interactive?: { body?: string; sections?: Array<{ rows?: Array<{ id: string; title: string }> }> } } | undefined)?.interactive;
+    const rows = list?.sections?.[0]?.rows ?? [];
+    assert.equal(rows.length, 10);
+    assert.equal(rows.at(-1)?.id, "Deals");
+    assert.ok(rows.every((row) => Array.from(row.title).length <= 24), JSON.stringify(rows));
+    assert.ok(rows.every((row) => row.id.length <= 200), JSON.stringify(rows.map((row) => row.id.length)));
+    assert.deepEqual(rows.find((row) => row.id === "category:Kitchen and dining accessories")?.title, "Kitchen and dining acce…");
+    assert.match(list?.body ?? "", /11 products in all\. Pick one of the biggest below, or type any category or product\.$/);
+
+    // Every emitted row ID (including an exact 200-char ID and a clamped long category) routes back cleanly.
+    const exactRow = rows.find((row) => row.id.startsWith("category:Caaa"));
+    assert.equal(exactRow?.id.length, 200);
+    const pickedExact = await ingestMockWhatsApp(db, "live-category-pick-exact-200", exactRow!.id, "+2348022299002", { messageType: "interactive" });
+    assert.deepEqual(pickedExact.recommendations?.map((item) => item.title), ["Item 1"]);
+    const clampedRow = rows.find((row) => row.id.startsWith("category:Dbbb"));
+    assert.equal(clampedRow?.id.length, 200);
+    const pickedClamped = await ingestMockWhatsApp(db, "live-category-pick-clamped-200", clampedRow!.id, "+2348022299002", { messageType: "interactive" });
+    assert.deepEqual(pickedClamped.recommendations?.map((item) => item.title), ["Item 2"]);
+  });
+});
+
+test("a question the planner wrote is asked only after the word checks and the grounding check, and Neo's own questions skip them", async () => {
+  await withWhatsAppDb(async (db) => {
+    const questions: Record<string, string> = {
+      "I need something for my sister": "What does she like, clothes or beauty items?",
+      "I need something for my brother": "We have plenty of gadgets in stock, what does he like?",
+      "I need something for my mum": "Same as last time, still delivered to Lagos?",
+      "I need something for my dad": "What product should I look for?",
+      "I need something for my aunt": "Is it for a birthday or a wedding?",
+      "I need something for my cousin": "Clothes? Shoes? Something else?",
+      "I need something for my friend": "Which option do you mean? Choose an option from 1 to 400.",
+    };
+    const checked: Array<{ kind: string; reply: string }> = [];
+    const planner: ConversationPlanner = {
+      name: "clarification-check-planner",
+      plan(input) {
+        const question = questions[input.body ?? ""] ?? "";
+        // An unsure plan becomes a clarification through low confidence alone, and its question is checked the same way.
+        return input.body === "I need something for my aunt"
+          ? { ...testPlan({ intent: "buyer_discovery", roleContext: "buyer", needsClarification: false, clarificationQuestion: question }), confidence: 0.4 }
+          : testPlan({ intent: "buyer_discovery", roleContext: "buyer", needsClarification: true, clarificationQuestion: question });
+      },
+      async checkReply(input) {
+        checked.push({ kind: input.kind, reply: input.reply });
+        return input.reply.includes("Lagos") ? { grounded: false, violations: ["promise"] } : { grounded: true, violations: [] };
+      },
+    };
+    const ask = async (index: number, body: string) => {
+      const result = await ingestMockWhatsApp(db, `clarification-check-${index}`, body, `+23480222990${10 + index}`, { conversationPlanner: planner });
+      const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
+      return { result, check: (JSON.parse(decision?.tool_results_json ?? "{}") as { clarificationCheck?: { asked: boolean; approved: boolean; rejection?: string; violations?: string[] } }).clarificationCheck };
+    };
+
+    const clean = await ask(1, "I need something for my sister");
+    assert.equal(clean.result.session.state, "buyer_discovery_clarification");
+    assert.equal(clean.result.outboundMessage?.body, "What does she like, clothes or beauty items?");
+    assert.deepEqual(checked.at(-1), { kind: "clarification", reply: "What does she like, clothes or beauty items?" });
+    assert.deepEqual([clean.check?.asked, clean.check?.approved], [true, true]);
+
+    // An invented stock claim is refused by the word checks and never reaches the grounding check.
+    const before = checked.length;
+    const stock = await ask(2, "I need something for my brother");
+    assert.equal(stock.result.outboundMessage?.body, "What product should I look for?");
+    assert.equal(checked.length, before);
+    assert.deepEqual([stock.check?.approved, stock.check?.rejection], [false, "commerce_fact"]);
+
+    // A claim only the grounding check catches is refused too.
+    const promised = await ask(3, "I need something for my mum");
+    assert.equal(promised.result.outboundMessage?.body, "What product should I look for?");
+    assert.deepEqual([promised.check?.approved, promised.check?.rejection, promised.check?.violations], [false, "ungrounded", ["promise"]]);
+
+    // Neo's own fixed questions are asked as they are, with no model check.
+    const fixedBefore = checked.length;
+    const fixed = await ask(4, "I need something for my dad");
+    assert.equal(fixed.result.outboundMessage?.body, "What product should I look for?");
+    assert.equal(checked.length, fixedBefore);
+    assert.equal(fixed.check, undefined);
+
+    const unsure = await ask(5, "I need something for my aunt");
+    assert.equal(unsure.result.outboundMessage?.body, "Is it for a birthday or a wedding?");
+    assert.deepEqual(checked.at(-1), { kind: "clarification", reply: "Is it for a birthday or a wedding?" });
+    assert.deepEqual([unsure.check?.asked, unsure.check?.approved], [true, true]);
+
+    // A question the shape rules discard anyway (here, more than one question) is replaced without a model call.
+    const shapeBefore = checked.length;
+    const shapeless = await ask(6, "I need something for my cousin");
+    assert.equal(shapeless.result.outboundMessage?.body, "What product should I look for?");
+    assert.equal(checked.length, shapeBefore);
+    assert.equal(shapeless.check, undefined);
+
+    // A planner-written numbered-choice question cannot bypass the checks by mimicking the bounded-reference wording.
+    const fabricatedBefore = checked.length;
+    const fabricated = await ask(7, "I need something for my friend");
+    assert.equal(fabricated.result.outboundMessage?.body, "What product should I look for?");
+    assert.equal(checked.length, fabricatedBefore);
+    assert.deepEqual([fabricated.check?.approved, fabricated.check?.rejection], [false, "number"]);
+
+    // Code-written product-identity clarification ("Did you mean Onyx or Onix?") keeps its code origin and skips the
+    // checker even when the configured checker would fail.
+    const failingCheckerPlanner: ConversationPlanner = {
+      name: "failing-checker-identity-planner",
+      plan: () => ({ ...testPlan({ intent: "buyer_discovery", roleContext: "buyer", needsClarification: false }), extractedEntities: { productQuery: "Onyx" } }),
+      checkReply: async () => { throw new Error("checker down"); },
+    };
+    const identityResult = await ingestMockWhatsApp(db, "clarification-code-identity", "I think it's called Onyx or Onix", "+2348022299018", { conversationPlanner: failingCheckerPlanner });
+    const identityDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [identityResult.message.id]);
+    assert.equal(identityResult.outboundMessage?.body, "Did you mean Onyx or Onix?");
+    assert.equal((JSON.parse(identityDecision?.tool_results_json ?? "{}") as { clarificationCheck?: unknown }).clarificationCheck, undefined);
+
+    // A seller-intent clarification passes seller: true so Neo may ask a seller about their own price and stock.
+    const sellerPhone = "+2348022299019";
+    const sellerOwner = await createUser(db, { phoneNumber: sellerPhone, roles: ["merchant_owner"] });
+    const sellerMerchant = await createMerchant(db, { ownerUserId: sellerOwner.id, businessName: "Seller Clarification Shop", category: "fashion", whatsappNumber: sellerPhone, status: "active" });
+    await createStore(db, { merchantId: sellerMerchant.id, name: "Seller Clarification Shop", slug: "seller-clarification-shop", status: "active" });
+    const sellerPlanner: ConversationPlanner = {
+      name: "seller-clarification-planner",
+      plan: () => testPlan({ intent: "product_creation", roleContext: "seller", needsClarification: true, clarificationQuestion: "What's the price of each pair and how many are available?" }),
+      checkReply: async () => ({ grounded: true, violations: [] }),
+    };
+    const sellerTurn = await ingestMockWhatsApp(db, "clarification-seller-price-stock", "I want to list shoes", sellerPhone, { conversationPlanner: sellerPlanner });
+    const sellerDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [sellerTurn.message.id]);
+    const sellerCheck = (JSON.parse(sellerDecision?.tool_results_json ?? "{}") as { clarificationCheck?: { asked: boolean; approved: boolean } }).clarificationCheck;
+    assert.equal(sellerTurn.outboundMessage?.body, "What's the price of each pair and how many are available?");
+    assert.deepEqual([sellerCheck?.asked, sellerCheck?.approved], [true, true]);
   });
 });

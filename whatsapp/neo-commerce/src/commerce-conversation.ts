@@ -57,7 +57,7 @@ import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
@@ -139,6 +139,12 @@ function groundGreetingPlan(session: ConversationPlannerInput["session"]): Conve
   };
 }
 
+/** Questions Neo's own code asks. Each is defined once so the fixed-question check cannot drift from where it is asked. */
+const ASK_WHAT_TO_BUY = "What would you like to buy?";
+const ASK_BUYING_OR_SELLING = "Are you buying or selling?";
+const ASK_CATEGORY_OR_PRODUCT = "Choose a category or type a product.";
+const ASK_WHAT_TO_BUY_OR_BROWSE = `${ASK_WHAT_TO_BUY} ${ASK_CATEGORY_OR_PRODUCT}`;
+
 function groundCategoryBrowsePlan(session: ConversationPlannerInput["session"]): ConversationPlan {
   return {
     intent: "buyer_discovery",
@@ -148,14 +154,14 @@ function groundCategoryBrowsePlan(session: ConversationPlannerInput["session"]):
     action: "none",
     selectionIndex: 0,
     needsClarification: true,
-    clarificationQuestion: "Choose a category or type a product.",
+    clarificationQuestion: ASK_CATEGORY_OR_PRODUCT,
     language: "en-NG",
     reason: "deterministic category browse request",
     intents: [{ type: "search_products", confidence: 1 }],
     extractedEntities: {},
     proposedStateChanges: [],
     requiredTools: [],
-    missingInformation: ["Choose a category or type a product."],
+    missingInformation: [ASK_CATEGORY_OR_PRODUCT],
     requiresConfirmation: false,
     confirmationProvided: false,
     responsePlan: "Show the bounded category list without searching or changing durable commerce records.",
@@ -872,6 +878,20 @@ export async function ingestWhatsAppWebhook(
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
     route = routeFromConversationPlan(plan);
   }
+  // A question the planner wrote is checked like any model reply, before the transaction so no lock waits on a model.
+  // Inside the transaction only this exact checked question or one of Neo's own fixed questions is ever asked. Only a
+  // question the shape rules would keep is checked; any other is replaced by a fixed question without a model call.
+  const plannedClarificationQuestion = safeClarificationQuestion(plan.clarificationQuestion, plan.intent);
+  const plannedClarification: (ClarificationQuestionCheck & { question: string }) | undefined = !preparedConversationalReply
+    && !input.lateEvent
+    && conversationPlanNeedsClarification(plan)
+    && plannedClarificationQuestion
+    && !isCodeWrittenClarificationQuestion(plannedClarificationQuestion, event.body)
+    // A web lookup answer or the shopping-is-off reply replaces the question, so there is nothing to check.
+    && !preparedWebLookupReply
+    && (commerceEnabled || !isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) }))
+    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }) }
+    : undefined;
 
   try {
     return await db.transaction(async (transaction) => {
@@ -1464,6 +1484,8 @@ export async function ingestWhatsAppWebhook(
       && !refinesShownResults
       && (Boolean(plan.catalogueOverview) || isBroadBuyerRequestWithoutProduct);
     let catalogueOverviewShown: { productCount: number; categoryCount: number; highlightCount: number; selectable: boolean } | undefined;
+    // Whether this turn actually asked a clarifying question, so the recorded check says if its outcome reached anyone.
+    let clarificationQuestionAsked = false;
     if (catalogueOverviewRequested) {
       // Browsing reads what is listed and nothing else: no search, other tool, state change or goal rides along with it.
       decisionTrace = {
@@ -1985,7 +2007,7 @@ export async function ingestWhatsAppWebhook(
         transaction,
         session,
         provider,
-        categoryBrowseMessage(),
+        categoryBrowseMessage(await listedCatalogue(transaction, now)),
         now,
       );
     } else if (isPrivacyRequest) {
@@ -2265,8 +2287,9 @@ export async function ingestWhatsAppWebhook(
         : isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) })
           ? commerceDisabledReply(chatCapabilities)
           : plan.needsClarification && plan.clarificationQuestion.trim()
-            ? safeClarificationQuestion(plan.clarificationQuestion, "unknown")
+            ? checkedClarificationQuestion(plan.clarificationQuestion, "unknown", plannedClarification, event.body)
             : fallbackConversationalReply({ kind: "chat", body: event.body ?? "", capabilities: chatCapabilities });
+      clarificationQuestionAsked = Boolean(plannedClarification) && plan.needsClarification && body === checkedClarificationQuestion(plan.clarificationQuestion, "unknown", plannedClarification, event.body);
       state = hasSensitiveIdentityEvent(event) || isSensitiveIdentityMessage(event.body)
         ? "sensitive_identity_redacted"
         : isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) })
@@ -2544,8 +2567,11 @@ export async function ingestWhatsAppWebhook(
       state = clarificationState(parsedIntent);
       const clarificationBody = missingRequiredConfirmation
         ? "Please confirm the action you want me to take."
-        : safeClarificationQuestion(route.clarificationQuestion, parsedIntent);
-      const offersCategoryChoices = isCategoryBrowseRequest(event.body ?? "");
+        : checkedClarificationQuestion(route.clarificationQuestion, parsedIntent, plannedClarification, event.body);
+      clarificationQuestionAsked = !missingRequiredConfirmation;
+      // A category menu is offered only when something is listed, and the recorded composition says which was sent.
+      const browseCatalogue = isCategoryBrowseRequest(event.body ?? "") ? await listedCatalogue(db, now) : undefined;
+      const offersCategoryChoices = Boolean(browseCatalogue?.productCount);
       if (input.assistantGroundedResponseEnabled && parsedIntent === "buyer_discovery" && !missingRequiredConfirmation) {
         responseComposition = composeGroundedBuyerDiscoveryResponse({
           purpose: "clarification",
@@ -2560,7 +2586,7 @@ export async function ingestWhatsAppWebhook(
         parsedIntent === "buyer_discovery"
           ? buyerDiscoveryClarificationMessage(
               responseComposition?.body ?? clarificationBody,
-              responseComposition?.surface === "category_list" || offersCategoryChoices,
+              offersCategoryChoices ? browseCatalogue : undefined,
             )
           : clarificationMenuMessage(clarificationBody),
         now,
@@ -2902,13 +2928,17 @@ export async function ingestWhatsAppWebhook(
       paymentId: payment?.id,
       ...(greetingSource ? { greeting: { source: greetingSource, modelFailure: preparedGreeting?.failure ?? (preparedGreeting && greetingSource === "fallback" ? "state_changed" : undefined), modelLatencyMs: preparedGreeting?.latencyMs } } : {}),
       ...(preparedConversationalReply
-        ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
+        ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
       ...(catalogueOverviewShown
         ? { catalogueOverview: catalogueOverviewShown }
+        : {}),
+      ...(plannedClarification
+        // The judged question and Neo's own fallback are kept so a replay applies the verdict only to that exact question.
+        ? { clarificationCheck: { question: plannedClarification.question, fallback: clarificationQuestion(parsedIntent), asked: clarificationQuestionAsked, approved: plannedClarification.approved, failure: plannedClarification.failure, rejection: plannedClarification.rejection, violations: plannedClarification.violations, latencyMs: plannedClarification.latencyMs, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION } }
         : {}),
     };
     await insertConversationDecision(transaction, {
@@ -6149,17 +6179,19 @@ async function advanceBuyerDiscovery(
   }
 
   if (!answer) {
+    const listed = await listedCatalogue(db, input.now);
+    const question = listed.productCount ? ASK_WHAT_TO_BUY_OR_BROWSE : ASK_WHAT_TO_BUY;
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedBuyerDiscoveryResponse({
           purpose: "clarification",
-          question: "What would you like to buy? Choose a category or type a product.",
-          offersCategoryChoices: true,
+          question,
+          offersCategoryChoices: listed.productCount > 0,
         })
       : undefined;
     return {
       buyerDiscovery: { step: "results", recommendations: [] },
       state: "buyer_discovery_search",
-      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, categoryBrowseMessage(responseComposition?.body), input.now),
+      outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, categoryBrowseMessage(listed, responseComposition?.body ?? question), input.now),
       responseComposition,
     };
   }
@@ -6345,6 +6377,8 @@ async function advanceBuyerDiscovery(
   }
 
   if (recommendations.length === 0) {
+    const offerAvailabilityAlert = Boolean(input.retentionSavedIntentsEnabled && input.retentionAlertsEnabled);
+    const listed = offerAvailabilityAlert ? undefined : await listedCatalogue(db, input.now);
     if (input.groundedResponseEnabled) {
       const responseComposition = composeGroundedBuyerDiscoveryResponse({
         purpose: "catalogue_no_results",
@@ -6353,6 +6387,7 @@ async function advanceBuyerDiscovery(
         semanticDelta: input.acceptedSemanticDelta,
         policyNotice: input.dialoguePolicyNotice,
         nativeCatalogue: false,
+        browseAvailable: offerAvailabilityAlert || Boolean(listed?.productCount),
       });
       return {
         buyerDiscovery: { step: "results", query: groundedSearch?.query ?? searchQuery, recommendations },
@@ -6361,7 +6396,7 @@ async function advanceBuyerDiscovery(
           db,
           input.session,
           input.provider,
-          noStockRecoveryMessage(responseComposition.body, Boolean(input.retentionSavedIntentsEnabled && input.retentionAlertsEnabled)),
+          noStockRecoveryMessage(responseComposition.body, listed),
           input.now,
         ),
         recommendations,
@@ -6375,10 +6410,7 @@ async function advanceBuyerDiscovery(
         db,
         input.session,
         input.provider,
-        noStockRecoveryMessage(
-          withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery)),
-          Boolean(input.retentionSavedIntentsEnabled && input.retentionAlertsEnabled),
-        ),
+        noStockRecoveryMessage(withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery)), listed),
         input.now,
       ),
       recommendations,
@@ -6428,13 +6460,14 @@ function noInStockMatchMessage(query: string): string {
   return `I couldn’t find ‘${shortText(requested, 80)}’ in stock right now.`;
 }
 
-function noStockRecoveryMessage(body: string, offerAvailabilityAlert = false): WhatsAppOutboundMessageContent {
-  return offerAvailabilityAlert
-    ? interactiveButtons(`${body}\n\nWould you like Neo to notify you when this becomes available?`, [
+/** The availability-alert offer when alerts are on (no catalogue given), otherwise the live category menu. */
+function noStockRecoveryMessage(body: string, listed: CatalogueOverview | undefined): WhatsAppOutboundMessageContent {
+  return listed
+    ? categoryBrowseMessage(listed, body)
+    : interactiveButtons(`${body}\n\nWould you like Neo to notify you when this becomes available?`, [
         { id: "Notify me", title: "Notify me" },
         { id: "No thanks", title: "No thanks" },
-      ])
-    : categoryBrowseMessage(body);
+      ]);
 }
 
 async function stagePendingPlaceOrderAction(
@@ -9238,7 +9271,7 @@ async function activeWorkflowGreetingMessage(
   const discovery = input.metadata.buyerDiscovery;
   if (discovery?.step === "results") {
     if (discovery.recommendations?.length) return prependMessageBody(buyerRecommendationsMessage(discovery.recommendations, discovery.query ?? "these products"), input.prefix);
-    if (discovery.query) return prependMessageBody(noStockRecoveryMessage(noInStockMatchMessage(discovery.query)), input.prefix);
+    if (discovery.query) return prependMessageBody(noStockRecoveryMessage(noInStockMatchMessage(discovery.query), await listedCatalogue(db, input.now)), input.prefix);
   }
 
   if (input.session.currentIntent === "product_creation") {
@@ -10393,18 +10426,53 @@ function clarificationState(intent: ChatIntent): string {
   return intent === "unknown" ? "clarification_needed" : `${intent}_clarification`;
 }
 
+/** Tasks where Neo asks a seller about their own shop, so a question may ask about their prices and stock. */
+const SELLER_INTENTS: ReadonlySet<ChatIntent> = new Set(["seller_registration", "product_creation", "seller_payouts", "seller_orders", "seller_customers"]);
+
+/** Neo's own question for each task when the planner's question cannot be asked. */
+const ASK_WHICH_PRODUCT_NAME = "Which product name did you mean?";
+const INTENT_CLARIFICATION_QUESTIONS: Readonly<Record<ChatIntent, string>> = {
+  seller_registration: "What's your business name?",
+  product_creation: "What product would you like to list?",
+  seller_payouts: "Which payout should I check?",
+  seller_orders: "Which order should I open?",
+  seller_customers: "Which customer should I help you follow up with?",
+  buyer_discovery: "What product should I look for?",
+  order_tracking: "What's your Neo order reference?",
+  privacy_request: "What would you like Neo to delete?",
+  unknown: "What would you like Neo to help you with?",
+};
+
 function clarificationQuestion(intent: ChatIntent): string {
-  return {
-    seller_registration: "What's your business name?",
-    product_creation: "What product would you like to list?",
-    seller_payouts: "Which payout should I check?",
-    seller_orders: "Which order should I open?",
-    seller_customers: "Which customer should I help you follow up with?",
-    buyer_discovery: "What product should I look for?",
-    order_tracking: "What's your Neo order reference?",
-    privacy_request: "What would you like Neo to delete?",
-    unknown: "What would you like Neo to help you with?",
-  }[intent];
+  return INTENT_CLARIFICATION_QUESTIONS[intent];
+}
+
+/**
+ * Questions Neo's own code writes (exact fixed literals or the deterministic product-identity question derived from the
+ * buyer's own message). Any other question is model text and is asked only once it passed both checks. Note: the
+ * numbered-choice question for ambiguous bounded references is handled directly by its own branch from the runtime
+ * option count, never via a wildcard pattern here.
+ */
+function isCodeWrittenClarificationQuestion(question: string, body: string | undefined): boolean {
+  const value = question.trim();
+  if (FIXED_CLARIFICATION_QUESTIONS.has(value)) return true;
+  return userExpressesProductIdentityUncertainty(body) && value === productIdentityClarificationQuestion(body);
+}
+
+const FIXED_CLARIFICATION_QUESTIONS: ReadonlySet<string> = new Set([
+  ...Object.values(INTENT_CLARIFICATION_QUESTIONS),
+  ASK_WHAT_TO_BUY,
+  ASK_BUYING_OR_SELLING,
+  ASK_CATEGORY_OR_PRODUCT,
+  ASK_WHAT_TO_BUY_OR_BROWSE,
+  ASK_WHICH_PRODUCT_NAME,
+]);
+
+/** The question to ask: a code-written one, or the planner's own only when that exact question passed the checks. */
+function checkedClarificationQuestion(question: string, intent: ChatIntent, checked: { question: string; approved: boolean } | undefined, body: string | undefined): string {
+  const value = safeClarificationQuestion(question, intent);
+  if (isCodeWrittenClarificationQuestion(value, body)) return value;
+  return checked?.approved && checked.question === value ? value : clarificationQuestion(intent);
 }
 
 function safeClarificationQuestion(question: string, intent: ChatIntent): string {
@@ -10646,7 +10714,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
       action: "none",
       selectionIndex: 0,
       needsClarification: actionLabel === "shop products",
-      clarificationQuestion: actionLabel === "shop products" ? "What would you like to buy?" : "",
+      clarificationQuestion: actionLabel === "shop products" ? ASK_WHAT_TO_BUY : "",
     };
   }
 
@@ -10706,7 +10774,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
       action: "none",
       selectionIndex: 0,
       needsClarification: true,
-      clarificationQuestion: "Are you buying or selling?",
+      clarificationQuestion: ASK_BUYING_OR_SELLING,
     };
   }
 
@@ -10754,7 +10822,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
       action: "none",
       selectionIndex: 0,
       needsClarification: true,
-      clarificationQuestion: "What would you like to buy?",
+      clarificationQuestion: ASK_WHAT_TO_BUY,
     };
   }
 
@@ -11514,7 +11582,7 @@ function productIdentityClarificationQuestion(body: string | undefined): string 
   const alternatives = body?.match(/\b([A-Za-z0-9][A-Za-z0-9'-]{0,39})\s+or\s+([A-Za-z0-9][A-Za-z0-9'-]{0,39})\b/i);
   return alternatives
     ? `Did you mean ${alternatives[1]} or ${alternatives[2]}?`
-    : "Which product name did you mean?";
+    : ASK_WHICH_PRODUCT_NAME;
 }
 
 function buyerPendingConversationAction(
@@ -11610,6 +11678,9 @@ function isStartFreshShopRequest(body: string | undefined): boolean {
 }
 
 function selectedBuyerCategory(body: string): string | undefined {
+  // A row picked from the live category list names a category that had something for sale when it was shown.
+  const listed = parseCategoryBrowseRowId(body);
+  if (listed) return listed;
   const value = normalizedCategoryBrowseText(stripNigerianPriceConstraint(body));
   const match = value.match(/^(?:browse\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+products?)?$/)
     ?? value.match(/^(?:(?:please|pls|abeg)\s+)?(?:(?:(?:i|we)\s+)?(?:need|want|wan|would like)(?:\s+to)?(?:\s+(?:buy|find|get))?|(?:(?:i|we)\s+)?(?:am|are|dey)\s+looking\s+for|looking\s+for|show me|find me)\s+(?:some\s+|any\s+)?(fashion|beauty|food|gadgets?|home|deals)(?:\s+(?:items?|products?|things?|options?))?$/);
@@ -12256,21 +12327,68 @@ export function catalogueOverviewBody(overview: CatalogueOverview, options: { se
   ].join("\n");
 }
 
-function categoryBrowseMessage(body = "What would you like to buy? Choose a category or type a product."): WhatsAppOutboundMessageContent {
-  return interactiveList(body, "Browse categories", [
+/** A WhatsApp list holds at most ten rows; one is kept for group deals. */
+const CATEGORY_BROWSE_ROW_LIMIT = 9;
+/** WhatsApp cuts a list row title at 24 characters. */
+const CATEGORY_ROW_TITLE_LIMIT = 24;
+/** A picked category row comes back as this prefix and the category name, which is then searched like a typed category. */
+const CATEGORY_ROW_ID_PREFIX = "category:";
+/** WhatsApp list row IDs are at most 200 characters, prefix included. Emitter and parser share this contract. */
+const CATEGORY_ROW_ID_MAX_LENGTH = 200;
+const CATEGORY_ROW_NAME_MAX_LENGTH = CATEGORY_ROW_ID_MAX_LENGTH - CATEGORY_ROW_ID_PREFIX.length;
+const NOTHING_LISTED = "Nothing is listed for sale on Neo right now, so there are no categories to show yet. If you name something you’re looking for, I’ll search for it.";
+
+function categoryBrowseRowId(name: string): string {
+  const bounded = name.trim().slice(0, CATEGORY_ROW_NAME_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, "").trim();
+  return `${CATEGORY_ROW_ID_PREFIX}${bounded}`;
+}
+
+function parseCategoryBrowseRowId(body: string): string | undefined {
+  const trimmed = body.trim();
+  if (trimmed.length > CATEGORY_ROW_ID_MAX_LENGTH || !trimmed.toLowerCase().startsWith(CATEGORY_ROW_ID_PREFIX)) return undefined;
+  return trimmed.slice(CATEGORY_ROW_ID_PREFIX.length).trim() || undefined;
+}
+
+/** What is sellable right now, by category, for the category menu. */
+async function listedCatalogue(db: AppDatabase, now: string): Promise<CatalogueOverview> {
+  return await catalogueOverview(db, { now, highlightLimit: 0 });
+}
+
+/**
+ * The categories that actually have something for sale, each with its live count, largest first, plus group deals.
+ * With nothing listed there is nothing to choose from: the given text is sent as it is, or else a plain notice. Callers
+ * that record a composition decide from the same catalogue whether a menu is offered, so the record matches the send.
+ */
+function categoryBrowseMessage(overview: CatalogueOverview, body?: string): WhatsAppOutboundMessageContent {
+  if (!overview.productCount) return textInputPrompt(body ?? NOTHING_LISTED);
+  const shown = overview.categories.slice(0, CATEGORY_BROWSE_ROW_LIMIT);
+  const hidden = overview.categories.length - shown.length;
+  const text = body ?? [
+    `Here’s what’s on Neo right now, by category: ${overview.productCount} ${overview.productCount === 1 ? "product" : "products"} in all.`,
+    hidden > 0 ? `Pick one of the biggest below, or type any category or product.` : "Pick a category, or type what you’re looking for.",
+  ].join(" ");
+  return interactiveList(text, "Browse categories", [
     {
       title: "Shop by category",
-      rows: ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"].map((category) => ({
-        id: category,
-        title: category,
-        description: category === "Deals" ? "See active group deals" : `Browse ${category.toLowerCase()} products`,
-      })),
+      rows: [
+        ...shown.map((category) => ({
+          id: categoryBrowseRowId(category.name),
+          title: truncateRowTitle(category.name),
+          description: `${category.productCount} ${category.productCount === 1 ? "item" : "items"} for sale`,
+        })),
+        { id: "Deals", title: "Deals", description: "See active group deals" },
+      ],
     },
   ]);
 }
 
-function buyerDiscoveryClarificationMessage(body: string, offersCategoryChoices: boolean): WhatsAppOutboundMessageContent {
-  return offersCategoryChoices ? categoryBrowseMessage(body) : textInputPrompt(body);
+function truncateRowTitle(value: string): string {
+  const characters = Array.from(value);
+  return characters.length > CATEGORY_ROW_TITLE_LIMIT ? `${characters.slice(0, CATEGORY_ROW_TITLE_LIMIT - 1).join("").trimEnd()}…` : value;
+}
+
+function buyerDiscoveryClarificationMessage(body: string, categories: CatalogueOverview | undefined): WhatsAppOutboundMessageContent {
+  return categories ? categoryBrowseMessage(categories, body) : textInputPrompt(body);
 }
 
 function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {

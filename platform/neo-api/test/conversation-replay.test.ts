@@ -1660,6 +1660,138 @@ test("offline diff reports the first changed replay layer", () => {
   ]);
 });
 
+test("candidate replay asks the question production asked when the planner's own question was refused", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const base = assistantQualityTranscriptFixtures[0]!.turns[0]!.recordedPlannerOutput as ConversationPlan;
+    // The planner's question invents stock, so the word checks refuse it and Neo asks its own fixed question.
+    const plan: ConversationPlan = {
+      ...structuredClone(base),
+      needsClarification: true,
+      clarificationQuestion: "We have plenty of shoes in stock, what size?",
+      extractedEntities: {},
+      requiredTools: [],
+      semanticDelta: { ...structuredClone(base.semanticDelta!), constraints: [], clarification: "ask_one_targeted_question" },
+    };
+    const rawBody = JSON.stringify({ eventId: "refused-question-replay", providerMessageId: "refused-question-replay-message", fromPhoneNumber: "+2348027000998", messageType: "text", body: "I need something for my sister" });
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: { name: "recorded-refused-question", model: "gpt-recorded", promptVersion: "prompt-v1", schemaVersion: "schema-v1", plan: () => structuredClone(plan) },
+      applicationRelease: "release-production-refused-question",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    assert.equal(result.outboundMessage?.body, "What product should I look for?");
+
+    const production = await loadConversationReplayTrace(db, result.session.id);
+    const productionTurn = production.turns[0]!;
+    assert.deepEqual((productionTurn.tools.trace as { clarificationCheck?: { asked: boolean; approved: boolean; rejection?: string } }).clarificationCheck && {
+      asked: (productionTurn.tools.trace as { clarificationCheck: { asked: boolean } }).clarificationCheck.asked,
+      approved: (productionTurn.tools.trace as { clarificationCheck: { approved: boolean } }).clarificationCheck.approved,
+      rejection: (productionTurn.tools.trace as { clarificationCheck: { rejection?: string } }).clarificationCheck.rejection,
+    }, { asked: true, approved: false, rejection: "commerce_fact" });
+    const candidate = reexecuteConversationReplayTrace(production, { candidatePlans: candidatePlanBundle(production, "release-candidate-refused-question") });
+    // The same refused question replays to the same fixed question, with the same recorded check. (The replay's
+    // clarification state differs from production's for every clarification, refused or not; that predates this check.)
+    assert.equal((candidate.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What product should I look for?");
+    assert.equal(candidate.trace.turns[0]?.response.message?.body, productionTurn.response.message?.body);
+    assert.deepEqual(candidate.diff.differences.filter((difference) => ["composition", "tool"].includes(difference.layer)), []);
+
+    // An approved question replays as it was asked; a different question from a candidate planner has no verdict
+    // offline, so it falls back to Neo's own question rather than being treated as approved.
+    const approvedPlan: ConversationPlan = { ...structuredClone(plan), clarificationQuestion: "What size does she wear?" };
+    const approvedBody = JSON.stringify({ eventId: "approved-question-replay", providerMessageId: "approved-question-replay-message", fromPhoneNumber: "+2348027000997", messageType: "text", body: "I need something for my sister" });
+    const approved = await ingestWhatsAppWebhook(db, {
+      rawBody: approvedBody,
+      signature: createMockWhatsAppSignature(approvedBody),
+      conversationPlanner: {
+        name: "recorded-approved-question", model: "gpt-recorded", promptVersion: "prompt-v1", schemaVersion: "schema-v1",
+        plan: () => structuredClone(approvedPlan),
+        checkReply: async () => ({ grounded: true, violations: [] }),
+      },
+      applicationRelease: "release-production-approved-question",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    assert.equal(approved.outboundMessage?.body, "What size does she wear?");
+    const approvedProduction = await loadConversationReplayTrace(db, approved.session.id);
+    const sameQuestion = reexecuteConversationReplayTrace(approvedProduction, { candidatePlans: candidatePlanBundle(approvedProduction, "release-candidate-approved") });
+    assert.equal((sameQuestion.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What size does she wear?");
+    const changedBundle = candidatePlanBundle(approvedProduction, "release-candidate-changed-question");
+    (changedBundle.outputs[0]!.plan as ConversationPlan).clarificationQuestion = "We have it in red, which size?";
+    const changedQuestion = reexecuteConversationReplayTrace(approvedProduction, { candidatePlans: changedBundle });
+    assert.equal((changedQuestion.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What product should I look for?");
+    assert.ok(changedQuestion.diff.differences.some((difference) => difference.layer === "composition"));
+
+    // The check records the question as the planner spaced it, and Neo sends it with spacing collapsed; the replay
+    // collapses spacing too, so an approved question with stray spaces replays as approved rather than falling back.
+    const spacedPlan: ConversationPlan = { ...structuredClone(plan), clarificationQuestion: "What size  does  she wear?" };
+    const spacedBody = JSON.stringify({ eventId: "spaced-question-replay", providerMessageId: "spaced-question-replay-message", fromPhoneNumber: "+2348027000995", messageType: "text", body: "I need something for my sister" });
+    const spaced = await ingestWhatsAppWebhook(db, {
+      rawBody: spacedBody,
+      signature: createMockWhatsAppSignature(spacedBody),
+      conversationPlanner: {
+        name: "recorded-spaced-question", model: "gpt-recorded", promptVersion: "prompt-v1", schemaVersion: "schema-v1",
+        plan: () => structuredClone(spacedPlan),
+        checkReply: async () => ({ grounded: true, violations: [] }),
+      },
+      applicationRelease: "release-production-spaced-question",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    const spacedProduction = await loadConversationReplayTrace(db, spaced.session.id);
+    assert.equal(spaced.outboundMessage?.body, "What size does she wear?");
+    assert.deepEqual((spacedProduction.turns[0]!.tools.trace as { clarificationCheck?: { question?: string; approved?: boolean } }).clarificationCheck && {
+      question: (spacedProduction.turns[0]!.tools.trace as { clarificationCheck: { question?: string } }).clarificationCheck.question,
+      approved: (spacedProduction.turns[0]!.tools.trace as { clarificationCheck: { approved?: boolean } }).clarificationCheck.approved,
+    }, { question: "What size  does  she wear?", approved: true });
+    const spacedReplay = reexecuteConversationReplayTrace(spacedProduction, { candidatePlans: candidatePlanBundle(spacedProduction, "release-candidate-spaced") });
+    assert.equal((spacedReplay.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What size does she wear?");
+
+    // When production asked Neo's own question, no check ran and none is recorded. The same question replays as asked;
+    // a model question from a candidate planner has no verdict, so it fails closed to the default question too.
+    const fixedPlan: ConversationPlan = { ...structuredClone(plan), clarificationQuestion: "What product should I look for?" };
+    const fixedBody = JSON.stringify({ eventId: "fixed-question-replay", providerMessageId: "fixed-question-replay-message", fromPhoneNumber: "+2348027000996", messageType: "text", body: "I need something for my sister" });
+    const fixed = await ingestWhatsAppWebhook(db, {
+      rawBody: fixedBody,
+      signature: createMockWhatsAppSignature(fixedBody),
+      conversationPlanner: {
+        name: "recorded-fixed-question", model: "gpt-recorded", promptVersion: "prompt-v1", schemaVersion: "schema-v1",
+        plan: () => structuredClone(fixedPlan),
+        checkReply: async () => ({ grounded: true, violations: [] }),
+      },
+      applicationRelease: "release-production-fixed-question",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    assert.equal(fixed.outboundMessage?.body, "What product should I look for?");
+    const fixedProduction = await loadConversationReplayTrace(db, fixed.session.id);
+    assert.equal((fixedProduction.turns[0]!.tools.trace as { clarificationCheck?: unknown }).clarificationCheck, undefined);
+    const sameFixed = reexecuteConversationReplayTrace(fixedProduction, { candidatePlans: candidatePlanBundle(fixedProduction, "release-candidate-fixed") });
+    assert.equal((sameFixed.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What product should I look for?");
+    const unjudgedBundle = candidatePlanBundle(fixedProduction, "release-candidate-unjudged-question");
+    (unjudgedBundle.outputs[0]!.plan as ConversationPlan).clarificationQuestion = "We have it in red, which size?";
+    const unjudged = reexecuteConversationReplayTrace(fixedProduction, { candidatePlans: unjudgedBundle });
+    assert.equal((unjudged.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What would you like to buy? Choose a category or type a product.");
+    // Production can record an approved check and still send other words (a confirmation request takes its place), so
+    // only the check itself approves the question then, and its stray spaces must not hide the match.
+    const heldBack = structuredClone(spacedProduction);
+    const { schemaVersion: _schemaVersion, integritySha256: _integritySha256, ...unsignedTurn } = heldBack.turns[0]!;
+    (unsignedTurn.response.composition as { body: string }).body = "Please confirm the action you want me to take.";
+    heldBack.turns[0] = createConversationReplayEnvelope(unsignedTurn);
+    const heldBackReplay = reexecuteConversationReplayTrace(heldBack, { candidatePlans: candidatePlanBundle(heldBack, "release-candidate-held-back") });
+    assert.equal((heldBackReplay.trace.turns[0]?.response.composition as { body?: string } | undefined)?.body, "What size does she wear?");
+  } finally {
+    await db.close();
+  }
+});
+
 function candidatePlanBundle(trace: ConversationReplayTrace, applicationRelease: string): ConversationCandidatePlanBundle {
   return {
     schemaVersion: CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION,
