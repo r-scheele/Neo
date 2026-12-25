@@ -1,5 +1,5 @@
 // Measures what tailoring one application costs, on synthetic applicants and adverts only.
-// Without a key nothing is sent. With AI_DRAFT_API_KEY or OPENAI_API_KEY it makes SAMPLES real calls.
+// Nothing is sent unless --live is given. With --live and a configured model key it makes SAMPLES billed calls.
 import { rankByKeywords, tailorApplication, tailoringPrompt, type ApplicantFact, type FactRanker } from "../src/neo-core/application-tailoring";
 import { createNeoJsonPlannerTransportFromEnv } from "../src/shared/whatsapp-provider";
 
@@ -26,10 +26,12 @@ function sample(index: number) {
   return { applicantName: `Synthetic Applicant ${index}`, opening: { title: pick(roles, index), employer: "Fixture Ltd", description }, facts };
 }
 
-const transport = createNeoJsonPlannerTransportFromEnv(process.env as never, 30_000);
+const live = process.argv.includes("--live");
+const transport = live ? createNeoJsonPlannerTransportFromEnv(process.env as never, 30_000) : undefined;
+if (live && !transport) throw new Error("--live needs a configured model key.");
 const ranker: FactRanker | undefined = transport && (async (prompt) => {
   const response = await transport.generate((model) => ({
-    model, input: prompt, max_output_tokens: 400, text: { format: { type: "json_object" } },
+    model, input: prompt, max_output_tokens: 1_500, text: { format: { type: "json_object" } },
   }));
   return { output: response.proposedOutput, usage: response.providerUsage };
 });
@@ -41,11 +43,14 @@ for (let index = 0; index < SAMPLES; index += 1) {
   const started = performance.now();
   const result = await tailorApplication(input, ranker);
   const keywords = new Set(rankByKeywords(input.opening, input.facts).slice(0, 4));
+  // A fallback row would only compare keyword ranking with itself.
   const letter = result.coverLetter.split("\n").filter((line) => line.startsWith("- ")).map((line) => line.slice(2));
   rows.push({
     promptChars: prompt.length, rankedBy: result.rankedBy, ms: performance.now() - started,
     inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens,
-    sharedWithKeywords: input.facts.filter((fact) => keywords.has(fact.id) && letter.includes(fact.text)).length,
+    sharedWithKeywords: result.rankedBy === "model"
+      ? input.facts.filter((fact) => keywords.has(fact.id) && letter.includes(fact.text)).length
+      : undefined,
   });
 }
 
@@ -55,13 +60,15 @@ const mean = (values: Array<number | undefined>) => {
 };
 console.log(JSON.stringify({
   synthetic: true,
-  mode: transport ? `live:${transport.model}` : "offline (no key, no tokens measured)",
+  mode: transport ? `live:${transport.model}` : "offline (nothing sent, no tokens measured)",
   samples: SAMPLES,
   meanPromptChars: mean(rows.map((row) => row.promptChars)),
   maxPromptChars: Math.max(...rows.map((row) => row.promptChars)),
   rankedByModel: rows.filter((row) => row.rankedBy === "model").length,
+  // A failed call may still be billed, and its tokens are then missing from these means.
+  failedCalls: transport ? rows.filter((row) => row.rankedBy !== "model").length : 0,
   meanInputTokens: mean(rows.map((row) => row.inputTokens)),
   meanOutputTokens: mean(rows.map((row) => row.outputTokens)),
   meanMs: mean(rows.map((row) => row.ms)),
-  meanLetterFactsSharedWithKeywords: transport ? rows.reduce((sum, row) => sum + row.sharedWithKeywords, 0) / SAMPLES : null,
+  meanLetterFactsSharedWithKeywords: mean(rows.map((row) => row.sharedWithKeywords)),
 }, null, 2));

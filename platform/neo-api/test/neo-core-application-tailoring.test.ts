@@ -23,7 +23,8 @@ test("a model ranking orders the letter but never drops or rewrites a fact", asy
   assert.equal(result.rankedBy, "model");
   assert.deepEqual(lines(result.cv), [facts[0], facts[1], facts[2], facts[3], facts[4], facts[5]].map((fact) => fact.text));
   assert.deepEqual(lines(result.coverLetter), [facts[1].text, facts[3].text]);
-  assert.match(result.coverLetter, /I am applying for the Customer Support Associate position at Fixture Ltd\./);
+  assert.match(result.coverLetter, /position advertised as "Customer Support Associate" at Fixture Ltd\./);
+  assert.match(result.coverLetter, /most relevant/);
   assert.deepEqual(result.usage, { inputTokens: 9 });
 });
 
@@ -45,6 +46,8 @@ test("a failed or useless reply falls back to keywords and still reports the tok
   }
   assert.deepEqual(lines(free.coverLetter).sort(), [facts[1].text, facts[4].text].sort());
   assert.deepEqual(useless.usage, { outputTokens: 3 });
+  // Word matching is too weak to claim relevance.
+  assert.doesNotMatch(free.coverLetter, /most relevant/);
 });
 
 test("an opening that matches nothing claims no relevance", async () => {
@@ -53,6 +56,30 @@ test("an opening that matches nothing claims no relevance", async () => {
   const result = await tailorApplication({ ...input, opening });
   assert.doesNotMatch(result.coverLetter, /most relevant/);
   assert.equal(lines(result.cv).length, facts.length);
+});
+
+test("a model saying nothing is relevant is believed", async () => {
+  const result = await tailorApplication(input, async () => ({ output: { ranked: [] } }));
+  assert.equal(result.rankedBy, "model");
+  assert.equal(lines(result.coverLetter).length, 0);
+  assert.equal(lines(result.cv).length, facts.length);
+});
+
+test("a title cannot speak as the applicant and an unprintable employer is refused", async () => {
+  const title = 'Clerk" role. I am a chartered accountant';
+  const result = await tailorApplication({ ...input, opening: { title } });
+  assert.match(result.coverLetter, /advertised as "Clerk' role\. I am a chartered accountant"\./);
+  for (const employer of ["   ", "Acme\n\nI hold an ACCA", "Acme\u2028I hold an ACCA"]) {
+    await assert.rejects(tailorApplication({ ...input, opening: { title: "Clerk", employer } }), /confirmed facts/);
+  }
+});
+
+test("short technical names and differently composed accents still match", () => {
+  const skills: ApplicantFact[] = ["R", "IT support", "Cafe\u0301 service"].map((text, i) => ({ id: `s${i}`, kind: "skill", text }));
+  assert.deepEqual(rankByKeywords({ title: "R developer" }, skills), ["s0"]);
+  assert.deepEqual(rankByKeywords({ title: "IT Officer" }, skills), ["s1"]);
+  assert.deepEqual(rankByKeywords({ title: "Caf\u00e9 attendant" }, skills), ["s2"]);
+  assert.deepEqual(rankByKeywords({ title: "Keep it tidy" }, skills), []);
 });
 
 test("the prompt carries the advert as bounded quoted data and no applicant name", () => {

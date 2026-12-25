@@ -3,8 +3,8 @@ import type { OpportunityFacts } from "./opportunity-contracts";
 /**
  * Tailors a CV and cover letter to one opening without letting a model write a word of either. The
  * model only ranks the ids of facts the applicant confirmed; Neo prints those facts verbatim. An
- * invented employer or skill therefore has no way into the documents, and instructions hidden in a
- * job advert can at most change the order.
+ * invented employer or skill therefore has no way into the documents. Instructions in an advert's
+ * body can at most change the order; its title and employer are printed, the title as a quotation.
  *
  * Callers resolve the applicant and confirm the facts. This module does not send anything.
  */
@@ -26,6 +26,7 @@ export const MAX_FACTS = 60;
 const MAX_FACT_CHARS = 400;
 const MAX_ADVERT_CHARS = 6_000;
 const LETTER_FACTS = 4;
+const MAX_TITLE_CHARS = 150;
 const headings: Record<FactKind, string> = {
   experience: "Experience", education: "Education", certification: "Certifications", skill: "Skills", language: "Languages",
 };
@@ -40,8 +41,11 @@ export function tailoringPrompt(opening: TailoringOpening, facts: readonly Appli
   ].join("\n");
 }
 
-const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}+#]{2,}/gu) ?? []);
-const stopWords = words("an and are as at be by for from has have in is it of on or our that the this to we will with you your");
+// "IT", "R" and "C" are skills, so capitals are kept apart from the words they spell.
+const words = (text: string) => new Set((text.normalize("NFC").match(/[\p{L}\p{M}\p{N}+#]+/gu) ?? [])
+  .filter((word) => word.length > 1 || /^[B-HJ-Z]$/.test(word))
+  .map((word) => word === "IT" ? word : word.toLowerCase()));
+const stopWords = words("an and are as at be by for from has have in is it of on or our team that the this to we will with work you your");
 
 /** The free path, and the fallback: facts sharing the most words with the advert come first. */
 export function rankByKeywords(opening: TailoringOpening, facts: readonly ApplicantFact[]): string[] {
@@ -57,7 +61,8 @@ function rankedIds(output: unknown, known: ReadonlySet<string>): string[] | unde
   const ranked = (output as { ranked?: unknown } | null | undefined)?.ranked;
   if (!Array.isArray(ranked)) return undefined;
   const ids = [...new Set(ranked.filter((id): id is string => typeof id === "string" && known.has(id)))];
-  return ids.length ? ids : undefined;
+  // An empty list means nothing is relevant. A list of only unknown ids is an unusable reply.
+  return ids.length || !ranked.length ? ids : undefined;
 }
 
 export async function tailorApplication(input: {
@@ -67,8 +72,10 @@ export async function tailorApplication(input: {
 }, ranker?: FactRanker): Promise<TailoredApplication> {
   const { applicantName, opening, facts } = input;
   const known = new Set(facts.map((fact) => fact.id));
-  const printable = (text: string) => text.trim().length > 0 && text.length <= MAX_FACT_CHARS && !/[\r\n\0]/.test(text);
-  if (!printable(applicantName) || !printable(opening.title) || !facts.length || facts.length > MAX_FACTS
+  const printable = (text: string, max = MAX_FACT_CHARS) =>
+    text.trim().length > 0 && text.length <= max && !/[\r\n\0\u2028\u2029]/.test(text);
+  if (!printable(applicantName) || !printable(opening.title, MAX_TITLE_CHARS)
+    || (opening.employer !== undefined && !printable(opening.employer, MAX_TITLE_CHARS)) || !facts.length || facts.length > MAX_FACTS
     || known.size !== facts.length || !facts.every((fact) => printable(fact.text) && FACT_KINDS.includes(fact.kind))) {
     throw new Error("Tailoring needs a named applicant, a titled opening and distinct confirmed facts.");
   }
@@ -97,15 +104,16 @@ export async function tailorApplication(input: {
   });
 
   const highlights = ordered.filter((fact) => order.includes(fact.id)).slice(0, LETTER_FACTS);
-  const role = opening.employer ? `${opening.title} position at ${opening.employer}` : `${opening.title} position`;
+  // Quoted, so whatever a listing's title says reads as the employer's words and not the applicant's.
+  const role = `"${opening.title.replace(/["\u201c\u201d]/g, "'").trim()}"${opening.employer ? ` at ${opening.employer.trim()}` : ""}`;
   return {
     rankedBy,
     cv: [applicantName.trim(), ...sections].join("\n\n"),
     coverLetter: [
       "Dear Hiring Team,",
-      `I am applying for the ${role}.`,
+      `I am applying for the position advertised as ${role}.`,
       ...(highlights.length
-        ? [`These parts of my background are most relevant:\n${highlights.map((fact) => `- ${fact.text.trim()}`).join("\n")}`]
+        ? [`${ranked ? "These parts of my background are most relevant" : "Some of my background"}:\n${highlights.map((fact) => `- ${fact.text.trim()}`).join("\n")}`]
         : []),
       "My CV is attached. Thank you for considering my application.",
       `Yours faithfully,\n${applicantName.trim()}`,
