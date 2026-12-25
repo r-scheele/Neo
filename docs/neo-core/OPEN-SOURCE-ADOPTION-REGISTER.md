@@ -1,11 +1,8 @@
 # Open-Source Adoption Register
 
-Last updated: 2026-12-22. Part of [#173](https://github.com/r-scheele/Neo/issues/173).
+Last updated: 2026-12-23. Part of [#173](https://github.com/r-scheele/Neo/issues/173).
 
-**Nothing in this register has been adopted yet.** No listed project has been added as a
-production dependency because of this research, and no code or tests have been copied from
-one. "Adopt" and "Adapt" are recommendations for the named issue. Neo already used
-Playwright for tests before this research.
+**One item is now in use:** `entities` 8.1.0 for [#810](https://github.com/r-scheele/Neo/issues/810), recorded below. Every other listed project remains a recommendation or a conditional decision for its named issue. No code or tests were copied from an upstream project. Neo already used Playwright for tests before this research.
 
 The tables give one line per project. [Component records](#component-records) hold the
 operational detail for everything recommended.
@@ -80,6 +77,9 @@ name the source in the pull request.
 | Browser Use | [browser-use/browser-use](https://github.com/browser-use/browser-use) | `68dd14f0b5203a086dac0f50acee6b3322e4bd7f` | MIT | Avoid | Nothing | None | #171 |
 | Steel | [steel-dev/steel-browser](https://github.com/steel-dev/steel-browser) | `057e845fa9332d9d9592a5bc3efe8811a4bbe7eb` | Apache-2.0 | Avoid for now | Nothing | None | #171 |
 | Skyvern | [Skyvern-AI/skyvern](https://github.com/Skyvern-AI/skyvern) | `f41daf5e013d634c14ba2fc6eb9880df03eaeaf3` | AGPL-3.0 | Avoid | Nothing | Do not copy | #171 |
+| entities | [fb55/entities](https://github.com/fb55/entities) | `c71f5625c6bb604c63fb62ff500736b4563c4c00` (v8.1.0) | BSD-2-Clause; no transitive dependencies | **Adopt (in use)** | HTML entity decoding for the #810 internal bounded parser | Keep BSD-2 notice if shipped | #810 |
+| node-html-parser | [taoqf/node-html-parser](https://github.com/taoqf/node-html-parser) | `b355073208b74f6d54c24ea39350defa57079437` (v9.0.22) | MIT | Avoid for #810 | Nothing; DOM parser needed a second scanner whose grammar diverged and malformed input caused quadratic CPU | Do not copy | #810 |
+| Cheerio | [cheeriojs/cheerio](https://github.com/cheeriojs/cheerio) | `e3c7aaf9ed64fe3cb9a181e58a41c0fdd6dbfbfc` (v1.2.0) | MIT; transitive BSD-2-Clause, ISC, MIT | Avoid at this version | Nothing; audit reported unresolved high advisories | Do not copy | #810 |
 
 ## Document scanning and extraction
 
@@ -221,6 +221,20 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 - **Maintenance owner:** unassigned; the #642 benchmark owner must accept it.
 - **Exit plan:** delete the benchmark image; nothing in Neo may depend on it.
 - **Integration-test evidence:** pending.
+
+### entities 8.1.0 (in use for #810)
+
+- **Decision and issue:** adopt for #810. `platform/neo-api/package.json` pins `"entities": "8.1.0"`; used only in `platform/neo-api/src/neo-core/public-read.ts` via `decodeHTML`. HTML and feed-XML parsing/tokenising are implemented internally in that module as strict bounded linear scanners, with no DOM parser dependency.
+- **Why:** bounded static HTML/XML extraction needs entity decoding, not a general-purpose DOM library. A dedicated entity decoder keeps the runtime dependency tree to one small dependency and lets the parser enforce element/depth/attribute caps during a single linear pass.
+- **Alternatives:** Cheerio 1.2.0 (MIT) was rejected because `npm audit --omit=dev --audit-level=high --workspace @neo/api` reported 9 vulnerabilities (8 high, 1 moderate) in its locked transitive tree with no non-breaking fix (reproduced in `cheerio-audit-1.2.0.json`). `node-html-parser` 9.0.22 (MIT, 0 audit findings) was then evaluated and rejected after repeated independent reviews found its tokenizer diverged from any separate pre-parse bounds scanner and malformed/in-limit inputs triggered quadratic synchronous CPU and memory (for example malformed declarations/comments/quotes and deeply nested tags); replacing the DOM parser removed that duplication. Plain regex parsing was rejected as error-prone.
+- **Version:** 8.1.0, upstream tag commit `c71f5625c6bb604c63fb62ff500736b4563c4c00` read 2026-12-23. Exact pin.
+- **Licences and transitive dependencies:** BSD-2-Clause; `entities@8.1.0` declares no runtime dependencies (verified in `platform/neo-api/node_modules/entities/package.json` and `package-lock.json`). The package LICENSE file is present; no code copied.
+- **Runtime and operations:** in-process pure JavaScript/TypeScript; no service, credential or configuration. Node 24.16.0 used for verification. `createPublicReader` snapshots and freezes the validated policy. The internal HTML scanner rejects more than 20,000 elements, nesting deeper than 256, more than 20,000 attributes total or more than 64 attributes on one element, and malformed tags/attributes, unterminated comments/quotes/raw-text elements or declarations/PIs; it extracts links, meta fields, title, bounded JSON-LD scripts and text in the same linear pass and ignores inert `<template>` content. Response bytes, text characters, links, JSON-LD and feed entries remain separately capped. The XML feed scanner caps elements (10,000), attributes (10,000 total/64 per element), nesting (128), DOCTYPE/entity declarations and unsupported versions/namespaces. npm locks the decoder under the API workspace; existing workspace dependencies are otherwise unchanged except lockfile normalisation.
+- **Security notes:** only parsed untrusted response bodies; no scripts execute, no browser, no network, no cookies. Decoded text/attributes are bounded untrusted data; JSON-LD objects are copied with own-property definitions so `__proto__`/`constructor` keys cannot mutate prototypes. Entity lookup uses standard named/numeric decoding only. Redirects and non-public addresses are refused by the existing #758 guard before any socket; 401/403 stay denied and are not retried; unsolicited 304 is refused.
+- **Actual modifications:** none to upstream code; only the public `decodeHTML` API is called.
+- **Maintenance owner:** repository owner `r-scheele` for `@neo/api`, with the #810 follow-ups recorded in `docs/neo-core/FIRECRAWL-READS.md`; review before any major upgrade.
+- **Exit plan:** `createPublicReader` returns Neo-owned `PublicPage`/`PublicFeed` types. The internal scanner/XML parser and decoder are isolated in `public-read.ts`; replace the decoder import or scanner helpers without changing callers or stored fields, then re-run the same fixtures and audit.
+- **Integration-test evidence:** `platform/neo-api/test/public-read.test.ts` — focused fixture tests pass on Node 24.16.0 via `cd platform/neo-api && node --test --test-concurrency=1 --import tsx --test-reporter=spec test/public-read.test.ts`; no live HTTP request. `platform/neo-api` `npm audit --omit=dev --audit-level=high` reports 0 vulnerabilities. The #758 guard's 304 test runs in `platform/neo-api/test/guarded-https.test.ts`.
 
 ### Firecrawl hosted API, through Neo's own client
 
