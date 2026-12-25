@@ -1,3 +1,6 @@
+import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
+import { sweepNotificationDigests } from "../shared/notifications/store";
+import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
@@ -334,8 +337,20 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     : undefined;
   // Local/test mocks overlay the route-gated provider adapters for outbound sends only; verified Meta status receipts use the provider adapters.
   const applicationQueueAdapters = applicationAdapters ? new Map([...applicationMessageAdapters, ...applicationAdapters]) : applicationMessageAdapters;
+  const notificationsEnabled = env.NEO_NOTIFICATION_DISPATCH_ENABLED === true
+    && (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER && whatsappProvider.name === "mock";
+  const notifications: NotificationRuntime = {
+    enabled: notificationsEnabled,
+    environment: env.APP_ENV,
+    routes: whatsappRoutesById,
+    maxTemplateAgeMs: (env.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? 24) * 3_600_000,
+    adapters: new Map([...whatsappProvidersByRouteId].filter(([, provider]) => notificationsEnabled && provider.name === "mock")
+      .map(([routeId, provider]) => [routeId, createNotificationWhatsAppAdapter(provider)])),
+  };
+  let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
+      ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
         recipients: new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
         async certifyRoute(tx, routeId) {
@@ -478,10 +493,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
+        if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
+          lastNotificationSweep = Date.now();
+          await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo notification digest sweep failed", durableWorkerFailureCode(error));
+          });
+        }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, notificationsEnabled }, { workerId });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
@@ -841,6 +862,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             environment: env.APP_ENV,
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
+            allowMockNotificationRoute: notificationsEnabled,
             prepareSensitiveEvent: async (event) => {
               const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
               if (env.COMMERCE_WHATSAPP_ENABLED === false || !isIdentityFlow) return event;

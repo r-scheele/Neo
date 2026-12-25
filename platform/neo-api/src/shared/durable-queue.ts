@@ -8,13 +8,14 @@ import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, wi
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
+export const NEO_NOTIFICATION = "neo_notification" as const;
 export const NEO_APPLICATION_MESSAGE = "neo_application_message" as const;
 export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
 export const NEO_BROWSER_STEP = "neo_browser_step" as const;
 export const NEO_PROCEDURE_STEP = "neo_procedure_step" as const;
 export const NEO_PROVIDER_CAPABILITY = "neo_provider_capability" as const;
 export const DURABLE_DISPATCH_COMMAND_TYPES: readonly string[] = [NEO_PROVIDER_CAPABILITY];
-export type OutboxCommandType = typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
+export type OutboxCommandType = typeof NEO_NOTIFICATION | typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
   | typeof NEO_PROVIDER_CAPABILITY | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
@@ -239,7 +240,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
 }
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string;
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
@@ -256,6 +257,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
            AND command.privacy_erased_at IS NULL
            AND ($6 OR command.command_type <> 'neo_scheduled_action')
+           AND ($10 OR command.command_type <> 'neo_notification')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
            AND NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
@@ -277,15 +279,15 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step')
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
              OR command.command_type = ANY($9::text[])
-             OR (command.domain = 'neo-registration' AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
+             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
            lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
          FROM candidate WHERE command.id = candidate.id
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
          RETURNING command.*, candidate.lease_exhausted`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES],
+        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -300,7 +302,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
        WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
           OR (command.status = 'processing' AND command.lease_expires_at <= $2))
        AND ($3 OR command.command_type <> 'neo_scheduled_action')
-       AND command.command_type <> 'neo_browser_step'
+       AND command.command_type NOT IN ('neo_browser_step', 'neo_notification')
        AND NOT EXISTS (
          SELECT 1 FROM outbox_commands earlier
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -545,6 +547,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
   scheduledOutbox?: ScheduledOutboxHandler;
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
+  notificationsEnabled?: boolean;
 }, options: {
   workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void;
 } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
@@ -565,6 +568,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   }
   const outbox = await claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
+    includeNotifications: handlers.notificationsEnabled,
   });
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
     await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
@@ -628,8 +632,9 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
 
-function usesFencedOutboxClaim(command: { domain: string; commandType: string }): boolean {
-  return command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
+function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string }): boolean {
+  return command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
+    || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
     || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
 
@@ -886,6 +891,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     const before = await getOutboxCommand(transaction, id);
     if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
+    if (before.commandType === NEO_NOTIFICATION) throw new Error("Proactive notifications cannot be replayed through the generic outbox.");
     if (before.commandType === NEO_APPLICATION_MESSAGE) throw new Error("Programme messages require verified provider evidence before reconciliation.");
     if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
     if (usesDurableOutboxDispatch(before)) throw new Error("Durable dispatch commands cannot be replayed through the generic outbox.");
@@ -1015,7 +1021,8 @@ export async function previewDurableOutboxClose(db: AppDatabase, id: string, era
   return {
     providerOutcome: durableProviderOutcome(command),
     providerReference: command.privacyErasedAt ? undefined : command.providerReference,
-    available: usesDurableOutboxDispatch(command) && command.status === "reconciling" && Boolean(command.privacyErasedAt) === erased,
+    available: (usesDurableOutboxDispatch(command) || command.commandType === NEO_NOTIFICATION)
+      && command.status === "reconciling" && Boolean(command.privacyErasedAt) === erased,
     revision: sha256(canonicalJson({ erased, command })),
   };
 }
@@ -1032,20 +1039,23 @@ export async function closeDurableOutboxReconciliationUnknown(
   return closeDurableOutboxUnknown(db, id, actor, note, false, now, revision);
 }
 
+export async function requireOperationsAdmin(tx: AppDatabase, actor: AuditActor) {
+  const operator = actor.actorType !== "admin" ? undefined : await tx.queryOne<{ roles_json: string }>(
+    "SELECT roles_json FROM users WHERE id = $1 AND identity_state = 'active' FOR SHARE", [actor.actorId],
+  );
+  const roles: unknown = operator ? JSON.parse(operator.roles_json) : [];
+  if (!Array.isArray(roles) || !roles.some((role) => role === "ops_admin" || role === "super_admin")) {
+    throw new Error("Only an operations administrator can close a dispatch case.");
+  }
+}
+
 async function closeDurableOutboxUnknown(
   db: AppDatabase, id: string, actor: AuditActor, note: string, erased: boolean, now: string, revision?: string,
 ) {
-  if (actor.actorType !== "admin") throw new Error("Only an operations administrator can close a dispatch case.");
   const reason = required(note, "Operator note");
   if (reason.length > 1000) throw new Error("Operator note must be at most 1000 characters.");
   return db.transaction(async (tx) => {
-    const operator = await tx.queryOne<{ roles_json: string }>(
-      "SELECT roles_json FROM users WHERE id = $1 AND identity_state = 'active' FOR SHARE", [actor.actorId],
-    );
-    const roles: unknown = operator ? JSON.parse(operator.roles_json) : [];
-    if (!Array.isArray(roles) || !roles.some((role) => role === "ops_admin" || role === "super_admin")) {
-      throw new Error("Only an operations administrator can close a dispatch case.");
-    }
+    await requireOperationsAdmin(tx, actor);
     const row = await tx.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
     if (!row || !usesDurableOutboxDispatch({ commandType: row.command_type })
         || Boolean(row.privacy_erased_at) !== erased || row.status !== "reconciling") {
@@ -1085,7 +1095,8 @@ export async function resolveOutboxReconciliation(
   const durable = usesDurableOutboxDispatch(before);
   if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
   if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
-  const lateMessageDelivery = input.outcome === "succeeded" && before.commandType === NEO_APPLICATION_MESSAGE && before.status === "dead_letter";
+  const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
+    && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
   if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();
@@ -1108,6 +1119,14 @@ export async function resolveOutboxReconciliation(
     if (!providerReference || (!registeredEvidence && !await hasLocalProviderEvidence(db, before, providerReference))) {
       throw new Error("Cannot mark reconciliation succeeded without matching local payment, shipment, or message evidence.");
     }
+  }
+  if (before.commandType === NEO_NOTIFICATION) {
+    if (!input.providerReference || !input.evidence?.verified || input.evidence.contractVersion !== before.commandContractVersion
+      || input.evidence.providerReference !== input.providerReference || !await db.queryOne(
+        `SELECT 1 FROM neo_notification_attempts attempt JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
+         WHERE delivery.outbox_id = $1 AND attempt.provider_reference = $2 AND attempt.state = ANY($3::text[])`,
+        [id, input.providerReference, input.outcome === "failed" ? ["failed"] : ["accepted", "delivered", "read"]],
+      )) throw new Error("Notification reconciliation requires a verified delivery receipt.");
   }
   if (before.commandType === NEO_APPLICATION_MESSAGE && input.outcome === "failed") {
     const reportedReference = input.providerReference ?? before.providerReference;
@@ -1146,7 +1165,7 @@ export async function resolveOutboxReconciliation(
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);
-    const snapshot = (command: OutboxCommand) => command.commandType === NEO_APPLICATION_MESSAGE || usesDurableOutboxDispatch(command)
+    const snapshot = (command: OutboxCommand) => command.commandType === NEO_NOTIFICATION || command.commandType === NEO_APPLICATION_MESSAGE || usesDurableOutboxDispatch(command)
       ? { status: command.status, reconciliationStatus: command.reconciliationStatus }
       : command;
     await insertAuditLogAsync(transaction, {
