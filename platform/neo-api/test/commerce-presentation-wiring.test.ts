@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
-import { getChatSession, ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { getChatSession, ingestWhatsAppWebhook, messageEventsForSession, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 
 /**
  * #624 Commerce wiring slice: the category-browse list is rendered through the shared presentation
@@ -187,5 +187,111 @@ test("a non-text turn retires the category offer", async () => {
     const rawBody = JSON.stringify({ eventId: "cat-image-2", providerMessageId: "cat-image-2-message", fromPhoneNumber: "+2348070000001", messageType: "location", body: "location shared" });
     await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody) });
     assert.equal(await storedOfferId(db, first.session.id), undefined);
+  });
+});
+
+/** Starts a seller step; the deterministic mock planner does not open one from these phrases. */
+async function ingestAsSeller(db: AppDatabase, eventId: string, body: string, intent: "seller_registration" | "product_creation") {
+  const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-message`, fromPhoneNumber: "+2348070000001", messageType: "text", body });
+  return ingestWhatsAppWebhook(db, {
+    rawBody,
+    signature: createMockWhatsAppSignature(rawBody),
+    conversationPlanner: {
+      name: "seller-step-planner",
+      plan: () => ({ intent, roleContext: "seller", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test plan" }),
+    },
+  });
+}
+
+async function inboundBodies(db: AppDatabase, sessionId: string): Promise<string[]> {
+  return (await messageEventsForSession(db, sessionId)).filter((message) => message.direction === "inbound").map((message) => message.body ?? "");
+}
+
+test("browsing categories during a seller step stores no offer, so a later number is not rewritten", async () => {
+  await withDb(async (db) => {
+    await ingestAsSeller(db, "cat-seller-0", "Register my shop", "seller_registration");
+    await ingestAsSeller(db, "cat-seller-1", "Add product", "product_creation");
+    const drafting = await ingest(db, "cat-seller-2", "Elim table water 50cl");
+    assert.ok((drafting.session.metadata as { productCreation?: { title?: string } }).productCreation?.title, "a product draft is waiting on an answer");
+    const browse = await ingest(db, "cat-seller-3", "browse categories");
+    assert.deepEqual(rawPayloadRows(browse.outboundMessage).map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.equal(await storedOfferId(db, browse.session.id), undefined);
+    const answer = await ingest(db, "cat-seller-4", "2");
+    assert.equal(answer.message.body, "2");
+  });
+});
+
+test("an offer is not resolved once the conversation has moved off category browsing", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-moved-1", "show me categories");
+    await db.execute("UPDATE chat_sessions SET state = 'buyer_order_paid' WHERE id = $1", [first.session.id]);
+    const foodRow = rawPayloadRows(first.outboundMessage).find((row) => row.title === "Food")!;
+    const tapped = await ingest(db, "cat-moved-2", foodRow.id, undefined, "interactive");
+    assert.match(outboundBody(tapped.outboundMessage), /out of date/i);
+  });
+});
+
+test("a newer outbound prompt retires the offer", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-prompt-1", "show me categories");
+    const foodRow = rawPayloadRows(first.outboundMessage).find((row) => row.title === "Food")!;
+    await sendWhatsAppMessage(db, { toPhoneNumber: "+2348070000001", messageType: "text", body: "How many do you want?" });
+    const typed = await ingest(db, "cat-prompt-2", "2");
+    assert.ok((await inboundBodies(db, typed.session.id)).includes("2"));
+    assert.equal(typed.message.body, "2");
+    const tapped = await ingest(db, "cat-prompt-3", foodRow.id, undefined, "interactive");
+    assert.match(outboundBody(tapped.outboundMessage), /out of date/i);
+  });
+});
+
+test("the late-event notice retires the offer", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-late-1", "show me categories");
+    const foodRow = rawPayloadRows(first.outboundMessage).find((row) => row.title === "Food")!;
+    const rawBody = JSON.stringify({ eventId: "cat-late-2", providerMessageId: "cat-late-2-message", fromPhoneNumber: "+2348070000001", messageType: "text", body: "hello" });
+    await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), lateEvent: true });
+    const tapped = await ingest(db, "cat-late-3", foodRow.id, undefined, "interactive");
+    assert.match(outboundBody(tapped.outboundMessage), /out of date/i);
+  });
+});
+
+test("the inbound record keeps what the buyer typed", async () => {
+  await withDb(async (db) => {
+    await ingest(db, "cat-raw-1", "show me categories");
+    const typed = await ingest(db, "cat-raw-2", "the first one");
+    assert.equal(typed.message.body, "the first one");
+  });
+});
+
+test("concurrent copies of a stale tap produce one reply and no error", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-race-1", "show me categories");
+    const foodRow = rawPayloadRows(first.outboundMessage).find((row) => row.title === "Food")!;
+    await ingest(db, "cat-race-2", "show me categories");
+    const copies = await Promise.all([1, 2, 3, 4].map(() => ingest(db, "cat-race-3", foodRow.id, undefined, "interactive")));
+    assert.equal(copies.filter((copy) => !copy.duplicate).length, 1);
+  });
+});
+
+test("a prompt sent between reading the offer and handling the reply forces a retry", async () => {
+  await withDb(async (db) => {
+    await ingest(db, "cat-window-1", "show me categories");
+    let raced = false;
+    const racingDb = new Proxy(db, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "transaction") return typeof value === "function" ? value.bind(target) : value;
+        return async (work: (transaction: AppDatabase) => Promise<unknown>) => {
+          if (!raced) {
+            raced = true;
+            await sendWhatsAppMessage(db, { toPhoneNumber: "+2348070000001", messageType: "text", body: "How many do you want?" });
+          }
+          return target.transaction(work);
+        };
+      },
+    });
+    await assert.rejects(ingest(racingDb, "cat-window-2", "2"), /state conflict/i);
+    const retried = await ingest(db, "cat-window-2", "2");
+    assert.equal(retried.message.body, "2");
   });
 });

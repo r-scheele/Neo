@@ -511,10 +511,12 @@ export async function ingestWhatsAppWebhook(
   // Resolve an engine-rendered category-browse offer before any planner/model work, so a matched tap or
   // typed reply (number, ordinal, exact label) performs no model call. Any later turn retires the offer.
   const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
-  const categoryResolution = resolveCommerceCategoryBrowseOffer(existingSession, event, now);
+  const categoryResolution = await resolveCommerceCategoryBrowseOffer(db, existingSession, event, now);
   if (categoryResolution.kind === "stale_tap") {
     return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity });
   }
+  // The stored message keeps what the buyer sent; only the parsers see the resolved category.
+  const inboundBody = event.body;
   if (categoryResolution.kind === "matched") event = { ...event, body: categoryResolution.reply };
   const existingSender = event.forwarded ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
   const existingSenderMerchant = existingSender ? await merchantForOwner(db, existingSender.id) : undefined;
@@ -815,6 +817,10 @@ export async function ingestWhatsAppWebhook(
     }
 
     const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity);
+    // The reply was resolved before this transaction; retry if the conversation moved on since then.
+    if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
+      throw new Error("Conversation state conflict; retry this inbox event.");
+    }
     const storedMetadata = readChatMetadata(session);
     const activeMetadata = pureGreetingRequested || categoryBrowseRequested
       ? storedMetadata
@@ -1579,7 +1585,7 @@ export async function ingestWhatsAppWebhook(
       provider.name,
       required(event.providerMessageId, "Provider message id"),
       event.messageType,
-      nullable(event.body),
+      nullable(inboundBody),
       nullable(event.mediaUrl),
       parsedIntent,
       nullable(plan.providerResponseId),
@@ -1882,7 +1888,8 @@ export async function ingestWhatsAppWebhook(
       currentIntent = preserved ? (chatIntentValue(session.currentIntent) ?? "buyer_discovery") : "buyer_discovery";
       roleContext = preserved ? session.roleContext : "buyer";
       state = preserved ? session.state : "buyer_discovery_search";
-      const renderedCategoryBrowse = renderCategoryBrowseOffer(session, event.eventId, now);
+      // With a step waiting on an answer, send the plain list so a later number still answers that step.
+      const renderedCategoryBrowse = !preserved && !hasUnfinishedDraft(activeMetadata) ? renderCategoryBrowseOffer(session, event.eventId, now) : undefined;
       nextMetadata = {
         ...(preserved ? metadata : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } }),
         ...(renderedCategoryBrowse ? { presentation: { ...metadata.presentation, categoryBrowseOffer: renderedCategoryBrowse.offer } } : {}),
@@ -1894,6 +1901,7 @@ export async function ingestWhatsAppWebhook(
         renderedCategoryBrowse?.content ?? categoryBrowseMessage(),
         now,
       );
+      if (renderedCategoryBrowse) nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, categoryBrowseMessageId: outboundMessage.id } };
     } else if (isPrivacyRequest) {
       currentIntent = "privacy_request";
       roleContext = roleContextForUser(user);
@@ -12117,15 +12125,17 @@ type CommerceCategoryBrowseResolution =
  * the existing parser recognises (its `args.reply`). A tap on any other category list (retired, expired,
  * superseded or another participant's) is stale. Everything else is an ordinary message.
  */
-function resolveCommerceCategoryBrowseOffer(
+async function resolveCommerceCategoryBrowseOffer(
+  db: AppDatabase,
   session: ChatSessionRecord | undefined,
   event: WhatsAppInboundWebhookEvent,
   now: string,
-): CommerceCategoryBrowseResolution {
+): Promise<CommerceCategoryBrowseResolution> {
   const body = event.body?.trim() ?? "";
   const tappedId = event.messageType === "interactive" && offerIdFromControlId(body)?.startsWith(CATEGORY_BROWSE_OFFER_ID_PREFIX) ? body : undefined;
   const offer = session ? readChatMetadata(session).presentation?.categoryBrowseOffer : undefined;
   const resolution = session && offer && (event.messageType === "text" || event.messageType === "interactive")
+    && await isCategoryBrowsePromptCurrent(db, session)
     ? resolveOfferReply(offer, tappedId ? { tappedId } : { text: body }, {
         participant: session.id,
         workspace: "neo",
@@ -12143,6 +12153,26 @@ function resolveCommerceCategoryBrowseOffer(
   return tappedId ? { kind: "stale_tap" } : { kind: "none" };
 }
 
+function hasUnfinishedDraft(metadata: ChatMetadata): boolean {
+  return [metadata.sellerRegistration, metadata.productCreation, metadata.sellerOrders, metadata.sellerCustomers]
+    .some((draft) => draft && draft.step !== "completed")
+    || Boolean(metadata.buyerReturn && metadata.buyerReturn.step !== "submitted");
+}
+
+/**
+ * True while the category list is still the question being asked: nothing is waiting on the buyer and no
+ * newer message (payment notice, notification, late-event notice) has been sent to the conversation.
+ */
+async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessionRecord): Promise<boolean> {
+  const metadata = readChatMetadata(session);
+  if (session.state !== "buyer_discovery_search" || !isIdleForBuyerBrowse(session.state, metadata) || hasUnfinishedDraft(metadata)) return false;
+  const latest = await db.queryOne<{ id: string }>(
+    "SELECT id FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1",
+    [session.id],
+  );
+  return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
+}
+
 /** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
 async function answerStaleCategoryBrowseTap(
   db: AppDatabase,
@@ -12150,6 +12180,16 @@ async function answerStaleCategoryBrowseTap(
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
   const { event, provider, now } = input;
   return db.transaction(async (transaction) => {
+    // Concurrent redeliveries of one tap queue here, so the later copies see the first one's record.
+    await transaction.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`${provider.name}:${event.eventId}`]);
+    const duplicate = await transaction.queryOne<WebhookEventRow>(
+      "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
+      [provider.name, event.eventId],
+    );
+    if (duplicate) {
+      const message = await getMessageEvent(transaction, duplicate.message_event_id);
+      return { session: await getChatSession(transaction, message.chatSessionId), message, duplicate: true };
+    }
     const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
     const messageId = createSortableId(new Date(now));
     await transaction.execute(

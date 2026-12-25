@@ -189,6 +189,8 @@ type ConversationPresentationMetadata = {
   greetingSequence?: number;
   /** The current category-browse offer rendered through the shared presentation engine, stored in existing session metadata. */
   categoryBrowseOffer?: PresentationOffer;
+  /** The outbound message that showed the offer; any newer outbound message retires it. */
+  categoryBrowseMessageId?: string;
 };
 
 export type ChatMetadata = {

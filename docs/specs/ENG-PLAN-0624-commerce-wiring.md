@@ -20,12 +20,14 @@ journey — is now rendered and resolved through the shared presentation engine:
     serializable `PresentationOffer`) and returns the payload plus the offer.
   - `resolveCommerceCategoryBrowseOffer` consumes the offer **before any planner/model work**: a matched
     tap or typed reply (number, ordinal, exact label) is handed back as the parser value.
-  - The offer that was open when a turn arrived is retired at the end of that turn, whatever the message
-    type, so a later `"2"` cannot pick a stale category. A list rendered during the turn has a new offer id
-    and is kept.
-  - A tap on a retired, expired, superseded or foreign category list (`cbrowse-` control ids) is answered
-    by `answerStaleCategoryBrowseTap`: it records the inbound event for dedupe, replies that the list is
-    out of date, and writes no conversation state.
+  - The offer is stored only when nothing is waiting on an answer (no checkout or order step, no
+    unfinished seller draft or return). Otherwise the old label-id list is sent.
+  - It resolves only while the session is still `buyer_discovery_search` and the list is the latest
+    outbound message, so a payment notice, notification or late-event notice retires it.
+  - The offer open when a turn arrived is cleared at the end of that turn, whatever the message type.
+  - The inbound message is stored as the buyer sent it; only the parsers see the resolved category.
+  - A tap on a list that no longer resolves (`cbrowse-` control ids) gets an out-of-date reply and writes
+    no conversation state. Concurrent redeliveries are deduplicated under a per-event advisory lock.
 - Storage is the **existing** `chat_sessions.metadata_json` `presentation` field
   (`ConversationPresentationMetadata.categoryBrowseOffer` in
   `platform/neo-api/src/shared/commerce-conversation-contracts.ts`). No migration, no new table.
@@ -90,11 +92,18 @@ boundary, so it is left unchanged and listed as remaining work.
    mint/verify moved alongside).
 4. Seller order/customer/purchase lists and the low-risk follow-up buttons.
 
+## Known limit: read before transaction
+
+The reply is resolved before the handling transaction, then rechecked inside it; a prompt sent in between
+raises a state conflict so the event is retried. A writer that does not lock the session can still commit
+between that recheck and this turn's commit.
+
 ## 6. Test coverage
 
 `platform/neo-api/test/commerce-presentation-wiring.test.ts`: render and stored offer; tapped category;
-typed `"2"`, `"the first one"` and `"food"`; `"rice"` then `"2"`; greeting; re-asking for categories;
-replayed/superseded tap and redelivery; another participant's control id; non-text turn retirement.
+typed number, ordinal and label; free text and greeting; re-asking; replayed, superseded and foreign taps;
+non-text turn; seller step; moved-on state; newer outbound prompt; late-event notice; original inbound
+text; concurrent stale taps; prompt sent between read and transaction.
 
 Not covered here: price change and quote expiry. Category browse carries no price or quote, and the
 confirmation paths that do are unchanged.
