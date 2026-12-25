@@ -1319,6 +1319,15 @@ export async function paymentForOrder(db: AppDatabase, orderId: string): Promise
   return row ? mapPayment(row) : undefined;
 }
 
+/** `paymentForOrder` for several orders in one read, keyed by order id. */
+export async function paymentsForOrders(db: AppDatabase, orderIds: string[]): Promise<Map<string, PaymentRecord>> {
+  const rows = await db.query<PaymentRow>(
+    "SELECT DISTINCT ON (order_id) * FROM payments WHERE order_id = ANY($1::text[]) ORDER BY order_id, created_at DESC, id DESC",
+    [orderIds],
+  );
+  return new Map(rows.map((row) => [row.order_id, mapPayment(row)]));
+}
+
 const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   initiated: ["pending", "failed", "expired"],
   pending: ["confirmed", "failed", "expired"],

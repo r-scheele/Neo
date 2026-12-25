@@ -149,6 +149,17 @@ export async function getUser(db: AppDatabase, id: string): Promise<UserRecord> 
   return mapUser(row);
 }
 
+/** `getUser` for several ids in one read. Throws the same error when any of them is missing. */
+export async function getUsers(db: AppDatabase, ids: string[]): Promise<Map<string, UserRecord>> {
+  if (ids.length === 0) return new Map();
+  const uniqueIds = [...new Set(ids)];
+  const rows = await db.query<UserRow>("SELECT * FROM users WHERE id = ANY($1::text[])", [uniqueIds]);
+  const users = new Map(rows.map((row) => [row.id, mapUser(row)]));
+  const missing = uniqueIds.find((id) => !users.has(id));
+  if (missing !== undefined) throw new Error(`User not found: ${missing}`);
+  return users;
+}
+
 export async function findUserByPhoneNumber(db: AppDatabase, phoneNumber: string): Promise<UserRecord | undefined> {
   const row = await db.queryOne<UserRow>("SELECT * FROM users WHERE phone_number = $1", [required(phoneNumber, "User phone number")]);
   return row ? mapUser(row) : undefined;

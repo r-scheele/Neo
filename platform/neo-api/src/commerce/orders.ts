@@ -556,10 +556,22 @@ export async function ordersForMerchant(
       params,
     );
 
-  return await Promise.all(rows.map(async (row) => {
-    const items = await db.query<OrderItemRow>(ORDER_ITEMS_SQL, [row.id]);
-    return mapOrder(row, items.map(mapOrderItem));
-  }));
+  if (rows.length === 0) return [];
+  const itemRows = await db.query<OrderItemRow>(
+    "SELECT * FROM order_items WHERE order_id = ANY($1::text[]) ORDER BY created_at ASC, id ASC",
+    [rows.map((row) => row.id)],
+  );
+  const items = new Map<string, OrderItemRecord[]>(rows.map((row) => [row.id, []]));
+  for (const item of itemRows) items.get(item.order_id)?.push(mapOrderItem(item));
+  return rows.map((row) => mapOrder(row, items.get(row.id) ?? []));
+}
+
+export async function orderStatusCountsForMerchant(db: AppDatabase, merchantId: string): Promise<Partial<Record<OrderStatus, number>>> {
+  const rows = await db.query<{ status: OrderStatus; count: number }>(
+    "SELECT status, COUNT(*) AS count FROM orders WHERE merchant_id = $1 GROUP BY status",
+    [merchantId],
+  );
+  return Object.fromEntries(rows.map((row) => [row.status, row.count]));
 }
 
 export async function buyerOrderCancellationEligibility(

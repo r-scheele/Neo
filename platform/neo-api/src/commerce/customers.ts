@@ -1,4 +1,4 @@
-import { getUser, type MerchantRecord, type UserRecord } from "./commerce";
+import { getUsers, type MerchantRecord, type UserRecord } from "./commerce";
 import type { AppDatabase } from "../shared/db";
 import type { OrderStatus } from "../shared/domain";
 import { ordersForMerchant, type OrderRecord } from "./orders";
@@ -39,7 +39,8 @@ export async function sellerCustomersForMerchant(
   }
 
   const now = options.now ?? new Date();
-  const customers = await Promise.all([...grouped.entries()].map(([buyerId, orders]) => customerFromOrders(db, buyerId, orders, now)));
+  const buyers = await getUsers(db, [...grouped.keys()]);
+  const customers = [...grouped.entries()].map(([buyerId, orders]) => customerFromOrders(buyers.get(buyerId)!, orders, now));
   const filtered = options.segment ? customers.filter((customer) => customer.segments.includes(options.segment!)) : customers;
 
   return filtered.sort((left, right) => customerPriority(right) - customerPriority(left) || Date.parse(right.lastOrderAt) - Date.parse(left.lastOrderAt));
@@ -115,7 +116,7 @@ export async function sellerFollowUpPermission(
   };
 }
 
-async function customerFromOrders(db: AppDatabase, buyerId: string, orders: OrderRecord[], now: Date): Promise<SellerCustomerRecord> {
+function customerFromOrders(buyer: UserRecord, orders: OrderRecord[], now: Date): SellerCustomerRecord {
   const sortedOrders = [...orders].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
   const unpaidOrders = sortedOrders.filter((order) => UNPAID_STATUSES.has(order.status)).length;
   const confirmedOrders = sortedOrders.filter((order) => SPEND_STATUSES.has(order.status)).length;
@@ -136,7 +137,7 @@ async function customerFromOrders(db: AppDatabase, buyerId: string, orders: Orde
   }
 
   return {
-    buyer: await getUser(db, buyerId),
+    buyer,
     confirmedOrders,
     lastOrderAt,
     orders: sortedOrders,

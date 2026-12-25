@@ -30,7 +30,7 @@ import { BuyerCheckoutFlowError, completeBuyerCheckoutFlowSession, createBuyerCh
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../../../platform/neo-api/src/shared/whatsapp-flow-token";
 import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "../../../platform/neo-api/src/commerce/seller-conversation-actions";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/neo-api/src/commerce/seller-auth";
-import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
+import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getBuyerCart, getMerchantOrderByNumber, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
 import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
@@ -4198,6 +4198,7 @@ async function sellerOrderListReply(
 ): Promise<{ sellerOrders: SellerOrdersMetadata; state: string; outboundMessage: MessageEventRecord; merchant: MerchantRecord }> {
   const orders: OrderRecord[] = [];
   for (const order of await ordersForMerchant(db, merchant.id)) {
+    if (!nextSellerOrderAction(order)) continue;
     const quote = await latestPendingShipmentQuote(db, order.id);
     const booking = quote ? await shipmentBookingStateForQuote(db, quote.id) : undefined;
     if (booking && ["pending", "processing", "retry", "reconciling"].includes(booking.status)) continue;
@@ -9981,7 +9982,8 @@ function sellerCustomerSummaryFact(customer: SellerCustomerRecord): SellerCustom
 async function sellerOrderWorkListFacts(db: AppDatabase, merchant: MerchantRecord): Promise<SellerOrderSummaryToolFact[]> {
   const facts: SellerOrderSummaryToolFact[] = [];
   for (const order of await ordersForMerchant(db, merchant.id)) {
-    const action = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
+    // A quote can only remove or rename an action, so an order without one needs no quote read.
+    const action = nextSellerOrderAction(order) && nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
     if (!action) continue;
     facts.push({
       orderId: order.id,
@@ -10054,8 +10056,8 @@ async function sellerOrderFromSelection(db: AppDatabase, merchantId: string, met
     return order.merchantId === merchantId ? order : undefined;
   }
 
-  const upper = trimmed.toUpperCase();
-  return (await ordersForMerchant(db, merchantId)).find((order) => order.orderNumber.toUpperCase() === upper);
+  // Order numbers are always stored in upper case (createOrderReference).
+  return await getMerchantOrderByNumber(db, merchantId, trimmed.toUpperCase());
 }
 
 function sellerOrderActionFromReply(answer: string): SellerOrderActionIntent | undefined {
@@ -12937,7 +12939,7 @@ async function sellerOrderListMessage(db: AppDatabase, orders: OrderRecord[]): P
     {
       title: "Needs action",
       rows: await Promise.all(orders.map(async (order, index) => {
-        const action = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
+        const action = nextSellerOrderAction(order) && nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
 
         return {
           id: String(index + 1),
