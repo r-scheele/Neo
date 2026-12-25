@@ -602,6 +602,22 @@ test("R1 a backdated dispatch needs room in the current period too, in either or
   }
 });
 
+test("R1 a new version of a limit keeps the cap on an earlier period's spend", async () => {
+  const { input, owner } = await reviewBudget("062");
+  const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+  const limit = (at: Date) => db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','day',$3,100)`, [crypto.randomUUID(), owner.workspaceId, at.toISOString()]);
+  await limit(ago(720));
+  const earlier = { ...input, occurredAt: ago(72) };
+  await settleOperatingCost(db, { ...earlier, attemptId: "spent", outcome: "success", quantity: "1", evidence: "actual",
+    observed: { currency: "NGN", amountMinor: "100" } });
+  const dispatch = async (attemptId: string) => (await reserveOperatingCost(db,
+    { ...earlier, attemptId, estimateNgnMinor: "5" })).kind;
+  assert.equal(await dispatch("before"), "paused");
+  await limit(ago(0));
+  assert.equal(await dispatch("after"), "paused");
+});
+
 const allowance = { currency: "NGN", free: "10", tiers: [{ from: "0", minorPerUnit: "5" }] };
 async function metered(provider: string) {
   await addRate(`${provider}-rate`, { provider, category: "read" }, date, allowance);

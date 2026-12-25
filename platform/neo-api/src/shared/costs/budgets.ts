@@ -42,7 +42,7 @@ export function reserveOperatingCost(db: AppDatabase, input: ReservationRequest)
             CASE period WHEN 'month' THEN interval '1 month' ELSE interval '1 day' END) AT TIME ZONE 'UTC' AS ends_at
         FROM latest l CROSS JOIN LATERAL (
           -- A dispatch counts in the period the work is dated in and in the current one, so both must have room.
-          SELECT $3::timestamptz AS at WHERE l.effective_at <= $3::timestamptz
+          SELECT $3::timestamptz AS at
           UNION ALL SELECT statement_timestamp()
             WHERE l.effective_at > $3::timestamptz OR l.effective_at <= statement_timestamp()
         ) moment
