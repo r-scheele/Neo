@@ -89,7 +89,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Validate canonical WhatsApp Flow assets
-        run: npm run test:flows:local
+        # The full suite below runs the Flow tests, so this step only validates the assets.
+        run: node --import tsx scripts/validate-whatsapp-flow-assets.ts
       - name: Run migrations and the full test suite
         env:
           NEO_TEST_POSTGRES_WORKERS: "4"

@@ -92,7 +92,7 @@ Then refresh the checkout screen in the app and tap Activate.
   to 1–4 (local default 2). Each worker creates and drops its own test database.
   The full suite includes the WhatsApp Lab tests, which require exclusive use of their fixed ports and databases.
   For parallel runs, PostgreSQL needs `max_locks_per_transaction` of at least 256 per worker.
-  For the disposable `db:start` container, set the CI value once and restart it:
+  `db:start` creates its container with the CI value. For a container created before that, set it once and restart:
   ```sh
   docker exec neo-postgres-test psql -U neo -d neo_test -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
   docker restart neo-postgres-test
