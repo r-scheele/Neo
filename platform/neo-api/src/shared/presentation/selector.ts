@@ -58,6 +58,8 @@ export type SelectPresentationOptions = Readonly<{
    * previous `supportsFlow` + `flowToken` behaviour is preserved for backward compatibility.
    */
   flowEligibility?: FlowEligibility;
+  /** "How to continue" copy; without it (or a trusted link) an ineligible Flow fails. */
+  flowFailureText?: string;
 }>;
 
 export type SelectionDecision = Readonly<{
@@ -133,16 +135,21 @@ export function selectPresentation(
           environment: options.flowEligibility.environment,
           purpose: interaction.purpose,
         });
-        if (declared && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
-          // A declared Flow has a text fallback; a body over the Flow limit falls back to text.
-          if (!bodyFits(interaction, L.body)) return bodyTooLongText(0);
+        const usable = declared && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "";
+        if (usable && bodyFits(interaction, L.body)) {
           return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
         }
-        const fallbackReason: FallbackReason = declared ? "flow_unavailable" : "flow_not_declared";
-        return { component: "text", reason: "flow_text_fallback", candidates: [], total: 0, paginated: false, fallbackReason };
-      }
-      // Legacy: no flow eligibility declaration -> the previous boolean/token behaviour.
-      if (capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
+        // A trusted link is handled below. Otherwise the text must say how to continue.
+        if (interaction.trustedLink === undefined) {
+          if (!options.flowFailureText?.trim()) {
+            return { component: "failed", reason: usable ? "body_too_long" : "no_way_forward", candidates: [], total: 0, paginated: false };
+          }
+          if (usable) return bodyTooLongText(0);
+          const fallbackReason: FallbackReason = declared ? "flow_unavailable" : "flow_not_declared";
+          return { component: "text", reason: "flow_text_fallback", candidates: [], total: 0, paginated: false, fallbackReason };
+        }
+      } else if (capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
+        // Legacy: no flow eligibility declaration -> the previous boolean/token behaviour.
         if (!bodyFits(interaction, L.body)) return { component: "failed", reason: "body_too_long", candidates: [], total: 0, paginated: false };
         return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
       }

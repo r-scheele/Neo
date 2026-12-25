@@ -75,14 +75,9 @@ test("appointment booking runs end-to-end through metadata and engine only", () 
   assert.equal(confirmed.status, "resolved");
   if (confirmed.status === "resolved") assert.equal(confirmed.choice.action.id, "appointments.confirm");
 
-  // Cancel and reschedule resolve by exact label.
-  const cancelled = resolveLabel("Cancel appointment");
-  assert.equal(cancelled.status, "resolved");
-  if (cancelled.status === "resolved") assert.equal(cancelled.choice.action.id, "appointments.cancel");
-
-  const rescheduled = resolveLabel("Reschedule");
-  assert.equal(rescheduled.status, "resolved");
-  if (rescheduled.status === "resolved") assert.equal(rescheduled.choice.action.id, "appointments.reschedule");
+  // Cancel and reschedule act on an existing booking, so the pre-booking review never offers them.
+  assert.deepEqual(offer.interaction.choices.map((choice) => choice.label), ["Confirm appointment"]);
+  assert.equal(resolveLabel("Cancel appointment").status, "rejected");
 
   // Restricted actions never resolve by number, and the rejection names what to type.
   assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context("offer-review")), { status: "rejected", reason: "restricted_requires_exact", label: "Confirm appointment" });

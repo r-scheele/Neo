@@ -23,6 +23,8 @@ export type PresentationField = Readonly<{
   required: boolean;
   description?: string;
   optionSource?: PresentationOptionSource;
+  /** Format check for a typed value; the journey driver rejects values that fail it. */
+  validate?: (value: string) => boolean;
 }>;
 
 export type PresentationFollowUp = Readonly<{

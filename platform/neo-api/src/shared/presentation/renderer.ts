@@ -233,6 +233,7 @@ export function renderPresentation(
     offset: options.offset,
     flowToken: options.flowToken,
     flowEligibility: options.flowEligibility,
+    flowFailureText: options.flowFailureText,
   });
 
   if (decision.component === "blocked") return { status: "blocked", reasonCode: decision.blockedReasonCode!, decision };
@@ -346,7 +347,10 @@ export function renderPresentation(
     if (body === undefined) return failedDecision("link_does_not_fit", interaction.choices.length);
     return { status: "rendered", payload: textPayload(body), continuationPayloads: [], offer, decision };
   }
-  const pages = splitTextPages(composedTextBody(interaction), L.textBody);
+  // A Flow that fell back to plain text with no link must still say how to continue.
+  const flowOnly = interaction.publishedFlowReference !== undefined && interaction.choices.length === 0 && interaction.trustedLink === undefined;
+  const body = flowOnly ? `${composedTextBody(interaction)}\n\n${options.flowFailureText}` : composedTextBody(interaction);
+  const pages = splitTextPages(body, L.textBody);
   const [payload, ...continuationPayloads] = pages.map(textPayload);
   return { status: "rendered", payload: payload!, continuationPayloads, offer, decision };
 }

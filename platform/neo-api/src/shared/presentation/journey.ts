@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   assertValidPresentationMetadata,
   deriveFieldInteraction,
@@ -31,11 +32,6 @@ export type Journey = Readonly<{
   values: Readonly<Record<string, unknown>>;
 }>;
 
-function isScalar(value: unknown): value is string | number | boolean {
-  if (typeof value === "number") return Number.isFinite(value);
-  return typeof value === "string" || typeof value === "boolean";
-}
-
 function assertValidValue(
   metadata: CapabilityPresentationMetadata,
   fieldKey: string,
@@ -45,12 +41,43 @@ function assertValidValue(
   if (field === undefined) {
     throw new PresentationValidationError("unknown_field", `No field declared for key "${fieldKey}".`);
   }
-  if (!isScalar(value)) {
+  if (typeof value === "object" || value === undefined) {
     throw new PresentationValidationError("non_scalar", `Field "${fieldKey}" must be a finite scalar value.`);
   }
-  if (field.optionSource !== undefined && (typeof value !== "string" || !field.optionSource.options.some((option) => option.value === value))) {
-    throw new PresentationValidationError("not_an_option", `Field "${fieldKey}" value is not one of the offered options.`);
+  if (field.optionSource !== undefined) {
+    if (!field.optionSource.options.some((option) => option.value === value)) {
+      throw new PresentationValidationError("not_an_option", `Field "${fieldKey}" value is not one of the offered options.`);
+    }
+  } else if (typeof value !== "string" || value.trim() === "" || field.validate?.(value) === false) {
+    throw new PresentationValidationError("invalid_value", `Field "${fieldKey}" value is not valid.`);
   }
+}
+
+/** The finished values are the final arguments: every contract that will receive them must accept them. */
+function assertContractInput(metadata: CapabilityPresentationMetadata, values: Readonly<Record<string, unknown>>): void {
+  for (const contract of [metadata.contract, ...metadata.followUps.map((followUp) => followUp.contract)]) {
+    try {
+      contract.input({ ...values });
+    } catch {
+      throw new PresentationValidationError("invalid_value", `The collected values are not valid for ${contract.id}.`);
+    }
+  }
+}
+
+function journeyAt(metadata: CapabilityPresentationMetadata, values: Readonly<Record<string, unknown>>): Journey {
+  const field = nextRequiredField(metadata, values);
+  if (field !== undefined) return { phase: "collect", field, values: Object.freeze({ ...values }) };
+  assertContractInput(metadata, values);
+  return { phase: "review", values: Object.freeze({ ...values }) };
+}
+
+/**
+ * The subject version of a review offer. It changes whenever a collected value changes, so pass
+ * it as the reply context's `subjectVersion` to reject approvals of superseded values.
+ */
+export function journeyReviewVersion(version: string, values: Readonly<Record<string, unknown>>): string {
+  const canonical = JSON.stringify(Object.keys(values).sort().map((key) => [key, values[key]]));
+  return `${version}:${createHash("sha256").update(canonical).digest("hex").slice(0, 16)}`;
 }
 
 function assertDeclaredValues(metadata: CapabilityPresentationMetadata, values: Readonly<Record<string, unknown>>): void {
@@ -73,10 +100,7 @@ export function beginJourney(
 ): Journey {
   assertValidPresentationMetadata(metadata);
   assertDeclaredValues(metadata, initialValues);
-  const field = nextRequiredField(metadata, initialValues);
-  return field === undefined
-    ? { phase: "review", values: Object.freeze({ ...initialValues }) }
-    : { phase: "collect", field, values: Object.freeze({ ...initialValues }) };
+  return journeyAt(metadata, initialValues);
 }
 
 /** Derives the `Interaction` to present for the current journey phase. */
@@ -86,7 +110,12 @@ export function interactionForJourney(
   options: DeriveInteractionOptions,
 ): Interaction {
   assertValidPresentationMetadata(metadata);
-  if (journey.phase === "review") return deriveNextInteraction(metadata, journey.values, options);
+  if (journey.phase === "review") {
+    // A Journey is plain data, so its values are checked again before an offer is built from them.
+    assertDeclaredValues(metadata, journey.values);
+    assertContractInput(metadata, journey.values);
+    return deriveNextInteraction(metadata, journey.values, { ...options, version: journeyReviewVersion(options.version, journey.values) });
+  }
   const field = journey.field;
   if (field === undefined) {
     throw new PresentationValidationError("invalid_journey", "A collect journey is missing its field.");
@@ -115,9 +144,5 @@ export function advanceJourney(
   }
   const field = journey.field;
   assertValidValue(metadata, field, value);
-  const values = Object.freeze({ ...journey.values, [field]: value });
-  const next = nextRequiredField(metadata, values);
-  return next === undefined
-    ? { phase: "review", values }
-    : { phase: "collect", field: next, values };
+  return journeyAt(metadata, { ...journey.values, [field]: value });
 }

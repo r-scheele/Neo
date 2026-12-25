@@ -24,25 +24,31 @@ never duplicate an operation.
 - `selector.ts`/`renderer.ts` gain a `flowEligibility` declaration: a Flow is emitted only when the
   caller declares it published/supported for the current route+environment+purpose, and otherwise
   falls back to text with the same offer id.
-- A new `web-handoff.ts` contract mints and verifies an opaque, signed, expiring handoff token whose
-  submission plans a `prepare` (non-consequential) step.
+  A trusted link, or else the caller's `flowFailureText`, is the way to continue; with neither the
+  result is `failed`.
+- A new `web-handoff.ts` contract issues an opaque random handoff id (claims stay in a
+  caller-supplied store, lifetime at most one hour) whose single submission plans a `prepare`
+  (non-consequential) step.
 
 ### 2.2 Structures
 
 No migration. Three pure modules and their tests, plus two test-only fixtures:
 
-- `platform/neo-api/src/shared/presentation/journey.ts` — `beginJourney`, `interactionForJourney`, `advanceJourney`, `Journey`.
+- `platform/neo-api/src/shared/presentation/journey.ts` — `beginJourney`, `interactionForJourney`, `advanceJourney`, `journeyReviewVersion`, `Journey`.
 - `platform/neo-api/src/shared/presentation/flow-selection.ts` — `FlowRouteContext`, `DeclaredFlow`, `isDeclaredFlow`, `declareFlow`.
 - `platform/neo-api/src/shared/presentation/web-handoff.ts` — `issueScopedWebHandoff`, `verifyScopedWebHandoff`, `planScopedWebHandoffSubmit`, `digestScopedWebHandoff`.
-- `platform/neo-api/test/presentation-appointment-fixture.ts` — extended with a test-only sandbox executor.
+- `platform/neo-api/test/presentation-appointment-fixture.ts` — book, cancel and reschedule journeys plus a test-only executor over `domain-confirmation.ts`.
 - `platform/neo-api/test/presentation-registration-fixture.ts` — second provider fixture (reuse proof).
 
 ### 2.3 Flow
 
 The journey driver is pure: `beginJourney` → (collect field) → `interactionForJourney` →
-`renderPresentation` → `resolveOfferReply` → `advanceJourney` → … → review → exact approval →
-sandbox executor. The executor is the capability/approval boundary: it runs only a resolved
-consequential action whose id matches a declared capability contract.
+`renderPresentation` → `resolveOfferReply` → `advanceJourney` → … → review. Typed values must pass
+the field's `validate`, and finished values must pass every receiving contract's `input()`. The
+review offer's version is `journeyReviewVersion(version, values)`, so changed values reject the old
+offer. Booking is one journey; cancel and reschedule are separate journeys that start from an
+existing booking id and version. The test executor creates a domain confirmation for the reviewed
+values and claims it once, so replayed, hand-built, stale and foreign requests write no booking.
 
 ### 2.4 Model and assistant interaction
 
@@ -51,33 +57,31 @@ Untouched. No new model call is introduced.
 ### 2.5 Key details and plan coverage checks
 
 - **Architecture reuse:** Extends the existing `capability-presentation`, `selector`, and `renderer`
-  modules. `web-handoff.ts` reuses the HMAC-signed token pattern from
-  `whatsapp-flow-token.ts` and the hash-only/fail-closed philosophy of #137
-  (`src/neo-core/public-access.ts`); it adds no table.
-- **Storage consumers:** None — no migration. Replay/idempotency storage is caller-supplied
-  (`planScopedWebHandoffSubmit.isConsumed`); callers that persist a handoff store only
-  `digestScopedWebHandoff`, matching #137 hash-only storage.
-- **Version compatibility:** All existing exported signatures are unchanged; the new
-  `flowEligibility` input is optional and its omission preserves the previous Flow behaviour.
-- **External effect lifecycle:** A rejected send uses the existing `deliveryFailureFallback`; an
-  expired/unavailable Flow falls back to text with the same `offerId`, so no operation is duplicated.
-- **Approval preconditions:** A handoff form submission plans `effect: "prepare"` only; consequential
+  modules; the test executor uses `domain-confirmation.ts`. `neo-core/public-access.ts` cannot hold
+  a handoff without a migration: its rows require a Neo workspace and a staff user, restrict
+  `scope_type`, and have no column for actor, goal, subject version, purpose or route.
+- **Storage consumers:** None — no migration. `ScopedWebHandoffStore` is caller-supplied, keyed by
+  the id's digest, and its `consume` must be atomic.
+- **Version compatibility:** The merged engine's exported signatures are unchanged; the added
+  inputs are optional. Without `flowEligibility` the previous Flow behaviour applies.
+- **External effect lifecycle:** A rejected Flow send uses the existing `deliveryFailureFallback`.
+  A Flow that is not eligible at render time falls back under the same `offerId`.
+- **Approval preconditions:** A handoff submission plans `effect: "prepare"` only; consequential
   execution remains on the existing capability/approval boundary.
 
 ### 2.6 Tests
 
-- `presentation-journey.test.ts` — driver sequencing, provider-independent reuse, sandbox booking/cancel/reschedule, invalid-value rejection, zero-WhatsApp-code assertion for both fixtures.
-- `presentation-flow-selection.test.ts` — declared-vs-undeclared Flow, environment/purpose mismatch, no-token and over-long-body fallback, same-offer fallback (no duplication), legacy behaviour preservation.
-- `presentation-web-handoff.test.ts` — round-trip, unknown-claim rejection, expiry/not-yet-valid, wrong secret, forwarded/foreign binding mismatches, load+submit revalidation, prepare-only submit, replay rejection, digest stability.
+- `presentation-journey.test.ts` — driver sequencing, provider-independent reuse, confirmation-backed booking/cancel/reschedule, value-bound offers, invalid-value rejection, zero-WhatsApp-code assertion for both fixtures.
+- `presentation-flow-selection.test.ts` — declared-vs-undeclared Flow, environment/purpose mismatch, no-token and over-long-body fallback, a way to continue on every fallback, same-offer fallback, legacy behaviour preservation.
+- `presentation-web-handoff.test.ts` — opaque id, server-side claims, ownership re-check, bounded lifetime, altered ids, single concurrent submit.
 
 Commands: `cd platform/neo-api && npm run typecheck`, `NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test node --import tsx --test --test-concurrency=1 --test-reporter=spec test/presentation-*.test.ts`, `npm run test:whatsapp-lab`, `npm run docs:check`.
 
 ### 2.7 Security and privacy guardrails
 
-- Handoff tokens are HMAC-signed with a server secret and carry only opaque identifiers; unknown
-  claims are rejected, so no phone/name/amount can be smuggled into a URL.
-- Ownership is revalidated at load and at submit against the server-resolved actor; forwarded,
-  expired, replayed, and foreign tokens fail closed with zero writes.
+- The URL holds only a random id, so nothing about the participant is readable from it.
+- Page binding and current ownership are checked at load and again at submit; expired, unknown,
+  stale and already-consumed handoffs are rejected.
 - Consequential actions remain unreachable from a form submission (`effect: "prepare"`).
 
 ## 3. Environments, flags, and release gates
@@ -87,7 +91,7 @@ None. Pure modules with no flags, no provider calls, no environment branching.
 ## 4. Risky areas
 
 - **Schema and migrations:** none.
-- **Identity, auth, sessions, consent, secrets:** `web-handoff.ts` (HMAC secret is caller-supplied; no secret is stored by the module).
+- **Identity, auth, sessions, consent, secrets:** `web-handoff.ts` (the id is a bearer credential; only its digest is stored).
 - **Consequential actions, policy, and audit:** `journey.ts` and fixtures exercise the approval boundary but execute nothing consequential outside tests.
 - **Money, ledger, payments, refunds, and payouts:** none.
 - **Provider callbacks, inbox, and outbox:** none.
@@ -123,14 +127,15 @@ This plan. No handbook, OpenAPI, or capability-registry change is required for a
 - **Not wired into a runtime.** These are pure, deterministic modules with tests only. The design
   spec's `[deferred → #624]` wiring into Commerce/Homes/Neo Core conversation runtimes and outbox is
   intentionally out of scope for this slice.
-- **Replay/idempotency storage is caller-supplied.** `planScopedWebHandoffSubmit` takes an
-  `isConsumed` guard; a real deployment must supply atomic, process-safe storage and a per-route
-  `secret`. No migration is authored, and no token is persisted by the module.
+- **Handoff storage is caller-supplied.** A real deployment must supply a persistent
+  `ScopedWebHandoffStore` with an atomic `consume`, and an `isCurrent` ownership check. No migration
+  is authored. A handoff consumed before a failed prepare step must be reissued.
 - **A real web handoff page would need new routes and persistence.** Beyond the contract and tests,
   hosting a page, rendering the form, and re-validating ownership against a session at load/submit
   are caller work; the contract defines the boundary and the remainder is documented, not built.
 - **Flow publication is external.** The engine never publishes or generates a Flow or Flow token; it
   only checks the caller's declaration and renders an already-minted token. Declared flow ids and
   routes are illustrative, not Meta-published assets.
-- **WhatsApp Lab and DB-backed checks require the local Postgres at `127.0.0.1:5549`.** Pure
-  presentation tests run without a database; Lab and full-suite runs need the isolated instance.
+- **WhatsApp Lab and DB-backed checks require the local Postgres at `127.0.0.1:5549`.** That includes
+  `presentation-journey.test.ts`, whose executor uses domain confirmations; the other presentation
+  tests run without a database.

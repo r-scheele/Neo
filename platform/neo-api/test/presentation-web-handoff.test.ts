@@ -4,147 +4,90 @@ import test from "node:test";
 import {
   digestScopedWebHandoff,
   issueScopedWebHandoff,
+  MAX_SCOPED_WEB_HANDOFF_MS,
   planScopedWebHandoffSubmit,
   ScopedWebHandoffError,
   verifyScopedWebHandoff,
 } from "../src/shared/presentation/web-handoff";
+import type { ScopedWebHandoffClaims, ScopedWebHandoffStore } from "../src/shared/presentation/web-handoff";
 
-const SECRET = "test-secret";
-const expectation = {
+const now = new Date("2026-12-24T12:00:00.000Z");
+const expected = { purpose: "appointments.book", route: "whatsapp.homes" };
+const claims = {
   actorId: "actor-1",
   goalId: "goal-1",
   subjectId: "subject-1",
   subjectVersion: "v3",
-  purpose: "appointments.book",
-  route: "whatsapp.homes",
+  ...expected,
+  issuedAt: now.toISOString(),
+  expiresAt: "2026-12-24T12:30:00.000Z",
 };
 
-const now = new Date("2026-12-24T13:00:00.000Z");
-
-function mint(overrides: Record<string, unknown> = {}) {
-  return issueScopedWebHandoff({
-    secret: SECRET,
-    claims: {
-      actorId: "actor-1",
-      goalId: "goal-1",
-      subjectId: "subject-1",
-      subjectVersion: "v3",
-      purpose: "appointments.book",
-      route: "whatsapp.homes",
-      issuedAt: "2026-12-24T12:00:00.000Z",
-      expiresAt: "2026-12-25T00:00:00.000Z",
-      ...overrides,
+function memoryStore() {
+  const rows = new Map<string, ScopedWebHandoffClaims>();
+  const consumed = new Set<string>();
+  const store: ScopedWebHandoffStore = {
+    async insert(digest, value) { rows.set(digest, value); },
+    async read(digest) { return rows.get(digest); },
+    async consume(digest) {
+      if (consumed.has(digest)) return false;
+      consumed.add(digest);
+      return true;
     },
-  });
+  };
+  return { store, rows, consumed };
 }
 
-test("issue and verify round-trip with opaque identifiers", () => {
-  const token = mint();
-  const claims = verifyScopedWebHandoff({ token, secret: SECRET, expected: expectation, now });
-  assert.equal(claims.actorId, "actor-1");
-  assert.equal(claims.goalId, "goal-1");
-  assert.equal(claims.subjectVersion, "v3");
-  assert.equal(claims.purpose, "appointments.book");
-  assert.equal(claims.route, "whatsapp.homes");
+const isCurrent = async () => true;
+const code = (expectedCode: string) => (error: unknown) => error instanceof ScopedWebHandoffError && error.code === expectedCode;
+
+test("the token is an opaque random id and the claims stay server-side", async () => {
+  const { store, rows } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims: { ...claims, phone: "+2348012345678" } as never, now });
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(token, await issueScopedWebHandoff({ store, claims, now }));
+  assert.deepEqual(rows.get(digestScopedWebHandoff(token)), claims);
+  assert.ok(![...rows.keys()].includes(token));
 });
 
-test("issue rejects unknown (potentially private) claims", () => {
-  assert.throws(
-    () => issueScopedWebHandoff({
-      secret: SECRET,
-      claims: { ...expectation, issuedAt: "2026-12-24T12:00:00.000Z", expiresAt: "2026-12-25T00:00:00.000Z", phone: "+2348012345678" } as never,
-    }),
-    (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "malformed_token",
-  );
-});
-
-test("expired and not-yet-valid tokens fail closed", () => {
-  const token = mint();
-  assert.throws(
-    () => verifyScopedWebHandoff({ token, secret: SECRET, expected: expectation, now: new Date("2026-12-25T00:00:00.000Z") }),
-    (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "expired_token",
-  );
-  assert.throws(
-    () => verifyScopedWebHandoff({ token, secret: SECRET, expected: expectation, now: new Date("2026-12-24T11:00:00.000Z") }),
-    (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "token_not_yet_valid",
-  );
-});
-
-test("a token verified with the wrong secret fails closed", () => {
-  const token = mint();
-  assert.throws(
-    () => verifyScopedWebHandoff({ token, secret: "other-secret", expected: expectation, now }),
-    (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "invalid_signature",
-  );
-});
-
-test("a forwarded or foreign token fails closed on every binding", () => {
-  const token = mint();
-  const mismatches = [
-    { actorId: "actor-2" },
-    { goalId: "goal-2" },
-    { subjectId: "subject-2" },
-    { subjectVersion: "v4" },
-    { purpose: "other.purpose" },
-    { route: "whatsapp.commerce" },
-  ];
-  for (const binding of mismatches) {
-    assert.throws(
-      () => verifyScopedWebHandoff({ token, secret: SECRET, expected: { ...expectation, ...binding }, now }),
-      (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "token_binding_mismatch",
-      `binding ${JSON.stringify(binding)} should be rejected`,
-    );
+test("a page holding only the URL can load it; the server re-checks ownership", async () => {
+  const { store } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  assert.deepEqual(await verifyScopedWebHandoff({ token, store, expected, isCurrent, now }), claims);
+  await assert.rejects(() => verifyScopedWebHandoff({ token, store, expected, isCurrent: async () => false, now }), code("token_binding_mismatch"));
+  for (const wrong of [{ purpose: "other" }, { route: "whatsapp.commerce" }]) {
+    await assert.rejects(() => verifyScopedWebHandoff({ token, store, expected: { ...expected, ...wrong }, isCurrent, now }), code("token_binding_mismatch"));
   }
 });
 
-test("ownership is revalidated at load and again at submit", () => {
-  const token = mint();
-  verifyScopedWebHandoff({ token, secret: SECRET, expected: expectation, now }); // load
-  verifyScopedWebHandoff({ token, secret: SECRET, expected: expectation, now }); // submit
-  assert.throws(
-    () => verifyScopedWebHandoff({ token, secret: SECRET, expected: { ...expectation, actorId: "attacker" }, now }),
-    (error: unknown) => error instanceof ScopedWebHandoffError && error.code === "token_binding_mismatch",
-  );
+test("lifetime is bounded", async () => {
+  const { store, rows } = memoryStore();
+  const tooLong = new Date(now.getTime() + MAX_SCOPED_WEB_HANDOFF_MS + 1).toISOString();
+  for (const expiresAt of [tooLong, now.toISOString(), "never"]) {
+    await assert.rejects(() => issueScopedWebHandoff({ store, claims: { ...claims, expiresAt }, now }), code("invalid_claims"));
+  }
+  await assert.rejects(() => issueScopedWebHandoff({ store, claims: { ...claims, issuedAt: "2027-01-01T00:00:00.000Z", expiresAt: "2027-01-01T00:10:00.000Z" }, now }), code("invalid_claims"));
+  assert.equal(rows.size, 0);
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  await assert.rejects(() => verifyScopedWebHandoff({ token, store, expected, isCurrent, now: new Date(claims.expiresAt) }), code("expired_token"));
 });
 
-test("a form submission plans a prepare step, never a consequential approval", () => {
-  const token = mint();
-  const plan = planScopedWebHandoffSubmit({ token, secret: SECRET, expected: expectation, operationKey: "op-1", isConsumed: () => false, now });
-  assert.equal(plan.status, "accepted");
-  if (plan.status !== "accepted") throw new Error("unreachable");
-  assert.equal(plan.effect, "prepare");
-  assert.equal(plan.operationKey, "op-1");
+test("unknown and altered tokens fail closed without consuming", async () => {
+  const { store, consumed } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  for (const altered of [` ${token}`, `${token}\n`, "a".repeat(43), ""]) {
+    assert.deepEqual(await planScopedWebHandoffSubmit({ token: altered, store, expected, isCurrent, now }), { status: "rejected", reason: "invalid_token" });
+  }
+  assert.equal(consumed.size, 0);
 });
 
-test("replayed submissions fail closed with zero writes", () => {
-  const token = mint();
-  const consumed = new Set<string>();
-  const guard = (key: string) => consumed.has(key);
-  const first = planScopedWebHandoffSubmit({ token, secret: SECRET, expected: expectation, operationKey: "op-1", isConsumed: guard, now });
-  assert.equal(first.status, "accepted");
-  consumed.add("op-1");
-  assert.deepEqual(
-    planScopedWebHandoffSubmit({ token, secret: SECRET, expected: expectation, operationKey: "op-1", isConsumed: guard, now }),
-    { status: "rejected", reason: "replayed" },
-  );
-});
-
-test("an invalid operation key or an expired token is rejected at submit", () => {
-  const token = mint();
-  assert.deepEqual(
-    planScopedWebHandoffSubmit({ token, secret: SECRET, expected: expectation, operationKey: "  ", isConsumed: () => false, now }),
-    { status: "rejected", reason: "invalid_operation" },
-  );
-  assert.deepEqual(
-    planScopedWebHandoffSubmit({ token, secret: SECRET, expected: expectation, operationKey: "op-1", isConsumed: () => false, now: new Date("2026-12-25T00:00:00.000Z") }),
-    { status: "rejected", reason: "expired_token" },
-  );
-});
-
-test("digestScopedWebHandoff is a stable sha256 digest distinct per token", () => {
-  const a = mint();
-  const b = mint({ issuedAt: "2026-12-24T12:00:01.000Z" });
-  assert.match(digestScopedWebHandoff(a), /^sha256:[0-9a-f]{64}$/);
-  assert.equal(digestScopedWebHandoff(a), digestScopedWebHandoff(a));
-  assert.notEqual(digestScopedWebHandoff(a), digestScopedWebHandoff(b));
+test("a token is accepted once, including under concurrent submits, as a prepare step only", async () => {
+  const { store } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  const submit = () => planScopedWebHandoffSubmit({ token, store, expected, isCurrent, now });
+  const plans = await Promise.all([submit(), submit(), submit()]);
+  const accepted = plans.filter((plan) => plan.status === "accepted");
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0], { status: "accepted", claims, operationKey: digestScopedWebHandoff(token), effect: "prepare" });
+  assert.deepEqual(await submit(), { status: "rejected", reason: "replayed" });
 });

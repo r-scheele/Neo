@@ -93,6 +93,33 @@ test("a declared Flow whose body is over the limit falls back to text", () => {
   assert.equal(result.decision.reason, "body_too_long");
 });
 
+test("every Flow fallback states how to continue, or fails", () => {
+  const long = { ...flowInteraction(), body: "Q".repeat(1025) };
+  const cases = [
+    [flowInteraction(), { flowEligibility: eligibility([]) }],
+    [flowInteraction(), { flowEligibility: eligibility(), flowToken: undefined }],
+    [long, { flowEligibility: eligibility() }],
+  ] as const;
+  for (const [source, over] of cases) {
+    const result = renderPresentation(source, caps, { ...renderOpts(), ...over });
+    assert.equal(result.status, "rendered");
+    if (result.status !== "rendered") throw new Error("unreachable");
+    const text = [result.payload, ...result.continuationPayloads].map((payload) => payload.body).join("\n");
+    assert.ok(text.endsWith("Reply to continue."), text);
+    for (const flowFailureText of [undefined, "  "]) {
+      assert.equal(renderPresentation(source, caps, { ...renderOpts(), ...over, flowFailureText }).status, "failed");
+    }
+  }
+});
+
+test("a Flow fallback with a trusted link continues through the link", () => {
+  const linked = { ...flowInteraction(), trustedLink: { url: "https://example.com/book", buttonText: "Book online" } };
+  const result = renderPresentation(linked, caps, { ...renderOpts(), flowFailureText: undefined, flowEligibility: eligibility([]) });
+  assert.equal(result.status, "rendered");
+  if (result.status !== "rendered") throw new Error("unreachable");
+  assert.equal(result.payload.interactive?.type, "cta_url");
+});
+
 test("legacy flow behaviour is unchanged when no flow eligibility is declared", () => {
   const flow = selectPresentation(flowInteraction(), caps, { deliveryEligibility: { mode: "in_session" }, flowToken: "token-1" });
   assert.equal(flow.component, "flow");

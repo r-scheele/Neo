@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { advanceJourney, beginJourney, interactionForJourney } from "../src/shared/presentation/journey";
+import { advanceJourney, beginJourney, interactionForJourney, journeyReviewVersion } from "../src/shared/presentation/journey";
+import type { Journey } from "../src/shared/presentation/journey";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { PresentationValidationError } from "../src/shared/presentation/interaction";
 import type { InteractionScope } from "../src/shared/presentation/interaction";
 import { renderPresentation } from "../src/shared/presentation/renderer";
@@ -11,7 +13,7 @@ import { resolveOfferReply } from "../src/shared/presentation/resolver";
 import type { PresentationReplyContext } from "../src/shared/presentation/resolver";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES } from "../src/shared/presentation/selector";
 import type { CapabilityPresentationMetadata } from "../src/shared/presentation/capability-presentation";
-import { appointmentMetadata, createSandboxAppointmentExecutor } from "./presentation-appointment-fixture";
+import { appointmentCancelMetadata, appointmentMetadata, appointmentRescheduleMetadata, createSandboxAppointmentExecutor } from "./presentation-appointment-fixture";
 import { registrationMetadata } from "./presentation-registration-fixture";
 import { SCOPE } from "./presentation-test-helpers";
 
@@ -67,73 +69,137 @@ test("the registration fixture reuses the exact same driver (provider-independen
   assert.deepEqual(journey.values, { fullName: "Ada", email: "ada@example.com", cohort: "Football" });
 });
 
-test("review resolves confirm/cancel/reschedule and rejects ordinal approval", () => {
-  const { journey } = driveJourney(appointmentMetadata, SCOPE, { date: "2026-12-30" });
-  const review = interactionForJourney(appointmentMetadata, journey, { version, scope: SCOPE, expiresAt, footer: "Review carefully." });
-  const rendered = renderPresentation(review, caps, { deliveryEligibility: { mode: "in_session" }, offerId: "offer-review", now });
+async function withExecutor(action: (executor: ReturnType<typeof createSandboxAppointmentExecutor>) => Promise<void>) {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    await action(createSandboxAppointmentExecutor(db));
+  } finally {
+    await db.close();
+  }
+}
+
+/** Presents the review of a finished journey and resolves its single follow-up by exact label. */
+function approveReview(metadata: CapabilityPresentationMetadata, journey: Journey, offerId: string) {
+  const review = interactionForJourney(metadata, journey, { version, scope: SCOPE, expiresAt });
+  const rendered = renderPresentation(review, caps, { deliveryEligibility: { mode: "in_session" }, offerId, now });
   assert.equal(rendered.status, "rendered");
   if (rendered.status !== "rendered") throw new Error("unreachable");
-  const offer = rendered.offer;
+  const replyContext = { ...context(SCOPE, offerId), subjectVersion: journeyReviewVersion(version, journey.values) };
+  const label = metadata.followUps[0]!.label;
+  assert.deepEqual(resolveOfferReply(rendered.offer, { text: "1" }, replyContext), { status: "rejected", reason: "restricted_requires_exact", label });
+  const resolution = resolveOfferReply(rendered.offer, { text: label }, replyContext);
+  assert.equal(resolution.status, "resolved");
+  if (resolution.status !== "resolved") throw new Error("unreachable");
+  return { offer: rendered.offer, choice: resolution.choice };
+}
 
-  const controlId = (label: string) => {
-    const binding = offer.controls.find((control) => control.kind === "choice" && offer.interaction.choices[control.choiceIndex]!.label === label);
-    assert.ok(binding, `no control for ${label}`);
-    return binding!.controlId;
-  };
+const owner = { actorId: SCOPE.participant, sessionId: SCOPE.workspace, now };
 
-  const confirmed = resolveOfferReply(offer, { tappedId: controlId("Confirm appointment") }, context(SCOPE, "offer-review"));
-  assert.equal(confirmed.status, "resolved");
-  if (confirmed.status === "resolved") {
-    assert.equal(confirmed.choice.action.id, "appointments.confirm");
-    assert.equal(confirmed.choice.effect, "consequential");
-    assert.equal(confirmed.clearOffer, true);
-  }
+async function approveAndExecute(
+  executor: ReturnType<typeof createSandboxAppointmentExecutor>,
+  metadata: CapabilityPresentationMetadata,
+  journey: Journey,
+  offerId: string,
+  subjectId: string,
+) {
+  const { choice } = approveReview(metadata, journey, offerId);
+  const scope = { ...owner, subjectId };
+  const token = await executor.requestApproval({ ...scope, action: choice.action, expiresAt, offerId });
+  const input = { ...scope, token, eventId: `event-${offerId}`, action: choice.action, effect: choice.effect };
+  return { input, appointment: await executor.execute(input) };
+}
 
-  assert.equal(resolveOfferReply(offer, { text: "Cancel appointment" }, context(SCOPE, "offer-review")).status, "resolved");
-  assert.equal(resolveOfferReply(offer, { text: "Reschedule" }, context(SCOPE, "offer-review")).status, "resolved");
-  assert.deepEqual(resolveOfferReply(offer, { text: "1" }, context(SCOPE, "offer-review")), { status: "rejected", reason: "restricted_requires_exact", label: "Confirm appointment" });
+function bookingJourney() {
+  return driveJourney(appointmentMetadata, SCOPE, { date: "2026-12-30" }).journey;
+}
+
+test("one approval books exactly once; replay and hand-built actions write nothing", async () => {
+  await withExecutor(async (executor) => {
+    const { input, appointment } = await approveAndExecute(executor, appointmentMetadata, bookingJourney(), "offer-book", SCOPE.goal);
+    assert.equal(appointment.state, "booked");
+    assert.deepEqual(executor.get(appointment.id), appointment);
+
+    await assert.rejects(() => executor.execute(input), /no longer open/);
+    await assert.rejects(() => executor.execute({ ...input, eventId: "event-again" }), /no longer open/);
+    // A hand-built action has no approval of its own.
+    await assert.rejects(() => executor.execute({ ...input, token: "confirm:appointments:book:x" }), /token is invalid/);
+    assert.equal(executor.writeCount(), 1);
+  });
 });
 
-test("the sandbox executor books only an exactly-approved consequential action", () => {
-  const { journey } = driveJourney(appointmentMetadata, SCOPE, { date: "2026-12-30" });
-  const review = interactionForJourney(appointmentMetadata, journey, { version, scope: SCOPE, expiresAt });
-  const rendered = renderPresentation(review, caps, { deliveryEligibility: { mode: "in_session" }, offerId: "offer-review", now });
-  assert.equal(rendered.status, "rendered");
-  if (rendered.status !== "rendered") throw new Error("unreachable");
-  const offer = rendered.offer;
-  const executor = createSandboxAppointmentExecutor();
+test("an approval is bound to the actor, session, subject and exact reviewed values", async () => {
+  await withExecutor(async (executor) => {
+    const { choice } = approveReview(appointmentMetadata, bookingJourney(), "offer-bind");
+    const scope = { ...owner, subjectId: SCOPE.goal };
+    const token = await executor.requestApproval({ ...scope, action: choice.action, expiresAt, offerId: "offer-bind" });
+    const input = { ...scope, token, eventId: "event-bind", action: choice.action, effect: choice.effect };
+    await assert.rejects(() => executor.execute({ ...input, actorId: "participant-2" }), /exact actor/);
+    await assert.rejects(() => executor.execute({ ...input, sessionId: "workspace-2" }), /exact actor/);
+    await assert.rejects(() => executor.execute({ ...input, subjectId: "goal-2" }), /exact actor/);
+    await assert.rejects(() => executor.execute({ ...input, action: { ...choice.action, args: { ...choice.action.args, time: "10:30" } } }), /unapproved_action/);
+    await assert.rejects(() => executor.execute({ ...input, effect: "prepare" }), /unapproved_action/);
+    assert.equal(executor.writeCount(), 0);
+  });
+});
 
-  const controlId = (label: string) => {
-    const binding = offer.controls.find((control) => control.kind === "choice" && offer.interaction.choices[control.choiceIndex]!.label === label);
-    assert.ok(binding, `no control for ${label}`);
-    return binding!.controlId;
+test("a review offer stops resolving once the collected values change", () => {
+  const journey = bookingJourney();
+  const { offer } = approveReview(appointmentMetadata, journey, "offer-old");
+  const changed = { ...journey.values, time: "10:30" };
+  assert.notEqual(journeyReviewVersion(version, changed), offer.version);
+  assert.deepEqual(
+    resolveOfferReply(offer, { text: "Confirm appointment" }, { ...context(SCOPE, "offer-old"), subjectVersion: journeyReviewVersion(version, changed) }),
+    { status: "rejected", reason: "subject_version_changed" },
+  );
+});
+
+test("reschedule and cancel are separate journeys on an existing booking id and version", async () => {
+  await withExecutor(async (executor) => {
+    const booked = (await approveAndExecute(executor, appointmentMetadata, bookingJourney(), "offer-b", SCOPE.goal)).appointment;
+
+    let journey = beginJourney(appointmentRescheduleMetadata, { bookingId: booked.id, bookingVersion: booked.version });
+    assert.equal(journey.field, "date");
+    journey = advanceJourney(appointmentRescheduleMetadata, journey, "2027-01-05");
+    journey = advanceJourney(appointmentRescheduleMetadata, journey, "10:30");
+    const moved = (await approveAndExecute(executor, appointmentRescheduleMetadata, journey, "offer-r", booked.id)).appointment;
+    assert.deepEqual([moved.id, moved.date, moved.time, moved.version], [booked.id, "2027-01-05", "10:30", "2"]);
+
+    // The old version and a foreign participant get no approval and write nothing.
+    const stale = beginJourney(appointmentCancelMetadata, { bookingId: booked.id, bookingVersion: booked.version });
+    const staleChoice = approveReview(appointmentCancelMetadata, stale, "offer-stale").choice;
+    await assert.rejects(() => executor.requestApproval({ ...owner, subjectId: booked.id, action: staleChoice.action, expiresAt, offerId: "offer-stale" }), /booking_stale/);
+    const current = beginJourney(appointmentCancelMetadata, { bookingId: moved.id, bookingVersion: moved.version });
+    const choice = approveReview(appointmentCancelMetadata, current, "offer-c").choice;
+    await assert.rejects(() => executor.requestApproval({ ...owner, actorId: "participant-2", subjectId: moved.id, action: choice.action, expiresAt, offerId: "offer-f" }), /booking_not_found/);
+    assert.equal(executor.writeCount(), 2);
+
+    // Two approvals of the same version: the second is stale by the time it executes.
+    const first = { ...owner, subjectId: moved.id, action: choice.action, effect: choice.effect, eventId: "event-c1" };
+    const tokenOne = await executor.requestApproval({ ...first, expiresAt, offerId: "offer-c1" });
+    const tokenTwo = await executor.requestApproval({ ...first, sessionId: "workspace-2", expiresAt, offerId: "offer-c2" });
+    assert.equal((await executor.execute({ ...first, token: tokenOne })).state, "cancelled");
+    await assert.rejects(() => executor.execute({ ...first, sessionId: "workspace-2", token: tokenTwo, eventId: "event-c2" }), /booking_stale/);
+    assert.equal(executor.writeCount(), 3);
+  });
+});
+
+test("collected values and final arguments are validated", () => {
+  const invalid = (run: () => unknown) => assert.throws(run, (error: unknown) => error instanceof PresentationValidationError && error.code === "invalid_value");
+  let journey = beginJourney(appointmentMetadata, { service: "Consultation", location: "clinic-downtown" });
+  assert.equal(journey.field, "date");
+  for (const value of ["banana", true, 20261230, "2026-02-31", "  "]) invalid(() => advanceJourney(appointmentMetadata, journey, value));
+  journey = advanceJourney(appointmentMetadata, journey, "2026-12-30");
+  assert.equal(journey.field, "time");
+  invalid(() => beginJourney(appointmentMetadata, { date: "banana" }));
+  // The contract's input() runs on the finished values, including a hand-built journey.
+  const values = { bookingId: "appt-1", bookingVersion: "1" };
+  const strict: CapabilityPresentationMetadata = {
+    ...appointmentCancelMetadata,
+    contract: { ...appointmentCancelMetadata.contract, input: () => { throw new Error("rejected"); } },
   };
-
-  const confirmed = resolveOfferReply(offer, { tappedId: controlId("Confirm appointment") }, context(SCOPE, "offer-review"));
-  assert.equal(confirmed.status, "resolved");
-  if (confirmed.status !== "resolved") throw new Error("unreachable");
-  const booked = executor.execute({ action: confirmed.choice.action, effect: confirmed.choice.effect });
-  assert.equal(booked.status, "booked");
-  if (booked.status === "booked") {
-    assert.equal(booked.appointment.service, "Consultation");
-    assert.equal(booked.appointment.location, "clinic-downtown");
-    assert.equal(booked.appointment.state, "booked");
-    assert.deepEqual(executor.get(booked.appointment.id), booked.appointment);
-  }
-
-  // Cancel and reschedule resolve and execute through the same boundary.
-  const cancelled = resolveOfferReply(offer, { text: "Cancel appointment" }, context(SCOPE, "offer-review"));
-  assert.equal(cancelled.status, "resolved");
-  if (cancelled.status !== "resolved") throw new Error("unreachable");
-  assert.deepEqual(executor.execute({ action: cancelled.choice.action, effect: cancelled.choice.effect }), { status: "cancelled" });
-
-  const rescheduled = resolveOfferReply(offer, { text: "Reschedule" }, context(SCOPE, "offer-review"));
-  assert.equal(rescheduled.status, "resolved");
-  if (rescheduled.status !== "resolved") throw new Error("unreachable");
-  assert.deepEqual(executor.execute({ action: rescheduled.choice.action, effect: rescheduled.choice.effect }), { status: "reschedule", field: "date" });
-
-  // A non-consequential (prepare) effect is refused at the approval boundary.
-  assert.throws(() => executor.execute({ action: { id: "anything", args: {} }, effect: "prepare" }), /unapproved_action/);
+  invalid(() => beginJourney(strict, values));
+  invalid(() => interactionForJourney(strict, { phase: "review", values }, { version, scope: SCOPE, expiresAt }));
 });
 
 test("advanceJourney rejects non-scalar and non-option values", () => {
