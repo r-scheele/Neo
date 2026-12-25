@@ -9,6 +9,7 @@ import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-demand-conversation";
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
+import { resolveHomesJourneyReply } from "./homes-offer-replies";
 import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
@@ -64,6 +65,8 @@ export async function processHomesConversation(
   input = { ...input, canonical: homesCanonicalEntry(input) };
   // Consume an engine-rendered offer tap before any vertical routing so a stale/foreign tap is
   // never read as free text by the supply, connection, or renter handlers.
+  const journey = await resolveHomesJourneyReply(db, input);
+  if (journey) return journey;
   const offerBody = input.event.body?.trim() ?? "";
   if (input.event.messageType === "interactive" && offerIdFromControlId(offerBody) !== undefined) {
     const tapped = await resolveHomesOfferTap(db, input);

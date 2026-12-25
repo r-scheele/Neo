@@ -1,0 +1,116 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import {
+  DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
+  renderPresentation,
+  type Interaction,
+  type PresentationOffer,
+} from "../../../platform/neo-api/src/shared/presentation";
+
+/**
+ * Homes presentation offers, stored in the existing append-only `homes_search_events` journal.
+ * Every offer hangs off the search it belongs to (a match offer off the matched search) and is
+ * looked up by the participant it was rendered for.
+ */
+export const HOMES_OFFER_PURPOSE = {
+  review: "homes:search:review-action",
+  options: "homes:renter:options",
+  visits: "homes:renter:visits",
+  interest: "homes:connection:interest",
+  listerConsent: "homes:connection:lister-consent",
+} as const;
+
+export const HOMES_OFFER_TTL_MS = 15 * 60_000;
+const OFFER_RENDERED_EVENT = "search_offer_rendered";
+const OFFER_RETIRED_EVENT = "search_offer_retired";
+
+export type HomesOfferInput = { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent };
+export type HomesOfferTarget = { subscriptionId: string; participantId: string; version: number };
+
+/** A worker retry with the same sourceEventId renders the same offer, so either delivered copy's buttons work. */
+export function homesOfferId(sourceEventId: string): string {
+  return createHash("sha256").update(`homes-search-offer:${sourceEventId}`).digest("hex").slice(0, 32);
+}
+
+/**
+ * Renders and stores one engine offer. Undefined (nothing stored) when the engine cannot carry the
+ * whole interaction in one message, so a question is never cut short while its buttons stay.
+ */
+export async function renderHomesOffer(
+  db: AppDatabase,
+  input: HomesOfferInput,
+  target: HomesOfferTarget,
+  interaction: Interaction,
+  now: string,
+  listButtonText?: string,
+): Promise<WhatsAppOutboundMessagePayload | undefined> {
+  const offerId = homesOfferId(input.sourceEventId);
+  const rendered = renderPresentation(interaction, DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, {
+    deliveryEligibility: { mode: "in_session" }, offerId, now, ...(listButtonText ? { listButtonText } : {}),
+  });
+  if (rendered.status !== "rendered" || rendered.continuationPayloads.length > 0) return undefined;
+  await insertOfferEvent(db, input, target, OFFER_RENDERED_EVENT, `${input.sourceEventId}:offer:${offerId}`, storable(rendered.offer), now);
+  const payload = rendered.payload;
+  // The channel also carries an interactive body at the top level (as `homesReply` does).
+  return payload.messageType === "interactive" && payload.body === undefined && payload.interactive?.body
+    ? { ...payload, body: payload.interactive.body }
+    : payload;
+}
+
+/**
+ * What resolving needs, without the message text: a review body repeats private search criteria, and
+ * journal rows outlive "Delete search".
+ */
+function storable(offer: PresentationOffer): PresentationOffer {
+  const { footer: _footer, headerText: _header, ...interaction } = offer.interaction;
+  return { ...offer, interaction: { ...interaction, body: offer.purpose, choices: interaction.choices.map(({ description: _description, ...choice }) => choice) } };
+}
+
+/** Retires an offer once a later turn answers anything other than the offered choices. */
+export async function retireHomesOffer(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, offerId: string, now: string): Promise<void> {
+  await insertOfferEvent(db, input, target, OFFER_RETIRED_EVENT, `${input.sourceEventId}:retire:${offerId}`, { offerId }, now);
+}
+
+async function insertOfferEvent(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, eventType: string, sourceEventId: string, metadata: unknown, now: string): Promise<void> {
+  await db.execute(
+    `INSERT INTO homes_search_events (id, tenant_id, subscription_id, participant_id, actor_id, event_type, from_status, to_status, subscription_version, source_event_id, trace_id, metadata_json, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8, $9, $10, $11)
+     ON CONFLICT (tenant_id, subscription_id, source_event_id, event_type) DO NOTHING`,
+    [randomUUID(), input.tenantId, target.subscriptionId, target.participantId, input.event.fromPhoneNumber, eventType, target.version, sourceEventId, input.traceId, JSON.stringify(metadata), now],
+  );
+}
+
+export type StoredHomesOffer = { offer: PresentationOffer; target: HomesOfferTarget; retired: boolean };
+type OfferRow = { metadata_json: string; subscription_id: string; participant_id: string; subscription_version: number };
+
+/** The participant's offer with this id, or the latest one rendered to them when no id is given. */
+export async function readParticipantOffer(db: AppDatabase, input: { tenantId: string; participantId: string; offerId?: string }): Promise<StoredHomesOffer | undefined> {
+  const row = await db.queryOne<OfferRow>(
+    `SELECT metadata_json, subscription_id, participant_id, subscription_version FROM homes_search_events
+     WHERE tenant_id = $1 AND participant_id = $2 AND event_type = $3
+       AND ($4::text IS NULL OR metadata_json::jsonb ->> 'offerId' = $4)
+     ORDER BY created_at DESC, subscription_version DESC, id DESC LIMIT 1`,
+    [input.tenantId, input.participantId, OFFER_RENDERED_EVENT, input.offerId ?? null],
+  );
+  if (!row) return undefined;
+  let offer: PresentationOffer;
+  try {
+    offer = JSON.parse(row.metadata_json) as PresentationOffer;
+  } catch {
+    return undefined;
+  }
+  return {
+    offer,
+    target: { subscriptionId: row.subscription_id, participantId: row.participant_id, version: row.subscription_version },
+    retired: await isHomesOfferRetired(db, input.tenantId, row.subscription_id, offer.offerId),
+  };
+}
+
+export async function isHomesOfferRetired(db: AppDatabase, tenantId: string, subscriptionId: string, offerId: string): Promise<boolean> {
+  return !!(await db.queryOne<{ id: string }>(
+    `SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
+       AND metadata_json::jsonb ->> 'offerId' = $4 LIMIT 1`,
+    [tenantId, subscriptionId, OFFER_RETIRED_EVENT, offerId],
+  ));
+}

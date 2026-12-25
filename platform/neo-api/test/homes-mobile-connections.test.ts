@@ -18,6 +18,8 @@ import {
 import { confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch } from "../src/homes/homes-searches";
 import { confirmHomesListerConsent, stageHomesListerConsent, stageHomesInterest, withdrawHomesInterest, evaluateHomesListingMatches } from "../src/homes/homes-matching";
 import { processHomesConnectionConversation } from "../../../whatsapp/neo-homes/src/homes-connection-conversation";
+import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import {
   confirmHomesMobileInterest,
   confirmHomesMobileListerConsent,
@@ -344,15 +346,16 @@ test("MC-11 the WhatsApp channel and the app read and write the same records", a
     });
     const interactive = staged?.message?.interactive;
     const token = interactive && interactive.type === "button" ? (interactive.buttons[0]?.id ?? "") : "";
-    assert.match(token, /^confirm:homes:express_interest:/);
+    assert.match(token, /^[0-9a-f]{32}\.0\.[0-9a-f]{12}$/);
 
-    const confirmed = await processHomesConnectionConversation(db, {
+    const confirmed = await processHomesConversation(db, {
+      provider: mockWhatsAppProvider,
       tenantId: TENANT,
       conversationIdentity: `homes-primary:${SEEKER_PHONE}`,
       routeId: "homes-primary",
       sourceEventId: "wa-confirm-11",
       traceId: "trace-wa-confirm-11",
-      event: { eventId: "wa-confirm-11", providerMessageId: "wa-confirm-11", fromPhoneNumber: SEEKER_PHONE, messageType: "text", body: token, rawPayload: {} },
+      event: { eventId: "wa-confirm-11", providerMessageId: "wa-confirm-11", fromPhoneNumber: SEEKER_PHONE, messageType: "interactive", body: token, rawPayload: {} },
       now: NOW,
     });
     assert.equal(confirmed?.outcome, "homes_interest_expressed");
@@ -536,7 +539,11 @@ test("MC-18 mobile interest is approved through WhatsApp into the same connectio
     const interactive = staged?.message?.interactive;
     const token = interactive?.type === "button" ? interactive.buttons[0]?.id : undefined;
     assert.ok(token);
-    assert.equal((await message(token, "wa-approve-mobile"))?.outcome, "homes_introduction_created");
+    const approved = await processHomesConversation(db, {
+      provider: mockWhatsAppProvider, tenantId: TENANT, conversationIdentity: `homes-primary:${LISTER_PHONE}`, routeId: "homes-primary", sourceEventId: "wa-approve-mobile", traceId: "wa-approve-mobile",
+      event: { eventId: "wa-approve-mobile", providerMessageId: "wa-approve-mobile", fromPhoneNumber: LISTER_PHONE, messageType: "interactive", body: token, rawPayload: {}, channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } }, now: NOW,
+    });
+    assert.equal(approved.outcome, "homes_introduction_created");
     const connections = await listIntroducedConnections(db, seeker);
     assert.equal(connections.length, 1);
     assert.equal(connections[0]?.interestId, review.interestId);

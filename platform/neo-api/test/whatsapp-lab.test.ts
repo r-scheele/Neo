@@ -470,7 +470,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
     await choose(supplier, "Confirm permission");
   }
   for (const value of ["I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m", "Annual rent", "This month", "Notify me"]) await text(renter, value);
-  await choose(renter, "Confirm");
+  await choose(renter, "Activate search");
   await text(renter, "my options");
   const choices = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
   const row = choices.interactive?.sections?.flatMap(section => section.rows)[0];
