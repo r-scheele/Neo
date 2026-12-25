@@ -1,3 +1,6 @@
+import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
+import { sweepNotificationDigests } from "../shared/notifications/store";
+import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
@@ -45,7 +48,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -88,6 +91,7 @@ import {
 import { createConversationPlannerFromEnv, mockConversationPlanner } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createMetaWhatsAppProvider, createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider, stagingWhatsAppDispatchGuard } from "../shared/whatsapp-provider";
 import { type ConversationPlanner } from "../shared/commerce-conversation-contracts";
+import { createFirecrawlSearchProvider, type WebLookupProvider } from "../shared/conversation-web-lookup";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp-contracts";
 import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform/domain-observability";
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
@@ -143,7 +147,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -333,8 +337,20 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     : undefined;
   // Local/test mocks overlay the route-gated provider adapters for outbound sends only; verified Meta status receipts use the provider adapters.
   const applicationQueueAdapters = applicationAdapters ? new Map([...applicationMessageAdapters, ...applicationAdapters]) : applicationMessageAdapters;
+  const notificationsEnabled = env.NEO_NOTIFICATION_DISPATCH_ENABLED === true
+    && (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER && whatsappProvider.name === "mock";
+  const notifications: NotificationRuntime = {
+    enabled: notificationsEnabled,
+    environment: env.APP_ENV,
+    routes: whatsappRoutesById,
+    maxTemplateAgeMs: (env.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? 24) * 3_600_000,
+    adapters: new Map([...whatsappProvidersByRouteId].filter(([, provider]) => notificationsEnabled && provider.name === "mock")
+      .map(([routeId, provider]) => [routeId, createNotificationWhatsAppAdapter(provider)])),
+  };
+  let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
+      ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
         recipients: new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
         async certifyRoute(tx, routeId) {
@@ -370,6 +386,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     payoutEncryptionSecret: env.AUTH_SESSION_SECRET,
     stagingCommerceEnv: staging ? env : undefined,
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
+    commerceEnabled: env.COMMERCE_WHATSAPP_ENABLED ?? true,
+    webLookupEnabled: env.WEB_LOOKUP_ENABLED ?? false,
+    // Production stays off until the data-handling and cost sign-off in #694.
+    webLookupProvider: !env.WEB_LOOKUP_ENABLED ? undefined : input.webLookupProvider
+      ?? (env.FIRECRAWL_API_KEY && !isProductionEnv(env) ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY }) : undefined),
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
@@ -472,10 +493,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
           });
         }
+        if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
+          lastNotificationSweep = Date.now();
+          await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Neo notification digest sweep failed", durableWorkerFailureCode(error));
+          });
+        }
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox }, { workerId });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, notificationsEnabled }, { workerId });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
@@ -835,9 +862,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             environment: env.APP_ENV,
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
+            allowMockNotificationRoute: notificationsEnabled,
             prepareSensitiveEvent: async (event) => {
               const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
-              if (!isIdentityFlow) return event;
+              if (env.COMMERCE_WHATSAPP_ENABLED === false || !isIdentityFlow) return event;
               if (betaPolicy.enabled && !await isClosedBetaPhoneAuthorized(db, betaPolicy, event.fromPhoneNumber)) return event;
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
@@ -856,7 +884,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (request.method === "POST" && url.pathname === "/webhooks/whatsapp/flows") {
-        if (!env.META_WHATSAPP_FLOW_PRIVATE_KEY
+        if (env.COMMERCE_WHATSAPP_ENABLED === false || !env.META_WHATSAPP_FLOW_PRIVATE_KEY
           || !env.META_APP_SECRET
           || !env.AUTH_SESSION_SECRET) {
           send(404, "application/json", JSON.stringify({ ok: false, error: "Not found." }));

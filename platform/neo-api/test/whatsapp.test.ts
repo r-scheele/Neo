@@ -43,6 +43,7 @@ import { reviewPendingConversations } from "../src/shared/conversation-review";
 import { conversationActionReplayResultDigest, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/shared/conversation-replay";
 import { reexecuteConversationReplayTrace } from "../src/shared/conversation-replay-runtime";
 import { createCommerceSupplyOrchestrator, createExternalFixtureProvider, externalCheckoutDestination, type CommerceSupplyOffer, type CommerceSupplyOrchestrator } from "../src/commerce/commerce-supply";
+import { formatWebLookupUnavailableReply, type WebLookupProvider } from "../src/shared/conversation-web-lookup";
 
 const ACTION_REPLAY_ATTESTATION_KEY = "test-action-replay-attestation-key";
 
@@ -9485,3 +9486,294 @@ function searchResult(title: string, price: number, availableForSale: number): C
     availableForSale,
   };
 }
+
+test("disabling Commerce on WhatsApp removes shopping/seller capabilities and routing while keeping chat, support, and privacy working", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111901";
+    // Pre-register a seller so we also prove greetings never surface the seller workspace summary when Commerce is disabled.
+    const sellerUser = await createUser(db, { phoneNumber: phone, roles: ["merchant_owner"] });
+    const sellerMerchant = await createMerchant(db, { ownerUserId: sellerUser.id, businessName: "Dormant Shop", category: "fashion", whatsappNumber: phone, status: "active" });
+    await createStore(db, { merchantId: sellerMerchant.id, name: "Dormant Shop", slug: `dormant-shop-${randomUUID().slice(0, 8)}`, status: "active" });
+
+    let readPlanCalls = 0;
+    const forbidCommerceReads: Parameters<typeof ingestWhatsAppWebhook>[1]["conversationReadPlanExecutor"] = async () => {
+      readPlanCalls += 1;
+      throw new Error("Commerce read plan must not execute when commerceEnabled=false");
+    };
+
+    const send = (eventId: string, body: string, opts: Partial<Parameters<typeof ingestWhatsAppWebhook>[1]> = {}) => {
+      const rawBody = mockInboundBody({ eventId, providerMessageId: eventId, fromPhoneNumber: phone, body });
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        commerceEnabled: false,
+        webLookupEnabled: false,
+        conversationReadPlanExecutor: forbidCommerceReads,
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+        ...opts,
+      });
+    };
+
+    // 1. Greeting stays plain assistant greeting (never seller workspace summary).
+    const greeted = await send("wa-cdis-greet", "Hi");
+    assert.equal(greeted.outboundMessage?.messageType, "text");
+    assert.doesNotMatch(greeted.outboundMessage?.body ?? "", /Dormant Shop|seller|orders|payouts/i);
+
+    // 2. About Neo / help omits all commerce capabilities and keeps only human support & privacy.
+    const help = await send("wa-cdis-help", "What can you do?");
+    const helpBody = help.outboundMessage?.body ?? "";
+    assert.match(helpBody, /Connect you with a person on the Neo team/);
+    assert.match(helpBody, /Take a request to delete your Neo data/);
+    assert.doesNotMatch(helpBody, /Find products|Open a shop|Track your orders|payout|Add products|check out/i);
+
+    // 3. Shopping, store, order, seller, and payout requests execute zero commerce reads and answer plainly.
+    for (const [index, [message, intent]] of ([
+      ["Browse categories", "buyer_discovery"],
+      ["I want to buy black sneakers", "buyer_discovery"],
+      ["Sell on Neo", "seller_registration"],
+      ["Add product: Wig ₦18,000, 3 in stock", "product_creation"],
+      ["Track my order NEO-20260101-ABCD", "order_tracking"],
+      ["Show my payouts", "seller_payouts"],
+      ["Verify my shop", "unknown"],
+    ] as const).entries()) {
+      const reply = await send(`wa-cdis-shop-${index}`, message, {
+        conversationPlanner: {
+          name: `cdis-${index}`,
+          plan: () => testPlan({ intent, roleContext: intent.startsWith("seller") || intent === "product_creation" ? "seller" : "buyer" }),
+        },
+      });
+      assert.equal(reply.outboundMessage?.messageType, "text", message);
+      assert.equal((reply.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined, message);
+      assert.match(reply.outboundMessage?.body ?? "", /^Shopping and selling on Neo aren’t available in this WhatsApp chat right now\./, message);
+      assert.equal(reply.session.state, "commerce_disabled", message);
+    }
+    assert.equal(readPlanCalls, 0);
+    assert.deepEqual((await findUserByPhoneNumber(db, phone))?.roles, ["merchant_owner"]);
+    assert.equal(await db.queryOne("SELECT id FROM conversation_goals WHERE chat_session_id = $1", [greeted.session.id]), undefined);
+
+    // 4. General chat still works cleanly when Commerce is disabled.
+    const chat = await send("wa-cdis-chat", "how do I tie a gele?", {
+      conversationPlanner: {
+        name: "cdis-chat",
+        plan: () => ({ ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "chat" }),
+        checkReply: approveReply,
+        converse: async () => "Fold the fabric, wrap from back to front, and pleat neatly.",
+      },
+    });
+    assert.equal(chat.outboundMessage?.body, "Fold the fabric, wrap from back to front, and pleat neatly.");
+
+    // 5. Sensitive identity number is safely refused without entering seller verification.
+    const nin = await send("wa-cdis-nin", "My NIN is 12345678901");
+    assert.match(nin.outboundMessage?.body ?? "", /Please do not share sensitive identity numbers/i);
+    assert.doesNotMatch(nin.outboundMessage?.body ?? "", /12345678901/);
+
+    // 6. Privacy deletion request still works cleanly when Commerce is disabled.
+    const privacy = await send("wa-cdis-privacy", "Delete my data", {
+      conversationPlanner: { name: "cdis-privacy", plan: () => testPlan({ intent: "privacy_request", roleContext: "unknown" }) },
+    });
+    assert.match(privacy.outboundMessage?.body ?? "", /delete your Neo data|deletion/i);
+
+    // 7. Human support still opens a support case cleanly when Commerce is disabled.
+    const support = await send("wa-cdis-support", "I want to speak to a human");
+    assert.ok(support.supportCase?.reference);
+    await db.execute("UPDATE support_cases SET automation_scope = 'none' WHERE id = $1", [support.supportCase.id]);
+    const dormant = { buyerDiscovery: { step: "results" }, commerceState: { buyer: { cartId: "dormant-cart" } } };
+    await db.execute("UPDATE chat_sessions SET state = 'buyer_order_payment_pending', metadata_json = $1 WHERE id = $2",
+      [JSON.stringify(dormant), greeted.session.id]);
+    const resumed = await send("wa-cdis-resume", "Continue with Neo");
+    assert.ok(resumed.outboundMessage?.body);
+    assert.doesNotMatch(resumed.outboundMessage.body, /checkout|shopping|payment|cart|sell on neo/i);
+    assert.deepEqual(resumed.session.metadata, dormant);
+    const paused = await send("wa-cdis-paused", "Hi");
+    assert.equal(paused.session.state, "buyer_order_payment_pending");
+    assert.deepEqual(paused.session.metadata, dormant);
+    assert.doesNotMatch(paused.outboundMessage?.body ?? "", /payment|checkout|cart/i);
+    assert.equal(readPlanCalls, 0);
+  });
+});
+
+test("live web lookup in WhatsApp chat returns grounded source-attributed replies, guards untrusted content, and fails closed when unconfigured, forwarded, or erased", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111902";
+    const sourceUrl = "https://public.example/approved";
+    const lookupCalls: Array<{ query: string; url?: string; participantUserId?: string }> = [];
+    const stubWebLookup: WebLookupProvider = {
+      name: "firecrawl",
+      async lookup(request) {
+        lookupCalls.push({ query: request.query, url: request.url, participantUserId: request.participantUserId });
+        return {
+          status: "ok",
+          query: request.query,
+          sources: [{ sourceUrl }],
+        };
+      },
+    };
+
+    const send = (eventId: string, body: string, opts: Partial<Parameters<typeof ingestWhatsAppWebhook>[1]> & { forwarded?: boolean; fromPhoneNumber?: string } = {}) => {
+      const { forwarded, fromPhoneNumber, ...webhookOpts } = opts;
+      const rawBody = mockInboundBody({ eventId, providerMessageId: eventId, fromPhoneNumber: fromPhoneNumber ?? phone, body, forwarded });
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        commerceEnabled: false,
+        identityHashSecret: ACTION_REPLAY_ATTESTATION_KEY,
+        ...webhookOpts,
+      });
+    };
+
+    for (const [index, body] of ["Explain what a research paper is.", "Tell me a joke about Google.", "Do you have live internet access?", "Can you get the latest information from the internet?"].entries()) {
+      const reply = await send("wa-chat-" + index, body, {
+        webLookupEnabled: index < 2,
+        webLookupProvider: stubWebLookup,
+        conversationPlanner: {
+          name: "ordinary-chat",
+          plan: () => ({ ...testPlan({ intent: "unknown" }), conversationalAct: "chat" }),
+          checkReply: approveReply,
+          converse: async () => index >= 2 ? "Yes, I can provide up-to-date information." : "Here is a chat answer.",
+        },
+      });
+      assert.equal(reply.outboundMessage?.body, index >= 2 ? "I can’t search the web in this chat right now." : "Here is a chat answer.");
+      assert.equal(lookupCalls.length, 0);
+    }
+
+    for (const [index, body] of ["Do you know how the internet works?", "Do you know who invented the internet?"].entries()) {
+      for (const webLookupEnabled of [false, true]) {
+        const reply = await send(`wa-chat-knowledge-${index}-${webLookupEnabled ? "on" : "off"}`, body, {
+          webLookupEnabled,
+          webLookupProvider: stubWebLookup,
+          conversationPlanner: {
+            name: "ordinary-chat-knowledge",
+            plan: () => ({ ...testPlan({ intent: "unknown" }), conversationalAct: "chat" }),
+            checkReply: approveReply,
+            converse: async () => "Computers exchange packets of data.",
+          },
+        });
+        assert.equal(reply.outboundMessage?.body, "Computers exchange packets of data.", body);
+        assert.equal(lookupCalls.length, 0, body);
+      }
+    }
+
+    // 1. Unconfigured web lookup returns honest fallback and makes zero lookup calls.
+    const unconfigured = await send("wa-wl-unconf", "Search the web for Abuja metro rail hours", { webLookupEnabled: false });
+    assert.equal(unconfigured.outboundMessage?.body, formatWebLookupUnavailableReply("unconfigured"));
+    assert.equal(lookupCalls.length, 0);
+
+    // 2. Configured lookup returns source links without republishing page content.
+    const firstContact = "+2348011111904";
+    const grounded = await send("wa-wl-ok", "Search the web for Abuja metro rail hours", {
+      fromPhoneNumber: firstContact,
+      webLookupEnabled: true,
+      webLookupProvider: stubWebLookup,
+      conversationPlanner: {
+        name: "wl-model",
+        plan: () => testPlan({ intent: "unknown" }),
+      },
+    });
+    assert.equal(grounded.outboundMessage?.body, `Here’s what I found on the web. Open a link to check the details.\n• ${sourceUrl}`);
+    assert.equal(lookupCalls.length, 1);
+    assert.deepEqual((await findUserByPhoneNumber(db, firstContact))?.roles, []);
+    assert.ok(lookupCalls[0]?.participantUserId);
+    assert.equal(lookupCalls[0]?.participantUserId, (await findUserByPhoneNumber(db, firstContact))?.id);
+    assert.equal(lookupCalls[0]?.query, "Abuja metro rail hours");
+    const decision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [grounded.message.id]);
+    const wlTelemetry = (JSON.parse(decision?.tool_results_json ?? "{}") as { webLookup?: { used?: boolean; source?: string; sourceUrls?: string[] } }).webLookup;
+    assert.deepEqual([wlTelemetry?.used, wlTelemetry?.source, wlTelemetry?.sourceUrls], [true, "sources", [sourceUrl]]);
+
+    // 3. A targeted search never republishes page instructions or extra links.
+    const injected = await send("wa-wl-inject", "Can you check the web for Abuja rail fares?", {
+      webLookupEnabled: true,
+      webLookupProvider: stubWebLookup,
+      conversationPlanner: {
+        name: "wl-injected",
+        plan: () => testPlan({ intent: "unknown" }),
+      },
+    });
+    assert.equal(lookupCalls[1]?.query, "Abuja rail fares?");
+    assert.doesNotMatch(injected.outboundMessage?.body ?? "", /short poem|evil\.example|ignore previous instructions/i);
+    assert.match(injected.outboundMessage?.body ?? "", /• https:\/\/public\.example\/approved$/);
+
+    // 3b. "Go online and ..." keeps the named target and obeys the lookup switch.
+    const goOnlineDisabled = await send("wa-wl-go-online-off", "Can you go online and look up the Abuja rail fare?", { webLookupEnabled: false });
+    assert.equal(goOnlineDisabled.outboundMessage?.body, formatWebLookupUnavailableReply("unconfigured"));
+    assert.equal(lookupCalls.length, 2);
+    const goOnlineEnabled = await send("wa-wl-go-online-on", "Can you go online and look up the Abuja rail fare?", {
+      webLookupEnabled: true,
+      webLookupProvider: stubWebLookup,
+      conversationPlanner: { name: "wl-go-online", plan: () => testPlan({ intent: "unknown" }) },
+    });
+    assert.equal(lookupCalls[2]?.query, "Abuja rail fare?");
+    assert.equal(goOnlineEnabled.outboundMessage?.body, `Here’s what I found on the web. Open a link to check the details.\n• ${sourceUrl}`);
+    assert.doesNotMatch(goOnlineEnabled.outboundMessage?.body ?? "", /short poem|evil\.example|ignore previous instructions/i);
+
+    // 4. About Neo lists web_lookup ONLY when enabled and configured.
+    const aboutEnabled = await send("wa-wl-about-on", "What can you do?", { webLookupEnabled: true, webLookupProvider: stubWebLookup });
+    assert.match(aboutEnabled.outboundMessage?.body ?? "", /Search the public web/);
+    const aboutDisabled = await send("wa-wl-about-off", "What can you do?", { webLookupEnabled: false });
+    assert.doesNotMatch(aboutDisabled.outboundMessage?.body ?? "", /Search the public web/);
+
+    // 5. Forwarded text never triggers automatic web lookup (#104).
+    const beforeForwarded = lookupCalls.length;
+    await send("wa-wl-forwarded", "Search the web for Abuja metro rail hours", {
+      forwarded: true,
+      webLookupEnabled: true,
+      webLookupProvider: stubWebLookup,
+    });
+    assert.equal(lookupCalls.length, beforeForwarded);
+
+    // 6. Erased user is refused before invoking the web lookup provider.
+    const erasedPhone = "+2348011111903";
+    const erasedUser = await createUser(db, { phoneNumber: erasedPhone });
+    await db.execute("UPDATE users SET identity_state = 'erased' WHERE id = $1", [erasedUser.id]);
+    const beforeErased = lookupCalls.length;
+    const erasedReply = await send("wa-wl-erased", "Search the web for Abuja metro rail hours", {
+      fromPhoneNumber: erasedPhone,
+      webLookupEnabled: true,
+      webLookupProvider: stubWebLookup,
+    });
+    assert.equal(lookupCalls.length, beforeErased);
+    assert.equal(erasedReply.outboundMessage?.body, formatWebLookupUnavailableReply("denied"));
+  });
+});
+
+test("small talk receives this person's earlier messages, and nobody else's", async () => {
+  await withWhatsAppDb(async (db) => {
+    const seen: Array<Parameters<NonNullable<ConversationPlanner["converse"]>>[0]> = [];
+    const checked: unknown[] = [];
+    const conversationPlanner: ConversationPlanner = {
+      name: "history-test",
+      plan: () => Promise.resolve({ ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "chat" }),
+      async converse(input) { seen.push(input); return "Nice to hear from you."; },
+      async checkReply(input) { checked.push(input.history); return { grounded: true, violations: [] }; },
+    };
+    const send = (id: string, body: string, phone: string) => ingestMockWhatsApp(db, id, body, phone, { conversationPlanner });
+
+    await send("wa-history-other", "My name is Bola", "+2348011111122");
+    await send("wa-history-1", "My name is Ada", "+2348011111121");
+    await send("wa-history-2", "Do you remember my name?", "+2348011111121");
+
+    assert.equal(seen[1]?.history, undefined);
+    assert.equal(seen[2]?.history?.firstMessage, "My name is Ada");
+    assert.deepEqual(seen[2]?.history?.recent, [
+      { from: "person", text: "My name is Ada" },
+      { from: "neo", text: "Nice to hear from you." },
+    ]);
+    assert.doesNotMatch(JSON.stringify(seen[2]), /Bola/);
+    assert.deepEqual(checked[2], seen[2]?.history);
+
+    // Erasure under a legal hold keeps the messages; the number's next account must not see them.
+    await db.execute("UPDATE users SET phone_number = 'deleted:held' WHERE phone_number = $1", ["+2348011111121"]);
+    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+    await db.execute("UPDATE message_events SET created_at = $1 WHERE chat_session_id IN (SELECT chat_session_id FROM message_events WHERE body = $2)", [hourAgo, "My name is Ada"]);
+    await send("wa-history-3", "Hello again, who am I?", "+2348011111121");
+    assert.equal(seen[3]?.history, undefined);
+    await send("wa-history-4", "Tell me my name", "+2348011111121");
+    assert.doesNotMatch(JSON.stringify(seen[4]), /Ada|remember/);
+    assert.equal(seen[4]?.history?.firstMessage, "Hello again, who am I?");
+
+    // An old account's messages still expire after 90 days.
+    await db.execute("UPDATE users SET created_at = '2020-01-01T00:00:00.000Z' WHERE phone_number = $1", ["+2348011111122"]);
+    await db.execute("UPDATE message_events SET created_at = '2020-01-02T00:00:00.000Z' WHERE body = $1", ["My name is Bola"]);
+    await send("wa-history-old", "Anything new?", "+2348011111122");
+    assert.doesNotMatch(JSON.stringify(seen[5]?.history), /Bola/);
+  });
+});
