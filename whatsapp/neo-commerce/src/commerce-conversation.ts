@@ -6644,6 +6644,10 @@ async function advancePendingOrderConfirmation(
 
     const payload = action.payload;
     const payloadItems = pendingOrderItems(payload);
+    const cartChanged = async () => {
+      await invalidatePendingAction(db, action.id, "The buyer-owned cart changed before confirmation.", input.now);
+      return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because the cart changed. Nothing was created; send the current catalogue cart again.");
+    };
     const currentCart = payload.cartId ? await getBuyerCart(db, payload.cartId, input.user.id) : undefined;
     if (payload.cartId) {
       const currentCartItems = currentCart?.items
@@ -6655,10 +6659,7 @@ async function advancePendingOrderConfirmation(
       if (!currentCart
         || currentCart.status !== "active"
         || currentCart.version !== payload.cartVersion
-        || JSON.stringify(currentCartItems) !== JSON.stringify(expectedCartItems)) {
-        await invalidatePendingAction(db, action.id, "The buyer-owned cart changed before confirmation.", input.now);
-        return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because the cart changed. Nothing was created; send the current catalogue cart again.");
-      }
+        || JSON.stringify(currentCartItems) !== JSON.stringify(expectedCartItems)) return cartChanged();
     }
     const itemUnavailable = async (productTitle: string) => {
       await invalidatePendingAction(db, action.id, "Product or requested stock is no longer available.", input.now);
@@ -6704,6 +6705,10 @@ async function advancePendingOrderConfirmation(
       item.current = latest;
     }
     current = currentItems[0]!.current;
+    const lockedCart = currentCart && await getBuyerCart(db, currentCart.id, input.user.id);
+    if (currentCart && (lockedCart?.status !== "active" || lockedCart.version !== currentCart.version)) return cartChanged();
+    // The cart takes the current prices: the buyer has reviewed them already, or reviews them next. An order is refused for an old one.
+    const cart = lockedCart && await replaceActiveBuyerCart(db, lockedCart);
 
     const commercialStateChanged = currentItems.some((item) =>
       item.current.product.id !== item.payload.productId
@@ -6730,8 +6735,8 @@ async function advancePendingOrderConfirmation(
         selected,
         quantity: payload.quantity,
         items: replacementItems,
-        cartId: payload.cartId,
-        cartVersion: payload.cartVersion,
+        cartId: cart?.id,
+        cartVersion: cart?.version,
         stagedAddress: payload.stagedAddress,
         logisticsProvider: input.logisticsProvider,
         pickupAddressId: merchant.pickupAddressId,
@@ -6802,11 +6807,11 @@ async function advancePendingOrderConfirmation(
       authorization,
       execute: async () => {
         const address = await createAddress(db, { userId: input.user.id, label: "WhatsApp delivery", ...action.payload.stagedAddress });
-        const order = action.payload.cartId && action.payload.cartVersion !== undefined
+        const order = cart
           ? await createOrderFromCart(db, {
               buyerId: input.user.id,
-              cartId: action.payload.cartId,
-              expectedCartVersion: action.payload.cartVersion,
+              cartId: cart.id,
+              expectedCartVersion: cart.version,
               deliveryAddressId: address.id,
               deliveryFee: action.payload.deliveryFee,
               serviceFee: action.payload.serviceFee,
@@ -6836,8 +6841,7 @@ async function advancePendingOrderConfirmation(
           actionId: action.id,
           confirmationEventId: input.event.providerMessageId,
         },
-        ...(action.payload.cartId ? { cartId: action.payload.cartId } : {}),
-        ...(action.payload.cartVersion === undefined ? {} : { cartVersion: action.payload.cartVersion }),
+        ...(cart ? { cartId: cart.id, cartVersion: cart.version } : {}),
         addressId: address.id,
         orderId: order.id,
         orderNumber: order.orderNumber,
