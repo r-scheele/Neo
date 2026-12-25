@@ -610,3 +610,43 @@ test("WhatsApp Lab replays the engine-rendered Homes move-in offer: buttons, typ
   const transcript = await snapshot();
   console.log("HOMES_OFFER_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
 });
+
+test("WhatsApp Lab renders the engine consent offer and a tap consents, with a stale tap safe", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_consent"), appPort: 4324, port: 4325 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  await text(renter, "This month");
+
+  const consent = await lastOutbound(renter);
+  assert.deepEqual(consent.interactive?.buttons?.map((button) => button.title), ["Enable match alerts", "No alerts"], JSON.stringify(consent));
+  assert.ok(consent.interactive!.buttons!.every((button) => /^[0-9a-f]{32}\.\d{1,}\.[0-9a-f]{12}$/.test(button.id)), "consent buttons are engine-rendered control ids");
+
+  const accept = consent.interactive!.buttons!.find((button) => button.title === "Enable match alerts")!;
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const review = await lastOutbound(renter);
+  assert.match(review.body ?? "", /Confirm this action|Confirm/i, "consent opens the existing activation review");
+
+  // A stale accept tap on the now-superseded control id must not change anything.
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  const transcript = await snapshot();
+  console.log("HOMES_CONSENT_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
+});
