@@ -9,6 +9,7 @@ import { runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
+import { openSupportCase } from "../src/shared/support";
 import { dispatchNotification, recordNotificationQueueFailure, type NotificationRuntime } from "../src/shared/notifications/dispatch";
 import { getNotificationPreferences, setNotificationPreferences, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
 import { publishNotificationIntent } from "../src/shared/notifications/store";
@@ -18,7 +19,7 @@ import { createNotificationWhatsAppAdapter } from "../src/shared/notifications/w
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
-import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
+import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 const start = "2026-12-22T11:30:00.000Z";
@@ -36,6 +37,11 @@ const route = defineChannelRoute({
     templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test",
   },
 });
+const homesRoute = defineChannelRoute({
+  ...route, routeId: "homes-test", addressId: "test-homes-number", domain: "homes",
+  eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1",
+});
+type Setup = { route?: typeof route; runtime?: Record<string, unknown> };
 const meta = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "fake", phoneNumberId: route.addressId });
 const choices = ["resume", "stop", "review", "appointments.confirm"].map((choiceKey, index) => ({ index, choiceKey }));
 const RESUME = 0, STOP = 1, REVIEW = 2, CONFIRM = 3;
@@ -44,27 +50,28 @@ const draft = {
   eventTypes: ["task_progress", "task_action_required"],
   variables: [] as never[], quickReplies: choices,
 } as const;
-const tap = (body: string, from = phone) => ({ messageType: "interactive" as const, body, fromPhoneNumber: from });
+const tap = (body: string, from = phone) => ({ messageType: "interactive", body, fromPhoneNumber: from }) as WhatsAppInboundWebhookEvent;
 
-async function withDb(action: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+async function withDb(action: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>, setup: Setup = {}) {
   const db = openDatabase(testPostgresDatabaseUrl(), { schema: `neo_test_${randomUUID().replaceAll("-", "")}`, dropSchemaOnClose: true });
   try {
     await runMigrations(db);
-    await action(await fixture(db));
+    await action(await fixture(db, setup));
   } finally {
     await db.close();
   }
 }
 
-async function fixture(db: AppDatabase) {
-  const context = canonicalEntryFromVerifiedRoute(route, phone)!;
+async function fixture(db: AppDatabase, setup: Setup) {
+  const target = setup.route ?? route;
+  const context = canonicalEntryFromVerifiedRoute(target, phone)!;
   const actor = { kind: "participant" as const, context };
   const participantId = (await resolveCanonicalParticipant(db, context))!.userId;
-  await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute(route, otherPhone)!);
+  await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute(target, otherPhone)!);
   await setNotificationPurposeConsent(db, participantId, "task_updates", true);
   await setNotificationPreferences(db, participantId, { dailyCap: 20 });
-  await proposeNotificationTemplate(db, route, draft);
-  await saveNotificationTemplateSnapshot(db, route, [{
+  await proposeNotificationTemplate(db, target, draft);
+  await saveNotificationTemplateSnapshot(db, target, [{
     name: draft.name, language: draft.language, version: 1, category: draft.category, status: "approved",
     bodyVariableCount: 0, quickReplyIndices: choices.map(({ index }) => index),
   }], start);
@@ -82,13 +89,13 @@ async function fixture(db: AppDatabase) {
     },
   };
   const runtime: NotificationRuntime = {
-    enabled: true, environment: "test", routes: new Map([[route.routeId, route]]),
-    adapters: new Map([[route.routeId, createNotificationWhatsAppAdapter(provider)]]), clock: () => now,
+    enabled: true, environment: "test", routes: new Map([[target.routeId, target]]),
+    adapters: new Map([[target.routeId, createNotificationWhatsAppAdapter(provider)]]), clock: () => now,
   };
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
     conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox",
-    logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false,
+    logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, ...setup.runtime,
   } as never);
 
   async function createTask(paused = true) {
@@ -107,7 +114,7 @@ async function fixture(db: AppDatabase) {
     const paused = (await getNeoTask(db, actor, taskId)).state === "paused";
     attemptId = "";
     await publishNotificationIntent(db, {
-      version: 1, participantId, routeId: route.routeId, taskId, purpose: "task_updates", priority: "normal",
+      version: 1, participantId, routeId: target.routeId, taskId, purpose: "task_updates", priority: "normal",
       ...(paused
         ? { eventType: "task_action_required", data: { action: "review" }, aboutPause: true }
         : { eventType: "task_progress", data: { phase: "completed", count: 1 } }),
@@ -130,8 +137,8 @@ async function fixture(db: AppDatabase) {
   /** A signed Meta webhook. Template quick replies arrive as "button" messages. */
   async function receive(messages: Array<{ id: string; payload?: string; text?: string; label?: string }>) {
     const raw = JSON.stringify({
-      object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{ field: "messages", value: {
-        metadata: { phone_number_id: route.addressId }, messages: messages.map(({ id, payload, text, label }) => ({
+      object: "whatsapp_business_account", entry: [{ id: target.accountId, changes: [{ field: "messages", value: {
+        metadata: { phone_number_id: target.addressId }, messages: messages.map(({ id, payload, text, label }) => ({
           from: phone.slice(1), id, timestamp: String(Date.parse(now) / 1000),
           ...(payload ? { type: "button", button: { payload, text: label ?? "Resume" } } : { type: "text", text: { body: text } }),
         })),
@@ -139,14 +146,14 @@ async function fixture(db: AppDatabase) {
     });
     await receiveWhatsAppCallback(db, {
       provider: meta, rawBody: raw, signature: "sha256=" + createHmac("sha256", secret).update(raw).digest("hex"),
-      channelRoutes: createChannelRouteDirectory(route), environment: "test", now, receiveApplicationStatuses: async () => false,
+      channelRoutes: createChannelRouteDirectory(target), environment: "test", now, receiveApplicationStatuses: async () => false,
     });
   }
   const work = () => runDurableWorkerOnce(db, { inbox: handlers.inbox, outbox: async () => {} }, { workerId: "taps-inbox", now, clock: () => now });
 
   return {
     db, participantId, replies, createTask, move, notify, taskState, receive, work,
-    resolve: (body: string, from?: string) => resolveNotificationTap(db, route, tap(body, from), now),
+    resolve: (body: string, from?: string) => resolveNotificationTap(db, target, tap(body, from), now),
     setNow(value: string) { now = value; },
   };
 }
@@ -197,15 +204,100 @@ test("a stop button opts out even when its label is not a STOP phrase, and never
   assert.match(f.replies[0].body ?? "", /notifications are off/);
 }));
 
+test("a resume button never overrides a pause made after the message was sent", () => withDb(async (f) => {
+  const paused = await f.createTask();
+  const pausedButton = await f.notify(paused);
+  const active = await f.createTask(false);
+  const activeButton = await f.notify(active);
+  const opened = await f.createTask(false);
+  const openedButton = await f.notify(opened);
+  assert.equal((await f.resolve(openedButton(RESUME)))?.status, "opened");
+  f.setNow(shift(start, minute));
+  await f.move(paused, "resume");
+  for (const taskId of [paused, active, opened]) await f.move(taskId, "pause");
+  for (const [taskId, body] of [[paused, pausedButton(RESUME)], [active, activeButton(RESUME)], [opened, openedButton(RESUME)]]) {
+    const before = await f.taskState(taskId);
+    const result = await f.resolve(body);
+    assert.equal(result?.status === "recovered" && result.reason, "changed");
+    assert.deepEqual(await f.taskState(taskId), before);
+  }
+}));
+
+test("a button labelled as a stop command never resumes and confirms that opt-out", () => withDb(async (f) => {
+  for (const [label, reply] of [["Stop job updates", "Job updates are off."], ["STOP", "Proactive notifications are off."]]) {
+    const task = await f.createTask();
+    const button = await f.notify(task);
+    await f.receive([{ id: `wamid.label-${label}`, payload: button(RESUME), label }]);
+    await f.work();
+    assert.equal((await f.taskState(task)).state, "paused", label);
+    assert.equal(f.replies.at(-1)?.body, reply);
+  }
+}));
+
+const staffOwned = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  const task = await f.createTask();
+  const resume = await f.notify(task);
+  const stop = await f.notify(await f.createTask(false));
+  return { task, resume, stop };
+};
+const assertStaffOwned = async (f: Awaited<ReturnType<typeof fixture>>, sent: Awaited<ReturnType<typeof staffOwned>>) => {
+  const before = await f.taskState(sent.task);
+  await f.receive([{ id: "wamid.staff-resume", payload: sent.resume(RESUME) }]);
+  await f.work();
+  assert.deepEqual(await f.taskState(sent.task), before);
+  assert.ok(f.replies.every(({ body }) => !/active again|task is/.test(body ?? "")), JSON.stringify(f.replies));
+  await f.receive([{ id: "wamid.staff-stop", payload: sent.stop(STOP), label: "No more of these" }]);
+  await f.work();
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+};
+
+test("a claimed Homes support request keeps the conversation with staff", () => withDb(async (f) => {
+  const sent = await staffOwned(f);
+  await f.db.execute(
+    `INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at)
+     VALUES ('homes-tap', 'neo', $1, 'whatsapp', $2, $2) ON CONFLICT (tenant_id, canonical_phone) DO NOTHING`, [phone, start]);
+  const { id } = (await f.db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]))!;
+  await f.db.execute(
+    `INSERT INTO homes_operations_tasks (id, tenant_id, participant_id, kind, status, owner_user_id, context_json, question,
+       source_event_id, created_at, updated_at)
+     VALUES ('support-tap', 'neo', $1, 'support', 'claimed', $2, '{}', 'Help', 'tap-support', $3, $3)`, [id, f.participantId, start]);
+  await assertStaffOwned(f, sent);
+  assert.ok(f.replies.some(({ body }) => /staff member owns/i.test(body ?? "")), JSON.stringify(f.replies));
+}, { route: homesRoute, runtime: { homesEnabled: true } }));
+
+test("a Commerce conversation hold keeps the conversation with support", () => withDb(async (f) => {
+  const sent = await staffOwned(f);
+  await f.db.execute(
+    `INSERT INTO chat_sessions (id, channel, conversation_identity, user_id, phone_number, role_context, state, started_at, last_message_at)
+     VALUES ('chat-tap', 'whatsapp', $1, $2, $3, 'buyer', 'idle', $4, $4)`,
+    [`whatsapp:${route.routeId}:${phone}`, f.participantId, phone, start]);
+  await openSupportCase(f.db, { chatSessionId: "chat-tap", requesterUserId: f.participantId, reason: "Review", now: start });
+  await assertStaffOwned(f, sent);
+}));
+
+const stopWhileGated = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  const button = await f.notify(await f.createTask());
+  await f.receive([{ id: "wamid.gated-stop", payload: button(STOP), label: "No more of these" }]);
+  await f.work();
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  assert.ok(f.replies.every(({ body }) => !/notifications are off/.test(body ?? "")));
+};
+
+test("a stop button applies to a sender outside the closed beta", () =>
+  withDb(stopWhileGated, { runtime: { closedBeta: { enabled: true } } }));
+
+test("a stop button applies while Homes is disabled", () => withDb(stopWhileGated, { route: homesRoute }));
+
 test("a replayed tap after a later pause writes nothing", () => withDb(async (f) => {
   const task = await f.createTask();
   const button = await f.notify(task);
   assert.equal((await f.resolve(button(RESUME)))?.status, "resumed");
   assert.equal((await f.resolve(button(RESUME)))?.status, "opened");
+  f.setNow(shift(start, minute));
   await f.move(task, "pause");
   const before = await f.taskState(task);
   const replay = await f.resolve(button(RESUME));
-  assert.equal(replay?.status === "recovered" && replay.reason, "replayed");
+  assert.equal(replay?.status === "recovered" && replay.reason, "changed");
   assert.deepEqual(await f.taskState(task), before);
 }));
 
@@ -257,7 +349,7 @@ test("expired, superseded and cancelled taps explain why and write nothing", () 
 }));
 
 test("a typed reply is left to the conversation", () => withDb(async (f) => {
-  assert.equal(await resolveNotificationTap(f.db, route, { messageType: "text", body: "resume", fromPhoneNumber: phone }, start), undefined);
+  assert.equal(await resolveNotificationTap(f.db, route, { ...tap("resume"), messageType: "text" }, start), undefined);
 }));
 
 test("a handler registered for a notification kind replies instead of resuming", () => withDb(async (f) => {

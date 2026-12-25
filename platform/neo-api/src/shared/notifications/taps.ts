@@ -1,10 +1,11 @@
-import { getNeoTask, NeoTaskError, transitionNeoTask, type NeoTaskActor } from "../../neo-core/tasks";
+import { homesStaffOwnsConversation } from "../../homes/homes-renter-journey";
+import { getNeoTask, getNeoTaskHistory, NeoTaskError, transitionNeoTask, type NeoTaskActor } from "../../neo-core/tasks";
 import type { AppDatabase } from "../db";
 import { canonicalEntryFromVerifiedRoute } from "../identity";
 import type { ChannelRoute } from "../platform/channel-routing";
 import type { WhatsAppInboundWebhookEvent } from "../whatsapp-contracts";
 import type { NotificationPurpose } from "./contract";
-import { applyNotificationCommand, notificationParticipant } from "./preferences";
+import { applyNotificationCommand, notificationCommandReply, notificationParticipant, verifiedNotificationIngress } from "./preferences";
 
 /** Template quick-reply payloads built by the WhatsApp adapter: "neo-notification:<attemptId>:<index>". */
 const TAP_PAYLOAD = /^neo-notification:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9])$/;
@@ -19,8 +20,7 @@ const RECOVERY = {
   expired: "That update has expired. Open Neo to see where things stand.",
   completed: "That task has already finished, so there's nothing to resume.",
   cancelled: "That task was cancelled, so there's nothing to resume.",
-  replayed: "That button was already used. Open Neo to see where your task stands.",
-  changed: "That task just changed. Open Neo to see where it stands.",
+  changed: "That task has changed since this message was sent. Open Neo to see where it stands.",
   open_app: "Open Neo to see this update. Nothing has been approved or changed.",
 } as const;
 
@@ -66,25 +66,46 @@ function choiceKeyAt(offer: unknown, index: number): string | undefined {
   return typeof key === "string" ? key : undefined;
 }
 
+/** Staff hold the whole conversation: a claimed Homes support request, or a Commerce conversation-wide case. */
+export async function isStaffOwnedConversation(
+  db: AppDatabase, input: { domain: "commerce" | "homes"; tenantId: string; conversationKey: string; phone: string },
+) {
+  if (input.domain === "commerce") {
+    return Boolean(await db.queryOne(
+      `SELECT support.id FROM support_cases support JOIN chat_sessions session ON session.id = support.chat_session_id
+       WHERE session.conversation_identity = $1 AND support.status IN ('open', 'assigned') AND support.automation_scope = 'conversation'`,
+      [`whatsapp:${input.conversationKey}`],
+    ));
+  }
+  const renter = await db.queryOne<{ id: string }>(
+    "SELECT id FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2", [input.tenantId, input.phone],
+  );
+  return Boolean(renter) && await homesStaffOwnsConversation(db, { tenantId: input.tenantId, participantId: renter!.id });
+}
+
 /**
  * Resolves a tap on a notification quick reply. Returns undefined when the message is not one.
  * Writes are limited to resuming a paused task and honouring a "stop" button; every recovery
- * reply writes nothing. A tap is never approval of a consequential action.
+ * reply writes nothing. A tap is never approval of a consequential action. With stopOnly, only an
+ * opt-out is acted on, for conversations where automation may not otherwise act or answer.
  */
 export async function resolveNotificationTap(
   db: AppDatabase,
   route: ChannelRoute,
-  event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "fromPhoneNumber">,
+  event: WhatsAppInboundWebhookEvent,
   now: string,
-  handlers: Partial<Record<NotificationPurpose, NotificationTapHandler>> = notificationTapHandlers,
+  { stopOnly = false } = {},
 ): Promise<NotificationTapResolution | undefined> {
   if (!isNotificationTap(event)) return;
   const payload = event.body!;
   const [, attemptId, index] = TAP_PAYLOAD.exec(payload)!;
+  // A button worded as a stop command was already applied when the message was received.
+  const command = verifiedNotificationIngress(route, event)?.command;
+  if (command) return { status: "stopped", reply: notificationCommandReply(command) };
 
   // A rejected attempt never reached the recipient. An unknown one may have, and the tap shows it did.
-  const delivery = await db.queryOne<{ id: string; participantId: string; offer: unknown }>(
-    `SELECT delivery.id, delivery.participant_id AS "participantId", delivery.offer
+  const delivery = await db.queryOne<{ id: string; participantId: string; offer: unknown; sentAt: Date }>(
+    `SELECT delivery.id, delivery.participant_id AS "participantId", delivery.offer, attempt.started_at AS "sentAt"
      FROM neo_notification_attempts attempt
      JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
      WHERE attempt.id = $1 AND delivery.route_id = $2 AND attempt.provider = $3 AND attempt.account_id = $4
@@ -102,10 +123,13 @@ export async function resolveNotificationTap(
     return { status: "stopped", reply: await applyNotificationCommand(db, delivery.participantId, { kind: "stop_all" }, now) };
   }
 
+  if (stopOnly) return;
+
   const intents = await db.query<{
-    taskId: string | null; purpose: NotificationPurpose; expiresAt: Date; superseded: boolean;
+    taskId: string | null; purpose: NotificationPurpose; expiresAt: Date; aboutPause: boolean | null; superseded: boolean;
   }>(
     `SELECT item.task_id AS "taskId", item.purpose, item.expires_at AS "expiresAt",
+       (item.intent->>'aboutPause')::boolean AS "aboutPause",
        EXISTS (SELECT 1 FROM neo_notification_intents newer
          WHERE newer.participant_id = item.participant_id AND newer.purpose = item.purpose AND newer.route_id = item.route_id
            AND newer.task_id IS NOT DISTINCT FROM item.task_id AND newer.workspace_id IS NOT DISTINCT FROM item.workspace_id
@@ -120,8 +144,8 @@ export async function resolveNotificationTap(
   const live = current.filter((intent) => intent.expiresAt.getTime() > Date.parse(now));
   if (!live.length) return recover("expired");
 
-  const [{ purpose, taskId }] = live;
-  const custom = await handlers[purpose]?.(db, { participantId: delivery.participantId, purpose, choiceKey, payload });
+  const [{ purpose, taskId, aboutPause }] = live;
+  const custom = await notificationTapHandlers[purpose]?.(db, { participantId: delivery.participantId, purpose, choiceKey, payload });
   if (custom) return { status: "handled", reply: custom };
 
   // Digests are built per task, so one delivery never covers two. Anything this resolver does not own is decided in the app.
@@ -129,11 +153,14 @@ export async function resolveNotificationTap(
 
   const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber);
   if (!context) return recover("unmatched");
-  return await resumeTask(db, { kind: "participant", context }, taskId, attemptId, RESUME_KEYS.has(choiceKey), now);
+  return await resumeTask(db, { kind: "participant", context }, taskId, {
+    attemptId, sentAt: delivery.sentAt, aboutPause: aboutPause === true, mayResume: RESUME_KEYS.has(choiceKey),
+  }, now);
 }
 
 async function resumeTask(
-  db: AppDatabase, actor: NeoTaskActor, taskId: string, attemptId: string, mayResume: boolean, now: string,
+  db: AppDatabase, actor: NeoTaskActor, taskId: string,
+  sent: { attemptId: string; sentAt: Date; aboutPause: boolean; mayResume: boolean }, now: string,
 ): Promise<NotificationTapResolution> {
   try {
     const task = await getNeoTask(db, actor, taskId);
@@ -143,19 +170,20 @@ async function resumeTask(
     if (task.state !== "paused") {
       return { status: "opened", taskId, reply: "Your task is open. Continue in Neo. Nothing has been approved or changed." };
     }
-    if (!mayResume) {
+    if (!sent.mayResume) {
       return { status: "opened", taskId, reply: "Your task is paused. Open Neo to review it. Nothing has been changed." };
     }
-    // One key per sent message: a replay after a later pause conflicts instead of resuming again.
+    // Only the pause this message was about may be lifted: a newer one was decided after reading it.
+    const pause = (await getNeoTaskHistory(db, actor, taskId)).find((event) => event.operation === "pause");
+    if (!sent.aboutPause || !pause || Date.parse(pause.occurredAt) > sent.sentAt.getTime()) return recover("changed");
     await transitionNeoTask(db, actor, {
-      taskId, requestId: `notification-tap:${attemptId}`, expectedVersion: task.version, expectedEpoch: task.epoch,
+      taskId, requestId: `notification-tap:${sent.attemptId}`, expectedVersion: task.version, expectedEpoch: task.epoch,
       action: { operation: "resume" },
     }, now);
     return { status: "resumed", taskId, reply: "Your task is active again. Open Neo to follow it." };
   } catch (error) {
     if (!(error instanceof NeoTaskError)) throw error;
-    if (error.code === "conflict") return recover("replayed");
-    if (error.code === "stale" || error.code === "invalid") return recover("changed");
+    if (error.code === "conflict" || error.code === "stale" || error.code === "invalid") return recover("changed");
     return recover("unmatched");
   }
 }

@@ -1,7 +1,7 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
-import { isNotificationTap, resolveNotificationTap } from "./notifications/taps";
+import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -1032,13 +1032,18 @@ async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorke
   const event = inboxEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;
   const { domain } = event;
   if (db.dialect !== "postgres" || event.eventType !== "whatsapp_message" || (domain !== "commerce" && domain !== "homes")
-    || (domain === "homes" && !dependencies.homesEnabled) || !isNotificationTap(event.payload)) return;
+    || !isNotificationTap(event.payload)) return;
   const route = event.payload.channelRoute;
   if (route?.domain !== domain) return;
   const betaPolicy = domain === "homes" ? dependencies.homesClosedBeta : dependencies.closedBeta;
-  if (!(await authorizeClosedBetaInbound(db, betaPolicy, event.payload, event.id, event.createdAt)).authorized) return;
-  const resolution = await resolveNotificationTap(db, route, event.payload, event.createdAt);
-  if (!resolution) return;
+  const gated = (domain === "homes" && !dependencies.homesEnabled)
+    || !(await authorizeClosedBetaInbound(db, betaPolicy, event.payload, event.id, event.createdAt)).authorized;
+  const staffOwned = await isStaffOwnedConversation(db, {
+    domain, tenantId: event.tenantId, conversationKey: event.conversationKey, phone: event.payload.fromPhoneNumber,
+  });
+  const resolution = await resolveNotificationTap(db, route, event.payload, event.createdAt, { stopOnly: gated || staffOwned });
+  // A stop is honoured either way; the domain handler owns whatever a gated or staff-held message gets back.
+  if (!resolution || gated || staffOwned) return;
 
   const routeProvider = whatsappProviderForRoute(dependencies, route.routeId);
   const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
