@@ -1,3 +1,4 @@
+import { isCapabilityAction } from "../platform/domain-capability-contract";
 import type { ProviderCapabilityContract } from "../platform/domain-capability-contract";
 import { assertValidInteraction, isCapabilityEffect, PresentationValidationError } from "./interaction";
 import type { Interaction, InteractionChoice, InteractionScope } from "./interaction";
@@ -22,7 +23,11 @@ export type PresentationField = Readonly<{
   label: string;
   required: boolean;
   description?: string;
+  /** Short name shown beside the collected value on the review; defaults to `label`. */
+  summaryLabel?: string;
   optionSource?: PresentationOptionSource;
+  /** Format check for a typed value; the journey driver rejects values that fail it. */
+  validate?: (value: string) => boolean;
 }>;
 
 export type PresentationFollowUp = Readonly<{
@@ -111,6 +116,19 @@ export type DeriveInteractionOptions = Readonly<{
 }>;
 
 /**
+ * One "label: value" line per collected value. Values are plain text: control, line-break and
+ * direction characters are flattened so a value cannot pose as another line.
+ */
+function summaryLines(metadata: CapabilityPresentationMetadata, values: Readonly<Record<string, unknown>>): string[] {
+  return metadata.fields.flatMap((field) => {
+    const value = values[field.key];
+    if (value === undefined || value === null) return [];
+    const shown = field.optionSource?.options.find((option) => option.value === value)?.label ?? String(value);
+    return [`${field.summaryLabel ?? field.label}: ${shown.replace(/[\s\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, " ").trim()}`];
+  });
+}
+
+/**
  * Derives the next Interaction (the follow-up/confirmation offer) from normalised values.
  * Only declared field keys are accepted, values must be finite scalars, and a value for a
  * field with an option source must be a member of its options. Required fields must be
@@ -155,10 +173,13 @@ export function deriveNextInteraction(
     effect: followUp.contract.effect,
   }));
 
+  const summary = summaryLines(metadata, normalizedValues);
   const interaction: Interaction = {
     version: options.version,
     purpose: options.purpose ?? metadata.contract.id,
-    body: metadata.body,
+    // The review states every value being approved; the renderer splits rather than truncates a long body.
+    body: [metadata.body, summary.join("\n")].filter(Boolean).join("\n\n"),
+    ...(summary.length > 0 && choices.some((choice) => isCapabilityAction(choice.effect)) ? { bodyStatesApproval: true } : {}),
     ...(options.headerText !== undefined && options.headerText !== "" ? { headerText: options.headerText } : {}),
     ...(options.footer !== undefined && options.footer !== "" ? { footer: options.footer } : {}),
     choices,

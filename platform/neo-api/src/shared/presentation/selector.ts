@@ -1,4 +1,6 @@
 import { isCapabilityAction } from "../platform/domain-capability-contract";
+import { isDeclaredFlow } from "./flow-selection";
+import type { DeclaredFlow } from "./flow-selection";
 import type { DeliveryEligibility } from "./delivery-eligibility";
 import { assertValidInteraction } from "./interaction";
 import type { Interaction } from "./interaction";
@@ -13,18 +15,29 @@ export type SelectionReason =
   | "cta_link_supplied"
   | "flow_supplied"
   | "numbered_text_fallback"
+  | "flow_text_fallback"
   | "summary_with_link"
   | "template"
   | "blocked"
   | "no_way_forward"
   | "link_does_not_fit"
   | "template_has_no_quick_replies"
+  | "template_cannot_show_review"
   | "body_too_long";
 
 export type FallbackReason =
   | "overlong_label"
   | "protected_label_too_long"
-  | "unsupported_surface";
+  | "unsupported_surface"
+  | "flow_not_declared"
+  | "flow_unavailable";
+
+/** A Flow is emitted only when the caller declares it published/supported for this context. */
+export type FlowEligibility = Readonly<{
+  route: string;
+  environment: string;
+  declared: readonly DeclaredFlow[];
+}>;
 
 export type PresentationRouteCapabilities = Readonly<{
   supportsButtons: boolean;
@@ -40,6 +53,14 @@ export type SelectPresentationOptions = Readonly<{
   offset?: number;
   /** Caller-minted Flow token; required for a `flow` component. */
   flowToken?: string;
+  /**
+   * When supplied, a Flow is emitted only when declared published/supported for this
+   * route+environment+purpose; otherwise the selector falls back to text. When omitted, the
+   * previous `supportsFlow` + `flowToken` behaviour is preserved for backward compatibility.
+   */
+  flowEligibility?: FlowEligibility;
+  /** "How to continue" copy; without it (or a trusted link) an ineligible Flow fails. */
+  flowFailureText?: string;
 }>;
 
 export type SelectionDecision = Readonly<{
@@ -107,10 +128,32 @@ export function selectPresentation(
   }
 
   if (total === 0) {
-    if (interaction.publishedFlowReference !== undefined && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
-      // A Flow has no honest text fallback; a body over the Flow limit fails explicitly.
-      if (!bodyFits(interaction, L.body)) return { component: "failed", reason: "body_too_long", candidates: [], total: 0, paginated: false };
-      return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
+    if (interaction.publishedFlowReference !== undefined) {
+      const flowId = interaction.publishedFlowReference.flowId;
+      if (options.flowEligibility !== undefined) {
+        const declared = isDeclaredFlow(flowId, options.flowEligibility.declared, {
+          route: options.flowEligibility.route,
+          environment: options.flowEligibility.environment,
+          purpose: interaction.purpose,
+        });
+        const usable = declared && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "";
+        if (usable && bodyFits(interaction, L.body)) {
+          return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
+        }
+        // A trusted link is handled below. Otherwise the text must say how to continue.
+        if (interaction.trustedLink === undefined) {
+          if (!options.flowFailureText?.trim()) {
+            return { component: "failed", reason: usable ? "body_too_long" : "no_way_forward", candidates: [], total: 0, paginated: false };
+          }
+          if (usable) return bodyTooLongText(0);
+          const fallbackReason: FallbackReason = declared ? "flow_unavailable" : "flow_not_declared";
+          return { component: "text", reason: "flow_text_fallback", candidates: [], total: 0, paginated: false, fallbackReason };
+        }
+      } else if (capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
+        // Legacy: no flow eligibility declaration -> the previous boolean/token behaviour.
+        if (!bodyFits(interaction, L.body)) return { component: "failed", reason: "body_too_long", candidates: [], total: 0, paginated: false };
+        return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
+      }
     }
     if (interaction.trustedLink !== undefined && capabilities.supportsCtaUrl) {
       if (!bodyFits(interaction, L.body)) return bodyTooLongText(0);
