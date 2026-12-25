@@ -255,11 +255,23 @@ cd platform/neo-api
 npm run env:check
 npm run typecheck
 npm run docs:check
-NEO_TEST_POSTGRES_URL="${NEO_TEST_POSTGRES_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}" npm test
+NEO_TEST_POSTGRES_URL="${NEO_TEST_POSTGRES_URL:-postgresql://neo:neo@127.0.0.1:5432/neo_test}" npm run test:postgres:sharded
 npm run ai:benchmark:baseline
 npm audit --omit=dev
 git diff --check
 ```
+
+`test:postgres:sharded` runs the same files as `npm test` on two workers instead of one. It needs
+`max_locks_per_transaction` of at least 512; [the runbook](RUNBOOK.md) shows how to set it.
+
+Keep local checks short:
+
+- While iterating, run only the test files that cover the change. Run the full suite once per finished candidate.
+- Pass independent files to one `node --test --test-concurrency=2` command instead of starting one command per file.
+  Keep the files listed in `fixedResources` in `scripts/test-postgres-sharded.ts` serial, because they share ports.
+- Start a long command with your tool's background option and act on its completion notice. Do not guess with
+  `sleep 300`. If you have to poll, check for the exit status every few seconds and set a time limit.
+- Run one full suite at a time on a shared host. Two at once compete for CPU and disk, and both finish later.
 
 > **Local Lab scheduling.** Serialize any command that runs `test/whatsapp-lab.test.ts`
 > on a shared host, including `npm test` and `npm run test:whatsapp-lab`. Other focused
