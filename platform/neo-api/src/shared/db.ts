@@ -155,6 +155,7 @@ class PostgresDatabase implements AppDatabase {
   readonly #transaction = new AsyncLocalStorage<string>();
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
+  readonly #testTelemetryPools: Pool[] = [];
   #opening?: Promise<WorkerResponse>;
 
   constructor(private readonly databaseUrl: string, private readonly schema?: string, private readonly dropSchemaOnClose = Boolean(schema)) {
@@ -193,11 +194,13 @@ class PostgresDatabase implements AppDatabase {
   }
 
   openTelemetryPool(): Pool {
-    return new Pool({
+    const pool = new Pool({
       connectionString: (this.schema && testCloneUrls.get(this.schema)) ?? this.databaseUrl,
       ...(this.schema ? { options: `-c search_path=${this.schema}` } : {}),
       max: 1, allowExitOnIdle: true, idleTimeoutMillis: 2_000, connectionTimeoutMillis: 250, statement_timeout: 250, lock_timeout: 100, query_timeout: 500,
     });
+    if (this.schema) this.#testTelemetryPools.push(pool);
+    return pool;
   }
 
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -260,6 +263,8 @@ class PostgresDatabase implements AppDatabase {
   }
 
   async close(): Promise<void> {
+    // Dropping a test clone would cut off idle telemetry connections and log a failure for each one.
+    await Promise.all(this.#testTelemetryPools.filter((pool) => !pool.ending && pool.idleCount === pool.totalCount).map((pool) => pool.end()));
     try { await this.#ready; await this.#async({ operation: "close" }); }
     finally { await this.#worker.terminate(); }
     if (this.schema && this.dropSchemaOnClose) testCloneUrls.delete(this.schema);
