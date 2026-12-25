@@ -14,6 +14,7 @@ type Request = {
   key?: string;
   lockId?: string;
   dropSchemaOnClose?: boolean;
+  disposable?: boolean;
   migrationsDir?: string;
   tryLock?: boolean;
   requestId: string;
@@ -47,8 +48,14 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     let copiedTemplate = false;
     if (testSchema) {
       assertIdentifier(testSchema);
-      const { openTestSchema } = await import("./postgres-test-clone");
-      ({ cloneUrl, copiedTemplate } = await openTestSchema(databaseUrl, testSchema, request.migrationsDir));
+      if (request.disposable) {
+        const { openTestSchema } = await import("./postgres-test-clone");
+        ({ cloneUrl, copiedTemplate } = await openTestSchema(databaseUrl, testSchema, request.migrationsDir));
+      } else {
+        const admin = new Pool({ connectionString: databaseUrl });
+        try { await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`); }
+        finally { await admin.end(); }
+      }
     }
     pool = new Pool({ connectionString: cloneUrl ?? databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.

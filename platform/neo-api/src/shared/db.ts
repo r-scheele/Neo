@@ -156,6 +156,7 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #testTelemetryPools: Pool[] = [];
+  readonly #disposable: boolean;
   #opening?: Promise<WorkerResponse>;
 
   constructor(private readonly databaseUrl: string, private readonly schema?: string, private readonly dropSchemaOnClose = Boolean(schema)) {
@@ -172,7 +173,8 @@ class PostgresDatabase implements AppDatabase {
       this.#pending.clear();
     });
     // A disposable schema that nobody has opened waits for first use, so runMigrations can copy the template.
-    if (!schema || !DISPOSABLE_SCHEMA.test(schema) || testCloneUrls.has(schema)) void this.#ready;
+    this.#disposable = DISPOSABLE_SCHEMA.test(schema ?? "");
+    if (!this.#disposable || testCloneUrls.has(schema!)) void this.#ready;
   }
 
   get #ready(): Promise<WorkerResponse> {
@@ -181,7 +183,7 @@ class PostgresDatabase implements AppDatabase {
 
   async #open(migrationsDir?: string): Promise<WorkerResponse> {
     const { databaseUrl, schema, dropSchemaOnClose } = this;
-    const opened = await this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose, migrationsDir });
+    const opened = await this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose, disposable: this.#disposable, migrationsDir });
     if (schema && opened.cloneUrl) testCloneUrls.set(schema, opened.cloneUrl);
     return opened;
   }
@@ -298,6 +300,7 @@ type WorkerRequest = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
   dropSchemaOnClose?: boolean;
+  disposable?: boolean;
   migrationsDir?: string;
   tryLock?: boolean;
 };

@@ -66,7 +66,8 @@ async function cloneTemplate(admin: Client, databaseUrl: string, clone: string, 
 }
 
 async function ensureTemplate(admin: Client, databaseUrl: string, migrationsDir: string): Promise<string> {
-  const hash = createHash("sha256").update(readFileSync(new URL("./migration-sql.ts", import.meta.url)));
+  const hash = createHash("sha256").update(readFileSync(new URL("./migration-sql.ts", import.meta.url)))
+    .update(readFileSync(new URL("./postgres-migrations.ts", import.meta.url)));
   for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
     hash.update(`${file}\0`).update(readFileSync(join(migrationsDir, file))).update("\0");
   }
