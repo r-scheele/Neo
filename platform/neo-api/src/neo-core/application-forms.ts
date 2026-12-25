@@ -4,9 +4,12 @@ import type { Browser, Page } from "@playwright/test";
 
 import type { AppDatabase } from "../shared/db";
 import { createNeoBrowserFixtureRuntime, type NeoBrowserFixtureAdapter } from "./browser-runtime";
+import { submissionTarget } from "./opportunity-discovery";
+import { lockAvailableParticipant } from "./opportunity-matching";
 
 type Actor = { workspaceId: string; actorUserId: string };
-type Scope = Actor & { taskId: string; revision: number };
+// The owning task resolves `opportunityId` from the catalogue. A request supplies only the packet's binding.
+type Scope = Actor & { taskId: string; revision: number; opportunityId: string };
 type Provenance = { confidence: "confirmed"; provenance: "participant_confirmed"; sourceEvent: string; version: string };
 type Attachment = { name: string; mimeType: string; bytes: Buffer };
 type Answer = string | boolean | Attachment;
@@ -29,6 +32,7 @@ type Field = {
   repeat?: { group: string; index: number };
 };
 type Reason = "issuer_rejected" | "connection_refused" | "duplicate_attempt" | "approval_changed" | "form_changed" | "unknown_required_field" | "missing_confirmed_fact" | "unsupported_field"
+  | "participant_unavailable" | "opportunity_unavailable" | "submission_not_permitted" | "possible_duplicate"
   | "sensitive_declaration" | "login" | "otp" | "captcha" | "assessment";
 type Handoff = { status: "human_handoff"; reason: Reason; field?: string };
 type Prepared = { field: Field; value: Answer; provenance: Provenance }[];
@@ -276,12 +280,12 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
   const now = () => (config.now?.() ?? new Date()).getTime();
   const binding = (actor: Actor, packet: ConfirmedApplicationPacket) => {
     const { scope, expiresAt } = packet;
-    if (!sameActor(actor, scope) || !identifier(scope.taskId) || !Number.isSafeInteger(scope.revision) || scope.revision < 1
+    if (!sameActor(actor, scope) || !identifier(scope.taskId) || !identifier(scope.opportunityId) || !Number.isSafeInteger(scope.revision) || scope.revision < 1
       || !Number.isSafeInteger(expiresAt) || expiresAt <= now()) return;
     const entries = prepare(portal, actor, packet);
     if (!Array.isArray(entries)) return entries;
     const values = reviewValues(entries);
-    return { entries, values, requestId: hash(JSON.stringify([actor.workspaceId, actor.actorUserId, scope.taskId, scope.revision,
+    return { entries, values, requestId: hash(JSON.stringify([actor.workspaceId, actor.actorUserId, scope.taskId, scope.revision, scope.opportunityId,
       expiresAt, config.fixture.origin, portal, values])) };
   };
   const locateRun = (id: string) => db.queryOne<{
@@ -298,6 +302,34 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
     "SELECT run_id FROM neo_application_attempts WHERE workspace_id = $1 AND actor_user_id = $2 AND task_id = $3 AND origin = $4 AND rejection IS NULL",
     [actor.workspaceId, actor.actorUserId, taskId, config.fixture.origin],
   );
+  /** Returns the keys to fence, or why a person must take over. It repeats in the transaction that reserves the dispatch. */
+  async function clearOpportunity(tx: AppDatabase, actor: Actor, opportunityId: string): Promise<string[] | Handoff> {
+    if (!await lockAvailableParticipant(tx, actor.actorUserId)) return handoff("participant_unavailable");
+    const target = await submissionTarget(tx, opportunityId, now());
+    if (!target) return handoff("opportunity_unavailable");
+    if (!target.permitted) return handoff("submission_not_permitted");
+    // Workspaces and tasks do not matter here: one participant applies to one opening once.
+    const prior = await tx.queryOne<{ same: boolean }>(`SELECT COALESCE(opportunity_id = $2, false) AS same FROM neo_application_attempts
+        WHERE actor_user_id = $1 AND rejection IS NULL AND (opportunity_id = ANY($3::text[]) OR opportunity_keys && $4::text[])
+      UNION ALL SELECT opportunity_id = $2 FROM neo_opportunity_marks
+        WHERE participant_id = $1 AND mark = 'applied' AND opportunity_id = ANY($3::text[])
+      ORDER BY same DESC LIMIT 1`, [actor.actorUserId, opportunityId, target.related, target.keys]);
+    if (prior) return handoff(prior.same ? "duplicate_attempt" : "possible_duplicate");
+    return target.keys;
+  }
+  /** The packet a run was started for, while it is unchanged and its opportunity may still be applied to. */
+  async function approvable(actor: Actor, runId: string) {
+    await runtime.get(actor, runId);
+    const run = await locateRun(runId);
+    if (!run) return handoff("approval_changed");
+    const packet = await config.loadPacket(actor, run.request_id);
+    const prepared = packet && binding(actor, packet);
+    if (!packet || !prepared || !("requestId" in prepared) || prepared.requestId !== run.request_id) {
+      return prepared && "reason" in prepared ? prepared : handoff("approval_changed");
+    }
+    const cleared = await clearOpportunity(db, actor, packet.scope.opportunityId);
+    return Array.isArray(cleared) ? prepared : cleared;
+  }
   const credentialHeaders = { "x-fixture-authorization": config.credential };
   async function readReceipt(actor: Actor, runId: string, response: Response) {
     const attempt = await attemptForRun(actor, runId);
@@ -389,7 +421,7 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
             }
             if (!enabled() || !current) throw new Error();
             const dispatchRef = randomUUID();
-            let duplicate = false;
+            let refused = undefined as Reason | undefined;
             const rejectAttempt = async (reason: "issuer_rejected" | "connection_refused") => {
               await db.execute("UPDATE neo_application_attempts SET rejection = $1 WHERE run_id = $2 AND dispatch_ref = $3",
                 [reason, runId, dispatchRef]);
@@ -401,12 +433,20 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
                 headers: { ...credentialHeaders, accept: `application/neo-${run.request_id}.${dispatchRef}`, "content-type": contentType },
                 body: new Uint8Array(body),
                 reserveSubmit: async (tx) => {
+                  // Two records of one opening have no common row, so one participant's reservations take turns.
+                  await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-application:${actor.actorUserId}`]);
+                  const cleared = await clearOpportunity(tx, actor, current.scope.opportunityId);
+                  if (!Array.isArray(cleared)) {
+                    refused = cleared.reason;
+                    return false;
+                  }
                   const sentAt = now();
                   const reserved = await tx.queryOne(`INSERT INTO neo_application_attempts
-                    (run_id, workspace_id, actor_user_id, task_id, origin, packet_binding, dispatch_ref, dispatched_at_ms, next_receipt_check_ms)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) ON CONFLICT DO NOTHING RETURNING run_id`,
-                    [runId, actor.workspaceId, actor.actorUserId, current.scope.taskId, origin, run.request_id, dispatchRef, sentAt]);
-                  duplicate = !reserved;
+                    (run_id, workspace_id, actor_user_id, task_id, origin, packet_binding, dispatch_ref, dispatched_at_ms, next_receipt_check_ms, opportunity_id, opportunity_keys)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10) ON CONFLICT DO NOTHING RETURNING run_id`,
+                    [runId, actor.workspaceId, actor.actorUserId, current.scope.taskId, origin, run.request_id, dispatchRef, sentAt,
+                      current.scope.opportunityId, cleared]);
+                  if (!reserved) refused = "duplicate_attempt";
                   return Boolean(reserved);
                 },
                 submitNotSent: async (reason) => {
@@ -415,7 +455,7 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
                 },
               });
             } catch (error) {
-              if (duplicate) await report(handoff("duplicate_attempt"));
+              if (refused) await report(handoff(refused));
               throw error;
             }
             if (response.status === 422 && response.headers.get("content-type") === "application/json") {
@@ -493,6 +533,8 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
         const bound = await locateRun(existing.id);
         return bound?.request_id === requestId ? viewRun(actor, existing) : handoff("duplicate_attempt");
       }
+      const cleared = await clearOpportunity(db, actor, packet.scope.opportunityId);
+      if (!Array.isArray(cleared)) return cleared;
       const run = await runtime.start(actor, { requestId, origin: config.fixture.origin, credentialRef: config.fixture.credentialRef,
         stepLimit: 4, costLimit: 5, timeLimitMs: 120_000 });
       return viewRun(actor, run);
@@ -503,21 +545,18 @@ export function createApplicationFormFixture(db: AppDatabase, config: {
       return result && "requestId" in result ? result.requestId : result ?? handoff("missing_confirmed_fact");
     },
     async preview(actor: Actor, runId: string, sessionId: string) {
-      await runtime.get(actor, runId);
-      const run = await locateRun(runId);
-      if (!run) return handoff("approval_changed");
-      const packet = await config.loadPacket(actor, run.request_id);
-      const prepared = packet && binding(actor, packet);
-      if (!prepared || !("requestId" in prepared) || prepared.requestId !== run.request_id) {
-        return prepared && "reason" in prepared ? prepared : handoff("approval_changed");
-      }
+      const prepared = await approvable(actor, runId);
+      if ("reason" in prepared) return prepared;
       const review = await runtime.preview(actor, runId, sessionId);
       const fields = prepared.values.map((field, index) => prepared.entries[index].field.options
         ? { ...field, value: field.displayValue }
         : field);
       return { ...review, destination: `${config.fixture.origin}/submit?run=${runId}`, fields };
     },
-    confirm: runtime.confirm,
+    async confirm(actor: Actor, runId: string, input: Parameters<typeof runtime.confirm>[2]) {
+      const prepared = await approvable(actor, runId);
+      return "reason" in prepared ? prepared : await runtime.confirm(actor, runId, input);
+    },
     get: async (actor: Actor, id: string) => viewRun(actor, await runtime.get(actor, id)),
     async reconcile(actor: Actor, id: string) {
       const run = await runtime.get(actor, id);

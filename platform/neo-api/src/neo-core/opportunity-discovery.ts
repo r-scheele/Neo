@@ -350,6 +350,50 @@ export async function activePermission(db: AppDatabase, sourceId: string, scope:
   [sourceId, scope, iso(at)]);
 }
 
+/**
+ * What an application to one opportunity depends on now: whether every source with an open listing of it permits
+ * submission, and the records and keys that may be the same opening. Undefined when the opportunity is unknown, closed,
+ * suppressed, or past its deadline with no fresh listing. Unmerged likenesses count in full while their listing is open;
+ * a withdrawn listing's source no longer has a say.
+ */
+export async function submissionTarget(db: AppDatabase, opportunityId: string, at: number) {
+  // One source can list an opening again under a new ID. Only a link that names an opening relates such listings, and
+  // SQL cannot judge that, so each pass adds the links the last one found.
+  for (let links: string[] = [];;) {
+    const target = await relatedListings(db, opportunityId, at, links);
+    if (!target.related) return undefined;
+    const found = (target.urls ?? []).filter(identifiesOpening);
+    if (found.every((link) => links.includes(link))) {
+      return { related: target.related, keys: [...target.keys ?? [], ...found.map((link) => `link:${link}`)], permitted: target.permitted === true };
+    }
+    links = found;
+  }
+}
+
+async function relatedListings(db: AppDatabase, opportunityId: string, at: number, links: readonly string[]) {
+  return (await db.queryOne<{ related: string[] | null; keys: string[] | null; urls: string[] | null; permitted: boolean | null }>(`WITH RECURSIVE related AS (
+      SELECT id FROM neo_opportunities WHERE id = $1 AND status = 'open' AND permitted_until > $2::timestamptz
+        AND (deadline_at IS NULL OR deadline_at > $2::timestamptz OR fresh_until > $2::timestamptz)
+      UNION
+      SELECT other.id FROM related CROSS JOIN LATERAL (
+        SELECT possible_duplicate_of AS id FROM neo_opportunities WHERE id = related.id AND possible_duplicate_of IS NOT NULL
+        UNION ALL SELECT id FROM neo_opportunities WHERE possible_duplicate_of = related.id
+        UNION ALL SELECT theirs.opportunity_id FROM neo_opportunity_listings mine JOIN neo_opportunity_listings theirs
+          ON theirs.requisition_key = mine.requisition_key OR (theirs.canonical_url = mine.canonical_url
+            AND (theirs.source_id <> mine.source_id OR mine.canonical_url = ANY($3::text[])))
+          WHERE mine.opportunity_id = related.id
+      ) other
+    )
+    SELECT (SELECT array_agg(id) FROM related) AS related,
+      (SELECT array_agg(DISTINCT item.key) FROM related JOIN neo_opportunity_listings listing ON listing.opportunity_id = related.id
+        CROSS JOIN LATERAL (VALUES ('listing:' || listing.id), ('requisition:' || listing.requisition_key)) item(key) WHERE item.key IS NOT NULL) AS keys,
+      (SELECT array_agg(DISTINCT canonical_url) FROM related JOIN neo_opportunity_listings listing ON listing.opportunity_id = related.id
+        WHERE canonical_url IS NOT NULL) AS urls,
+      (SELECT bool_and(EXISTS (SELECT 1 FROM (${LATEST_PERMISSION} = 'submission' ORDER BY sequence DESC LIMIT 1) permission WHERE ${inForce("$2")}))
+        FROM related JOIN neo_opportunity_listings listing ON listing.opportunity_id = related.id AND listing.state = 'open'
+        JOIN neo_opportunity_sources source ON source.id = listing.source_id) AS permitted`, [opportunityId, iso(at), links]))!;
+}
+
 async function recordDecision(tx: AppDatabase, actor: { actorType: "admin" | "system"; actorId: string }, input: {
   sourceId: string; scope: PermissionScope; decision: "granted" | "denied"; reason: "operator" | "source_refused";
   evidenceUrl?: string; effectiveFrom?: string; effectiveUntil?: string; reviewAt?: string;

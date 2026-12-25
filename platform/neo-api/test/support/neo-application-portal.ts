@@ -4,8 +4,10 @@ import { createServer } from "node:http";
 
 import type { Browser } from "@playwright/test";
 
+import { syntheticOperator } from "../../benchmarks/opportunities/fixtures";
 import { createUser } from "../../src/commerce/commerce";
 import { applicationFormDigest, createApplicationFormFixture, type ApplicationPortal, type ConfirmedApplicationPacket } from "../../src/neo-core/application-forms";
+import { createOpportunityDiscovery } from "../../src/neo-core/opportunity-discovery";
 import { createNeoWorkspace } from "../../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../../src/shared/db";
 import { runDurableWorkerOnce } from "../../src/shared/durable-queue";
@@ -177,20 +179,55 @@ export async function ownedApplicationPortal() {
   };
 }
 
+/** Open catalogue records written directly. Sources and their decisions go through the discovery service. */
+async function syntheticCatalogue(db: ReturnType<typeof openDatabase>) {
+  const operator = await syntheticOperator(db, "+2348050000532");
+  const discovery = createOpportunityDiscovery(db);
+  let sources = 0;
+  return {
+    /** Adds `count` new openings, or a listing of the existing `ids`, to a new source or to `sourceId`. It grants nothing. */
+    async add(count: number, options: { ids?: string[]; possibleDuplicateOf?: string; requisition?: string; url?: string; sourceId?: string } = {}) {
+      const key = `application-fixture-${++sources}`;
+      const sourceId = options.sourceId ?? await discovery.registerSource(operator, {
+        key, kind: "feed", feedUrl: `https://feeds.neo.test/${key}.xml`, linkHosts: ["jobs.neo.test"], issuerKey: "synthetic.example",
+        issuerName: "Synthetic Employer", authoritative: false, maxRequestsPerDay: 1, minIntervalSeconds: 3_600, staleAfterSeconds: 86_400,
+      });
+      const ids = options.ids ?? Array.from({ length: count }, () => randomUUID());
+      await db.execute("INSERT INTO neo_opportunity_runs (id, source_id, started_at, finished_at, outcome) VALUES ($1, $1, now(), now(), 'complete') ON CONFLICT DO NOTHING", [sourceId]);
+      await db.execute(`INSERT INTO neo_opportunities (id, status, facts, provenance, permitted_until, possible_duplicate_of, created_at)
+        SELECT id, 'open', '{}', '{}', now() + interval '30 days', $2, now() FROM unnest($1::text[]) id ON CONFLICT DO NOTHING`,
+      [ids, options.possibleDuplicateOf ?? null]);
+      await db.execute(`INSERT INTO neo_opportunity_listings (id, source_id, external_id, opportunity_id, requisition_key, canonical_url, record, content_hash, version, state,
+          first_seen_at, last_verified_at, last_run_id)
+        SELECT gen_random_uuid()::text, $2, id, id, $3, $4, '{}', repeat('0', 64), 1, 'open', now(), now(), $2 FROM unnest($1::text[]) id`,
+      [ids, sourceId, options.requisition ?? null, options.url ?? null]);
+      return { sourceId, ids, id: ids[0]! };
+    },
+    decide: (sourceId: string, decision: "granted" | "denied", effectiveUntil?: Date, scope: "discovery" | "submission" = "submission") =>
+      discovery.decidePermission(operator, { sourceId, scope, decision, evidenceUrl: "https://employer.example/terms",
+        effectiveUntil: effectiveUntil?.toISOString(), reviewAt: new Date(Date.now() + 30 * 86_400_000).toISOString() }),
+  };
+}
+
 export async function applicationHarness(browser: (runId: string) => Promise<Browser>) {
   const db = openDatabase(testPostgresDatabaseUrl(),
     { schema: `neo_test_${randomUUID().replaceAll("-", "")}`, dropSchemaOnClose: true });
   try {
     await runMigrations(db);
+    const listings = await syntheticCatalogue(db);
+    // Each owner takes these in turn, one per packet.
+    const granted = await listings.add(200);
+    await listings.decide(granted.sourceId, "granted");
     const fixture = await ownedApplicationPortal();
-    return { db, fixture, owner: (phone: string) => owner(db, fixture, phone), async close() { try { await fixture.close(); } finally { await db.close(); } } };
+    return { db, fixture, listings, owner: (phone: string) => owner(db, fixture, phone, granted.ids), async close() { try { await fixture.close(); } finally { await db.close(); } } };
   } catch (error) {
     await db.close();
     throw error;
   }
 
   // Every fixture owner has a separate workspace and a separate packet store.
-  async function owner(db: ReturnType<typeof openDatabase>, fixture: Awaited<ReturnType<typeof ownedApplicationPortal>>, phoneNumber: string) {
+  async function owner(db: ReturnType<typeof openDatabase>, fixture: Awaited<ReturnType<typeof ownedApplicationPortal>>, phoneNumber: string, opportunities: string[]) {
+    let used = 0;
     const user = await createUser(db, { phoneNumber, name: "Synthetic Fixture Owner" });
     const workspace = await createNeoWorkspace(db, { actorUserId: user.id, name: "Synthetic Applications", environment: "test" });
     const actor = { workspaceId: workspace.id, actorUserId: user.id };
@@ -224,7 +261,9 @@ export async function applicationHarness(browser: (runId: string) => Promise<Bro
         "employment.0.company": "Example Studio", "employment.1.company": "Example Workshop",
         "education.0.school": "Example College", "education.1.school": "Example Academy",
       };
-      return { scope: { ...actor, taskId: randomUUID(), revision: 1 }, expiresAt: now().getTime() + 120_000,
+      const opportunityId = opportunities[used++];
+      assert.ok(opportunityId, "The synthetic catalogue has no opening left.");
+      return { scope: { ...actor, taskId: randomUUID(), revision: 1, opportunityId }, expiresAt: now().getTime() + 120_000,
         facts: Object.fromEntries(Object.entries(values).map(([key, value]) => [key, {
           ...actor, value, provenance: "participant_confirmed", confidence: "confirmed", version: "v1", sourceEvent: randomUUID(),
         }])) };
@@ -240,7 +279,8 @@ export async function applicationHarness(browser: (runId: string) => Promise<Bro
     const approve = async (id: string) => {
       const review = await service.preview(actor, id, "test-session");
       assert.ok("token" in review);
-      await service.confirm(actor, id, { sessionId: "test-session", token: review.token, eventId: randomUUID() });
+      const confirmed = await service.confirm(actor, id, { sessionId: "test-session", token: review.token, eventId: randomUUID() });
+      assert.ok("id" in confirmed, JSON.stringify(confirmed));
       return review;
     };
     return { actor, packets, handoffs, portal, service, makeService, tick, packet, start, approve, now,

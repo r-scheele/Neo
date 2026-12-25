@@ -128,11 +128,15 @@ export function parsePreferences(input: unknown): OpportunityPreferences {
 const AVAILABLE = `participant.id = $1 AND participant.identity_state = 'active' AND NOT EXISTS (
   SELECT 1 FROM privacy_requests request WHERE request.user_id = participant.id AND request.request_type = 'deletion' AND request.status <> 'rejected')`;
 
+/** Erasure updates the locked row, so inside a transaction it cannot finish between this check and the caller's write. */
+export async function lockAvailableParticipant(tx: AppDatabase, participantId: string): Promise<boolean> {
+  await tx.queryOne("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE", [participantId]);
+  return Boolean(await tx.queryOne(`SELECT 1 FROM users participant WHERE ${AVAILABLE}`, [participantId]));
+}
+
 async function changeParticipant(db: AppDatabase, participantId: string, sql: string, params: unknown[]) {
   await db.transaction(async (tx) => {
-    // Erasure updates this row, so it cannot finish between the check and the write.
-    await tx.queryOne("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE", [participantId]);
-    if (!await tx.queryOne(`SELECT 1 FROM users participant WHERE ${AVAILABLE}`, [participantId])) {
+    if (!await lockAvailableParticipant(tx, participantId)) {
       throw new NeoOpportunityError("unavailable", "Job preferences are unavailable.");
     }
     await tx.execute(sql, [participantId, ...params]);
