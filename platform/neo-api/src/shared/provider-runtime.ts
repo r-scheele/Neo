@@ -1,6 +1,7 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
+import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -1004,7 +1005,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
       try {
-        const result = await dispatchDomainInbox(db, queueDirectory, event);
+        const result = await answerNotificationTap(db, dependencies, event) ?? await dispatchDomainInbox(db, queueDirectory, event);
         if (db.dialect === "postgres") await applyNotificationIngressForEvent(db, event.id).catch(() => undefined);
         return result;
       } catch (error) {
@@ -1024,6 +1025,42 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       }
     },
   };
+}
+
+/** The one routing hook for notification quick replies; every other message returns undefined. */
+async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorkerDependencies, inboxEvent: InboxEvent) {
+  const event = inboxEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;
+  const { domain } = event;
+  if (db.dialect !== "postgres" || event.eventType !== "whatsapp_message" || (domain !== "commerce" && domain !== "homes")
+    || !isNotificationTap(event.payload)) return;
+  const route = event.payload.channelRoute;
+  if (route?.domain !== domain) return;
+  const betaPolicy = domain === "homes" ? dependencies.homesClosedBeta : dependencies.closedBeta;
+  const gated = (domain === "homes" && !dependencies.homesEnabled)
+    || !(await authorizeClosedBetaInbound(db, betaPolicy, event.payload, event.id, event.createdAt)).authorized;
+  const staffOwned = await isStaffOwnedConversation(db, {
+    domain, tenantId: event.tenantId, conversationKey: event.conversationKey, phone: event.payload.fromPhoneNumber,
+  });
+  const resolution = await resolveNotificationTap(db, route, event.payload, event.createdAt, { stopOnly: gated || staffOwned });
+  // A stop is honoured either way; the domain handler owns whatever a gated or staff-held message gets back.
+  if (!resolution || gated || staffOwned) return;
+
+  const routeProvider = whatsappProviderForRoute(dependencies, route.routeId);
+  const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
+    || (route.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
+  const deliveryProvider = useOutbox
+    ? createOutboxWhatsAppProvider(db, routeProvider, {
+      sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId,
+      ...(domain === "homes" && { domain, commandContractVersion: "neo-homes-provider-commands-v1" }),
+    })
+    : routeProvider;
+  const provider = event.payload.channelAddress
+    ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, route.routeId)
+    : deliveryProvider;
+  await whileInboundMessageLive(db, event, async () => await provider.sendMessage({
+    toPhoneNumber: event.payload.fromPhoneNumber, messageType: "text", body: resolution.reply,
+  }));
+  return { outcome: "notification_tap", status: resolution.status };
 }
 
 function whatsappProviderForRoute(dependencies: RuntimeWorkerDependencies, routeId: string | undefined): WhatsAppProvider {
