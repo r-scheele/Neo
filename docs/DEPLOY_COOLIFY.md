@@ -42,7 +42,7 @@ Meta, OpenAI, Paystack, Flutterwave, MinIO, Paystack bank resolution/transfers, 
 
 ## Coolify application settings
 
-1. Deploy from the repository Dockerfile.
+1. Deploy from the repository Dockerfile. The container runs the server compiled during the image build. If a release does not start, redeploy the previous image first. To run from TypeScript source again, change the last line of the Dockerfile to `CMD ["npm", "start"]`; that is a new release and goes through the usual checks. The image build still compiles the server, so this does not help when the compile itself fails.
 2. Expose container port `3000`.
 3. Set the health check path to `/ready`.
 4. Configure managed Postgres. Mount `/app/data` only when local private-upload fallback is deliberately used; production uploads should use MinIO.
