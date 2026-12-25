@@ -4,12 +4,12 @@ import test from "node:test";
 import { rankByKeywords, tailorApplication, tailoringPrompt, type ApplicantFact } from "../src/neo-core/application-tailoring";
 
 const facts: ApplicantFact[] = [
-  { id: "cashier", kind: "experience", text: "Cashier at Example Stores, 2019 to 2021" },
-  { id: "support", kind: "experience", text: "Customer support agent at Sample Telecom, 2021 to 2024" },
-  { id: "degree", kind: "education", text: "BSc Economics, Example University, 2018" },
-  { id: "excel", kind: "skill", text: "Excel reporting" },
-  { id: "tickets", kind: "skill", text: "Ticketing and customer support" },
-  { id: "yoruba", kind: "language", text: "Yoruba" },
+  { id: "cashier", section: "Experience", dated: true, text: "Cashier at Example Stores, 2019 to 2021" },
+  { id: "support", section: "Experience", dated: true, text: "Customer support agent at Sample Telecom, 2021 to 2024" },
+  { id: "degree", section: "Education", dated: true, text: "BSc Economics, Example University, 2018" },
+  { id: "excel", section: "Skills", text: "Excel reporting" },
+  { id: "tickets", section: "Skills", text: "Ticketing and customer support" },
+  { id: "yoruba", section: "Languages", text: "Yoruba" },
 ];
 const input = {
   applicantName: "Test Applicant",
@@ -75,7 +75,7 @@ test("a title cannot speak as the applicant and an unprintable employer is refus
 });
 
 test("short technical names and differently composed accents still match", () => {
-  const skills: ApplicantFact[] = ["R", "IT support", "Cafe\u0301 service"].map((text, i) => ({ id: `s${i}`, kind: "skill", text }));
+  const skills: ApplicantFact[] = ["R", "IT support", "Cafe\u0301 service"].map((text, i) => ({ id: `s${i}`, section: "Skills", text }));
   assert.deepEqual(rankByKeywords({ title: "R developer" }, skills), ["s0"]);
   assert.deepEqual(rankByKeywords({ title: "IT Officer" }, skills), ["s1"]);
   assert.deepEqual(rankByKeywords({ title: "Caf\u00e9 attendant" }, skills), ["s2"]);

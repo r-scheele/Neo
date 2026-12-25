@@ -19,7 +19,8 @@ function sample(index: number) {
     + "working with a small team and reporting to the branch manager. Applicants should be reliable and organised.").join(" ");
   const facts: ApplicantFact[] = Array.from({ length: 12 + (index % 3) * 6 }, (_, n) => ({
     id: `f${n}`,
-    kind: n < 4 ? "experience" : n < 6 ? "education" : "skill",
+    section: n < 4 ? "Experience" : n < 6 ? "Education" : "Skills",
+    dated: n < 6,
     text: n < 4 ? `Assistant at Example Company ${n}, ${pick(duties, index + n)}, 20${18 + n} to 20${19 + n}`
       : n < 6 ? `Diploma ${n}, Example Institute, 201${n}` : `Experienced in ${pick(duties, n)}`,
   }));

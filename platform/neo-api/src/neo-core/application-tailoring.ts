@@ -8,9 +8,8 @@ import type { OpportunityFacts } from "./opportunity-contracts";
  *
  * Callers resolve the applicant and confirm the facts. This module does not send anything.
  */
-export const FACT_KINDS = ["experience", "education", "certification", "skill", "language"] as const;
-export type FactKind = (typeof FACT_KINDS)[number];
-export type ApplicantFact = { id: string; kind: FactKind; text: string };
+/** `section` is the CV heading. `dated` history keeps the order given; other facts may be reordered. */
+export type ApplicantFact = { id: string; section: string; text: string; dated?: boolean };
 export type TailoringOpening = Pick<OpportunityFacts, "title" | "employer" | "description">;
 export type TailoringUsage = { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number };
 /** One provider call. The caller owns routing, budget and cost recording. */
@@ -27,9 +26,6 @@ const MAX_FACT_CHARS = 400;
 const MAX_ADVERT_CHARS = 6_000;
 const LETTER_FACTS = 4;
 const MAX_TITLE_CHARS = 150;
-const headings: Record<FactKind, string> = {
-  experience: "Experience", education: "Education", certification: "Certifications", skill: "Skills", language: "Languages",
-};
 
 export function tailoringPrompt(opening: TailoringOpening, facts: readonly ApplicantFact[]): string {
   return [
@@ -76,7 +72,7 @@ export async function tailorApplication(input: {
     text.trim().length > 0 && text.length <= max && !/[\r\n\0\u2028\u2029]/.test(text);
   if (!printable(applicantName) || !printable(opening.title, MAX_TITLE_CHARS)
     || (opening.employer !== undefined && !printable(opening.employer, MAX_TITLE_CHARS)) || !facts.length || facts.length > MAX_FACTS
-    || known.size !== facts.length || !facts.every((fact) => printable(fact.text) && FACT_KINDS.includes(fact.kind))) {
+    || known.size !== facts.length || !facts.every((fact) => printable(fact.text) && printable(fact.section, MAX_TITLE_CHARS))) {
     throw new Error("Tailoring needs a named applicant, a titled opening and distinct confirmed facts.");
   }
 
@@ -97,10 +93,10 @@ export async function tailorApplication(input: {
   // The CV keeps every fact, so ranking can never hide part of someone's history.
   const position = (fact: ApplicantFact) => { const at = order.indexOf(fact.id); return at < 0 ? order.length : at; };
   const ordered = [...facts].sort((a, b) => position(a) - position(b));
-  const sections = FACT_KINDS.flatMap((kind) => {
-    // Work and study stay in the order the applicant gave, which is normally by date.
-    const listed = (kind === "experience" || kind === "education" ? facts : ordered).filter((fact) => fact.kind === kind);
-    return listed.length ? [`${headings[kind]}\n${listed.map((fact) => `- ${fact.text.trim()}`).join("\n")}`] : [];
+  const sections = [...new Set(facts.map((fact) => fact.section))].map((section) => {
+    const given = facts.filter((fact) => fact.section === section);
+    const listed = given.some((fact) => fact.dated) ? given : ordered.filter((fact) => fact.section === section);
+    return `${section.trim()}\n${listed.map((fact) => `- ${fact.text.trim()}`).join("\n")}`;
   });
 
   const highlights = ordered.filter((fact) => order.includes(fact.id)).slice(0, LETTER_FACTS);
