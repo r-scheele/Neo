@@ -4690,7 +4690,7 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     assert.match(airFryer.outboundMessage?.body ?? "", /I couldn’t find ‘air fryer under ₦30,000’ in stock right now\.$/);
 
     const browse = await ingest("reported-browse-categories", "Browse categories then");
-    const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string }> }> } } | undefined;
+    const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ title?: string }> }> } } | undefined;
     const browseDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
       "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
       [browse.message.id],
@@ -10072,19 +10072,25 @@ test("browse categories lists only what is for sale now, with live counts, and a
     assert.equal(list?.type, "list");
     assert.equal(list?.buttonText, "Browse categories");
     assert.equal(list?.body, "Here’s what’s on Neo right now, by category: 4 products in all. Pick a category, or type what you’re looking for.");
-    assert.deepEqual(list?.sections?.[0]?.rows, [
-      { id: "category:Fashion", title: "Fashion", description: "2 items for sale" },
-      { id: "category:Beauty", title: "Beauty", description: "1 item for sale" },
-      { id: "category:Home appliances", title: "Home appliances", description: "1 item for sale" },
-      { id: "Deals", title: "Deals", description: "See active group deals" },
+    const rows = list?.sections?.[0]?.rows ?? [];
+    assert.deepEqual(rows.map(({ title, description }) => ({ title, description })), [
+      { title: "Fashion", description: "2 items for sale" },
+      { title: "Beauty", description: "1 item for sale" },
+      { title: "Home appliances", description: "1 item for sale" },
+      { title: "Deals", description: "See active group deals" },
     ]);
+    assert.ok(rows.every((row) => row.id.startsWith("cbrowse-")));
     assert.equal(browse.session.state, "buyer_discovery_search");
 
     // Tapping a row searches that category, without asking the planner what the tap meant.
-    const picked = await ingestMockWhatsApp(db, "live-category-pick", "category:Fashion", phone, { messageType: "interactive" });
+    const fashionRow = rows.find((row) => row.title === "Fashion")!;
+    const picked = await ingestMockWhatsApp(db, "live-category-pick", fashionRow.id, phone, { messageType: "interactive" });
     assert.deepEqual(picked.recommendations?.map((item) => item.title).sort(), ["Ankara Wrap Dress", "Black Leather Loafer"]);
     assert.equal((picked.session.metadata as { commerceState?: { buyer?: { productQuery?: string } } }).commerceState?.buyer?.productQuery, "Fashion");
-    const appliances = await ingestMockWhatsApp(db, "live-category-pick-two-words", "category:Home appliances", phone, { messageType: "interactive" });
+    const browseAgain = await ingestMockWhatsApp(db, "live-category-browse-2", "Browse categories", phone);
+    const secondRows = (browseAgain.outboundMessage?.rawPayload as { interactive?: { sections?: Array<{ rows?: Array<{ id: string; title: string }> }> } } | undefined)?.interactive?.sections?.[0]?.rows ?? [];
+    const appliancesRow = secondRows.find((row) => row.title === "Home appliances")!;
+    const appliances = await ingestMockWhatsApp(db, "live-category-pick-two-words", appliancesRow.id, phone, { messageType: "interactive" });
     assert.deepEqual(appliances.recommendations?.map((item) => item.title), ["Steel Kettle"]);
   });
 });
@@ -10098,20 +10104,23 @@ test("the live category menu keeps to WhatsApp's ten rows, short titles and 200-
     const browse = await ingestMockWhatsApp(db, "live-category-overflow", "Browse categories", "+2348022299002");
     const list = (browse.outboundMessage?.rawPayload as { interactive?: { body?: string; sections?: Array<{ rows?: Array<{ id: string; title: string }> }> } } | undefined)?.interactive;
     const rows = list?.sections?.[0]?.rows ?? [];
+    const storedOffer = (browse.session.metadata as { presentation?: { categoryBrowseOffer?: { interaction: { choices: Array<{ label: string; action: { args: { reply?: string } } }> } } } }).presentation?.categoryBrowseOffer;
     assert.equal(rows.length, 10);
-    assert.equal(rows.at(-1)?.id, "Deals");
+    assert.equal(rows.at(-1)?.title, "Deals");
     assert.ok(rows.every((row) => Array.from(row.title).length <= 24), JSON.stringify(rows));
     assert.ok(rows.every((row) => row.id.length <= 200), JSON.stringify(rows.map((row) => row.id.length)));
-    assert.deepEqual(rows.find((row) => row.id === "category:Kitchen and dining accessories")?.title, "Kitchen and dining acce…");
+    assert.equal(rows.find((row) => row.title === "Kitchen and dining acce…")?.title, "Kitchen and dining acce…");
     assert.match(list?.body ?? "", /11 products in all\. Pick one of the biggest below, or type any category or product\.$/);
 
-    // Every emitted row ID (including an exact 200-char ID and a clamped long category) routes back cleanly.
-    const exactRow = rows.find((row) => row.id.startsWith("category:Caaa"));
-    assert.equal(exactRow?.id.length, 200);
+    // Every emitted row ID (including an exact 200-char reply and a clamped long category) routes back cleanly.
+    const exactRow = rows.find((row) => row.title.startsWith("Caaa"));
+    assert.equal(storedOffer?.interaction.choices.find((choice) => choice.label === exactRow?.title)?.action.args.reply?.length, 200);
     const pickedExact = await ingestMockWhatsApp(db, "live-category-pick-exact-200", exactRow!.id, "+2348022299002", { messageType: "interactive" });
     assert.deepEqual(pickedExact.recommendations?.map((item) => item.title), ["Item 1"]);
-    const clampedRow = rows.find((row) => row.id.startsWith("category:Dbbb"));
-    assert.equal(clampedRow?.id.length, 200);
+    const browseClamped = await ingestMockWhatsApp(db, "live-category-overflow-2", "Browse categories", "+2348022299002");
+    const clampedRows = (browseClamped.outboundMessage?.rawPayload as { interactive?: { sections?: Array<{ rows?: Array<{ id: string; title: string }> }> } } | undefined)?.interactive?.sections?.[0]?.rows ?? [];
+    const clampedRow = clampedRows.find((row) => row.title.startsWith("Dbbb"));
+    assert.equal(storedOffer?.interaction.choices.find((choice) => choice.label === clampedRow?.title)?.action.args.reply?.length, 200);
     const pickedClamped = await ingestMockWhatsApp(db, "live-category-pick-clamped-200", clampedRow!.id, "+2348022299002", { messageType: "interactive" });
     assert.deepEqual(pickedClamped.recommendations?.map((item) => item.title), ["Item 2"]);
   });
