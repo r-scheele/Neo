@@ -188,3 +188,23 @@ test("B1: numeric labels on a later page are ambiguous by position", () => {
   assert.deepEqual(resolveOfferReply(result.offer, { text: "1" }, context({ currentOfferId: "offer-2" })), { status: "rejected", reason: "ambiguous" });
   assert.deepEqual(resolveOfferReply(result.offer, { text: "2" }, context({ currentOfferId: "offer-2" })), { status: "rejected", reason: "ambiguous" });
 });
+
+test("a body_too_long fallback resolves a position, a label, and a restricted exact label", () => {
+  const longBody = "Q".repeat(1025);
+  const offer = offerFor(interaction({ body: longBody, choices: [choice("Immediately"), choice("This month"), choice("Just looking")] }));
+  assert.equal(offer.resolvableChoices.length, 3);
+
+  const position = resolveOfferReply(offer, { text: "1" }, context());
+  assert.equal(position.status, "resolved");
+  if (position.status === "resolved") assert.equal(position.choice.label, "Immediately");
+
+  const label = resolveOfferReply(offer, { text: "This month" }, context());
+  assert.equal(label.status, "resolved");
+  if (label.status === "resolved") assert.equal(label.choice.label, "This month");
+
+  const restricted = offerFor(interaction({ body: longBody, expiresAt: "2027-01-01T00:00:00.000Z", choices: [choice("Enable match alerts", { effect: "consequential" }), choice("No alerts", { effect: "consequential" })] }));
+  assert.equal(restricted.resolvableChoices.length, 2);
+  const exact = resolveOfferReply(restricted, { text: "Enable match alerts" }, context());
+  assert.equal(exact.status, "resolved");
+  if (exact.status === "resolved") assert.equal(exact.choice.label, "Enable match alerts");
+});

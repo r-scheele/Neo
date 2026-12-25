@@ -196,7 +196,7 @@ function buildOffer(
   decision: SelectionDecision,
   origin: PresentationOrigin,
 ): PresentationOffer {
-  const resolvableChoices = decision.reason === "numbered_text_fallback"
+  const resolvableChoices = (decision.reason === "numbered_text_fallback" || decision.reason === "body_too_long")
     ? interaction.choices.map((_, index) => index)
     : controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
   const seeMoreLabel = decision.paginated ? truncate(options.seeMoreLabel ?? SEE_MORE_LABEL, L.listRowTitle) : undefined;
