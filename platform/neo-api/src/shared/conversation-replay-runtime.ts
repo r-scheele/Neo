@@ -2705,14 +2705,20 @@ function reexecuteBuyerDiscoveryTurn(
     searchQuery,
     executions: frozen.results,
   });
-  // The grounding verdict on a planner-written question is a frozen model outcome, like the planner's own output.
-  const clarificationCheck = record(production.tools.trace, "tool trace").clarificationCheck;
+  // The grounding verdict on a planner-written question, and the checked answer to a question asked beside the search,
+  // are frozen model outcomes, like the planner's own output.
+  const { clarificationCheck, conversationalReply } = record(production.tools.trace, "tool trace");
+  // A side answer belongs to the candidate only while its plan still marks the question, as the live turn requires.
+  const sideAnswerKept = (conversationalReply as { alongsideTask?: boolean } | undefined)?.alongsideTask === true
+    && (plan.conversationalAct === "about_neo" || plan.conversationalAct === "chat")
+    && plan.action === "none" && plan.selectionIndex === 0;
   const toolTrace = {
     ...validation,
     plan: frozen.plan,
     results: frozen.results,
     recommendationCount: search?.matches.length ?? 0,
     ...(clarificationCheck === undefined ? {} : { clarificationCheck: structuredClone(clarificationCheck) }),
+    ...(sideAnswerKept ? { conversationalReply: structuredClone(conversationalReply) } : {}),
   };
 
   return {

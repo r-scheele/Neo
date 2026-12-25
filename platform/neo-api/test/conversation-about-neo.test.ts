@@ -798,6 +798,40 @@ test("a refused draft gets one redraft told what to leave out, inside the same t
   assert.match((payload.input as Array<{ content: string }>)[0]!.content, /Your previous draft could not be sent because it mentioned money, a price, an amount or a currency; leave all money out\. Write a new reply/);
 });
 
+test("a reply that only repeats the person's message back is redrafted, and the writer is told about questions about the person and beside a task", async () => {
+  const hi = { kind: "chat" as const, body: "Hi lol", capabilities };
+  const notes: Array<string | undefined> = [];
+  const echoed = await composeConversationalReply(async (input) => {
+    notes.push(input.redo);
+    return input.redo ? "Haha, hi! Good to hear from you 😄" : "Hi lol 😄";
+  }, hi, approve);
+  assert.deepEqual([echoed.body, echoed.redrafted], ["Haha, hi! Good to hear from you 😄", { rejection: "echo" }]);
+  assert.equal(notes[1], "it only repeated their message back; respond to what they said instead");
+  // Case, spacing, punctuation and emoji do not hide an echo; a reply that adds something is not one.
+  const stubborn = await composeConversationalReply(async () => "HI, LOL!!", hi, approve);
+  assert.deepEqual([stubborn.source, stubborn.rejection], ["fallback", "echo"]);
+  assert.equal((await composeConversationalReply(async () => "Hi! What's funny?", hi, approve)).source, "model");
+  // Returning a goodbye or a season's wish in the same words is a normal reply.
+  for (const [kind, body, reply] of [["closing", "Bye", "Bye! 👋"], ["chat", "Merry Christmas", "Merry Christmas! 🎄"], ["chat", "Happy new year!!", "Happy New Year 🎉"], ["chat", "Good night", "Good night 🌙"], ["chat", "Amen", "Amen 🙏"], ["chat", "God bless you", "God bless you 🙏"], ["chat", "Thank God", "Thank God!"], ["chat", "Well done", "Well done 👏"], ["chat", "Have a nice day", "Have a nice day 😊"]] as const) {
+    assert.deepEqual(await composeConversationalReply(async () => reply, { kind, body, capabilities }, approve).then((result) => [result.source, result.body]), ["model", reply], body);
+  }
+
+  const system = (input: Parameters<typeof openAiConversationalReplyPayload>[1]) => (openAiConversationalReplyPayload("gpt-test", input).input as Array<{ content: string }>)[0]!.content;
+  for (const kind of ["chat", "about_neo"] as const) {
+    assert.match(system({ kind, body: "Do you know who I am?", capabilities }), /If they ask about themselves, such as who they are or what you know about them, say plainly that you only know what they have told you in this chat/);
+  }
+  assert.match(system({ kind: "chat", body: "Hi lol", capabilities }), /Never just repeat their message back/);
+  const beside = { kind: "about_neo" as const, body: "Okay, let's buy food then. Have you been integrated with Chowdeck mcp?", capabilities };
+  assert.doesNotMatch(system(beside), /answer only their question here/);
+  assert.match(system({ ...beside, alongsideTask: true }), /also asks for something that Neo answers in a separate message, so answer only their question here/);
+  // Beside a task the writer is not asked to offer that task, and the checker is told to refuse any word about it.
+  assert.match(system(beside), /then mention the closest thing you can do/);
+  assert.doesNotMatch(system({ ...beside, alongsideTask: true }), /closest thing you can do/);
+  const judge = (input: typeof beside & { alongsideTask?: boolean }) => (openAiConversationalReplyCheckPayload("gpt-test", { ...input, reply: "I can’t order from Chowdeck here yet." }).input as Array<{ content: string }>)[0]!.content;
+  assert.doesNotMatch(judge(beside), /a separate message has already answered/);
+  assert.match(judge({ ...beside, alongsideTask: true }), /a separate message has already answered\. reply is only for their question/);
+});
+
 test("a planner-written question is asked only when it states no fact of its own and passes the grounding check", async () => {
   const review = (question: string, body = "I want sneakers", live: readonly NeoCapability[] = capabilities) => reviewClarificationQuestion({ body, capabilities: live }, question);
   for (const [question, body] of [

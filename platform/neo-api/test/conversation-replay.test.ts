@@ -1792,6 +1792,44 @@ test("candidate replay asks the question production asked when the planner's own
   }
 });
 
+test("candidate replay carries the checked answer to a question asked beside a search", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const fixture = assistantQualityTranscriptFixtures[0]!;
+    const plan: ConversationPlan = { ...structuredClone(fixture.turns[0]!.recordedPlannerOutput as ConversationPlan), conversationalAct: "about_neo" };
+    const rawBody = JSON.stringify({ eventId: "alongside-question-replay", providerMessageId: "alongside-question-replay-message", fromPhoneNumber: "+2348027000995", messageType: "text", body: `${fixture.turns[0]!.userMessage} Have you been integrated with Chowdeck?` });
+    const result = await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: {
+        name: "recorded-alongside-question", model: "gpt-recorded", promptVersion: "prompt-v1", schemaVersion: "schema-v1",
+        plan: () => structuredClone(plan),
+        converse: async () => "I can’t buy from Chowdeck here yet.",
+        checkReply: async () => ({ grounded: true, violations: [] }),
+      },
+      applicationRelease: "release-production-alongside-question",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+      automatedCommerceWritesEnabled: false,
+    });
+    const production = await loadConversationReplayTrace(db, result.session.id);
+    const recorded = (production.turns[0]!.tools.trace as { conversationalReply?: { used?: boolean; alongsideTask?: boolean } }).conversationalReply;
+    assert.deepEqual([recorded?.used, recorded?.alongsideTask], [true, true]);
+    const candidate = reexecuteConversationReplayTrace(production, { candidatePlans: candidatePlanBundle(production, "release-candidate-alongside-question") });
+    assert.deepEqual((candidate.trace.turns[0]?.tools.trace as { conversationalReply?: unknown }).conversationalReply, recorded);
+    assert.deepEqual(candidate.diff.differences.filter((difference) => ["composition", "tool"].includes(difference.layer)), []);
+    // A candidate plan that no longer marks the question would not answer it, and the replay shows that.
+    const unmarked = candidatePlanBundle(production, "release-candidate-unmarked-question");
+    (unmarked.outputs[0]!.plan as ConversationPlan).conversationalAct = "none";
+    const dropped = reexecuteConversationReplayTrace(production, { candidatePlans: unmarked });
+    assert.equal((dropped.trace.turns[0]?.tools.trace as { conversationalReply?: unknown }).conversationalReply, undefined);
+    assert.ok(dropped.diff.differences.some((difference) => difference.layer === "tool"));
+  } finally {
+    await db.close();
+  }
+});
+
 function candidatePlanBundle(trace: ConversationReplayTrace, applicationRelease: string): ConversationCandidatePlanBundle {
   return {
     schemaVersion: CONVERSATION_CANDIDATE_PLAN_BUNDLE_VERSION,

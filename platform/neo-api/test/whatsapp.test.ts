@@ -15,7 +15,7 @@ import type { RuntimeEnv } from "../src/shared/env";
 import { createGroupDeal } from "../src/commerce/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/shared/whatsapp-flow-contracts";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/shared/whatsapp-flow-token";
-import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlanner, type ConversationReplyMode } from "../src/shared/commerce-conversation-contracts";
+import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlan, type ConversationPlanner, type ConversationReplyMode } from "../src/shared/commerce-conversation-contracts";
 import { createMockWhatsAppSignature, createMetaWhatsAppProvider, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, normalizeConversationPlan, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
@@ -701,8 +701,16 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.match(body.input[0]!.content, /set conversationalAct to chat/);
     assert.doesNotMatch(body.input[0]!.content, /says plainly Neo cannot help with that here and asks what they need/);
     assert.match(body.input[0]!.content, /who built or owns Neo/);
+    // A question about the person is chat, and a question beside a buying request is answered alongside the search.
+    assert.match(body.input[0]!.content, /A question about the person themself, such as who they are, their name or what Neo knows about them, is chat, not about_neo/);
+    assert.match(body.input[0]!.content, /keep buyer_discovery for the request and also set conversationalAct to about_neo for a question about Neo or chat for any other question/);
     // "What do you have?" shows the catalogue instead of asking what they want to buy.
     assert.match(body.input[0]!.content, /catalogueOverview true/);
+    // With Commerce off the planner still separates questions about the person and questions beside a buying message.
+    await planner.plan({ body: "Do you know who I am?", messageType: "text", commerceEnabled: false });
+    const assistantPrompt = (JSON.parse(String(requestInit?.body)) as typeof body).input[0]!.content;
+    assert.match(assistantPrompt, /A question about the person themself, such as who they are, their name or what Neo knows about them, is chat, not about_neo/);
+    assert.match(assistantPrompt, /keep buyer_discovery and set conversationalAct to chat so the question is answered too/);
     assert.doesNotMatch(body.input[0]!.content, /For broad shopping interest with no product or category, use buyer_discovery with needsClarification true/);
     // A response without the fields (an older recording) is still a valid plan with no conversational act or overview.
     assert.equal(plan.conversationalAct, "none");
@@ -9185,6 +9193,237 @@ async function seedListedProducts(db: AppDatabase, products: ReadonlyArray<reado
   }
 }
 
+test("the reported staging chat on an empty catalogue: no echo, no capability list for a question about the person, no fresh-search notice on a category pick, and a question beside a search is answered", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299901";
+    const written: Array<{ kind: string; body: string; alongsideTask?: boolean; redo?: string }> = [];
+    const searchPlan = (productQuery: string, previous: string | undefined) => ({
+      ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }),
+      intents: [{ type: "search_products" as const, confidence: 1 }],
+      extractedEntities: { productQuery },
+      proposedStateChanges: [],
+      requiredTools: ["search_products" as const],
+      missingInformation: [],
+      requiresConfirmation: false,
+      confirmationProvided: false,
+      responsePlan: "Report only the exact grounded in-stock result.",
+      semanticDelta: {
+        schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+        dialogueActs: previous ? ["switch_goal", "search"] : ["search"],
+        goal: { operation: previous ? "switch" : "start", type: "buyer_product_discovery" },
+        constraints: [previous ? { kind: "product", operation: "replace", previousValue: previous, value: productQuery } : { kind: "product", operation: "add", value: productQuery }],
+        reference: { type: "active_goal" },
+        clarification: "proceed",
+      } satisfies SemanticTurnDelta,
+    });
+    const planner: ConversationPlanner = {
+      name: "reported-staging-chat",
+      plan(input) {
+        const body = input.body ?? "";
+        // The planner labels both as chat: a question about the person is not a question about Neo.
+        if (body === "Hi lol" || body === "Do you know who I am?") return { ...testPlan({}), conversationalAct: "chat" };
+        const previous = (input.session?.metadata as { commerceState?: { buyer?: { productQuery?: string } } } | undefined)?.commerceState?.buyer?.productQuery;
+        const productQuery = /tablet case/i.test(body) ? "tablet case for Xiaomi Tab SE" : "food";
+        return { ...searchPlan(productQuery, previous), ...(/Chowdeck/.test(body) ? { conversationalAct: "about_neo" as const } : {}) };
+      },
+      checkReply: approveReply,
+      async converse(input) {
+        written.push({ kind: input.kind, body: input.body, alongsideTask: input.alongsideTask, redo: input.redo });
+        if (input.body === "Hi lol") return input.redo ? "Haha, hi! Good to hear from you 😄" : "Hi lol 😄";
+        if (input.body === "Do you know who I am?") return "I only know what you’ve told me in this chat, so I can’t tell who you are.";
+        return "I can’t buy from Chowdeck here yet. I can help you find products from sellers on Neo.";
+      },
+    };
+    const ingest = (index: number, body: string, messageType?: "interactive") => ingestMockWhatsApp(db, `reported-staging-${index}`, body, phone, {
+      conversationPlanner: planner,
+      assistantDialoguePolicyEnabled: true,
+      ...(messageType ? { messageType } : {}),
+    });
+    const trace = async (messageId: string) => JSON.parse((await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [messageId]))?.tool_results_json ?? "{}") as {
+      conversationalReply?: { kind: string; used: boolean; alongsideTask?: boolean; redrafted?: { rejection: string } };
+      results?: Array<{ tool?: string; result?: { query?: string } }>;
+    };
+
+    // "Hi lol" echoed back is refused and redrafted.
+    const hi = await ingest(1, "Hi lol");
+    assert.equal(hi.outboundMessage?.body, "Haha, hi! Good to hear from you 😄");
+    assert.match(written.at(-1)?.redo ?? "", /only repeated their message back/);
+    assert.equal((await trace(hi.message.id)).conversationalReply?.redrafted?.rejection, "echo");
+
+    // A question about the person gets an answer about what Neo knows, not the capability list.
+    const who = await ingest(2, "Do you know who I am?");
+    assert.equal(who.outboundMessage?.body, "I only know what you’ve told me in this chat, so I can’t tell who you are.");
+    assert.doesNotMatch(who.outboundMessage?.body ?? "", /what I can do/);
+
+    const tabletCase = await ingest(3, "Do you have like a phone case? I want to buy a tablet case for my xiaomi tabSE");
+    assert.match(tabletCase.outboundMessage?.body ?? "", /I couldn’t find ‘tablet case for Xiaomi Tab SE’ in stock right now\.$/);
+    // Nothing is listed, so there is no category menu to pick from.
+    assert.equal(tabletCase.outboundMessage?.messageType, "text");
+
+    // A category picked from an older menu, or typed, is searched without announcing a "fresh search".
+    for (const [index, body, messageType, category] of [[4, "Gadgets", undefined, "Gadgets"], [5, "category:Fashion", "interactive", "Fashion"]] as const) {
+      const pick = await ingest(index, body, messageType);
+      assert.equal(pick.outboundMessage?.body, `I couldn’t find ‘${category}’ in stock right now.`, body);
+      assert.doesNotMatch(pick.outboundMessage?.body ?? "", /fresh search/);
+    }
+
+    // A search with a question beside it: the search runs, then the question gets its own checked answer.
+    const before = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound'", [tabletCase.session.id]);
+    const food = await ingest(6, "Okay, let's buy food then. Have you been integrated with Chowdeck mcp?");
+    assert.match(food.outboundMessage?.body ?? "", /I couldn’t find ‘food’ in stock right now\.$/);
+    const foodTrace = await trace(food.message.id);
+    assert.equal(foodTrace.results?.find((result) => result.tool === "search_products")?.result?.query, "food");
+    assert.deepEqual([foodTrace.conversationalReply?.kind, foodTrace.conversationalReply?.used, foodTrace.conversationalReply?.alongsideTask], ["about_neo", true, true]);
+    assert.deepEqual([written.at(-1)?.kind, written.at(-1)?.alongsideTask], ["about_neo", true]);
+    const sent = await db.query<{ body: string }>("SELECT body FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at, id", [food.session.id]);
+    assert.equal(sent.length, Number(before?.count) + 2);
+    assert.match(sent.at(-2)?.body ?? "", /I couldn’t find ‘food’ in stock right now\.$/);
+    assert.equal(sent.at(-1)?.body, "I can’t buy from Chowdeck here yet. I can help you find products from sellers on Neo.");
+
+    // Without a checked model answer the search reply stands alone: Neo's generic line would add nothing.
+    const unchecked = await ingestMockWhatsApp(db, "reported-staging-7", "Okay, let's buy food then. Have you been integrated with Chowdeck mcp?", phone, {
+      conversationPlanner: { ...planner, checkReply: undefined },
+      assistantDialoguePolicyEnabled: true,
+    });
+    const afterUnchecked = await db.query<{ body: string }>("SELECT body FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at, id", [unchecked.session.id]);
+    assert.equal(afterUnchecked.length, sent.length + 1);
+    assert.equal((await trace(unchecked.message.id)).conversationalReply?.used, false);
+  });
+});
+
+test("an answer beside a search never joins a selection, an action or a waiting step, and follows a clarifying question or a web-access question", async () => {
+  await withWhatsAppDb(async (db) => {
+    const written: string[] = [];
+    const checked: string[] = [];
+    const planner = (extra: Partial<ConversationPlan>): ConversationPlanner => ({
+      name: "side-answer-guards",
+      plan: () => ({ ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }), extractedEntities: { productQuery: "phone" }, ...extra }),
+      async checkReply(input) { checked.push(input.kind); return { grounded: true, violations: [] }; },
+      async converse(input) { written.push(input.body); return "I can’t tell the weather here."; },
+    });
+    let event = 0;
+    const send = (phone: string, body: string, conversationPlanner: ConversationPlanner) =>
+      ingestMockWhatsApp(db, `side-answer-${event += 1}`, body, phone, { conversationPlanner, assistantDialoguePolicyEnabled: true });
+    const sent = async (sessionId: string) => (await db.query<{ body: string }>("SELECT body FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at, id", [sessionId])).map((row) => row.body);
+
+    await send("+2348022299911", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", selectionIndex: 1 }));
+    await send("+2348022299912", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", action: "payment_mark_paid" }));
+    assert.deepEqual(written, [], "a numbered choice or an action is not answered on the side");
+
+    const waiting = await send("+2348022299913", "I want to buy a phone", planner({}));
+    await db.execute("UPDATE chat_sessions SET state = 'buyer_checkout_address_pending' WHERE id = $1", [waiting.session.id]);
+    await send("+2348022299913", "12 Allen Avenue, will it rain?", planner({ conversationalAct: "chat" }));
+    assert.deepEqual(written, [], "a step waiting on a typed answer keeps the message");
+
+    // The planner's own question is still checked and asked, and the question beside it is answered after it.
+    checked.length = 0;
+    const unclear = await send("+2348022299914", "I want to buy something, will it rain?", planner({
+      conversationalAct: "chat", extractedEntities: {}, needsClarification: true, clarificationQuestion: "What would you like to buy? Tell me the item.",
+    }));
+    assert.deepEqual(checked, ["chat", "clarification"]);
+    assert.equal(unclear.outboundMessage?.body, "What would you like to buy? Tell me the item.");
+    assert.deepEqual((await sent(unclear.session.id)).slice(-2), [unclear.outboundMessage?.body, "I can’t tell the weather here."]);
+
+    const web = await send("+2348022299915", "I want to buy a phone. Can you search the web too?", planner({ conversationalAct: "about_neo" }));
+    assert.deepEqual((await sent(web.session.id)).slice(-2), [web.outboundMessage?.body, "I can’t search the web in this chat right now."]);
+  });
+});
+
+test("a fresh search is only announced when an earlier search is replaced", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299920";
+    const switchPlan = (productQuery: string, previous: string | undefined) => ({
+      ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }),
+      intents: [{ type: "search_products" as const, confidence: 1 }],
+      extractedEntities: { productQuery },
+      proposedStateChanges: [],
+      requiredTools: ["search_products" as const],
+      missingInformation: [],
+      requiresConfirmation: false,
+      confirmationProvided: false,
+      responsePlan: "Report only the exact grounded in-stock result.",
+      semanticDelta: {
+        schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+        dialogueActs: ["switch_goal", "search"],
+        goal: { operation: "switch", type: "buyer_product_discovery" },
+        constraints: [previous ? { kind: "product", operation: "replace", previousValue: previous, value: productQuery } : { kind: "product", operation: "add", value: productQuery }],
+        reference: { type: "active_goal" },
+        clarification: "proceed",
+      } satisfies SemanticTurnDelta,
+    });
+    const planner: ConversationPlanner = {
+      name: "switch-without-history",
+      plan(input) {
+        const previous = (input.session?.metadata as { commerceState?: { buyer?: { productQuery?: string } } } | undefined)?.commerceState?.buyer?.productQuery;
+        return switchPlan(input.body === "Electronics" ? "Electronics" : "blender", previous);
+      },
+    };
+    const send = (index: number, body: string) => ingestMockWhatsApp(db, `fresh-search-${index}`, body, phone, { conversationPlanner: planner, assistantDialoguePolicyEnabled: true });
+    assert.equal((await send(1, "Electronics")).outboundMessage?.body, "I couldn’t find ‘Electronics’ in stock right now.");
+    assert.match((await send(2, "blender")).outboundMessage?.body ?? "", /^I started a fresh search for the new product\./);
+  });
+});
+
+test("a side answer also follows the shopping-is-off reply, and a retried message sends neither twice", async () => {
+  await withWhatsAppDb(async (db) => {
+    let written = 0;
+    const planner: ConversationPlanner = {
+      name: "side-answer-commerce-off",
+      plan: () => ({ ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }), conversationalAct: "chat" }),
+      checkReply: approveReply,
+      async converse() { written += 1; return "I can’t order from Chowdeck here."; },
+    };
+    const send = () => ingestMockWhatsApp(db, "side-commerce-off", "I want to buy food. Do you work with Chowdeck?", "+2348022299930", { conversationPlanner: planner, commerceEnabled: false });
+    const sent = async (sessionId: string) => (await db.query<{ body: string }>("SELECT body FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at, id", [sessionId])).map((row) => row.body);
+
+    const first = await send();
+    const bodies = await sent(first.session.id);
+    assert.deepEqual(bodies, [first.outboundMessage?.body, "I can’t order from Chowdeck here."]);
+    assert.doesNotMatch(bodies[0] ?? "", /in stock/);
+    const retried = await send();
+    assert.equal(retried.duplicate, true);
+    assert.deepEqual(await sent(first.session.id), bodies);
+    assert.equal(written, 1);
+  });
+});
+
+test("a category pick drops the earlier search's filters", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299940";
+    const planner: ConversationPlanner = {
+      name: "category-after-filtered-search",
+      plan: () => ({
+        ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }),
+        intents: [{ type: "search_products" as const, confidence: 1 }],
+        extractedEntities: { productQuery: "shoes", size: "43", maximumPriceNaira: 40_000 },
+        proposedStateChanges: [],
+        requiredTools: ["search_products" as const],
+        missingInformation: [],
+        requiresConfirmation: false,
+        confirmationProvided: false,
+        responsePlan: "Report only the exact grounded in-stock result.",
+        semanticDelta: {
+          schemaVersion: SEMANTIC_TURN_DELTA_VERSION,
+          dialogueActs: ["search"],
+          goal: { operation: "start", type: "buyer_product_discovery" },
+          constraints: [{ kind: "product", operation: "add", value: "shoes" }, { kind: "size", operation: "add", value: "43" }, { kind: "maximum_price_naira", operation: "add", value: 40_000 }],
+          reference: { type: "active_goal" },
+          clarification: "proceed",
+        } satisfies SemanticTurnDelta,
+      }),
+    };
+    const send = (index: number, body: string) => ingestMockWhatsApp(db, `category-filters-${index}`, body, phone, { conversationPlanner: planner, assistantDialoguePolicyEnabled: true });
+    const buyer = async (sessionId: string) => (JSON.parse((await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM chat_sessions WHERE id = $1", [sessionId]))?.metadata_json ?? "{}") as { commerceState?: { buyer?: { productQuery?: string; size?: string; maximumPriceNaira?: number } } }).commerceState?.buyer;
+
+    const filtered = await send(1, "I want size 43 shoes under 40000");
+    assert.deepEqual([(await buyer(filtered.session.id))?.size, (await buyer(filtered.session.id))?.maximumPriceNaira], ["43", 40_000]);
+    const picked = await send(2, "Fashion");
+    assert.equal(picked.outboundMessage?.body, "I couldn’t find ‘Fashion’ in stock right now.");
+    const after = await buyer(picked.session.id);
+    assert.deepEqual([after?.productQuery, after?.size, after?.maximumPriceNaira], ["Fashion", undefined, undefined]);
+  });
+});
+
 async function ingestMockWhatsApp(
   db: AppDatabase,
   eventId: string,
@@ -9218,6 +9457,7 @@ async function ingestMockWhatsApp(
     retentionPostPurchaseEnabled?: boolean;
     supplyOrchestrator?: CommerceSupplyOrchestrator;
     supplyComparisonEnabled?: boolean;
+    commerceEnabled?: boolean;
   } = {},
 ) {
   const rawBody = mockInboundBody({
@@ -9233,6 +9473,7 @@ async function ingestMockWhatsApp(
   });
 
   return ingestWhatsAppWebhook(db, {
+    commerceEnabled: options.commerceEnabled,
     aiProvider: options.aiProvider,
     provider: options.provider,
     uploadStorage: options.uploadStorage,
