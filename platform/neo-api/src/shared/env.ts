@@ -33,6 +33,9 @@ export type RuntimeEnv = {
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  COMMERCE_WHATSAPP_ENABLED?: boolean;
+  WEB_LOOKUP_ENABLED?: boolean;
+  FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
@@ -304,6 +307,18 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
+  const commerceWhatsAppEnabled = readBoolean(
+    source.COMMERCE_WHATSAPP_ENABLED,
+    true,
+    "COMMERCE_WHATSAPP_ENABLED",
+    issues,
+  );
+  const webLookupEnabled = readBoolean(
+    source.WEB_LOOKUP_ENABLED,
+    false,
+    "WEB_LOOKUP_ENABLED",
+    issues,
+  );
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
@@ -388,6 +403,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     TRUSTED_PROXY_HOPS: trustedProxyHops,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
+    WEB_LOOKUP_ENABLED: webLookupEnabled,
+    FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,

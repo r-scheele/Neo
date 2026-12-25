@@ -50,6 +50,7 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
         skipped += 1;
       }
     }
+    if (!events.length) return [normalizeMockInboundEvent(values[0])];
     reportSkippedInboundMessages("Mock WhatsApp inbound webhook", skipped);
     return events;
   },
@@ -496,7 +497,10 @@ function parseMetaInboundWebhookBatch(rawBody: string): WhatsAppInboundWebhookEv
   const payload = JSON.parse(rawBody) as unknown;
   const events: WhatsAppInboundWebhookEvent[] = [];
   let skipped = 0;
-  for (const context of metaMessageContexts(payload)) {
+  const contexts = [...metaMessageContexts(payload)];
+  // A payload carrying no message at all is malformed, exactly as the single parser treats it.
+  if (!contexts.length) return [parseMetaInboundWebhook(rawBody)];
+  for (const context of contexts) {
     try {
       events.push(normalizeMetaMessageContext(context));
     } catch {

@@ -96,6 +96,9 @@ test("goal exhaustion uses a cheaper model, then deterministic fallback, with se
      WHERE workspace_id = $1 AND action = 'neo.model_budget.decision'`, [first.workspaceId],
   );
   assert.ok(!JSON.stringify(audit).includes("private@example.invalid"));
+  assert.deepEqual(await db.queryOne(`SELECT quantity,state FROM neo_cost_events
+    WHERE workspace_id=$1 AND model='mock-cheap' AND category='cached_input'`, [first.workspaceId]),
+  { quantity: "15.000000000000000000", state: "missing" });
   const fallback = audit.find(({ metadata_json }) => {
     const row = JSON.parse(metadata_json);
     return row.model === "mock-cheap" && row.decision === "actual";
