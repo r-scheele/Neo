@@ -12,7 +12,7 @@ import {
   cancelHomesMobileListingReview,
   confirmHomesMobileListingNoFees,
   getHomesMobileListingDraft,
-  getHomesMobilePublishedListing,
+  listHomesMobileBrowseCards,
   listHomesMobileListings,
   publishHomesMobileListing,
   removeHomesMobileListingFee,
@@ -72,11 +72,7 @@ export function createHomesListingsRouteHandler(
         }
         const sort = ctx.url.searchParams.get("sort") === "rent_asc" ? "rent_asc" : "newest";
         const ids = await findHomesRequestedListings(ctx.db, { tenantId, criteria: { ...browse.extraction.criteria, unresolvedBudgetMinorUnits: undefined }, sort });
-        const listings = [];
-        for (const listingId of ids) {
-          const listing = await getHomesMobilePublishedListing(ctx.db, { tenantId, listingId });
-          if (listing) listings.push({ ...listing, media: [] });
-        }
+        const listings = await listHomesMobileBrowseCards(ctx.db, { tenantId, listingIds: ids });
         ctx.sendJson(200, { listings, clarification, budgetStep: browse.budgetStep, budgetApplied: browse.budgetApplied });
         return true;
       }

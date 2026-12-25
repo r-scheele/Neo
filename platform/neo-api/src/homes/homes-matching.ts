@@ -556,7 +556,14 @@ export async function findHomesRequestedListings(db: AppDatabase, input: { tenan
   const { rentMaximum } = rentalBudgetLimits({ maxRentMinorUnits: c.maxRentMinorUnits, maxUpfrontMinorUnits: c.maxUpfrontMinorUnits, feeTreatment: c.feeTreatment });
   const annualMaximum = rentMaximum === undefined ? undefined : rentMaximum * (c.maxRentPeriod === "monthly" ? 12 : 1);
   if (annualMaximum !== undefined && (!c.maxRentPeriod || !Number.isSafeInteger(annualMaximum))) return [];
+  // Coarse area filter; sameArea stays the exact check. Words are [a-z0-9] only, so LIKE needs no escaping. A pinned search also accepts other areas.
+  const pinned = search.reference_latitude !== null && search.reference_longitude !== null;
+  const areaWords = (search.area_label ?? "").split(",").map(normalizeArea).find(Boolean);
+  // matchDecision rejects every home for these searches, so nothing is read.
+  if (search.hard_requirements || (search.area_label && !pinned && !areaWords)) return [];
+  const areaPattern = !pinned && areaWords ? `%${areaWords.replaceAll(" ", "%")}%` : null;
   let cursor: { value: string | number; id: string } | undefined;
+  let pageSize = 100;
   const ids: string[] = [];
   while (true) {
     const rows = await db.query<ListingRow & { browse_sort: string | number }>(`SELECT *,${sort.value} AS browse_sort FROM homes_listings
@@ -564,16 +571,21 @@ export async function findHomesRequestedListings(db: AppDatabase, input: { tenan
       AND rent_minor_units>0 AND rent_period IN ('monthly','annual') AND availability_date IS NOT NULL
       AND ($3::${sort.type} IS NULL OR ${sort.value}${sort.comparison}$3::${sort.type} OR (${sort.value}=$3::${sort.type} AND id>$4))
       AND ($5::text IS NULL OR availability_date<=$5) AND ($6::bigint IS NULL OR ${annualRent}<=$6)
-      ORDER BY ${sort.value} ${sort.direction},id LIMIT 100`, [input.tenantId, now, cursor?.value ?? null, cursor?.id ?? null, c.moveInEnd ?? c.moveInStart ?? null, annualMaximum ?? null]);
+      AND ($7::text IS NULL OR lower(translate(area_label,'\u212a\u0130','ki') COLLATE "C") LIKE $7)
+      ORDER BY ${sort.value} ${sort.direction},id LIMIT ${pageSize}`, [input.tenantId, now, cursor?.value ?? null, cursor?.id ?? null, c.moveInEnd ?? c.moveInStart ?? null, annualMaximum ?? null, areaPattern]);
     if (!rows.length) break;
-    const fees = await matchCostFeesBatch(db, input.tenantId, rows.map(row => row.id));
-    for (const listing of rows) {
+    // matchDecision would reject the rest on type or area, so their fees are not read.
+    const candidates = rows.filter(row => (!search.apartment_type || sameApartmentType(row.apartment_type, search.apartment_type))
+      && (pinned || !search.area_label || sameArea(publicHomesAreaLabel(row.area_label) ?? null, search.area_label)));
+    const fees = candidates.length ? await matchCostFeesBatch(db, input.tenantId, candidates.map(row => row.id)) : new Map<string, HomesCostFee[]>();
+    for (const listing of candidates) {
       if ((await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now, true)).eligible) ids.push(listing.id);
       if (ids.length >= (input.limit ?? 30)) return ids;
     }
-    if (rows.length < 100) break;
+    if (rows.length < pageSize) break;
     const last = rows[rows.length - 1]!;
     cursor = { value: last.browse_sort, id: last.id };
+    pageSize = 400; // Rows carry long cost descriptions, so larger pages cost too much memory.
   }
   return ids;
 }
