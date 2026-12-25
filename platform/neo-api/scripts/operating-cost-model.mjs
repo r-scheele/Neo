@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { formatJourney, journeyDataPath, journeyReport, loadJourney } from "./operating-cost-journey.mjs";
+
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const defaultDataPath = join(scriptDirectory, "operating-cost-model.data.json");
 
@@ -59,7 +61,7 @@ function requireDateString(value, label) {
   return value;
 }
 
-function validateProvenance(entry, label) {
+export function validateProvenance(entry, label) {
   if (!BASIS_VALUES.has(entry.basis)) {
     throw new Error(`${label} basis must be measured, documented or hypothetical`);
   }
@@ -501,7 +503,7 @@ export function formatMarkdown(result, model, options = {}) {
 }
 
 export function parseArgs(argv) {
-  const options = { dataPath: defaultDataPath, json: false, help: false };
+  const options = { dataPath: defaultDataPath, json: false, help: false, journey: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const next = () => {
@@ -511,6 +513,8 @@ export function parseArgs(argv) {
     };
     if (arg === "--help" || arg === "-h") {
       options.help = true;
+    } else if (arg === "--journey") {
+      options.journey = true;
     } else if (arg === "--json") {
       options.json = true;
     } else if (arg === "--data" || arg.startsWith("--data=")) {
@@ -534,7 +538,9 @@ export function parseArgs(argv) {
 
 function usage() {
   return [
-    "Usage: node scripts/operating-cost-model.mjs [--json] [--ngn-rate <ngn-per-usd>] [--plan-price-ngn <ngn>] [--data <path>]",
+    "Usage: node scripts/operating-cost-model.mjs [--journey] [--json] [--ngn-rate <ngn-per-usd>] [--plan-price-ngn <ngn>] [--data <path>]",
+    "",
+    "--journey reports the job-application journey (operating-cost-model.journey.json); --plan-price-ngn does not apply to it.",
     "",
     "Reads the labelled cost model data file and prints scenario totals for 100, 1,000, 10,000, 100,000 and 1,000,000 active customers.",
     "Hypothetical inputs are assumptions, not measured production costs; documented inputs cite official source URLs and dates.",
@@ -544,6 +550,12 @@ function usage() {
 export function run(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.help) return usage() + "\n";
+  if (options.journey) {
+    if (options.planPriceNgn !== undefined) throw new Error("--plan-price-ngn does not apply to --journey (plans come from its data file)");
+    const journey = loadJourney(options.dataPath === defaultDataPath ? journeyDataPath() : options.dataPath);
+    const journeyOptions = { ngnRate: options.ngnRate };
+    return options.json ? `${JSON.stringify(journeyReport(journey, journeyOptions), null, 2)}\n` : formatJourney(journey, journeyOptions);
+  }
   const model = loadModel(options.dataPath);
   const result = calculateModel(model, {
     ngnRate: options.ngnRate,
