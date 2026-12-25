@@ -2,6 +2,10 @@ import type { NeoCapability } from "../../../platform/neo-api/src/shared/convers
 
 /** The runtime switches the commerce conversation already obeys; the summary reads the same values, so it cannot drift from behaviour. */
 export type CommerceCapabilitySwitches = {
+  /** When false, Commerce shopping/cart/order/seller/payout flows are disabled on the WhatsApp front door. Defaults to true. */
+  commerceEnabled?: boolean;
+  /** Live public web lookup backed by the bounded Firecrawl read adapter. Defaults to false. */
+  webLookupEnabled?: boolean;
   automatedCommerceWritesEnabled?: boolean;
   /** The configured payment provider can take payment inside WhatsApp; checkout refuses any other before creating anything. */
   inWhatsAppPaymentAvailable: boolean;
@@ -17,15 +21,16 @@ export type CommerceCapabilitySwitches = {
 };
 
 /**
- * Everything a customer can do in the commerce WhatsApp chat right now, in the order a newcomer needs it.
+ * Everything a customer can do in the WhatsApp chat right now, in the order a newcomer needs it.
  * An entry appears only when the handler behind it is reachable with these switches. Abilities that exist in code
  * but are not wired at runtime (availability alerts, chat-started payout transfers, group-deal creation) are left out.
  * Nothing here is a promise about stock, prices or timing, which always come from records at the moment of the request.
  */
 export function commerceChatCapabilities(switches: CommerceCapabilitySwitches): NeoCapability[] {
+  const commerceEnabled = switches.commerceEnabled !== false;
   // Undefined keeps the conversation's own default (writes on); only an explicit false pauses them.
   const writesEnabled = switches.automatedCommerceWritesEnabled !== false;
-  const capabilities: Array<NeoCapability | false | undefined> = [
+  const commerceCapabilities: Array<NeoCapability | false | undefined> = commerceEnabled ? [
     // Group deals are left out: shoppers can search and join them, but nothing in production creates one yet.
     { id: "catalogue_discovery", summary: "Find products from sellers on Neo, browse categories and compare options" },
     switches.externalSupplyConfigured && { id: "external_supply", summary: "Show options from outside Neo when no Neo seller has what you want" },
@@ -48,6 +53,10 @@ export function commerceChatCapabilities(switches: CommerceCapabilitySwitches): 
     { id: "seller_payouts", summary: "Show your payout summary" },
     { id: "seller_customers", summary: "Show your customers and help you follow up with them" },
     switches.retentionSellerAttentionEnabled && { id: "seller_attention", summary: "Tell you what in your shop needs attention" },
+  ] : [];
+  const capabilities: Array<NeoCapability | false | undefined> = [
+    ...commerceCapabilities,
+    switches.webLookupEnabled && { id: "web_lookup", summary: "Search the public web and send you links" },
     { id: "human_support", summary: "Connect you with a person on the Neo team" },
     { id: "privacy_request", summary: "Take a request to delete your Neo data" },
   ];
