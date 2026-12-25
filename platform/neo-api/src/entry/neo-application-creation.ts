@@ -1,3 +1,4 @@
+import { modelCostProvider } from "../shared/costs/metering";
 import { NEO_APPLICATION_DEFINITION_CONTRACT_VERSION, NEO_APPLICATION_DEFINITION_LIMITS } from "../neo-core/application-definition";
 import {
   confirmNeoApplicationCreation, NEO_APPLICATION_PLANNER_STATUS, NeoApplicationCreationError,
@@ -59,6 +60,7 @@ function createPlanner(db: AppDatabase, env: RuntimeEnv, actor: NeoApplicationPr
       const result = await runNeoModelBudget<unknown>(db, {
         workspaceId: actor.workspaceId, actorUserId: actor.actorUserId, secret,
         goalRef: actor.sessionId, turnRef: turn.description, operation: "application_creation",
+        costProvider: modelCostProvider(env.AI_DRAFT_BASE_URL),
         policy, inputTokens, promptVersion: "neo-application-creation-prompt-v1",
         schemaVersion: "neo-application-creation-response-v1", toolRegistryVersion: "neo-application-creation-v1",
         deterministic(phase) {
