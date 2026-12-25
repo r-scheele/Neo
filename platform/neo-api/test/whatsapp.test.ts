@@ -6436,6 +6436,38 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
   });
 });
 
+test("a payment notice keeps what the buyer's message saved at the same moment", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-notice-race-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-notice-race-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-notice-race-3", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const { order, session } = await createDownstreamOrderFixture(db, search.session);
+    const payment = await paymentForOrder(db, order!.id);
+    const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+    try {
+      let notice!: ReturnType<typeof processWhatsAppPaymentWebhook>;
+      let waited = false;
+      await other.transaction(async (turn) => {
+        await turn.execute("UPDATE chat_sessions SET metadata_json = jsonb_set(metadata_json::jsonb, '{buyerDiscovery,query}', '\"beans\"')::text WHERE id = $1", [session.id]);
+        let ended = false;
+        notice = processWhatsAppPaymentWebhook(db, { payload: { eventId: "notice-race", providerReference: payment!.providerReference, status: "confirmed", confirmedAt: "2026-07-04T12:00:00.000Z" } });
+        notice.catch(() => undefined).finally(() => { ended = true; });
+        while (!ended && !waited) {
+          waited = Boolean(await turn.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1"));
+          if (!waited) await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      });
+      assert.equal((await notice).order.status, "paid");
+      assert.ok(waited, "the notice must have waited for the message");
+      const { buyerDiscovery } = (await getChatSession(db, session.id)).metadata as { buyerDiscovery?: { query?: string; step?: string } };
+      assert.deepEqual([buyerDiscovery?.query, buyerDiscovery?.step], ["beans", "paid"]);
+    } finally {
+      await other.close();
+    }
+  });
+});
+
 test("duplicate payment webhook retries missing WhatsApp confirmations", async () => {
   await withWhatsAppDb(async (db) => {
     await registerSeller(db);

@@ -3389,10 +3389,13 @@ async function ensureWhatsAppPaymentConfirmations(
   let sellerMessage: MessageEventRecord | undefined;
 
   const { session, sellerSession } = await db.transaction(async (transaction) => {
-    const session = await latestWhatsAppDomainSession(transaction, user.phoneNumber, "commerce")
+    const buyerChat = await latestWhatsAppDomainSession(transaction, user.phoneNumber, "commerce")
       ?? await getOrCreateWhatsAppSession(transaction, user.phoneNumber, now);
     const sellerSession = await latestWhatsAppDomainSession(transaction, merchant.whatsappNumber, "commerce")
       ?? await getOrCreateWhatsAppSession(transaction, merchant.whatsappNumber, now);
+    // Both chats are locked in one order and the buyer's is read again, so what a message saved a moment ago is kept.
+    await transaction.query("SELECT id FROM chat_sessions WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE", [[buyerChat.id, sellerSession.id]]);
+    const session = await getChatSession(transaction, buyerChat.id);
     const metadata = readChatMetadata(session);
     const nextMetadata: ChatMetadata = {
       ...metadata,
@@ -8534,11 +8537,13 @@ async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, 
     `INSERT INTO chat_sessions (
       id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json, started_at, last_message_at,
       conversation_identity, platform_conversation_id, state_version, state_schema_version, automation_status
-    ) VALUES ($1, 'whatsapp', NULL, $2, 'unknown', NULL, 'new', NULL, $3, $4, $5, $6, 0, 1, 'active')`,
+    ) VALUES ($1, 'whatsapp', NULL, $2, 'unknown', NULL, 'new', NULL, $3, $4, $5, $6, 0, 1, 'active')
+    ON CONFLICT (conversation_identity) DO NOTHING`,
     [sessionId, normalizedPhoneNumber, now, now, identity, sessionId],
   );
 
-  return getChatSession(db, sessionId);
+  // Another message to the same number may have created the chat first. Then this one uses that chat.
+  return await latestWhatsAppSession(db, normalizedPhoneNumber, identity) ?? await getChatSession(db, sessionId);
 }
 
 async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, roleContext: ChatRoleContext | "assistant", route?: WhatsAppInboundWebhookEvent["channelRoute"]): Promise<UserRecord> {
