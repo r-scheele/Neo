@@ -206,6 +206,10 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
   for (const [path, call] of [
     ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
+    // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
+    // template parameters in dispatch before the adapter's send.
+    ["platform/neo-api/src/shared/notifications/store.ts", "queueNotificationDelivery enqueueOutboxCommand"],
+    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.send sendMessage"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
