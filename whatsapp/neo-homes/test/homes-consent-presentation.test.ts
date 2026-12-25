@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { openTestDatabase, runMigrations } from "../../../platform/neo-api/src/shared/db";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
+import { confirmFixtureRentalCosts } from "../../../platform/neo-api/test/homes-rental-cost-fixture";
+import {
+  addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
+  stageHomesListingPublication, updateHomesListingDetails, type HomesListing, type HomesListingFee,
+} from "../../../platform/neo-api/src/homes/homes-listings";
 import { processHomesConversation } from "../src/homes-conversation";
 
 const CONTROL_ID = /^[0-9a-f]{32}\.\d{1,}\.[0-9a-f]{12}$/;
+const jpeg = readFileSync(new URL("../../../platform/neo-api/assets/lab/sample-room.jpg", import.meta.url));
+const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
 
 type Db = ReturnType<typeof openTestDatabase>;
 type Turn = (body: string, messageType?: WhatsAppInboundWebhookEvent["messageType"], sourceEventId?: string) => Promise<Awaited<ReturnType<typeof processHomesConversation>>>;
@@ -110,15 +119,136 @@ test("a number or ordinal never resolves consent (restricted effect)", async () 
   } finally { await db.close(); }
 });
 
-test("a stale, superseded, expired or foreign accept tap never enables alerts", async () => {
+test("a foreign control id cannot resolve to an offer choice", async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const turn = await reachConsent(db, "+2348000000207");
   try {
-    // A foreign/unknown control id cannot resolve to an offer choice.
     const foreign = await turn("00000000-0000-4000-8000-000000000000.0.abcdef123456", "interactive");
     assert.notEqual(foreign.outcome, "homes_search_review_ready");
     assert.equal((await draftState(db, "+2348000000207"))?.notification_consent, false);
+  } finally { await db.close(); }
+});
+
+test("an expired accept tap never enables alerts", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const phone = "+2348000000212";
+  const turn = await consentWithClock(db, phone);
+  try {
+    await turn("Find an apartment", "interactive");
+    await turn("Two-bedroom flat");
+    await turn("Gwarinpa, Abuja");
+    await turn("₦4m annual");
+    const consent = await turn("This month");
+    const accept = consent.message.interactive?.type === "button" ? consent.message.interactive.buttons.find((b) => b.title === "Enable match alerts") : undefined;
+    assert.ok(accept, JSON.stringify(consent.message));
+    // Advance past the 15-minute offer expiry, then tap accept.
+    const expired = await turn(accept.id, "interactive", 16 * 60_000);
+    assert.equal(expired.outcome, "homes_search_offer_rejected");
+    assert.match(expired.message.body ?? "", /expired/i);
+    assert.equal((await draftState(db, phone))?.notification_consent, false);
+  } finally { await db.close(); }
+});
+
+test("a superseded accept tap never enables alerts", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const phone = "+2348000000213";
+  const turn = await consentWithClock(db, phone);
+  try {
+    await turn("Find an apartment", "interactive");
+    await turn("Two-bedroom flat");
+    await turn("Gwarinpa, Abuja");
+    await turn("₦4m annual");
+    const consent = await turn("This month");
+    const oldAccept = consent.message.interactive?.type === "button" ? consent.message.interactive.buttons.find((b) => b.title === "Enable match alerts") : undefined;
+    assert.ok(oldAccept, JSON.stringify(consent.message));
+    // Re-render a fresh consent offer so the original offer is superseded.
+    await turn("no vex");
+    const superseded = await turn(oldAccept.id, "interactive");
+    assert.equal(superseded.outcome, "homes_search_offer_rejected", "a superseded accept tap must not consent");
+    assert.equal((await draftState(db, phone))?.notification_consent, false);
+  } finally { await db.close(); }
+});
+
+test("a retried decline tap still declines and does not retire the offer", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const phone = "+2348000000214";
+  const turn = await consentWithClock(db, phone);
+  try {
+    await turn("Find an apartment", "interactive");
+    await turn("Two-bedroom flat");
+    await turn("Gwarinpa, Abuja");
+    await turn("₦4m annual");
+    const consent = await turn("This month");
+    const decline = consent.message.interactive?.type === "button" ? consent.message.interactive.buttons.find((b) => b.title === "No alerts") : undefined;
+    assert.ok(decline, JSON.stringify(consent.message));
+    const first = await turn(decline.id, "interactive");
+    assert.equal(first.outcome, "homes_search_saved_private");
+    const retried = await turn(decline.id, "interactive");
+    assert.equal(retried.outcome, "homes_search_saved_private", "a retried decline tap still declines, never 'not recognised'");
+    assert.equal((await draftState(db, phone))?.notification_consent, false);
+  } finally { await db.close(); }
+});
+
+test("with demand off, a tap must not record consent but a decline is honoured", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const phone = "+2348000000215";
+  const turn = await consentWithClock(db, phone);
+  try {
+    await turn("Find an apartment", "interactive");
+    await turn("Two-bedroom flat");
+    await turn("Gwarinpa, Abuja");
+    await turn("₦4m annual");
+    const consent = await turn("This month");
+    const accept = consent.message.interactive?.type === "button" ? consent.message.interactive.buttons.find((b) => b.title === "Enable match alerts") : undefined;
+    const decline = consent.message.interactive?.type === "button" ? consent.message.interactive.buttons.find((b) => b.title === "No alerts") : undefined;
+    assert.ok(accept && decline, JSON.stringify(consent.message));
+
+    const accepted = await processHomesConversation(db, {
+      tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary",
+      sourceEventId: `${phone}-demand-off-accept`, traceId: `trace-demand-off`,
+      event: { eventId: `${phone}-demand-off-accept`, providerMessageId: `${phone}-demand-off-accept`, fromPhoneNumber: phone, messageType: "interactive", body: accept.id, rawPayload: {} },
+      provider: mockWhatsAppProvider, now: "2026-08-11T11:00:00.000Z", features: { supply: true, demand: false, matching: true },
+    });
+    assert.notEqual(accepted.outcome, "homes_search_review_ready", "with demand off, an accept tap must not record consent");
+    assert.equal((await draftState(db, phone))?.notification_consent, false);
+
+    const declined = await processHomesConversation(db, {
+      tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary",
+      sourceEventId: `${phone}-demand-off-decline`, traceId: `trace-demand-off-decline`,
+      event: { eventId: `${phone}-demand-off-decline`, providerMessageId: `${phone}-demand-off-decline`, fromPhoneNumber: phone, messageType: "interactive", body: decline.id, rawPayload: {} },
+      provider: mockWhatsAppProvider, now: "2026-08-11T11:01:00.000Z", features: { supply: true, demand: false, matching: true },
+    });
+    assert.equal(declined.outcome, "homes_search_saved_private", "with demand off, a decline is still honoured");
+  } finally { await db.close(); }
+});
+
+test("a long results body is sent as plain text with the question and privacy line intact", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const phone = "+2348000000216";
+  const turn = await consentWithClock(db, phone);
+  try {
+    // Seed three matching published listings whose long fields push the results body over 1024.
+    await seedLongListing(db, "+2348000000216-supplier", `Gwarinpa, ${"y".repeat(145)}`);
+    await seedLongListing(db, "+2348000000217-supplier", `Gwarinpa, ${"z".repeat(145)}`);
+    await seedLongListing(db, "+2348000000218-supplier", `Gwarinpa, ${"w".repeat(145)}`);
+
+    await turn("Find an apartment", "interactive");
+    await turn("Two-bedroom flat");
+    await turn("Gwarinpa"); // single-part area so the "Gwarinpa, xxx" listings match
+    await turn("₦4m annual");
+    const consent = await turn("This month");
+
+    assert.equal(consent.outcome, "homes_search_results");
+    assert.equal(consent.message.messageType, "text", "a long results body is plain text, no offer");
+    assert.ok((consent.message.body ?? "").includes("Would you like to save this request and let Neo notify you"), "the consent question is intact");
+    assert.ok((consent.message.body ?? "").includes("Exact addresses, contacts and restricted media stay private."), "the privacy line is intact");
+    assert.equal(consent.message.interactive, undefined, "no buttons for a long results body");
   } finally { await db.close(); }
 });
 
@@ -217,4 +347,38 @@ async function monotonicTurns(db: Db, phone: string): Promise<Turn> {
       provider: mockWhatsAppProvider, now: new Date(clock).toISOString(),
     });
   };
+}
+
+/** A clock-adjustable turn helper whose last argument advances the clock (default 60s). */
+async function consentWithClock(db: Db, phone: string) {
+  let clock = Date.parse("2026-08-11T10:00:00.000Z");
+  let sequence = 0;
+  return async (body: string, messageType: WhatsAppInboundWebhookEvent["messageType"] = "text", advanceMs = 60_000) => {
+    sequence += 1;
+    clock += advanceMs;
+    return await processHomesConversation(db, {
+      tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary",
+      sourceEventId: `${phone}-ev-${sequence}`, traceId: `trace-${sequence}`,
+      event: { eventId: `${phone}-ev-${sequence}`, providerMessageId: `${phone}-ev-${sequence}`, fromPhoneNumber: phone, messageType, body, rawPayload: {} },
+      provider: mockWhatsAppProvider, now: new Date(clock).toISOString(),
+    });
+  };
+}
+
+/** Publishes one matching listing with a caller-chosen (possibly long) area label. */
+async function seedLongListing(db: AppDatabase, supplierPhone: string, area: string): Promise<HomesListing> {
+  const tenantId = "neo-homes";
+  const created = await createOrResumeHomesListingDraft(db, { tenantId, actorId: supplierPhone, phoneNumber: supplierPhone, conversationIdentity: `homes-primary:${supplierPhone}`, sourceRouteId: "homes-primary", sourceEventId: `listing:${supplierPhone}`, traceId: `trace:listing:${supplierPhone}`, now: "2026-08-03T10:00:00.000Z" });
+  const scope = { tenantId, actorId: supplierPhone, ownerParticipantId: created.participant.id, listingId: created.listing.id, conversationIdentity: `homes-primary:${supplierPhone}` };
+  let listing = await setHomesListingLocation(db, { ...scope, expectedVersion: 1, latitude: 9.0765, longitude: 7.3986, source: "whatsapp_shared_location", sourceEventId: `location:${supplierPhone}`, traceId: `trace:location:${supplierPhone}`, now: "2026-08-03T10:01:00.000Z" });
+  listing = await updateHomesListingDetails(db, { ...scope, expectedVersion: listing.version, apartmentType: `Two-bedroom flat ${"x".repeat(95)}`, rentMinorUnits: 3_500_000_00, rentPeriod: "annual", rentPeriodsDueUpfront: 1, feesConfirmed: true, availabilityDate: "2026-08-05", areaLabel: area, sourceEventId: `details:${supplierPhone}`, traceId: `trace:details:${supplierPhone}`, now: "2026-08-03T10:02:00.000Z" });
+  listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "interior", provider: "meta", providerMediaId: `inside:${supplierPhone}`, providerMessageId: `inside:${supplierPhone}`, sourceEventId: `inside:${supplierPhone}`, traceId: `trace:inside:${supplierPhone}`, file: { contentType: "image/jpeg", fileName: "inside.jpg", data: jpeg }, now: "2026-08-03T10:03:00.000Z" })).listing;
+  listing = (await addHomesListingMedia(db, storage, { ...scope, expectedVersion: listing.version, classification: "exterior", provider: "meta", providerMediaId: `outside:${supplierPhone}`, providerMessageId: `outside:${supplierPhone}`, sourceEventId: `outside:${supplierPhone}`, traceId: `trace:outside:${supplierPhone}`, file: { contentType: "image/jpeg", fileName: "outside.jpg", data: jpeg }, now: "2026-08-03T10:04:00.000Z" })).listing;
+  listing = await confirmFixtureRentalCosts(db, scope, "2026-08-03T10:04:30.000Z");
+  const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: listing.version, sourceEventId: `review:${supplierPhone}`, traceId: `trace:review:${supplierPhone}`, expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
+  const published = await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: `publish:${supplierPhone}`, traceId: `trace:publish:${supplierPhone}`, now: "2026-08-03T10:06:00.000Z" });
+  // The mobile published-listing read checks expiry against the real wall clock, so keep the
+  // fixture listing unexpired for the duration of the test run.
+  await db.execute("UPDATE homes_listings SET expires_at = '2030-01-01T00:00:00.000Z' WHERE id = $1", [published.id]);
+  return published;
 }

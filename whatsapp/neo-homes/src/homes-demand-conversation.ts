@@ -59,8 +59,10 @@ export async function processHomesDemandConversation(
   db: AppDatabase,
   input: {
     tenantId: string; conversationIdentity: string; routeId: string; sourceEventId: string; traceId: string;
-    event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean };
+    event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean; demand?: boolean };
     canonical?: CanonicalParticipantContext;
+    /** True when the entry handler already resolved a tap; skips the typed offer resolution. */
+    skipOfferResolution?: boolean;
   },
 ): Promise<HomesSupplyConversationResult | undefined> {
   let body = input.event.body?.trim() ?? "";
@@ -71,7 +73,7 @@ export async function processHomesDemandConversation(
   // Resolve an engine-rendered presentation offer before any other handling, so a matched
   // typed reply (number or exact label) performs no planner/model work; ordinals and anything
   // else fall through to today's behaviour (a tap is intercepted earlier, in the entry handler).
-  if (draft && participant) {
+  if (draft && participant && input.skipOfferResolution !== true) {
     const offered = await resolveHomesSearchOfferReply(db, { tenantId: input.tenantId, sourceEventId: input.sourceEventId, traceId: input.traceId, event: input.event }, participant, draft, now);
     if (offered.kind === "matched") body = offered.reply;
   }
@@ -229,7 +231,7 @@ async function requestedResults(db: AppDatabase, input: { tenantId: string; sour
   const existing = search.status !== "draft";
   const body = [summaries.length ? "These available apartments fit the details you supplied:" : "I could not find a suitable available apartment for those details.", ...summaries,
     "Exact addresses, contacts and restricted media stay private.", existing ? "These are replies to your search. Your automatic alert preferences are unchanged." : declined ? "Your search stays private and is not active. Automatic WhatsApp alerts are off." : "Would you like to save this request and let Neo notify you with matching WhatsApp alerts?"].join("\n\n");
-  if (!existing && !declined) {
+  if (!existing && !declined && body.length <= 1024) {
     const scope = { participant: search.participantId, workspace: input.tenantId, goal: search.id };
     const expiresAt = new Date(Date.parse(now) + MOVE_IN_DATE_OFFER_TTL_MS).toISOString();
     const rendered = await renderHomesOffer(db, input, search, consentInteraction(scope, String(search.version), expiresAt, body, { accept: "Enable match alerts", decline: "No alerts" }), now);
@@ -516,8 +518,10 @@ function isDeclineChoice(choice: { action: { id: string; args: Readonly<Record<s
 /** Input shape shared by the demand handler and the tap interception. */
 export type HomesDemandInput = {
   tenantId: string; conversationIdentity: string; routeId: string; sourceEventId: string; traceId: string;
-  event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean };
+  event: WhatsAppInboundWebhookEvent; now?: string; features?: { matching: boolean; urgencyAccess?: boolean; demand?: boolean };
   canonical?: CanonicalParticipantContext;
+  /** True when the entry handler already resolved a tap; skips the typed offer resolution. */
+  skipOfferResolution?: boolean;
 };
 
 /**
@@ -541,18 +545,18 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
     "SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND source_event_id IN ($3, $4) LIMIT 1",
     [input.tenantId, draft.id, input.sourceEventId, `${input.sourceEventId}:criteria`],
   );
-  if (replayed) return await processHomesDemandConversation(db, { ...input, event: { ...input.event, body: "resume" } });
+  if (replayed) return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "resume" } });
 
   const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
   if (!offer || offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
 
-  // A decline is always honored, even when the offer expired: declining never enables alerts and a
-  // customer must always be able to opt out. The accept direction stays gated below.
+  // A decline is always honored, even when the offer expired or demand is off: declining never
+  // enables alerts and a customer must always be able to opt out. The accept direction stays gated below.
   const tappedChoice = offer.controls.find((control) => control.kind === "choice" && control.controlId === body);
   if (tappedChoice && tappedChoice.kind === "choice") {
     const choice = offer.interaction.choices[tappedChoice.choiceIndex]!;
     if (isDeclineChoice(choice) && offer.version === String(draft.version)) {
-      return await processHomesDemandConversation(db, { ...input, event: { ...input.event, body: "no thanks" } });
+      return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "no thanks" } });
     }
   }
 
@@ -560,7 +564,11 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
     participant: participant.id, workspace: input.tenantId, goal: draft.id,
     subjectVersion: String(draft.version), currentOfferId: offer.offerId, now,
   });
-  if (resolution.status === "resolved") return await processHomesDemandConversation(db, { ...input, event: { ...input.event, body: resolvedBody(resolution.choice) } });
+  if (resolution.status === "resolved") {
+    // With demand off, a non-decline tap must not record consent (or any other demand write).
+    if (input.features?.demand === false) return rejectedOfferReply("unknown_id");
+    return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: resolvedBody(resolution.choice) } });
+  }
   if (resolution.status === "paginate") return undefined;
   return rejectedOfferReply(resolution.reason);
 }
