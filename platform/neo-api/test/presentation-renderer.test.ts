@@ -175,21 +175,52 @@ test("every rendered interactive payload passes the real provider validation", (
   }
 });
 
-test("B2: a trusted link keeps its URL whole when the body is long", () => {
+test("B2: a body plus a trusted link over the button limit falls back to text, keeping both whole", () => {
+  const body = "x".repeat(1000);
   const result = rendered(renderPresentation(
-    interaction({ choices: [choice("Yes")], body: "x".repeat(1000), trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
+    interaction({ choices: [choice("Yes")], body, trustedLink: { url: "https://example.com/all", buttonText: "See all" } }),
     undefined,
     opts,
   ));
-  assert.match(result.payload.interactive?.body ?? "", /https:\/\/example.com\/all$/);
-  assert.ok((result.payload.interactive?.body ?? "").length <= 1024);
+  assert.equal(result.decision.reason, "body_too_long");
+  assert.equal(result.payload.messageType, "text");
+  assert.ok((result.payload.body ?? "").includes("https://example.com/all"), "the URL stays whole");
+  assert.ok((result.payload.body ?? "").startsWith(body), "the body is never truncated");
 });
 
-test("B2: a URL that cannot fit returns an explicit failed decision", () => {
+test("B2: a URL over the button limit is kept whole in a text fallback", () => {
+  const url = `https://example.com/${"a".repeat(1100)}`;
   const result = renderPresentation(
-    interaction({ choices: [choice("Yes")], trustedLink: { url: `https://example.com/${"a".repeat(1100)}`, buttonText: "See all" } }),
+    interaction({ choices: [choice("Yes")], trustedLink: { url, buttonText: "See all" } }),
     undefined,
     opts,
   );
+  assert.equal(result.status, "rendered");
+  assert.equal(result.decision.reason, "body_too_long");
+  assert.equal(result.payload.messageType, "text");
+  assert.ok((result.payload.body ?? "").includes(url), "the URL is preserved whole, never truncated or dropped");
+});
+
+test("a body over the native limit renders as full text and is split, never truncated", () => {
+  const longBody = `Here is the question. ${"detail ".repeat(300)}`; // > 1024
+  assert.ok(longBody.length > 1024);
+  const result = rendered(renderPresentation(interaction({ body: longBody, choices: [choice("Immediately"), choice("This month"), choice("Just looking")] }), undefined, opts));
+  assert.equal(result.decision.reason, "body_too_long");
+  assert.equal(result.payload.messageType, "text");
+  assert.ok((result.payload.body ?? "").includes("Here is the question."), "the question is preserved whole");
+  assert.ok((result.payload.body ?? "").includes("1. Immediately"), "the typing instructions are preserved");
+  // No single page may exceed the text body limit.
+  const pages = [result.payload.body ?? "", ...result.continuationPayloads.map((page) => page.body ?? "")];
+  assert.ok(pages.every((page) => page.length <= 4096), "pages stay within the text limit");
+});
+
+test("a body over the Flow limit returns an explicit failed decision", () => {
+  const longBody = "Q".repeat(1025);
+  const result = renderPresentation(
+    interaction({ body: longBody, publishedFlowReference: { flowId: "flow-1", screen: "SCREEN", buttonText: "Open" } }),
+    undefined,
+    { ...opts, flowToken: "token-1", flowFailureText: "Reply to continue." },
+  );
   assert.equal(result.status, "failed");
+  assert.equal(result.decision.reason, "body_too_long");
 });

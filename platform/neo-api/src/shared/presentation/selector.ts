@@ -18,7 +18,8 @@ export type SelectionReason =
   | "blocked"
   | "no_way_forward"
   | "link_does_not_fit"
-  | "template_has_no_quick_replies";
+  | "template_has_no_quick_replies"
+  | "body_too_long";
 
 export type FallbackReason =
   | "overlong_label"
@@ -73,6 +74,21 @@ function sanitizeOffset(value: number | undefined, total: number): number {
   return Math.min(n, total - 1);
 }
 
+/** Whether the composed body (body + a whole trusted link) fits the native component's body limit. */
+function bodyFits(interaction: Interaction, limit: number): boolean {
+  let length = interaction.body.length;
+  if (interaction.trustedLink !== undefined) {
+    // "\n\n" + `${buttonText}: ${url}` — the same whole-link text the renderer appends.
+    length += 2 + interaction.trustedLink.buttonText.length + 2 + interaction.trustedLink.url.length;
+  }
+  return length <= limit;
+}
+
+/** Text fallback with the body-too-long reason; the renderer composes and splits the full text. */
+function bodyTooLongText(total: number): SelectionDecision {
+  return { component: "text", reason: "body_too_long", candidates: [], total, paginated: false };
+}
+
 export function selectPresentation(
   interaction: Interaction,
   capabilities: PresentationRouteCapabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
@@ -92,9 +108,12 @@ export function selectPresentation(
 
   if (total === 0) {
     if (interaction.publishedFlowReference !== undefined && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
+      // A Flow has no honest text fallback; a body over the Flow limit fails explicitly.
+      if (!bodyFits(interaction, L.body)) return { component: "failed", reason: "body_too_long", candidates: [], total: 0, paginated: false };
       return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
     }
     if (interaction.trustedLink !== undefined && capabilities.supportsCtaUrl) {
+      if (!bodyFits(interaction, L.body)) return bodyTooLongText(0);
       return { component: "cta_url", reason: "cta_link_supplied", candidates: [], total: 0, paginated: false };
     }
     if (interaction.trustedLink !== undefined) {
@@ -118,6 +137,7 @@ export function selectPresentation(
     && capabilities.supportsButtons;
 
   if (buttonsEligible) {
+    if (!bodyFits(interaction, L.body)) return bodyTooLongText(total);
     return { component: "buttons", reason: "short_buttons", candidates: range(0, total), total, paginated: false };
   }
 
@@ -125,6 +145,7 @@ export function selectPresentation(
   const listEligible = choices.every((choice) => choice.label.length <= L.listRowTitle) && capabilities.supportsLists;
 
   if (listEligible) {
+    if (!bodyFits(interaction, L.listBody)) return bodyTooLongText(total);
     if (total > L.listRows) {
       // More than one list page. Collapse to a single short summary message only when the
       // caller declares the link shows the full results (each message may be billable). Never mint a link.

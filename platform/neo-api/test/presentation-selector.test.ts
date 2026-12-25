@@ -144,3 +144,43 @@ test("unsupported CTA is preserved in text rather than silently dropped", () => 
 test("invalid interaction throws", () => {
   assert.throws(() => selectPresentation(interaction({ body: "   " }), caps, WINDOW_OPEN), PresentationValidationError);
 });
+
+test("a body over the button limit falls back to full text instead of truncating", () => {
+  const longBody = "Q".repeat(1025);
+  const decision = selectPresentation(interaction({ body: longBody, choices: [choice("A"), choice("B")] }), caps, WINDOW_OPEN);
+  assert.equal(decision.component, "text");
+  assert.equal(decision.reason, "body_too_long");
+});
+
+test("a body over the list limit falls back to full text instead of truncating", () => {
+  const longBody = "Q".repeat(4097);
+  const decision = selectPresentation(interaction({ body: longBody, choices: [choice("A"), choice("B"), choice("C"), choice("D")] }), caps, WINDOW_OPEN);
+  assert.equal(decision.component, "text");
+  assert.equal(decision.reason, "body_too_long");
+});
+
+test("a body over the Flow limit fails explicitly instead of truncating", () => {
+  const longBody = "Q".repeat(1025);
+  const decision = selectPresentation(
+    interaction({ body: longBody, publishedFlowReference: { flowId: "flow-1", screen: "SCREEN", buttonText: "Open" } }),
+    caps,
+    { deliveryEligibility: { mode: "in_session" }, flowToken: "token-1" },
+  );
+  assert.equal(decision.component, "failed");
+  assert.equal(decision.reason, "body_too_long");
+});
+
+test("a body over the CTA limit falls back to full text instead of truncating", () => {
+  const longBody = "Q".repeat(1025);
+  const decision = selectPresentation(interaction({ body: longBody, trustedLink: { url: "https://example.com/pay", buttonText: "Pay" } }), caps, WINDOW_OPEN);
+  assert.equal(decision.component, "text");
+  assert.equal(decision.reason, "body_too_long");
+});
+
+test("a body plus a whole link over the button limit falls back to text", () => {
+  const body = "Q".repeat(1020);
+  const link = { url: "https://example.com/very-long-link", buttonText: "Open it" };
+  const decision = selectPresentation(interaction({ body, choices: [choice("A"), choice("B")], trustedLink: link }), caps, WINDOW_OPEN);
+  assert.equal(decision.component, "text");
+  assert.equal(decision.reason, "body_too_long");
+});
