@@ -36,7 +36,12 @@ export function openDatabase(databaseUrl: string = runtimeDatabaseUrl(), options
   return new PostgresDatabase(databaseUrl, options.schema ?? process.env.NEO_TEST_POSTGRES_SCHEMA, options.dropSchemaOnClose);
 }
 
-export function testPostgresDatabaseUrl(): string {
+const testCloneUrls = new Map<string, string>();
+
+/** Pass a test schema to get the database that holds it, for code that connects without `openDatabase`. */
+export function testPostgresDatabaseUrl(schema?: string): string {
+  const cloneUrl = schema && testCloneUrls.get(schema);
+  if (cloneUrl) return cloneUrl;
   const databaseUrl = process.env.NEO_TEST_POSTGRES_URL?.trim() || process.env.POSTGRES_DATABASE_URL?.trim();
   if (!databaseUrl || !isPostgresDatabaseUrl(databaseUrl)) {
     throw new Error("NEO_TEST_POSTGRES_URL or POSTGRES_DATABASE_URL must identify a PostgreSQL test database.");
@@ -53,6 +58,7 @@ export function openMigrationSourceDatabase(databaseUrl: string): AppDatabase {
 }
 
 export async function runMigrations(db: AppDatabase, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
+  if (db instanceof PostgresDatabase && resolve(migrationsDir) === MIGRATIONS_DIR && await db.openMigratedTestSchema(MIGRATIONS_DIR)) return;
   await db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
   for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
     if (await db.queryOne("SELECT id FROM schema_migrations WHERE id = $1", [fileName])) continue;
@@ -146,9 +152,9 @@ class PostgresDatabase implements AppDatabase {
   readonly #transaction = new AsyncLocalStorage<string>();
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
-  readonly #ready: Promise<WorkerResponse>;
+  #opening?: Promise<WorkerResponse>;
 
-  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
+  constructor(private readonly databaseUrl: string, private readonly schema?: string, private readonly dropSchemaOnClose = Boolean(schema)) {
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
     this.#worker.on("message", (response: WorkerResponse & { requestId?: string }) => {
       if (!response.requestId) return;
@@ -161,12 +167,31 @@ class PostgresDatabase implements AppDatabase {
       for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
       this.#pending.clear();
     });
-    this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose });
+    // Only tests name a schema. They open on first use so runMigrations can supply a migrated copy.
+    if (!schema) void this.#ready;
+  }
+
+  get #ready(): Promise<WorkerResponse> {
+    return this.#opening ??= this.#open();
+  }
+
+  async #open(migrationsDir?: string): Promise<WorkerResponse> {
+    const { databaseUrl, schema, dropSchemaOnClose } = this;
+    const opened = await this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose, migrationsDir });
+    if (schema && opened.cloneUrl) testCloneUrls.set(schema, opened.cloneUrl);
+    return opened;
+  }
+
+  /** Returns true when the unopened test schema now holds every migration in `migrationsDir`. */
+  async openMigratedTestSchema(migrationsDir: string): Promise<boolean> {
+    if (!this.schema || this.#opening) return false;
+    this.#opening = this.#open(migrationsDir);
+    return Boolean((await this.#opening).cloneUrl);
   }
 
   openTelemetryPool(): Pool {
     return new Pool({
-      connectionString: this.databaseUrl,
+      connectionString: (this.schema && testCloneUrls.get(this.schema)) ?? this.databaseUrl,
       ...(this.schema ? { options: `-c search_path=${this.schema}` } : {}),
       max: 1, allowExitOnIdle: true, idleTimeoutMillis: 2_000, connectionTimeoutMillis: 250, statement_timeout: 250, lock_timeout: 100, query_timeout: 500,
     });
@@ -234,6 +259,7 @@ class PostgresDatabase implements AppDatabase {
   async close(): Promise<void> {
     try { await this.#ready; await this.#async({ operation: "close" }); }
     finally { await this.#worker.terminate(); }
+    if (this.schema && this.dropSchemaOnClose) testCloneUrls.delete(this.schema);
   }
 
   async #withConnectionOperation<T>(action: () => Promise<T>): Promise<T> {
@@ -264,10 +290,11 @@ type WorkerRequest = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
   dropSchemaOnClose?: boolean;
+  migrationsDir?: string;
   tryLock?: boolean;
 };
 type WorkerResponse = {
-  ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
+  ok: boolean; cloneUrl?: string; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
   error?: { name: string; message: string; code?: string };
 };
 

@@ -14,6 +14,7 @@ type Request = {
   key?: string;
   lockId?: string;
   dropSchemaOnClose?: boolean;
+  migrationsDir?: string;
   tryLock?: boolean;
   requestId: string;
 };
@@ -21,6 +22,7 @@ type Request = {
 let pool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
+let cloneUrl: string | undefined;
 let dropSchemaOnClose = false;
 const transactions = new Map<string, { client: PoolClient; owned: boolean }>();
 const locks = new Map<string, { client: PoolClient; key: string; owned: boolean; transactional: boolean }>();
@@ -44,16 +46,15 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     dropSchemaOnClose = request.dropSchemaOnClose ?? false;
     if (testSchema) {
       assertIdentifier(testSchema);
-      const admin = new Pool({ connectionString: databaseUrl });
-      try { await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`); }
-      finally { await admin.end(); }
+      const { openTestSchema } = await import("./postgres-test-clone");
+      cloneUrl = await openTestSchema(databaseUrl, testSchema, request.migrationsDir);
     }
-    pool = new Pool({ connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
+    pool = new Pool({ connectionString: cloneUrl ?? databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
     pool.on("connect", (client) => client.on("error", () => {}));
     pool.on("error", () => {});
     await pool.query("SELECT 1");
-    return {};
+    return { cloneUrl };
   }
   const activePool = requiredPool();
   if (request.operation === "query") {
@@ -116,7 +117,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     locks.clear();
     await activePool.end();
     pool = undefined;
-    if (dropSchemaOnClose && testSchema && databaseUrl) {
+    if (dropSchemaOnClose && cloneUrl) {
+      const { dropTestClone } = await import("./postgres-test-clone");
+      await dropTestClone(cloneUrl);
+    } else if (dropSchemaOnClose && testSchema && databaseUrl) {
       const admin = new Pool({ connectionString: databaseUrl });
       try { await admin.query(`DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`); }
       finally { await admin.end(); }
