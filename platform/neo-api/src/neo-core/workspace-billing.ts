@@ -1,3 +1,4 @@
+import { observeOperatingCost, recordModelCost, type ModelTokenUsage } from "../shared/costs/metering";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
@@ -573,7 +574,7 @@ export type ModelQuote = ModelUnits & { provider: string; model: string; route: 
 type ModelScope = BillingActor & { goalKey: string; turnKey: string; operationId: string; operation: string };
 type ModelRow = {
   delta: number; model_cost_delta_nanos: number; model_goal_key: string; model_turn_key: string;
-  allowance: number; plan_version_id: string; period_starts_at: string | Date;
+  allowance: number; plan_version_id: string; period_starts_at: string | Date; recorded_at: string | Date;
 };
 
 export function recordNeoModelDecision(db: AppDatabase, scope: ModelScope, policy: string, decision: string,
@@ -637,7 +638,7 @@ export function reserveNeoModelUsage(db: AppDatabase, scope: ModelScope, policy:
 }
 
 export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: string, quote: ModelQuote,
-  outcome: "actual" | "provider_failed" | "usage_missing" | "provider_overrun", actual: ModelUnits, now: Date) {
+  outcome: "actual" | "provider_failed" | "usage_missing" | "provider_overrun", actual: ModelUnits, now: Date, usage?: ModelTokenUsage, costProvider = quote.provider) {
   return billingTransaction(db, scope.workspaceId, async (tx) => {
     // A committed reservation stays chargeable after renewal, cancellation or archival.
     await tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${scope.workspaceId}`]);
@@ -660,13 +661,21 @@ export function settleNeoModelUsage(db: AppDatabase, scope: ModelScope, policy: 
       estimatedUnits: quote.tokens, estimatedCostNanos: quote.costNanos,
       usageKnown: outcome === "actual" || outcome === "provider_overrun",
       settledUnits: actual.tokens, settledCostNanos: actual.costNanos,
+      ...(usage && { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens }),
     }, now);
+    const cost = {
+      workspaceId: scope.workspaceId, participantId: scope.actorUserId, sourceOperationId: scope.operationId,
+      correlationId: scope.turnKey, operation: scope.operation, provider: costProvider, model: quote.model,
+      occurredAt: new Date(reserved.recorded_at), outcome, usage,
+    };
+    await observeOperatingCost(tx, { ...cost, source: "model_settlement", capability: "planner" },
+      () => recordModelCost(tx, cost));
   });
 }
 
 function readModelReservation(db: AppDatabase, scope: ModelScope) {
   return db.queryOne<ModelRow>(
-    `SELECT delta, model_cost_delta_nanos, model_goal_key, model_turn_key, allowance, plan_version_id, period_starts_at
+    `SELECT delta, model_cost_delta_nanos, model_goal_key, model_turn_key, allowance, plan_version_id, period_starts_at, recorded_at
      FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = $2 AND operation_id = $3`,
     [scope.workspaceId, MODEL_RESERVATION, scope.operationId],
   );

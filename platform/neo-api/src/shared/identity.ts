@@ -257,7 +257,7 @@ export async function purgeExpiredCanonicalIdentityProofs(db: AppDatabase, now: 
   return { checkoutProofs, staffAuthorizations };
 }
 
-async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string): Promise<CanonicalUserRow | undefined> {
+export async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string): Promise<CanonicalUserRow | undefined> {
   const now = new Date().toISOString();
   const inserted = await db.queryOne<CanonicalUserRow>(
     `INSERT INTO users (id, phone_number, roles_json, created_at, updated_at)

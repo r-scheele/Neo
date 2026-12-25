@@ -33,6 +33,9 @@ export type RuntimeEnv = {
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  COMMERCE_WHATSAPP_ENABLED?: boolean;
+  WEB_LOOKUP_ENABLED?: boolean;
+  FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
@@ -74,6 +77,8 @@ export type RuntimeEnv = {
   PAYOUT_CREDENTIAL_VERSION?: string;
   IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
+  NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
+  NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -302,6 +307,18 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
+  const commerceWhatsAppEnabled = readBoolean(
+    source.COMMERCE_WHATSAPP_ENABLED,
+    true,
+    "COMMERCE_WHATSAPP_ENABLED",
+    issues,
+  );
+  const webLookupEnabled = readBoolean(
+    source.WEB_LOOKUP_ENABLED,
+    false,
+    "WEB_LOOKUP_ENABLED",
+    issues,
+  );
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
@@ -348,6 +365,14 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
+  const notificationDispatch = readBoolean(source.NEO_NOTIFICATION_DISPATCH_ENABLED, false, "NEO_NOTIFICATION_DISPATCH_ENABLED", issues);
+  const maxTemplateAgeHours = Number(source.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? "24");
+  if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
+    issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
+  }
+  if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
+    issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
+  }
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
   const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
@@ -378,6 +403,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     TRUSTED_PROXY_HOPS: trustedProxyHops,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
+    WEB_LOOKUP_ENABLED: webLookupEnabled,
+    FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
@@ -410,6 +438,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
+    NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
+    NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,

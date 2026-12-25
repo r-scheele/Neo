@@ -23,6 +23,8 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.DOCS_URL, "http://localhost:3000");
   assert.equal(env.DATABASE_URL, TEST_DATABASE_URL);
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
+  assert.equal(env.COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(env.WEB_LOOKUP_ENABLED, false);
   assert.equal(env.COMMERCE_OPEN_BETA_ENABLED, false);
   assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
@@ -41,6 +43,14 @@ test("defaults local development to mock providers", () => {
 test("Commerce open beta is explicit and default-off", () => {
   assert.equal(readEnv({ COMMERCE_OPEN_BETA_ENABLED: "true" }).COMMERCE_OPEN_BETA_ENABLED, true);
   assert.equal(readEnv({}).COMMERCE_OPEN_BETA_ENABLED, false);
+});
+
+test("WhatsApp Commerce switch defaults on and web lookup defaults off", () => {
+  assert.equal(readEnv({}).COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(readEnv({ COMMERCE_WHATSAPP_ENABLED: "false" }).COMMERCE_WHATSAPP_ENABLED, false);
+  assert.equal(readEnv({ COMMERCE_WHATSAPP_ENABLED: "true" }).COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(readEnv({}).WEB_LOOKUP_ENABLED, false);
+  assert.equal(readEnv({ WEB_LOOKUP_ENABLED: "true" }).WEB_LOOKUP_ENABLED, true);
 });
 
 test("external supply routing and comparison are explicit, default-off, and ordered", () => {
