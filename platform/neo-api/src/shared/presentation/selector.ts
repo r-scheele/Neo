@@ -1,0 +1,167 @@
+import { isCapabilityAction } from "../platform/domain-capability-contract";
+import type { DeliveryEligibility } from "./delivery-eligibility";
+import { assertValidInteraction } from "./interaction";
+import type { Interaction } from "./interaction";
+import { LIST_PAGE_CONTENT_ROWS, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
+
+export type PresentationComponent = "text" | "buttons" | "list" | "cta_url" | "flow" | "template" | "blocked" | "failed";
+
+export type SelectionReason =
+  | "no_choices"
+  | "short_buttons"
+  | "list_choices"
+  | "cta_link_supplied"
+  | "flow_supplied"
+  | "numbered_text_fallback"
+  | "summary_with_link"
+  | "template"
+  | "blocked"
+  | "no_way_forward"
+  | "link_does_not_fit"
+  | "template_has_no_quick_replies"
+  | "body_too_long";
+
+export type FallbackReason =
+  | "overlong_label"
+  | "protected_label_too_long"
+  | "unsupported_surface";
+
+export type PresentationRouteCapabilities = Readonly<{
+  supportsButtons: boolean;
+  supportsLists: boolean;
+  supportsCtaUrl: boolean;
+  supportsFlow: boolean;
+}>;
+
+export type SelectPresentationOptions = Readonly<{
+  /** Authoritative delivery eligibility from the owning programme (#515). */
+  deliveryEligibility: DeliveryEligibility;
+  /** Zero-based page offset for paginated lists. */
+  offset?: number;
+  /** Caller-minted Flow token; required for a `flow` component. */
+  flowToken?: string;
+}>;
+
+export type SelectionDecision = Readonly<{
+  component: PresentationComponent;
+  reason: SelectionReason;
+  /** Indices into `interaction.choices` rendered as native controls this round. */
+  candidates: readonly number[];
+  fallbackReason?: FallbackReason;
+  total: number;
+  paginated: boolean;
+  /** Reason code when `component === "blocked"`. */
+  blockedReasonCode?: string;
+}>;
+
+export const DEFAULT_PRESENTATION_ROUTE_CAPABILITIES: PresentationRouteCapabilities = Object.freeze({
+  supportsButtons: true,
+  supportsLists: true,
+  supportsCtaUrl: true,
+  supportsFlow: true,
+});
+
+function range(start: number, end: number): number[] {
+  const out: number[] = [];
+  for (let i = start; i < end; i++) out.push(i);
+  return out;
+}
+
+/** NaN / negative / out-of-range offsets are clamped to a valid (non-empty) start index. */
+function sanitizeOffset(value: number | undefined, total: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
+  if (total <= 0 || n <= 0) return 0;
+  return Math.min(n, total - 1);
+}
+
+/** Whether the composed body (body + a whole trusted link) fits the native component's body limit. */
+function bodyFits(interaction: Interaction, limit: number): boolean {
+  let length = interaction.body.length;
+  if (interaction.trustedLink !== undefined) {
+    // "\n\n" + `${buttonText}: ${url}` — the same whole-link text the renderer appends.
+    length += 2 + interaction.trustedLink.buttonText.length + 2 + interaction.trustedLink.url.length;
+  }
+  return length <= limit;
+}
+
+/** Text fallback with the body-too-long reason; the renderer composes and splits the full text. */
+function bodyTooLongText(total: number): SelectionDecision {
+  return { component: "text", reason: "body_too_long", candidates: [], total, paginated: false };
+}
+
+export function selectPresentation(
+  interaction: Interaction,
+  capabilities: PresentationRouteCapabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
+  options: SelectPresentationOptions,
+): SelectionDecision {
+  assertValidInteraction(interaction);
+  const total = interaction.choices.length;
+  const offset = sanitizeOffset(options.offset, total);
+  const eligibility = options.deliveryEligibility;
+
+  if (eligibility.mode === "blocked") {
+    return { component: "blocked", reason: "blocked", blockedReasonCode: eligibility.reasonCode, candidates: [], total, paginated: false };
+  }
+  if (eligibility.mode === "template") {
+    return { component: "template", reason: "template", candidates: [], total, paginated: false };
+  }
+
+  if (total === 0) {
+    if (interaction.publishedFlowReference !== undefined && capabilities.supportsFlow && options.flowToken !== undefined && options.flowToken !== "") {
+      // A Flow has no honest text fallback; a body over the Flow limit fails explicitly.
+      if (!bodyFits(interaction, L.body)) return { component: "failed", reason: "body_too_long", candidates: [], total: 0, paginated: false };
+      return { component: "flow", reason: "flow_supplied", candidates: [], total: 0, paginated: false };
+    }
+    if (interaction.trustedLink !== undefined && capabilities.supportsCtaUrl) {
+      if (!bodyFits(interaction, L.body)) return bodyTooLongText(0);
+      return { component: "cta_url", reason: "cta_link_supplied", candidates: [], total: 0, paginated: false };
+    }
+    if (interaction.trustedLink !== undefined) {
+      // CTA unsupported: the trusted link is preserved in the text body.
+      return { component: "text", reason: "no_choices", candidates: [], total: 0, paginated: false };
+    }
+    if (interaction.publishedFlowReference !== undefined) {
+      // Flow was the only way forward and it cannot be rendered: do not silently drop it.
+      return { component: "failed", reason: "no_way_forward", candidates: [], total: 0, paginated: false };
+    }
+    return { component: "text", reason: "no_choices", candidates: [], total: 0, paginated: false };
+  }
+
+  const choices = interaction.choices;
+  const hasDescriptions = choices.some((choice) => choice.description !== undefined && choice.description.trim() !== "");
+
+  // Reply buttons: up to 3, short labels, no descriptions. (Uniqueness is validated up front.)
+  const buttonsEligible = total <= L.buttons
+    && choices.every((choice) => choice.label.length <= L.buttonTitle)
+    && !hasDescriptions
+    && capabilities.supportsButtons;
+
+  if (buttonsEligible) {
+    if (!bodyFits(interaction, L.body)) return bodyTooLongText(total);
+    return { component: "buttons", reason: "short_buttons", candidates: range(0, total), total, paginated: false };
+  }
+
+  // List: labels up to the row-title limit (id-keyed, so labels need not be unique).
+  const listEligible = choices.every((choice) => choice.label.length <= L.listRowTitle) && capabilities.supportsLists;
+
+  if (listEligible) {
+    if (!bodyFits(interaction, L.listBody)) return bodyTooLongText(total);
+    if (total > L.listRows) {
+      // More than one list page. Collapse to a single short summary message only when the
+      // caller declares the link shows the full results (each message may be billable). Never mint a link.
+      if (interaction.trustedLink?.showsFullResults === true) {
+        return { component: "text", reason: "summary_with_link", candidates: [], total, paginated: false };
+      }
+      const page = range(offset, Math.min(total, offset + LIST_PAGE_CONTENT_ROWS));
+      return { component: "list", reason: "list_choices", candidates: page, total, paginated: true };
+    }
+    return { component: "list", reason: "list_choices", candidates: range(0, total), total, paginated: false };
+  }
+
+  // Numbered text fallback. The window is open here, so a service message is legal.
+  const overlongProtected = choices.some((choice) => isCapabilityAction(choice.effect) && choice.label.length > L.listRowTitle);
+  const overlong = choices.some((choice) => choice.label.length > L.listRowTitle);
+  const fallbackReason: FallbackReason = overlongProtected ? "protected_label_too_long" : overlong ? "overlong_label" : "unsupported_surface";
+
+  return { component: "text", reason: "numbered_text_fallback", candidates: [], total, paginated: false, fallbackReason };
+}
