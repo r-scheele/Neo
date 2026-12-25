@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 
+import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createOutboxWhatsAppProvider, deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
@@ -26,10 +29,29 @@ function outboundBody(message: { body?: string | null } | undefined): string {
   return message?.body ?? "";
 }
 
-async function withDb(fn: (db: AppDatabase) => void | Promise<void>): Promise<void> {
+/** Lists one sellable product per category so the live category menu offers all five categories plus Deals. */
+async function seedBrowseCatalogue(db: AppDatabase): Promise<void> {
+  const owner = await createUser(db, { phoneNumber: "+2348079999999", roles: ["merchant_owner"] });
+  const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Browse Wiring Store", category: "general", whatsappNumber: owner.phoneNumber, status: "active" });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Browse Wiring Store", slug: `browse-wiring-${randomUUID().slice(0, 8)}`, status: "active" });
+  for (const [title, category, price] of [
+    ["Glow Serum", "beauty", 8_500_00],
+    ["Ankara Dress", "fashion", 15_000_00],
+    ["Jollof Spice Pack", "food", 4_500_00],
+    ["Wireless Earbuds", "gadgets", 22_000_00],
+    ["Steel Kettle", "home", 12_000_00],
+  ] as const) {
+    const product = await createProduct(db, { storeId: store.id, title, category, basePrice: price });
+    await createProductVariant(db, { productId: product.id, sku: `${category.toUpperCase()}-${product.id.slice(0, 8)}`, name: "Default", price, initialStock: 5 });
+    await publishProduct(db, product.id);
+  }
+}
+
+async function withDb(fn: (db: AppDatabase) => void | Promise<void>, options: { seedCatalogue?: boolean } = {}): Promise<void> {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
+    if (options.seedCatalogue !== false) await seedBrowseCatalogue(db);
     await fn(db);
   } finally {
     await db.close();
@@ -62,9 +84,9 @@ test("category browse renders through the presentation engine and stores a seria
     assert.equal(session.state, "buyer_discovery_search");
     const rows = rawPayloadRows(first.outboundMessage);
     assert.equal(rows.length, 6, "the six categories render as list rows");
-    // Row ids are opaque control ids (offerId.index.digest), never the category name.
-    assert.ok(rows.every((row) => !["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"].includes(row.id)));
-    assert.deepEqual(rows.map((row) => row.title), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    // Row ids are opaque control ids (offerId.index.digest), never the raw category id or name.
+    assert.ok(rows.every((row) => !row.id.startsWith("category:") && !["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"].includes(row.id)));
+    assert.deepEqual(rows.map((row) => row.title), ["Beauty", "Fashion", "Food", "Gadgets", "Home", "Deals"]);
 
     const metadata = session.metadata as { presentation?: { categoryBrowseOffer?: { controls: unknown[]; interaction: { choices: unknown[] } } } };
     const offer = metadata.presentation?.categoryBrowseOffer;
@@ -72,6 +94,16 @@ test("category browse renders through the presentation engine and stores a seria
     assert.equal(offer.interaction.choices.length, 6);
     assert.equal(offer.controls.length, 6);
   });
+});
+
+test("with nothing listed, browsing categories sends the plain empty-catalogue notice and stores no offer", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-empty-1", "show me categories");
+    assert.equal(first.outboundMessage?.messageType, "text");
+    assert.equal(rawPayloadRows(first.outboundMessage).length, 0);
+    assert.match(outboundBody(first.outboundMessage), /^Nothing is listed for sale on Neo right now/);
+    assert.equal(await storedOfferId(db, first.session.id), undefined);
+  }, { seedCatalogue: false });
 });
 
 test("tapping a category resolves through the offer and retires it without a model call", async () => {
@@ -217,7 +249,7 @@ test("browsing categories during a seller step stores no offer, so a later numbe
     const drafting = await ingest(db, "cat-seller-2", "Elim table water 50cl");
     assert.ok((drafting.session.metadata as { productCreation?: { title?: string } }).productCreation?.title, "a product draft is waiting on an answer");
     const browse = await ingest(db, "cat-seller-3", "browse categories");
-    assert.deepEqual(rawPayloadRows(browse.outboundMessage).map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.deepEqual(rawPayloadRows(browse.outboundMessage).map((row) => row.id), ["category:Beauty", "category:Fashion", "category:Food", "category:Gadgets", "category:Home", "Deals"]);
     assert.equal(await storedOfferId(db, browse.session.id), undefined);
     const answer = await ingest(db, "cat-seller-4", "2");
     assert.equal(answer.message.body, "2");
