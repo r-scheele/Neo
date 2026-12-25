@@ -22,6 +22,7 @@ export type SelectionReason =
   | "no_way_forward"
   | "link_does_not_fit"
   | "template_has_no_quick_replies"
+  | "template_cannot_show_review"
   | "body_too_long";
 
 export type FallbackReason =

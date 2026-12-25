@@ -32,6 +32,9 @@ export type Journey = Readonly<{
   values: Readonly<Record<string, unknown>>;
 }>;
 
+// A free-text value is one line of the approval review; short enough never to be split mid-value.
+const MAX_FREE_TEXT = 3_000;
+
 function assertValidValue(
   metadata: CapabilityPresentationMetadata,
   fieldKey: string,
@@ -48,7 +51,7 @@ function assertValidValue(
     if (!field.optionSource.options.some((option) => option.value === value)) {
       throw new PresentationValidationError("not_an_option", `Field "${fieldKey}" value is not one of the offered options.`);
     }
-  } else if (typeof value !== "string" || value.trim() === "" || field.validate?.(value) === false) {
+  } else if (typeof value !== "string" || value.trim() === "" || value.length > MAX_FREE_TEXT || field.validate?.(value) === false) {
     throw new PresentationValidationError("invalid_value", `Field "${fieldKey}" value is not valid.`);
   }
 }

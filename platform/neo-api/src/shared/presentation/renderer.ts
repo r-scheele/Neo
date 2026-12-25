@@ -370,6 +370,10 @@ function renderTemplate(
   if (interaction.choices.length > 0 && template.quickReplies.length === 0) {
     return failedDecision("template_has_no_quick_replies", interaction.choices.length);
   }
+  // A template sends its own approved text, not this body.
+  if (interaction.bodyStatesApproval === true) {
+    return failedDecision("template_cannot_show_review", interaction.choices.length);
+  }
 
   const choiceIndexByKey = new Map<string, number>();
   interaction.choices.forEach((choice, index) => choiceIndexByKey.set(choice.key, index));

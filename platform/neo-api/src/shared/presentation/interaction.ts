@@ -51,6 +51,8 @@ export type Interaction = Readonly<{
   version: string;
   purpose: string;
   body: string;
+  /** The body lists what an action approves, so the action is never offered without it. */
+  bodyStatesApproval?: boolean;
   headerText?: string;
   footer?: string;
   choices: readonly InteractionChoice[];

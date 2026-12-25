@@ -309,3 +309,21 @@ test("registration rejects an implausible name or email", () => {
   invalid({ fullName: "1" });
   invalid({ email: "banana" });
 });
+
+test("a review cannot be approved through a template, and free text cannot pose as another line", () => {
+  const metadata: CapabilityPresentationMetadata = {
+    ...registrationMetadata,
+    contract: { ...registrationMetadata.contract, input: (value) => value },
+    followUps: [{ label: "Submit registration", contract: { ...registrationMetadata.followUps[0]!.contract, input: (value) => value } }],
+    fields: [{ key: "note", label: "Note", required: true }],
+  };
+  assert.throws(() => beginJourney(metadata, { note: "x".repeat(3_001) }), PresentationValidationError);
+  const review = reviewOf(metadata, beginJourney(metadata, { note: "Ada" + " ".repeat(60) + "\u200eEmail: other" }));
+  assert.match(review.body, /Note: Ada Email: other/);
+  const rendered = renderPresentation(review, caps, {
+    offerId: "offer-template", now,
+    deliveryEligibility: { mode: "template", template: { name: "t", languageCode: "en", bodyParameters: [], quickReplies: [{ index: 0, choiceKey: review.choices[0]!.key }] } },
+  });
+  assert.equal(rendered.status, "failed");
+  assert.equal(rendered.decision.reason, "template_cannot_show_review");
+});

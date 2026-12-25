@@ -1,3 +1,4 @@
+import { isCapabilityAction } from "../platform/domain-capability-contract";
 import type { ProviderCapabilityContract } from "../platform/domain-capability-contract";
 import { assertValidInteraction, isCapabilityEffect, PresentationValidationError } from "./interaction";
 import type { Interaction, InteractionChoice, InteractionScope } from "./interaction";
@@ -123,7 +124,7 @@ function summaryLines(metadata: CapabilityPresentationMetadata, values: Readonly
     const value = values[field.key];
     if (value === undefined || value === null) return [];
     const shown = field.optionSource?.options.find((option) => option.value === value)?.label ?? String(value);
-    return [`${field.summaryLabel ?? field.label}: ${shown.replace(/[\p{Cc}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim()}`];
+    return [`${field.summaryLabel ?? field.label}: ${shown.replace(/[\s\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu, " ").trim()}`];
   });
 }
 
@@ -172,11 +173,13 @@ export function deriveNextInteraction(
     effect: followUp.contract.effect,
   }));
 
+  const summary = summaryLines(metadata, normalizedValues);
   const interaction: Interaction = {
     version: options.version,
     purpose: options.purpose ?? metadata.contract.id,
     // The review states every value being approved; the renderer splits rather than truncates a long body.
-    body: [metadata.body, summaryLines(metadata, normalizedValues).join("\n")].filter(Boolean).join("\n\n"),
+    body: [metadata.body, summary.join("\n")].filter(Boolean).join("\n\n"),
+    ...(summary.length > 0 && choices.some((choice) => isCapabilityAction(choice.effect)) ? { bodyStatesApproval: true } : {}),
     ...(options.headerText !== undefined && options.headerText !== "" ? { headerText: options.headerText } : {}),
     ...(options.footer !== undefined && options.footer !== "" ? { footer: options.footer } : {}),
     choices,
