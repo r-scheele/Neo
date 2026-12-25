@@ -94,3 +94,34 @@ test("a review too long for buttons is sent whole as text and the exact label co
     assert.equal((await turn("Activate search")).outcome, "homes_search_active");
   } finally { await db.close(); }
 });
+
+test("a late typed 'not now' on a text review is still answered honestly", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { turn } = await reachReview(db, "+2348000000404");
+    await db.execute("UPDATE homes_search_subscriptions SET hard_requirements = $1", [`a lift ${"and steady water ".repeat(70)}`]);
+    assert.equal((await turn("resume")).message.interactive, undefined);
+    const late = await turn("not now", "text", undefined, 30);
+    assert.equal(late.outcome, "homes_search_review_kept");
+  } finally { await db.close(); }
+});
+
+test("a repeated command opens a fresh review and an answered review never takes a typed confirm", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { turn } = await reachReview(db, "+2348000000405");
+    assert.equal((await turn("Activate search")).outcome, "homes_search_active");
+    const first = await turn("delete search");
+    assert.deepEqual(buttons(first).map((b) => b.title), ["Confirm delete", "Not now"]);
+    assert.equal((await turn("delete search")).outcome, "homes_search_review_ready");
+    assert.equal((await turn("not now")).outcome, "homes_search_review_kept");
+    assert.notEqual((await turn("confirm delete")).outcome, "homes_search_deleted");
+    assert.equal((await turn("delete search")).outcome, "homes_search_review_ready");
+    assert.equal(await status(db), "active");
+    const journal = await db.query<{ metadata_json: string }>("SELECT metadata_json FROM homes_search_events WHERE event_type = 'search_offer_rendered'");
+    assert.ok(journal.every((row) => !/confirm:homes:/.test(row.metadata_json)), "no confirmation token is stored");
+    assert.equal((await turn("confirm delete")).outcome, "homes_search_deleted");
+  } finally { await db.close(); }
+});

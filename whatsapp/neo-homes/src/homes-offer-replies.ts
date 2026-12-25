@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { homesStaffOwnsConversation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import {
   normalizeReplyText,
@@ -10,7 +11,7 @@ import { processHomesConnectionConversation } from "./homes-connection-conversat
 import type { HomesConversationFeatures, HomesSupplyConversationResult, processHomesSupplyConversation } from "./homes-conversation";
 import { processHomesDemandConversation, rejectedOfferReply } from "./homes-demand-conversation";
 import { HOMES_OFFER_PURPOSE, homesOfferId, readParticipantOffer, retireHomesOffer, type StoredHomesOffer } from "./homes-offers";
-import { processHomesRenterConversation } from "./homes-renter-conversation";
+import { homesStaffOwnedReply, processHomesRenterConversation } from "./homes-renter-conversation";
 import { homesReply } from "./homes-replies";
 
 type JourneyInput = Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures };
@@ -29,19 +30,23 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
     [input.tenantId, normalizeNigerianWhatsAppPhone(input.event.fromPhoneNumber)],
   );
   if (!participant) return undefined;
-  const stored = await readParticipantOffer(db, { tenantId: input.tenantId, participantId: participant.id, offerId: tapped });
-  if (!stored || !PURPOSES.includes(stored.offer.purpose)) return undefined;
+  const scope = { tenantId: input.tenantId, participantId: participant.id };
   const now = input.now ?? new Date().toISOString();
-  const { offer, target } = stored;
+  const latest = await readParticipantOffer(db, { ...scope, retryOf: input.sourceEventId });
+  const tappedOffer = tapped ? await readParticipantOffer(db, { ...scope, offerId: tapped }) : undefined;
+  // The offer still on screen, if it is ours and not the one this same event rendered.
+  const shown = latest && !latest.retired && PURPOSES.includes(latest.offer.purpose) && latest.offer.offerId !== homesOfferId(input.sourceEventId) ? latest : undefined;
+  // Every turn spends it, except a number typed at a confirmation, which is asked for again below.
+  const spend = async () => { if (shown) await retireHomesOffer(db, input, shown.target, shown.offer.offerId, now); };
 
-  // A typed reply only answers the offer still on screen, and never the one this same event rendered.
-  if (!tapped) {
-    if (stored.retired || offer.offerId === homesOfferId(input.sourceEventId)) return undefined;
-    if (input.event.messageType !== "text") {
-      await retireHomesOffer(db, input, target, offer.offerId, now);
-      return undefined;
-    }
+  // Staff ownership blocks every tap (confirm, consent or list) as it blocks the typed handlers.
+  if (tapped && await homesStaffOwnsConversation(db, scope)) { await spend(); return homesStaffOwnedReply(); }
+  const stored = tapped ? tappedOffer : shown;
+  if (!stored || !PURPOSES.includes(stored.offer.purpose) || (!tapped && input.event.messageType !== "text")) {
+    await spend();
+    return undefined;
   }
+  const { offer, target } = stored;
 
   const review = offer.purpose === HOMES_OFFER_PURPOSE.review;
   const search = review
@@ -52,6 +57,9 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
     subjectVersion: review ? String(search?.version) : offer.version, currentOfferId: offer.offerId, now,
   });
 
+  const needsExact = !tapped && resolution.status === "rejected" && resolution.reason === "restricted_requires_exact";
+  if (!needsExact) await spend();
+
   // A redelivered event whose review write already exists reports the state instead of a second outcome.
   if (review && search && resolution.status !== "resolved") {
     const replayed = await db.queryOne<{ id: string }>(
@@ -61,26 +69,42 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
     if (replayed) return { outcome: `homes_search_${search.status}`, writes: 0, listingId: target.subscriptionId, message: homesReply(`Your Homes search is ${search.status}.`) };
   }
 
-  if (resolution.status === "resolved") return await dispatch(db, input, stored, resolution.choice.action.args.reply as string, resolution.choice.effect === "read");
+  const staffOwned = async () => !tapped && await homesStaffOwnsConversation(db, scope);
+  if (resolution.status === "resolved") {
+    if (await staffOwned()) return homesStaffOwnedReply();
+    return await dispatch(db, input, stored, await replyFor(db, input.tenantId, resolution.choice.action.args), resolution.choice.effect === "read");
+  }
   if (resolution.status === "paginate") return undefined;
 
   // Declining (`read` choices on a review or consent) changes nothing, so it is honoured even when late.
   const late = resolution.status === "rejected" && (resolution.reason === "expired" || resolution.reason === "subject_version_changed");
-  const named = offer.controls.flatMap((control) => control.kind === "choice" ? [{ control, choice: offer.interaction.choices[control.choiceIndex]! }] : [])
-    .find(({ control, choice }) => tapped ? control.controlId === body : normalizeReplyText(choice.label) === normalizeReplyText(body));
-  if (late && named && named.choice.effect === "read" && (review || offer.purpose === HOMES_OFFER_PURPOSE.interest || offer.purpose === HOMES_OFFER_PURPOSE.listerConsent)) {
-    return await dispatch(db, input, stored, named.choice.action.args.reply as string, true);
+  // Matched on the offer's choices, not its buttons: a long review is numbered text with no controls.
+  const control = tapped ? offer.controls.find((item) => item.kind === "choice" && item.controlId === body) : undefined;
+  const named = control?.kind === "choice" ? offer.interaction.choices[control.choiceIndex]
+    : tapped ? undefined : offer.interaction.choices.find((choice) => normalizeReplyText(choice.label) === normalizeReplyText(body));
+  if (late && named?.effect === "read" && (review || offer.purpose === HOMES_OFFER_PURPOSE.interest || offer.purpose === HOMES_OFFER_PURPOSE.listerConsent)) {
+    if (await staffOwned()) return homesStaffOwnedReply();
+    return await dispatch(db, input, stored, await replyFor(db, input.tenantId, named.action.args), true);
   }
 
   if (tapped) return rejectedOfferReply(resolution.reason, target.subscriptionId);
-  if (resolution.reason === "restricted_requires_exact") {
+  if (needsExact && resolution.reason === "restricted_requires_exact") {
+    if (await staffOwned()) return homesStaffOwnedReply();
     return { outcome: "homes_offer_needs_exact_reply", writes: 0, listingId: target.subscriptionId,
       message: { messageType: "text", body: `To go ahead, reply "${resolution.label}" or tap its button. Nothing was changed.` } };
   }
-  await retireHomesOffer(db, input, target, offer.offerId, now);
-  // A search-action label is also a command ("pause search"), so it falls through to open a new review.
-  if (late && named && !review) return rejectedOfferReply(resolution.reason, target.subscriptionId);
+  if (late && named) return rejectedOfferReply(resolution.reason, target.subscriptionId);
   return undefined;
+}
+
+/** The value the owning handler understands; a confirmation token is rebuilt from its record. */
+async function replyFor(db: AppDatabase, tenantId: string, args: Readonly<Record<string, unknown>>): Promise<string> {
+  if (typeof args.reply === "string") return args.reply;
+  const row = await db.queryOne<{ id: string; action_type: string; payload_digest: string }>(
+    "SELECT id, action_type, payload_digest FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = 'homes'",
+    [args.confirmationId, tenantId],
+  );
+  return row ? `confirm:homes:${row.action_type}:${row.id}:${row.payload_digest}` : "";
 }
 
 async function dispatch(db: AppDatabase, input: JourneyInput, stored: StoredHomesOffer, reply: string, safe: boolean): Promise<HomesSupplyConversationResult | undefined> {

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import {
   DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
@@ -25,7 +26,7 @@ export const HOMES_OFFER_TTL_MS = 15 * 60_000;
 const OFFER_RENDERED_EVENT = "search_offer_rendered";
 const OFFER_RETIRED_EVENT = "search_offer_retired";
 
-export type HomesOfferInput = { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent };
+export type HomesOfferInput = { tenantId: string; sourceEventId: string; traceId: string; event: Pick<WhatsAppInboundWebhookEvent, "fromPhoneNumber"> };
 export type HomesOfferTarget = { subscriptionId: string; participantId: string; version: number };
 
 /** A worker retry with the same sourceEventId renders the same offer, so either delivered copy's buttons work. */
@@ -59,12 +60,31 @@ export async function renderHomesOffer(
 }
 
 /**
- * What resolving needs, without the message text: a review body repeats private search criteria, and
- * journal rows outlive "Delete search".
+ * What resolving needs and nothing more, because journal rows outlive "Delete search": no message
+ * text (a review repeats private criteria), no area names (list rows keep their number only) and no
+ * confirmation token (its id is enough to rebuild it from the confirmation record).
  */
 function storable(offer: PresentationOffer): PresentationOffer {
   const { footer: _footer, headerText: _header, ...interaction } = offer.interaction;
-  return { ...offer, interaction: { ...interaction, body: offer.purpose, choices: interaction.choices.map(({ description: _description, ...choice }) => choice) } };
+  const list = offer.purpose === HOMES_OFFER_PURPOSE.options;
+  return { ...offer, interaction: { ...interaction, body: offer.purpose, choices: interaction.choices.map(({ description: _description, ...choice }, index) => {
+    const reply = choice.action.args.reply;
+    return {
+      ...choice,
+      ...(list ? { label: String(index + 1) } : {}),
+      action: typeof reply === "string" && reply.startsWith("confirm:homes:") ? { ...choice.action, args: { confirmationId: reply.split(":")[3]! } } : choice.action,
+    };
+  }) } };
+}
+
+/** A later outbound prompt (a notification) replaces whatever was on screen for typed replies. */
+export async function retireShownHomesOffer(db: AppDatabase, input: { tenantId: string; phoneNumber?: string; participantId?: string; sourceEventId: string; traceId: string }): Promise<void> {
+  const participant = await db.queryOne<{ id: string; canonical_phone: string }>("SELECT id, canonical_phone FROM homes_participants WHERE tenant_id = $1 AND (id = $2 OR canonical_phone = $3)",
+    [input.tenantId, input.participantId ?? null, input.phoneNumber ? normalizeNigerianWhatsAppPhone(input.phoneNumber) : null]);
+  if (!participant) return;
+  const shown = await readParticipantOffer(db, { tenantId: input.tenantId, participantId: participant.id });
+  if (!shown || shown.retired) return;
+  await retireHomesOffer(db, { ...input, event: { fromPhoneNumber: participant.canonical_phone } }, shown.target, shown.offer.offerId, new Date().toISOString());
 }
 
 /** Retires an offer once a later turn answers anything other than the offered choices. */
@@ -84,8 +104,11 @@ async function insertOfferEvent(db: AppDatabase, input: HomesOfferInput, target:
 export type StoredHomesOffer = { offer: PresentationOffer; target: HomesOfferTarget; retired: boolean };
 type OfferRow = { metadata_json: string; subscription_id: string; participant_id: string; subscription_version: number };
 
-/** The participant's offer with this id, or the latest one rendered to them when no id is given. */
-export async function readParticipantOffer(db: AppDatabase, input: { tenantId: string; participantId: string; offerId?: string }): Promise<StoredHomesOffer | undefined> {
+/**
+ * The participant's offer with this id, or the latest one rendered to them when no id is given.
+ * A retirement written by `retryOf` itself is ignored, so a redelivered event resolves as before.
+ */
+export async function readParticipantOffer(db: AppDatabase, input: { tenantId: string; participantId: string; offerId?: string; retryOf?: string }): Promise<StoredHomesOffer | undefined> {
   const row = await db.queryOne<OfferRow>(
     `SELECT metadata_json, subscription_id, participant_id, subscription_version FROM homes_search_events
      WHERE tenant_id = $1 AND participant_id = $2 AND event_type = $3
@@ -103,14 +126,14 @@ export async function readParticipantOffer(db: AppDatabase, input: { tenantId: s
   return {
     offer,
     target: { subscriptionId: row.subscription_id, participantId: row.participant_id, version: row.subscription_version },
-    retired: await isHomesOfferRetired(db, input.tenantId, row.subscription_id, offer.offerId),
+    retired: await isHomesOfferRetired(db, input.tenantId, row.subscription_id, offer.offerId, input.retryOf),
   };
 }
 
-export async function isHomesOfferRetired(db: AppDatabase, tenantId: string, subscriptionId: string, offerId: string): Promise<boolean> {
+export async function isHomesOfferRetired(db: AppDatabase, tenantId: string, subscriptionId: string, offerId: string, retryOf?: string): Promise<boolean> {
   return !!(await db.queryOne<{ id: string }>(
     `SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
-       AND metadata_json::jsonb ->> 'offerId' = $4 LIMIT 1`,
-    [tenantId, subscriptionId, OFFER_RETIRED_EVENT, offerId],
+       AND metadata_json::jsonb ->> 'offerId' = $4 AND ($5::text IS NULL OR source_event_id <> $5) LIMIT 1`,
+    [tenantId, subscriptionId, OFFER_RETIRED_EVENT, offerId, retryOf === undefined ? null : `${retryOf}:retire:${offerId}`],
   ));
 }

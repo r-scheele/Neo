@@ -13,6 +13,9 @@ import { changeHomesSelfVisit,completeHomesManualReminder,homesOperationsForRent
 import { deleteHomesParticipantData } from '../src/homes/homes-privacy';
 import { stageHomesVisitAcceptance,confirmHomesVisitAcceptance } from '../src/homes/homes-visit-confirmation';
 import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
+import { deliverHomesDomainNotification } from "../../../whatsapp/neo-homes/src/homes-notifications";
+import { getOutboxCommand } from "../src/shared/durable-queue";
+import type { HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { mockWhatsAppProvider, createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
 const phone='+2348000000911';const now='2026-10-07T12:00:00.000Z';const expiry='2026-11-01T12:00:00.000Z';const jpeg=await readFile(new URL("../../../landing/assets/neo-homes-conversation-v2-800.jpg",import.meta.url));const storage={async get(){return jpeg;},async put(){},async remove(){}};
 async function setup(db:AppDatabase){
@@ -93,6 +96,45 @@ test('Homes renter lists and contact consent resolve typed replies and taps thro
  assert.equal(late.writes,0);assert.match(late.message.body??'',/expired.*Nothing was changed/);assert.ok(!(await interests()).includes('expressed'));
  context.mock.timers.setTime(Date.parse(now));sequence=100;
  await turn(`homes:interest:${x.match.id}`);assert.equal((await turn('confirm interest')).outcome,'homes_interest_expressed');assert.deepEqual(await interests(),['expressed']);
+ }finally{await db.close();}
+});
+test('Homes offers respect staff ownership and are spent by opening, declining or a later notification',async context=>{
+ context.mock.timers.enable({apis:['Date'],now:Date.parse(now)});const db=openTestDatabase();await runMigrations(db);try{
+ const x=await setup(db);let sequence=0;
+ const turn=(body:string,messageType:'text'|'interactive'='text')=>{const id=`spent-${++sequence}`;context.mock.timers.setTime(Date.parse(now)+sequence*1000);return processHomesConversation(db,{tenantId:x.scope.tenantId,conversationIdentity:'homes:renter',routeId:'homes-primary',sourceEventId:id,traceId:id,provider:mockWhatsAppProvider,event:{eventId:id,providerMessageId:id,fromPhoneNumber:phone,messageType,body,rawPayload:{}}});};
+ const buttonId=(r:Awaited<ReturnType<typeof turn>>)=>r.message.interactive?.type==='button'?r.message.interactive.buttons[0]!.id:'';
+ const searchStatus=async()=>(await db.queryOne<{status:string}>('SELECT status FROM homes_search_subscriptions WHERE id=$1',[x.search.id]))?.status;
+ const expressed=async()=>(await db.query("SELECT id FROM homes_interests WHERE status='expressed'")).length;
+
+ const options=await turn('my options');
+ assert.ok((await db.query<{metadata_json:string}>("SELECT metadata_json FROM homes_search_events WHERE event_type='search_offer_rendered'")).every(row=>!row.metadata_json.includes('Gwarinpa')),'no area name in the journal');
+ assert.match((await turn('1')).message.body??'',/₦3,000,000/);
+ assert.doesNotMatch((await turn('1')).message.body??'',/₦3,000,000/,'an opened list is spent');
+
+ await turn('my options');
+ const alert=await db.queryOne<{id:string}>('SELECT outbox_command_id AS id FROM homes_match_alerts LIMIT 1');
+ await deliverHomesDomainNotification(db,await getOutboxCommand<HomesDomainNotificationCommandPayload>(db,alert!.id),mockWhatsAppProvider);
+ assert.doesNotMatch((await turn('1')).message.body??'',/₦3,000,000/,'a notification replaces the list on screen');
+ assert.ok(options);
+
+ await turn(`homes:interest:${x.match.id}`);await turn('not now');
+ assert.notEqual((await turn('confirm interest')).outcome,'homes_interest_expressed');assert.equal(await expressed(),0);
+
+ const interest=buttonId(await turn(`homes:interest:${x.match.id}`));
+ const removal=buttonId(await turn('delete search'));
+ const support=await requestHomesOperation(db,x.scope,{kind:'support',question:'Need help',sourceEventId:'spent-help'});await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:support.id,version:1,action:'claim',sourceEventId:'spent-claim'});
+ assert.equal((await turn(removal,'interactive')).outcome,'homes_staff_owned');assert.equal(await searchStatus(),'active');
+ assert.equal((await turn(interest,'interactive')).outcome,'homes_staff_owned');assert.equal(await expressed(),0);
+ assert.equal((await turn((options.message.interactive as {type:'list';sections:{rows:{id:string}[]}[]}).sections[0]!.rows[0]!.id,'interactive')).outcome,'homes_staff_owned');
+
+ // The lister's side: staff ownership also blocks the tap that would share contacts.
+ await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:support.id,version:2,action:'resolve',reply:'Done',sourceEventId:'spent-resolve'});
+ await turn(`homes:interest:${x.match.id}`);assert.equal((await turn('confirm interest')).outcome,'homes_interest_expressed');
+ const lister=(body:string,id:string)=>processHomesConversation(db,{tenantId:x.scope.tenantId,conversationIdentity:'homes:supplier',routeId:'homes-primary',sourceEventId:id,traceId:id,provider:mockWhatsAppProvider,event:{eventId:id,providerMessageId:id,fromPhoneNumber:'+2348000000910',messageType:'interactive',body,rawPayload:{},channelAddress:{businessAccountId:'waba',phoneNumberId:'homes'}}});
+ const pending=await db.queryOne<{id:string;owner:string}>("SELECT i.id,l.owner_participant_id AS owner FROM homes_interests i JOIN homes_matches m ON m.id=i.match_id JOIN homes_listings l ON l.id=m.listing_id WHERE i.status='expressed'");
+ const share=await lister(`homes:lister-consent:${x.match.id}:${pending!.id}`,'lister-review');assert.equal(share.outcome,'homes_lister_consent_review_ready');
+ const listerSupport=await requestHomesOperation(db,{tenantId:x.scope.tenantId,participantId:pending!.owner},{kind:'support',question:'Help',sourceEventId:'lister-help'});await updateHomesOperation(db,x.scope.tenantId,x.staff,{id:listerSupport.id,version:1,action:'claim',sourceEventId:'lister-claim'});
+ assert.equal((await lister(buttonId(share),'lister-share')).outcome,'homes_staff_owned');assert.equal((await db.query('SELECT id FROM homes_introductions')).length,0);
  }finally{await db.close();}
 });
 test('Native photo endpoint requires scoped permission and strips metadata, rejecting hostile late metadata',async context=>{

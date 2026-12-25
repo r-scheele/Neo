@@ -20,14 +20,18 @@ The existing confirmation services stay the only authority for a write.
 - `homes-offers.ts` renders and stores every offer in the existing `homes_search_events` journal. A review
   offer hangs off its search, a list off the first row's search, a consent off the matched search with
   `participant_id` set to whoever was asked (for a lister that is not the search owner). No migration.
-- The stored offer keeps controls and labels only. Message text and row descriptions are dropped so private
-  criteria are not copied into rows that outlive "Delete search". The confirmation token is stored as the
-  confirm choice's reply value.
+- The stored offer keeps controls only: no message text, row descriptions, area names (option rows keep
+  their number) or confirmation token. A confirm choice stores the confirmation id and the token is rebuilt
+  from that record. Participant erasure redacts offer rows like other search events.
 - `homes-offer-replies.ts` runs first in `processHomesConversation`. A tap is looked up by participant and
   offer id; a typed reply is checked against the participant's latest offer only. It re-enters the owning
   handler with the value that handler already understands (confirmation token, `homes:search:keep`,
   `homes:connection:not-now`, `homes:detail:<id>`, `homes:visitstatus:<id>`).
-- Any other turn retires the offer for typed replies. Taps keep working until they expire.
+- Every turn spends the offer for typed replies, answered or not, and so does any Homes notification to
+  that participant. The one exception is a number typed at a confirmation. Taps keep working until they
+  expire, subject to the confirmation service.
+- While staff own the participant's request, every control tap and typed confirmation gets the staff-owned
+  reply and writes nothing.
 
 ## 3. Behaviour
 
@@ -39,12 +43,13 @@ The existing confirmation services stay the only authority for a write.
   `*_confirmation_rejected`); nothing is written either way.
 - Demand off rejects a review confirm; matching off rejects a consent confirm. Declines stay available.
 - List taps do not expire (read-only, re-checked against current records as before). New: a typed number
-  or title opens a row while the list is the last thing shown.
+  opens a row while the list is the last thing shown (visit titles also work).
 - A review or consent question longer than the button limit is sent whole as numbered text.
 
 Copy and behaviour changes:
 
-- The review button `Confirm` is now the action (`Activate search`, `Pause search`, ...).
+- The review button `Confirm` is now `Activate search`, `Confirm pause`, `Confirm resume`,
+  `Confirm delete` or `Confirm complete`, so repeating a typed command opens a fresh review.
 - A long review or lister consent no longer produces an over-limit button message.
 - Button and row ids are opaque control ids. A control id sent as typed text no longer acts.
 - A confirm button expires 15 minutes after that message was sent.

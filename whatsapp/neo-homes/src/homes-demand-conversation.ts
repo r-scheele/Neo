@@ -278,9 +278,12 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
   }
 }
 
-/** The specific confirm label for a search action; the engine rejects generic labels on restricted choices. */
+/**
+ * The specific confirm label for a search action. It must differ from the typed command ("delete
+ * search"), so repeating a command opens a fresh review; the engine also rejects a bare "Confirm".
+ */
 function searchActionLabel(action: HomesSearchAction): string {
-  return ({ activate_search: "Activate search", pause_search: "Pause search", resume_search: "Resume search", delete_search: "Delete search", complete_search: "Complete search" } as const)[action];
+  return ({ activate_search: "Activate search", pause_search: "Confirm pause", resume_search: "Confirm resume", delete_search: "Confirm delete", complete_search: "Confirm complete" } as const)[action];
 }
 
 function clarificationPrompt(extracted: HomesDemandCriteriaExtraction): string | undefined {
