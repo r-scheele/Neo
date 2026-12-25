@@ -4,7 +4,7 @@ import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
-import { NEO_REGISTRATION_DOMAIN, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
 
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
@@ -535,6 +535,7 @@ async function receiveIgnoredWhatsAppDelivery(
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
+    completed: ignoredDeliveryCompletion(route),
     provider: input.provider.name,
     eventType: "whatsapp_status",
     providerEventId: `status:${sha256(input.rawBody)}`,
@@ -544,6 +545,23 @@ async function receiveIgnoredWhatsAppDelivery(
     traceId: input.traceId,
     now: input.now,
   });
+}
+
+/**
+ * What the domain's whatsapp_status handler records for a receipt that matched nothing. An unknown domain
+ * or event contract stays pending, so the worker still dead-letters it.
+ */
+function ignoredDeliveryCompletion(route: ChannelRoute | undefined) {
+  const domain = route?.domain ?? "commerce";
+  const contract = route?.eventContractVersion ?? "neo-commerce-provider-events-v1";
+  if (domain === NEO_REGISTRATION_DOMAIN && contract === NEO_REGISTRATION_EVENTS) {
+    const outcome = "registration_status_ignored";
+    return { outcome, result: { outcome, accepted: 0 } };
+  }
+  if ((domain === "commerce" && contract === "neo-commerce-provider-events-v1")
+    || (domain === "homes" && contract === "neo-homes-provider-events-v1")) {
+    return { outcome: "processed", result: { ignored: true } };
+  }
 }
 
 async function receiveVerifiedWhatsAppMessage(
