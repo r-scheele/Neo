@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import { driveBuyerCheckout, runStagingWhatsAppQualification } from "../scripts/staging-whatsapp-e2e";
 import { createAppServer } from "../src/entry/dev-server";
-import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import { recordProviderCertification, requiredCertificationChecks, type ProviderCertificationTarget } from "../src/shared/provider-certification";
 import { databaseTargetSha256, parseReleaseQualificationEvidence, sha256ReleaseQualificationValue } from "../src/shared/release-qualification";
@@ -36,8 +36,8 @@ test("the manual qualification runner signs one queued Meta reply after the depl
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    const dbUrl = new URL(process.env.NEO_TEST_POSTGRES_URL!);
     const identity = await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema");
+    const dbUrl = new URL(testPostgresDatabaseUrl(identity!.schema));
     dbUrl.searchParams.set("options", `-c search_path=${identity!.schema}`);
     const expectedDatabase = await databaseTargetSha256(db, dbUrl.href);
     const flowKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();

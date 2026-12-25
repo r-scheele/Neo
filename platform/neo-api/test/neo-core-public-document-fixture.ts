@@ -18,7 +18,7 @@ export const syntheticReplacement = Buffer.from("%PDF-1.7\nSynthetic replacement
 export const secret = "synthetic-public-registration-session-key";
 
 export async function startSyntheticDocumentServer(schema: string, privateUploads: string, scannerPath?: string) {
-  const databaseUrl = new URL(documentDatabase);
+  const databaseUrl = new URL(testPostgresDatabaseUrl(schema));
   // The caller owns this disposable schema across multiple normal server starts.
   databaseUrl.searchParams.set("options", `-c search_path=${schema}`);
   const child = spawn(process.execPath, ["--import", "tsx", "src/entry/dev-server.ts"], {

@@ -1277,8 +1277,9 @@ test("repair2: operators can find and close an unknown notification from the que
   f.setSend(async () => { throw new AmbiguousProviderError("Fixture lost provider response"); });
   const pass = await f.tick();
   const operator = await operationsAdmin(f);
-  const url = new URL(testPostgresDatabaseUrl());
-  url.searchParams.set("options", `-c search_path=${(await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name}`);
+  const schema = (await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const url = new URL(testPostgresDatabaseUrl(schema));
+  url.searchParams.set("options", `-c search_path=${schema}`);
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/queue-ops.ts", ...args], {
     env: { ...process.env, APP_ENV: "test", DATABASE_URL: url.toString() },
   })).stdout);
