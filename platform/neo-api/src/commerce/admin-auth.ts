@@ -149,6 +149,16 @@ export async function adminSessionContext(db: AppDatabase, cookieHeader: string 
   return role ? { role, session, user } : undefined;
 }
 
+/** The current super admin, with the session and user rows locked so a revocation cannot race the action. */
+export async function lockSuperAdminActor(db: AppDatabase, operator: { cookie?: string; secret?: string }) {
+  const context = await adminSessionContext(db, operator.cookie, operator.secret);
+  if (!context || !await db.queryOne("SELECT id FROM users WHERE id=$1 AND identity_state <> 'erased' FOR SHARE", [context.user.id])) return undefined;
+  await db.queryOne("SELECT id FROM admin_sessions WHERE id=$1 FOR SHARE", [context.session.id]);
+  const actor = await adminSessionContext(db, operator.cookie, operator.secret);
+  if (actor?.role !== "super_admin" || actor.session.role !== "super_admin") return undefined;
+  return { actorType: "admin" as const, actorId: actor.user.id };
+}
+
 export function adminSessionCookie(session: AdminSessionRecord, secret: string, options: { secure?: boolean } = {}): string {
   const maxAge = Math.max(0, Math.floor((Date.parse(session.expiresAt) - Date.now()) / 1000));
   const secure = options.secure ? "; Secure" : "";
