@@ -556,3 +556,57 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   await lab.reset();
   for (const message of delivered) assert.equal((await fetch(`${lab.url}${message.mediaPreviewUrl}`)).status, 404, "reset purges retained private bytes");
 });
+
+test("WhatsApp Lab replays the engine-rendered Homes move-in offer: buttons, typed equivalent, stale tap, and free text", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_offer"), appPort: 4322, port: 4323 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+
+  // Reach the move-in date step: buttons rendered by the shared presentation engine.
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  const moveIn = await lastOutbound(renter);
+  assert.equal(moveIn.interactive?.type, "button", JSON.stringify(moveIn));
+  assert.deepEqual(moveIn.interactive.buttons!.map((button) => button.title), ["Immediately", "This month", "Just looking"]);
+
+  // A tapped choice resolves and advances with no model work.
+  const thisMonth = moveIn.interactive.buttons!.find((button) => button.title === "This month")!;
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+
+  // A stale tap on the same (now superseded) control id recovers accurately and performs nothing.
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // A typed equivalent (bare number "2") resolves on a fresh seeker draft.
+  const renterB = "+2348090000113";
+  await text(renterB, "I need a studio flat around Wuse, nothing pass ₦2m");
+  await text(renterB, "Monthly rent");
+  const moveInB = await lastOutbound(renterB);
+  assert.equal(moveInB.interactive?.type, "button", JSON.stringify(moveInB));
+  await text(renterB, "2");
+  assert.match((await lastOutbound(renterB)).body ?? "", /match|available|notify/i);
+
+  // Free text falls through to today's behaviour unchanged (no offer-rejection reply).
+  await text(renterB, "forget that");
+  const afterFreeText = await lastOutbound(renterB);
+  assert.doesNotMatch(afterFreeText.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // Transcript captured for the report (synthetic data only).
+  const transcript = await snapshot();
+  console.log("HOMES_OFFER_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
+});
