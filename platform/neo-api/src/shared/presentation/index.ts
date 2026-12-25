@@ -5,3 +5,6 @@ export * from "./selector";
 export * from "./renderer";
 export * from "./resolver";
 export * from "./capability-presentation";
+export * from "./journey";
+export * from "./flow-selection";
+export * from "./web-handoff";

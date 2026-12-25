@@ -6,7 +6,7 @@ import { assertValidInteraction, PresentationValidationError } from "./interacti
 import type { Interaction, InteractionChoice, InteractionScope, InteractionTrustedLink } from "./interaction";
 import { LIST_PAGE_CONTENT_ROWS, SEE_MORE_LABEL, WHATSAPP_PRESENTATION_LIMITS as L } from "./limits";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, selectPresentation } from "./selector";
-import type { PresentationRouteCapabilities, SelectionDecision, SelectionReason } from "./selector";
+import type { FlowEligibility, PresentationRouteCapabilities, SelectionDecision, SelectionReason } from "./selector";
 
 export type PresentationOrigin = "conversational" | "notification";
 
@@ -21,6 +21,8 @@ export type RenderPresentationOptions = Readonly<{
   origin?: PresentationOrigin;
   /** Caller-minted Flow token; required to render a `flow` component. */
   flowToken?: string;
+  /** Declared published Flow support; when supplied, an unsupported Flow falls back to text. */
+  flowEligibility?: FlowEligibility;
   /** "How to continue" copy for the flow delivery-failure fallback; required for `flow`. */
   flowFailureText?: string;
   listButtonText?: string;
@@ -196,7 +198,7 @@ function buildOffer(
   decision: SelectionDecision,
   origin: PresentationOrigin,
 ): PresentationOffer {
-  const resolvableChoices = (decision.reason === "numbered_text_fallback" || decision.reason === "body_too_long")
+  const resolvableChoices = (decision.reason === "numbered_text_fallback" || decision.reason === "flow_text_fallback" || decision.reason === "body_too_long")
     ? interaction.choices.map((_, index) => index)
     : controls.filter((control) => control.kind === "choice").map((control) => control.choiceIndex);
   const seeMoreLabel = decision.paginated ? truncate(options.seeMoreLabel ?? SEE_MORE_LABEL, L.listRowTitle) : undefined;
@@ -230,6 +232,7 @@ export function renderPresentation(
     deliveryEligibility: options.deliveryEligibility,
     offset: options.offset,
     flowToken: options.flowToken,
+    flowEligibility: options.flowEligibility,
   });
 
   if (decision.component === "blocked") return { status: "blocked", reasonCode: decision.blockedReasonCode!, decision };
