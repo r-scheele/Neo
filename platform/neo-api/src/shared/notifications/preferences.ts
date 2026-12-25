@@ -61,7 +61,7 @@ export async function setNotificationPreferences(db: AppDatabase, participantId:
   await withNotificationChoice(db, participantId, (tx) => writePreferences(tx, participantId, patch));
 }
 
-async function writePreferences(db: AppDatabase, participantId: string, patch: PreferencePatch) {
+async function writePreferences(db: AppDatabase, participantId: string, patch: PreferencePatch, at = new Date().toISOString()) {
   const before = await getNotificationPreferences(db, participantId);
   const prefs = { ...before, ...patch };
   await db.execute(
@@ -91,6 +91,7 @@ async function writePreferences(db: AppDatabase, participantId: string, patch: P
     );
   }
   if (patch.optedOut === true) {
+    await db.execute("UPDATE neo_notification_preferences SET opted_out_at = GREATEST(opted_out_at, $2) WHERE participant_id = $1", [participantId, at]);
     await db.execute("UPDATE neo_notification_permissions SET granted = FALSE WHERE participant_id = $1 AND scope = 'purpose'", [participantId]);
     await suppressOutstanding(db, participantId, "opted_out");
     await cancelLegacyRetentionNotifications(db, participantId);
@@ -161,7 +162,9 @@ export function getNotificationPermission(db: AppDatabase, participantId: string
 }
 
 type StopCommand = { kind: "stop_all" | "stop_marketing" } | { kind: "stop_purpose"; purpose: NotificationPurpose };
-type Command = StopCommand
+/** Choices taken from the inbound message itself, without waiting for a conversation reply. */
+type IngressCommand = StopCommand | { kind: "opt_in" };
+type Command = IngressCommand
   | { kind: "pause_until_monday" | "resume" | "list" | "help" }
   | { kind: "digest_time"; minute: number };
 
@@ -179,6 +182,10 @@ export function parseNotificationCommand(body: unknown): Command | undefined {
     "unsubscribe", "opt out", "opt-out"].includes(text)) {
     return { kind: "stop_all" };
   }
+  // A bare "start" opens ordinary conversations, so opting back in names what it turns on.
+  if (["start notifications", "start alerts", "turn on notifications", "subscribe", "opt in", "opt-in"].includes(text)) {
+    return { kind: "opt_in" };
+  }
   if (text === "stop promotions") return { kind: "stop_marketing" };
   if (text === "stop price alerts" || text === "stop price drop alerts") return { kind: "stop_purpose", purpose: "price_drop_alerts" };
   if (text === "stop apartment alerts") return { kind: "stop_purpose", purpose: "apartment_match_alerts" };
@@ -195,14 +202,15 @@ export function parseNotificationCommand(body: unknown): Command | undefined {
 
 export function notificationCommandReply(command: Command, enabled: readonly NotificationPurpose[] = []): string {
   switch (command.kind) {
-    case "stop_all": return "Proactive notifications are off.";
+    case "stop_all": return "Proactive notifications are off. To allow them again, reply START NOTIFICATIONS.";
+    case "opt_in": return "Notifications are allowed again. Nothing is turned on until you choose the updates you want.";
     case "stop_marketing": return "Price drop, apartment and scholarship alerts are off.";
     case "stop_purpose": return STOPPED_REPLIES[command.purpose];
     case "pause_until_monday": return "Notifications are paused until Monday.";
     case "digest_time": return "Your summary time is saved.";
     case "resume": return "Your temporary notification pause is cleared. Your opt-in choices are still in effect.";
     case "list": return enabled.length ? `Enabled: ${enabled.map((purpose) => purpose.replaceAll("_", " ")).join(", ")}.` : "You have no proactive notifications enabled.";
-    case "help": return "To turn off proactive notifications, reply STOP. To see your choices, ask what notifications you have enabled.";
+    case "help": return "To turn off proactive notifications, reply STOP. To allow them again, reply START NOTIFICATIONS. To see your choices, ask what notifications you have enabled.";
   }
 }
 
@@ -215,7 +223,7 @@ export type VerifiedNotificationIngress = {
   routeId: string;
   routeBinding: string;
   occurredAt?: string;
-  command?: StopCommand;
+  command?: IngressCommand;
 };
 
 function metaQuickReplyTitle(event: WhatsAppInboundWebhookEvent): unknown {
@@ -243,8 +251,8 @@ export function verifiedNotificationIngress(route: ChannelRoute, event: WhatsApp
     ? [event.body, "buttonText" in event ? event.buttonText : undefined,
       "title" in event ? event.title : undefined, metaQuickReplyTitle(event)]
     : event.messageType === "text" ? [event.body] : [];
-  const command = controls.map(parseNotificationCommand).find((intent): intent is StopCommand =>
-    intent?.kind === "stop_all" || intent?.kind === "stop_marketing" || intent?.kind === "stop_purpose");
+  const command = controls.map(parseNotificationCommand).find((intent): intent is IngressCommand =>
+    intent?.kind === "stop_all" || intent?.kind === "stop_marketing" || intent?.kind === "stop_purpose" || intent?.kind === "opt_in");
   return { phone, routeId: route.routeId, routeBinding: notificationRouteBinding(route), occurredAt: instant(event.occurredAt), command };
 }
 
@@ -283,7 +291,7 @@ export async function applyNotificationIngressForEvent(db: AppDatabase, inboxEve
 export async function syncNotificationInbox(tx: AppDatabase, participantId: string, phone: string) {
   const pending = await tx.query<{
     id: string; routeId: string; routeBinding: string; windowAt: Date | null;
-    command: StopCommand["kind"] | null; purpose: NotificationPurpose | null;
+    command: IngressCommand["kind"] | null; purpose: NotificationPurpose | null;
   }>(
     `SELECT inbox_event_id AS id, route_id AS "routeId", route_binding AS "routeBinding", window_at AS "windowAt", command, purpose
      FROM neo_notification_ingress WHERE phone = $1 ORDER BY receipt_order LIMIT 101`, [phone],
@@ -298,7 +306,14 @@ export async function syncNotificationInbox(tx: AppDatabase, participantId: stri
         [participantId, routeId, routeBinding, windowAt.toISOString()],
       );
     }
-    if (command === "stop_all") await writePreferences(tx, participantId, { optedOut: true });
+    if (command === "stop_all") await writePreferences(tx, participantId, { optedOut: true }, windowAt?.toISOString());
+    // An undated or older opt-in never overrides a stop. Purpose grants stay withdrawn.
+    if (command === "opt_in" && windowAt) {
+      await tx.execute(
+        `UPDATE neo_notification_preferences SET opted_out = FALSE
+          WHERE participant_id = $1 AND (opted_out_at IS NULL OR opted_out_at < $2)`, [participantId, windowAt.toISOString()],
+      );
+    }
     if (command === "stop_marketing") await stopMarketing(tx, participantId);
     if (command === "stop_purpose" && purpose) await writeConsent(tx, participantId, purpose, false);
   }
@@ -354,6 +369,7 @@ export async function applyNotificationCommand(
   return await withNotificationChoice(db, participantId, async (tx) => {
     const prefs = await getNotificationPreferences(tx, participantId);
     if (command.kind === "stop_all") await writePreferences(tx, participantId, { optedOut: true });
+    if (command.kind === "opt_in") await writePreferences(tx, participantId, { optedOut: false });
     if (command.kind === "stop_marketing") await stopMarketing(tx, participantId);
     if (command.kind === "stop_purpose") await writeConsent(tx, participantId, command.purpose, false);
     if (command.kind === "pause_until_monday") {

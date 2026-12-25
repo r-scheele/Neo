@@ -141,7 +141,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_notification_preferences", category: "workspace_metadata",
-    privacySensitiveFields: fields("participant_id last_receipt_order opted_out marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
+    privacySensitiveFields: fields("participant_id last_receipt_order opted_out opted_out_at marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
     nonSensitiveFields: fields(""),
     retention: { kind: "while_active", note: "Keep while the participant uses Neo." },
     deletion: { method: "participant_erase", note: "Delete the participant’s preferences." },

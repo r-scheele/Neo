@@ -1514,3 +1514,31 @@ test("repair4: only an immediate action-required task message can be marked as a
     { taskId: task.id, aboutPause: true } as const,
   ]) await assert.rejects(f.publish(patch), /Invalid notification intent/);
 }));
+
+test("opt-in: a later signed message lifts a STOP without restoring any purpose grant", () => withDb(async (f) => {
+  await f.allow();
+  await f.inbound(start, { body: "STOP" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "start" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  await f.inbound(shift(start, minute), { body: "Start notifications." });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+  const ungranted = await f.publish();
+  await f.tick();
+  await state(f, ungranted.id, "suppressed", "consent_required");
+  await f.allow();
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+}));
+
+test("opt-in: an opt-in dated before the latest STOP does not override it", () => withDb(async (f) => {
+  await f.inbound(shift(start, -day), { body: "hello" });
+  await f.inbound(start, { body: "STOP" });
+  await f.inbound(shift(start, -minute), { body: "START NOTIFICATIONS" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "subscribe" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+}));
