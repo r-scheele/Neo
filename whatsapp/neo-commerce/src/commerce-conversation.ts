@@ -60,6 +60,7 @@ import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, nor
 import { CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v4" as const;
 
@@ -507,6 +508,14 @@ export async function ingestWhatsAppWebhook(
   });
   const routeConversationIdentity = input.inboxEvent?.conversationKey ? `whatsapp:${input.inboxEvent.conversationKey}` : undefined;
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber, routeConversationIdentity);
+  // Resolve an engine-rendered category-browse offer before any planner/model work, so a matched tap or
+  // typed reply (number, ordinal, exact label) performs no model call. Any later turn retires the offer.
+  const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
+  const categoryResolution = resolveCommerceCategoryBrowseOffer(existingSession, event, now);
+  if (categoryResolution.kind === "stale_tap") {
+    return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity });
+  }
+  if (categoryResolution.kind === "matched") event = { ...event, body: categoryResolution.reply };
   const existingSender = event.forwarded ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
   const existingSenderMerchant = existingSender ? await merchantForOwner(db, existingSender.id) : undefined;
   const sellerForwardedMessage = Boolean(event.forwarded && existingSenderMerchant);
@@ -1873,14 +1882,16 @@ export async function ingestWhatsAppWebhook(
       currentIntent = preserved ? (chatIntentValue(session.currentIntent) ?? "buyer_discovery") : "buyer_discovery";
       roleContext = preserved ? session.roleContext : "buyer";
       state = preserved ? session.state : "buyer_discovery_search";
-      nextMetadata = preserved
-        ? metadata
-        : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } };
+      const renderedCategoryBrowse = renderCategoryBrowseOffer(session, event.eventId, now);
+      nextMetadata = {
+        ...(preserved ? metadata : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } }),
+        ...(renderedCategoryBrowse ? { presentation: { ...metadata.presentation, categoryBrowseOffer: renderedCategoryBrowse.offer } } : {}),
+      };
       outboundMessage = await insertOutboundWhatsAppMessage(
         transaction,
         session,
         provider,
-        categoryBrowseMessage(),
+        renderedCategoryBrowse?.content ?? categoryBrowseMessage(),
         now,
       );
     } else if (isPrivacyRequest) {
@@ -2916,6 +2927,12 @@ export async function ingestWhatsAppWebhook(
        WHERE provider = $2 AND provider_event_id = $3 AND resolved_at IS NULL`,
       [now, provider.name, event.eventId],
     );
+
+    // The offer that was open when this turn arrived is cleared, so a later "2" or "the first one" cannot
+    // pick a stale category. A list rendered during this turn has a new offer id and is kept.
+    if (openCategoryOfferId && nextMetadata.presentation?.categoryBrowseOffer?.offerId === openCategoryOfferId) {
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, categoryBrowseOffer: undefined } };
+    }
 
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
@@ -12036,6 +12053,125 @@ function categoryBrowseMessage(body = "What would you like to buy? Choose a cate
       })),
     },
   ]);
+}
+
+const CATEGORY_BROWSE_OFFER_PURPOSE = "commerce:discovery:browse-categories";
+const CATEGORY_BROWSE_VERSION = "1";
+/** Marks a control id as ours, so a tap on a retired list is recognised after its offer is gone. */
+const CATEGORY_BROWSE_OFFER_ID_PREFIX = "cbrowse-";
+const CATEGORY_BROWSE_OFFER_TTL_MS = 15 * 60_000;
+
+/** The six category choices; `reply` is the value the existing parser (`selectedBuyerCategory`) recognises. */
+const CATEGORY_BROWSE_CHOICES = [
+  { key: "fashion", label: "Fashion", reply: "Fashion", description: "Browse fashion products" },
+  { key: "beauty", label: "Beauty", reply: "Beauty", description: "Browse beauty products" },
+  { key: "food", label: "Food", reply: "Food", description: "Browse food products" },
+  { key: "gadgets", label: "Gadgets", reply: "Gadgets", description: "Browse gadgets products" },
+  { key: "home", label: "Home", reply: "Home", description: "Browse home products" },
+  { key: "deals", label: "Deals", reply: "Deals", description: "See active group deals" },
+] as const;
+
+function categoryBrowseInteraction(scope: InteractionScope, expiresAt: string): Interaction {
+  const choices: InteractionChoice[] = CATEGORY_BROWSE_CHOICES.map((choice) => ({
+    key: choice.key,
+    label: choice.label,
+    description: choice.description,
+    action: { id: CATEGORY_BROWSE_OFFER_PURPOSE, args: { reply: choice.reply } },
+    effect: "read",
+  }));
+  return {
+    version: CATEGORY_BROWSE_VERSION,
+    purpose: CATEGORY_BROWSE_OFFER_PURPOSE,
+    body: "What would you like to buy? Choose a category or type a product.",
+    choices,
+    scope,
+    expiresAt,
+  };
+}
+
+/** Renders the category browse list through the engine and returns the payload plus the offer to store. */
+function renderCategoryBrowseOffer(session: ChatSessionRecord, sourceEventId: string, now: string): { content: WhatsAppOutboundMessageContent; offer: PresentationOffer } | undefined {
+  const scope: InteractionScope = { participant: session.id, workspace: "neo", goal: CATEGORY_BROWSE_OFFER_PURPOSE };
+  const expiresAt = new Date(Date.parse(now) + CATEGORY_BROWSE_OFFER_TTL_MS).toISOString();
+  const offerId = `${CATEGORY_BROWSE_OFFER_ID_PREFIX}${createHash("sha256").update(`${session.id}:${sourceEventId}`).digest("hex").slice(0, 32)}`;
+  const rendered = renderPresentation(categoryBrowseInteraction(scope, expiresAt), DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, {
+    deliveryEligibility: { mode: "in_session" },
+    offerId,
+    now,
+    listButtonText: "Browse categories",
+  });
+  if (rendered.status !== "rendered") return undefined;
+  const content: WhatsAppOutboundMessageContent = rendered.payload.messageType === "interactive" && rendered.payload.body === undefined && rendered.payload.interactive?.body
+    ? { ...rendered.payload, body: rendered.payload.interactive.body }
+    : rendered.payload;
+  return { content, offer: rendered.offer };
+}
+
+type CommerceCategoryBrowseResolution =
+  | { kind: "matched"; reply: string }
+  | { kind: "stale_tap" }
+  | { kind: "none" };
+
+/**
+ * Resolves a reply against the stored category-browse offer. A matched choice is handed back as the value
+ * the existing parser recognises (its `args.reply`). A tap on any other category list (retired, expired,
+ * superseded or another participant's) is stale. Everything else is an ordinary message.
+ */
+function resolveCommerceCategoryBrowseOffer(
+  session: ChatSessionRecord | undefined,
+  event: WhatsAppInboundWebhookEvent,
+  now: string,
+): CommerceCategoryBrowseResolution {
+  const body = event.body?.trim() ?? "";
+  const tappedId = event.messageType === "interactive" && offerIdFromControlId(body)?.startsWith(CATEGORY_BROWSE_OFFER_ID_PREFIX) ? body : undefined;
+  const offer = session ? readChatMetadata(session).presentation?.categoryBrowseOffer : undefined;
+  const resolution = session && offer && (event.messageType === "text" || event.messageType === "interactive")
+    ? resolveOfferReply(offer, tappedId ? { tappedId } : { text: body }, {
+        participant: session.id,
+        workspace: "neo",
+        goal: CATEGORY_BROWSE_OFFER_PURPOSE,
+        subjectVersion: CATEGORY_BROWSE_VERSION,
+        currentOfferId: offer.offerId,
+        now,
+      })
+    : undefined;
+
+  if (resolution?.status === "resolved") {
+    const reply = resolution.choice.action.args.reply;
+    return { kind: "matched", reply: typeof reply === "string" ? reply : resolution.choice.label };
+  }
+  return tappedId ? { kind: "stale_tap" } : { kind: "none" };
+}
+
+/** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
+async function answerStaleCategoryBrowseTap(
+  db: AppDatabase,
+  input: { event: WhatsAppInboundWebhookEvent; provider: WhatsAppProvider; now: string; routeConversationIdentity?: string },
+): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
+  const { event, provider, now } = input;
+  return db.transaction(async (transaction) => {
+    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const messageId = createSortableId(new Date(now));
+    await transaction.execute(
+      `INSERT INTO message_events (
+        id, chat_session_id, provider, direction, provider_message_id, message_type, body, raw_payload, created_at
+      ) VALUES ($1, $2, $3, 'inbound', $4, $5, $6, $7, $8)`,
+      [messageId, session.id, provider.name, required(event.providerMessageId, "Provider message id"), event.messageType, nullable(event.body), JSON.stringify(event.rawPayload), now],
+    );
+    await transaction.execute(
+      `INSERT INTO whatsapp_webhook_events (id, message_event_id, provider, provider_event_id, payload_json, processed_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [randomUUID(), messageId, provider.name, required(event.eventId, "Provider event id"), JSON.stringify(event.rawPayload), now],
+    );
+    const outboundMessage = await insertOutboundWhatsAppMessage(
+      transaction,
+      session,
+      provider,
+      textInputPrompt("That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list."),
+      now,
+    );
+    return { session, message: await getMessageEvent(transaction, messageId), duplicate: false, outboundMessage };
+  });
 }
 
 function buyerDiscoveryClarificationMessage(body: string, offersCategoryChoices: boolean): WhatsAppOutboundMessageContent {

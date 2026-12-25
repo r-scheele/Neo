@@ -4673,7 +4673,7 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     assert.deepEqual(airFryerInteractive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
 
     const browse = await ingest("reported-browse-categories", "Browse categories then");
-    const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string }> }> } } | undefined;
+    const browsePayload = browse.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ title?: string }> }> } } | undefined;
     const browseDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
       "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1",
       [browse.message.id],
@@ -4681,7 +4681,7 @@ test("the reported four-turn browse recovery clears stale product budgets and ne
     const browseState = (browse.session.metadata as { commerceState?: { buyer?: Record<string, unknown> } }).commerceState?.buyer ?? {};
     assert.equal(browse.session.state, "buyer_discovery_search");
     assert.equal(browsePayload?.interactive?.type, "list");
-    assert.deepEqual(browsePayload?.interactive?.sections?.[0]?.rows?.map((row) => row.id), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
+    assert.deepEqual(browsePayload?.interactive?.sections?.[0]?.rows?.map((row) => row.title), ["Fashion", "Beauty", "Food", "Gadgets", "Home", "Deals"]);
     assert.deepEqual(JSON.parse(browseDecision?.required_tools_json ?? "[]"), []);
     assert.deepEqual((JSON.parse(browseDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
     assert.equal(browseState.productQuery, undefined);
