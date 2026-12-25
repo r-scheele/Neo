@@ -315,8 +315,8 @@ test("Homes reviews costs through the app API, publishes through chat, and requi
   await expect(seeker.getByRole("button", { name: "I'm interested", exact: true })).toHaveCount(0);
   await seeker.getByRole("button", { name: "Enable match alerts", exact: true }).click();
   await expect(seeker).toContainText(/Confirm this action/i, { timeout: 8_000 });
-  await expect(seeker.getByRole("button", { name: "Confirm" })).toBeVisible();
-  await seeker.getByRole("button", { name: "Confirm" }).click();
+  await expect(seeker.getByRole("button", { name: "Activate search", exact: true })).toBeVisible();
+  await seeker.getByRole("button", { name: "Activate search", exact: true }).click();
   await expect(seeker).toContainText(/One apartment matches your search/i, { timeout: 8_000 });
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();
