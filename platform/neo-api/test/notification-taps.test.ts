@@ -110,7 +110,7 @@ async function fixture(db: AppDatabase, setup: Setup) {
     await transitionNeoTask(db, actor, { taskId, expectedVersion: task.version, requestId: randomUUID(), action: { operation } }, now);
   }
   /** Publishes and dispatches one template notification, then returns the payload builder for its buttons. */
-  async function notify(taskId: string, patch: Partial<NotificationIntent> = {}) {
+  async function notify(taskId: string, patch: Partial<NotificationIntent> = {}, beforeDispatch?: () => Promise<void>) {
     const paused = (await getNeoTask(db, actor, taskId)).state === "paused";
     attemptId = "";
     await publishNotificationIntent(db, {
@@ -121,6 +121,7 @@ async function fixture(db: AppDatabase, setup: Setup) {
       delivery: { mode: "immediate" }, expiresAt: shift(start, 45 * 24 * 60 * minute), deduplicationKey: randomUUID(),
       correlationId: randomUUID(), sensitivity: "public", language: "en", cost: { estimatedMinor: 0, currency: "NGN" }, ...patch,
     } as NotificationIntent, now);
+    await beforeDispatch?.();
     await runDurableWorkerOnce(db, {
       inbox: () => ({}), notificationsEnabled: true,
       outbox: (command) => dispatchNotification(db, command, runtime),
@@ -221,6 +222,22 @@ test("a resume button never overrides a pause made after the message was sent", 
     assert.equal(result?.status === "recovered" && result.reason, "changed");
     assert.deepEqual(await f.taskState(taskId), before);
   }
+}));
+
+test("a scheduled send cannot lift a pause made after the notification was published", () => withDb(async (f) => {
+  const taskId = await f.createTask();
+  const at = shift(start, 3 * minute);
+  const button = await f.notify(taskId, { delivery: { mode: "scheduled", at } }, async () => {
+    f.setNow(shift(start, minute));
+    await f.move(taskId, "resume");
+    f.setNow(shift(start, 2 * minute));
+    await f.move(taskId, "pause");
+    f.setNow(shift(start, 4 * minute));
+  });
+  const before = await f.taskState(taskId);
+  const result = await f.resolve(button(RESUME));
+  assert.equal(result?.status === "recovered" && result.reason, "changed");
+  assert.deepEqual(await f.taskState(taskId), before);
 }));
 
 test("a button labelled as a stop command never resumes and confirms that opt-out", () => withDb(async (f) => {

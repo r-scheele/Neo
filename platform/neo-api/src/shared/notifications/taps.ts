@@ -126,10 +126,10 @@ export async function resolveNotificationTap(
   if (stopOnly) return;
 
   const intents = await db.query<{
-    taskId: string | null; purpose: NotificationPurpose; expiresAt: Date; aboutPause: boolean | null; superseded: boolean;
+    taskId: string | null; purpose: NotificationPurpose; expiresAt: Date; aboutPause: boolean | null; superseded: boolean; publishedAt: Date;
   }>(
     `SELECT item.task_id AS "taskId", item.purpose, item.expires_at AS "expiresAt",
-       (item.intent->>'aboutPause')::boolean AS "aboutPause",
+       (item.intent->>'aboutPause')::boolean AS "aboutPause", item.created_at AS "publishedAt",
        EXISTS (SELECT 1 FROM neo_notification_intents newer
          WHERE newer.participant_id = item.participant_id AND newer.purpose = item.purpose AND newer.route_id = item.route_id
            AND newer.task_id IS NOT DISTINCT FROM item.task_id AND newer.workspace_id IS NOT DISTINCT FROM item.workspace_id
@@ -144,7 +144,7 @@ export async function resolveNotificationTap(
   const live = current.filter((intent) => intent.expiresAt.getTime() > Date.parse(now));
   if (!live.length) return recover("expired");
 
-  const [{ purpose, taskId, aboutPause }] = live;
+  const [{ purpose, taskId, aboutPause, publishedAt }] = live;
   const custom = await notificationTapHandlers[purpose]?.(db, { participantId: delivery.participantId, purpose, choiceKey, payload });
   if (custom) return { status: "handled", reply: custom };
 
@@ -154,13 +154,13 @@ export async function resolveNotificationTap(
   const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber);
   if (!context) return recover("unmatched");
   return await resumeTask(db, { kind: "participant", context }, taskId, {
-    attemptId, sentAt: delivery.sentAt, aboutPause: aboutPause === true, mayResume: RESUME_KEYS.has(choiceKey),
+    attemptId, knownAt: new Date(Math.min(publishedAt.getTime(), delivery.sentAt.getTime())), aboutPause: aboutPause === true, mayResume: RESUME_KEYS.has(choiceKey),
   }, now);
 }
 
 async function resumeTask(
   db: AppDatabase, actor: NeoTaskActor, taskId: string,
-  sent: { attemptId: string; sentAt: Date; aboutPause: boolean; mayResume: boolean }, now: string,
+  sent: { attemptId: string; knownAt: Date; aboutPause: boolean; mayResume: boolean }, now: string,
 ): Promise<NotificationTapResolution> {
   try {
     const task = await getNeoTask(db, actor, taskId);
@@ -175,7 +175,7 @@ async function resumeTask(
     }
     // Only the pause this message was about may be lifted: a newer one was decided after reading it.
     const pause = (await getNeoTaskHistory(db, actor, taskId)).find((event) => event.operation === "pause");
-    if (!sent.aboutPause || !pause || Date.parse(pause.occurredAt) > sent.sentAt.getTime()) return recover("changed");
+    if (!sent.aboutPause || !pause || Date.parse(pause.occurredAt) > sent.knownAt.getTime()) return recover("changed");
     await transitionNeoTask(db, actor, {
       taskId, requestId: `notification-tap:${sent.attemptId}`, expectedVersion: task.version, expectedEpoch: task.epoch,
       action: { operation: "resume" },
