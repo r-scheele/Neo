@@ -347,6 +347,10 @@ async function cancelLegacyRetentionNotifications(db: AppDatabase, participantId
     `UPDATE buyer_notification_deliveries SET status = 'cancelled', updated_at = $2
      WHERE buyer_id = $1 AND status = 'scheduled'`, [participantId, now],
   );
+  await db.execute(
+    `UPDATE buyer_notification_consents SET status = 'withdrawn', withdrawn_at = $2, updated_at = $2
+     WHERE buyer_id = $1 AND status = 'granted'`, [participantId, now],
+  );
 }
 
 export async function withLegacyNotificationPolicy<T>(
@@ -369,7 +373,6 @@ export async function applyNotificationCommand(
   return await withNotificationChoice(db, participantId, async (tx) => {
     const prefs = await getNotificationPreferences(tx, participantId);
     if (command.kind === "stop_all") await writePreferences(tx, participantId, { optedOut: true });
-    if (command.kind === "opt_in") await writePreferences(tx, participantId, { optedOut: false });
     if (command.kind === "stop_marketing") await stopMarketing(tx, participantId);
     if (command.kind === "stop_purpose") await writeConsent(tx, participantId, command.purpose, false);
     if (command.kind === "pause_until_monday") {
@@ -391,6 +394,10 @@ export async function applyNotificationCommand(
       const quiet = from < to ? command.minute >= from && command.minute < to
         : from > to && (command.minute >= from || command.minute < to);
       if (quiet) return "Your summary time is saved. Summaries will wait until quiet hours end.";
+    }
+    // Only the dated inbound message lifts a STOP. Entering here has already applied it.
+    if (command.kind === "opt_in" && prefs.optedOut) {
+      return "Notifications are still off. To allow them again, reply START NOTIFICATIONS.";
     }
     const grants = command.kind === "list" && !prefs.optedOut
       ? await tx.query<{ purpose: NotificationPurpose }>(
