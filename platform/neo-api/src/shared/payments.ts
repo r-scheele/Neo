@@ -1319,6 +1319,19 @@ export async function paymentForOrder(db: AppDatabase, orderId: string): Promise
   return row ? mapPayment(row) : undefined;
 }
 
+/** The payment `paymentForOrder` returns, for every order of one merchant. Each is mapped when it is asked for, so one bad row affects only its own order. */
+export async function latestPaymentsForMerchant(db: AppDatabase, merchantId: string): Promise<Map<string, () => PaymentRecord>> {
+  const rows = await db.query<PaymentRow>(
+    `SELECT DISTINCT ON (payments.order_id) payments.*
+     FROM payments
+     INNER JOIN orders ON orders.id = payments.order_id
+     WHERE orders.merchant_id = $1
+     ORDER BY payments.order_id, payments.created_at DESC, payments.id DESC`,
+    [merchantId],
+  );
+  return new Map(rows.map((row) => [row.order_id, () => mapPayment(row)]));
+}
+
 const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   initiated: ["pending", "failed", "expired"],
   pending: ["confirmed", "failed", "expired"],

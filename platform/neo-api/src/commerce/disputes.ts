@@ -169,6 +169,19 @@ export async function latestReturnCaseForOrder(db: AppDatabase, orderId: string)
   return row ? mapReturnCase(row) : undefined;
 }
 
+/** The case `latestReturnCaseForOrder` returns, for every order of one merchant. Each is mapped when it is asked for, so one bad row affects only its own order. */
+export async function latestReturnCasesForMerchant(db: AppDatabase, merchantId: string): Promise<Map<string, () => ReturnCaseRecord>> {
+  const rows = await db.query<ReturnCaseRow>(
+    `SELECT DISTINCT ON (return_cases.order_id) return_cases.*
+     FROM return_cases
+     INNER JOIN orders ON orders.id = return_cases.order_id
+     WHERE orders.merchant_id = $1
+     ORDER BY return_cases.order_id, return_cases.created_at DESC, return_cases.id DESC`,
+    [merchantId],
+  );
+  return new Map(rows.map((row) => [row.order_id, () => mapReturnCase(row)]));
+}
+
 function mapReturnCase(row: ReturnCaseRow): ReturnCaseRecord {
   assertDisputeType(row.type);
   assertDisputeStatus(row.status);

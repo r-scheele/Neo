@@ -140,7 +140,7 @@ import {
   type PaymentReceiptRecord,
 } from "../shared/payments";
 import { paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type PaymentAdjustmentAttempt } from "../commerce/payment-adjustments";
-import { recipientSettlementBalance, settlementNegativeBalance, type SettlementNegativeBalance } from "../shared/finance/ledger";
+import { recipientSettlementBalances, settlementNegativeBalance, type SettlementNegativeBalance } from "../shared/finance/ledger";
 import {
   acknowledgeFinancialReconciliationCase,
   financialReconciliationOperationsPage,
@@ -2326,13 +2326,10 @@ export async function getSellerPayoutsPage(db: AppDatabase, session: { merchant:
 
 async function sellerEarningsBalances(db: AppDatabase, ledger: PayoutLedger, reversed: number): Promise<SellerEarningsBalances> {
   const balances: SellerEarningsBalances = { currency: "NGN", held: 0, eligible: 0, pending: 0, paid: 0, reversed, disputed: 0 };
+  if (ledger.items.length === 0) return balances;
+  const settlementFor = await recipientSettlementBalances(db, { recipientType: "merchant", recipientId: ledger.items[0]!.order.merchantId });
   for (const item of ledger.items) {
-    const settlement = await recipientSettlementBalance(db, {
-      paymentId: item.payment.id,
-      recipientType: "merchant",
-      recipientId: item.order.merchantId,
-      currency: item.payment.currency,
-    });
+    const settlement = settlementFor(item.payment);
     const amount = item.payout.amount > 0 ? item.payout.amount : settlement.total;
     if (item.payout.status === "eligible") balances.eligible += amount;
     else if (item.payout.status === "pending" || item.payout.status === "processing") balances.pending += amount;

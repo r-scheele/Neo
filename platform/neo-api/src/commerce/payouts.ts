@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { insertAuditLogAsync } from "../shared/audit";
 import { getAffiliateCampaign, getAffiliateLink } from "./affiliates";
 import type { AppDatabase } from "../shared/db";
-import { latestReturnCaseForOrder } from "./disputes";
+import { latestReturnCaseForOrder, latestReturnCasesForMerchant } from "./disputes";
 import {
   type Currency,
   type PayoutRecipientType,
@@ -13,18 +13,20 @@ import {
   isPayoutStatus,
 } from "../shared/domain";
 import {
+  ACTIVE_SETTLEMENT_POLICY_VERSION,
   settlementAllocationAuditSnapshot,
   type SettlementAllocation,
 } from "../shared/finance/settlement-policy";
 import {
   calculateCreatorCommission,
   ensurePaymentSettlement,
+  merchantSettlementCheck,
   recipientSettlementBalance,
   recipientSettlementBeforePayouts,
   settlementRecoveryAllocatedForPayment,
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
-import { type PaymentRecord, paymentForOrder } from "../shared/payments";
+import { latestPaymentsForMerchant, type PaymentRecord, paymentForOrder } from "../shared/payments";
 import { payoutHoldReasonForMerchant } from "../shared/risk";
 
 /** A release before #798 wrote this for a payout stopped by a chargeback or refund. It means `held`. */
@@ -88,16 +90,13 @@ export { calculateCreatorCommission } from "../shared/finance/ledger";
 export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: string): Promise<PayoutLedger> {
   // ponytail: sync-on-read is enough for MVP; move to payment/dispute jobs when payout volume matters.
   const riskHoldReason = await payoutHoldReasonForMerchant(db, merchantId);
+  const orders = await ordersForMerchant(db, merchantId);
+  const current = await currentLedgerItems(db, merchantId, orders, riskHoldReason);
   const items: PayoutLedgerItem[] = [];
 
-  for (const order of await ordersForMerchant(db, merchantId)) {
-    const payment = await paymentForOrder(db, order.id);
-
-    if (!payment) continue;
-    const payout = payment.status === "confirmed"
-      ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
-      : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
-    if (payout) items.push({ order, payment, payout });
+  for (const { id } of orders) {
+    const item = current.has(id) ? current.get(id) : await syncLedgerItem(db, merchantId, id, riskHoldReason);
+    if (item) items.push(item);
   }
 
   items.sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
@@ -106,6 +105,69 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
     items,
     totals: payoutTotals(items),
   };
+}
+
+/** Reads the order again, so nothing from the grouped reads below is ever written. */
+async function syncLedgerItem(db: AppDatabase, merchantId: string, orderId: string, riskHoldReason: string | undefined): Promise<PayoutLedgerItem | undefined> {
+  const order = await getOrder(db, orderId);
+  const payment = await paymentForOrder(db, order.id);
+  if (!payment) return undefined;
+  const payout = payment.status === "confirmed"
+    ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
+    : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
+  return payout && { order, payment, payout };
+}
+
+/**
+ * The orders whose sync would write nothing and reject nothing, from a fixed number of reads.
+ * A value of undefined means the order has no payout to show. An order that is missing must be synced.
+ */
+async function currentLedgerItems(
+  db: AppDatabase,
+  merchantId: string,
+  orders: OrderRecord[],
+  riskHoldReason: string | undefined,
+): Promise<Map<string, PayoutLedgerItem | undefined>> {
+  const current = new Map<string, PayoutLedgerItem | undefined>();
+  if (orders.length === 0) return current;
+  const payments = await latestPaymentsForMerchant(db, merchantId);
+  const returnCases = await latestReturnCasesForMerchant(db, merchantId);
+  const payouts = new Map((await db.query<PayoutRow & { latest_snapshot: string | null }>(
+    `SELECT payouts.*, latest.after_snapshot AS latest_snapshot
+     FROM payouts
+     LEFT JOIN LATERAL (
+       SELECT after_snapshot FROM audit_logs
+       WHERE entity_type = 'payout' AND entity_id = payouts.id
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) latest ON true
+     WHERE recipient_type = 'merchant' AND recipient_id = $1`,
+    [merchantId],
+  )).map((row) => [row.order_id, row]));
+  const settledBalance = await merchantSettlementCheck(db, merchantId);
+
+  for (const order of orders) {
+    try {
+      const payment = payments.get(order.id)?.();
+      const row = payouts.get(order.id);
+      const payout = payment && row ? mapPayout(row) : undefined;
+      if (!payment || payment.status !== "confirmed") {
+        current.set(order.id, payment && payout && isPaidFor(payout, payment.id) ? { order, payment, payout } : undefined);
+        continue;
+      }
+      if (!row || !payout) continue;
+      const inferred = inferPayout(order, returnCases.get(order.id)?.() !== undefined, riskHoldReason);
+      const balance = await settledBalance({ order, payment, releaseState: inferred.status === "eligible" ? "releasable" : "held" });
+      if (!balance) continue;
+      const expected = { ...inferred, amount: inferred.status === "eligible" ? balance.available : 0, payment };
+      if (isInTransferState(payout) || (matchesPayout(payout, expected) && settlementPolicyIn(row.latest_snapshot)?.policyVersion === ACTIVE_SETTLEMENT_POLICY_VERSION)) {
+        current.set(order.id, { order, payment, payout });
+      }
+    } catch {
+      // A stored record is invalid. The sync reads it again and reports it.
+    }
+  }
+  return current;
 }
 
 export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: string): Promise<MerchantPayoutReadSnapshot> {
@@ -313,17 +375,12 @@ async function ensureOrderPayout(
       }
     }
 
-    if (["processing", "paid", "failed"].includes(existing.status)) {
+    if (isInTransferState(existing)) {
       return existing;
     }
 
     const priorSettlementPolicy = await latestPayoutSettlementPolicy(transaction, existing.id);
-    const payoutIsCurrent =
-      existing.status === input.status &&
-      existing.reason === input.reason &&
-      existing.amount === input.amount &&
-      existing.paymentId === input.payment.id &&
-      existing.currency === input.payment.currency;
+    const payoutIsCurrent = matchesPayout(existing, input);
     if (payoutIsCurrent && priorSettlementPolicy?.policyVersion === settlementPolicy.policyVersion) {
       return existing;
     }
@@ -361,6 +418,18 @@ async function ensureOrderPayout(
   }));
 }
 
+function isInTransferState(payout: PayoutRecord): boolean {
+  return ["processing", "paid", "failed"].includes(payout.status);
+}
+
+function matchesPayout(existing: PayoutRecord, expected: { status: PayoutStatus; reason: string; amount: number; payment: PaymentRecord }): boolean {
+  return existing.status === expected.status &&
+    existing.reason === expected.reason &&
+    existing.amount === expected.amount &&
+    existing.paymentId === expected.payment.id &&
+    existing.currency === expected.payment.currency;
+}
+
 export async function getPayout(db: AppDatabase, id: string): Promise<PayoutRecord> {
   const row = await db.queryOne<PayoutRow>("SELECT * FROM payouts WHERE id = $1", [id]);
 
@@ -387,7 +456,11 @@ async function paidPayoutForOrder(
   paymentId: string,
 ): Promise<PayoutRecord | undefined> {
   const payout = await payoutForOrder(db, recipientType, recipientId, orderId);
-  return payout?.status === "paid" && payout.paymentId === paymentId ? payout : undefined;
+  return payout && isPaidFor(payout, paymentId) ? payout : undefined;
+}
+
+function isPaidFor(payout: PayoutRecord, paymentId: string): boolean {
+  return payout.status === "paid" && payout.paymentId === paymentId;
 }
 
 async function latestPayoutSettlementPolicy(
@@ -402,9 +475,13 @@ async function latestPayoutSettlementPolicy(
      LIMIT 1`,
     [payoutId],
   );
-  if (!row) return undefined;
+  return settlementPolicyIn(row?.after_snapshot);
+}
+
+function settlementPolicyIn(snapshot: string | null | undefined): ReturnType<typeof settlementAllocationAuditSnapshot> | undefined {
+  if (!snapshot) return undefined;
   try {
-    const parsed = JSON.parse(row.after_snapshot) as { settlementPolicy?: ReturnType<typeof settlementAllocationAuditSnapshot> };
+    const parsed = JSON.parse(snapshot) as { settlementPolicy?: ReturnType<typeof settlementAllocationAuditSnapshot> };
     return parsed.settlementPolicy;
   } catch {
     return undefined;

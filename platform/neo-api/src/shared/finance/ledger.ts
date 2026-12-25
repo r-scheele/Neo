@@ -150,14 +150,7 @@ export async function postJournalTransaction(
     entries: EntryInput[];
   },
 ): Promise<FinancialJournalTransaction> {
-  const entries = input.entries.filter((entry) => entry.amount !== 0);
-  for (const entry of entries) {
-    assertPositiveMinorUnits(entry.amount, "Journal entry amount");
-    if (entry.account.currency !== input.currency) throw new Error("Financial journal entries must use the transaction currency.");
-  }
-  const debitTotal = sumEntries(entries, "debit");
-  const creditTotal = sumEntries(entries, "credit");
-  if (debitTotal !== creditTotal) throw new Error("Financial journal transaction must balance per currency.");
+  const { entries, debitTotal, creditTotal } = balancedEntries(input);
 
   return await db.withAdvisoryLock(`financial-journal:${input.idempotencyKey}`, async () => await db.transaction(async (transaction) => {
     const now = new Date().toISOString();
@@ -270,18 +263,7 @@ export async function postPaymentCaptureAllocation(
   input: { order: OrderRecord; payment: SettlementPayment; sourceEventId: string },
 ): Promise<{ allocation: SettlementAllocation; creatorId?: string; transaction: FinancialJournalTransaction }> {
   const settlement = await settlementForOrder(db, input.order, input.payment, "held");
-  const transaction = await postJournalTransaction(db, {
-    transactionType: "capture_allocation",
-    sourceType: "payment",
-    sourceId: input.payment.id,
-    sourceEventId: input.sourceEventId,
-    idempotencyKey: `payment:${input.payment.id}:capture-allocation`,
-    policyVersion: settlement.allocation.policyVersion,
-    currency: input.payment.currency,
-    description: `Captured payment allocation for order ${input.order.orderNumber}.`,
-    occurredAt: input.payment.confirmedAt ?? input.order.updatedAt,
-    entries: captureEntries(input.order, settlement.allocation, settlement.creatorId),
-  });
+  const transaction = await postJournalTransaction(db, captureJournal(input, settlement));
   await applyOutstandingSettlementRecovery(db, {
     paymentId: input.payment.id,
     currency: input.payment.currency,
@@ -315,19 +297,7 @@ export async function ensurePaymentSettlement(
   if (input.releaseState !== "releasable") return { allocation: captured.allocation, creatorId: captured.creatorId, capture: captured.transaction };
 
   const releasedSettlement = await settlementForOrder(db, input.order, input.payment, "releasable");
-  const releaseEntries = payableReleaseEntries(input.order, captured.allocation, captured.creatorId);
-  const release = await postJournalTransaction(db, {
-    transactionType: "payable_release",
-    sourceType: "payment",
-    sourceId: input.payment.id,
-    sourceEventId: `order:${input.order.id}:completed`,
-    idempotencyKey: `payment:${input.payment.id}:payable-release`,
-    policyVersion: captured.allocation.policyVersion,
-    currency: input.payment.currency,
-    description: `Released completed-order payables for ${input.order.orderNumber}.`,
-    occurredAt: input.order.updatedAt,
-    entries: releaseEntries,
-  });
+  const release = await postJournalTransaction(db, releaseJournal(input, captured));
   return { allocation: releasedSettlement.allocation, creatorId: captured.creatorId, capture: captured.transaction, release };
 }
 
@@ -357,6 +327,113 @@ export async function recipientSettlementBalance(
   assertNonNegativeBalance(held, "Held settlement balance");
   assertNonNegativeBalance(available, "Available settlement balance");
   return { held, available, total: held + available };
+}
+
+/** `recipientSettlementBalance` and `recipientSettlementBeforePayouts` for every payment of one owner, read together. */
+export async function recipientSettlementBalances(
+  db: AppDatabase,
+  owner: { recipientType: PayoutRecipientType; recipientId: string },
+): Promise<(payment: { id: string; currency: Currency }) => RecipientSettlementBalance & { beforePayouts: number }> {
+  const rows = await db.query<{ source_id: string; currency: string; held: number | null; available: number | null; before_payouts: number | null }>(
+    `SELECT source_id, currency,
+            SUM(amount) FILTER (WHERE account_code = $3) AS held,
+            SUM(amount) FILTER (WHERE account_code = $4) AS available,
+            SUM(amount) FILTER (WHERE transaction_type <> 'payout_transfer') AS before_payouts
+     FROM (
+       SELECT t.source_id, t.currency, t.transaction_type, a.account_code,
+              CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END AS amount
+       FROM financial_accounts a
+       INNER JOIN financial_journal_entries e ON e.account_id = a.id
+       INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+       WHERE a.owner_type = $1 AND a.owner_id = $2 AND a.account_code IN ($3, $4) AND t.source_type = 'payment'
+     ) lines
+     GROUP BY source_id, currency`,
+    [owner.recipientType, owner.recipientId, `${owner.recipientType}_payable_held`, `${owner.recipientType}_payable_available`],
+  );
+  const balances = new Map(rows.map((row) => [`${row.currency}:${row.source_id}`, row]));
+  return (payment) => {
+    const row = balances.get(`${payment.currency}:${payment.id}`);
+    const held = row?.held ?? 0;
+    const available = row?.available ?? 0;
+    assertNonNegativeBalance(held, "Held settlement balance");
+    assertNonNegativeBalance(available, "Available settlement balance");
+    return { held, available, total: held + available, beforePayouts: row?.before_payouts ?? 0 };
+  };
+}
+
+/**
+ * Reads one merchant's settlements together. The returned check gives a payment's balance only when `ensurePaymentSettlement`
+ * would post nothing and every ledger check passes. Otherwise it returns undefined or throws, and the caller must run the real sync.
+ */
+export async function merchantSettlementCheck(
+  db: AppDatabase,
+  merchantId: string,
+): Promise<(input: { order: OrderRecord; payment: SettlementPayment; releaseState: SettlementReleaseState }) => Promise<RecipientSettlementBalance | undefined>> {
+  const journals = new Map<string, PostedJournal>();
+  for (const row of await db.query<TransactionRow & Omit<EntryRow, "currency"> & { account_currency: Currency }>(
+    `SELECT t.idempotency_key, t.transaction_type, t.source_type, t.source_id, t.policy_version, t.currency, t.debit_total, t.credit_total,
+            t.reversal_of_transaction_id, e.direction, e.amount, a.owner_type, a.owner_id, a.account_code, a.account_class, a.normal_side,
+            a.currency AS account_currency
+     FROM orders
+     INNER JOIN payments ON payments.order_id = orders.id
+     INNER JOIN financial_journal_transactions t ON t.source_type = 'payment' AND t.source_id = payments.id
+     LEFT JOIN (financial_journal_entries e INNER JOIN financial_accounts a ON a.id = e.account_id) ON e.journal_transaction_id = t.id
+     WHERE orders.merchant_id = $1 AND t.transaction_type IN ('capture_allocation', 'payable_release')
+     ORDER BY t.id, e.entry_index`,
+    [merchantId],
+  )) {
+    const journal = journals.get(row.idempotency_key) ?? {
+      transactionType: row.transaction_type,
+      sourceType: row.source_type,
+      sourceId: row.source_id,
+      policyVersion: row.policy_version,
+      currency: row.currency,
+      debitTotal: row.debit_total,
+      creditTotal: row.credit_total,
+      reversalOfTransactionId: row.reversal_of_transaction_id ?? undefined,
+      entries: [],
+    };
+    journals.set(row.idempotency_key, journal);
+    if (row.direction === null) continue;
+    journal.entries.push({
+      account: { ownerType: row.owner_type, ownerId: row.owner_id, accountCode: row.account_code, accountClass: row.account_class, normalSide: row.normal_side, currency: row.account_currency },
+      direction: row.direction,
+      amount: row.amount,
+    });
+  }
+  const recoveries = new Map((await db.query<{ recovery_payment_id: string; amount: number }>(
+    `SELECT recovery_payment_id, SUM(amount) AS amount FROM settlement_recovery_allocations
+     WHERE owner_type = 'merchant' AND owner_id = $1 GROUP BY recovery_payment_id`,
+    [merchantId],
+  )).map((row) => [row.recovery_payment_id, row.amount]));
+  const negatives = new Map((await db.query<{ currency: string; amount: number }>(
+    "SELECT currency, amount FROM settlement_negative_balances WHERE owner_type = 'merchant' AND owner_id = $1",
+    [merchantId],
+  )).map((row) => [row.currency, row.amount]));
+  const balances = await recipientSettlementBalances(db, { recipientType: "merchant", recipientId: merchantId });
+
+  const isPosted = (input: JournalInput): boolean => {
+    const { entries, debitTotal, creditTotal } = balancedEntries(input);
+    required(input.sourceId, "Journal source id");
+    required(input.occurredAt, "Journal occurrence time");
+    const existing = journals.get(input.idempotencyKey);
+    if (!existing) return false;
+    assertEquivalentJournal(existing, input, entries, debitTotal, creditTotal);
+    return true;
+  };
+
+  return async ({ order, payment, releaseState }) => {
+    // A creator commission depends on its campaign and on the creator's own ledger, so those orders always sync.
+    if (order.attributionId || order.merchantId !== merchantId) return undefined;
+    const settlement = await settlementForOrder(db, order, payment, "held");
+    if (!isPosted(captureJournal({ order, payment, sourceEventId: `payment:${payment.id}:confirmed` }, settlement))) return undefined;
+    if (releaseState === "releasable" && !isPosted(releaseJournal({ order, payment }, settlement))) return undefined;
+    const balance = balances(payment);
+    const recovered = recoveries.get(payment.id);
+    if (recovered === undefined && (negatives.get(payment.currency) ?? 0) !== 0 && balance.held !== 0) return undefined;
+    if (balance.beforePayouts !== settlement.allocation.netOwners.merchant - (recovered ?? 0)) return undefined;
+    return balance;
+  };
 }
 
 export async function settlementRecoveryAllocatedForPayment(
@@ -699,6 +776,42 @@ async function settlementForOrder(
   };
 }
 
+function captureJournal(
+  input: { order: OrderRecord; payment: SettlementPayment; sourceEventId: string },
+  settlement: { allocation: SettlementAllocation; creatorId?: string },
+): JournalInput {
+  return {
+    transactionType: "capture_allocation",
+    sourceType: "payment",
+    sourceId: input.payment.id,
+    sourceEventId: input.sourceEventId,
+    idempotencyKey: `payment:${input.payment.id}:capture-allocation`,
+    policyVersion: settlement.allocation.policyVersion,
+    currency: input.payment.currency,
+    description: `Captured payment allocation for order ${input.order.orderNumber}.`,
+    occurredAt: input.payment.confirmedAt ?? input.order.updatedAt,
+    entries: captureEntries(input.order, settlement.allocation, settlement.creatorId),
+  };
+}
+
+function releaseJournal(
+  input: { order: OrderRecord; payment: SettlementPayment },
+  settlement: { allocation: SettlementAllocation; creatorId?: string },
+): JournalInput {
+  return {
+    transactionType: "payable_release",
+    sourceType: "payment",
+    sourceId: input.payment.id,
+    sourceEventId: `order:${input.order.id}:completed`,
+    idempotencyKey: `payment:${input.payment.id}:payable-release`,
+    policyVersion: settlement.allocation.policyVersion,
+    currency: input.payment.currency,
+    description: `Released completed-order payables for ${input.order.orderNumber}.`,
+    occurredAt: input.order.updatedAt,
+    entries: payableReleaseEntries(input.order, settlement.allocation, settlement.creatorId),
+  };
+}
+
 function captureEntries(order: OrderRecord, allocation: SettlementAllocation, creatorId: string | undefined): EntryInput[] {
   if (allocation.capturedOwners.creator > 0 && !creatorId) throw new Error("Creator allocation requires a creator owner.");
   return [
@@ -880,9 +993,29 @@ async function mapJournalTransaction(db: AppDatabase, row: TransactionRow): Prom
   };
 }
 
+type JournalInput = Parameters<typeof postJournalTransaction>[1];
+
+function balancedEntries(input: JournalInput): { entries: EntryInput[]; debitTotal: number; creditTotal: number } {
+  const entries = input.entries.filter((entry) => entry.amount !== 0);
+  for (const entry of entries) {
+    assertPositiveMinorUnits(entry.amount, "Journal entry amount");
+    if (entry.account.currency !== input.currency) throw new Error("Financial journal entries must use the transaction currency.");
+  }
+  const debitTotal = sumEntries(entries, "debit");
+  const creditTotal = sumEntries(entries, "credit");
+  if (debitTotal !== creditTotal) throw new Error("Financial journal transaction must balance per currency.");
+  return { entries, debitTotal, creditTotal };
+}
+
+type PostedJournal = Omit<JournalInput, "sourceEventId" | "idempotencyKey" | "description" | "occurredAt" | "entries"> & {
+  debitTotal: number;
+  creditTotal: number;
+  entries: Array<Omit<EntryInput, "memo">>;
+};
+
 function assertEquivalentJournal(
-  existing: FinancialJournalTransaction,
-  input: Parameters<typeof postJournalTransaction>[1],
+  existing: PostedJournal,
+  input: JournalInput,
   entries: EntryInput[],
   debitTotal: number,
   creditTotal: number,
@@ -896,7 +1029,7 @@ function assertEquivalentJournal(
     && existing.creditTotal === creditTotal
     && existing.reversalOfTransactionId === input.reversalOfTransactionId;
   const expectedEntries = entries.map((entry) => comparableEntry(entry.account, entry.direction, entry.amount));
-  const actualEntries = existing.entries.map((entry) => comparableEntry(accountInput(entry.account), entry.direction, entry.amount));
+  const actualEntries = existing.entries.map((entry) => comparableEntry(entry.account, entry.direction, entry.amount));
   if (!sameHeader || JSON.stringify(actualEntries) !== JSON.stringify(expectedEntries)) {
     throw new Error("Financial journal idempotency key or source event was reused with a different posting.");
   }
