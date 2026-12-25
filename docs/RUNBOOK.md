@@ -103,7 +103,8 @@ Then refresh the checkout screen in the app and tap Activate.
 - The first test to run a given set of migrations builds a `neo_template_<hash>` database. Later tests
   copy it to a `neo_clone_<hash>` database holding their schema, instead of replaying every migration.
   Closing the handle drops the copy. Building a template also drops copies abandoned for three hours
-  and keeps at most six templates (about 25 MB each). The test role needs permission to create databases.
+  and keeps at most six templates (about 25 MB each). The test role must be a superuser,
+  as `neo` is in the disposable containers. Only schemas with a random 32-character suffix are copied.
   To connect to a test schema without `openDatabase`, use `testPostgresDatabaseUrl(schema)`.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).

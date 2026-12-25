@@ -87,6 +87,37 @@ test("connections that name the same test schema share one clone, even when they
   }
 });
 
+test("a later migration run on an existing clone still replays what it is missing", async () => {
+  const schema = newSchema();
+  const first = openDatabase(baseUrl, { schema });
+  try {
+    await runMigrations(first);
+    await first.execute("DROP TABLE schema_migrations");
+    const second = openDatabase(baseUrl, { schema, dropSchemaOnClose: false });
+    try {
+      await assert.rejects(runMigrations(second), /already exists/);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await first.close();
+  }
+});
+
+test("a named schema stays in the database the caller chose", async () => {
+  const schema = "neo_named_schema_probe";
+  const db = openDatabase(baseUrl, { schema });
+  const base = await connect(baseUrl);
+  try {
+    await runMigrations(db);
+    assert.equal(testPostgresDatabaseUrl(schema), baseUrl);
+    assert.ok((await base.query(`SELECT 1 FROM ${schema}.schema_migrations LIMIT 1`)).rowCount);
+  } finally {
+    await base.end();
+    await db.close();
+  }
+});
+
 test("a schema that already has partial migrations is upgraded in place", async () => {
   const schema = newSchema();
   const directory = mkdtempSync(join(tmpdir(), "neo-partial-migrations-"));

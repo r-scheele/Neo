@@ -37,6 +37,9 @@ export function openDatabase(databaseUrl: string = runtimeDatabaseUrl(), options
 }
 
 const testCloneUrls = new Map<string, string>();
+// Only a schema with a random name is disposable. Named schemas, such as a copy target or a preview
+// server's, keep their data in the database the caller chose.
+const DISPOSABLE_SCHEMA = /_[0-9a-f]{32}$/;
 
 /** Pass a test schema to get the database that holds it, for code that connects without `openDatabase`. */
 export function testPostgresDatabaseUrl(schema?: string): string {
@@ -167,8 +170,8 @@ class PostgresDatabase implements AppDatabase {
       for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
       this.#pending.clear();
     });
-    // Only tests name a schema. They open on first use so runMigrations can supply a migrated copy.
-    if (!schema) void this.#ready;
+    // A disposable schema that nobody has opened waits for first use, so runMigrations can copy the template.
+    if (!schema || !DISPOSABLE_SCHEMA.test(schema) || testCloneUrls.has(schema)) void this.#ready;
   }
 
   get #ready(): Promise<WorkerResponse> {
@@ -182,11 +185,11 @@ class PostgresDatabase implements AppDatabase {
     return opened;
   }
 
-  /** Returns true when the unopened test schema now holds every migration in `migrationsDir`. */
+  /** Returns true when this call copied the migrated template into the unopened test schema. */
   async openMigratedTestSchema(migrationsDir: string): Promise<boolean> {
-    if (!this.schema || this.#opening) return false;
+    if (this.#opening) return false;
     this.#opening = this.#open(migrationsDir);
-    return Boolean((await this.#opening).cloneUrl);
+    return Boolean((await this.#opening).copiedTemplate);
   }
 
   openTelemetryPool(): Pool {
@@ -294,7 +297,7 @@ type WorkerRequest = {
   tryLock?: boolean;
 };
 type WorkerResponse = {
-  ok: boolean; cloneUrl?: string; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
+  ok: boolean; cloneUrl?: string; copiedTemplate?: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
   error?: { name: string; message: string; code?: string };
 };
 

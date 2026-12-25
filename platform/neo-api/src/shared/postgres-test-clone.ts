@@ -13,31 +13,33 @@ const TEMPLATE_SCHEMA = "neo_template_schema";
 const MAX_TEMPLATES = 6;
 const ABANDONED_CLONE_AGE = "3 hours";
 
-/**
- * Prepares `schema` and returns the URL of the database that holds it when that is a copy of the
- * migrated template. Returns undefined when the schema lives in `databaseUrl` itself.
- */
-export async function openTestSchema(databaseUrl: string, schema: string, migrationsDir?: string): Promise<string | undefined> {
+/** Prepares `schema`. `cloneUrl` is set when it lives in its own database instead of `databaseUrl`. */
+export async function openTestSchema(
+  databaseUrl: string, schema: string, migrationsDir?: string,
+): Promise<{ cloneUrl?: string; copiedTemplate: boolean }> {
   const clone = CLONE_PREFIX + sha256(`${new URL(databaseUrl).pathname}:${schema}`);
   const cloneUrl = withDatabase(databaseUrl, clone);
   return await withClient(withDatabase(databaseUrl, "postgres"), async (admin) => {
     // Held until this client disconnects, so peers opening the same schema wait for a finished copy.
     await admin.query("SELECT pg_advisory_lock(hashtext($1))", [clone]);
-    if (await databaseExists(admin, clone)) return cloneUrl;
+    if (await databaseExists(admin, clone)) return { cloneUrl, copiedTemplate: false };
     const inBase = await withClient(databaseUrl, async (base) => {
       const found = await base.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema]);
       if (!found.rowCount && !migrationsDir) await base.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
       return Boolean(found.rowCount);
     });
-    if (inBase || !migrationsDir) return undefined;
-    await cloneTemplate(admin, databaseUrl, clone, migrationsDir);
+    if (inBase || !migrationsDir) return { copiedTemplate: false };
+    // The final name appears only once the copy is ready, so a killed process cannot leave a broken one.
+    const copying = temporaryName();
     try {
-      await withClient(cloneUrl, (client) => renameSchema(client, schema));
+      await cloneTemplate(admin, databaseUrl, copying, migrationsDir);
+      await withClient(withDatabase(databaseUrl, copying), (client) => renameSchema(client, schema));
+      await admin.query(`ALTER DATABASE "${copying}" RENAME TO "${clone}"`);
     } catch (error) {
-      await dropDatabase(admin, clone);
+      await dropDatabase(admin, copying);
       throw error;
     }
-    return cloneUrl;
+    return { cloneUrl, copiedTemplate: true };
   });
 }
 
@@ -64,7 +66,7 @@ async function cloneTemplate(admin: Client, databaseUrl: string, clone: string, 
 }
 
 async function ensureTemplate(admin: Client, databaseUrl: string, migrationsDir: string): Promise<string> {
-  const hash = createHash("sha256");
+  const hash = createHash("sha256").update(readFileSync(new URL("./migration-sql.ts", import.meta.url)));
   for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
     hash.update(`${file}\0`).update(readFileSync(join(migrationsDir, file))).update("\0");
   }
@@ -76,7 +78,7 @@ async function ensureTemplate(admin: Client, databaseUrl: string, migrationsDir:
     if (await databaseExists(admin, template)) return template;
     await removeStale(admin);
     // The final name appears only after every migration succeeded.
-    const building = `${CLONE_PREFIX}build_${randomUUID().replaceAll("-", "")}`;
+    const building = temporaryName();
     await admin.query(`CREATE DATABASE "${building}" TEMPLATE template0`);
     try {
       await withClient(withDatabase(databaseUrl, building), async (client) => {
@@ -144,6 +146,10 @@ function withDatabase(databaseUrl: string, database: string): string {
   const url = new URL(databaseUrl);
   url.pathname = `/${database}`;
   return url.href;
+}
+
+function temporaryName(): string {
+  return `${CLONE_PREFIX}new_${randomUUID().replaceAll("-", "")}`;
 }
 
 function sha256(value: string): string {
