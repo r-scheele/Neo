@@ -42,7 +42,8 @@ jobs:
           if [ -n "$PULL_REQUEST" ]; then
             gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files?per_page=100" \
               --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
-            if bash .github/scripts/docs-only.sh < "$RUNNER_TEMP/changed"; then docs_only=true; fi
+            # The API lists at most 3,000 files, so a longer list may hide code.
+            if [ "$(wc -l < "$RUNNER_TEMP/changed")" -lt 3000 ] && bash .github/scripts/docs-only.sh < "$RUNNER_TEMP/changed"; then docs_only=true; fi
           fi
           echo "docs-only=$docs_only" | tee -a "$GITHUB_OUTPUT"
 
@@ -93,7 +94,8 @@ jobs:
   postgres-tests:
     name: PostgreSQL tests
     needs: scope
-    if: ${{ needs.scope.outputs.docs-only != 'true' }}
+    # A failed Scope job must run the tests, not skip them.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -144,7 +146,8 @@ jobs:
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
     needs: scope
-    if: ${{ needs.scope.outputs.docs-only != 'true' }}
+    # A failed Scope job must run the tests, not skip them.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
