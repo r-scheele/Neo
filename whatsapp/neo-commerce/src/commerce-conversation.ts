@@ -513,7 +513,7 @@ export async function ingestWhatsAppWebhook(
   const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
   const categoryResolution = await resolveCommerceCategoryBrowseOffer(db, existingSession, event, now);
   if (categoryResolution.kind === "stale_tap") {
-    return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity });
+    return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent });
   }
   // The stored message keeps what the buyer sent; only the parsers see the resolved category.
   const inboundBody = event.body;
@@ -12131,6 +12131,8 @@ async function resolveCommerceCategoryBrowseOffer(
   event: WhatsAppInboundWebhookEvent,
   now: string,
 ): Promise<CommerceCategoryBrowseResolution> {
+  // While support holds the conversation, the normal paused path handles the message.
+  if (session && (session.automationStatus === "paused" || (await openSupportCaseForSession(db, session.id))?.automationScope === "conversation")) return { kind: "none" };
   const body = event.body?.trim() ?? "";
   const tappedId = event.messageType === "interactive" && offerIdFromControlId(body)?.startsWith(CATEGORY_BROWSE_OFFER_ID_PREFIX) ? body : undefined;
   const offer = session ? readChatMetadata(session).presentation?.categoryBrowseOffer : undefined;
@@ -12176,7 +12178,13 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
 /** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
 async function answerStaleCategoryBrowseTap(
   db: AppDatabase,
-  input: { event: WhatsAppInboundWebhookEvent; provider: WhatsAppProvider; now: string; routeConversationIdentity?: string },
+  input: {
+    event: WhatsAppInboundWebhookEvent;
+    provider: WhatsAppProvider;
+    now: string;
+    routeConversationIdentity?: string;
+    inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+  },
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
   const { event, provider, now } = input;
   return db.transaction(async (transaction) => {
@@ -12210,6 +12218,15 @@ async function answerStaleCategoryBrowseTap(
       textInputPrompt("That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list."),
       now,
     );
+    // Outbox delivery drops a reply whose source is not the session's latest processed event.
+    if (input.inboxEvent) {
+      await transaction.execute(
+        `UPDATE chat_sessions SET latest_processed_event_id = $1, latest_processed_occurred_at = $2,
+           latest_processed_sequence = COALESCE($3, latest_processed_sequence), latest_processed_receipt_order = $4
+         WHERE id = $5`,
+        [input.inboxEvent.id, input.inboxEvent.occurredAt, input.inboxEvent.providerSequence ?? null, input.inboxEvent.receiptOrder, session.id],
+      );
+    }
     return { session, message: await getMessageEvent(transaction, messageId), duplicate: false, outboundMessage };
   });
 }

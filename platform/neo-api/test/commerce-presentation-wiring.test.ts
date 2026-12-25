@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
+import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createOutboxWhatsAppProvider, deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
+import { getOutboxCommand } from "../src/shared/durable-queue";
+import { openSupportCase } from "../src/shared/support";
 import { getChatSession, ingestWhatsAppWebhook, messageEventsForSession, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 
 /**
@@ -293,5 +296,45 @@ test("a prompt sent between reading the offer and handling the reply forces a re
     await assert.rejects(ingest(racingDb, "cat-window-2", "2"), /state conflict/i);
     const retried = await ingest(db, "cat-window-2", "2");
     assert.equal(retried.message.body, "2");
+  });
+});
+
+test("under outbox delivery the out-of-date reply is sent, not dropped as superseded", async () => {
+  await withDb(async (db) => {
+    const phone = "+2348070000001";
+    let receiptOrder = 0;
+    const viaOutbox = (eventId: string, body: string, messageType: "text" | "interactive" = "text") => {
+      const inboxId = `inbox-${eventId}`;
+      const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-message`, fromPhoneNumber: phone, messageType, body });
+      return ingestWhatsAppWebhook(db, {
+        rawBody,
+        signature: createMockWhatsAppSignature(rawBody),
+        provider: createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId: inboxId, aggregateId: phone, traceId: inboxId }),
+        inboxEvent: { id: inboxId, occurredAt: new Date().toISOString(), receiptOrder: ++receiptOrder },
+      });
+    };
+    const commandFor = async (message: { providerMessageId?: string } | undefined) =>
+      getOutboxCommand<WhatsAppSendCommandPayload>(db, message!.providerMessageId!.replace(/^outbox:/, ""));
+
+    const first = await viaOutbox("cat-outbox-1", "show me categories");
+    const sent = (await commandFor(first.outboundMessage)).payload.message.interactive as { sections: Array<{ rows: ListRow[] }> };
+    await viaOutbox("cat-outbox-2", "show me categories");
+    const stale = await viaOutbox("cat-outbox-3", sent.sections[0]!.rows[0]!.id, "interactive");
+
+    const delivered = await deliverWhatsAppOutboxCommand(db, await commandFor(stale.outboundMessage), mockWhatsAppProvider);
+    assert.doesNotMatch(delivered.providerReference, /^superseded:/);
+  });
+});
+
+test("a stale tap during a support hold follows the paused path instead of replying about the list", async () => {
+  await withDb(async (db) => {
+    const first = await ingest(db, "cat-hold-1", "show me categories");
+    const foodRow = rawPayloadRows(first.outboundMessage).find((row) => row.title === "Food")!;
+    await ingest(db, "cat-hold-2", "show me categories");
+    await openSupportCase(db, { chatSessionId: first.session.id, requesterUserId: first.session.userId!, reason: "Mandatory risk review", source: "system", automationScope: "conversation" });
+    const rawBody = JSON.stringify({ eventId: "cat-hold-3", providerMessageId: "cat-hold-3-message", fromPhoneNumber: "+2348070000001", messageType: "interactive", body: foodRow.id });
+    const tapped = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), identityHashSecret: "commerce-presentation-test-key-0123456789" });
+    assert.doesNotMatch(outboundBody(tapped.outboundMessage), /out of date/i);
+    assert.equal(tapped.session.automationStatus, "paused");
   });
 });

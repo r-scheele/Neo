@@ -28,6 +28,8 @@ journey — is now rendered and resolved through the shared presentation engine:
   - The inbound message is stored as the buyer sent it; only the parsers see the resolved category.
   - A tap on a list that no longer resolves (`cbrowse-` control ids) gets an out-of-date reply and writes
     no conversation state. Concurrent redeliveries are deduplicated under a per-event advisory lock.
+    The reply advances `latest_processed_*` so outbox delivery does not drop it as superseded.
+  - During a support hold the offer is not resolved; the normal paused path handles the message.
 - Storage is the **existing** `chat_sessions.metadata_json` `presentation` field
   (`ConversationPresentationMetadata.categoryBrowseOffer` in
   `platform/neo-api/src/shared/commerce-conversation-contracts.ts`). No migration, no new table.
@@ -103,7 +105,8 @@ between that recheck and this turn's commit.
 `platform/neo-api/test/commerce-presentation-wiring.test.ts`: render and stored offer; tapped category;
 typed number, ordinal and label; free text and greeting; re-asking; replayed, superseded and foreign taps;
 non-text turn; seller step; moved-on state; newer outbound prompt; late-event notice; original inbound
-text; concurrent stale taps; prompt sent between read and transaction.
+text; concurrent stale taps; prompt sent between read and transaction; outbox delivery of the stale reply;
+support hold.
 
 Not covered here: price change and quote expiry. Category browse carries no price or quote, and the
 confirmation paths that do are unchanged.
