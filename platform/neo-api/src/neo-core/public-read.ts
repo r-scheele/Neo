@@ -59,6 +59,8 @@ export type PublicReadSuccess<T> = {
   etag?: string;
   lastModified?: string;
   contentHash: string;
+  /** Response body size, for usage counters. */
+  bytes: number;
   value: T;
 };
 
@@ -93,10 +95,12 @@ type Dependencies = { now?: Clock };
 
 const MAX_JSON_LD_NODES = 5_000;
 const MAX_JSON_LD_DEPTH = 32;
+const MAX_JSON_NODES = 100_000;
 const RETRY_AFTER_CAP_MS = 86_400_000;
 const MAX_URL_LENGTH = 2_048;
 const MAX_ETAG_LENGTH = 512;
 const MAX_LAST_MODIFIED_LENGTH = 128;
+const JSON_TYPES = new Set(["application/json"]);
 const PAGE_TYPES = new Set(["text/html", "application/xhtml+xml"]);
 const FEED_TYPES = new Set([
   "application/feed+json", "application/json", "application/rss+xml", "application/atom+xml",
@@ -134,9 +138,9 @@ function contentHash(value: unknown): string {
   return sha256(JSON.stringify(stableValue(value)));
 }
 
-function boundedJson(value: unknown, state = { nodes: 0 }, depth = 0): unknown {
+function boundedJson(value: unknown, state = { nodes: 0, limit: MAX_JSON_LD_NODES }, depth = 0): unknown {
   state.nodes += 1;
-  if (state.nodes > MAX_JSON_LD_NODES || depth > MAX_JSON_LD_DEPTH) throw new PublicParseError("limit");
+  if (state.nodes > state.limit || depth > MAX_JSON_LD_DEPTH) throw new PublicParseError("limit");
   if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") return value;
   if (Array.isArray(value)) return value.map((item) => boundedJson(item, state, depth + 1));
   if (value && typeof value === "object") {
@@ -711,7 +715,7 @@ function scanHtml(html: string, options: HtmlScanOptions): ScannedHtml {
   };
 }
 
-function htmlToText(html: string, maximum: number): string {
+export function htmlToText(html: string, maximum: number): string {
   return scanHtml(html, {
     collectPage: false, maxTextChars: maximum, maxLinks: 0, maxJsonLdBlocks: 0, maxJsonLdChars: 0,
     base: "https://invalid.invalid/", allowedHosts: new Set(),
@@ -1126,7 +1130,7 @@ export function createPublicReader(inputPolicy: PublicReadPolicy, deps: Dependen
   async function fetchResource(
     request: PublicReadRequest, accept: string, allowedTypes: Set<string>,
   ): Promise<
-    | { status: "ok"; url: string; response: Response; body: string; etag?: string; lastModified?: string; fetchedAt: string }
+    | { status: "ok"; url: string; response: Response; body: string; bytes: number; etag?: string; lastModified?: string; fetchedAt: string }
     | PublicReadNotModified | PublicReadDenied | PublicReadRateLimited | PublicReadFailure
   > {
     const url = normaliseRequestUrl(request?.url, allowedHosts);
@@ -1183,14 +1187,16 @@ export function createPublicReader(inputPolicy: PublicReadPolicy, deps: Dependen
       return { status: "failed", url: url.href, code: "content_type", sendState: "may_have_been_sent" };
     }
     let text: string;
+    let size: number;
     try {
       const bytes = new Uint8Array(await response.arrayBuffer());
+      size = bytes.byteLength;
       text = decodeBody(bytes, response.headers.get("content-type"));
     } catch (error) {
       return mapGuardedError(error, url.href);
     }
     return {
-      status: "ok", url: url.href, response, body: text, fetchedAt: now,
+      status: "ok", url: url.href, response, body: text, bytes: size, fetchedAt: now,
       ...(etag ? { etag } : {}), ...(lastModified ? { lastModified } : {}),
     };
   }
@@ -1202,7 +1208,7 @@ export function createPublicReader(inputPolicy: PublicReadPolicy, deps: Dependen
       const page = parsePage(fetched.body, fetched.url, policy, allowedHosts,
         mimeType(fetched.response.headers.get("content-type")) === "application/xhtml+xml");
       return {
-        status: "ok", url: fetched.url, fetchedAt: fetched.fetchedAt, contentHash: page.contentHash, value: page,
+        status: "ok", url: fetched.url, fetchedAt: fetched.fetchedAt, contentHash: page.contentHash, bytes: fetched.bytes, value: page,
         ...(fetched.etag ? { etag: fetched.etag } : {}), ...(fetched.lastModified ? { lastModified: fetched.lastModified } : {}),
       };
     } catch (error) {
@@ -1226,7 +1232,7 @@ export function createPublicReader(inputPolicy: PublicReadPolicy, deps: Dependen
         ? parseJsonFeed(fetched.body, fetched.url, allowedHosts, policy)
         : parseXmlFeed(fetched.body, fetched.url, allowedHosts, policy);
       return {
-        status: "ok", url: fetched.url, fetchedAt: fetched.fetchedAt, contentHash: feed.contentHash, value: feed,
+        status: "ok", url: fetched.url, fetchedAt: fetched.fetchedAt, contentHash: feed.contentHash, bytes: fetched.bytes, value: feed,
         ...(fetched.etag ? { etag: fetched.etag } : {}), ...(fetched.lastModified ? { lastModified: fetched.lastModified } : {}),
       };
     } catch (error) {
@@ -1237,5 +1243,23 @@ export function createPublicReader(inputPolicy: PublicReadPolicy, deps: Dependen
     }
   }
 
-  return { readPage, readFeed };
+  /** Bounded plain JSON from an official API. The caller validates the shape; the value is untrusted. */
+  async function readJson(request: PublicReadRequest): Promise<PublicReadResult<unknown>> {
+    const fetched = await fetchResource(request, "application/json", JSON_TYPES);
+    if (fetched.status !== "ok") return fetched;
+    try {
+      const value = boundedJson(JSON.parse(fetched.body), { nodes: 0, limit: MAX_JSON_NODES });
+      return {
+        status: "ok", url: fetched.url, fetchedAt: fetched.fetchedAt, contentHash: contentHash(value), bytes: fetched.bytes, value,
+        ...(fetched.etag ? { etag: fetched.etag } : {}), ...(fetched.lastModified ? { lastModified: fetched.lastModified } : {}),
+      };
+    } catch (error) {
+      return {
+        status: "failed", url: fetched.url, code: error instanceof PublicParseError ? error.code : "malformed",
+        sendState: "may_have_been_sent",
+      };
+    }
+  }
+
+  return { readPage, readFeed, readJson };
 }
