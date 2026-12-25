@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { adminSessionContext } from "../commerce/admin-auth";
+import { lockSuperAdminActor } from "../commerce/admin-auth";
 import { insertAuditLogAsync } from "../shared/audit";
 import { boundOperatingCost, reconcileOperatingReservation, reserveOperatingCost } from "../shared/costs/budgets";
 import { adjustCost, findCurrentCost, recordCost, repriceCost, type CostInput } from "../shared/costs/events";
@@ -521,16 +521,10 @@ function confirmCost(row: Row, credits: number, confirmation?: number) {
     || (credits > row.reserved_credits && credits !== confirmation)) throw new ReadError("cost", true);
 }
 
-async function settlementActor(db: AppDatabase, { cookie, secret }: Operator) {
-  const context = await adminSessionContext(db, cookie, secret);
-  if (!context) throw new ReadError("denied", true);
-  if (!await db.queryOne("SELECT id FROM users WHERE id=$1 AND identity_state <> 'erased' FOR SHARE", [context.user.id])) {
-    throw new ReadError("denied", true);
-  }
-  await db.queryOne("SELECT id FROM admin_sessions WHERE id=$1 FOR SHARE", [context.session.id]);
-  const actor = await adminSessionContext(db, cookie, secret);
-  if (actor?.role !== "super_admin" || actor.session.role !== "super_admin") throw new ReadError("denied", true);
-  return { actorType: "admin" as const, actorId: actor.user.id };
+async function settlementActor(db: AppDatabase, operator: Operator) {
+  const actor = await lockSuperAdminActor(db, operator);
+  if (!actor) throw new ReadError("denied", true);
+  return actor;
 }
 
 export function createFirecrawlSettlement(db: AppDatabase) {
