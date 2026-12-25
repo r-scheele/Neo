@@ -703,10 +703,15 @@ export async function webResponseForRequest(
   }
 
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
-    const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    // The form names the variant the buyer was shown. Sell that one or none, even if another is now the cheapest.
+    const shownVariantId = method === "GET" ? undefined : optionalText(new URLSearchParams(textBody).get("variantId") ?? undefined);
+    const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "", shownVariantId);
 
     if (!productPage) {
-      return notFoundResponse("We could not find that product for checkout.");
+      const currentPage = shownVariantId ? await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "") : undefined;
+      if (!currentPage) return notFoundResponse("We could not find that product for checkout.");
+      const message = "The option you were ordering is no longer available. Check the option and price shown here before you order.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(currentPage, message, url.searchParams.get("ref") ?? undefined) };
     }
 
     if (method === "GET") {
@@ -1335,6 +1340,7 @@ export function renderProductDetailPage(page: PublicProductPage, affiliateCode?:
             <p class="eyebrow">${escapeHtml(product.category)}</p>
             <h1>${escapeHtml(product.title)}</h1>
             <p class="price">${formatPrice(variant.price, product.currency)}</p>
+            ${variantOption(variant)}
             <p class="stock">${variant.availableForSale} available from ${escapeHtml(page.store.name)}</p>
             <div class="badges">${trustBadges(page)}</div>
             <div class="actions">
@@ -1497,6 +1503,7 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
         <section class="checkout-layout">
           <form class="checkout-form" method="post" action="${escapeAttr(checkoutPath(page, affiliateCode))}">
             ${hiddenAffiliateCode}
+            <input type="hidden" name="variantId" value="${escapeAttr(variant.id)}">
             <p class="eyebrow">Checkout</p>
             <h1>${escapeHtml(product.title)}</h1>
             ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
@@ -1527,6 +1534,7 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
           <aside class="summary">
             <h2>Order summary</h2>
             <p>${escapeHtml(product.title)}</p>
+            ${variantOption(variant)}
             <p>${variant.availableForSale} available</p>
             <p class="price">${formatPrice(variant.price, product.currency)} each</p>
             <p class="muted">Payment is confirmed before dispatch. Delivery timing is confirmed in WhatsApp.</p>
@@ -1566,6 +1574,7 @@ export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout
           <article>
             <h2>Amount</h2>
             <p class="price">${formatPrice(checkout.payment.amount, checkout.payment.currency)}</p>
+            ${variantOption(page.selected.variant)}
           </article>
           ${paymentArticle}
           <article>
@@ -6590,6 +6599,15 @@ async function findOrCreateBuyer(db: AppDatabase, phoneNumber: string, buyerName
 function productPath(page: PublicProductPage, affiliateCode?: string): string {
   const path = `/stores/${encodeURIComponent(page.store.slug)}/products/${encodeURIComponent(page.selected.product.id)}`;
   return affiliateCode ? `${path}?ref=${encodeURIComponent(affiliateCode)}` : path;
+}
+
+/** Names the variant on sale. A product without real options has a single one called "Default". */
+function variantOption(variant: ProductVariantRecord): string {
+  const attributes = Object.entries(variant.attributes).filter(([, value]) => optionalText(value));
+  // The name is left out when an attribute already says it, such as "M" with size M.
+  const named = /^default$/i.test(variant.name) || attributes.some(([, value]) => value.trim().toLowerCase() === variant.name.trim().toLowerCase());
+  const label = [...(named ? [] : [`Option: ${variant.name}`]), ...attributes.map(([key, value]) => `${titleCase(key)}: ${value}`)].join(", ");
+  return label ? `<p>${escapeHtml(label)}</p>` : "";
 }
 
 function checkoutPath(page: PublicProductPage, affiliateCode?: string): string {

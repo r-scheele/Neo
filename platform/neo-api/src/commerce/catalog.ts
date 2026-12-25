@@ -556,15 +556,16 @@ export async function getPublicStorefront(db: AppDatabase, storeSlug: string): P
   };
 }
 
-export async function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string): Promise<PublicProductPage | undefined> {
+/** Shows the product's cheapest sellable variant, or only `variantId` when it is given. */
+export async function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string, variantId?: string): Promise<PublicProductPage | undefined> {
   const storefront = await storefrontBySlug(db, storeSlug);
 
   if (!storefront) {
     return undefined;
   }
 
-  // The id comes from the URL. Postgres rejects a NUL character, which no stored id can contain.
-  const [selected] = productId.includes("\0") ? [] : await publicProductsForStore(db, storefront.store.id, productId);
+  // The ids come from the request. Postgres rejects a NUL character, which no stored id can contain.
+  const [selected] = productId.includes("\0") || variantId?.includes("\0") ? [] : await publicProductsForStore(db, storefront.store.id, productId, variantId);
 
   if (!selected) {
     return undefined;
@@ -1039,7 +1040,7 @@ async function storefrontBySlug(db: AppDatabase, storeSlug: string): Promise<Omi
   };
 }
 
-async function publicProductsForStore(db: AppDatabase, storeId: string, productId?: string): Promise<CatalogueSearchResult[]> {
+async function publicProductsForStore(db: AppDatabase, storeId: string, productId?: string, variantId?: string): Promise<CatalogueSearchResult[]> {
   const now = new Date().toISOString();
   const rows = await db.query<ProductSearchRow>(
     `SELECT
@@ -1070,7 +1071,7 @@ async function publicProductsForStore(db: AppDatabase, storeId: string, productI
        LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
        LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
        LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
-       WHERE products.store_id = $1${productId === undefined ? "" : " AND products.id = $3"}
+       WHERE products.store_id = $1${productId === undefined ? "" : " AND products.id = $3"}${variantId === undefined ? "" : " AND product_variants.id = $4"}
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
@@ -1084,13 +1085,9 @@ async function publicProductsForStore(db: AppDatabase, storeId: string, productI
              AND merchant_system_connections.provider_state <> 'disabled'
            )
          )
-       ORDER BY products.updated_at DESC, product_variants.price ASC`,
-    productId === undefined ? [storeId, now] : [storeId, now, productId],
+       ORDER BY products.updated_at DESC, product_variants.price ASC, product_variants.created_at ASC, product_variants.id ASC`,
+    [storeId, now, productId, variantId].filter((value) => value !== undefined),
   );
-  // Variants that tie for the lowest price have no defined order: the sort over the whole shop decides which one buyers get. Keep that choice.
-  if (productId !== undefined && rows.length > 1 && rows[0]!.variant_price === rows[1]!.variant_price) {
-    return (await publicProductsForStore(db, storeId)).filter((result) => result.product.id === productId);
-  }
   const byProduct = new Map<string, ProductSearchRow>();
 
   for (const row of rows) {

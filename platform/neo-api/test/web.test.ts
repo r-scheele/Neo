@@ -702,6 +702,73 @@ test("checkout submit stores address, creates order, reserves stock, and initiat
   });
 });
 
+test("web checkout names the option it shows and sells that one or none", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    await createOtherSellerFixture(db);
+    const gown = await createProduct(db, { storeId: fixture.storeId, title: "Ankara gown", category: "fashion", basePrice: 10_000_00 });
+    const addOption = async (name: string, price: number, attributes?: Record<string, string>) =>
+      (await createProductVariant(db, { productId: gown.id, sku: `GOWN-${name}`, name, attributes, price, initialStock: 5 })).id;
+    const small = await addOption("Small <b>", 10_000_00, { color: "Red" });
+    const large = await addOption("Large", 10_000_00, { size: "large", color: "Red" });
+    await db.execute("UPDATE product_variants SET created_at = '2026-07-01T10:00:00.000Z' WHERE id = $1", [small]);
+    await publishProduct(db, gown.id);
+    const otherProducts = (await db.query<{ id: string }>("SELECT id FROM product_variants WHERE product_id <> $1", [gown.id])).map((row) => row.id);
+    const server = createAppServer({ db, env: testEnv });
+
+    try {
+      const path = `${await listen(server)}/stores/${fixture.storeSlug}/products/${gown.id}`;
+      const order = async (variantId?: string, quantity = "1", query = "") => {
+        const response = await fetch(`${path}/checkout${query}`, {
+          method: "POST",
+          body: new URLSearchParams({ buyerName: "Ada Buyer", phoneNumber: "+2348090001111", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer", quantity, ...(variantId === undefined ? {} : { variantId }) }),
+        });
+        return { status: response.status, html: await response.text() };
+      };
+      const sold = async () => (await latestOrder(db)).items.map((item) => [item.productVariantId, item.priceSnapshot]);
+      const orderCount = async () => (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count;
+
+      assert.match(await (await fetch(path)).text(), /<p>Option: Small &lt;b&gt;, Color: Red</);
+      const checkoutPage = await (await fetch(`${path}/checkout`)).text();
+      assert.match(checkoutPage, /Option: Small &lt;b&gt;/);
+      assert.equal(/name="variantId" value="([^"]+)"/.exec(checkoutPage)?.[1], small);
+      const plainPage = await (await fetch(path.replace(gown.id, fixture.productId))).text();
+      assert.doesNotMatch(plainPage, /Option:|Default/);
+
+      // Another option became cheaper while the form was open.
+      await db.execute("UPDATE product_variants SET price = 900000 WHERE id = $1", [large]);
+      // A form shown again after a mistake keeps the option.
+      const mistake = await order(small, "0");
+      assert.equal(mistake.status, 400);
+      assert.match(mistake.html, /Quantity must be/);
+      assert.match(mistake.html, /Option: Small &lt;b&gt;/);
+      assert.equal(/name="variantId" value="([^"]+)"/.exec(mistake.html)?.[1], small);
+      const shown = await order(small);
+      assert.equal(shown.status, 201);
+      assert.match(shown.html, /Option: Small &lt;b&gt;/);
+      assert.deepEqual(await sold(), [[small, 10_000_00]]);
+      // A page opened before this field existed sends no option.
+      assert.equal((await order()).status, 201);
+      assert.deepEqual(await sold(), [[large, 9_000_00]]);
+
+      await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity WHERE id = $1", [small]);
+      const before = await orderCount();
+      for (const variantId of [small, ...otherProducts, "missing", "\0"]) {
+        const refused = await order(variantId, "1", "?ref=ADA10");
+        assert.equal(refused.status, 400);
+        assert.match(refused.html, /no longer available/);
+        assert.match(refused.html, /<p>Size: large, Color: Red</);
+        assert.match(refused.html, /name="affiliateCode" value="ADA10"/);
+      }
+      assert.equal(await orderCount(), before);
+      await db.execute("UPDATE product_variants SET status = 'inactive' WHERE id = $1", [large]);
+      assert.equal((await order(large)).status, 404);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("creator referral link redirects to checkout and attributes the buyer order", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
