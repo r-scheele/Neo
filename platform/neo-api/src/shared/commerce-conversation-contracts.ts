@@ -328,6 +328,8 @@ export type ConversationPlannerInput = {
   session?: Pick<ChatSessionRecord, "roleContext" | "currentIntent" | "state" | "metadata">;
   /** What Neo can do in this chat right now, so the planner never steers toward a switched-off ability. */
   capabilities?: readonly string[];
+  /** False when Commerce is disabled on the WhatsApp front door. Defaults to true. */
+  commerceEnabled?: boolean;
 };
 
 export type ConversationPlannerCapture = {

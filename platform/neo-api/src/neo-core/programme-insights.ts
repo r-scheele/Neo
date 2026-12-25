@@ -1,3 +1,4 @@
+import { modelCostProvider } from "../shared/costs/metering";
 import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
@@ -75,6 +76,7 @@ export function createNeoInsightSelectorFromEnv(env: RuntimeEnv, log?: Observabi
     let failure: { error: unknown } | undefined;
     const result = await runNeoModelBudget<unknown>(db, {
       ...actor, secret, goalRef, turnRef: randomUUID(), operation: "programme_insights",
+      costProvider: env.MOCK_AI_PROVIDER ? "mock" : modelCostProvider(env.AI_DRAFT_BASE_URL),
       policy, inputTokens, promptVersion: "neo-programme-insights-prompt-v1",
       schemaVersion: "neo-programme-insights-response-v1", toolRegistryVersion: "neo-programme-insights-v1",
       deterministic: () => undefined,
