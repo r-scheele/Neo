@@ -234,6 +234,16 @@ Surface follows purpose:
 - `cta_url` for persistent or protected work;
 - `text` for focused questions, notices, and arbitrary input.
 
+### Which Commerce taps still count
+
+Some Commerce rows and buttons have ids that name no record, such as a list position or `mark_ready`. When one is sent in answer to a message, its id is replaced by a control id that is bound to that chat, the records on screen and a 30-minute expiry ([`commerce-bound-choices.ts`](../../whatsapp/neo-commerce/src/commerce-bound-choices.ts)). This covers product, seller order and customer lists, order card actions, return and reorder options, product draft buttons, and Continue / Cancel this task.
+
+A tap changes nothing and gets an out-of-date reply when it comes from another chat, when the records have changed, when it has expired, or when newer bound choices have been sent. That includes the Continue / Cancel buttons a greeting sends in the middle of a task. A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before.
+
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own.
+
+To check: `test/commerce-bound-choices.test.ts` in `platform/neo-api`.
+
 ## Workflow management
 
 Workflows derive progress from requested tools and actual outcomes.
