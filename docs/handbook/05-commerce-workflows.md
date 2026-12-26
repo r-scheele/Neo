@@ -184,6 +184,19 @@ The buyer receives `Payment confirmed` only after the provider evidence passes. 
 
 Payment initialization uses a stable key tied to the order and attempt. Duplicate callbacks converge on one event and one legal state.
 
+An order has one open checkout. Two requests at the same moment get the same one, and only a failed or expired one can be replaced.
+
+A buyer can still pay an old link at the provider. If the order is unpaid, that money pays it. If another payment already paid the order, the new one is an extra payment: it is recorded as confirmed and booked as owed to the buyer, never to the seller, and the order does not change. Operations sees a critical alert under Refunds and chargebacks and decides on the refund, and the buyer is told once that the extra money is held and being checked. Nothing is refunded automatically. A refund or chargeback of an extra payment does not touch the order or the seller's payout.
+
+Four cases need a person or have to wait:
+
+- **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told.
+- **One link was charged twice.** While that alert is open, a refund or lost chargeback of the payment that Neo did not send itself is recorded and given to operations. It does not change the order or the payout, because the provider names only the link and not the charge. No page closes this alert.
+- **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied, and the buyer is not told that Neo holds the money.
+- **The payment was refunded by an earlier version before it was confirmed.** Nothing is held, and operations is asked to have the records checked.
+
+The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
+
 ## Delivery
 
 `src/shipments.ts` owns current quotes, booking commands, shipment state, and tracking events.

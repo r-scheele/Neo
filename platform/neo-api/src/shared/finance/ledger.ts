@@ -637,6 +637,8 @@ export async function backfillConfirmedPaymentLedger(db: AppDatabase): Promise<{
     `SELECT id, order_id, amount, currency, confirmed_at
      FROM payments
      WHERE status = 'confirmed'
+       AND NOT EXISTS (SELECT 1 FROM financial_journal_transactions held
+         WHERE held.idempotency_key = 'payment:' || payments.id || ':capture-allocation' AND held.transaction_type = 'extra_payment_capture')
      ORDER BY confirmed_at ASC, created_at ASC, id ASC`,
   );
   let posted = 0;

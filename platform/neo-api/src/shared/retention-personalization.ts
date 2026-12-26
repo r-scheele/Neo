@@ -1,5 +1,6 @@
 import type { CatalogueSearchResult } from "../commerce/catalog";
 import type { AppDatabase } from "./db";
+import { extraPaymentSql } from "./finance/extra-payments";
 import { listBuyerSavedIntents, removeBuyerSavedIntent } from "./saved-intents";
 
 export type PersonalisedRecommendation = {
@@ -64,7 +65,7 @@ async function fulfilledPurchaseSignals(db: AppDatabase, buyerId: string): Promi
      INNER JOIN products product ON product.id = item.product_id
      WHERE order_record.buyer_id = $1 AND order_record.status IN ('delivered', 'completed')
        AND EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'confirmed')
-       AND NOT EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'refunded')
+       AND NOT EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'refunded' AND NOT ${extraPaymentSql("payment")})
      GROUP BY product.category, item.product_id, order_record.merchant_id`,
     [buyerId],
   );

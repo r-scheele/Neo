@@ -215,6 +215,9 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.
     ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
+    // Guarded by outbound-disclosure. The text holds only the amount and order number (and "refunded" or "cancelled"),
+    // and goes to the buyer of that order. It has no name, phone or address.
+    ["platform/neo-api/src/shared/finance/extra-payments.ts", "holdExtraPayment enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.
     ["platform/neo-api/src/shared/platform/domain-capability-provider.ts", "bindProviderCapability.execute enqueueOutboxCommand"],
     // The certification-wrapped telemetry adapter forwards the prepared send.
