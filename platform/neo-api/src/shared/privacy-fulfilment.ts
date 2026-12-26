@@ -6,7 +6,7 @@ import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, st
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { canonicalParticipantPhoneKeyOf, isCanonicalHomesPhone, withCanonicalParticipantLock } from "./identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
@@ -200,7 +200,7 @@ const identityHandler = defineHandler({
           OR ((position($4 in COALESCE(before_snapshot, '')) > 0
             OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS})`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber, HOMES_STAFF_AUDIT_ENTITY_TYPES,
-        isCanonicalHomesPhone(subject.phoneNumber) ? subject.phoneNumber.slice(-10) : null],
+        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber) : null],
     );
     await db.execute(
       `UPDATE users

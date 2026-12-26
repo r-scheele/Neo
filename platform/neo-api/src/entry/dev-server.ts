@@ -48,7 +48,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -391,14 +391,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
     commerceEnabled: env.COMMERCE_WHATSAPP_ENABLED ?? true,
     webLookupEnabled: env.WEB_LOOKUP_ENABLED ?? false,
-    // Staging first: production stays off with web lookup until #694 is signed off.
-    assistantToolsEnabled: Boolean(env.ASSISTANT_TOOLS_ENABLED) && !isProductionEnv(env),
-    // Production stays off until the data-handling and cost sign-off in #694.
+    // Both stay off unless switched on. The owner approved production on 2026-12-26, ahead of the #694 review.
+    assistantToolsEnabled: env.ASSISTANT_TOOLS_ENABLED ?? false,
     webLookupProvider: !env.WEB_LOOKUP_ENABLED ? undefined : input.webLookupProvider
-      ?? (isProductionEnv(env) ? undefined
-        // A self-hosted SearXNG costs nothing per search, so it wins over the paid service when both are set.
-        : env.SEARXNG_URL ? createSearxngSearchProvider(input.db, { baseUrl: env.SEARXNG_URL, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON })
-          : env.FIRECRAWL_API_KEY ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON }) : undefined),
+      // A self-hosted SearXNG costs nothing per search, so it wins over the paid service when both are set.
+      ?? (env.SEARXNG_URL ? createSearxngSearchProvider(input.db, { baseUrl: env.SEARXNG_URL, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON })
+        : env.FIRECRAWL_API_KEY ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON }) : undefined),
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
@@ -727,8 +725,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           return;
         }
 
-        if (matchesDistinctOrigin(hostname, applicationUrl(env), publicUrl)) {
-          send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: publicUrl });
+        const homeUrl = neoParentSiteUrl(env);
+        if (matchesDistinctOrigin(hostname, applicationUrl(env), homeUrl)) {
+          send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: homeUrl });
           return;
         }
       }

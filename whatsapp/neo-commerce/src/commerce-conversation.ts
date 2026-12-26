@@ -1,6 +1,7 @@
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnResult, type AssistantTurnRunner } from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
+import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
@@ -67,6 +68,8 @@ import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPr
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v5" as const;
+
+const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
 export const CONVERSATION_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v4" as const;
 
@@ -9423,7 +9426,7 @@ async function activeWorkflowGreetingMessage(
   if (input.session.roleContext === "seller") {
     return sellerActionMenuMessage(`${input.prefix}\n\nYour seller workflow is unchanged.`);
   }
-  return buyerActionMenuMessage(`${input.prefix}\n\nYour shopping workflow is unchanged.`);
+  return buyerActionMenuMessage(`${input.prefix}\n\nNothing has changed.`);
 }
 
 async function sellerReturnLaterRecapMessage(
@@ -10917,7 +10920,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
       action: "none",
       selectionIndex: 0,
       needsClarification: true,
-      clarificationQuestion: ASK_BUYING_OR_SELLING,
+      clarificationQuestion: clarificationQuestion("unknown"),
     };
   }
 
@@ -12708,7 +12711,7 @@ function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
 }
 
 function sellerOnboardingChoiceMessage(): WhatsAppOutboundMessageContent {
-  return interactiveButtons(`Welcome 👋\n\nI’m ${neoBrand("neo").name}. I’ll help you sell on WhatsApp. Bring in an authorized Meta catalog or start with a new ${neoBrand("neo").name} catalogue.`, [
+  return interactiveButtons(`Welcome 👋\n\nI’m ${neoBrand("neo").name}. Bring in an authorized Meta catalog or start with a new ${neoBrand("neo").name} catalogue.`, [
     { id: "Connect Existing Shop", title: "Connect shop" },
     { id: "Start Fresh", title: "Start fresh" },
   ]);
@@ -13685,6 +13688,11 @@ function sellerOrderActionLabel(action: SellerOrderActionIntent): string {
   }[action];
 }
 
+/** A general menu offers only confirmed features; without any, the reply is plain text. */
+function confirmedFeatureMenu(body: string, choices: readonly FeatureChoice[]): WhatsAppOutboundMessageContent {
+  const buttons = confirmedChoices(choices);
+  return buttons.length > 0 ? interactiveButtons(body, buttons) : textInputPrompt(body);
+}
 
 
 function sellerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
@@ -13696,10 +13704,10 @@ function sellerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
 }
 
 function buyerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
-  return interactiveButtons(body, [
-    { id: "Shop products", title: "Shop products" },
-    { id: "Group deals", title: "Group deals" },
-    { id: "Track order", title: "Track order" },
+  return confirmedFeatureMenu(body, [
+    SHOP_PRODUCTS_CHOICE,
+    { feature: "group_deals", id: "Group deals", title: "Group deals" },
+    { feature: "order_tracking", id: "Track order", title: "Track order" },
   ]);
 }
 
@@ -13849,7 +13857,7 @@ async function sellerCustomerReadReply(
 
 function trackingReferencePromptMessage(body = "Send your Neo order reference, like NEO-20260707-ABC123, from the buyer WhatsApp number."): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
-    { id: "Shop products", title: "Shop products" },
+    ...confirmedChoices([SHOP_PRODUCTS_CHOICE]),
     { id: "menu", title: "Main menu" },
   ]);
 }
@@ -13857,7 +13865,7 @@ function trackingReferencePromptMessage(body = "Send your Neo order reference, l
 function trackingAccessRecoveryMessage(body = "I could not open that order from this WhatsApp number. Check the reference and try again from the buyer WhatsApp number."): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
     { id: "Track order", title: "Try another order" },
-    { id: "Shop products", title: "Shop products" },
+    ...confirmedChoices([SHOP_PRODUCTS_CHOICE]),
   ]);
 }
 
