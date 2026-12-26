@@ -448,7 +448,11 @@ function policyNotice(delta: SemanticTurnDelta, searchedBefore: boolean): string
   }
   if (delta.dialogueActs.includes("switch_goal")) return searchedBefore ? "I started a fresh search for the new product." : undefined;
   if (delta.dialogueActs.includes("correct")) return "I corrected the product and searched again.";
-  if (delta.dialogueActs.includes("replace")) return "I updated the search and checked again.";
+  // Changing the product is a new search, and the result already names it; only a changed detail updates the earlier one.
+  if (delta.dialogueActs.includes("replace")) {
+    const detailChanged = delta.constraints.some((constraint) => constraint.operation === "replace" && constraint.kind !== "product");
+    return searchedBefore && detailChanged ? "I updated the search and checked again." : undefined;
+  }
   if (delta.dialogueActs.includes("refine")) return "I refined the search with the new detail.";
   if (delta.goal.type === "buyer_product_discovery" && delta.goal.operation === "start") return "I’ll help you find that.";
   return undefined;

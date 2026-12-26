@@ -20,6 +20,9 @@ export type WebLookupRequest = {
 
 export type WebLookupSource = {
   sourceUrl: string;
+  /** Untrusted page text. Read by the assistant model only, never sent to the chat as it stands. */
+  title?: string;
+  snippet?: string;
 };
 
 export type WebLookupUnavailableReason =
@@ -109,8 +112,7 @@ const DEFAULT_MONTHLY_CREDITS = 500;
 const SEARCH_ACTION = "web_lookup.search";
 
 /**
- * One bounded Firecrawl search for public links. Page text and titles are never returned, so nothing a web page says
- * reaches the chat. Every attempt is counted before it is sent, which keeps the monthly cap when calls fail or race.
+ * One bounded Firecrawl search. The links-only reply never shows page text or titles. Every attempt is counted before it is sent, which keeps the monthly cap when calls fail or race.
  */
 export function createFirecrawlSearchProvider(db: AppDatabase, config: {
   apiKey: string;
@@ -153,8 +155,12 @@ export function createFirecrawlSearchProvider(db: AppDatabase, config: {
           signal: AbortSignal.timeout(WEB_LOOKUP_TOTAL_DEADLINE_MS),
         });
         if (!response.ok) return { status: "unavailable", reason: response.status === 429 ? "busy" : "provider_error" };
-        const payload = await response.json() as { data?: { web?: Array<{ url?: unknown }> } };
-        const sources = (payload.data?.web ?? []).flatMap(({ url }) => typeof url === "string" ? [{ sourceUrl: url }] : []);
+        const payload = await response.json() as { data?: { web?: Array<{ url?: unknown; title?: unknown; description?: unknown }> } };
+        const sources = (payload.data?.web ?? []).flatMap(({ url, title, description }) => typeof url === "string" ? [{
+          sourceUrl: url,
+          ...(typeof title === "string" ? { title: title.slice(0, 200) } : {}),
+          ...(typeof description === "string" ? { snippet: description.slice(0, 500) } : {}),
+        }] : []);
         return sources.length ? { status: "ok", query, sources } : { status: "unavailable", reason: "empty" };
       } catch {
         return { status: "unavailable", reason: "provider_error" };
