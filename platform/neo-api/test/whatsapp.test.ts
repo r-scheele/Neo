@@ -289,6 +289,7 @@ test("Meta media requests give up when the answer stalls after its headers", asy
 test("a media download may be slow in total but not silent", async (t) => {
   const piece = Buffer.alloc(50_000, 7);
   let silentAfter = Infinity;
+  let pieces = 12;
   const local = await localProvider(t, (response, request) => {
     if (request.url !== "/file") return answerJson(response, { url: "https://lookaside.fbsbx.com/file", mime_type: "image/jpeg" });
     response.writeHead(200, { "content-type": "image/jpeg" });
@@ -297,7 +298,7 @@ test("a media download may be slow in total but not silent", async (t) => {
       if (sent === silentAfter) return;
       response.write(piece);
       sent += 1;
-      if (sent === 12) response.end();
+      if (sent === pieces) response.end();
     }, 100);
     const hangUp = setTimeout(() => response.destroy(), 4_000);
     response.on("close", () => { clearInterval(timer); clearTimeout(hangUp); });
@@ -311,6 +312,16 @@ test("a media download may be slow in total but not silent", async (t) => {
 
   silentAfter = 3;
   await assert.rejects(async () => provider.downloadMedia!({ id: "media-1", kind: "image" }), { name: "AbortError" });
+
+  // A piece every 100 ms never counts as silence, but the whole download may take only 12 times the limit.
+  silentAfter = Infinity;
+  pieces = Infinity;
+  const hasty = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiBaseUrl: local.url, requestTimeoutMs: 250 });
+  const trickleStartedAt = performance.now();
+  await assert.rejects(async () => hasty.downloadMedia!({ id: "media-1", kind: "image" }), { name: "TimeoutError" });
+  const connection = local.requests.at(-1)!;
+  const heldFor = await connection.closed - trickleStartedAt;
+  assert.ok(heldFor > 2_900 && heldFor < 3_900, `the trickling download was held for ${heldFor} ms`);
 });
 
 test("a refused media download does not keep its connection open", async (t) => {

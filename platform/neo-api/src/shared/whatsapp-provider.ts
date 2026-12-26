@@ -21,6 +21,8 @@ const DEFAULT_META_GRAPH_API_VERSION = "v25.0";
 const DEFAULT_META_GRAPH_API_BASE_URL = "https://graph.facebook.com";
 
 const DEFAULT_META_REQUEST_TIMEOUT_MS = 10_000;
+/** A download may be slow, but one that only trickles must not hold the conversation for ever: 2 minutes by default. */
+const MEDIA_TOTAL_LIMIT_FACTOR = 12;
 
 export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
@@ -224,7 +226,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       if (declaredSize !== undefined && declaredSize > maximumBytes) throw new Error("WhatsApp media exceeds its private-upload limit.");
       const data = await fetchWithTimeout(
         mediaUrl,
-        { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" },
+        { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error", signal: AbortSignal.timeout(requestTimeoutMs * MEDIA_TOTAL_LIMIT_FACTOR) },
         requestTimeoutMs,
         async (mediaResponse, restartTimeout) => {
           if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
