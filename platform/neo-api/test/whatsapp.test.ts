@@ -1021,7 +1021,7 @@ test("OpenAI conversation planner canonicalizes capability help instead of prese
 
     assert.equal(plan.intent, "unknown");
     assert.equal(plan.needsClarification, true);
-    assert.equal(plan.clarificationQuestion, "Are you buying or selling?");
+    assert.equal(plan.clarificationQuestion, "What would you like Neo to help you with?");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1989,11 +1989,11 @@ test("routine human support stays open in parallel while shopping and tracking r
     assert.equal(first.supportCase?.status, "open");
     assert.equal(first.supportCase?.automationScope, "none");
     assert.match(first.outboundMessage?.body ?? "", /reviewing this in parallel/i);
-    assert.match(first.outboundMessage?.body ?? "", /keep shopping, working, and tracking orders/i);
+    assert.match(first.outboundMessage?.body ?? "", /keep using Neo/i);
     assert.match(first.outboundMessage?.body ?? "", new RegExp(first.supportCase?.reference ?? "missing"));
     assert.deepEqual(
       ((first.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title),
-      ["Track order", "Shop products", "Support status"],
+      ["Support status"],
     );
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
@@ -2046,7 +2046,7 @@ test("routine human support stays open in parallel while shopping and tracking r
     assert.match(second.outboundMessage?.body ?? "", /past its current support SLA/i);
     assert.deepEqual(
       ((second.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ title: string }> } } | undefined)?.interactive?.buttons ?? []).map((button) => button.title),
-      ["Track order", "Shop products", "Support status"],
+      ["Support status"],
     );
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM support_cases"))?.count, 1);
     assert.deepEqual((await supportCaseEvents(db, openCase!.id)).map((event) => event.eventType), ["opened", "message_received"]);
@@ -5559,7 +5559,7 @@ test("capability questions return a concise overview and reset clarification sta
   });
 });
 
-test("varied capability questions never join the overview to a repetitive planner reply", async () => {
+test("capability questions never name a feature that is not confirmed", async () => {
   const messages = [
     "What can you do?",
     "What exactly does Neo do?",
@@ -7826,6 +7826,10 @@ test("bounded-choice and seller draft actions stay tappable while informational 
       assert.equal(response.outboundMessage?.messageType, "interactive");
       assert.match(JSON.stringify(response.outboundMessage?.rawPayload), /"interactive":\{"type":"(?:button|list|cta_url)"/);
     }
+
+    // No feature is confirmed yet, so a greeting offers no buttons.
+    assert.equal(greeting.outboundMessage?.messageType, "text");
+    assert.equal((greeting.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
 
     assert.equal(noStock.outboundMessage?.messageType, "interactive");
     const noStockInteractive = (noStock.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id: string }> }> } } | undefined)?.interactive;
