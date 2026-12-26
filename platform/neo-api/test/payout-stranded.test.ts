@@ -872,6 +872,27 @@ test("two debts, two sales, a refund after recovery and another chargeback keep 
   await assertBooks(next);
 });
 
+test("two page views at once repay a debt only once", async () => {
+  const first = await paidPayout("merchant");
+  const second = await openSale(first);
+  await complete(second.orderId);
+  await readStatus(second);
+  await queue(second);
+  await deliver(second);
+  const open = await openSale(first);
+  for (const paid of [first, second]) await chargeback(paid, "lost");
+  assert.equal(await owedBack(first), 2 * open.amount);
+  let view: Promise<unknown> | undefined;
+  await sync(open, beforeExecute(db, /UPDATE settlement_negative_balances/, async () => {
+    view = sync(open, other);
+    await Promise.race([view, isWaitingForRow()]);
+  }));
+  assert.ok(view, "the second view must run during the first");
+  await view;
+  assert.equal(await owedBack(first), open.amount);
+  await assertBooks(open);
+});
+
 test("winning a chargeback returns only what a debt left in the reserve", async () => {
   const first = await paidPayout("merchant");
   const reserved = await openSale(first);
@@ -889,11 +910,110 @@ test("winning a chargeback returns only what a debt left in the reserve", async 
   await assertBooks(reserved);
 });
 
+test("an earlier version's chargeback after a correction gets a second correction", async () => {
+  const { next, debt } = await saleAfterDebt("merchant");
+  const readBalance = /GROUP BY financial_accounts\.account_code/;
+  const beforeRelease = await balanceOf(next);
+  await complete(next.orderId);
+  assert.equal(await readStatus(next), "eligible");
+  const payment = await getPayment(db, next.paymentId);
+  // The earlier version read the balance before the page view and did not lock the payment.
+  const stale = replaceRead(db, readBalance, [{ account_code: "merchant_payable_held", balance: beforeRelease.held }]);
+  await chargeback(next, "lost", { on: stale, amount: payment.amount / 5 });
+  const taken = next.amount / 5;
+  assert.equal(await heldOf(next), -taken);
+
+  await Promise.all([payoutLedgerForMerchant(db, next.ownerId), payoutLedgerForMerchant(other, next.ownerId)]);
+  await assertPagesLoad(next);
+  assert.deepEqual(await balanceOf(next), { held: 0, available: next.amount - debt - taken, total: next.amount - debt - taken });
+  assert.deepEqual((await db.query<{ amount: number }>("SELECT debit_total AS amount FROM financial_journal_transactions WHERE transaction_type = 'payable_release_correction' AND source_id = $1 ORDER BY created_at", [next.paymentId])).map((row) => row.amount), [debt, taken]);
+  assert.equal((await getPayout(db, next.id)).status, "held");
+  await assertBooks(next);
+});
+
+for (const result of ["won", "lost"] as const) {
+  test(`a chargeback opened during an earlier version's page view can be ${result} before anyone opens the page`, async () => {
+    const { next, debt } = await saleAfterDebt("merchant");
+    await complete(next.orderId);
+    await chargeback(next, "opened");
+    await overRelease(next);
+    assert.equal(await heldOf(next), -debt);
+    await chargeback(next, result);
+    const left = result === "won" ? next.amount - debt : 0;
+    assert.deepEqual(await balanceOf(next), { held: 0, available: left, total: left });
+    assert.equal(await owedBack(next), result === "won" ? 0 : debt);
+    assert.equal(await readStatus(next), result === "won" ? "eligible" : "held");
+    await assertBooks(next);
+  });
+}
+
+test("a transfer confirmed during a page view does not lose the seller's debt", async () => {
+  const first = await paidPayout("merchant");
+  const sent = await openSale(first);
+  await complete(sent.orderId);
+  await readStatus(sent);
+  await uncertainPayout(sent);
+  await chargeback(sent, "opened");
+  const debt = first.amount / 2;
+  await chargeback(first, "lost", { amount: (await getPayment(db, first.paymentId)).amount / 2 });
+  const [attempt] = await payoutTransferAttemptsForPayout(db, sent.id);
+  let view: Promise<unknown> | undefined;
+  await resolvePayoutTransferManually(beforeExecute(db, /INSERT INTO financial_journal_transactions/, async () => {
+    view = payoutLedgerForMerchant(other, sent.ownerId);
+    await Promise.race([view, isWaitingForRow()]);
+  }), { attemptId: attempt!.id, actor: admin(sent), outcome: "paid", providerReference: "TRF_confirmed", note: "Provider dashboard shows it paid." });
+  assert.ok(view, "the page must open during the confirmation");
+  await view;
+  assert.deepEqual(await balanceOf(sent), { held: 0, available: 0, total: 0 });
+  assert.equal(await owedBack(sent), debt);
+  await assertPagesLoad(sent);
+  await assertBooks(sent);
+});
+
+test("a refund queued while a page view corrects the same payment does not deadlock", async () => {
+  await executablePayout(); // Its money covers the refund.
+  const sale = await openSale(await executablePayout(), { isKnown: true });
+  await complete(sale.orderId);
+  await chargeback(sale, "lost", { amount: (await getPayment(db, sale.paymentId)).amount / 2 });
+  await overRelease(sale);
+  await db.execute("UPDATE payouts SET status = 'eligible', amount = $1 WHERE id = $2", [sale.amount, sale.id]);
+  await db.execute("UPDATE orders SET status = 'refund_requested' WHERE id = $1", [sale.orderId]);
+  let refund: Promise<unknown> | undefined;
+  await sync(sale, beforeExecute(db, /FROM payouts WHERE .* FOR UPDATE/, async () => {
+    refund = queuePaymentRefund(other, { actor: admin(sale), paymentId: sale.paymentId, provider: mockPaymentProvider, reason: "Approved refund", refundsEnabled: true });
+    refund.catch(() => undefined);
+    await isWaitingForRow();
+  }));
+  assert.ok(refund, "the refund must be queued during the page view");
+  await refund;
+  assert.deepEqual(await balanceOf(sale), { held: sale.amount / 2, available: 0, total: sale.amount / 2 });
+  await assertPagesLoad(sale);
+  await assertBooks(sale);
+});
+
+test("a correction uses the balances from after it waited for the payment", async () => {
+  const { next, debt } = await saleAfterDebt("merchant");
+  await complete(next.orderId);
+  await overRelease(next);
+  let isMoved = false;
+  // The same money goes back to held while the page view waits for the lock.
+  await sync(next, beforeExecute(db, /SELECT id FROM payments WHERE id = \$1 FOR SHARE/, async () => { await wrongRelease(next, -debt); isMoved = true; }));
+  assert.ok(isMoved, "the money must move before the lock");
+  assert.deepEqual(await balanceOf(next), { held: 0, available: next.amount - debt, total: next.amount - debt });
+  await assertBooks(next);
+});
+
+test("a wrong entry on a payment whose repaid debt was already corrected is refused", async () => {
+  const { next, debt } = await saleAfterDebt("merchant");
+  await complete(next.orderId);
+  await readStatus(next);
+  await wrongRelease(next, debt / 2);
+  await assert.rejects(readStatus(next), /Held settlement balance cannot be negative/);
+});
+
 test("a negative balance that no debt or refund explains is still refused", async () => {
   const payout = await executablePayout();
-  const account = (state: "held" | "available") => ({ ownerType: "merchant" as const, ownerId: payout.ownerId, accountCode: `merchant_payable_${state}`, accountClass: "liability" as const, normalSide: "credit" as const, currency: "NGN" as const });
-  await postJournalTransaction(db, { transactionType: "payable_release", sourceType: "payment", sourceId: payout.paymentId, sourceEventId: `wrong-${payout.id}`, idempotencyKey: `wrong-${payout.id}`, policyVersion: "platform-collected-ngn-v1", currency: "NGN", description: "Wrong release.", occurredAt: now(),
-    entries: [{ account: account("held"), direction: "debit", amount: 5_00, memo: "Wrong" }, { account: account("available"), direction: "credit", amount: 5_00, memo: "Wrong" }] });
+  await wrongRelease(payout, 5_00);
   await assert.rejects(readStatus(payout), /Held settlement balance cannot be negative/);
   await assert.rejects(queue(payout), /Held settlement balance cannot be negative/);
   await assert.rejects(chargeback(payout, "opened"), /Held settlement balance cannot be negative/);
@@ -942,6 +1062,44 @@ for (const owner of ["merchant", "creator"] as const) {
     const audits = await count("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_id = $1", sale.id);
     await sync(sale, db);
     assert.equal(await count("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_id = $1", sale.id), audits, "a second view writes nothing");
+    await assertBooks(sale);
+  });
+}
+
+for (const owner of ["merchant", "creator"] as const) {
+  test(`a chargeback opened during a page view leaves the ${owner} payout held`, async () => {
+    const sale = await openSale(await executablePayout(owner), { isKnown: true });
+    await complete(sale.orderId);
+    await sync(sale, beforeExecute(db, /SELECT \* FROM return_cases WHERE order_id/, async () => { await chargeback(sale, "opened", { on: other }); }));
+    const { status, amount, reason } = await getPayout(db, sale.id);
+    assert.deepEqual([status, amount, reason], ["held", 0, "Order has a dispute or refund review."]);
+    await chargeback(sale, "won");
+    await sync(sale, db);
+    assert.deepEqual([(await getPayout(db, sale.id)).status, (await getPayout(db, sale.id)).amount], ["eligible", sale.amount]);
+    await assertBooks(sale);
+  });
+}
+
+for (const owner of ["merchant", "creator"] as const) {
+  test(`a page view that changes nothing locks no payment, and a chargeback lost during it holds the ${owner} payout`, async () => {
+    const sale = await openSale(await executablePayout(owner), { isKnown: true });
+    await complete(sale.orderId);
+    await sync(sale, db);
+    // Every row lock changes xmax. It is a write, so each one makes the page wait for the disk.
+    const rowLock = async () => (await db.queryOne<{ xmax: string }>("SELECT xmax::text AS xmax FROM payments WHERE id = $1", [sale.paymentId]))!.xmax;
+    const before = await rowLock();
+    await sync(sale, db);
+    assert.equal(await rowLock(), before);
+
+    // An outdated row makes the view read this order on its own, with its ledger entries already posted.
+    await db.execute("UPDATE payouts SET reason = 'outdated' WHERE id = $1", [sale.id]);
+    let isLost = false;
+    const view = beforeExecute(db, /WHERE t\.transaction_type <> 'payout_transfer'/, async () => { await chargeback(sale, "lost", { on: other }); isLost = true; });
+    if (owner === "merchant") await payoutLedgerForMerchant(view, sale.ownerId);
+    else await creatorPayoutForOrder(view, sale.orderId);
+    assert.ok(isLost, "the chargeback must land between the balance reads");
+    const { status, amount } = await getPayout(db, sale.id);
+    assert.deepEqual([status, amount], ["held", 0]);
     await assertBooks(sale);
   });
 }
@@ -1002,6 +1160,28 @@ async function sync(payout: Payout, on: AppDatabase): Promise<void> {
 /** Posts the full release on its own, which is all an earlier version did. */
 async function overRelease(payout: Payout): Promise<void> {
   await ensurePaymentSettlement(db, { order: await getOrder(db, payout.orderId), payment: await getPayment(db, payout.paymentId), releaseState: "releasable" });
+}
+
+/** Moves money from held to available without a reason, or back when the amount is negative. */
+async function wrongRelease(payout: Payout, amount: number): Promise<void> {
+  const account = (state: "held" | "available") => ({ ownerType: "merchant" as const, ownerId: payout.ownerId, accountCode: `merchant_payable_${state}`, accountClass: "liability" as const, normalSide: "credit" as const, currency: "NGN" as const });
+  await postJournalTransaction(db, { transactionType: "payable_release", sourceType: "payment", sourceId: payout.paymentId, sourceEventId: `wrong-${payout.paymentId}`, idempotencyKey: `wrong-${payout.paymentId}`, policyVersion: "platform-collected-ngn-v1", currency: "NGN", description: "Wrong release.", occurredAt: now(),
+    entries: [{ account: account("held"), direction: amount > 0 ? "debit" : "credit", amount: Math.abs(amount), memo: "Wrong" }, { account: account("available"), direction: amount > 0 ? "credit" : "debit", amount: Math.abs(amount), memo: "Wrong" }] });
+}
+
+/** The same database, except that the first read that matches returns old rows. */
+function replaceRead(target: AppDatabase, statement: RegExp, rows: unknown[]): AppDatabase {
+  let pending = true;
+  const wrapped: AppDatabase = {
+    ...intercept(target, /(?!)/, async () => undefined),
+    query: async <T extends Record<string, unknown>>(sql: string, params?: Parameters<AppDatabase["query"]>[1]) => {
+      if (!pending || !statement.test(sql)) return await target.query<T>(sql, params);
+      pending = false;
+      return rows as T[];
+    },
+    transaction: (work, options) => target.transaction(() => work(wrapped), options),
+  };
+  return wrapped;
 }
 
 async function balanceOf(payout: Payout) {

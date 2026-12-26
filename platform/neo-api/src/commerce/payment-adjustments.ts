@@ -111,6 +111,8 @@ export async function queuePaymentRefund(
   }
 
   return await withOrderPayoutLocks(db, payment.id, order.id, async () => await db.transaction(async (transaction) => {
+    // A payout view that corrects this payment also locks this row first. The two would deadlock otherwise.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR NO KEY UPDATE", [payment.id]);
     const active = await transaction.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payment.id]);
     if (active) throw new Error("Another payment adjustment is already active.");
     const attemptId = randomUUID();

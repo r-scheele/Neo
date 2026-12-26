@@ -20,6 +20,7 @@ import {
   calculateCreatorCommission,
   correctOverRelease,
   debtsRepaidByPayment,
+  isSettlementPosted,
   ensurePaymentSettlement,
   recipientSettlementBalance,
   recipientSettlementBeforePayouts,
@@ -235,7 +236,8 @@ async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment
 
 /**
  * Posts one payment's settlement and returns what is available. A payment that stopped being confirmed since it was read has
- * nothing available and posts nothing.
+ * nothing available and posts nothing. The payment row is locked only when there is something to post: a row lock is a write,
+ * so locking every order on every page view would wait for the disk each time.
  */
 async function settleRecipient(
   db: AppDatabase,
@@ -247,17 +249,20 @@ async function settleRecipient(
   expected: (allocation: SettlementAllocation) => number,
 ): Promise<{ allocation: SettlementAllocation; available: number }> {
   return await db.transaction(async (transaction) => {
-    if (!await lockConfirmedPayment(transaction, payment.id)) {
-      return { allocation: (await settlementAllocationForPayment(transaction, { order, payment })).allocation, available: 0 };
-    }
-    const { allocation } = await ensurePaymentSettlement(transaction, { order, payment, releaseState: status === "eligible" ? "releasable" : "held" });
+    const releaseState = status === "eligible" ? "releasable" : "held";
+    const nothingAvailable = async () => ({ allocation: (await settlementAllocationForPayment(transaction, { order, payment })).allocation, available: 0 });
+    if (!await isSettlementPosted(transaction, payment.id, releaseState) && !await lockConfirmedPayment(transaction, payment.id)) return await nothingAvailable();
+    const { allocation } = await ensurePaymentSettlement(transaction, { order, payment, releaseState });
     const owned = { ...owner, paymentId: payment.id, currency: payment.currency };
     // One release covers both owners, so either owner's sync corrects both.
     const repaid = await debtsRepaidByPayment(transaction, payment.id);
     for (const { recipientType, recipientId } of repaid) await correctOverRelease(transaction, { paymentId: payment.id, recipientType, recipientId, currency: payment.currency });
     const recoveryOffset = repaid.find((debt) => debt.recipientType === owner.recipientType && debt.recipientId === owner.recipientId)?.amount ?? 0;
     const balance = await recipientSettlementBalance(transaction, owned);
-    assertRecipientLedgerBalance(await recipientSettlementBeforePayouts(transaction, owned), expected(allocation) - recoveryOffset, label);
+    const total = await recipientSettlementBeforePayouts(transaction, owned);
+    // Without the lock, a refund can change the total between these reads.
+    if (total !== expected(allocation) - recoveryOffset && !await lockConfirmedPayment(transaction, payment.id)) return await nothingAvailable();
+    assertRecipientLedgerBalance(total, expected(allocation) - recoveryOffset, label);
     return { allocation, available: balance.available };
   });
 }
@@ -265,6 +270,11 @@ async function settleRecipient(
 /** Whether the payment is confirmed now. The row lock makes a refund or lost chargeback wait until this transaction ends. */
 async function lockConfirmedPayment(transaction: AppDatabase, paymentId: string): Promise<boolean> {
   return (await transaction.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1 FOR SHARE", [paymentId]))?.status === "confirmed";
+}
+
+/** Whether the order is completed now. Read after the payment lock, so it sees a chargeback that has just opened. */
+async function isOrderCompleted(transaction: AppDatabase, orderId: string): Promise<boolean> {
+  return (await transaction.queryOne<{ status: string }>("SELECT status FROM orders WHERE id = $1", [orderId]))?.status === "completed";
 }
 
 /**
@@ -331,7 +341,14 @@ async function ensureOrderPayout(
   const settlementPolicy = settlementAllocationAuditSnapshot(requested.settlement);
 
   return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
-    const input = await lockConfirmedPayment(transaction, requested.payment.id)
+    const stored = await payoutForOrder(transaction, requested.recipientType, requested.recipientId, requested.order.id);
+    if (stored && (isInTransferState(stored) || (matchesPayout(stored, requested)
+      && (await latestPayoutSettlementPolicy(transaction, stored.id))?.policyVersion === settlementPolicy.policyVersion))) return stored;
+
+    // Something will be written, so check the payment and order again under the lock.
+    const isStillDue = await lockConfirmedPayment(transaction, requested.payment.id)
+      && (requested.status !== "eligible" || await isOrderCompleted(transaction, requested.order.id));
+    const input = isStillDue
       ? requested
       : { ...requested, amount: 0, reason: REFUND_REVIEW_REASON, scheduledFor: undefined, status: "held" as const };
     let existing = await payoutForOrder(transaction, input.recipientType, input.recipientId, input.order.id);
@@ -376,17 +393,12 @@ async function ensureOrderPayout(
       }
     }
 
-    if (["processing", "paid", "failed"].includes(existing.status)) {
+    if (isInTransferState(existing)) {
       return existing;
     }
 
     const priorSettlementPolicy = await latestPayoutSettlementPolicy(transaction, existing.id);
-    const payoutIsCurrent =
-      existing.status === input.status &&
-      existing.reason === input.reason &&
-      existing.amount === input.amount &&
-      existing.paymentId === input.payment.id &&
-      existing.currency === input.payment.currency;
+    const payoutIsCurrent = matchesPayout(existing, input);
     if (payoutIsCurrent && priorSettlementPolicy?.policyVersion === settlementPolicy.policyVersion) {
       return existing;
     }
@@ -422,6 +434,18 @@ async function ensureOrderPayout(
     });
     return updated;
   }));
+}
+
+function isInTransferState(payout: PayoutRecord): boolean {
+  return ["processing", "paid", "failed"].includes(payout.status);
+}
+
+function matchesPayout(existing: PayoutRecord, expected: { status: PayoutStatus; reason: string; amount: number; payment: PaymentRecord }): boolean {
+  return existing.status === expected.status &&
+    existing.reason === expected.reason &&
+    existing.amount === expected.amount &&
+    existing.paymentId === expected.payment.id &&
+    existing.currency === expected.payment.currency;
 }
 
 export async function getPayout(db: AppDatabase, id: string): Promise<PayoutRecord> {

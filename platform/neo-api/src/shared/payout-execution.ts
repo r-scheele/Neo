@@ -417,6 +417,8 @@ async function persistPayoutTransferSuccess(
 ): Promise<void> {
   const now = new Date().toISOString();
   await db.withAdvisoryLock(`payout-transfer:${command.payload.payoutId}`, async () => db.transaction(async (transaction) => {
+    // A payout sync holds this row while it uses the same money, for example to repay a debt.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR NO KEY UPDATE", [command.payload.paymentId]);
     const beforeAttempt = await getPayoutTransferAttempt(transaction, command.payload.attemptId);
     if (beforeAttempt.status === "paid") {
       if (beforeAttempt.providerReference !== providerResult.providerReference) throw new Error("Paid payout attempt has conflicting provider evidence.");

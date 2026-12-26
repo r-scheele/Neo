@@ -413,6 +413,17 @@ export async function platformClearingBalance(db: AppDatabase, currency: Currenc
   return row?.balance ?? 0;
 }
 
+/** Whether the entries `ensurePaymentSettlement` posts for this state are already there. */
+export async function isSettlementPosted(db: AppDatabase, paymentId: string, releaseState: SettlementReleaseState): Promise<boolean> {
+  const keys = [`payment:${paymentId}:capture-allocation`, `payment:${paymentId}:payable-release`];
+  const row = await db.queryOne<{ captured: boolean; released: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM financial_journal_transactions WHERE idempotency_key = $1) AS captured,
+            EXISTS (SELECT 1 FROM financial_journal_transactions WHERE idempotency_key = $2) AS released`,
+    keys,
+  );
+  return row!.captured && (row!.released || releaseState !== "releasable");
+}
+
 /** The debts one payment has repaid, for both of its owners. */
 export async function debtsRepaidByPayment(db: AppDatabase, paymentId: string): Promise<Array<{ recipientType: PayoutRecipientType; recipientId: string; amount: number }>> {
   const rows = await db.query<{ owner_type: PayoutRecipientType; owner_id: string; amount: number }>(
@@ -424,25 +435,20 @@ export async function debtsRepaidByPayment(db: AppDatabase, paymentId: string): 
 
 /**
  * A release moves a payment's full net amount. When part of the held money had already repaid a debt or gone back in a refund,
- * held ends below zero and available is too high by the same amount. This moves that amount back, once. Any other negative
- * balance is left alone, so the balance checks still refuse it.
+ * held ends below zero and available is too high by the same amount. This moves that amount back. Any other negative balance is
+ * left alone, so the balance checks still refuse it. The caller holds a transaction.
  */
 export async function correctOverRelease(db: AppDatabase, input: PaymentRecipient): Promise<void> {
   const { recipientType, recipientId, currency } = input;
-  const row = await db.queryOne<{ held: number | null; available: number | null; taken: number | null }>(
-    `SELECT SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $5) AS held,
-            SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $6) AS available,
-            SUM(e.amount) FILTER (WHERE a.account_code = $5 AND e.direction = 'debit'
-              AND t.transaction_type IN ('negative_balance_recovery', 'payment_refund', 'payment_reversal', 'payment_chargeback')) AS taken
-     FROM financial_journal_entries e
-     INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
-     INNER JOIN financial_accounts a ON a.id = e.account_id
-     WHERE t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2 AND a.owner_type = $3 AND a.owner_id = $4`,
-    [input.paymentId, currency, recipientType, recipientId, `${recipientType}_payable_held`, `${recipientType}_payable_available`],
-  );
-  const excess = -(row?.held ?? 0);
-  if (excess <= 0 || excess > (row?.available ?? 0) || excess > (row?.taken ?? 0)) return;
-  const key = `payment:${input.paymentId}:${recipientType}:release-correction`;
+  if (!await findOverRelease(db, input)) return;
+  // Every change to a payment's ledger locks the payment row first, so two of them cannot deadlock.
+  await db.queryOne("SELECT id FROM payments WHERE id = $1 FOR SHARE", [input.paymentId]);
+  // Read again: the balances can change while this waits for the lock.
+  const found = await findOverRelease(db, input);
+  if (!found) return;
+  const { excess } = found;
+  // An earlier version can take more from held after a correction, so a payment can need another one.
+  const key = `payment:${input.paymentId}:${recipientType}:release-correction:${found.corrections + 1}`;
   await postJournalTransaction(db, {
     transactionType: "payable_release_correction",
     sourceType: "payment",
@@ -458,6 +464,26 @@ export async function correctOverRelease(db: AppDatabase, input: PaymentRecipien
       entry(recipientAccount(recipientType, recipientId, "held", currency), "credit", excess, "Clear the overdrawn held balance."),
     ],
   });
+}
+
+async function findOverRelease(db: AppDatabase, input: PaymentRecipient): Promise<{ excess: number; corrections: number } | undefined> {
+  const { recipientType, recipientId, currency } = input;
+  const row = await db.queryOne<{ held: number | null; available: number | null; taken: number | null; corrections: number }>(
+    `SELECT SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $5) AS held,
+            SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $6) AS available,
+            SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $5
+              AND t.transaction_type IN ('negative_balance_recovery', 'payment_refund', 'payment_reversal', 'payment_chargeback', 'payable_release_correction')) AS taken,
+            COUNT(DISTINCT t.id) FILTER (WHERE t.transaction_type = 'payable_release_correction') AS corrections
+     FROM financial_journal_entries e
+     INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+     INNER JOIN financial_accounts a ON a.id = e.account_id
+     WHERE t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2 AND a.owner_type = $3 AND a.owner_id = $4`,
+    [input.paymentId, currency, recipientType, recipientId, `${recipientType}_payable_held`, `${recipientType}_payable_available`],
+  );
+  const excess = -(row?.held ?? 0);
+  // `taken` leaves out what earlier corrections returned, so no loss explains two corrections.
+  if (excess <= 0 || excess > (row?.available ?? 0) || excess > (row?.taken ?? 0)) return undefined;
+  return { excess, corrections: row?.corrections ?? 0 };
 }
 
 async function correctedSettlementBalance(db: AppDatabase, input: PaymentRecipient): Promise<RecipientSettlementBalance> {
@@ -533,7 +559,7 @@ export async function releaseSettlementReserve(
     if (lot.status === "released") continue;
     if (lot.status !== "active") throw new Error("Consumed reserve lots cannot be released.");
     // Reserved money may have repaid a debt since, so only what is still held goes back.
-    const { held } = await recipientSettlementBalance(db, { paymentId: lot.payment_id, recipientType: lot.owner_type, recipientId: lot.owner_id, currency: lot.currency });
+    const { held } = await correctedSettlementBalance(db, { paymentId: lot.payment_id, recipientType: lot.owner_type, recipientId: lot.owner_id, currency: lot.currency });
     const released = Math.min(lot.reserved_from_available, held);
     await postJournalTransaction(db, {
       transactionType: "settlement_reserve_release",
@@ -822,6 +848,8 @@ async function applyOutstandingSettlementRecovery(
       if (existing) return;
       const negative = await settlementNegativeBalance(transaction, { ownerType, ownerId, currency: input.currency });
       if (negative.amount === 0) return;
+      // A refund, chargeback or transfer of this payment can use the same held money.
+      await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR SHARE", [input.paymentId]);
       const balance = await recipientSettlementBalance(transaction, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency: input.currency });
       const amount = Math.min(negative.amount, balance.held);
       if (amount === 0) return;
