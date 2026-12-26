@@ -8,6 +8,7 @@ export async function stagingCommerceWriteRefusal(db: AppDatabase, env: RuntimeE
   if (!env.AUTOMATED_COMMERCE_WRITES_ENABLED || !env.CLOSED_BETA_PROVIDER_WRITES_ENABLED) {
     return "Staging checkout writes are disabled.";
   }
+  if (env.STAGING_OPEN_ACCESS_ENABLED) return;
   const phone = normalizeNigerianWhatsAppPhone(phoneNumber);
   if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone)
     || !await isClosedBetaPhoneAuthorized(db, closedBetaPolicy(env), phone)) {

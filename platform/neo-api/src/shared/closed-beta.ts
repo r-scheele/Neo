@@ -32,6 +32,7 @@ export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
     whatsappPhoneNumber: env.PUBLIC_WHATSAPP_PHONE_NUMBER,
     sandboxLogisticsEnabled: Boolean(env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED),
     sandboxPayoutsEnabled: Boolean(env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED),
+    allowAnyPhone: env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED),
   };
 }
 
@@ -42,7 +43,7 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
     ...providerBeta,
     enabled: providerBeta.enabled || openBeta,
     inviteToken: openBeta ? undefined : providerBeta.inviteToken,
-    allowAnyPhone: openBeta,
+    allowAnyPhone: openBeta || providerBeta.allowAnyPhone,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };
 }
@@ -54,7 +55,7 @@ export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,
     allowDurableEnrollments: false,
-    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED),
+    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED) || (env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED)),
   };
 }
 

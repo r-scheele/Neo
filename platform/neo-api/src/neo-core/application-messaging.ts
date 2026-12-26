@@ -24,7 +24,8 @@ type Submission = { workspaceId: string; instanceId: string; submissionId: strin
 type ProgrammeFacts = { definition_id: string; version_id: string; status: string; submission_status: string; closes_at: string | null };
 type ChannelPolicy = { enabled: boolean; route_key: string; currency: string; estimated_minor_units: number; limit_minor_units: number };
 type StagingWhatsAppPolicy = {
-  recipients: ReadonlySet<string>;
+  /** Undefined lets staging message any recipient. */
+  recipients?: ReadonlySet<string>;
   certifyRoute?: (db: AppDatabase, routeId: string) => Promise<void>;
 };
 
@@ -717,7 +718,7 @@ export async function dispatchNeoApplicationMessage(
     if (!adapter) throw new NeoApplicationMessagingError("blocked", "The channel adapter is unavailable.");
     if (stagingWhatsApp && current.channel === "whatsapp") {
       const recipient = await tx.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id = $1 FOR SHARE", [current.recipient_user_id]);
-      if (!recipient || !stagingWhatsApp.recipients.has(recipient.phone_number)) {
+      if (!recipient || (stagingWhatsApp.recipients && !stagingWhatsApp.recipients.has(recipient.phone_number))) {
         await tx.execute(
           "UPDATE neo_application_messages SET status = 'failed', dispatch_token = NULL, actual_minor_units = 0 WHERE workspace_id = $1 AND id = $2",
           identity,
