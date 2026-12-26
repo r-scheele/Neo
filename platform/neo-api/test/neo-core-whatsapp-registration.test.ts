@@ -79,6 +79,8 @@ test("signed WhatsApp registration starts, resumes, and confirms one participant
       ...mockWhatsAppProvider,
       // The configured receiving route uses the Meta provider ID. All transport remains in memory.
       name: "meta",
+      // Only the single parser is overridden below; the inherited mock batch parser cannot read Meta payloads.
+      parseInboundWebhookBatch: undefined,
       parseInboundWebhook(rawBody) {
         return JSON.parse(rawBody).object === "whatsapp_business_account"
           ? metaParser.parseInboundWebhook(rawBody) : mockWhatsAppProvider.parseInboundWebhook(rawBody);
