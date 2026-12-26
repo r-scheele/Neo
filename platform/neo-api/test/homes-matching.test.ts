@@ -49,7 +49,7 @@ test("Browsing sorts all available rentals and finds older matches beyond the fi
   await runMigrations(db);
   try {
     const cheap = await seedListing(db, "+2348100000101", "Gwarinpa", 9.0765, 7.3986, { rentMinorUnits: 100_000_000 });
-    await db.execute("UPDATE homes_listings SET published_at='2026-08-02T10:00:00.000Z' WHERE id=$1", [cheap.id]);
+    await db.execute("UPDATE homes_listings SET published_at='2026-08-02T10:00:00.000Z',apartment_type='Studio' WHERE id=$1", [cheap.id]);
     let monthlyId = "";
     for (let index = 0; index < 100; index++) {
       const listing = await seedListing(db, `+23481${String(index).padStart(8, "0")}`, "Wuse", 9.0765, 7.3986, index === 0 ? { rentMinorUnits: 10_000_000, rentPeriod: "monthly" } : {});
@@ -58,6 +58,7 @@ test("Browsing sorts all available rentals and finds older matches beyond the fi
     const query = context.mock.method(db, "query", db.query.bind(db));
     const now = "2026-08-03T13:00:00.000Z";
     assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: { areaLabel: "Gwarinpa" }, now }), [cheap.id]);
+    assert.deepEqual(await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: { apartmentType: "Studio" }, now }), [cheap.id]);
     const sorted = await findHomesRequestedListings(db, { tenantId: "neo-homes", criteria: {}, sort: "rent_asc", now });
     assert.equal(sorted.length, 30);
     assert.deepEqual(sorted.slice(0, 2), [cheap.id, monthlyId]);

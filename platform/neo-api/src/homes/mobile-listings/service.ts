@@ -16,6 +16,7 @@ import {
   getOrCreateHomesParticipant,
   homesListingMissingFields,
   homesListingReviewSummary,
+  listHomesFeesByListing,
   listHomesListingFees,
   listHomesListingMedia,
   publishHomesListing,
@@ -773,6 +774,41 @@ export async function getHomesMobilePublishedListing(
   };
   const media = await listHomesListingMedia(db, scope, "approved");
   return {
+    ...publicListingFacts(row, await listHomesListingFees(db, scope)),
+    media: media.map((item) => ({
+      id: item.id,
+      classification: item.classification,
+      mediaType: item.mediaType,
+      status: "approved" as const,
+      originalName: item.originalName,
+      contentType: item.contentType,
+      byteSize: item.byteSize,
+      createdAt: item.createdAt,
+      ...(item.approvedAt ? { approvedAt: item.approvedAt } : {}),
+    })),
+  };
+}
+
+/** Browse cards in the order asked for: the same public projection, without reading the media browse never shows. */
+export async function listHomesMobileBrowseCards(
+  db: AppDatabase,
+  input: { tenantId: string; listingIds: string[] },
+): Promise<HomesMobileListingPublicView[]> {
+  if (!input.listingIds.length) return [];
+  const rows = await db.query<ListingRow>(
+    `SELECT ${LISTING_COLUMNS} FROM homes_listings WHERE id = ANY($1) AND tenant_id = $2 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $3)`,
+    [input.listingIds, input.tenantId, new Date().toISOString()],
+  );
+  const fees = await listHomesFeesByListing(db, input.tenantId, input.listingIds);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return input.listingIds.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [{ ...publicListingFacts(row, fees.get(id) ?? []), media: [] }] : [];
+  });
+}
+
+function publicListingFacts(row: ListingRow, fees: HomesListingFee[]): Omit<HomesMobileListingPublicView, "media"> {
+  return {
     id: row.id,
     status: "published",
     apartmentType: row.apartment_type ?? undefined,
@@ -786,18 +822,7 @@ export async function getHomesMobilePublishedListing(
     areaLabel: publicHomesAreaLabel(row.area_label),
     publishedAt: row.published_at ?? undefined,
     expiresAt: row.expires_at ?? undefined,
-    fees: (await listHomesListingFees(db, scope)).map(mapFeeView),
-    media: media.map((item) => ({
-      id: item.id,
-      classification: item.classification,
-      mediaType: item.mediaType,
-      status: "approved" as const,
-      originalName: item.originalName,
-      contentType: item.contentType,
-      byteSize: item.byteSize,
-      createdAt: item.createdAt,
-      ...(item.approvedAt ? { approvedAt: item.approvedAt } : {}),
-    })),
+    fees: fees.map(mapFeeView),
   };
 }
 

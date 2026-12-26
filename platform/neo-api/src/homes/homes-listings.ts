@@ -497,6 +497,22 @@ export async function listHomesListingFees(db: AppDatabase, scope: HomesListingS
   return rows.map(mapFee);
 }
 
+/** Fees for several listings in one read, each list in the order listHomesListingFees returns. */
+export async function listHomesFeesByListing(db: AppDatabase, tenantId: string, listingIds: string[]): Promise<Map<string, HomesListingFee[]>> {
+  const rows = await db.query<FeeRow>(
+    `SELECT f.id, f.listing_id, f.label, f.amount_minor_units, f.currency, f.cadence, f.due_timing, f.refundable, f.upfront_periods, f.source_event_id
+     FROM homes_listing_fees f JOIN homes_listings l ON l.id = f.listing_id AND l.tenant_id = f.tenant_id AND l.owner_participant_id = f.owner_participant_id
+     WHERE f.tenant_id = $1 AND f.listing_id = ANY($2) ORDER BY f.label, f.id`,
+    [tenantId, listingIds],
+  );
+  const fees = new Map<string, HomesListingFee[]>();
+  for (const row of rows) {
+    const list = fees.get(row.listing_id);
+    if (list) list.push(mapFee(row)); else fees.set(row.listing_id, [mapFee(row)]);
+  }
+  return fees;
+}
+
 export async function listHomesListingMedia(
   db: AppDatabase,
   scope: HomesListingScope,
