@@ -139,3 +139,11 @@ test("SearXNG results become https links, and blocked engines are a failure rath
   assert.deepEqual(await reply({ results: [], unresponsive_engines: [["duckduckgo", "CAPTCHA"]] }), { status: "unavailable", reason: "provider_error" });
   assert.deepEqual(await reply({ results: [] }), { status: "unavailable", reason: "empty" });
 });
+
+test("free searches never use up the paid service's monthly allowance", async () => {
+  const answer = (async () => new Response(JSON.stringify({ results: [{ url: "https://public.example/a" }], data: { web: [{ url: "https://public.example/a" }] } }), { status: 200 })) as unknown as typeof fetch;
+  const free = createSearxngSearchProvider(db, { baseUrl: "http://searxng:8080", fetch: answer });
+  for (const id of ["a", "b", "c"]) await free.lookup(request("fares", id));
+  const paid = createFirecrawlSearchProvider(db, { apiKey: "test-key", monthlyCredits: 2, fetch: answer });
+  assert.equal((await paid.lookup(request("fares", "d"))).status, "ok");
+});

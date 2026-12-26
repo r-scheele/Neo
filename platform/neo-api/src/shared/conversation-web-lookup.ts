@@ -110,6 +110,8 @@ const SEARCH_CREDITS = 2;
 const DEFAULT_MONTHLY_CREDITS = 500;
 const DEFAULT_DAILY_SEARCHES_PER_PERSON = 20;
 const SEARCH_ACTION = "web_lookup.search";
+/** Free searches count toward a person's daily limit but never toward the paid service's monthly allowance. */
+const FREE_SEARCH_ACTOR = "web-lookup:searxng";
 
 /** Emails and phone, account or ID numbers never leave Neo in a search. Prices and years stay. */
 function searchQuery(query: string): string {
@@ -128,10 +130,10 @@ async function reserveSearch(db: AppDatabase, participantUserId: string, limits:
   return db.withAdvisoryLock("web-lookup-budget", async () => {
     if (await count("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'web_lookup' AND entity_id = $1 AND action = $2 AND created_at >= $3",
       [participantUserId, SEARCH_ACTION, dayAgo]) >= limits.daily) return "limit";
-    if (limits.monthlyCredits !== undefined && (await count("SELECT COUNT(*) AS count FROM audit_logs WHERE action = $1 AND created_at >= $2", [SEARCH_ACTION, month]) + 1) * SEARCH_CREDITS > limits.monthlyCredits) return "budget";
+    if (limits.monthlyCredits !== undefined && (await count("SELECT COUNT(*) AS count FROM audit_logs WHERE action = $1 AND created_at >= $2 AND actor_id <> $3", [SEARCH_ACTION, month, FREE_SEARCH_ACTOR]) + 1) * SEARCH_CREDITS > limits.monthlyCredits) return "budget";
     // The query itself is not recorded here: it already sits in the chat history, which erasure covers.
     await insertAuditLogAsync(db, {
-      actor: { actorType: "system", actorId: "web-lookup" }, action: SEARCH_ACTION,
+      actor: { actorType: "system", actorId: limits.monthlyCredits === undefined ? FREE_SEARCH_ACTOR : "web-lookup" }, action: SEARCH_ACTION,
       entityType: "web_lookup", entityId: participantUserId, before: null, after: null,
     });
     return undefined;
