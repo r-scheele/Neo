@@ -266,7 +266,8 @@ function isNigerianPhoneDigits(value: string): boolean {
 }
 
 function moneyParts(text: string, market: Market) {
-  const input = text.trim().toLowerCase();
+  // A message can break a written amount over two lines.
+  const input = text.trim().toLowerCase().replace(/\s+/g, " ");
   const denomination = input.replace(market.currencyLabel, "").trim();
   const suffix = denomination.match(/[a-z]+$/)?.[0];
   const multiplier = suffix && Object.hasOwn(market.shorthand, suffix) ? market.shorthand[suffix] : undefined;

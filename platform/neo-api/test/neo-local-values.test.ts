@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseLocalDate, parseLocalMobile, parseLocalMoney } from "../src/shared/local-values";
+import { parseLocalDate, parseLocalMobile, parseLocalMoney, scanLocalValues } from "../src/shared/local-values";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
 import { parseNigerianPriceConstraint } from "../src/commerce/commerce-language";
 import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
@@ -51,6 +51,15 @@ test("NGN resolves in integer kobo with source and correct qualifier", () => {
   const inferredRange = parseLocalMoney("2 to 3m");
   assert.ok(inferredRange.ok && inferredRange.value.qualifier === "range");
   assert.equal(inferredRange.value.minimumMinorUnits, 200_000_000);
+});
+
+test("a written amount may continue on the next line", () => {
+  for (const mode of [undefined, "search", "reply", "listing"] as const) {
+    for (const source of ["one hundred\nfifty thousand naira", "one\nhundred and\r\nfifty thousand naira", "one  hundred fifty\tthousand naira"]) {
+      const amounts = scanLocalValues(`rent ${source} Lekki`, mode).amounts;
+      assert.deepEqual(amounts.map(({ token, money }) => [token, money.ok && money.value.qualifier !== "range" && money.value.minorUnits]), [[source, 15_000_000]]);
+    }
+  }
 });
 
 test("source-local days and times are stable through Lagos midnight", () => {
