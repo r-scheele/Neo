@@ -788,10 +788,12 @@ async function openCheckoutForm(db: AppDatabase, options: { env?: Partial<Runtim
   return {
     fixture, server, hidden, variantId,
     open: async () => hidden(await (await fetch(url)).text()),
-    send: async (fields: Record<string, string>) => {
+    send: async (fields: Record<string, string>, query = "") => {
       const { affiliateCode: _unregistered, ...rest } = fields;
-      const response = await fetch(url.replace("?ref=ADA10", ""), { method: "POST", body: new URLSearchParams({ ...typed, paymentMethod: "bank_transfer", ...rest }) });
-      return { status: response.status, html: await response.text() };
+      const response = await fetch(url.replace("?ref=ADA10", query), { method: "POST", body: new URLSearchParams({ ...typed, paymentMethod: "bank_transfer", ...rest }) });
+      const html = await response.text();
+      if (response.status === 400) assert.equal(response.headers.get("cache-control"), "private, no-store");
+      return { status: response.status, html };
     },
     setPrice: async (price: number, id = variantId) => { await db.execute("UPDATE product_variants SET price = $1 WHERE id = $2", [price, id]); },
     written: async () => await db.queryOne(
@@ -823,10 +825,17 @@ test("web checkout asks again when the price rose while the form was open", asyn
       assert.match(question.html, /The price went up while you were filling in this form\./);
       assert.match(question.html, /Price for one: was NGN 18,500\.00, now NGN 20,000\.00/);
       assert.match(question.html, /Total for 2: was NGN 37,000\.00, now NGN 40,000\.00/);
-      assert.match(question.html, /Nothing has been ordered or paid\./);
+      assert.match(question.html, /This order has not been placed, and you have not paid for it\./);
       assert.equal(question.html.match(/type="submit"/g)?.length, 1);
       assert.match(question.html, /type="submit">Order at NGN 20,000\.00 each</);
       assertTypedValuesKept(question.html);
+      const fromCreator = await form.send(shown, "?ref=ADA10");
+      assert.equal(form.hidden(fromCreator.html).affiliateCode, "ADA10");
+      assert.match(fromCreator.html, /<form [^>]*action="[^"]*\/checkout\?ref=ADA10"/);
+      // More than the shop has: no total for a number that cannot be sold.
+      const tooMany = await form.send({ ...shown, quantity: "999" });
+      assert.equal(tooMany.status, 400);
+      assert.doesNotMatch(tooMany.html, /Total for/);
 
       // It rose again before the buyer agreed, so the answer no longer covers it.
       await form.setPrice(21_000_00);
@@ -865,6 +874,11 @@ test("web checkout price field is only compared and never sets a price", async (
       assert.equal(await sold(shown), 15_000_00);
       await form.setPrice(30_000_00);
       assert.equal(await sold(openedBeforeDeploy), 30_000_00);
+      for (const unreadable of ["-5 <b>", "1e3", "18500.00", " 1", "1\n", "0x10", "9".repeat(16)]) {
+        const response = await form.send({ ...shown, shownPrice: unreadable, quantity: "0" });
+        assert.match(response.html, /Quantity must be/);
+        assert.equal(form.hidden(response.html).shownPrice, String(30_000_00), unreadable);
+      }
       assert.equal(await sold({ ...shown, shownPrice: "-5 <b>" }), 30_000_00);
 
       // A page shown again for another mistake keeps the typed values and the lowest price seen.

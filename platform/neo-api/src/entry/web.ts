@@ -714,7 +714,7 @@ export async function webResponseForRequest(
       const currentPage = shownVariantId ? await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "") : undefined;
       if (!currentPage) return notFoundResponse("We could not find that product for checkout.");
       const message = "The option you were ordering is no longer available. Check the option and price shown here before you order.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(currentPage, message, url.searchParams.get("ref") ?? undefined, form, "option") };
+      return checkoutFormResponse(currentPage, message, url.searchParams.get("ref") ?? undefined, form, "option");
     }
 
     if (method === "GET") {
@@ -734,9 +734,9 @@ export async function webResponseForRequest(
       if (error instanceof CheckoutPriceRoseError) {
         // The price may have changed after the page was read, so ask about the one the order would have used.
         productPage.selected.variant.price = error.price;
-        return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined, form, "price") };
+        return checkoutFormResponse(productPage, message, url.searchParams.get("ref") ?? undefined, form, "price");
       }
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined, form) };
+      return checkoutFormResponse(productPage, message, url.searchParams.get("ref") ?? undefined, form);
     }
   }
 
@@ -1498,6 +1498,11 @@ export function renderSellerWaitlistPage(error?: string, notice?: string): strin
   );
 }
 
+/** The form shown again holds the buyer's name, phone and address, so no cache may keep it. */
+function checkoutFormResponse(...page: Parameters<typeof renderCheckoutPage>): WebResponse {
+  return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(...page), headers: { "Cache-Control": "private, no-store" } };
+}
+
 /** `form` is what the buyer sent, shown again. `asks` says what changed since, and the form then continues on what is shown now. */
 export function renderCheckoutPage(page: PublicProductPage, error?: string, affiliateCode?: string, form?: URLSearchParams, asks?: "price" | "option"): string {
   const product = page.selected.product;
@@ -1575,7 +1580,7 @@ function checkoutQuestion(page: PublicProductPage, message: string, quantity: nu
               ${variantOption(variant)}
               ${amount("Price for one", 1)}
               ${Number.isInteger(quantity) && quantity > 1 && quantity <= availableForSale ? amount(`Total for ${quantity}`, quantity) : ""}
-              <p>Nothing has been ordered or paid. To go on, press the button at the end of this form.</p>
+              <p>This order has not been placed, and you have not paid for it. To go on, press the button at the end of this form.</p>
             </div>`;
 }
 
