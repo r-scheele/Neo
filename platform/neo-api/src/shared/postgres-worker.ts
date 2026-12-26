@@ -128,6 +128,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   }
   if (request.operation === "close") {
     const clients = new Set([...transactions.values(), ...locks.values()].map((entry) => entry.client));
+    const reserved = new Set([...transactions.values()].filter((entry) => entry.timer).map((entry) => entry.client));
+    // Take no new work from here on, or interrupted work could be recorded as failed for good.
+    // Interrupted work can run again after a restart, so the server waits for its queue before it closes the database.
+    const ended = Promise.all([pool?.end(), reservedPool?.end()]);
     // Forget the work before undoing it: a commit that arrives later must fail, not report a save that was rolled back.
     for (const { timer } of transactions.values()) clearTimeout(timer);
     // An unlock still running must not release its connection too.
@@ -135,10 +139,15 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     transactions.clear();
     locks.clear();
     await Promise.all([...clients].map(async (client) => {
-      try { await client.query("ROLLBACK"); await client.query("SELECT pg_advisory_unlock_all()"); client.release(); }
-      catch { client.release(true); }
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      const undone = client.query("ROLLBACK").then(() => client.query("SELECT pg_advisory_unlock_all()")).then(() => true, () => false);
+      // The reserved connection keeps a time limit, so a dead network cannot hold up closing.
+      const late = new Promise<boolean>((resolve) => { if (reserved.has(client)) limit = setTimeout(resolve, 3_000, false); });
+      const clean = await Promise.race([undone, late]);
+      clearTimeout(limit);
+      client.release(!clean);
     }));
-    await Promise.all([pool?.end(), reservedPool?.end()]);
+    await ended;
     pool = undefined;
     reservedPool = undefined;
     if (dropSchemaOnClose && testSchema && databaseUrl) {

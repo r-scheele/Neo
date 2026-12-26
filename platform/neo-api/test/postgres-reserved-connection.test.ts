@@ -7,6 +7,29 @@ import { bindReservedConnection, openDatabase, openTestDatabase, testPostgresDat
 const code = (expected: string) => (error: Error & { code?: string }) => error.code === expected;
 const pidOf = async (db: { queryOne: ReturnType<typeof openTestDatabase>["queryOne"] }) => (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid;
 
+/** Once killed, neither side hears from the other again, not even that it closed. */
+async function breakableNetwork() {
+  const target = new URL(testPostgresDatabaseUrl());
+  const sockets: Socket[] = [];
+  let dead = false;
+  const network = createServer((client) => {
+    const server = connect(Number(target.port || 5432), target.hostname);
+    for (const [from, to] of [[client, server], [server, client]] as const) {
+      sockets.push(from);
+      from.on("data", (data) => { if (!dead) to.write(data); }).on("error", () => {}).on("close", () => { if (!dead) to.destroy(); });
+    }
+  });
+  await new Promise<void>((resolve) => network.listen(0, "127.0.0.1", resolve));
+  const url = new URL(target);
+  url.hostname = "127.0.0.1";
+  url.port = String((network.address() as AddressInfo).port);
+  return {
+    url: url.href,
+    kill() { dead = true; },
+    end() { dead = false; for (const socket of sockets) socket.destroy(); network.close(); },
+  };
+}
+
 test("work on the reserved connection always ends, and never leaves its transaction open", { timeout: 60_000 }, async (context) => {
   const db = openTestDatabase();
   const observer = openDatabase(testPostgresDatabaseUrl());
@@ -51,26 +74,12 @@ test("work on the reserved connection always ends, and never leaves its transact
 
     await context.test("a lock is freed when the network dies while the work holds it", async () => {
       const key = `reserved-${randomUUID()}`;
-      const target = new URL(testPostgresDatabaseUrl());
-      const sockets: Socket[] = [];
-      let dead = false;
-      // Once dead, neither side hears from the other again, not even that it closed.
-      const network = createServer((client) => {
-        const server = connect(Number(target.port || 5432), target.hostname);
-        for (const [from, to] of [[client, server], [server, client]] as const) {
-          sockets.push(from);
-          from.on("data", (data) => { if (!dead) to.write(data); }).on("error", () => {}).on("close", () => { if (!dead) to.destroy(); });
-        }
-      });
-      await new Promise<void>((resolve) => network.listen(0, "127.0.0.1", resolve));
-      const url = new URL(target);
-      url.hostname = "127.0.0.1";
-      url.port = String((network.address() as AddressInfo).port);
-      const remote = openDatabase(url.href);
+      const network = await breakableNetwork();
+      const remote = openDatabase(network.url);
       try {
         await assert.rejects(bindReservedConnection(() => remote.transaction(async (tx) => {
           await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
-          dead = true;
+          network.kill();
           await new Promise(() => {});
         }), 500), code("55P03"));
         await observer.transaction(async (tx) => {
@@ -78,9 +87,7 @@ test("work on the reserved connection always ends, and never leaves its transact
           await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
         });
       } finally {
-        dead = false;
-        for (const socket of sockets) socket.destroy();
-        network.close();
+        network.end();
         await remote.close();
       }
     });
@@ -145,4 +152,41 @@ test("closing during a save never reports a save that was undone", { timeout: 60
   } finally {
     await observer.close();
   }
+});
+
+test("closing takes no new work while it waits for a slow statement", { timeout: 60_000 }, async () => {
+  const observer = openTestDatabase();
+  try {
+    await observer.execute("CREATE TABLE closing_failure (id INTEGER)");
+    const schema = (await observer.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+    const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const slow = db.transaction(async (tx) => { await tx.query("SELECT 1"); started(); await tx.query("SELECT pg_sleep(1)"); }).catch(() => {});
+    await running;
+    let closing: Promise<void> | undefined;
+    // Interrupted work must not be able to record itself as failed.
+    const interrupted = db.withAdvisoryLock(`closing-${randomUUID()}`, async () => { closing = db.close(); await new Promise((resolve) => setTimeout(resolve, 50)); })
+      .catch(() => db.execute("INSERT INTO closing_failure VALUES (1)")).then(() => "recorded", () => "refused");
+    assert.equal(await interrupted, "refused");
+    await Promise.all([closing, slow]);
+    assert.equal((await observer.query("SELECT id FROM closing_failure")).length, 0);
+  } finally {
+    await observer.close();
+  }
+});
+
+test("a dead network under the reserved connection does not hold up closing", { timeout: 60_000 }, async () => {
+  const network = await breakableNetwork();
+  const db = openDatabase(network.url);
+  let started!: () => void;
+  const running = new Promise<void>((resolve) => { started = resolve; });
+  void bindReservedConnection(() => db.transaction(async (tx) => { await tx.query("SELECT 1"); network.kill(); started(); await new Promise(() => {}); }), 30_000)().catch(() => {});
+  await running;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<string>((resolve) => { timer = setTimeout(resolve, 15_000, "still closing"); });
+  const result = await Promise.race([db.close().then(() => "closed", (error: Error) => error.message), limit]);
+  clearTimeout(timer);
+  network.end();
+  assert.equal(result, "closed");
 });
