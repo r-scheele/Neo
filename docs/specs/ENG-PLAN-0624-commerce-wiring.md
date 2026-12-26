@@ -42,8 +42,8 @@ typed number/ordinal/label resolution is safe and the exact-quote confirmation b
 **Bound** means the outbound row or button id is swapped for an engine control id when the message is sent inside an
 inbound turn (`whatsapp/neo-commerce/src/commerce-bound-choices.ts`). The offer is stored in session metadata
 (`presentation.choiceOffer`) against the records the turn leaves selected. A tap resolves only for that conversation,
-while those records are unchanged, before the 30-minute conversation window ends, and until newer bound choices are
-sent. A typed exact label also needs the message to be the latest thing Neo said. Typed numbers and words are still
+while those records are unchanged, before it expires (30 minutes; 24 hours for a seller's order-card buttons), and until
+newer bound choices are sent. A greeting's Continue / Cancel keeps the offer before it. A typed exact label also needs the message to be the latest thing Neo said. Typed numbers and words are still
 read by the existing parsers. A resolved reply is the original id, so reviews and confirmations are unchanged.
 
 | Choice point | Status |
@@ -125,6 +125,7 @@ confirmation paths that do are unchanged.
 Old category rows used the label as the row id; new rows use opaque ids that live for 15 minutes. A late
 tap now gets the out-of-date reply instead of browsing. Rows sent before this change still work.
 
-Bound rows and buttons live for 30 minutes and are retired by the next set of bound choices, including the Continue /
-Cancel buttons a greeting sends mid-task. A later tap gets the out-of-date reply. Messages sent before this change
+Bound rows and buttons live for 30 minutes, order-card buttons for 24 hours, and are retired by the next set of bound
+choices other than a greeting's. A later tap gets the out-of-date reply, except that an expired order card for the
+selected order gets a fresh card. A second tap with nothing in between repeats the first reply and runs nothing. Messages sent before this change
 still carry the old ids and behave as before. Coverage: `platform/neo-api/test/commerce-bound-choices.test.ts`.

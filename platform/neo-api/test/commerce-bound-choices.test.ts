@@ -7,9 +7,15 @@ import { createAddress, createMerchant, createStore, createUser } from "../src/c
 import { createOrderFromVariant, getOrder } from "../src/commerce/orders";
 import type { ChatIntent, ChatRoleContext } from "../src/shared/commerce-conversation-contracts";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { initiatePayment } from "../src/shared/payments";
-import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
-import { getChatSession, ingestWhatsAppWebhook, processWhatsAppPaymentWebhook, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
+import { initiatePayment, mockPaymentProvider } from "../src/shared/payments";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
+import type { WhatsAppProvider } from "../src/shared/whatsapp-contracts";
+import { openSupportCase } from "../src/shared/support";
+import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { getChatSession, ingestWhatsAppWebhook, mockConversationPlanner, processWhatsAppPaymentWebhook, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { bindChoices } from "../../../whatsapp/neo-commerce/src/commerce-bound-choices";
 
 /**
  * #624: Commerce rows and buttons whose id names no record (a position, a bare verb) are sent with engine control
@@ -146,9 +152,8 @@ test("a tap from another chat, after the list changed, or after expiry changes n
     const listed = await search(db);
     const row = choices(listed)[0]!;
 
-    // A newer set of choices supersedes the list even when the records did not change.
-    const greeted = await ingest(db, "hello", BUYER);
-    assert.ok(choices(greeted).some((item) => CONTROL_ID.test(item.id)), JSON.stringify(choices(greeted)));
+    // A newer list supersedes the old one even when the records did not change.
+    await search(db);
     await assertOutOfDate(db, listed.session.id, () => tap(db, row.id, BUYER));
 
     const other = await search(db, OTHER_BUYER);
@@ -227,5 +232,214 @@ test("two chats handled at the same time each get their own bound rows", async (
     const shown = await recommended(db, mine.session.id);
     await tap(db, choices(mine)[1]!.id, BUYER);
     assert.equal(await selectedVariant(db, mine.session.id), shown[1]!.variantId);
+  });
+});
+
+/** Moves a session's bound offers, and optionally its last activity, into the past. */
+async function age(db: AppDatabase, sessionId: string, milliseconds: number, options: { idle?: boolean } = {}): Promise<void> {
+  const session = await getChatSession(db, sessionId);
+  const metadata = session.metadata as { presentation: Record<string, { expiresAt?: string } | undefined> };
+  for (const offer of [metadata.presentation.choiceOffer, metadata.presentation.heldChoiceOffer]) {
+    if (offer?.expiresAt) (offer as { expiresAt: string }).expiresAt = new Date(Date.parse(offer.expiresAt) - milliseconds).toISOString();
+  }
+  await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [JSON.stringify(metadata), sessionId]);
+  if (options.idle) await db.execute("UPDATE chat_sessions SET last_message_at = $1 WHERE id = $2", [new Date(Date.parse(session.lastMessageAt) - milliseconds).toISOString(), sessionId]);
+}
+
+const MINUTE = 60_000;
+
+/** A seller whose open order card offers "Mark preparing". */
+async function cardToPrepare(db: AppDatabase): Promise<{ sessionId: string; orderId: string; button: Choice; card: Result }> {
+  const { orderIds } = await seed(db, { paidOrders: true });
+  const list = await sellerList(db);
+  const opened = await tap(db, choices(list)[0]!.id, SELLER);
+  const review = await tap(db, choice(opened, "Accept order").id, SELLER);
+  const card = await tap(db, choice(review, "Confirm acceptance").id, SELLER);
+  const selected = await selectedOrder(db, list.session.id);
+  assert.ok(selected && orderIds.includes(selected));
+  return { sessionId: list.session.id, orderId: selected, button: choice(card, "Mark preparing"), card };
+}
+
+const bodyOf = (result: Result) => result.outboundMessage?.body ?? "";
+const orderStatuses = (db: AppDatabase) => db.query("SELECT id, status FROM orders ORDER BY id");
+
+test("a second tap on a completed action sends the current state again and does not act again", async () => {
+  await withDb(async (db) => {
+    const { sessionId, orderId, button } = await cardToPrepare(db);
+    const done = await tap(db, button.id, SELLER, "prepare-once");
+    assert.equal((await getOrder(db, orderId)).status, "preparing");
+    const before = await snapshot(db, sessionId);
+    const orders = await orderStatuses(db);
+
+    const again = await tap(db, button.id, SELLER, "prepare-twice");
+    assert.equal(bodyOf(again), bodyOf(done));
+    assert.doesNotMatch(bodyOf(again), /out of date/);
+    assert.equal(again.message.body, "Mark preparing");
+    assert.deepEqual(await orderStatuses(db), orders);
+    assert.deepEqual((await snapshot(db, sessionId) as { metadata: { sellerOrders: unknown } }).metadata.sellerOrders, (before as { metadata: { sellerOrders: unknown } }).metadata.sellerOrders);
+    // The card that came back still works.
+    await tap(db, choice(again, "Mark ready").id, SELLER);
+    assert.equal((await getOrder(db, orderId)).status, "ready_for_dispatch");
+  });
+});
+
+test("a second tap on Cancel this task repeats the cancellation reply", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    await search(db);
+    const greeted = await ingest(db, "hello", BUYER);
+    const cancel = choice(greeted, "Cancel this task");
+    const cancelled = await tap(db, cancel.id, BUYER, "cancel-once");
+    const again = await tap(db, cancel.id, BUYER, "cancel-twice");
+    assert.equal(bodyOf(again), bodyOf(cancelled));
+    assert.equal(again.session.state, cancelled.session.state);
+  });
+});
+
+test("under outbox delivery a second tap does not supersede the reply that is still queued", async () => {
+  await withDb(async (db) => {
+    const { sessionId, orderId, button } = await cardToPrepare(db);
+    const delivered: string[] = [];
+    let holding = true;
+    const provider: WhatsAppProvider = {
+      ...mockWhatsAppProvider,
+      sendMessage(message) {
+        if (holding) throw new TransientProviderError("temporary outage");
+        delivered.push(message.body ?? message.interactive?.body ?? "");
+        return { providerMessageId: `delivered-${delivered.length}`, rawPayload: { accepted: true } };
+      },
+    };
+    const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+    let sequence = 100;
+    const receive = async (eventId: string) => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: "interactive", body: button.id, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
+      await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+      await runDurableWorkerOnce(db, handlers);
+    };
+    const drain = async () => {
+      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE status = 'retry'", ["2000-01-01T00:00:00.000Z"]);
+      for (let index = 0; index < 8; index += 1) await runDurableWorkerOnce(db, handlers);
+    };
+
+    await receive("outbox-prepare-once");
+    assert.equal((await getOrder(db, orderId)).status, "preparing");
+    await receive("outbox-prepare-twice");
+    holding = false;
+    await drain();
+    assert.equal(delivered.filter((body) => /is now being prepared/.test(body)).length, 1, JSON.stringify(delivered));
+    assert.equal(delivered.some((body) => /out of date/.test(body)), false, JSON.stringify(delivered));
+
+    // Once that reply has gone out, another tap gets the current state again.
+    await receive("outbox-prepare-thrice");
+    await drain();
+    assert.equal(delivered.filter((body) => /is now being prepared/.test(body)).length, 2, JSON.stringify(delivered));
+    assert.equal((await getOrder(db, orderId)).status, "preparing");
+    assert.ok(sessionId);
+  });
+});
+
+test("an order card's button still works after 30 minutes, in an active chat and after a quiet one", async () => {
+  for (const idle of [false, true]) {
+    await withDb(async (db) => {
+      const { sessionId, orderId, button } = await cardToPrepare(db);
+      await age(db, sessionId, 31 * MINUTE, { idle });
+      await tap(db, button.id, SELLER);
+      assert.equal((await getOrder(db, orderId)).status, "preparing", `idle=${idle}`);
+    });
+  }
+});
+
+test("an order card tapped after a day gets a fresh card and changes nothing on the order", async () => {
+  await withDb(async (db) => {
+    const { sessionId, orderId, button } = await cardToPrepare(db);
+    await age(db, sessionId, 25 * 60 * MINUTE, { idle: true });
+    const status = (await getOrder(db, orderId)).status;
+    const fresh = await tap(db, button.id, SELLER);
+    assert.equal((await getOrder(db, orderId)).status, status);
+    assert.match(bodyOf(fresh), /had expired/);
+    assert.match(bodyOf(fresh), /Serum · NGN[\s\S]*Status: Accepted/);
+    await tap(db, choice(fresh, "Mark preparing").id, SELLER);
+    assert.equal((await getOrder(db, orderId)).status, "preparing");
+  });
+});
+
+test("a greeting keeps the list or card before it usable, with its own checks and expiry", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    const listed = await search(db);
+    const shown = await recommended(db, listed.session.id);
+    await ingest(db, "hello", BUYER);
+    const greeted = await ingest(db, "good morning", BUYER);
+    choice(greeted, "Continue");
+    await tap(db, choices(listed)[1]!.id, BUYER);
+    assert.equal(await selectedVariant(db, listed.session.id), shown[1]!.variantId);
+  });
+  await withDb(async (db) => {
+    const { sessionId, orderId, button } = await cardToPrepare(db);
+    const greeted = await ingest(db, "hello", SELLER);
+    choice(greeted, "Continue");
+    await tap(db, button.id, SELLER);
+    assert.equal((await getOrder(db, orderId)).status, "preparing", sessionId);
+  });
+  await withDb(async (db) => {
+    await seed(db);
+    const listed = await search(db);
+    await ingest(db, "hello", BUYER);
+    await age(db, listed.session.id, 31 * MINUTE);
+    await assertOutOfDate(db, listed.session.id, () => tap(db, choices(listed)[0]!.id, BUYER));
+  });
+});
+
+test("a tap while support holds the chat is stored as the label that was tapped", async () => {
+  await withDb(async (db) => {
+    const { sessionId, orderId, button } = await cardToPrepare(db);
+    await db.execute("UPDATE chat_sessions SET automation_status = 'paused' WHERE id = $1", [sessionId]);
+    const held = await tap(db, button.id, SELLER);
+    assert.equal(held.message.body, "Mark preparing");
+    assert.notEqual((await getOrder(db, orderId)).status, "preparing");
+  });
+});
+
+test("rows that shorten to the same title are still bound, and a list too long to bind is left alone", () => {
+  const list = (rows: Array<{ id: string; title: string }>) => ({ messageType: "interactive" as const, body: "Pick", interactive: { type: "list" as const, body: "Pick", buttonText: "Choose", sections: [{ rows }] } });
+  const input = { sessionId: "chat", seed: "seed", now: new Date().toISOString(), ttlMs: MINUTE };
+  for (const rows of [
+    [{ id: "continue_shop:store_first", title: "Continue: Adaeze Bea…" }, { id: "continue_shop:store_second", title: "Continue: Adaeze Bea…" }],
+    [{ id: "continue_shop:store_first", title: "Continue with Adaeze x" }, { id: "continue_shop:store_second", title: "Continue with Bolanle" }],
+  ]) {
+    const bound = bindChoices(list(rows), input);
+    assert.ok(bound, JSON.stringify(rows));
+    const ids = bound.content.interactive!.type === "list" ? bound.content.interactive!.sections[0]!.rows.map((row) => row.id) : [];
+    assert.ok(ids.length === 2 && ids.every((id) => CONTROL_ID.test(id)) && ids[0] !== ids[1], JSON.stringify(ids));
+    assert.equal(bound.offer.controls.length, 2);
+    const labels = bound.offer.interaction.choices.map((item) => item.label);
+    assert.equal(new Set(labels).size, 2);
+    assert.equal(labels.includes("Continue: Adaeze Bea…"), false, "a title two rows share picks neither when typed");
+  }
+  assert.equal(bindChoices(list(Array.from({ length: 11 }, (_, index) => ({ id: String(index + 1), title: `Row ${index + 1}` }))), input), undefined);
+});
+
+test("stored tap replies and offers reach neither the planner nor a support case", async () => {
+  await withDb(async (db) => {
+    const { button } = await cardToPrepare(db);
+    await tap(db, button.id, SELLER);
+    let planned = "";
+    const rawBody = JSON.stringify({ eventId: "planner-turn", providerMessageId: "planner-turn-message", fromPhoneNumber: SELLER, messageType: "text", body: "what should I do with it" });
+    await ingestWhatsAppWebhook(db, {
+      rawBody,
+      signature: createMockWhatsAppSignature(rawBody),
+      conversationPlanner: { name: "test-llm", plan: (input) => { planned = JSON.stringify(input.session); return { intent: "unknown", roleContext: "seller", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test plan" }; } },
+    });
+    assert.ok(planned.includes("sellerOrders"), planned);
+    assert.doesNotMatch(planned, /lastChoiceTap|choiceOffer|cpick-/);
+  });
+  await withDb(async (db) => {
+    const { button } = await cardToPrepare(db);
+    await tap(db, button.id, SELLER);
+    const sellerSession = await db.queryOne<{ id: string; user_id: string }>("SELECT id, user_id FROM chat_sessions WHERE phone_number = $1", [SELLER]);
+    await openSupportCase(db, { chatSessionId: sellerSession!.id, requesterUserId: sellerSession!.user_id, reason: "Needs a person" });
+    const cases = await db.query<{ resume_state_json: string }>("SELECT resume_state_json FROM support_cases");
+    assert.equal(cases.length, 1);
+    assert.doesNotMatch(cases[0]!.resume_state_json, /lastChoiceTap|choiceOffer|cpick-/);
   });
 });

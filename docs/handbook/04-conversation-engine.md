@@ -236,11 +236,23 @@ Surface follows purpose:
 
 ### Which Commerce taps still count
 
-Some Commerce rows and buttons have ids that name no record, such as a list position or `mark_ready`. When one is sent in answer to a message, its id is replaced by a control id that is bound to that chat, the records on screen and a 30-minute expiry ([`commerce-bound-choices.ts`](../../whatsapp/neo-commerce/src/commerce-bound-choices.ts)). This covers product, seller order and customer lists, order card actions, return and reorder options, product draft buttons, and Continue / Cancel this task.
+Some Commerce rows and buttons have ids that name no record, such as a list position or `mark_ready`. When one is sent in answer to a message, its id is replaced by a control id that is bound to that chat, the records on screen and an expiry ([`commerce-bound-choices.ts`](../../whatsapp/neo-commerce/src/commerce-bound-choices.ts)). This covers product, seller order and customer lists, order card actions, return and reorder options, product draft buttons, and Continue / Cancel this task.
 
-A tap changes nothing and gets an out-of-date reply when it comes from another chat, when the records have changed, when it has expired, or when newer bound choices have been sent. That includes the Continue / Cancel buttons a greeting sends in the middle of a task. A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before.
+| Choice | Stays usable for | Tied to |
+| --- | --- | --- |
+| Buttons on a seller's order card (accept, preparing, ready, dispatch, complete) | 24 hours, including after a quiet spell | That one order |
+| Every other bound choice | 30 minutes | The records on screen |
 
-Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own.
+A tap changes nothing and gets an out-of-date reply when it comes from another chat, when the records have changed, when it has expired, or when a newer set of bound choices has been sent. Two exceptions:
+
+- **A greeting.** Its Continue / Cancel buttons do not replace the list or card sent before them. Both stay usable, each under its own record check and expiry.
+- **An expired order card** whose order is still the selected one. Neo sends the order as it stands now, with working buttons, and does not run the old action.
+
+**A second tap** on the same button, with nothing in between and within 30 minutes, never acts again. If the reply to the first tap is still waiting to be delivered, Neo leaves it to arrive. If it has been delivered, Neo sends it again.
+
+A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before. While support holds a chat, a tap runs nothing and the history records the label that was tapped.
+
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers and replies are left out of the planner's context and of a support case's resume point.
 
 To check: `test/commerce-bound-choices.test.ts` in `platform/neo-api`.
 
