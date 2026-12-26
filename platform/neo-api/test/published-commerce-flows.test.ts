@@ -54,6 +54,24 @@ test("configured Flows are declared only for Commerce routes on the publishing a
   assert.equal(publishedCommerceFlowIds(configured, declared, undefined).addressFlowId, "flow-address");
 });
 
+test("Flow ids that no enabled Commerce route can use are reported at startup", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  declaredCommerceFlows(env, routes.values());
+  declaredCommerceFlows({ APP_ENV: "test", META_WHATSAPP_BUSINESS_ACCOUNT_ID: "waba-unknown" }, routes.values());
+  declaredCommerceFlows({ ...env, META_WHATSAPP_BUSINESS_ACCOUNT_ID: undefined }, routes.values());
+  assert.equal(warn.mock.callCount(), 0);
+
+  declaredCommerceFlows({ ...env, META_WHATSAPP_BUSINESS_ACCOUNT_ID: "waba-unknown" }, routes.values());
+  declaredCommerceFlows(env, [{ ...routes.get("commerce-primary")!, enabled: false }, routes.get("commerce-second")!]);
+  assert.equal(warn.mock.callCount(), 2);
+  const line = String(warn.mock.calls[0]!.arguments[0]);
+  assert.deepEqual(JSON.parse(line), {
+    event: "commerce.flows.no_publishing_route",
+    configured: ["META_WHATSAPP_ADDRESS_FLOW_ID", "META_WHATSAPP_VERIFICATION_FLOW_ID"],
+  });
+  assert.doesNotMatch(line, /flow-address|waba-/);
+});
+
 for (const [accountId, phoneNumberId, expected] of [["waba-published", "phone-published", "flow"], ["waba-other", "phone-other", "text"]] as const) {
   test(`a seller verification request on ${accountId} is answered with ${expected}`, async () => {
     const db = openTestDatabase();

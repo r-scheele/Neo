@@ -6,7 +6,9 @@
  */
 import type { AppDatabase } from "../shared/db";
 import { confirmationWebHandoffStore } from "../shared/platform/web-handoff-store";
-import { issueScopedWebHandoff, type ScopedWebHandoffAccess } from "../shared/presentation/web-handoff";
+import {
+  issueScopedWebHandoff, planScopedWebHandoffSubmit, type ScopedWebHandoffAccess, type ScopedWebHandoffSubmitPlan,
+} from "../shared/presentation/web-handoff";
 
 const TENANT_ID = "neo";
 const BINDING = { purpose: "commerce.seller_handoff_point", route: "whatsapp.commerce" } as const;
@@ -65,4 +67,20 @@ export function sellerHandoffAccess(
       return subject?.ownerUserId === claims.actorId && subject.version === claims.subjectVersion;
     },
   };
+}
+
+/**
+ * Consumes the link and runs the save in one transaction. The order row stays locked until it
+ * commits, so a cancellation or refund cannot land between the order check and the write.
+ */
+export async function submitSellerHandoff(
+  db: AppDatabase,
+  input: { token: string; viewer: { userId: string; merchantId: string }; orderId: string; save: (tx: AppDatabase) => Promise<unknown> },
+): Promise<ScopedWebHandoffSubmitPlan> {
+  return await db.transaction(async (tx) => {
+    await tx.queryOne("SELECT id FROM orders WHERE id = $1 AND merchant_id = $2 FOR UPDATE", [input.orderId, input.viewer.merchantId]);
+    const plan = await planScopedWebHandoffSubmit(sellerHandoffAccess(tx, input.token, input.viewer));
+    if (plan.status === "accepted") await input.save(tx);
+    return plan;
+  });
 }

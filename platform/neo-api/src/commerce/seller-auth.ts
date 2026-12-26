@@ -119,6 +119,15 @@ export async function verifySellerAuthChallenge(db: AppDatabase, token: string):
   });
 }
 
+/** The shop a sign-in link was issued for, spent or not. It proves nothing and signs nobody in. */
+export async function sellerAuthChallengeMerchantId(db: AppDatabase, token: string): Promise<string | undefined> {
+  const row = await db.queryOne<{ merchantId: string }>(
+    `SELECT merchant_id AS "merchantId" FROM seller_auth_challenges WHERE token_hash = $1`,
+    [hashToken(token)],
+  );
+  return row?.merchantId;
+}
+
 export async function sellerSessionContext(db: AppDatabase, cookieHeader: string | undefined, secret: string | undefined): Promise<SellerSessionContext | undefined> {
   const sessionId = sessionIdFromCookie(cookieHeader, secret);
 

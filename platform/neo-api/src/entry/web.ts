@@ -170,9 +170,9 @@ import {
 } from "../shared/payout-verification";
 import { riskFlagsForMerchant, type RiskFlag } from "../shared/risk";
 import { createOrderReview, reviewForOrder, type PublicReview, type ReviewRecord, type ReviewSummary } from "../commerce/reviews";
-import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge, type SellerSessionContext } from "../commerce/seller-auth";
-import { SELLER_HANDOFF_LINK_PATH, sellerHandoffAccess, sellerHandoffSubject } from "../commerce/seller-handoff-link";
-import { planScopedWebHandoffSubmit, ScopedWebHandoffError, verifyScopedWebHandoff } from "../shared/presentation/web-handoff";
+import { createSellerAuthChallenge, sellerAuthChallengeMerchantId, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge, type SellerSessionContext } from "../commerce/seller-auth";
+import { SELLER_HANDOFF_LINK_PATH, sellerHandoffAccess, sellerHandoffSubject, submitSellerHandoff } from "../commerce/seller-handoff-link";
+import { ScopedWebHandoffError, verifyScopedWebHandoff, type ScopedWebHandoffErrorCode } from "../shared/presentation/web-handoff";
 import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "../shared/creator-auth";
 import type { CreatorRecord } from "../commerce/creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "../commerce/seller-orders";
@@ -1693,16 +1693,16 @@ async function sellerHandoffLinkResponse(
   contentType: string | undefined,
 ): Promise<WebResponse> {
   const viewer = { userId: session.user.id, merchantId: session.merchant.id };
-  const unusable = (): WebResponse => ({
+  const unusable = (reason?: ScopedWebHandoffErrorCode): WebResponse => ({
     status: 410,
     contentType: "text/html; charset=utf-8",
-    body: renderSellerHandoffUnusablePage(env.PUBLIC_WHATSAPP_PHONE_NUMBER),
+    body: renderSellerHandoffUnusablePage(env.PUBLIC_WHATSAPP_PHONE_NUMBER, reason === "replayed"),
   });
   let orderId: string;
   try {
     orderId = (await verifyScopedWebHandoff(sellerHandoffAccess(db, token, viewer))).subjectId;
   } catch (error) {
-    if (error instanceof ScopedWebHandoffError) return unusable();
+    if (error instanceof ScopedWebHandoffError) return unusable(error.code);
     throw error;
   }
   const subject = await sellerHandoffSubject(db, viewer.merchantId, orderId);
@@ -1713,19 +1713,15 @@ async function sellerHandoffLinkResponse(
 
   try {
     const address = sellerPickupAddressForm(rawBody, contentType, session);
-    // One transaction: a save that fails leaves the link unused.
-    const plan = await db.transaction(async (tx) => {
-      const submit = await planScopedWebHandoffSubmit(sellerHandoffAccess(tx, token, viewer));
-      if (submit.status === "accepted") await setMerchantPickupAddress(tx, address);
-      return submit;
-    });
-    if (plan.status === "rejected") return unusable();
+    // A save that fails leaves the link unused.
+    const plan = await submitSellerHandoff(db, { token, viewer, orderId, save: (tx) => setMerchantPickupAddress(tx, address) });
+    if (plan.status === "rejected") return unusable(plan.reason);
   } catch (error) {
     const message = error instanceof Error ? error.message : "The private courier handoff point could not be saved.";
     return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerHandoffPage(await page(), message, csrfToken, undefined, context) };
   }
-  const notice = `Private courier handoff point saved. Order ${subject.orderNumber} is not accepted yet: return to WhatsApp and choose Accept order.`;
-  return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, notice));
+  // Redirect so a refresh shows the saved point and does not post again.
+  return redirectResponse("/seller/handoff?saved=order");
 }
 
 async function sellerWebResponse(
@@ -1775,16 +1771,25 @@ async function sellerWebResponse(
       return serverErrorResponse("Seller dashboard sessions are not configured.");
     }
 
+    const token = url.searchParams.get("token") ?? "";
+    const requestedReturn = url.searchParams.get("returnTo");
+    const handoffReturn = requestedReturn === "/seller/handoff" || SELLER_HANDOFF_LINK_PATH.test(requestedReturn ?? "");
+    const returnTo = requestedReturn === "/seller/catalogue/connect" || handoffReturn ? requestedReturn! : "/seller";
+
     try {
-      const verifiedSession = await verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
-      const requestedReturn = url.searchParams.get("returnTo");
-      const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff"
-        || SELLER_HANDOFF_LINK_PATH.test(requestedReturn ?? "") ? requestedReturn! : "/seller";
+      const verifiedSession = await verifySellerAuthChallenge(db, token);
       return redirectResponse(returnTo, {
         "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Magic link failed.";
+      // A used or expired link signs nobody in. A browser already signed in to the shop it was
+      // issued for goes on to the handoff page, which makes its own checks.
+      if (handoffReturn && session && await sellerAuthChallengeMerchantId(db, token) === session.merchant.id) {
+        return redirectResponse(returnTo);
+      }
+      const message = handoffReturn
+        ? "This sign-in link has already been used or has expired. To get a new one in WhatsApp, send “Show my orders” and open your order, or send “Update handoff”."
+        : error instanceof Error ? error.message : "Magic link failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerClaimPage(message) };
     }
   }
@@ -1800,7 +1805,13 @@ async function sellerWebResponse(
   if (parts.length === 2 && parts[1] === "handoff") {
     if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as the shop owner to manage the courier handoff point.");
     const page = async () => await getSellerDashboardPage(db, session);
-    if (method === "GET") return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, url.searchParams.get("saved") === "1" ? "Private courier handoff point saved." : undefined));
+    if (method === "GET") {
+      const saved = url.searchParams.get("saved");
+      const notice = saved === "1" ? "Private courier handoff point saved."
+        : saved === "order" ? "Private courier handoff point saved. Saving does not accept an order: return to WhatsApp and choose Accept order."
+        : undefined;
+      return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, notice));
+    }
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, contentType);
     if (csrfError) return csrfError;
     try {
@@ -3035,15 +3046,20 @@ export function renderSellerDashboardPage(page: SellerDashboardPage, neoWhatsApp
   );
 }
 
-export function renderSellerHandoffUnusablePage(whatsappPhoneNumber?: string): string {
+export function renderSellerHandoffUnusablePage(whatsappPhoneNumber?: string, used = false): string {
   const whatsapp = whatsappPhoneNumber?.replace(/\D/g, "");
+  const [title, lede, next] = used
+    ? ["This handoff link has already been used", "A courier handoff point was saved with it. Saving does not accept an order.",
+      "If your order is still waiting, choose Accept order in WhatsApp."]
+    : ["This handoff link can’t be used", "It may have expired or been replaced by a newer one, or the order may have changed. Nothing was saved or accepted just now.",
+      "In WhatsApp, send “Show my orders” and open the order again to get a new link."];
   return pageShell(
     "Courier handoff link",
     `<main class="seller-shell">
       ${sellerSidebar("handoff")}
       <section class="seller-main">
-        <div class="seller-topline"><div><p class="eyebrow">Private delivery setup</p><h1>This handoff link can’t be used</h1><p class="lede">It may have expired, been used, or been replaced by a newer one, or the order may have changed. Nothing was saved or accepted.</p></div></div>
-        <section class="seller-panel"><p>In WhatsApp, send “Show my orders” and open the order again to get a new link. You can also <a href="/seller/handoff">manage your handoff point here</a>.</p>
+        <div class="seller-topline"><div><p class="eyebrow">Private delivery setup</p><h1>${title}</h1><p class="lede">${lede}</p></div></div>
+        <section class="seller-panel"><p>${next} You can also <a href="/seller/handoff">manage your handoff point here</a>.</p>
         ${whatsapp ? `<a class="secondary" href="https://wa.me/${escapeAttr(whatsapp)}">Return to WhatsApp</a>` : ""}</section>
       </section>
     </main>`,

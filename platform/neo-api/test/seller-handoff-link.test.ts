@@ -83,8 +83,10 @@ async function submit(base: string, path: string, cookie: string | undefined, cs
     headers: { "content-type": "application/x-www-form-urlencoded", ...(cookie ? { cookie } : {}) },
     body: new URLSearchParams({ csrfToken, ...fields }),
   });
-  return { status: response.status, html: await response.text() };
+  return { status: response.status, location: response.headers.get("location"), html: await response.text() };
 }
+
+const USED = /This handoff link has already been used/;
 
 const csrfOf = (html: string) => {
   const token = html.match(/name="csrfToken" value="([^"]+)"/)?.[1];
@@ -138,8 +140,11 @@ test("the WhatsApp link opens the order's handoff page and one save leaves the o
     assert.ok(page.html.includes(`action="${path}"`));
 
     const saved = await submit(base, path, cookie, csrfOf(page.html));
-    assert.equal(saved.status, 200);
-    assert.ok(saved.html.includes(`Order ${shop.order.orderNumber} is not accepted yet`));
+    assert.equal(saved.status, 303);
+    assert.equal(saved.location, "/seller/handoff?saved=order", "a refresh after saving must not repeat the save");
+    const after = await open(base, saved.location!, cookie);
+    assert.equal(after.status, 200);
+    assert.match(after.html, /Private courier handoff point saved\. Saving does not accept an order/);
     assert.ok((await getMerchant(db, shop.merchant.id)).pickupAddressId);
     assert.equal((await getOrder(db, shop.order.id)).status, "paid");
 
@@ -147,10 +152,13 @@ test("the WhatsApp link opens the order's handoff page and one save leaves the o
     assert.equal(resumed.session.state, "seller_order_acceptance_confirmation", "the same goal resumes at its own review");
 
     const before = await records(db);
-    assert.equal((await submit(base, path, cookie, csrfOf(page.html))).status, 410);
+    const again = await submit(base, path, cookie, csrfOf(page.html));
     const replayed = await open(base, path, cookie);
-    assert.equal(replayed.status, 410);
-    assert.match(replayed.html, /Nothing was saved or accepted/);
+    for (const used of [again, replayed]) {
+      assert.equal(used.status, 410);
+      assert.match(used.html, USED);
+      assert.doesNotMatch(used.html, /Nothing was saved/);
+    }
     assert.doesNotMatch(replayed.html, new RegExp(shop.order.orderNumber));
     assert.equal(await records(db), before);
   });
@@ -236,7 +244,91 @@ test("a failed save keeps the link and concurrent saves write once", async () =>
     assert.equal(await records(db), before);
 
     const results = await Promise.all([submit(base, path, cookie, csrf), submit(base, path, cookie, csrf)]);
-    assert.deepEqual(results.map((result) => result.status).sort(), [200, 410]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [303, 410]);
+    assert.match(results.find((result) => result.status === 410)!.html, USED);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses WHERE user_id = $1", [shop.owner.id]))?.count, 1);
+  });
+});
+
+async function tap(base: string, target: string, cookie?: string) {
+  const response = await fetch(`${base}${target}`, { headers: cookie ? { cookie } : {}, redirect: "manual" });
+  return {
+    status: response.status, location: response.headers.get("location"),
+    cookie: response.headers.get("set-cookie")?.split(";")[0], html: await response.text(),
+  };
+}
+
+/** A used or expired sign-in link either sends a signed-in browser on, or offers a way back in. Neither signs anyone in. */
+async function spentTaps(base: string, path: string) {
+  return {
+    sentOn: async (target: string, cookie: string) => {
+      const response = await tap(base, target, cookie);
+      assert.deepEqual([response.status, response.location, response.cookie], [303, path, undefined]);
+    },
+    recovery: async (target: string, cookie?: string) => {
+      const response = await tap(base, target, cookie);
+      assert.deepEqual([response.status, response.location, response.cookie], [400, null, undefined]);
+      assert.match(response.html, /already been used or has expired/);
+      assert.match(response.html, /Show my orders/);
+    },
+  };
+}
+
+const sessionCount = async (db: AppDatabase) => (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM seller_sessions"))?.count;
+
+test("tapping the WhatsApp button again works only in a browser already signed in to that shop", async () => {
+  await withShop(async ({ db, base }) => {
+    const link = await requestLink(db);
+    const button = `${link.pathname}${link.search}`;
+    const { sentOn, recovery } = await spentTaps(base, link.searchParams.get("returnTo")!);
+    const first = await tap(base, button);
+    assert.equal(first.status, 303);
+    const own = first.cookie!;
+    await seedShop(db, OTHER_SELLER, "other");
+    const foreign = await cookieFor(db, base, OTHER_SELLER);
+    const before = await sessionCount(db);
+
+    await sentOn(button, own);
+    await recovery(button);
+    await recovery(button, foreign);
+    const unknown = new URL(link);
+    unknown.searchParams.set("token", "a".repeat(43));
+    await recovery(`${unknown.pathname}${unknown.search}`, own);
+    assert.equal(await sessionCount(db), before);
+  });
+});
+
+test("an expired sign-in link behaves the same, and other destinations still refuse a used one", async () => {
+  await withShop(async ({ db, base, cookie }) => {
+    const path = (await requestLink(db)).searchParams.get("returnTo") as `/seller/handoff/${string}`;
+    const { sentOn, recovery } = await spentTaps(base, path);
+    const stale = await createSellerAuthChallenge(db, SELLER);
+    await db.execute("UPDATE seller_auth_challenges SET expires_at = $1 WHERE id = $2", [new Date(Date.now() - 1_000).toISOString(), stale.id]);
+    const before = await sessionCount(db);
+    await sentOn(sellerVerifyPath(stale, { returnTo: path }), cookie);
+    await recovery(sellerVerifyPath(stale, { returnTo: path }));
+    assert.equal(await sessionCount(db), before);
+
+    const dashboard = await createSellerAuthChallenge(db, SELLER);
+    assert.equal((await tap(base, sellerVerifyPath(dashboard))).status, 303);
+    assert.equal((await tap(base, sellerVerifyPath(dashboard), cookie)).status, 400);
+  });
+});
+
+test("a cancellation in progress holds the save and then refuses it", async () => {
+  await withShop(async ({ db, base, shop, cookie }) => {
+    const path = (await requestLink(db)).searchParams.get("returnTo")!;
+    const csrf = csrfOf((await open(base, path, cookie)).html);
+    let pending: ReturnType<typeof submit> | undefined;
+    await db.transaction(async (tx) => {
+      await tx.execute("UPDATE orders SET status = 'cancelled', updated_at = $1 WHERE id = $2", [new Date(Date.now() + 1_000).toISOString(), shop.order.id]);
+      pending = submit(base, path, cookie, csrf);
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    });
+
+    assert.equal((await pending!).status, 410);
+    assert.equal((await getMerchant(db, shop.merchant.id)).pickupAddressId, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM addresses WHERE user_id = $1", [shop.owner.id]))?.count, 0);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM platform_pending_confirmations WHERE domain = 'web-handoff'"))?.status, "awaiting_confirmation");
   });
 });

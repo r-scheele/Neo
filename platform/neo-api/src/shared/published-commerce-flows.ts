@@ -25,7 +25,13 @@ export function declaredCommerceFlows(
 ): DeclaredFlow[] | undefined {
   const accountId = env.META_WHATSAPP_BUSINESS_ACCOUNT_ID;
   if (!accountId) return undefined;
-  const routeIds = [...routes].filter((route) => route.domain === "commerce" && route.accountId === accountId).map((route) => route.routeId);
+  const routeIds = [...routes].filter((route) => route.enabled && route.domain === "commerce" && route.accountId === accountId)
+    .map((route) => route.routeId);
+  const configured = COMMERCE_FLOWS.filter((flow) => env[flow.env]).map((flow) => flow.env);
+  if (configured.length && !routeIds.length) {
+    // Called once at startup: without this, every conversation silently loses its Flows.
+    console.warn(JSON.stringify({ event: "commerce.flows.no_publishing_route", configured }));
+  }
   return COMMERCE_FLOWS.flatMap((flow) => {
     const flowId = env[flow.env];
     return flowId ? [{ flowId, routes: routeIds, environments: [env.APP_ENV], purposes: [flow.purpose] }] : [];
