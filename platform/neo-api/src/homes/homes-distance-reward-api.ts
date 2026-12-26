@@ -1,3 +1,4 @@
+import type { AppEnv } from "../shared/env";
 import type { AppDatabase } from "../shared/db";
 import type { PaymentProvider } from "../shared/payments";
 import { homesWorkplace, homesWorkplaceComparisons, saveHomesWorkplace, type HomesWorkplacePoint, type HomesWorkplaceScope } from "./homes-workplaces";
@@ -20,7 +21,7 @@ export type HomesDistanceRewardPrincipal = HomesWorkplaceScope & {
 export type HomesDestinationPlace = { id: string; label: string; point: HomesWorkplacePoint; attribution: string };
 export type HomesDistanceRewardDependencies = {
   db: AppDatabase;
-  environment: "local" | "test" | "production";
+  environment: AppEnv;
   /** Adapter to the accepted canonical session resolver, with no request-body identity. */
   resolvePrincipal(request: Request): Promise<HomesDistanceRewardPrincipal | null>;
   allowedOrigins: readonly string[];

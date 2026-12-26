@@ -281,7 +281,8 @@ export async function revokeStaffAccessGrant(
     entityType: "homes_access_grant",
     entityId: grant.id,
     before: null,
-    after: { status: grant.status, reason, participantId: grant.participantId },
+    // IDs and status only: the staff reason stays on the staff action event.
+    after: { status: grant.status, participantId: grant.participantId },
   });
   return grant;
 }

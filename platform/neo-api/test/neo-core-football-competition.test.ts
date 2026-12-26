@@ -7,8 +7,7 @@ import test from "node:test";
 import { createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { ABUJA_FOOTBALL_DOCUMENT_RULES, abujaFootballCompetitionDefinition } from "../src/neo-core/football-competition";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { openNeoDocumentRequest, reviewNeoDocument, sealNeoDocumentPolicy, uploadPublicNeoDocument } from "../src/neo-core/document-collection";
@@ -29,6 +28,7 @@ import type { UploadStorage } from "../src/shared/uploads";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../whatsapp/neo-registration/src/registration";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const DAY = 86_400_000;
 const AUTH_SECRET = "synthetic-abuja-registration-session";
@@ -392,7 +392,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     const firstPayment = await checkout(first.submissionId);
     // The invited organiser decides over HTTP with their WhatsApp workspace session.
     async function workspaceCookie(phoneNumber: string) {
-      const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+      const participant = await verifiedHomesParticipant(db, phoneNumber);
       const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
       return homesMobileSessionCookie(session.token).split(";")[0]!;
     }

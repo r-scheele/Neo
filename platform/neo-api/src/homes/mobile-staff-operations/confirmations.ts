@@ -64,6 +64,7 @@ export const STAFF_CONFIRMATION = defineDomainConfirmationRegistration<"homes", 
 
 function validatePayload(payload: StaffConfirmationPayload): void {
   if (!payload || typeof payload !== "object") throw new Error("Homes staff confirmation payload is required.");
+  if (!payload.actionType) throw new Error("This Homes staff confirmation is no longer valid. Review the action again.");
   if (!PAYLOAD_VERSIONS[payload.actionType]) throw new Error("Homes staff confirmation action is not registered.");
   if (!payload.subjectId?.trim()) throw new Error("Homes staff confirmation requires a subject.");
   if (!Number.isInteger(payload.subjectVersion) || payload.subjectVersion < 0) throw new Error("Homes staff confirmation requires a subject version.");

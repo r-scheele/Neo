@@ -9,8 +9,7 @@ import { publicRegistrationCopy, workspaceWebCopy } from "../src/entry/neo-publi
 
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie, revokeHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { compileNeoApplicationDefinition, compileNeoApplicationDraft, type NeoApplicationDefinition, type NeoPageComponentDefinition } from "../src/neo-core/application-definition";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
@@ -24,6 +23,7 @@ import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-fixture";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 test("staff direction falls back when Intl.Locale has no textInfo", (t) => {
   if (Object.hasOwn(Intl.Locale.prototype, "textInfo")) t.mock.getter(Intl.Locale.prototype, "textInfo", () => undefined);
@@ -298,7 +298,7 @@ test("both programmes render controlled components with session, workspace, role
     assert.deepEqual(academyPage.components.map(({ type }) => type), ["record_list", "payment"]);
     assert.match(renderNeoGeneratedPage(academyPage, "/seller/programmes/workspace/academy", "overview"), /NGN 50,000\.00/);
     const staffParts = ["workspace", "programmes", workspace.id, programme.instanceId, "overview"];
-    const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: reader.phoneNumber });
+    const participant = await verifiedHomesParticipant(db, reader.phoneNumber);
     const staff = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: reader.phoneNumber, platform: "web" });
     const staffCookie = homesMobileSessionCookie(staff.token).split(";")[0];
     const env = {

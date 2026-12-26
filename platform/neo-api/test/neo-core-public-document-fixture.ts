@@ -98,5 +98,5 @@ export async function seedPublicDocumentRegistration(db: AppDatabase, phoneNumbe
       token: link.token, page: "enrolment", form: "student_registration",
     })}`;
   }
-  return { actor, programme, join };
+  return { actor, programme, join, versionId: published.version.id };
 }

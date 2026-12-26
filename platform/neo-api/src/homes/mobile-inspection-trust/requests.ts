@@ -2,6 +2,7 @@ import { inspectionMutation } from "./mutation";
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
+import { cutHeldNumbersFromStaffText } from "../homes-privacy";
 import { publicHomesAreaLabel } from "../homes-listings";
 import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, requireRole, requireActiveInspector } from "./authorization";
 import { coversInspectionArea } from "./providers";
@@ -515,7 +516,10 @@ export async function cancelInspectionBooking(
       if (booking.status === "cancelled") throw inspectionConflict("This inspection is already cancelled.", "already_cancelled");
       if (booking.status === "completed") throw inspectionConflict("A finished inspection can no longer be cancelled.", "already_completed");
       if (!["confirmed", "rescheduled"].includes(booking.status) || Date.parse(booking.starts_at) <= Date.parse(now)) throw inspectionConflict("This inspection can no longer be cancelled.", "booking_not_cancellable");
-      const reason = optionalText(input.reason, "Cancellation reason", 500) ?? "Cancelled by the guest.";
+      const typed = optionalText(input.reason, "Cancellation reason", 500) ?? "Cancelled by the guest.";
+      // A staff reason is read by the renter and the agent and kept in the mutation-result cache:
+      // it is cut of every held number first. The guest's own reason is participant text.
+      const reason = isRequester ? typed : await cutHeldNumbersFromStaffText(transaction, actor.tenantId, typed);
       const hoursUntilStart = (Date.parse(booking.starts_at) - Date.parse(now)) / 3_600_000;
       const insideWindow = hoursUntilStart >= booking.cancellation_window_hours;
       const feeApplied = insideWindow ? 0 : Number(booking.cancellation_fee_minor_units);

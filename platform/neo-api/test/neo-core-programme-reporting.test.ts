@@ -5,8 +5,7 @@ import { createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { assertNeoCoreDataClassificationCovers } from "../src/neo-core/data-classification";
@@ -22,6 +21,7 @@ import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { claimNextOutboxCommand, enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { assertNeoPageBudget, assertNeoWireBudget } from "./neo-core-web-budget-fixture";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const JAN_END = "2026-01-31T23:59:59.999Z";
@@ -175,7 +175,7 @@ test("compares programme months against allocated payment movements and scoped s
   await assert.rejects(readNeoProgrammeReport(db, actor, { ...input, selection: { ...selection, instanceIds: [foreign.id] } }, FEB_MID), { code: "not_found" });
   await assert.rejects(readNeoProgrammeReport(db, actor, { ...input, selection: { ...selection, rawColumns: ["email"] } }, FEB_MID), { code: "invalid_report" });
 
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: staff.phone });
+  const participant = await verifiedHomesParticipant(db, staff.phone);
   const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: staff.phone, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0];
   const endpoint = `/workspace/reports/${actor.workspaceId}`;
@@ -195,7 +195,7 @@ test("compares programme months against allocated payment movements and scoped s
   assert.equal((await webResponseForRequest(db, env, "POST", `${endpoint}/schedules`, query,
     { cookie, contentType: "application/x-www-form-urlencoded" }))?.status, 403);
   const ownerPhone = "+2348016000001";
-  const ownerParticipant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: ownerPhone });
+  const ownerParticipant = await verifiedHomesParticipant(db, ownerPhone);
   const ownerSession = await createHomesMobileSession(db, { participantId: ownerParticipant.id, canonicalPhone: ownerPhone, platform: "web" });
   const ownerCookie = homesMobileSessionCookie(ownerSession.token).split(";")[0];
   const programmePath = `/programmes/${actor.workspaceId}/${first.id}/${NEO_FOOTBALL_COMPETITION_EXAMPLE.pages[0]!.key}`;
@@ -378,7 +378,7 @@ test("the recipient can stop any of 52 active schedules even when history sorts 
   await revokeNeoWorkspaceMember(db, { ...actor, memberId: staff.member.member.id, now: JAN_END });
   assert.deepEqual(await listNeoReportDeliveries(db, staff.actor), []);
 
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const participant = await verifiedHomesParticipant(db, phone);
   const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0];
   const path = `/workspace/reports/${actor.workspaceId}/schedules`;

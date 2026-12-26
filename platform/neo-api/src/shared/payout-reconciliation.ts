@@ -2,13 +2,20 @@ import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getUser } from "../commerce/commerce";
+import { restoreOrderAfterWonChargeback } from "../commerce/payment-adjustments";
+import { getPayout, type PayoutRecord } from "../commerce/payouts";
 import type { AppDatabase } from "./db";
-import { getOutboxCommand, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import type { InboxEvent } from "./durable-queue";
 import {
+  closeNeverSentPayoutCommands,
   confirmPayoutTransferFromEvidence,
   getPayoutTransferAttempt,
+  markPayoutTransferReconciling,
+  payoutEvidenceConflict,
+  payoutTransferAttemptsForPayout,
   payoutTransferOperationsQueue,
   rejectPayoutTransferFromEvidence,
+  withPayoutLocks,
   type PayoutTransferAttempt,
   type PayoutTransferCommandPayload,
 } from "./payout-execution";
@@ -44,6 +51,12 @@ export type PayoutProviderBalanceSnapshot = PayoutProviderBalance & {
   provider: string;
   actor: AuditActor;
   createdAt: string;
+};
+
+export type StoppedPayout = {
+  payout: PayoutRecord;
+  /** Every attempt provably stopped before the provider, so staff may return the payout to the normal checks. */
+  canReopen: boolean;
 };
 
 type EvidenceRow = {
@@ -117,38 +130,6 @@ export async function pollPayoutTransferAttempt(
   return { attempt: await getPayoutTransferAttempt(db, attempt.id), evidence };
 }
 
-export async function safelyReplayPayoutTransfer(
-  db: AppDatabase,
-  input: { attemptId: string; actor: AuditActor; note: string; now?: string },
-): Promise<OutboxCommand<PayoutTransferCommandPayload>> {
-  await assertOperationsAdmin(db, input.actor);
-  const now = input.now ?? new Date().toISOString();
-  const note = required(input.note, "Replay note");
-  return await db.withAdvisoryLock(`payout-reconciliation:${input.attemptId}`, async () => {
-    const attempt = await getPayoutTransferAttempt(db, input.attemptId);
-    if (attempt.status !== "reconciling" || !attempt.outboxCommandId) throw new Error("Only a reconciling payout attempt can be replayed.");
-    const latest = await db.queryOne<EvidenceRow>(
-      "SELECT * FROM payout_reconciliation_evidence WHERE payout_transfer_attempt_id = $1 AND evidence_type = 'poll' ORDER BY created_at DESC, id DESC LIMIT 1",
-      [attempt.id],
-    );
-    if (!latest || latest.provider_status !== "not_found" || latest.outcome !== "observed" || Date.parse(now) - Date.parse(latest.created_at) > 5 * 60_000) {
-      throw new Error("A fresh provider not-found poll is required before payout replay.");
-    }
-    const command = await getOutboxCommand<PayoutTransferCommandPayload>(db, attempt.outboxCommandId);
-    if (!["dead_letter", "reconciling"].includes(command.status)) throw new Error("Payout command is not awaiting replay.");
-    await db.transaction(async (transaction) => {
-      await transaction.execute(
-        `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
-         error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling')`,
-        [now, now, command.id],
-      );
-      await insertAuditLogAsync(transaction, { actor: input.actor, action: "payout.transfer_replayed_after_not_found", entityType: "payout_transfer_attempt", entityId: attempt.id,
-        before: { attempt, command, providerEvidence: mapEvidence(latest) }, after: { command: await getOutboxCommand(transaction, command.id), note } });
-    });
-    return await getOutboxCommand<PayoutTransferCommandPayload>(db, command.id);
-  });
-}
-
 export async function resolvePayoutTransferManually(
   db: AppDatabase,
   input: { attemptId: string; actor: AuditActor; outcome: "paid" | "failed"; note: string; providerReference?: string; manualException?: boolean },
@@ -169,6 +150,58 @@ export async function resolvePayoutTransferManually(
     idempotencyKey: attempt.idempotencyKey, amount: attempt.amount, currency: attempt.currency,
     outcome: input.manualException ? "manual_exception" : "applied", note, actor: input.actor, occurredAt: new Date().toISOString() });
   return await getPayoutTransferAttempt(db, attempt.id);
+}
+
+/**
+ * Returns a stopped payout to the normal checks. It sends nothing: the owner must confirm the recipient and amount
+ * again. Refused whenever any earlier attempt may have reached the provider.
+ */
+export async function reopenPayoutTransfer(
+  db: AppDatabase,
+  input: { payoutId: string; actor: AuditActor; note: string },
+): Promise<PayoutRecord> {
+  await assertOperationsAdmin(db, input.actor);
+  const note = required(input.note, "Reopen note");
+  const { paymentId } = await getPayout(db, input.payoutId);
+  if (!paymentId) throw new Error("This payout has no payment to check.");
+  return await withPayoutLocks(db, paymentId, [input.payoutId], async () => await db.transaction(async (transaction) => {
+    const payout = await getPayout(transaction, input.payoutId);
+    const attempts = await payoutTransferAttemptsForPayout(transaction, payout.id);
+    if (attempts.some((attempt) => ["queued", "processing", "reconciling"].includes(attempt.status))) throw new Error("This payout still has an active transfer attempt.");
+    const now = new Date().toISOString();
+    await closeNeverSentPayoutCommands(transaction, attempts, now);
+    // A chargeback won before #798 left its order disputed, which holds the payout for good.
+    const orderRestored = await restoreOrderAfterWonChargeback(transaction, paymentId, input.actor);
+    const stopped = ["failed", "processing"].includes(payout.status) && attempts.length > 0;
+    if (!stopped && !(payout.status === "held" && orderRestored)) throw new Error("This payout is not waiting for operations to reopen it.");
+    await transaction.execute(
+      "UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE id = $3 AND status IN ('failed', 'processing', 'held', 'dispute_held')",
+      ["Operations confirmed the provider was never called. The payout is going through the normal checks again.", now, payout.id],
+    );
+    const reopened = await getPayout(transaction, payout.id);
+    await insertAuditLogAsync(transaction, { actor: input.actor, action: "payout.transfer_reopened", entityType: "payout", entityId: payout.id, before: { payout, attempts }, after: { payout: reopened, orderRestored, note } });
+    return reopened;
+  }));
+}
+
+/** Payouts that will not move again without staff: failed, processing with nothing live, or held after an old win. */
+async function stoppedPayouts(db: AppDatabase): Promise<StoppedPayout[]> {
+  const rows = await db.query<{ id: string }>(
+    `SELECT payout.id FROM payouts payout INNER JOIN orders order_record ON order_record.id = payout.order_id
+     WHERE payout.status = 'failed'
+        OR (payout.status = 'processing' AND NOT EXISTS (SELECT 1 FROM payout_transfer_attempts attempt
+              WHERE attempt.payout_id = payout.id AND attempt.status IN ('queued', 'processing', 'reconciling')))
+        OR (payout.status IN ('held', 'dispute_held') AND order_record.status = 'disputed' AND EXISTS (SELECT 1 FROM payment_adjustment_evidence evidence
+              WHERE evidence.payment_id = payout.payment_id AND evidence.provider_status = 'won' AND evidence.outcome = 'applied'))
+     ORDER BY payout.updated_at, payout.id LIMIT 200`,
+  );
+  const stopped: StoppedPayout[] = [];
+  for (const { id } of rows) {
+    const payout = await getPayout(db, id);
+    const attempts = await payoutTransferAttemptsForPayout(db, id);
+    stopped.push({ payout, canReopen: attempts.every((attempt) => attempt.neverSent) && (attempts.length > 0 || payout.status === "held") });
+  }
+  return stopped;
 }
 
 export async function refreshPayoutProviderBalance(
@@ -199,6 +232,7 @@ export async function payoutReconciliationOperationsPage(db: AppDatabase): Promi
   attempts: PayoutTransferAttempt[];
   evidence: PayoutReconciliationEvidence[];
   balances: PayoutProviderBalanceSnapshot[];
+  stopped: StoppedPayout[];
 }> {
   const attempts = await payoutTransferOperationsQueue(db);
   const evidence = (await db.query<EvidenceRow>("SELECT * FROM payout_reconciliation_evidence ORDER BY created_at DESC, id DESC LIMIT 200")).map(mapEvidence);
@@ -207,7 +241,7 @@ export async function payoutReconciliationOperationsPage(db: AppDatabase): Promi
      WHERE NOT EXISTS (SELECT 1 FROM payout_provider_balance_snapshots newer WHERE newer.provider = b.provider AND newer.currency = b.currency AND (newer.observed_at > b.observed_at OR (newer.observed_at = b.observed_at AND newer.id > b.id)))
      ORDER BY b.provider, b.currency`,
   )).map(mapBalance);
-  return { attempts, evidence, balances };
+  return { attempts, evidence, balances, stopped: await stoppedPayouts(db) };
 }
 
 async function applyEvidence(
@@ -217,6 +251,11 @@ async function applyEvidence(
   actor: AuditActor,
   note: string,
 ): Promise<{ outcome: "applied" | "observed" | "duplicate" | "conflict"; note: string }> {
+  // Recorded as a conflict, this evidence also ends any claim that the provider was never called.
+  if (result.status !== "not_found" && attempt.status !== "paid") {
+    const conflict = await payoutEvidenceConflict(db, attempt);
+    if (conflict) return { outcome: "conflict", note: conflict };
+  }
   if (attempt.status === "paid") {
     if (result.status === "succeeded" && (!result.providerReference || result.providerReference === attempt.providerReference)) {
       if (attempt.providerReference) await confirmPayoutTransferFromEvidence(db, { attemptId: attempt.id, providerReference: attempt.providerReference, actor, note });
@@ -237,8 +276,7 @@ async function applyEvidence(
   }
   if (attempt.status === "failed") return { outcome: "conflict", note: "Non-terminal provider evidence cannot reopen a failed attempt." };
   if (result.status === "pending" && ["queued", "processing"].includes(attempt.status)) {
-    const now = new Date().toISOString();
-    await db.execute("UPDATE payout_transfer_attempts SET status = 'reconciling', failure_reason = $1, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'processing')", [note, now, attempt.id]);
+    await markPayoutTransferReconciling(db, attempt.id, note);
   }
   return { outcome: "observed", note: result.status === "not_found" ? "Provider reports no transfer for the stable idempotency key." : "Provider outcome remains unresolved; no transfer was retried." };
 }

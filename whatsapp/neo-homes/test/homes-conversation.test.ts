@@ -5,8 +5,10 @@ import test from "node:test";
 import { openTestDatabase, runMigrations } from "../../../platform/neo-api/src/shared/db";
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { processHomesConversation, processHomesSupplyConversation } from "../src/homes-conversation";
-import { mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
+import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
 
 test("Homes entry gives seekers, movers, and agents one plain-language starting point", async () => {
   const db = openTestDatabase();
@@ -94,11 +96,30 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     assert.match(resumed.message.body ?? "", /location/i);
     assert.equal((await turn({ messageType: "location", location: { latitude: 9.0765, longitude: 7.3986 } })).outcome, "homes_listing_progress");
     await turn({ body: "Two-bedroom flat" });
-    await turn({ body: "₦3.5m annual" });
+    const ambiguousRent = await turn({ body: "2 years annual" });
+    assert.match(ambiguousRent.message.body ?? "", /send the rent with monthly or annual/i);
+    const rentRange = await turn({ body: "1.5-2m annual" });
+    assert.match(rentRange.message.body ?? "", /₦1,500,000 or ₦2,000,000/);
+    await turn({ body: "call 08031234567 asking price is 3.5mil annual" });
     await turn({ body: "1 year upfront" });
-    await turn({ body: "Service charge annual 1 year upfront ₦250,000 non-refundable" });
-    await turn({ body: "Caution deposit ₦50,000 one-time upfront refundable" });
-    const feesPrompt = await turn({ body: "No more fees" });
+    await turn({ body: "Service charge 250,000 annual 1 year included from January 2027 non-refundable" });
+    assert.equal((await turn({ body: "Can I add a photo now?" })).writes, 0);
+    await turn({ body: "Cleaning fee 20k" });
+    await turn({ body: "Cleaning fee 0." });
+    assert.equal(await db.queryOne("SELECT id FROM homes_listing_fees WHERE label = 'Cleaning fee'"), undefined);
+    const unclearFee = await turn({ body: "Legal fee 2000" });
+    assert.match(unclearFee.message.body ?? "", /add ₦ before the exact amount/i);
+    assert.equal(unclearFee.writes, 1);
+    await turn({ body: "Legal 100000" });
+    assert.deepEqual(await db.queryOne("SELECT amount_minor_units FROM homes_listing_fees WHERE label = $1", ["Legal"]), { amount_minor_units: 10_000_000 });
+    await turn({ body: "add fee Legal 100000 one-time upfront non-refundable" });
+    await turn({ body: "Agency fee unknown" });
+    await turn({ body: "Caution deposit ₦50,000, one-time upfront refundable" });
+    const blockedFees = await turn({ body: "No more fees.", eventId: "fee-finish-first" });
+    assert.match(blockedFees.message.body ?? "", /couldn't read Agency fee/i);
+    assert.doesNotMatch(blockedFees.message.body ?? "", /Legal/i);
+    assert.match((await turn({ body: "No more fees.", eventId: "fee-finish-first" })).message.body ?? "", /couldn't read Agency fee/i);
+    const feesPrompt = await turn({ body: "That's all!" });
     assert.match(feesPrompt.message.body ?? "", /available/i);
     await turn({ body: "2026-09-01" });
     const interior = await turn({ messageType: "video", body: "walkthrough", media: { id: "media-walkthrough", kind: "video", mimeType: "video/mp4" } });
@@ -111,9 +132,9 @@ test("MV-03 WhatsApp supply resumes one private draft and publishes only the rev
     assert.equal(review.outcome, "homes_listing_review_ready");
     assert.equal(review.message.messageType, "interactive");
     assert.ok((review.message.body ?? "").length <= 1024);
-    assert.match(review.message.body ?? "", /Total package: ₦3,800,000/);
+    assert.match(review.message.body ?? "", /Total package: ₦3,900,000/);
     assert.match(review.message.body ?? "", /Caution fee.*refundable/);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees"))?.count, 2);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_fees"))?.count, 3);
     assert.deepEqual(await db.queryOne("SELECT label, amount_minor_units, upfront_periods FROM homes_listing_fees WHERE label = $1", ["Service charge"]), { label: "Service charge", amount_minor_units: 25_000_000, upfront_periods: 1 });
     assert.doesNotMatch(review.message.body ?? "", /9\.0765|7\.3986|media-walkthrough|homes\//);
     const publishToken = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;
@@ -183,6 +204,74 @@ test("MV-03 private media retries are idempotent and never bind across owners", 
     await invoke(other, "other-date", { body: "2026-10-01" });
     assert.equal((await invoke(other, "other-media", mediaEvent)).outcome, "homes_listing_input_rejected");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listing_media"))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("signed Homes WhatsApp entry links the canonical Neo identity Commerce resolves and creates no Commerce records", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const route: ChannelRoute = { schemaVersion: "neo-channel-route-v1", routeId: "homes-primary", tenantId: "neo-homes", domain: "homes", channel: "whatsapp",
+    provider: "meta", accountId: "homes-account", addressId: "homes-number", environment: "test", enabled: true,
+    eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1",
+    operationalProfile: { displayAddress: "+2348000074999", credentialProfileId: "homes-local", credentialVersion: "local", featureProfileId: "homes", templateProfileId: "homes", flowProfileId: "homes", evidenceProfileId: "homes" } };
+  const invoke = async (phone: string, sourceEventId: string, body: string, signedRoute?: ChannelRoute) => await processHomesConversation(db, {
+    tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId, traceId: `trace:${sourceEventId}`,
+    event: { eventId: sourceEventId, providerMessageId: sourceEventId, fromPhoneNumber: phone, messageType: "interactive", body, rawPayload: {}, ...(signedRoute ? { channelRoute: signedRoute } : {}) },
+    provider: mockWhatsAppProvider, now: "2026-08-11T10:00:00.000Z",
+  });
+  try {
+    const phone = "+2348000074001";
+    assert.equal((await invoke(phone, "canonical-list", "List an apartment", route)).outcome, "homes_listing_started");
+    assert.equal((await invoke(phone, "canonical-find", "Find an apartment", route)).outcome, "homes_search_started");
+    const linked = await db.query<{ id: string; user_id: string | null; phone_number: string; roles_json: string }>(
+      "SELECT p.id, p.user_id, u.phone_number, u.roles_json FROM homes_participants p JOIN users u ON u.id = p.user_id WHERE p.canonical_phone = $1", [phone],
+    );
+    assert.equal(linked.length, 1, "one linked participant for both Homes flows");
+    assert.deepEqual([linked[0]!.phone_number, linked[0]!.roles_json], [phone, "[]"]);
+    const commerce = await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute({ routeId: "commerce-primary", tenantId: "neo", domain: "commerce" }, "0800 007 4001")!);
+    assert.equal(commerce?.userId, linked[0]!.user_id, "Commerce resolves the same canonical user");
+    for (const table of ["carts", "orders", "merchants", "chat_sessions"]) {
+      assert.equal(Number((await db.queryOne<{ count: number }>(`SELECT COUNT(*) AS count FROM ${table}`))?.count), 0, table);
+    }
+
+    // An unsigned event (no route binding) or a route for another tenant stays domain-only.
+    await invoke("+2348000074002", "unsigned-list", "List an apartment");
+    await invoke("+2348000074003", "foreign-list", "List an apartment", { ...route, tenantId: "other-tenant" });
+    assert.deepEqual(await db.query("SELECT canonical_phone, user_id FROM homes_participants WHERE canonical_phone <> $1 ORDER BY canonical_phone", [phone]), [
+      { canonical_phone: "+2348000074002", user_id: null }, { canonical_phone: "+2348000074003", user_id: null },
+    ]);
+    assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count), 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a template quick reply normalises to interactive and is accepted by the Homes draft-search", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
+    const rawBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: "p" }, messages: [{ id: "wamid.btn", from: "2348000000048", type: "button", button: { payload: "Find an apartment", text: "Find an apartment" } }] } }] }],
+    });
+    const event = provider.parseInboundWebhook(rawBody);
+    assert.equal(event.messageType, "interactive");
+    assert.equal(event.body, "Find an apartment");
+
+    const result = await processHomesConversation(db, {
+      tenantId: "neo-homes",
+      conversationIdentity: "homes-primary:+2348000000048",
+      routeId: "homes-primary",
+      sourceEventId: "btn",
+      traceId: "trace:btn",
+      event,
+      provider: mockWhatsAppProvider,
+      now: "2026-08-11T10:00:00.000Z",
+    });
+    assert.notEqual(result.outcome, "homes_search_input_unsupported");
   } finally {
     await db.close();
   }

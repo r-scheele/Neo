@@ -381,15 +381,18 @@ test("a routed Homes message executes the Homes module and never creates Commerc
     assert.equal(delivered?.channelAddress?.phoneNumberId, "phone-homes");
     assert.equal(delivered?.channelAddress?.routeId, "homes-primary");
     assert.match(delivered?.body ?? "", /Share the property's WhatsApp location/);
-    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 0);
+    // Signed Homes entry resolves the one canonical Neo identity (no product role), never Commerce state.
+    assert.deepEqual(await db.query("SELECT u.roles_json FROM users u JOIN homes_participants p ON p.user_id = u.id"), [{ roles_json: "[]" }]);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);
     const lifecycle = await db.query<{ metadata_json: string }>(
-      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' ORDER BY occurred_at, id",
+      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' AND source_type IN ('inbox_event','outbox_command') ORDER BY occurred_at, id",
     );
-    assert.equal(lifecycle.some((event) => JSON.parse(event.metadata_json).routeId === "homes-primary"), true);
+    assert.deepEqual(lifecycle, []);
+    assert.equal(result.outbox?.traceId, receipt.event.traceId);
   } finally {
     await db.close();
   }
@@ -549,12 +552,12 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
       ["homes", "homes-primary", "phone-homes"],
       ["homes", "homes-primary", "phone-homes"],
     ]);
-    const greeting = "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.";
     const commerceGreeting = sends[0]?.message;
-    assert.equal(commerceGreeting?.body, greeting);
+    assert.equal(commerceGreeting?.body, "Hello! I’m Neo. Tell me what you need, and I’ll help you get it done.");
+    assert.equal(commerceGreeting?.messageType, "text");
     assert.equal(commerceGreeting?.interactive, undefined);
     const homesGreeting = sends[2]?.message;
-    assert.equal(homesGreeting?.body, greeting);
+    assert.equal(homesGreeting?.body, "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
     assert.equal(homesGreeting?.interactive, undefined);
     assert.equal(sends.filter((send) => send.route === "commerce").every((send) => !/share the property's whatsapp location|apartment type/i.test(send.message.body ?? "")), true);
     assert.match(sends[3]?.message.body ?? "", /area|reference location/i);
@@ -1018,7 +1021,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     assert.equal(superseded.status, "completed");
     assert.equal(superseded.providerReference, `superseded:${firstCommand.id}`);
     assert.equal(attemptedBodies.length, 1);
-    assert.equal(attemptedBodies[0], "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
+    assert.equal(attemptedBodies[0], "Hello! I’m Neo. Tell me what you need, and I’ll help you get it done.");
 
     const secondCommand = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE id <> $1", [firstCommand.id]);
     assert.ok(secondCommand);
@@ -1027,7 +1030,7 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     const latestDelivery = await runDurableWorkerOnce(db, handlers);
     assert.equal(latestDelivery.outbox?.id, secondCommand.id);
     assert.equal(attemptedBodies.length, 2);
-    assert.equal(attemptedBodies[1], "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
+    assert.equal(attemptedBodies[1], "Good morning! Good to hear from you. What do you need?");
     await runDurableWorkerOnce(db, handlers);
     assert.equal(attemptedBodies.length, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);

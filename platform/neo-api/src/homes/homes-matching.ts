@@ -14,13 +14,17 @@ import { enqueueOutboxCommand, DeferredCommandError, type OutboxCommand } from "
 import type { UploadStorage } from "../shared/uploads";
 import {
   claimDomainConfirmation,
+  PlatformDomainConfirmationError,
+  readBoundDomainConfirmation,
   completeDomainConfirmation,
   createDomainConfirmation,
   defineDomainConfirmationRegistration,
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
 import type { WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
-import { readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
+import { guardOutboundDisclosure, type DisclosureSubjectKey } from "../shared/platform/outbound-disclosure";
+import { recordExternalContentDecision, refuseExternalContentAction, type DisclosureDenialReason } from "../shared/platform/security-refusal";
+import { homesContactVisible, readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
 
 export type HomesMatch = {
   id: string; tenantId: string; listingId: string; listingVersion: number; subscriptionId: string; subscriptionVersion: number;
@@ -60,10 +64,13 @@ export type HomesDomainNotificationCommandPayload = HomesMatchAlertCommandPayloa
   kind: "introduction";
   introductionId: string;
   recipientParticipantId: string;
-  otherPhoneNumber: string;
+  allowContact?: boolean;
+  /** Jobs queued before contacts were resolved at send time; never written now. */
+  otherPhoneNumber?: string;
   routeId: string;
   channelAddress: { businessAccountId: string; phoneNumberId: string; routeId: string };
-  toPhoneNumber: string;
+  /** Jobs queued before contacts were resolved at send time; never written now. */
+  toPhoneNumber?: string;
 };
 
 type ListingRow = {
@@ -281,25 +288,86 @@ export async function queueHomesListerConsentNotification(db: AppDatabase, input
   return queued.command.id;
 }
 
-export async function queueHomesIntroductionNotifications(db: AppDatabase, input: {
-  tenantId: string; introductionId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string;
-}): Promise<string[]> {
-  const introduction = await db.queryOne<{ match_id: string; seeker_participant_id: string; lister_participant_id: string }>("SELECT match_id, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2", [input.introductionId, input.tenantId]);
-  if (!introduction) throw new Error("Homes introduction is unavailable.");
-  const seekerPhone = await participantPhone(db, input.tenantId, introduction.seeker_participant_id);
-  const listerPhone = await participantPhone(db, input.tenantId, introduction.lister_participant_id);
-  const commands: string[] = [];
-  for (const recipient of [{ id: introduction.seeker_participant_id, phone: seekerPhone, other: listerPhone }, { id: introduction.lister_participant_id, phone: listerPhone, other: seekerPhone }]) {
-    const queued = await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
-      tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
-      aggregateType: "homes_match", aggregateId: introduction.match_id, payload: { kind: "introduction", introductionId: input.introductionId,
-        recipientParticipantId: recipient.id, otherPhoneNumber: recipient.other, routeId: input.routeId,
-        channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: recipient.phone },
-      idempotencyKey: `homes-introduction:${input.introductionId}:${recipient.id}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
-    });
-    commands.push(queued.command.id);
+type HomesIntroductionDelivery = {
+  tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; traceId: string;
+};
+
+class HomesIntroductionDeliveryDenied extends Error {
+  constructor(readonly reason: DisclosureDenialReason) { super(reason); }
+}
+
+export async function confirmAndQueueHomesIntroduction(
+  db: AppDatabase,
+  input: Parameters<typeof confirmHomesListerConsent>[1],
+  delivery: Pick<HomesIntroductionDelivery, "routeId"> & { channelAddress?: HomesIntroductionDelivery["channelAddress"] },
+) {
+  try {
+    const value = await db.transaction(async (tx) => {
+      let introductionId: string;
+      try {
+        ({ introductionId } = await confirmHomesListerConsent(tx, input));
+      } catch (error) {
+        if (!(error instanceof PlatformDomainConfirmationError) || error.code !== "not_open") throw error;
+        const confirmation = await readBoundDomainConfirmation(tx, CONSENT_CONFIRMATION, {
+          tenantId: input.tenantId, token: input.token, actorId: input.actorId,
+          subjectId: input.interestId, sessionId: input.conversationIdentity,
+        });
+        const result = confirmation.result as { introductionId?: unknown } | undefined;
+        if (confirmation.status !== "completed" || typeof result?.introductionId !== "string") throw error;
+        const existing = await tx.queryOne<{ id: string }>(
+          `SELECT id FROM homes_introductions WHERE tenant_id = $1 AND id = $2 AND match_id = $3
+             AND interest_id = $4 AND lister_participant_id = $5 AND status = 'introduced' AND disclosure_revoked_at IS NULL`,
+          [input.tenantId, result.introductionId, input.matchId, input.interestId, input.listerParticipantId],
+        );
+        if (!existing) throw error;
+        return { introductionId: existing.id, replayed: true };
+      }
+      if (!delivery.channelAddress) throw new HomesIntroductionDeliveryDenied("recipient_unavailable");
+      await enqueueHomesIntroductionNotifications(tx, {
+        routeId: delivery.routeId, channelAddress: delivery.channelAddress,
+        tenantId: input.tenantId, traceId: input.traceId, introductionId,
+      });
+      return { introductionId, replayed: false };
+    }, { requireTopLevel: true });
+    return { allowed: true as const, value };
+  } catch (error) {
+    if (!(error instanceof HomesIntroductionDeliveryDenied)) throw error;
+    return await refuseExternalContentAction(db, input.traceId, { event: "outbound_pii_guard_triggered", reason: error.reason });
   }
-  return commands;
+}
+
+async function enqueueHomesIntroductionNotifications(db: AppDatabase, input: HomesIntroductionDelivery & { introductionId: string }) {
+  const { tenantId, introductionId } = input;
+  const introduction = await readHomesIntroductionDisclosure(db, tenantId, introductionId);
+  if (!introduction) throw new HomesIntroductionDeliveryDenied("introduction_unavailable");
+  const [seeker, lister] = await readHomesIntroductionPeople(db, tenantId, introduction);
+  if (!seeker || !lister) throw new HomesIntroductionDeliveryDenied("unresolved_subject");
+  const pairs = [[seeker, lister], [lister, seeker]] as const;
+  const notifications: { recipient: typeof seeker; allowContact: boolean }[] = [];
+
+  for (const [recipient, owner] of pairs) {
+    const settings = await readHomesPrivacySettings(db, { tenantId, participantId: owner.id });
+    const fieldVisible = homesContactVisible({ introduced: true, contactVisibleAfterIntroduction: settings.contactVisibleAfterIntroduction });
+    const purpose = "homes_introduction";
+    const decision = await guardOutboundDisclosure(db, {
+      eventId: input.traceId, purpose,
+      grant: { recordId: introductionId, tenantId, purpose, owner: owner.subjectKey, recipient: recipient.subjectKey, expiresAt: null },
+      recipient: { tenantId, subjectKey: recipient.subjectKey },
+      fields: fieldVisible ? [{ tenantId, subjectKey: owner.subjectKey, kind: "phone" }] : [],
+    });
+    if (!decision.allowed) throw new HomesIntroductionDeliveryDenied(decision.reason);
+    notifications.push({ recipient, allowContact: decision.fields.length > 0 });
+  }
+
+  // Both disclosure decisions are settled before inserting either recipient's job.
+  for (const { recipient, allowContact } of notifications) {
+    await enqueueOutboxCommand<HomesDomainNotificationCommandPayload>(db, {
+      tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_match", aggregateId: introduction.match_id, payload: { kind: "introduction", introductionId,
+        recipientParticipantId: recipient.id, allowContact, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId } },
+      idempotencyKey: `homes-introduction:${introductionId}:${recipient.id}`, orderingSequence: 1, provider: "meta", traceId: input.traceId,
+    });
+  }
 }
 
 export async function declineHomesMatch(db: AppDatabase, input: { tenantId: string; matchId: string; seekerParticipantId: string; sourceEventId: string; traceId: string; now?: string }): Promise<void> {
@@ -656,37 +724,67 @@ if (!preview.message.mediaUrl || !await homesNativeMediaAllowed(db, new URL(prev
 const delivery = await send(preview.message);
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }
-export async function dispatchHomesIntroductionNotification(
-  db: AppDatabase,
-  command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>,
-  send: (otherPhoneNumber: string | null) => ReturnType<WhatsAppProvider["sendMessage"]>,
-): Promise<{ providerReference: string; response?: unknown }> {
-  const { tenantId, payload } = command;
-  const suppressed = { providerReference: `homes-introduction:${payload.introductionId}:suppressed` };
-  return await db.transaction(async (transaction) => {
-    const introduction = await transaction.queryOne<{ status: string; seeker_participant_id: string; lister_participant_id: string }>(
-      "SELECT status, seeker_participant_id, lister_participant_id FROM homes_introductions WHERE id = $1 AND tenant_id = $2",
-      [payload.introductionId, tenantId],
-    );
-    if (!introduction || introduction.status !== "introduced" ||
-        ![introduction.seeker_participant_id, introduction.lister_participant_id].includes(payload.recipientParticipantId)) return suppressed;
-    const numberOwnerId = payload.recipientParticipantId === introduction.seeker_participant_id
-      ? introduction.lister_participant_id : introduction.seeker_participant_id;
+export type HomesIntroductionContacts = { toPhoneNumber: string; otherPhoneNumber: string | null };
 
-    // Hold the owner's lock through the send to order it with settings changes and deletion.
-    const owner = await transaction.queryOne(
-      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%' FOR SHARE",
-      [tenantId, numberOwnerId],
-    );
-    if (!owner) return suppressed;
-    const { contactVisibleAfterIntroduction } = await readHomesPrivacySettings(transaction, { tenantId, participantId: numberOwnerId });
-    const recipient = await transaction.queryOne(
-      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND canonical_phone NOT LIKE 'deleted:%'",
-      [tenantId, payload.recipientParticipantId],
-    );
-    if (!recipient) return suppressed;
-    const delivery = await send(contactVisibleAfterIntroduction ? payload.otherPhoneNumber : null);
-    return { providerReference: delivery.providerMessageId, ...(contactVisibleAfterIntroduction ? { response: delivery.rawPayload } : {}) };
+async function readHomesIntroductionDisclosure(db: AppDatabase, tenantId: string, introductionId: string) {
+  return await db.queryOne<{ match_id: string; seeker_participant_id: string; lister_participant_id: string }>(
+    `SELECT i.match_id, i.seeker_participant_id, i.lister_participant_id
+       FROM homes_introductions i
+       JOIN homes_introduction_consents s ON s.tenant_id = i.tenant_id AND s.match_id = i.match_id
+         AND s.interest_id = i.interest_id AND s.participant_id = i.seeker_participant_id AND s.party = 'seeker' AND s.status = 'consented'
+       JOIN homes_introduction_consents l ON l.tenant_id = i.tenant_id AND l.match_id = i.match_id
+         AND l.interest_id = i.interest_id AND l.participant_id = i.lister_participant_id AND l.party = 'lister' AND l.status = 'consented'
+         AND l.match_digest = s.match_digest
+      WHERE i.id = $1 AND i.tenant_id = $2 AND i.status = 'introduced' AND i.disclosure_revoked_at IS NULL
+      FOR SHARE OF i`,
+    [introductionId, tenantId],
+  );
+}
+
+async function readHomesIntroductionPeople(
+  db: AppDatabase,
+  tenantId: string,
+  introduction: { seeker_participant_id: string; lister_participant_id: string },
+) {
+  const pair = [introduction.seeker_participant_id, introduction.lister_participant_id];
+  const people = await db.query<{ id: string; canonical_phone: string; user_id: string | null }>(
+    `SELECT id, canonical_phone, user_id FROM homes_participants
+      WHERE tenant_id = $1 AND id = ANY($2::text[]) AND erased_at IS NULL AND canonical_phone NOT LIKE 'deleted:%'
+      ORDER BY id LIMIT 2 FOR SHARE`,
+    [tenantId, pair],
+  );
+  return pair.map((id) => {
+    const person = people.find((row) => row.id === id);
+    const subjectKey: DisclosureSubjectKey = person?.user_id ? `user:${person.user_id}` : `homes:${id}`;
+    return person && { ...person, subjectKey };
+  });
+}
+
+export async function dispatchHomesIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, send: (contacts: HomesIntroductionContacts) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
+  const suppressed = { providerReference: `homes-introduction:${command.payload.introductionId}:suppressed` };
+  // The introduction and participant locks serialize disclosure with erasure and privacy settings.
+  return await db.transaction(async (tx) => {
+    const recordDenial = (reason: DisclosureDenialReason) =>
+      recordExternalContentDecision(tx, command.id, { event: "outbound_pii_guard_triggered", reason });
+    const introduction = await readHomesIntroductionDisclosure(tx, command.tenantId, command.payload.introductionId);
+    if (!introduction) {
+      await recordDenial("introduction_unavailable");
+      return suppressed;
+    }
+    const people = await readHomesIntroductionPeople(tx, command.tenantId, introduction);
+    const recipientId = command.payload.recipientParticipantId;
+    const recipient = people.find((person) => person?.id === recipientId);
+    const other = people.find((person) => person && person.id !== recipientId);
+    if (!recipient || !other || (command.payload.toPhoneNumber !== undefined && command.payload.toPhoneNumber !== recipient.canonical_phone)) {
+      await recordDenial("recipient_unavailable");
+      return suppressed;
+    }
+    const settings = await readHomesPrivacySettings(tx, { tenantId: command.tenantId, participantId: other.id });
+    const visible = command.payload.allowContact !== false
+      && homesContactVisible({ introduced: true, contactVisibleAfterIntroduction: settings.contactVisibleAfterIntroduction });
+    if (!visible) await recordDenial("contact_hidden");
+    const delivery = await send({ toPhoneNumber: recipient.canonical_phone, otherPhoneNumber: visible ? other.canonical_phone : null });
+    return { providerReference: delivery.providerMessageId, ...(visible ? { response: delivery.rawPayload } : {}) };
   });
 }
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }

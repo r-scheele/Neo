@@ -1,3 +1,4 @@
+import { normalizeNigerianWhatsAppPhone } from "./phone";
 import {
   createPrivateKey,
   createPublicKey,
@@ -485,4 +486,20 @@ function normalizePem(value: string): string {
 
 export function hashDeviceReleaseValue(value: string | Buffer): string {
   return sha256ReleaseQualificationValue(value);
+}
+
+export async function verifyStagingDeviceChat(
+  phoneNumberId: string,
+  dialablePhone: string,
+  readPhone: (id: string) => Promise<{ id?: unknown; display_phone_number?: unknown }>,
+): Promise<string> {
+  const record = await readPhone(phoneNumberId);
+  if (record.id !== phoneNumberId || typeof record.display_phone_number !== "string") {
+    throw new Error("Meta did not return the verified staging phone.");
+  }
+  const canonical = normalizeNigerianWhatsAppPhone(record.display_phone_number);
+  if (canonical !== normalizeNigerianWhatsAppPhone(dialablePhone)) {
+    throw new Error("The configured chat number does not match the verified staging phone.");
+  }
+  return canonical;
 }

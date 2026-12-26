@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
+import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
   applyPrivacyLegalHold,
   createPrivacyDeletionRequest,
@@ -201,6 +205,79 @@ test("local privacy handlers converge idempotently and prove every postcondition
     );
     assert.ok((await privacyFulfilmentTasksForRequest(db, opened.request.id)).every((task) => task.status === "completed"));
   });
+});
+
+test("funnel keeps anonymous stage totals separate after upgrade and live erasure", async () => {
+  const db = openTestDatabase();
+  const prior = mkdtempSync(join(tmpdir(), "neo-0577-report-before-181-"));
+  const from = "2026-07-28T00:00:00.000Z";
+  try {
+    const migrations = resolve("db/migrations");
+    for (const name of readdirSync(migrations).filter((name) => name.endsWith(".sql") && name < "181_")) {
+      symlinkSync(join(migrations, name), join(prior, name));
+    }
+    await runMigrations(db, prior);
+    const live = await createUser(db, { phoneNumber: "+2348011100577", roles: ["buyer"] });
+    const stages = [
+      ["plan", "started", "requested"], ["policy", "completed", "validated"],
+      ["tool", "completed", "executed"], ["response", "completed", "user_visible"],
+    ];
+    const seed = async (marker: string, phone: string) => {
+      const { event } = await receiveInboxEvent(db, {
+        provider: "mock", eventType: "whatsapp_message", providerEventId: marker,
+        conversationKey: phone, payload: {}, now: from,
+      });
+      for (const [stage, outcome, code] of stages) {
+        await db.execute(`INSERT INTO platform_lifecycle_events
+          (id, event_key, trace_id, tenant_id, domain, stage, outcome, code, occurred_at, source_type, source_id,
+           actor_id, session_id, execution_id, provider, metadata_json)
+          VALUES ($1,$2,$3,'neo','commerce',$4,$5,$6,$7,'inbox_event',$8,$9,$9,$9,'mock',$10)`,
+        [crypto.randomUUID(), `${marker}:${stage}`, event.traceId, stage, outcome, `conversation.${code}`, from, event.id, marker,
+          JSON.stringify({ scenarioId: marker })]);
+      }
+      return event;
+    };
+    const oldEvent = await seed("private-old-577", "+2348011100578");
+    const liveEvent = await seed("private-live-577", live.phoneNumber);
+    const untouched = await seed("control-577", "+2348011100579");
+    const report = () => loadOutcomeFunnelReport(db, { from, to: "2026-07-29T00:00:00.000Z", now: "2026-07-28T01:00:00.000Z" });
+    assert.equal((await report()).completed, 3);
+
+    const verify = async (count: number, survivingTraces: string[]) => {
+      const actual = await report();
+      assert.deepEqual(actual.traces.map(({ traceId }) => traceId).sort(), survivingTraces.sort());
+      assert.equal(actual.traceCount, survivingTraces.length);
+      assert.equal(actual.completed, survivingTraces.length);
+      assert.equal(actual.abandoned, 0);
+      assert.equal(actual.contractViolations, 0);
+      assert.deepEqual(actual.anonymousStageTotals, { plan: count, policy: count, tool: count, response: count });
+      assert.deepEqual(evaluateOutcomeReleaseThresholds(actual, {
+        minimumCompletionRate: 1, minimumRecoverySuccessRate: 1, maximumInvisibleFailures: 0, maximumContractViolations: 0,
+      }), { pass: true, reasons: [] });
+      assert.doesNotMatch(JSON.stringify(actual), /erased:|private-old-577/);
+      const anonymous = await db.query(`SELECT source_id, actor_id, session_id, execution_id, provider, metadata_json
+        FROM platform_lifecycle_events WHERE trace_id LIKE 'erased:%'`);
+      assert.deepEqual(anonymous, Array.from({ length: 4 * count }, () => ({
+        source_id: null, actor_id: null, session_id: null, execution_id: null, provider: null, metadata_json: "{}",
+      })));
+      return actual;
+    };
+    await db.execute("UPDATE inbox_events SET conversation_key = 'deleted:previous-release:' || receipt_order WHERE id = $1", [oldEvent.id]);
+    await runMigrations(db);
+    await verify(1, [liveEvent.traceId, untouched.traceId]);
+
+    const opened = await createPrivacyDeletionRequest(db, { userId: live.id, phoneNumber: live.phoneNumber });
+    const admin = await createAdmin(db, "7");
+    const completed = await reviewPrivacyRequest(db, {
+      actor: { actorType: "admin", actorId: admin.id }, requestId: opened.request.id, status: "completed",
+      notes: "Execute synthetic live erasure.", executionEnabled: true, uploadStorage: memoryStorage(),
+    });
+    assert.equal(completed.status, "completed");
+    assert.doesNotMatch(JSON.stringify(await verify(2, [untouched.traceId])), /private-live-577/);
+  } finally {
+    await db.close();
+    rmSync(prior, { recursive: true, force: true });
+  }
 });
 
 test("privacy fulfilment resumes safely after an upload-provider failure", async () => {

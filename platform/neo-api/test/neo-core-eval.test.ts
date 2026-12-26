@@ -33,7 +33,10 @@ test("programme pull requests evaluate Neo Core with mock providers and upload i
   const workflow = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
   const postgresJob = workflow.split(/^  (?=\S)/m).find((section) => section.startsWith("postgres-tests:\n")) ?? "";
   assert.match(workflow, /^on:\n  pull_request:/m);
-  assert.match(postgresJob, /image: .*postgres:17-alpine/);
+  assert.ok(postgresJob.includes("run: bash ../../.github/scripts/start-ci-postgres.sh"));
+  const postgresStartup = readFileSync(new URL("../../../.github/scripts/start-ci-postgres.sh", import.meta.url), "utf8");
+  assert.match(postgresStartup, /public\.ecr\.aws\/docker\/library\/postgres:17-alpine/);
+  assert.match(postgresStartup, /docker\.io\/library\/postgres:17-alpine/);
   for (const provider of ["WHATSAPP", "PAYMENT", "LOGISTICS", "AI", "IDENTITY", "UPLOAD"]) {
     assert.ok(postgresJob.includes(`MOCK_${provider}_PROVIDER: "true"`), provider);
   }

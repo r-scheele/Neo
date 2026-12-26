@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
 import { insertAuditLogAsync } from "../../shared/audit";
+import { cutHeldNumbersFromStaffText } from "../homes-privacy";
 
 import type { StaffActor } from "./types";
 
@@ -26,7 +27,9 @@ export type StaffActionEventInput = {
  * outcome of a consequential action cannot be rewritten.
  */
 export async function recordStaffActionEvent(db: AppDatabase, input: StaffActionEventInput): Promise<void> {
-  const reason = input.reason.trim();
+  // History is append-only: every number an active erasure hold in the tenant keeps is cut out
+  // before the reason is written, whatever the subject (ENG-PLAN-0088 88C).
+  const reason = (await cutHeldNumbersFromStaffText(db, input.tenantId, input.reason)).trim();
   const outcome = input.outcome.trim();
   if (!reason || !outcome) throw new Error("Homes staff actions require a reason and an outcome.");
   const now = input.now ?? new Date().toISOString();

@@ -441,6 +441,7 @@ function createCapture(env: RuntimeEnv, db: AppDatabase) {
     name: "meta",
     verifyWebhookSignature: meta.verifyWebhookSignature,
     parseInboundWebhook: meta.parseInboundWebhook,
+    parseInboundWebhookBatch: meta.parseInboundWebhookBatch,
     async sendMessage(message) {
       if (consumeFailure("provider_timeout")) throw new TransientProviderError("Lab injected provider timeout.");
       if (consumeFailure("queue_retry")) throw new TransientProviderError("Lab injected queue retry.");
@@ -546,7 +547,7 @@ const labConversationPlanner: ConversationPlanner = {
   name: "neo-whatsapp-lab",
   model: "deterministic-local",
   promptVersion: "neo-whatsapp-lab-v1",
-  schemaVersion: "neo-whatsapp-conversation-plan-v2",
+  schemaVersion: "neo-whatsapp-conversation-plan-v4",
   plan(input) {
     const body = (input.body ?? "").toLowerCase();
     const buyerTracking = (/\b(?:track|where\s+is|view)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i.test(input.body ?? ""))

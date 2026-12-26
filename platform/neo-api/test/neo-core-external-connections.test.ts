@@ -5,13 +5,13 @@ import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { createNeoExternalConnections, NEO_EXTERNAL_CONTRACT, type NeoExternalEvent, type NeoExternalFixture } from "../src/neo-core/external-connections";
@@ -24,6 +24,7 @@ import { listNeoWorkspaceAuditEvents, verifyNeoWorkspaceAuditChain } from "../sr
 import { archiveNeoWorkspace, createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { createObservability } from "../src/shared/observability";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const credentials = () => ({ token: randomBytes(32).toString("hex"), webhookSecret: randomBytes(32).toString("hex") });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -460,7 +461,7 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     const registration = await get(`/register/${workspace.id}/${instanceId}/join?token=${token.token}&page=registration&form=team_registration`, undefined, 303);
     const publicPage = await get(registration.headers.location!, registration.headers["set-cookie"]?.split(";")[0]);
     assert.match(publicPage.body, /Team registration/);
-    const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber });
+    const participant = await verifiedHomesParticipant(db, phoneNumber);
     const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phoneNumber, platform: "web" });
     const cookie = homesMobileSessionCookie(session.token).split(";")[0];
     const reportPath = `/workspace/reports/${workspace.id}?programme=${instanceId}&metric=completion`;
@@ -539,7 +540,7 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     }
 
     const certification = readFileSync(new URL("../../../docs/PROVIDER_CERTIFICATION.md", import.meta.url), "utf8");
-    const table = certification.split("### Connection credential coverage\n")[1]?.split(/^## /m)[0] ?? "";
+    const table = certification.split("### Connection credential coverage\n")[1]?.split(/^#{2,3} /m)[0] ?? "";
     const documented = table.split("\n").filter((line) => line.trimStart().startsWith("|")).slice(2)
       .map((line) => line.split("|").slice(1, 3).map((cell) => cell.trim()));
     const scanned = Object.entries(outputs).map(([sink, paths]) =>
@@ -564,7 +565,18 @@ test("new external connection consumers require explicit leakage coverage", () =
       if (!file.isFile() || !/\.[cm]?[jt]sx?$/.test(file.name) || file.parentPath.split("/").includes("test")) continue;
       const path = join(file.parentPath, file.name);
       if (path.endsWith("/neo-core/external-connections.ts") || path.endsWith("/neo-core/data-classification.ts")) continue;
-      assert.equal(references.test(readFileSync(path, "utf8")), false, `Add credential leakage coverage for ${path}`);
+      const sourceText = readFileSync(path, "utf8");
+      const registry = fileURLToPath(new URL("platform/neo-api/src/neo-core/provider-registry.ts", root));
+      let uncovered = sourceText;
+      if (path === registry) {
+        // The registry integration test uses an encrypted legacy connection and scans this projection.
+        const joins = [...sourceText.matchAll(/`\s*SELECT ([^\n]+)\n\s+FROM neo_external_connections connection\b[^`]+`/g)];
+        assert.deepEqual(joins.map((match) => match[1]), ['definition.id AS "providerId", target.id AS "targetId"']);
+        assert.doesNotMatch(joins[0][0], /credential|token|ciphertext|webhook|secret|(?<!provider_|target_)key/i);
+        assert.match(joins[0][0], /WHERE connection\.workspace_id = \$1 AND connection\.id = \$2/);
+        uncovered = sourceText.replace(joins[0][0], "");
+      }
+      assert.equal(references.test(uncovered), false, `Add credential leakage coverage for ${path}`);
     }
   }
 });

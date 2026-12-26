@@ -23,6 +23,8 @@ test("defaults local development to mock providers", () => {
   assert.equal(env.DOCS_URL, "http://localhost:3000");
   assert.equal(env.DATABASE_URL, TEST_DATABASE_URL);
   assert.equal(env.RUN_LIVE_INTEGRATION_TESTS, false);
+  assert.equal(env.COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(env.WEB_LOOKUP_ENABLED, false);
   assert.equal(env.COMMERCE_OPEN_BETA_ENABLED, false);
   assert.equal(env.PAYOUT_TRANSFERS_ENABLED, false);
   assert.equal(env.PAYMENT_REFUNDS_ENABLED, false);
@@ -41,6 +43,14 @@ test("defaults local development to mock providers", () => {
 test("Commerce open beta is explicit and default-off", () => {
   assert.equal(readEnv({ COMMERCE_OPEN_BETA_ENABLED: "true" }).COMMERCE_OPEN_BETA_ENABLED, true);
   assert.equal(readEnv({}).COMMERCE_OPEN_BETA_ENABLED, false);
+});
+
+test("WhatsApp Commerce switch defaults on and web lookup defaults off", () => {
+  assert.equal(readEnv({}).COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(readEnv({ COMMERCE_WHATSAPP_ENABLED: "false" }).COMMERCE_WHATSAPP_ENABLED, false);
+  assert.equal(readEnv({ COMMERCE_WHATSAPP_ENABLED: "true" }).COMMERCE_WHATSAPP_ENABLED, true);
+  assert.equal(readEnv({}).WEB_LOOKUP_ENABLED, false);
+  assert.equal(readEnv({ WEB_LOOKUP_ENABLED: "true" }).WEB_LOOKUP_ENABLED, true);
 });
 
 test("external supply routing and comparison are explicit, default-off, and ordered", () => {
@@ -375,15 +385,13 @@ test("requires production app url and database url", () => {
   );
 });
 
-test("production and Coolify staging require a session secret of at least 32 characters", () => {
-  for (const deployment of ["production-lagos-1", "staging-lagos-1"]) {
-    const source = { ...productionEnv(), PROVIDER_CERTIFICATION_ENVIRONMENT: deployment };
-    assert.throws(
-      () => readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(31) }),
-      (error) => error instanceof EnvError && error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters"),
-    );
-    assert.equal(readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(32) }).AUTH_SESSION_SECRET?.length, 32);
-  }
+test("production requires a session secret of at least 32 characters", () => {
+  const source = productionEnv();
+  assert.throws(
+    () => readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(31) }),
+    (error) => error instanceof EnvError && error.message.includes("AUTH_SESSION_SECRET must be at least 32 characters"),
+  );
+  assert.equal(readEnv({ ...source, AUTH_SESSION_SECRET: "x".repeat(32) }).AUTH_SESSION_SECRET?.length, 32);
 });
 
 test("trusted proxy hops default to disabled and require a non-negative integer", () => {
@@ -516,7 +524,7 @@ test("requires the selected live payment provider settings", () => {
   );
   assert.throws(
     () => readEnv({ MOCK_PAYMENT_PROVIDER: "false", PAYMENT_PROVIDER: "other" }),
-    (error) => error instanceof EnvError && error.message.includes("PAYMENT_PROVIDER must be paystack or flutterwave, received other."),
+    (error) => error instanceof EnvError && error.message.includes("PAYMENT_PROVIDER must be paystack or flutterwave.") && !error.message.includes("received other"),
   );
   assert.equal(readEnv({ MOCK_PAYMENT_PROVIDER: "false", PAYMENT_PROVIDER: "flutterwave", FLUTTERWAVE_SECRET_KEY: "flw-secret", FLUTTERWAVE_WEBHOOK_SECRET: "flw-webhook" }).PAYMENT_PROVIDER, "flutterwave");
 });
@@ -546,7 +554,7 @@ test("requires the selected provider key when AI mock mode is disabled", () => {
         AI_DRAFT_PROVIDER: "other",
         AI_DRAFT_API_KEY: "unsupported-provider-key",
       }),
-    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER must be openai, received other."),
+    (error) => error instanceof EnvError && error.message.includes("AI_DRAFT_PROVIDER must be openai.") && !error.message.includes("received other"),
   );
 
   assert.equal(

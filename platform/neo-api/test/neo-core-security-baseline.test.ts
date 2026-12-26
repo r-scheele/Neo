@@ -6,12 +6,12 @@ import test from "node:test";
 
 import { createAddress, createMerchant, createUser } from "../src/commerce/commerce";
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createObservability, type StructuredLogEvent } from "../src/shared/observability";
 import { publicProgrammePaymentServer, signedProgrammeCapture } from "./neo-core-public-payment-fixture";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const sessionSecret = "synthetic-baseline-session-fixture";
 
@@ -50,6 +50,7 @@ test("Neo Core routes use shared per-surface buckets and log only bounded reques
       assert.deepEqual(events.slice(-2).map(({ operation: value, status }) => [value, status]), [
         [operation, first.status], [operation, 429],
       ]);
+      assert.equal(events.at(-1)?.rule, rule);
     }
     const buckets = await db.query<{ bucket_key: string }>("SELECT bucket_key FROM rate_limit_buckets");
     assert.equal(buckets.length, routes.length);
@@ -142,9 +143,7 @@ test("anonymous traffic and a signed-in organiser each have separate limits from
     assert.equal(await status(origin, first.path, { ...firstHeaders, "x-forwarded-for": "203.0.113.100" }), 429);
     assert.equal(await status(origin, first.path, { cookie: await first.signIn() }), 429);
 
-    const participant = await getOrCreateHomesParticipant(db, {
-      tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: first.user.phoneNumber,
-    });
+    const participant = await verifiedHomesParticipant(db, first.user.phoneNumber);
     const mobile = await createHomesMobileSession(db, {
       participantId: participant.id, canonicalPhone: first.user.phoneNumber, platform: "web",
     });

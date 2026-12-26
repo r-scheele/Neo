@@ -1,3 +1,5 @@
+import { neoProviderRegistryResponse } from "./neo-provider-registry";
+import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -6,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoBookingResponse } from "./neo-bookings";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
+import { costAdminGate, neoCostAdminResponse } from "./neo-cost-admin";
 import { neoProfileMemoryResponse } from "./neo-profile-memory";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoIndustryTemplateResponse } from "./neo-industry-templates";
@@ -96,7 +99,8 @@ import { renderDataDeletionPage, renderPrivacyPolicyPage, renderTermsPage } from
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
 import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
-import { apiUrl, applicationUrl, docsUrl, neoCommerceSiteUrl, neoHomeHref, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomeHref, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
+import { assertStagingCommerceWrite } from "../commerce/staging-writes";
 import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
 import { groupDealPageByCode, joinGroupDeal, type GroupDealJoinResult, type GroupDealPage } from "../commerce/group-deals";
 import {
@@ -149,7 +153,7 @@ import {
 } from "../shared/finance/reconciliation";
 import { creatorPayoutsForCreator, payoutLedgerForMerchant, type PayoutLedger, type PayoutLedgerItem, type PayoutRecord } from "../commerce/payouts";
 import { payoutTransferAttemptsForOwner, queuePayoutTransfer, type PayoutTransferAttempt } from "../shared/payout-execution";
-import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, resolvePayoutTransferManually, safelyReplayPayoutTransfer, type PayoutReconciliationEvidence, type PayoutProviderBalanceSnapshot } from "../shared/payout-reconciliation";
+import { payoutReconciliationOperationsPage, pollPayoutTransferAttempt, refreshPayoutProviderBalance, reopenPayoutTransfer, resolvePayoutTransferManually } from "../shared/payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider } from "../shared/payout-provider";
 import {
   activePayoutRecipientForOwner,
@@ -203,6 +207,7 @@ type BuyerOrderContinuation = {
 };
 
 type WebRequestContext = {
+  resolveProviderCapability?: import("../neo-core/provider-manifest").ProviderManifestRules["resolveCapability"];
   acceptLanguage?: string;
   hostname?: string;
   authorization?: string;
@@ -552,6 +557,17 @@ export async function webResponseForRequest(
 
   if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
 
+
+  if (parts[0] === "admin" && parts[1] === "provider-registry") {
+    return neoProviderRegistryResponse(db, env, {
+      method, parts: parts.slice(2), search: url.searchParams, rawBody: textBody,
+      resolveCapability: request?.resolveProviderCapability,
+      contentType: request?.contentType, cookie: request?.cookie,
+      csrfToken: (id) => csrfTokenForSession(id, env.AUTH_SESSION_SECRET),
+      validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),
+    });
+  }
+
   if (parts[0] === "admin") {
     return adminWebResponse(db, env, method, parts, url, textBody, request);
   }
@@ -583,7 +599,8 @@ export async function webResponseForRequest(
   }
 
   if (parts[0] === "workspace" && (parts.length === 1 || parts[1] === "programmes")) {
-    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
+    return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY,
+      { secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType });
   }
 
   if (parts[0] === "seller") {
@@ -609,7 +626,8 @@ export async function webResponseForRequest(
       });
     }
     if (parts[1] === "programmes") {
-      return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY);
+      return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY,
+        { secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType });
     }
     return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
   }
@@ -653,8 +671,8 @@ export async function webResponseForRequest(
 
     try {
       const groupDealInput = parseGroupDealJoinForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
-      const result = await submitGroupDealJoin(db, page, groupDealInput);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, groupDealInput.phoneNumber);
+      const result = await submitGroupDealJoin(db, page, groupDealInput, env);
       return {
         status: 201,
         contentType: "text/html; charset=utf-8",
@@ -716,7 +734,7 @@ export async function webResponseForRequest(
 
     try {
       const input = parseCheckoutForm(textBody);
-      await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
+      if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
         affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
@@ -824,7 +842,7 @@ async function buyerOrderWebResponse(
       const order = await getOrder(db, verifiedSession.orderId);
       const continuation = buyerOrderContinuation(url);
       return redirectResponse(continuation?.page === "dispute" ? orderDisputePath(order, continuation.issue) : orderTrackingPath(order), {
-        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": buyerOrderSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Order link failed.";
@@ -1025,6 +1043,24 @@ async function adminWebResponse(
     return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
   }
 
+  if (parts.length === 3 && parts[1] === "homes-staff") {
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to approve Homes staff access.");
+    const handoffId = parts[2] ?? "";
+    const page = (message: string, form = false) => pageShell("Approve Homes staff access", `<main class="page-shell"><section class="checkout-panel"><h1>Approve Homes staff access</h1><p>${escapeHtml(message)}</p>${form
+      ? `<form class="checkout-form" method="post" action="/admin/homes-staff/${encodeURIComponent(handoffId)}"><input type="hidden" name="${CSRF_FIELD_NAME}" value="${escapeHtml(csrfToken ?? "")}"><button type="submit">Approve staff access for this Homes session</button></form>`
+      : ""}</section></main>`);
+    if (method === "GET") return htmlResponse(page("Approve only a request you just started from your own Neo Homes app. The app will then finish staff sign-in.", true));
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    try {
+      await approveHomesStaffHandoff(db, { handoffId, adminSessionId: session.session.id });
+      return htmlResponse(page("Approved. Return to the Neo Homes app to finish staff sign-in."));
+    } catch (error) {
+      if (!(error instanceof HomesStaffAuthorizationError)) throw error;
+      return { status: error.status, contentType: "text/html; charset=utf-8", body: page(error.message) };
+    }
+  }
+
   if (parts.length === 2 && parts[1] === "conversation-traces" && method === "GET") {
     if (!session) return htmlResponse(renderAdminClaimPage());
     if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
@@ -1080,7 +1116,7 @@ async function adminWebResponse(
       const note = form.get("note") ?? "";
       const attemptId = form.get("attemptId") ?? "";
       if (action === "poll") await pollPayoutTransferAttempt(db, { actor, provider, attemptId, note });
-      else if (action === "replay") await safelyReplayPayoutTransfer(db, { actor, attemptId, note });
+      else if (action === "reopen") await reopenPayoutTransfer(db, { actor, payoutId: form.get("payoutId") ?? "", note });
       else if (action === "resolve_paid") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "paid", note, providerReference: form.get("providerReference") ?? undefined, manualException: form.get("manualException") === "true" });
       else if (action === "resolve_failed") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "failed", note, providerReference: form.get("providerReference") ?? undefined });
       else if (action === "refresh_balance") await refreshPayoutProviderBalance(db, { actor, provider });
@@ -1310,12 +1346,19 @@ async function adminWebResponse(
     try {
       const verifiedSession = await verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
       return redirectResponse("/admin", {
-        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
     }
+  }
+
+  if (parts.length === 2 && parts[1] === "operating-costs") {
+    const gate = costAdminGate(session?.role);
+    if (gate === "claim") return htmlResponse(renderAdminClaimPage());
+    if (gate === "forbidden") return forbiddenResponse("Ops admin access is required.");
+    return await neoCostAdminResponse(db, { method, search: url.searchParams, actorUserId: session!.user.id });
   }
 
   return notFoundResponse("That admin page does not exist yet.");
@@ -1671,7 +1714,7 @@ async function sellerWebResponse(
       const requestedReturn = url.searchParams.get("returnTo");
       const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff" ? requestedReturn : "/seller";
       return redirectResponse(returnTo, {
-        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }),
+        "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Magic link failed.";
@@ -1757,9 +1800,10 @@ async function sellerWebResponse(
           detailPage,
           textBody,
           providerForWebSideEffect(env, injectedLogisticsProvider, () => createLogisticsProviderFromEnv(env), "logistics"),
-          env.LOGISTICS_DELIVERY_MODE,
+          effectiveLogisticsDeliveryMode(env),
           `web:${session.session.id}:${detailPage.order.id}`,
           { sessionId: session.session.id, secret: authSecret },
+          env,
         );
         return redirectResponse(`/seller/orders/${encodeURIComponent(orderNumber)}`);
       } catch (error) {
@@ -2147,7 +2191,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
     if (!env.AUTH_SESSION_SECRET) return serverErrorResponse("Creator sessions are not configured.");
     try {
       const verified = await verifyCreatorAuthChallenge(db, url.searchParams.get("token") ?? "");
-      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: env.APP_ENV === "production" }) });
+      return redirectResponse("/creator/payouts", { "Set-Cookie": creatorSessionCookie(verified, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }) });
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderCreatorClaimPage(error instanceof Error ? error.message : "Magic link failed.") };
     }
@@ -2402,6 +2446,7 @@ export async function submitSellerOrderAction(
   logisticsDeliveryMode?: "direct" | "outbox",
   traceId?: string,
   acceptanceConfirmation?: { sessionId: string; secret: string },
+  stagingCommerceEnv?: RuntimeEnv,
 ): Promise<void> {
   const form = new URLSearchParams(rawBody);
   const intent = required(form.get("intent") ?? undefined, "Order action");
@@ -2427,6 +2472,7 @@ export async function submitSellerOrderAction(
     user: page.user,
     order: page.order,
     intent: action.intent,
+    stagingCommerceEnv,
     logisticsProvider,
     logisticsDeliveryMode,
     traceId,
@@ -3387,9 +3433,9 @@ function parseSellerEarningsFilter(value: string | null): SellerEarningsFilter |
 }
 
 export function renderCreatorPayoutsPage(page: CreatorPayoutsPage, error?: string, csrfToken?: string): string {
-  const attemptByPayout = new Map(page.attempts.map((attempt) => [attempt.payoutId, attempt]));
   const items = page.payouts.length ? page.payouts.map((payout) => {
-    const attempt = attemptByPayout.get(payout.id);
+    const attempts = page.attempts.filter((candidate) => candidate.payoutId === payout.id);
+    const attempt = attempts.find((candidate) => !candidate.neverSent);
     const canQueue = page.transfersEnabled && page.eligibility?.status === "eligible" && page.recipient?.status === "active" && payout.status === "eligible" && !attempt;
     return `<article class="seller-panel"><div class="section-head"><div><h2>${formatPrice(payout.amount, payout.currency)}</h2><p>${escapeHtml(payout.reason ?? "Creator commission")}</p></div><span class="order-status">${escapeHtml(titleCase(attempt?.status ?? payout.status))}</span></div>${canQueue ? `<form method="post" action="/creator/payouts">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><button class="primary" type="submit">Send through payout provider</button></form>` : ""}</article>`;
   }).join("") : `<p class="empty">No creator commissions are ready for payout tracking yet.</p>`;
@@ -4083,8 +4129,9 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
   });
 }
 
-export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput): Promise<GroupDealJoinResult> {
+export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, input: GroupDealJoinInput, env?: RuntimeEnv): Promise<GroupDealJoinResult> {
   return await db.transaction(async () => {
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = await createAddress(db, {
       userId: buyer.id,
@@ -4105,7 +4152,9 @@ export async function submitGroupDealJoin(db: AppDatabase, page: GroupDealPage, 
 }
 
 export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, page: PublicProductPage, input: CheckoutInput, injectedPaymentProvider?: PaymentProvider): Promise<CheckoutResult> {
-  if (env.MOCK_PAYMENT_PROVIDER) {
+  if (env.APP_ENV === "staging") {
+    await assertStagingCommerceWrite(db, env, input.phoneNumber);
+  } else if (env.MOCK_PAYMENT_PROVIDER) {
     return await submitCheckout(db, page, input);
   }
   const provider = providerForWebSideEffect(env, injectedPaymentProvider, () => createPaymentProviderFromEnv(env), "payment");
@@ -4135,7 +4184,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   });
 
   try {
-    const payment = env.PAYMENT_DELIVERY_MODE === "outbox"
+    const payment = effectivePaymentDeliveryMode(env) === "outbox"
       ? await queuePaymentInitialization(db, {
           orderId: created.order.id,
           method: "payment_link",
@@ -4362,7 +4411,7 @@ async function submitAdminPrivacyReview(
     notes: required(form.get("notes") ?? undefined, "Review notes"),
     executionEnabled: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true,
     uploadStorage: env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
-      ? (uploadStorage ?? (env.APP_ENV === "production" ? undefined : createUploadStorageFromEnv(env)))
+      ? (uploadStorage ?? (isRemoteDeployedEnv(env) ? undefined : createUploadStorageFromEnv(env)))
       : undefined,
   });
 }
@@ -4695,7 +4744,7 @@ function renderAdminFinancialReconciliationPage(
 }
 
 function renderAdminPayoutExecutionPage(
-  page: { attempts: PayoutTransferAttempt[]; evidence: PayoutReconciliationEvidence[]; balances: PayoutProviderBalanceSnapshot[] },
+  page: Awaited<ReturnType<typeof payoutReconciliationOperationsPage>>,
   session: AdminSessionContext,
   error?: string,
   csrfToken?: string,
@@ -4705,9 +4754,10 @@ function renderAdminPayoutExecutionPage(
     <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout execution</h1><p class="lede">Signed callbacks, provider polling, and audited resolution converge ambiguous transfers without blind retry.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-panel"><div class="section-head"><div><h2>Provider balance evidence</h2><p>Latest immutable snapshots; these do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Refresh balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
+    ${page.stopped.length ? `<section class="seller-panel"><h2>Stopped payouts</h2><p>Allowing a new attempt does not send money. The payout returns to the normal checks, and its owner must confirm it again.</p>${page.stopped.map(({ payout, canReopen }) => `<article><h3>${escapeHtml(titleCase(payout.recipientType))} · payout ${escapeHtml(payout.id)} · ${escapeHtml(titleCase(payout.status))}</h3><p>${escapeHtml(payout.reason ?? "No reason recorded.")}</p>${canReopen ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><label>Reason for a new attempt <textarea name="note" rows="2" required></textarea></label><button class="secondary" name="action" value="reopen" type="submit">Allow a new attempt</button></form>` : `<p class="muted">The provider may have received this transfer, so it cannot be sent again. Resolve it with provider evidence below.</p>`}</article>`).join("")}</section>` : ""}
     ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
       ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}
-      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button>${attempt.status === "reconciling" ? `<button class="secondary" name="action" value="replay" type="submit">Replay after not-found</button>` : ""}<button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
+      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button><button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
     ${page.evidence.some((item) => !item.attemptId) ? `<section class="seller-panel"><h2>Unmatched provider events</h2>${page.evidence.filter((item) => !item.attemptId).map((item) => `<p>${escapeHtml(item.provider)} · ${escapeHtml(item.providerEventId ?? "unknown event")} · ${escapeHtml(item.note)}</p>`).join("")}</section>` : ""}
   </section></main>`);
 }
@@ -5183,7 +5233,7 @@ function sellerPayoutItemForConfirmation(page: SellerPayoutsPage, payoutId: stri
   if (page.eligibility?.status !== "eligible" || !page.eligibility.recipientId) throw new Error(page.eligibility?.reason ?? "Complete protected payout verification first.");
   if (!page.recipient || page.recipient.status !== "active" || page.recipient.id !== page.eligibility.recipientId) throw new Error("An active verified payout recipient is required.");
   if (item.payout.status !== "eligible" || item.payout.amount <= 0) throw new Error("Only an eligible balance can enter payout review.");
-  if (page.attempts.some((attempt) => attempt.payoutId === payoutId)) throw new Error("This payout already has a transfer status. View that status instead of requesting it again.");
+  if (page.attempts.some((attempt) => attempt.payoutId === payoutId && !attempt.neverSent)) throw new Error("This payout already has a transfer status. View that status instead of requesting it again.");
   if (page.attempts.some((attempt) => ["queued", "processing", "reconciling"].includes(attempt.status))) throw new Error("Another payout is already being checked. Do not request it again.");
   return item;
 }
@@ -5274,7 +5324,7 @@ function payoutItemCard(item: PayoutLedgerItem, page: SellerPayoutsPage, csrfTok
           <h2>${escapeHtml(item.order.orderNumber)}</h2>
           <p>${formatNairaSymbol(item.payout.amount)} · ${escapeHtml(item.order.items[0]?.titleSnapshot ?? "Order payout")}</p>
         </div>
-        <span class="order-status">${escapeHtml(titleCase(attempt?.status ?? item.payout.status))}</span>
+        <span class="order-status">${escapeHtml(titleCase(attempt && !attempt.neverSent ? attempt.status : item.payout.status))}</span>
       </div>
       <div class="order-status-strip">
         <span>Order: ${escapeHtml(titleCase(item.order.status))}</span>
@@ -6213,7 +6263,7 @@ function requestUploadStorage(env: RuntimeEnv, request: WebRequestContext | unde
 
 function providerForWebSideEffect<T>(env: RuntimeEnv, injected: T | undefined, createLocal: () => T, label: string): T {
   if (injected) return injected;
-  if (env.APP_ENV === "production") throw new Error(`Certified ${label} provider injection is required in production.`);
+  if (isRemoteDeployedEnv(env)) throw new Error(`Certified ${label} provider injection is required in ${env.APP_ENV}.`);
   return createLocal();
 }
 

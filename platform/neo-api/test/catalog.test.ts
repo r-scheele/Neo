@@ -7,6 +7,8 @@ import test from "node:test";
 import {
   adjustInventory,
   applyProductTitlePriceRepairs,
+  catalogueCategoryName,
+  catalogueOverview,
   createProduct,
   createProductVariant,
   dispatchReservedInventory,
@@ -220,6 +222,44 @@ test("searches only published in-stock products", async () => {
     assert.equal(results.length, 1);
     assert.equal(results[0]?.product.title, "Lagos Glow Wig");
     assert.equal(results[0]?.availableForSale, 5);
+  });
+});
+
+test("the catalogue overview counts only sellable products per category and shows each at its lowest live price", async () => {
+  await withCatalogue(async (db, storeId) => {
+    assert.deepEqual(await catalogueOverview(db), { productCount: 0, categories: [], highlights: [] });
+
+    await createAndPublish(db, storeId, "Lagos Glow Wig", "beauty", 18_500_00, 5);
+    await createAndPublish(db, storeId, "Shea Butter", "Beauty", 4_000_00, 9);
+    const dress = await createAndPublish(db, storeId, "Ankara Dress", "fashion", 25_000_00, 3);
+    // A cheaper second variant sets the price the overview shows; a sold-out cheaper one does not.
+    await createProductVariant(db, { productId: dress.id, sku: `DRESS-S-${dress.id.slice(0, 8)}`, name: "Small", price: 22_000_00, initialStock: 2 });
+    await createProductVariant(db, { productId: dress.id, sku: `DRESS-XS-${dress.id.slice(0, 8)}`, name: "Extra small", price: 9_000_00, initialStock: 0 });
+    await createAndPublish(db, storeId, "Power Bank", "home_electronics", 12_000_00, 1);
+    const hidden = await createAndPublish(db, storeId, "Hidden Wig", "beauty", 20_000_00, 4);
+    await hideProduct(db, hidden.id);
+    const soldOut = await createProduct(db, { storeId, title: "Sold Out Bag", category: "bags", basePrice: 15_000_00, status: "published" });
+    await createProductVariant(db, { productId: soldOut.id, sku: `SOLD-${soldOut.id.slice(0, 8)}`, name: "Default", price: 15_000_00, initialStock: 0 });
+
+    const overview = await catalogueOverview(db, { highlightLimit: 4 });
+    assert.equal(overview.productCount, 4);
+    // Categories differing only in case or separators are one category; hidden and sold-out products are not counted.
+    assert.deepEqual(overview.categories, [
+      { name: "Beauty", productCount: 2 },
+      { name: "Fashion", productCount: 1 },
+      { name: "Home electronics", productCount: 1 },
+    ]);
+    // Highlights take the cheapest of each category before a second from any one category.
+    assert.deepEqual(overview.highlights.map((item) => [item.product.title, catalogueCategoryName(item.product.category), item.variant.price, item.storeName]), [
+      ["Shea Butter", "Beauty", 4_000_00, "Ada Store"],
+      ["Ankara Dress", "Fashion", 22_000_00, "Ada Store"],
+      ["Power Bank", "Home electronics", 12_000_00, "Ada Store"],
+      ["Lagos Glow Wig", "Beauty", 18_500_00, "Ada Store"],
+    ]);
+    // The highlighted dress is its cheapest sellable variant, so selecting it lands on a variant that can be bought.
+    assert.equal(overview.highlights[1]?.variant.name, "Small");
+    assert.equal((await catalogueOverview(db, { highlightLimit: 2 })).highlights.length, 2);
+    assert.equal((await catalogueOverview(db)).highlights.length, 3);
   });
 });
 

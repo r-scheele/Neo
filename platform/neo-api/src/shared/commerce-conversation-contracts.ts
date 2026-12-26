@@ -1,3 +1,4 @@
+import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
 import { type MerchantRecord, type StoreRecord } from "../commerce/commerce";
@@ -7,6 +8,9 @@ import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { PresentationOffer } from "./presentation";
+import type { GreetingWriter } from "./conversation-greeting";
+import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -184,6 +188,10 @@ type BuyerRetentionMetadata = {
 
 type ConversationPresentationMetadata = {
   greetingSequence?: number;
+  /** The current category-browse offer rendered through the shared presentation engine, stored in existing session metadata. */
+  categoryBrowseOffer?: PresentationOffer;
+  /** The outbound message that showed the offer; any newer outbound message retires it. */
+  categoryBrowseMessageId?: string;
 };
 
 export type ChatMetadata = {
@@ -301,6 +309,10 @@ export type ConversationPlan = {
   confirmationProvided?: boolean;
   responsePlan?: string;
   semanticDelta?: SemanticTurnDelta;
+  /** Set when the turn is conversation (about Neo, small talk or a polite closing) rather than a task; absent means none. */
+  conversationalAct?: ConversationalAct;
+  /** The buyer wants to see what is on Neo in general rather than a named product or category. */
+  catalogueOverview?: boolean;
   providerResponseId?: string;
   providerUsage?: {
     inputTokens?: number;
@@ -315,6 +327,10 @@ export type ConversationPlannerInput = {
   messageType: MessageType;
   mediaUrl?: string;
   session?: Pick<ChatSessionRecord, "roleContext" | "currentIntent" | "state" | "metadata">;
+  /** What Neo can do in this chat right now, so the planner never steers toward a switched-off ability. */
+  capabilities?: readonly string[];
+  /** False when Commerce is disabled on the WhatsApp front door. Defaults to true. */
+  commerceEnabled?: boolean;
 };
 
 export type ConversationPlannerCapture = {
@@ -332,6 +348,14 @@ export type ConversationPlanner = {
   providerRequestsPerPlan?: number;
   plan(input: ConversationPlannerInput): MaybePromise<ConversationPlan>;
   capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
+  /** Writes a short reply to a pure greeting in the customer's own style. Optional; a deterministic mirrored reply is used without it. */
+  greet?: GreetingWriter;
+  /** Answers a question about Neo or small talk from the live capability list, or acknowledges a polite closing. Optional; deterministic wording is used without it. */
+  converse?: ConversationalReplyWriter;
+  /** Checks a model-written reply about Neo or small talk against Neo's facts and live capabilities before it is sent. */
+  checkReply?: ConversationalReplyChecker;
+  /** Answers a turn with read-only tools. Used only while the assistant-tools switch is on. */
+  assist?: AssistantTurnRunner;
 };
 
 export type OpenAiConversationPlannerConfig = {

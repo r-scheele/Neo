@@ -2,6 +2,7 @@ import { publicHomesAreaLabel } from "./homes-listings";
 import { getUser } from "../commerce/commerce";
 import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
+import { cutHeldNumbersFromStaffText } from "./homes-privacy";
 import { isAdminUser, type AdminSessionContext } from "../commerce/admin-auth";
 import { homesCostBreakdown, type HomesCostFee } from "./homes-costs";
 
@@ -63,7 +64,9 @@ export async function updateHomesOperation(db: AppDatabase, tenantId: string, st
   if(input.action==='claim'){ if(task.owner_user_id && task.owner_user_id!==staff.user.id) throw new Error('Another staff member owns this task.'); }
   else if(task.status!=='claimed' || task.owner_user_id!==staff.user.id) throw new Error('Claim this task before replying or resolving.');
   if(input.action!=='claim' && (!input.reply?.trim() || input.reply.length>2000)) throw new Error('Write the actual reply or resolution.');
-  await tx.execute('UPDATE homes_operations_tasks SET status=$1,owner_user_id=$2,reply=$3,version=version+1,updated_at=$4 WHERE id=$5',[input.action==='resolve'?'resolved':'claimed',staff.user.id,input.reply?.trim()??task.reply,new Date().toISOString(),task.id]);
+  // The renter reads the staff reply: it is cut of every held number in the tenant first.
+  const reply=await cutHeldNumbersFromStaffText(tx,tenantId,input.reply?.trim());
+  await tx.execute('UPDATE homes_operations_tasks SET status=$1,owner_user_id=$2,reply=$3,version=version+1,updated_at=$4 WHERE id=$5',[input.action==='resolve'?'resolved':'claimed',staff.user.id,reply??task.reply,new Date().toISOString(),task.id]);
   await journeyEvent(tx,{tenantId,participantId:task.participant_id},task.id,staff.user.id,`operation_${input.action}`,input.sourceEventId,{digest:digest({version:input.version,reply:input.reply})});
  });
 }
@@ -89,7 +92,11 @@ export async function proposeHomesSelfVisit(db:AppDatabase,tenantId:string,staff
   const task=await tx.queryOne<HomesOperationTask>("SELECT * FROM homes_operations_tasks WHERE tenant_id=$1 AND participant_id=$2 AND match_id=$3 AND kind='visit' AND status='claimed' AND owner_user_id=$4",[tenantId,visit.participant_id,visit.match_id,staff.user.id]);if(!task)throw new Error('Claim the visit task before proposing a slot.');
   await homesPropertyDetail(tx,{tenantId,participantId:visit.participant_id},visit.match_id,true);
   await tx.execute("UPDATE homes_visit_reminders SET status='cancelled',updated_at=$1 WHERE tenant_id=$2 AND visit_id=$3 AND status='waiting'",[new Date().toISOString(),tenantId,visit.id]);
-  await tx.execute("UPDATE homes_self_visits SET status='proposed',slot_at=$1,access_evidence=$2,charges_text=$5,meeting_details=$6,meeting_authorized=$7,version=version+1,updated_at=$3 WHERE id=$4",[new Date(slot).toISOString(),input.accessEvidence.trim(),new Date().toISOString(),visit.id,input.charges?.trim()||'Unknown. Confirm any visit charges before spending.',input.meeting?.trim()??'',input.meetingAuthorized??false]);
+  // The renter reads the access, charges and meeting text staff write: each is cut of every held number first.
+  const accessEvidence=await cutHeldNumbersFromStaffText(tx,tenantId,input.accessEvidence.trim());
+  const charges=await cutHeldNumbersFromStaffText(tx,tenantId,input.charges?.trim());
+  const meeting=await cutHeldNumbersFromStaffText(tx,tenantId,input.meeting?.trim());
+  await tx.execute("UPDATE homes_self_visits SET status='proposed',slot_at=$1,access_evidence=$2,charges_text=$5,meeting_details=$6,meeting_authorized=$7,version=version+1,updated_at=$3 WHERE id=$4",[new Date(slot).toISOString(),accessEvidence,new Date().toISOString(),visit.id,charges||'Unknown. Confirm any visit charges before spending.',meeting??'',input.meetingAuthorized??false]);
   await journeyEvent(tx,{tenantId,participantId:visit.participant_id},visit.id,staff.user.id,'visit_slot_proposed',input.sourceEventId,{version:visit.version+1,slotAt:new Date(slot).toISOString(),digest:digest({version:input.version,slotAt:input.slotAt,accessEvidence:input.accessEvidence,charges:input.charges,meeting:input.meeting,meetingAuthorized:input.meetingAuthorized})});
  });
 }

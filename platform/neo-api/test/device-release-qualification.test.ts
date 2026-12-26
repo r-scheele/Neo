@@ -196,3 +196,18 @@ function targetFixture(): DeviceReleaseTarget {
 function assertCode(run: () => unknown, code: string): void {
   assert.throws(run, (error: unknown) => error instanceof DeviceReleaseQualificationError && error.code === code);
 }
+
+test("device qualification refuses a dialable number mismatching the verified Meta phone ID", async () => {
+  const { verifyStagingDeviceChat } = await import("../src/shared/device-release-qualification");
+  let opens = 0;
+  async function openVerifiedChat(number: string, metadata: { id?: string; display_phone_number?: string }) {
+    await verifyStagingDeviceChat("20002", number, async () => metadata);
+    opens += 1;
+  }
+  await assert.rejects(openVerifiedChat("+2348000000001", { id: "20002", display_phone_number: "+234 800 000 0002" }), /staging phone/);
+  await assert.rejects(openVerifiedChat("+2348000000001", { id: "20001", display_phone_number: "+234 800 000 0001" }), /staging phone/);
+  await assert.rejects(openVerifiedChat("+2348000000001", { id: "20002" }), /staging phone/);
+  assert.equal(opens, 0);
+  await openVerifiedChat("+2348000000001", { id: "20002", display_phone_number: "+234 800 000 0001" });
+  assert.equal(opens, 1);
+});

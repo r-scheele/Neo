@@ -8,7 +8,7 @@
 
 The public guide follows the same rule: its overview lists built features as "Being tested" until they are confirmed.
 
-The WhatsApp assistants follow the same rule from their own list, `CONFIRMED_FEATURES` in `platform/neo-api/src/shared/confirmed-features.ts`.
+The WhatsApp assistants follow the same rule from their own list, `CONFIRMED_FEATURES` in `platform/neo-api/src/shared/confirmed-features.ts`. That list gates the menu buttons and the Homes entry only. The Commerce chat's answers about what Neo can do, and the questions the planner writes that pass the reply checks, follow the capabilities switched on for the chat instead.
 
 To add a confirmed feature, bring back only its own section and wording, set its status in `config.js`, and allow its words in that test. The earlier page is `landing/landing-parent.html` at commit `05d240f2`. Its menu, examples and business tabs list every feature, so trim them before loading `main.js` again.
 

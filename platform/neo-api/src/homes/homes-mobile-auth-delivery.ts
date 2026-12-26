@@ -1,9 +1,10 @@
 import { homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, ProviderResponseError, type OutboxCommand } from "../shared/durable-queue";
-import type { RuntimeEnv } from "../shared/env";
+import { isRemoteDeployedEnv, type RuntimeEnv } from "../shared/env";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp-contracts";
+import { StagingWhatsAppDispatchError } from "../shared/whatsapp-provider";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID, pendingHomesMobileAuthCode } from "./homes-mobile-auth";
 
 export type HomesMobileAuthDeliveryPayload = {
@@ -36,8 +37,8 @@ export async function deliverHomesMobileAuthCommand(db: AppDatabase, command: Ou
   }
   if (!homesMobileAuthRouteAvailable(input.route, input.env, input.provider) || !input.env.HOMES_ENABLED
     || command.provider !== input.provider!.name || command.payload.routeId !== input.route.routeId
-    || (input.env.APP_ENV === "production" && input.env.WHATSAPP_DELIVERY_MODE !== "outbox")) return skip();
-  if (input.env.APP_ENV === "production" && !input.env.HOMES_OPEN_BETA_ENABLED
+    || (isRemoteDeployedEnv(input.env) && input.env.WHATSAPP_DELIVERY_MODE !== "outbox")) return skip();
+  if (isRemoteDeployedEnv(input.env) && !input.env.HOMES_OPEN_BETA_ENABLED
     && !await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy(input.env), command.payload.message.toPhoneNumber)) return skip();
   const code = await pendingHomesMobileAuthCode(db, { tenantId: command.tenantId, routeId: input.route.routeId,
     phone: command.payload.message.toPhoneNumber, challengeId: command.payload.challengeId, secret: input.env.AUTH_SESSION_SECRET!, now: new Date().toISOString() });
@@ -53,6 +54,7 @@ export async function deliverHomesMobileAuthCommand(db: AppDatabase, command: Ou
     if (!/^[A-Za-z0-9._:=+-]{1,512}$/.test(delivery.providerMessageId) || delivery.providerMessageId.includes(code)) throw new Error("Invalid delivery receipt.");
     return { providerReference: delivery.providerMessageId, response: { ...started, accepted: true } };
   } catch (error) {
+    if (error instanceof StagingWhatsAppDispatchError) throw error;
     if (error instanceof ProviderResponseError) throw new ProviderResponseError("WhatsApp verification was not accepted by the provider.", started, error.status);
     throw new AmbiguousProviderError("WhatsApp verification delivery outcome is unknown.", undefined, started);
   }

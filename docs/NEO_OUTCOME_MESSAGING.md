@@ -13,7 +13,7 @@ Avoid public acquisition copy such as "AI-powered", "LLM-based", "automation", "
 
 ## Claim gate
 
-A public claim is ready only when the owner has tested the feature end to end and confirmed that it works. On 24 December 2026 none had been confirmed, so no public page or WhatsApp reply may offer the outcomes below yet; see [Only confirmed features](NEO_LANDING_CITY.md#only-confirmed-features).
+A public claim is ready only when the owner has tested the feature end to end and confirmed that it works. On 24 December 2026 none had been confirmed, so no public page or WhatsApp reply may offer the outcomes below yet; see [Only confirmed features](NEO_LANDING_CITY.md#only-confirmed-features). In chat this gates menus, not the Commerce capability answers, which list what is switched on (see [the buyer journey](NEO_USER_JOURNEY.md#1-enter-neo)).
 
 Before the owner tests it, its complete path must be implemented, reachable, and covered by a runnable check. Partial or planned capabilities must not appear as current-tense promises.
 

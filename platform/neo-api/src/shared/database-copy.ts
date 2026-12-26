@@ -23,7 +23,8 @@ export async function copySqliteToPostgres(input: {
   const target = openDatabase(input.postgresUrl, { schema: input.postgresSchema, dropSchemaOnClose: false });
   try {
     const tables = await sqliteTables(source);
-    const sourceChecks = await tableChecks(source, tables);
+    const sourceColumns = await sqliteColumns(source, tables);
+    const sourceChecks = await tableChecks(source, tables, sourceColumns);
     const sourceForeignKeyViolations = (await source.query("PRAGMA foreign_key_check")).length;
     const moneyTotals = await sourceMoneyTotals(source, tables);
     const inventory = await sourceInventoryTotals(source, tables);
@@ -35,7 +36,8 @@ export async function copySqliteToPostgres(input: {
     await assertTargetEmpty(target, tables);
     for (const table of await foreignKeyOrder(source, tables)) await copyTable(source, target, table);
     await reseedQueueSequences(target);
-    const targetChecks = await tableChecks(target, tables);
+    // Later additive migrations may add target-only columns with defaults; verify exactly the copied source columns.
+    const targetChecks = await tableChecks(target, tables, sourceColumns);
     for (const sourceCheck of sourceChecks) {
       const targetCheck = targetChecks.find((item) => item.table === sourceCheck.table);
       if (!targetCheck || sourceCheck.sourceRows !== targetCheck.sourceRows || sourceCheck.sourceChecksum !== targetCheck.sourceChecksum) {
@@ -115,10 +117,20 @@ async function assertTargetEmpty(db: AppDatabase, tables: string[]): Promise<voi
   }
 }
 
-async function tableChecks(db: AppDatabase, tables: string[]): Promise<DatabaseCopyReport["tables"]> {
+async function sqliteColumns(db: AppDatabase, tables: string[]): Promise<Map<string, string[]>> {
+  const columns = new Map<string, string[]>();
+  for (const table of tables) {
+    columns.set(table, (await db.query<{ name: string }>(`PRAGMA table_info(${identifier(table)})`)).map((row) => row.name));
+  }
+  return columns;
+}
+
+async function tableChecks(db: AppDatabase, tables: string[], columnsByTable: Map<string, string[]>): Promise<DatabaseCopyReport["tables"]> {
   const checks: DatabaseCopyReport["tables"] = [];
   for (const table of tables) {
-    const rows = await db.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table)}`);
+    const columns = columnsByTable.get(table);
+    if (!columns?.length) throw new Error(`Copy verification has no source columns for ${table}.`);
+    const rows = await db.query<Record<string, unknown>>(`SELECT ${columns.map(identifier).join(", ")} FROM ${identifier(table)}`);
     const canonical = rows.map(canonicalRow).sort().join("\n");
     checks.push({ table, sourceRows: rows.length, sourceChecksum: createHash("sha256").update(canonical).digest("hex") });
   }

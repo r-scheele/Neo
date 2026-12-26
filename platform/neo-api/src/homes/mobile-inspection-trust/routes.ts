@@ -17,6 +17,7 @@ import type { InspectionActor, ResolvedInspectionActor } from "./types";
  * acting as somebody else.
  */
 export type InspectionTrustRouteContext = {
+  env?: import("../../shared/env").RuntimeEnv;
   actor: InspectionActor;
   traceId?: string;
   storage?: UploadStorage;
@@ -41,6 +42,7 @@ export type InspectionRouteDefinition = {
     body: Record<string, unknown>;
     traceId: string;
     storage?: UploadStorage;
+    env?: import("../../shared/env").RuntimeEnv;
   }) => Promise<unknown>;
 };
 
@@ -401,7 +403,7 @@ async function runRoute(
     const actor = await resolveInspectionActor(db, input.context.actor);
     const body = input.request.method === "POST" ? await readJsonBody(input.request) : {};
     const traceId = input.context.traceId ?? `homes-inspection-trust:${Date.now()}`;
-    const result = await route.handle({ db, request: input.request, actor, params: input.params, body, traceId, storage: input.context.storage });
+    const result = await route.handle({ db, request: input.request, actor, params: input.params, body, traceId, storage: input.context.storage, env: input.context.env });
     return Response.json(result ?? {}, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     if (error instanceof InspectionTrustError) {

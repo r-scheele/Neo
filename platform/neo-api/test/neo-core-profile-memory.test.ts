@@ -4,8 +4,7 @@ import test, { after, before } from "node:test";
 
 import { createUser } from "../src/commerce/commerce";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
 import {
   changeProfileMemory, hasParticipantProfileMemory, PROFILE_MEMORY_FORM_MS, PROFILE_MEMORY_PURPOSE, ProfileMemoryError,
@@ -15,6 +14,7 @@ import {
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const NOW = new Date("2026-12-18T12:00:00.000Z");
 const END = new Date(NOW.getTime() + 90 * 86_400_000);
@@ -154,7 +154,7 @@ test("privacy fulfilment erases choices and audit across the participant's works
 
 test("the signed-in canonical participant can manage choices through the private route", async () => {
   const actor = await owner("+2348010177009");
-  const homes = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: actor.phoneNumber });
+  const homes = await verifiedHomesParticipant(db, actor.phoneNumber);
   const session = await createHomesMobileSession(db, { participantId: homes.id, canonicalPhone: actor.phoneNumber, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0];
   const path = `/workspace/profile-memory/${actor.workspaceId}`;

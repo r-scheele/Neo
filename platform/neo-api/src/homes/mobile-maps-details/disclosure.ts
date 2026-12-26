@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
+import { homesContactVisible, readHomesPrivacySettings } from "../mobile-privacy-notifications/privacy";
 
 export type HomesListingDisclosure = {
   contact: { visible: boolean; canonicalPhone: string | null; basis: "owner" | "staff" | "introduction" | "not_authorized" };
@@ -22,8 +23,7 @@ export async function homesListingDisclosure(db: AppDatabase, scope: { tenantId:
   if (!introduced) return denied;
   const table = await db.queryOne<{ name: string | null }>("SELECT to_regclass(current_schema() || '.homes_mobile_privacy_settings')::text AS name");
   if (!table?.name) return denied;
-  const settings = await db.queryOne<{ contact_visible_after_introduction: boolean; exact_location_visible: boolean }>(
-    "SELECT contact_visible_after_introduction, exact_location_visible FROM homes_mobile_privacy_settings WHERE tenant_id = $1 AND participant_id = $2", [scope.tenantId, owner.owner_participant_id]);
-  const visible = settings?.contact_visible_after_introduction ?? true;
-  return { contact: { visible, canonicalPhone: visible ? owner.canonical_phone : null, basis: visible ? "introduction" : "not_authorized" }, exactLocationVisible: settings?.exact_location_visible ?? false };
+  const settings = await readHomesPrivacySettings(db, { tenantId: scope.tenantId, participantId: owner.owner_participant_id });
+  const visible = homesContactVisible({ introduced: true, contactVisibleAfterIntroduction: settings.contactVisibleAfterIntroduction });
+  return { contact: { visible, canonicalPhone: visible ? owner.canonical_phone : null, basis: visible ? "introduction" : "not_authorized" }, exactLocationVisible: settings.exactLocationVisible };
 }

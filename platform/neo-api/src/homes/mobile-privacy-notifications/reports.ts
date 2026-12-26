@@ -112,13 +112,18 @@ export async function readHomesListingReport(
   const row = await db.queryOne<{
     id: string; listing_id: string; reason: string; details: string | null; status: string; created_at: string; updated_at: string;
   }>(
-    `SELECT id, listing_id, reason, details, status, created_at, updated_at FROM homes_listing_reports
-      WHERE id = $1 AND tenant_id = $2 AND reporter_participant_id = $3`,
+    // While an erasure hold keeps this report for staff (the lister or agent it is about was
+    // erased), a value naming the held number reads as erasure will leave it: held text is staff-only.
+    `SELECT id, listing_id, status, created_at, updated_at,
+        CASE WHEN homes_privacy_names_held_number(tenant_id, id, reason) THEN '[erased]' ELSE reason END AS reason,
+        CASE WHEN homes_privacy_names_held_number(tenant_id, id, details) THEN '[erased]' ELSE details END AS details
+      FROM homes_listing_reports WHERE id = $1 AND tenant_id = $2 AND reporter_participant_id = $3`,
     [input.reportId, input.tenantId, input.reporterParticipantId],
   );
   if (!row) return undefined;
   const evidence = await db.query<{ evidence_kind: string; note: string }>(
-    "SELECT evidence_kind, note FROM homes_listing_report_evidence WHERE tenant_id = $1 AND report_id = $2 ORDER BY created_at, id",
+    `SELECT evidence_kind, CASE WHEN homes_privacy_names_held_number(tenant_id, report_id, note) THEN '[erased]' ELSE note END AS note
+       FROM homes_listing_report_evidence WHERE tenant_id = $1 AND report_id = $2 ORDER BY created_at, id`,
     [input.tenantId, row.id],
   );
   return {

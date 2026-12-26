@@ -5,8 +5,7 @@ import test, { after, before, type TestContext } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { NEO_TRAINING_ACADEMY_EXAMPLE, NEO_FOOTBALL_COMPETITION_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation, revokeNeoWorkspaceMember } from "../src/neo-core/membership";
@@ -21,6 +20,7 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl,
 import type { RuntimeEnv } from "../src/shared/env";
 import { createObservability } from "../src/shared/observability";
 import { confirmTestBillingChange } from "./helpers/neo-billing";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const JAN = "2026-01-01T00:00:00.000Z";
 const FEB = "2026-02-01T00:00:00.000Z";
@@ -417,7 +417,7 @@ test("concurrent report and access changes retry from a fresh PostgreSQL snapsho
     expiresAt: "2026-01-15T00:00:00.000Z", now: JAN,
   });
   const { member } = await acceptNeoWorkspaceInvitation(db, { actorUserId: reviewer.id, token: invitation.token, now: JAN });
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const participant = await verifiedHomesParticipant(db, phone);
   const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0];
   const path = `/workspace/reports/${actor.workspaceId}?view=insights&from=2026-01&through=2026-02&programme=${league.id}&metric=completion`;
@@ -514,7 +514,7 @@ test("refuses insufficient or unauthorized selections before the selector and ch
 
   await application(actor, league.id, "changes_requested", FEB);
   await application(actor, second.id, "changes_requested", FEB);
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const participant = await verifiedHomesParticipant(db, phone);
   const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0];
   const endpoint = `/workspace/reports/${actor.workspaceId}?view=insights&from=2026-01&through=2026-02&programme=`;
@@ -618,7 +618,7 @@ test("insight provider calls settle once, respect model and plan limits, and iso
     const league = await programme(actor, "metered-insights", "Metered League");
     await application(actor, league.id, "draft", STALE);
     await application(actor, league.id, "changes_requested", FEB);
-    const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+    const participant = await verifiedHomesParticipant(db, phone);
     const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
     return { actor, league, input: request([league.id], ["completion"]), cookie: homesMobileSessionCookie(session.token).split(";")[0] };
   }
@@ -737,7 +737,7 @@ test("standard HTTP server selects only recorded insight references and falls ba
   await application(actor, league.id, "draft", JAN);
   await application(actor, league.id, "changes_requested", FEB);
   await application(outsider, foreign.id, "changes_requested", FEB);
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: phone });
+  const participant = await verifiedHomesParticipant(db, phone);
   const session = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: phone, platform: "web" });
   const cookie = homesMobileSessionCookie(session.token).split(";")[0]!;
   const endpoint = `/workspace/reports/${actor.workspaceId}?view=insights&format=json&from=2026-01&through=2026-02&metric=completion`;

@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPaystackPayoutProvider } from "../src/shared/payout-provider";
+import { createPaystackPayoutProvider, PayoutTransferRejectedError } from "../src/shared/payout-provider";
 
 test("Paystack payout adapter creates a verified recipient and keeps queued transfers pending", async () => {
   const originalFetch = globalThis.fetch;
@@ -42,6 +42,20 @@ test("Paystack payout adapter creates a verified recipient and keeps queued tran
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Paystack transfer initiation requires a terminal status to prove rejection", async (t) => {
+  const responses = [
+    new Response(JSON.stringify({ status: false, message: "Reference already exists" }), { status: 409 }),
+    paystackResponse({ reference: "neo-transfer-reference", status: "failed" }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => responses.shift());
+  const provider = createPaystackPayoutProvider({ secretKey: "sk_live_test", baseUrl: "https://paystack.example" });
+  const request = { amount: 50_000, currency: "NGN", idempotencyKey: "payout:one:transfer:v1", ownerId: "merchant-1", ownerType: "merchant", recipientReference: "RCP_verified", traceId: "trace-1" } as const;
+  await assert.rejects(() => provider.createTransfer(request), (error: unknown) =>
+    error instanceof Error && !(error instanceof PayoutTransferRejectedError)
+      && error.message === "Reference already exists" && "status" in error && error.status === 409);
+  await assert.rejects(() => provider.createTransfer(request), PayoutTransferRejectedError);
 });
 
 test("Paystack payout callbacks require the live-key HMAC and expose terminal evidence", () => {

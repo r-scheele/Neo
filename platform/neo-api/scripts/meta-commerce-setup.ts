@@ -20,6 +20,7 @@ if (command.help) {
 
 async function execute(command: MetaCommerceSetupCommand): Promise<void> {
   const env = readEnv();
+  if (env.APP_ENV === "staging") throw new Error("Meta Commerce setup is unavailable in staging without verified ownership of the Flow and catalogue.");
   const { catalogOnly, publish, validateBuyerCheckoutOnly, publishBuyerCheckoutOnly, replaceBuyerCheckout } = command;
   const buyerCheckoutOnly = validateBuyerCheckoutOnly || publishBuyerCheckoutOnly || replaceBuyerCheckout;
 

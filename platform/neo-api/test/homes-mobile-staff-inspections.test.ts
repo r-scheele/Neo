@@ -43,6 +43,11 @@ test("staff approval, availability and offers preserve authority, reviewed versi
     assert.ok(agent);
     assert.deepEqual(await db.query("SELECT subject_type, subject_id FROM homes_staff_action_events WHERE action_type='register_inspection_agent' AND outcome='approval_recorded'"), [{ subject_type: "homes_inspection_agent", subject_id: agent.id }]);
     assert.equal((await db.queryOne<{ entity_id: string }>("SELECT entity_id FROM audit_logs WHERE action='register_inspection_agent'"))?.entity_id, agent.id);
+    // Staff history and audit keep IDs, versions and status, never the agent's profile or scope text.
+    assert.deepEqual(JSON.parse((await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM homes_staff_action_events WHERE action_type='register_inspection_agent'"))!.metadata_json),
+      { id: agent.id, version: agent.version, status: "active" });
+    assert.deepEqual(JSON.parse((await db.queryOne<{ after_snapshot: string }>("SELECT after_snapshot FROM audit_logs WHERE action='register_inspection_agent'"))!.after_snapshot),
+      { id: agent.id, version: agent.version, status: "active" });
     assert.equal((await resolveInspectionActor(db, { tenantId: TENANT, participantId: person.id })).agentId, agent.id);
     assert.equal((await staffInspectionAgents(db, otherTenant)).length, 0);
 

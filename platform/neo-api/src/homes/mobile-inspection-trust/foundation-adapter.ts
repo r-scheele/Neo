@@ -36,6 +36,7 @@ export async function inspectionTrustFeatureHandler(ctx: InspectionTrustFoundati
     method: ctx.method,
     ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
   }), {
+    env: ctx.env,
     actor: { tenantId: session.tenantId, participantId: session.participantId, staffRole, staffUserId: staffRole ? session.userId ?? undefined : undefined },
     ...(ctx.pathname.endsWith("/photo") ? { storage: storage ?? createUploadStorageFromEnv(ctx.env) } : {}),
   });

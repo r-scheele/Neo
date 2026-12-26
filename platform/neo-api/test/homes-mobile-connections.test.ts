@@ -8,6 +8,7 @@ import type { UploadStorage } from "../src/shared/uploads";
 import {
   addHomesListingMedia,
   createOrResumeHomesListingDraft,
+  publicHomesAreaLabel,
   publishHomesListing,
   setHomesListingLocation,
   stageHomesListingPublication,
@@ -17,6 +18,8 @@ import {
 import { confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch } from "../src/homes/homes-searches";
 import { confirmHomesListerConsent, stageHomesListerConsent, stageHomesInterest, withdrawHomesInterest, evaluateHomesListingMatches } from "../src/homes/homes-matching";
 import { processHomesConnectionConversation } from "../../../whatsapp/neo-homes/src/homes-connection-conversation";
+import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import {
   confirmHomesMobileInterest,
   confirmHomesMobileListerConsent,
@@ -31,6 +34,12 @@ import {
 } from "../src/homes/mobile-connections/index";
 import { handleHomesMobileConnectionsRoute } from "../src/homes/mobile-connections/routes";
 import { HomesConnectionsError, type HomesConnectionsScope } from "../src/homes/mobile-connections/types";
+import { randomUUID } from "node:crypto";
+import { deleteHomesParticipantData, releaseExpiredHomesErasureHolds } from "../src/homes/homes-privacy";
+import { listHomesProperties } from "../src/homes/homes-renter-journey";
+import { inspectionListingContext } from "../src/homes/mobile-inspection-trust/arrangements";
+import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
@@ -337,15 +346,16 @@ test("MC-11 the WhatsApp channel and the app read and write the same records", a
     });
     const interactive = staged?.message?.interactive;
     const token = interactive && interactive.type === "button" ? (interactive.buttons[0]?.id ?? "") : "";
-    assert.match(token, /^confirm:homes:express_interest:/);
+    assert.match(token, /^[0-9a-f]{32}\.0\.[0-9a-f]{12}$/);
 
-    const confirmed = await processHomesConnectionConversation(db, {
+    const confirmed = await processHomesConversation(db, {
+      provider: mockWhatsAppProvider,
       tenantId: TENANT,
       conversationIdentity: `homes-primary:${SEEKER_PHONE}`,
       routeId: "homes-primary",
       sourceEventId: "wa-confirm-11",
       traceId: "trace-wa-confirm-11",
-      event: { eventId: "wa-confirm-11", providerMessageId: "wa-confirm-11", fromPhoneNumber: SEEKER_PHONE, messageType: "text", body: token, rawPayload: {} },
+      event: { eventId: "wa-confirm-11", providerMessageId: "wa-confirm-11", fromPhoneNumber: SEEKER_PHONE, messageType: "interactive", body: token, rawPayload: {} },
       now: NOW,
     });
     assert.equal(confirmed?.outcome, "homes_interest_expressed");
@@ -523,13 +533,17 @@ test("MC-18 mobile interest is approved through WhatsApp into the same connectio
     await confirmHomesMobileInterest(db, seeker, { token: review.token!, requestId: "mobile-wa", now: NOW });
     const message = async (body: string, eventId: string) => await processHomesConnectionConversation(db, {
       tenantId: TENANT, conversationIdentity: `homes-primary:${LISTER_PHONE}`, routeId: "homes-primary", sourceEventId: eventId, traceId: eventId,
-      event: { eventId, providerMessageId: eventId, fromPhoneNumber: LISTER_PHONE, messageType: "text", body, rawPayload: {} }, now: NOW,
+      event: { eventId, providerMessageId: eventId, fromPhoneNumber: LISTER_PHONE, messageType: "text", body, rawPayload: {}, channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } }, now: NOW,
     });
     const staged = await message(`homes:lister-consent:${match.id}:${review.interestId}`, "wa-review-mobile");
     const interactive = staged?.message?.interactive;
     const token = interactive?.type === "button" ? interactive.buttons[0]?.id : undefined;
     assert.ok(token);
-    assert.equal((await message(token, "wa-approve-mobile"))?.outcome, "homes_introduction_created");
+    const approved = await processHomesConversation(db, {
+      provider: mockWhatsAppProvider, tenantId: TENANT, conversationIdentity: `homes-primary:${LISTER_PHONE}`, routeId: "homes-primary", sourceEventId: "wa-approve-mobile", traceId: "wa-approve-mobile",
+      event: { eventId: "wa-approve-mobile", providerMessageId: "wa-approve-mobile", fromPhoneNumber: LISTER_PHONE, messageType: "interactive", body: token, rawPayload: {}, channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } }, now: NOW,
+    });
+    assert.equal(approved.outcome, "homes_introduction_created");
     const connections = await listIntroducedConnections(db, seeker);
     assert.equal(connections.length, 1);
     assert.equal(connections[0]?.interestId, review.interestId);
@@ -647,6 +661,53 @@ test("MC-22 contact privacy honors introduced switches, owner/staff and tenant b
     const replay = await confirmHomesMobileListerConsent(db, lister, { token: consent.token!, requestId: "privacy-replay", now: NOW });
     assert.equal(replay.status, "introduced");
     assert.equal(replay.sharedContact, null, "Even completed consent replay respects the other owner's latest switch");
+  } finally { await db.close(); }
+});
+
+test("MC-23 after the lister is erased the seeker's connections, properties and inspection views still answer, and the seeker's report keeps its own words", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const { listing, match } = await seedMatch(db);
+    const seeker = await seekerScope(db);
+    const lister = await listerScope(db);
+    const review = await stageHomesMobileInterest(db, seeker, { matchId: match.id, now: NOW });
+    await confirmHomesMobileInterest(db, seeker, { token: review.token!, requestId: "mc23-confirm", now: NOW });
+    const consent = await stageHomesMobileListerConsent(db, lister, { interestId: review.interestId, now: NOW });
+    await confirmHomesMobileListerConsent(db, lister, { token: consent.token!, requestId: "mc23-approve", now: NOW });
+    assert.ok((await db.queryOne<{ rental_costs_json: string | null }>("SELECT rental_costs_json FROM homes_listings WHERE id = $1", [listing.id]))?.rental_costs_json, "the listing has an itemised breakdown");
+    // The seeker's own report on the listing names the lister's number in its details only.
+    const reportId = randomUUID();
+    const reason = "Asked for a deposit before any viewing";
+    await db.execute("INSERT INTO homes_listing_reports (id, tenant_id, listing_id, reporter_participant_id, reason, details, status, source_event_id, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,'open','mc23-report',$7,$7)",
+      [reportId, TENANT, listing.id, seeker.participantId, reason, "He said pay N200,000 to 0800 000 0411 first.", NOW]);
+
+    await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: lister.participantId, actorId: "privacy-fulfilment", sourceEventId: "mc23-erase", traceId: "mc23-erase",
+      authority: await homesErasureAuthority(db, TENANT, lister.participantId) });
+
+    // The breakdown held the lister's charge names and description: cleared, not replaced by a stub a reader would parse.
+    assert.equal((await db.queryOne<{ rental_costs_json: string | null }>("SELECT rental_costs_json FROM homes_listings WHERE id = $1", [listing.id]))?.rental_costs_json, null);
+    const connections = await listIntroducedConnections(db, seeker);
+    assert.equal(connections.length, 1);
+    assert.equal(connections[0]?.listing.listingId, listing.id);
+    assert.equal(connections[0]?.listing.rentMinorUnits, 3_500_000_00);
+    // S88C-5: the seeker's open report holds the listing for staff (ENG-PLAN-0088 88C), but the
+    // listing's own text is erased on the listing at once: the seeker sees what any erased listing
+    // shows, and only the hold keeps a staff-only copy.
+    assert.equal(connections[0]?.listing.apartmentType, "[erased]");
+    assert.equal(connections[0]?.listing.areaLabel, publicHomesAreaLabel("[erased]") ?? null);
+    assert.ok((await db.queryOne<{ held_listing_text: string | null }>("SELECT held_listing_text FROM homes_privacy_erasure_holds WHERE listing_id = $1 AND status = 'active'", [listing.id]))?.held_listing_text);
+    const properties = await listHomesProperties(db, { tenantId: TENANT, participantId: seeker.participantId });
+    assert.equal(properties.length, 1);
+    assert.equal(properties[0]?.listingId, listing.id);
+    // The withdrawn listing is no longer open for inspection: a not-found answer, not a failure.
+    const actor = await resolveInspectionActor(db, { tenantId: TENANT, participantId: seeker.participantId });
+    await assert.rejects(() => inspectionListingContext(db, actor, listing.id), { name: "InspectionTrustError", code: "not_found" });
+    // The report was still open, so it is held for staff unchanged (ENG-PLAN-0088 88C); once the
+    // hold ends, only the value naming the lister's number goes and the seeker's reason stays.
+    assert.deepEqual(await db.queryOne("SELECT reason, details FROM homes_listing_reports WHERE id = $1", [reportId]), { reason, details: "He said pay N200,000 to 0800 000 0411 first." });
+    assert.equal((await releaseExpiredHomesErasureHolds(db, "2099-01-01T00:00:00.000Z")).released, 1);
+    assert.deepEqual(await db.queryOne("SELECT reason, details FROM homes_listing_reports WHERE id = $1", [reportId]), { reason, details: "[erased]" });
   } finally { await db.close(); }
 });
 

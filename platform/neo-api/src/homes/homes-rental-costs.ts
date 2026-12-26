@@ -1,3 +1,4 @@
+import { parseLocalMoney } from "../shared/local-values";
 import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import type { HomesListingScope } from "./homes-listings";
@@ -39,6 +40,11 @@ export class RentalCostError extends Error {
 export function validateRentalCostDraft(value: unknown): asserts value is RentalCostsInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new RentalCostError("Costs", "Enter a structured cost draft.");
   const input = value as Record<string, unknown>;
+  // A NUL has no place in cost text, and PostgreSQL's JSON type cannot hold it.
+  JSON.stringify(input, (_key, item: unknown) => {
+    if (typeof item === "string" && item.includes("\0")) throw new RentalCostError("Costs", "Costs: remove the unsupported control character.");
+    return item;
+  });
   for (const [field, label, limit, required] of [["rent", "Rent", 100, true], ["enteredTotalPackage", "Entered Total package", 100, false], ["originalDescription", "Description", 12000, false]] as const) {
     if ((required || input[field] !== undefined) && (typeof input[field] !== "string" || input[field].length > limit)) throw new RentalCostError(label, `${label}: enter text of at most ${limit} characters.`);
   }
@@ -66,13 +72,15 @@ function safe(value: bigint, field: string): number {
 
 export function parseRentalAmount(input: string, field = "Amount", allowZero = true): number {
   if (typeof input !== "string" || input.length > 100) throw new RentalCostError(field, `${field}: enter a clear Naira amount.`);
-  const match = /^(?:₦\s*|NGN\s*)?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*(k|m|million)?$/i.exec(input.trim());
-  if (!match) throw new RentalCostError(field, `${field}: what exact Naira amount do you mean by “${input.slice(0, 70)}”?`);
-  const [whole, decimal = ""] = match[1]!.replaceAll(",", "").split(".");
-  const multiplier = !match[2] ? 1n : match[2].toLowerCase() === "k" ? 1000n : 1000000n;
-  const amount = safe((BigInt(whole!) * 100n + BigInt(decimal.padEnd(2, "0"))) * multiplier, field);
-  if (!allowZero && amount === 0) throw new RentalCostError(field, `${field}: enter an amount greater than zero.`);
-  return amount;
+  const exactField = /^(?:₦\s*|NGN\s*)?[\d,]+(?:\.\d{1,2})?\s*(?:k|m|million)?$/i.test(input.trim());
+  const parsed = parseLocalMoney(input, { declaredCurrency: true });
+  if (parsed.ok && exactField && parsed.value.qualifier === "exact") {
+    const amount = parsed.value.minorUnits;
+    if (!allowZero && amount === 0) throw new RentalCostError(field, `${field}: enter an amount greater than zero.`);
+    return amount;
+  }
+  if (!parsed.ok && parsed.reason === "unsafe_amount") throw new RentalCostError(field, `${field}: amount exceeds safe minor units.`);
+  throw new RentalCostError(field, `${field}: what exact Naira amount do you mean by “${input.slice(0, 70)}”?`);
 }
 
 export function parseRentalPercentage(input: string, policy: RentalFeeType): number {

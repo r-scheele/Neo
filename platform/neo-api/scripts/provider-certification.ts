@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 
+import { configuredWhatsAppCertificationTarget } from "../src/shared/whatsapp-routing";
 import { openDatabase, runMigrations } from "../src/shared/db";
-import { readEnv } from "../src/shared/env";
+import { isRemoteDeployedEnv, readEnv } from "../src/shared/env";
 import {
   PROVIDER_CAPABILITIES,
   assertProviderCertificationEvidenceTarget,
@@ -25,8 +26,10 @@ const targets = providerCertificationTargetsFromEnv(env, {
   whatsapp: env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta",
   payment: env.MOCK_PAYMENT_PROVIDER ? "mock" : env.PAYMENT_PROVIDER ?? "paystack",
   logistics: env.MOCK_LOGISTICS_PROVIDER ? "mock" : env.LOGISTICS_PROVIDER ?? "kwik",
-  payout: env.APP_ENV === "production" ? "disabled" : "mock-hosted",
+  payout: isRemoteDeployedEnv(env) ? "disabled" : "mock-hosted",
 });
+
+targets.whatsapp = configuredWhatsAppCertificationTarget(env, targets.whatsapp);
 
 if (command === "plan") {
   console.log(JSON.stringify(PROVIDER_CAPABILITIES.map((capability) => ({

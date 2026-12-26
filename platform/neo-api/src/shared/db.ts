@@ -3,9 +3,10 @@ import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { Pool } from "pg";
 
 import { readEnv } from "./env";
-import { migrationSqlForDialect } from "./migration-sql";
+import { applySqlMigration } from "./migration-sql";
 import { isPostgresDatabaseUrl } from "./postgres-migrations";
 
 export type DatabaseDialect = "postgres" | "sqlite";
@@ -13,11 +14,13 @@ export type ExecuteResult = { changes: number };
 
 export interface AppDatabase {
   readonly dialect: DatabaseDialect;
+  openTelemetryPool?(): Pool;
   query<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   execute(sql: string, params?: unknown[]): Promise<ExecuteResult>;
   transaction<T>(action: (db: AppDatabase) => Promise<T> | T, options?: { requireTopLevel?: boolean }): Promise<T>;
   withAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<T>;
+  tryWithAdvisoryLock?<T>(key: string, action: () => Promise<T> | T): Promise<{ value: T } | undefined>;
   close(): Promise<void>;
 }
 
@@ -53,11 +56,7 @@ export async function runMigrations(db: AppDatabase, migrationsDir: string = MIG
   await db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
   for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
     if (await db.queryOne("SELECT id FROM schema_migrations WHERE id = $1", [fileName])) continue;
-    const sql = migrationSqlForDialect(readFileSync(join(migrationsDir, fileName), "utf8"), db.dialect);
-    await db.transaction(async (transaction) => {
-      await transaction.execute(sql);
-      await transaction.execute("INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)", [fileName, new Date().toISOString()]);
-    });
+    await applySqlMigration(db, fileName, readFileSync(join(migrationsDir, fileName), "utf8"), db.dialect);
   }
 }
 
@@ -149,7 +148,7 @@ class PostgresDatabase implements AppDatabase {
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
 
-  constructor(databaseUrl: string, schema?: string, dropSchemaOnClose = Boolean(schema)) {
+  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
     this.#worker.on("message", (response: WorkerResponse & { requestId?: string }) => {
       if (!response.requestId) return;
@@ -163,6 +162,14 @@ class PostgresDatabase implements AppDatabase {
       this.#pending.clear();
     });
     this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose });
+  }
+
+  openTelemetryPool(): Pool {
+    return new Pool({
+      connectionString: this.databaseUrl,
+      ...(this.schema ? { options: `-c search_path=${this.schema}` } : {}),
+      max: 1, allowExitOnIdle: true, idleTimeoutMillis: 2_000, connectionTimeoutMillis: 250, statement_timeout: 250, lock_timeout: 100, query_timeout: 500,
+    });
   }
 
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -195,7 +202,7 @@ class PostgresDatabase implements AppDatabase {
           await this.#async({ operation: "commit", transactionId });
           return result;
         } catch (error) {
-          await this.#async({ operation: "rollback", transactionId });
+          await this.#async({ operation: "rollback", transactionId }).catch(() => undefined);
           throw error;
         }
       });
@@ -209,6 +216,19 @@ class PostgresDatabase implements AppDatabase {
     try {
       return current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action);
     } finally { await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId })); }
+  }
+
+  async tryWithAdvisoryLock<T>(key: string, action: () => Promise<T> | T): Promise<{ value: T } | undefined> {
+    await this.#ready;
+    const current = this.#advisory.getStore();
+    const { lockId } = await this.#withConnectionOperation(() =>
+      this.#async({ operation: "lock", key, tryLock: true, transactionId: this.#activeTransactionId(), lockId: current?.lockId }));
+    if (!lockId) return undefined;
+    try {
+      return { value: current ? await action() : await this.#advisory.run({ lockId, operations: Promise.resolve() }, action) };
+    } finally {
+      await this.#withConnectionOperation(() => this.#async({ operation: "unlock", lockId }));
+    }
   }
 
   async close(): Promise<void> {
@@ -244,6 +264,7 @@ type WorkerRequest = {
   operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
   dropSchemaOnClose?: boolean;
+  tryLock?: boolean;
 };
 type WorkerResponse = {
   ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;

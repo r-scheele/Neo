@@ -1,26 +1,404 @@
 export const NEO_CORE_DATA_CLASSIFICATION_VERSION = "neo-core-data-classification-v1" as const;
 
+function cols(list: string): readonly string[] {
+  return list.split(/\s+/).filter(Boolean);
+}
+
 export type NeoCoreDataRetention = {
-  kind: "while_active" | "fixed_days" | "legal_hold";
+  kind: "while_active" | "fixed_days" | "days_after_expiry" | "legal_hold";
   days?: number;
   note: string;
 };
 
 export type NeoCoreDataDeletion = {
-  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase";
+  method: "cascade_on_workspace_delete" | "revoke_and_expire" | "immutable_audit_minimize" | "participant_erase" | "operator_managed";
   note: string;
+};
+
+/**
+ * How Homes participant erasure treats each text or JSON column of a table. Every such column
+ * is in exactly one list; the ratchet in neo-core-workspace-audit.test.ts fails on any column
+ * left out, so a new free-text column cannot ship without a decision.
+ */
+export type ParticipantErasureColumns = {
+  /**
+   * SQL conditions ($1 = tenant, $2 = participant), each on one indexed column, selecting the
+   * rows the participant wrote or owns. Erasure replaces every non-empty redact, redactDistinct
+   * and redactJson value in these rows whole, except the writtenByOthers columns. Required when
+   * the table has such columns.
+   */
+  owner?: readonly string[];
+  /**
+   * SQL conditions selecting rows another person wrote about something the participant is a
+   * party to (a booking with its agent profile, a report on its listing or about its
+   * inspection). In these rows only a value that itself names the participant's number is
+   * replaced whole; the row's other values stay.
+   */
+  party?: readonly string[];
+  /**
+   * Redacted columns that only someone other than the participant writes, even in the rows the
+   * owner conditions select: a staff or system note on the participant's listing, an agent's
+   * quote on its request, a staff reason on its report. Treated as in party rows: replaced whole
+   * only when the value names the number, unless listed in staffText. Text the participant writes
+   * itself (such as the report and evidence it wrote as agent) or text copied from it (such as its
+   * area label in risk evidence) never belongs here. Each must also be in redact, redactDistinct or
+   * redactJson.
+   */
+  writtenByOthers?: readonly string[];
+  /**
+   * The writtenByOthers columns that staff or the system write (not another participant). They
+   * keep their wording: in owner and party rows only the number is cut out, replaced by
+   * "[number removed]" (homes_privacy_cut_number; a value that would still name the number becomes
+   * "[erased]"). Text another participant wrote stays replaced whole when it names the number.
+   */
+  staffText?: readonly string[];
+  /**
+   * How a row belongs to a safety report that an erasure hold keeps unchanged until it is
+   * released: through its report ID, or through the reported listing's ID. "not_held" records
+   * that the table's text proceeds at erasure even for a held report's listing (homes_listings
+   * itself: counterparties read it, so the hold keeps a staff-only copy instead). Required for every
+   * table with redacted columns and a listing or report column (see the ratchet).
+   */
+  heldBy?: { report: string } | { listing: string } | "not_held";
+  /** Free text that can hold participant data: replaced whole by "[erased]". */
+  redact?: readonly string[];
+  /** Free text under a UNIQUE constraint: replaced by "[erased] #<row id>", so replacements never collide. */
+  redactDistinct?: readonly string[];
+  /** JSON text that can hold participant data: replaced whole by {"privacyErased":true}. */
+  redactJson?: readonly string[];
+  /** Personal columns a dedicated erasure step deletes, clears, replaces with a marker or stub. */
+  erasedByStep?: readonly string[];
+  /** Machine values: IDs, codes, enums, timestamps, amounts, digests, hashes, storage keys. */
+  structured?: readonly string[];
+  /** Text that never holds participant data, such as catalogue or policy text. */
+  notPersonal?: readonly string[];
+  /** Staff-authored free text erasure does not reach yet; listed as a follow-up in the PR. */
+  deferred?: readonly string[];
 };
 
 export type NeoCoreTableClassification = {
   table: string;
-  category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit";
+  category: "workspace_metadata" | "membership" | "invitation" | "public_access" | "audit" | "identity";
   privacySensitiveFields: string[];
+  /** Columns explicitly reviewed as not personal. Required for tables created from migration 172 on. */
+  nonSensitiveFields?: string[];
   retention: NeoCoreDataRetention;
   deletion: NeoCoreDataDeletion;
   legalHold: "supported" | "not_applicable";
+  participantErasure?: ParticipantErasureColumns;
 };
 
+const fields = (list: string) => [...cols(list)];
+
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "neo_notification_attempts", category: "audit",
+    privacySensitiveFields: fields("id delivery_id claim provider_reference"),
+    nonSensitiveFields: fields("provider account_id address_id environment mode state estimated_minor currency observed_minor started_at updated_at"),
+    retention: { kind: "while_active", note: "Keep attempts with the owning delivery. No message body is stored." },
+    deletion: { method: "participant_erase", note: "Cascade when the participant’s delivery is erased." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_deliveries", category: "workspace_metadata",
+    privacySensitiveFields: fields("id participant_id period_scope outbox_id offer"),
+    nonSensitiveFields: fields("route_id period_key period_ends_at state reason_code created_at updated_at"),
+    retention: { kind: "while_active", note: "Keep delivery outcomes and offers for participant history." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s deliveries and scrub their outbox commands." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_ingress", category: "workspace_metadata",
+    privacySensitiveFields: fields("inbox_event_id phone window_at command purpose"),
+    nonSensitiveFields: fields("receipt_order route_id route_binding"),
+    retention: { kind: "while_active", note: "Held only until the facts are applied to a participant." },
+    deletion: { method: "participant_erase", note: "Delete by phone, and whenever the owning inbox event is erased." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_job_daily_reports", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id task_id"),
+    nonSensitiveFields: fields("report_date outcome provenance discovered prepared submitted failed needs_input created_at"),
+    retention: { kind: "while_active", note: "Keep daily application counts for the owning task." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s job reports." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_intents", category: "workspace_metadata",
+    privacySensitiveFields: fields("id participant_id workspace_id task_id deduplication_key supersede_key intent delivery_id seen_at"),
+    nonSensitiveFields: fields("route_id purpose delivery_mode expires_at digest_due_at created_at ordinal suppressed_reason"),
+    retention: { kind: "while_active", note: "Keep bounded structured updates for participant history." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s intents." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_templates", category: "workspace_metadata",
+    privacySensitiveFields: fields(""),
+    nonSensitiveFields: fields("provider account_id environment name language version purpose event_types category status variables quick_replies last_verified_at"),
+    retention: { kind: "while_active", note: "Keep operator-managed template versions and verification state." },
+    deletion: { method: "operator_managed", note: "Templates contain no participant data. Operators retire them." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_permissions", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id scope_key granted paused_until"),
+    nonSensitiveFields: fields("scope"),
+    retention: { kind: "while_active", note: "Keep current consent and pauses while the participant uses Neo." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s grants and pauses." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_preferences", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id last_receipt_order opted_out opted_out_at marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
+    nonSensitiveFields: fields(""),
+    retention: { kind: "while_active", note: "Keep while the participant uses Neo." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s preferences." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_notification_windows", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id"),
+    nonSensitiveFields: fields("route_id route_binding last_inbound_at"),
+    retention: { kind: "while_active", note: "Keep the latest timestamp for the verified participant route." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s route windows." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_rates", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id provider product model operation market category unit currency effective_at expires_at tiers source_record volume_group monthly_free_units markup_bps source_url verified_on confidence import_sequence")],
+    retention: { kind: "while_active", note: "Preserve historical operating cost pricing evidence." },
+    deletion: { method: "operator_managed", note: "Immutable reference data without participant links." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_fx_rates", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id currency effective_on expires_on ngn_minor_per_minor source_url verified_on confidence")],
+    retention: { kind: "while_active", note: "Preserve historical operating cost pricing evidence." },
+    deletion: { method: "operator_managed", note: "Immutable reference data without participant links." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_events", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id activity_id conversation_id correlation_id source_operation_id attempt_id receipt_ref reconciliation_ref corrects_id")],
+    nonSensitiveFields: [...cols("retry capability budget_category provider product model operation market category unit quantity free_quantity volume_position currency amount_minor avoided_ngn_minor rate_id fx_rate_id fx_ratio fx_on ngn_minor occurred_at recorded_at environment disposition state outcome revision")],
+    retention: { kind: "while_active", note: "Keep cost and correction evidence with the corresponding scoped owner." },
+    deletion: { method: "participant_erase", note: "Erase identifiable events with the participant or workspace. Shared volume totals are anonymous." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_volumes", category: "audit", privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("environment bucket_key month quantity line_sequence returned_quantity")],
+    retention: { kind: "while_active", note: "Preserve anonymous provider-account totals for allowance and tier reconciliation." },
+    deletion: { method: "operator_managed", note: "No tenant or participant identifiers." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_allocation_versions", category: "audit",
+    privacySensitiveFields: [...cols("id event_id")],
+    nonSensitiveFields: [...cols("version basis unallocated_weight total_weight recorded_at")],
+    retention: { kind: "while_active", note: "Keep versioned allocation bases with their cost evidence." },
+    deletion: { method: "participant_erase", note: "Cascade from the owning cost evidence." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_allocation_shares", category: "audit",
+    privacySensitiveFields: [...cols("id version_id workspace_id participant_id task_id")],
+    nonSensitiveFields: [...cols("weight amount_minor ngn_minor")],
+    retention: { kind: "while_active", note: "Keep shares while their allocation and destination are retained." },
+    deletion: { method: "participant_erase", note: "Delete destination shares at erasure and restore their value to unallocated cost." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_budget_limits", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id")],
+    nonSensitiveFields: [...cols("environment capability budget_category provider period effective_at expires_at soft_ngn_minor hard_ngn_minor")],
+    retention: { kind: "while_active", note: "Keep policy versions with their owner for budget decisions." },
+    deletion: { method: "participant_erase", note: "Delete incompatible personal policy metadata at erasure or workspace deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_reservations", category: "audit",
+    privacySensitiveFields: [...cols("id workspace_id participant_id scope_key task_id source_operation_id attempt_id correlation_id policy_ids soft_limit_ids settled_event_id released_by_user_id")],
+    nonSensitiveFields: [...cols("environment capability budget_category provider category occurred_at reserved_at reserved_ngn_minor settled_at released_at release_reason")],
+    retention: { kind: "while_active", note: "Preserve unresolved holds across periods and policy versions." },
+    deletion: { method: "participant_erase", note: "Delete identifiable holds at participant or workspace erasure." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_cost_metering_gaps", category: "audit",
+    privacySensitiveFields: [...cols("workspace_id participant_id source_operation_id correlation_id task_id resolved_by_user_id")],
+    nonSensitiveFields: [...cols("source capability occurred_at recorded_at provider budget_category resolved_at resolution_reason")],
+    retention: { kind: "while_active", note: "Delete the gap once the source observation succeeds." },
+    deletion: { method: "participant_erase", note: "Delete identifiable gaps at participant or workspace erasure." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_tasks", category: "workspace_metadata",
+    privacySensitiveFields: ["id", "participant_id", "tenant_id", "owner_key", "origin_homes_participant_id", "initiated_by_user_id", "parent_id", "goal_id", "purpose", "evidence_ref", "approval_id", "actor_id", "event_key", "request_fingerprint"],
+    nonSensitiveFields: ["origin_tenant_id", "origin_domain", "ordinal", "definition_version", "min_successful_children", "state", "state_version", "execution_epoch", "paused_from", "wait_reason", "deadline_at", "changed_at", "event_occurred_at", "evidence_kind", "operation", "reason_code", "actor_kind"],
+    retention: { kind: "while_active", note: "Keep the task and its terminal outcome for owner history until erasure or workspace deletion." },
+    deletion: { method: "participant_erase", note: "Stop personal tasks at erasure. Remove the graph and owned data unless the task inventory is under an active hold." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_dependencies", category: "workspace_metadata",
+    privacySensitiveFields: ["owner_key", "parent_id", "task_id", "prerequisite_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep with the owning task graph." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_events", category: "audit",
+    privacySensitiveFields: ["task_id", "owner_key", "actor_id", "event_key", "request_fingerprint", "evidence_ref"],
+    nonSensitiveFields: ["state_version", "execution_epoch", "definition_version", "operation", "reason_code", "from_state", "to_state", "actor_kind", "occurred_at", "recorded_at", "deadline_at", "min_successful_children", "evidence_kind"],
+    retention: { kind: "while_active", note: "Keep with the owning task. History contains no task text or provider payload." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_evidence", category: "audit",
+    privacySensitiveFields: ["task_id", "id", "effect_id", "unknown_fact_id", "ancestor_epochs"],
+    nonSensitiveFields: ["kind", "execution_epoch", "occurred_at", "received_at", "provider_occurred_at", "wait_version", "consumed_version"],
+    retention: { kind: "while_active", note: "Keep verified fact references with their task." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task graph or deleted workspace." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_task_erased_participants", category: "identity",
+    privacySensitiveFields: ["participant_id", "privacy_request_id"],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Keep the execution revocation while the canonical identity row remains." },
+    deletion: { method: "revoke_and_expire", note: "Keep only the opaque ID during erasure and remove it if that identity is physically deleted." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_worker_checkpoints", category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["instance_id", "role", "checked_at", "stopped_at", "dropped"],
+    retention: { kind: "fixed_days", days: 7, note: "Periodic privacy cleanup removes expired process checkpoints." },
+    deletion: { method: "operator_managed", note: "Process-only checkpoint. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+    participantErasure: { notPersonal: ["instance_id", "role", "checked_at", "stopped_at", "dropped"] },
+  },
+  {
+    table: "neo_provider_attempt_minutes", category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["minute", "environment", "capability", "outcome", "attempts", "elapsed_ms"],
+    retention: { kind: "fixed_days", days: 7, note: "Periodic privacy cleanup removes expired minute totals." },
+    deletion: { method: "operator_managed", note: "Aggregate counters without any link to a person, trace or workspace." },
+    legalHold: "not_applicable",
+    participantErasure: { notPersonal: ["minute", "environment", "capability", "outcome", "attempts", "elapsed_ms"] },
+  },
+  {
+    table: "neo_opportunity_sources", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id source_key kind endpoint_url link_hosts issuer_key issuer_name authoritative exhaustive max_requests_per_day min_interval_seconds stale_after_seconds refresh_sequence next_fetch_at consecutive_failures checkpoint")],
+    retention: { kind: "while_active", note: "Registered public sources and their read state." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_source_permissions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("sequence source_id scope decision reason evidence_url effective_from effective_until review_at decided_at")],
+    retention: { kind: "while_active", note: "Append-only rights decisions. The platform audit log holds the operator." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_runs", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id source_id started_at finished_at outcome reason requests bytes parsed rejected changed withdrawn")],
+    retention: { kind: "while_active", note: "Request quota ledger and usage counters." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunities", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id status facts provenance conflicts deadline_at last_verified_at fresh_until permitted_until search possible_duplicate_of created_at")],
+    retention: { kind: "while_active", note: "Canonical public opportunity facts." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_listings", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("id source_id external_id opportunity_id requisition_key canonical_url duplicate_key original_url record content_hash version state missing_since first_seen_at last_verified_at last_run_id")],
+    retention: { kind: "while_active", note: "Current public record from each source." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_listing_versions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: [...cols("listing_id version change content_hash record observed_at")],
+    retention: { kind: "while_active", note: "Public version history for provenance." },
+    deletion: { method: "operator_managed", note: "Public source data. It has no participant or workspace binding." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_preferences", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id preferences confirmed_at")],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Confirmed job preferences last until the participant changes, deletes or erases them." },
+    deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_opportunity_marks", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id opportunity_id mark marked_at")],
+    nonSensitiveFields: [],
+    retention: { kind: "while_active", note: "Applied and dismissed opportunities prevent repeats." },
+    deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_firecrawl_reads",
+    category: "workspace_metadata",
+    privacySensitiveFields: ["participant_user_id", "request_json", "result_json", "cursor", "source_addresses"],
+    nonSensitiveFields: ["id", "workspace_id", "task_id", "request_id", "provider_id", "revision_id",
+      "policy_digest", "request_digest", "operation", "state", "reason", "reserved_credits", "used_credits",
+      "reserved_pages", "provider_job_id", "cached_read_id", "polls", "received_results", "crawl_errors_checked",
+      "fetched_at", "deadline", "expires_at", "submitted_at", "booked_at", "cost_basis", "source_erased", "settlement_version"],
+    retention: { kind: "while_active", note: "Public evidence expires in 15 minutes, settled rows in 30 days. Unresolved records keep the minimum needed to reconcile a held charge." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion cascades. The users erasure trigger clears participant ownership, source addresses, requests, results and cursors. Unknown erased rows settle only at the full held amount." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_firecrawl_credit_buckets",
+    category: "audit",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["provider_id", "workspace_id", "scope_key", "month", "credits", "pages", "cache_hits", "detached_credits"],
+    retention: { kind: "while_active", note: "Monthly usage and standing hold amounts survive detail pruning for credit reconciliation." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Scoped amounts cascade. Provider-level amounts have no workspace, participant or source address and retain detached holds." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_provider_definitions", category: "workspace_metadata",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["id", "provider_key"],
+    retention: { kind: "while_active", note: "Platform catalogue identifiers are retained for historical provider bindings." },
+    deletion: { method: "operator_managed", note: "No participant records. Retain identifiers while referenced by a target." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_provider_targets", category: "workspace_metadata",
+    privacySensitiveFields: ["draft_manifest"],
+    nonSensitiveFields: ["id", "provider_id", "target_key", "environment", "generation", "draft_digest", "draft_source"],
+    retention: { kind: "while_active", note: "Replace drafts in place. Retain target identifiers for historical revisions." },
+    deletion: { method: "operator_managed", note: "No participant records. Drafts may contain an operator secret reference only." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_provider_revisions", category: "workspace_metadata",
+    privacySensitiveFields: ["manifest"],
+    nonSensitiveFields: ["id", "target_id", "revision", "source", "schema_version", "digest", "reason", "changed_fields", "previous_revision_id", "published_at"],
+    retention: { kind: "while_active", note: "Retain immutable releases for compatibility and reconciliation." },
+    deletion: { method: "immutable_audit_minimize", note: "No participant records. Erasure of publication actor identifiers uses the existing platform audit log." },
+    legalHold: "not_applicable",
+  },
   {
     table: "neo_profile_memory", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
@@ -40,6 +418,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     privacySensitiveFields: ["actor_user_id", "credential_ref", "confirmation_id"],
     retention: { kind: "while_active", note: "Synthetic fixture execution metadata only. The run deadline bounds execution. No credentials, page content or browser state is retained." },
     deletion: { method: "cascade_on_workspace_delete", note: "The run is removed when its workspace is deleted. Audit and confirmation records follow their own retention rules." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_application_attempts", category: "workspace_metadata",
+    privacySensitiveFields: ["actor_user_id", "task_id", "opportunity_id", "opportunity_keys", "packet_binding", "dispatch_ref", "issuer_receipt"],
+    nonSensitiveFields: ["run_id", "workspace_id", "origin", "receipt_checks", "dispatched_at_ms", "next_receipt_check_ms", "rejection"],
+    retention: { kind: "while_active", note: "Synthetic dispatch and receipt references fence duplicate applications. Applicant answers and documents are excluded." },
+    deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows. Deleting the fixture run or workspace also deletes them." },
     legalHold: "not_applicable",
   },
   {
@@ -84,7 +470,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     table: "neo_external_connections", category: "workspace_metadata",
     privacySensitiveFields: ["target_ref", "credential_ciphertext"],
     retention: { kind: "while_active", note: "Connection history stays with its workspace. Revocation and failed authentication clear the encrypted credentials." },
-    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes the connection and its binding." },
+    deletion: { method: "cascade_on_workspace_delete", note: "Workspace deletion removes the connection, its account key and the registry link. Shared registry targets contain no workspace account key." },
     legalHold: "not_applicable",
   },
   {
@@ -398,7 +784,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "supported",
   },
   {
-    table: "neo_document_revisions", category: "workspace_metadata", privacySensitiveFields: ["display_name", "storage_key", "content_hash", "operation_key", "uploaded_by_token_id"],
+    table: "neo_document_revisions", category: "workspace_metadata", privacySensitiveFields: ["display_name", "storage_key", "content_hash", "scan_digest", "operation_key", "uploaded_by_token_id"],
     retention: { kind: "while_active", note: "The sealed policy sets the file's validity and deletion dates. The revision retains a minimal history record after removal." },
     deletion: { method: "cascade_on_workspace_delete", note: "Remove private bytes before deleting the request or workspace records." },
     legalHold: "supported",
@@ -553,11 +939,202 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
 ];
 
-export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
-  const registered = new Set(NEO_CORE_DATA_CLASSIFICATION.map((entry) => entry.table));
+// Platform identity tables created from migration 172 on. They are not `neo_` tables, so
+// the Neo Core ratchet does not see them; their own ratchet compares the registries with
+// every table created from this migration on and requires each column to be classified.
+export const PLATFORM_IDENTITY_DATA_CLASSIFICATION_MIGRATION = "172_canonical_participant.sql" as const;
+
+export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
+  {
+    table: "canonical_participant_tenants",
+    category: "identity",
+    privacySensitiveFields: [],
+    nonSensitiveFields: ["tenant_id"],
+    retention: { kind: "while_active", note: "Deployment-owned first-party tenant eligibility. Holds tenant IDs only and no personal data." },
+    deletion: { method: "operator_managed", note: "Changed only by a reviewed migration or operator action. Removing a tenant makes it ineligible for canonical resolution and deletes no participant data." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "web_checkout_identity_proofs",
+    category: "identity",
+    privacySensitiveFields: ["canonical_phone", "subject_id", "intent_digest", "browser_verifier_hash", "token_hash"],
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "intent_type", "expires_at", "verified_at", "consumed_at"],
+    retention: { kind: "days_after_expiry", days: 7, note: "A short-lived, one-use checkout proof. purgeExpiredCanonicalIdentityProofs deletes it 7 days after expires_at, consumed or not (hourly worker sweep). The raw canonical phone is kept only because the consumer resolves the participant from it under the identity lock. Verifier and token are stored as hashes." },
+    deletion: { method: "participant_erase", note: "Canonical account erasure (privacy-fulfilment identity handler) deletes every proof whose canonical_phone has the subject's canonical key, in the erasure transaction. Proofs are never copied to audit." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "homes_staff_authorizations",
+    category: "identity",
+    privacySensitiveFields: ["participant_id", "user_id", "homes_session_id", "admin_session_id", "verifier_hash", "credential_hash"],
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "expires_at", "approved_at", "redeemed_at", "revoked_at"],
+    retention: { kind: "days_after_expiry", days: 30, note: "A short-lived, one-use staff handoff. purgeExpiredCanonicalIdentityProofs deletes it 30 days after expires_at (hourly worker sweep), which keeps a bounded window for staff-access investigation. Verifier and credential are stored as hashes." },
+    deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Homes participant erasure deletes the participant's rows in the erasure transaction; revocation sets revoked_at and clears credential_hash, so the derived credential stops verifying." },
+    legalHold: "supported",
+    participantErasure: { structured: cols("id tenant_id route_id participant_id user_id homes_session_id admin_session_id verifier_hash credential_hash expires_at approved_at redeemed_at revoked_at") },
+  },
+  {
+    table: "homes_privacy_erasure_holds",
+    category: "audit",
+    privacySensitiveFields: ["participant_id", "retained_phone", "held_listing_text"],
+    nonSensitiveFields: ["id", "tenant_id", "authority_ref", "report_id", "listing_id", "status", "release_reason", "expires_at", "created_at", "released_at"],
+    retention: { kind: "days_after_expiry", days: 1, note: "A safety report that was open at erasure keeps its evidence for staff until the report is closed or expires_at (erasure + 90 days). Release clears retained_phone and held_listing_text: when staff close the report, in that transaction, or by the hourly worker sweep (releaseExpiredHomesErasureHolds) on its first run after expires_at; a release that fails is reported by hold ID and retried next run without holding up the others. The released row keeps IDs, status and the reason only; the same sweep deletes it one day after expires_at. The trigger refuses deleting an active hold." },
+    deletion: { method: "participant_erase", note: "Written by Homes participant erasure for each held report. Release, never a direct write, runs the erasure deferred for the held rows and clears retained_phone and held_listing_text; a trigger refuses any other change. Only server code reads it: held_listing_text reaches the staff abuse report view only, never a participant projection, notification or audit snapshot." },
+    legalHold: "supported",
+    participantErasure: { erasedByStep: cols("retained_phone held_listing_text"), structured: cols("id tenant_id participant_id authority_ref report_id listing_id status release_reason expires_at created_at released_at") },
+  },
+];
+
+/** Shared tables outside homes_* that hold Homes participant content. */
+/**
+ * Reports, such as inspection disputes, filed by a renter who booked the participant as its
+ * inspection agent for that listing. A report stores only its listing and reporter, so the booking
+ * pair links it to the agent.
+ */
+export const HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS = "(listing_id, reporter_participant_id) IN (SELECT listing_id, requester_participant_id FROM homes_inspection_bookings WHERE tenant_id = $1 AND agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2))";
+/** What participant erasure writes in place of a whole text value. */
+export const PARTICIPANT_ERASURE_TEXT_PLACEHOLDER = "[erased]" as const;
+/** What participant erasure writes in place of the erased number inside staff or system text. Never matches the number pattern. */
+export const PARTICIPANT_ERASURE_NUMBER_PLACEHOLDER = "[number removed]" as const;
+/** What participant erasure writes in place of a whole JSON value: valid JSON, never parsed from the old value. */
+export const PARTICIPANT_ERASURE_JSON_STUB = '{"privacyErased":true}' as const;
+
+export const PARTICIPANT_ERASURE_SHARED_TABLES = ["audit_logs", "inbox_events", "outbox_aggregate_sequences", "outbox_commands", "platform_pending_confirmations"] as const;
+
+export type ParticipantErasureTableClassification = { table: string; participantErasure: ParticipantErasureColumns };
+
+/**
+ * Every column that can hold text (anything but numbers, booleans and times) of every homes_*
+ * table and of PARTICIPANT_ERASURE_SHARED_TABLES, classified for Homes participant erasure.
+ * deleteHomesParticipantData replaces every redact, redactDistinct and redactJson value the
+ * participant wrote whole in the rows the owner conditions select; in party rows and writtenByOthers
+ * columns it replaces only a value that names the number. Tables guarded by an immutable-history
+ * trigger have no such columns and are handled by the 173 routine instead.
+ */
+export const HOMES_PARTICIPANT_ERASURE_CLASSIFICATION: readonly ParticipantErasureTableClassification[] = [
+  ...PLATFORM_IDENTITY_DATA_CLASSIFICATION.flatMap((entry) => entry.participantErasure && entry.table.startsWith("homes_")
+    ? [{ table: entry.table, participantErasure: entry.participantErasure }] : []),
+  { table: "audit_logs", participantErasure: { erasedByStep: cols("before_snapshot after_snapshot ip_address"), structured: cols("id actor_type actor_id action entity_type entity_id created_at") } },
+  { table: "homes_access_checkout_events", participantErasure: { structured: cols("id tenant_id checkout_id provider provider_event_id_hash event_type currency occurred_at payload_digest created_at") } },
+  { table: "homes_access_checkouts", participantErasure: { erasedByStep: cols("provider_checkout_url"), structured: cols("id tenant_id participant_id offer_price_id product_id currency status provider provider_reference_hash payment_evidence_id grant_id failure_code expires_at paid_at activated_at refunded_at created_at updated_at") } },
+  { table: "homes_access_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id grant_id participant_id event_type source_event_id created_at") } },
+  { table: "homes_access_grants", participantErasure: { structured: cols("id tenant_id participant_id product_id benefits_json source payment_evidence_id status review_digest starts_at expires_at activated_at revoked_at created_at updated_at") } },
+  { table: "homes_access_offer_prices", participantErasure: { notPersonal: cols("title summary"), structured: cols("id tenant_id product_id currency status created_at updated_at") } },
+  { table: "homes_access_payment_evidence", participantErasure: { erasedByStep: cols("evidence_json"), structured: cols("id tenant_id participant_id provider provider_reference_hash status currency observed_at created_at updated_at") } },
+  { table: "homes_access_products", participantErasure: { notPersonal: cols("benefits_json"), structured: cols("id tenant_id code status created_at updated_at") } },
+  { table: "homes_approved_testers", participantErasure: { erasedByStep: cols("phone_number note revoke_reason"), structured: cols("id tenant_id status added_by_user_id revoked_by_user_id created_at updated_at revoked_at") } },
+  { table: "homes_connection_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id subject_type subject_id event_type source_event_id created_at") } },
+  { table: "homes_identity_checks", participantErasure: { erasedByStep: cols("evidence_reference review_note"), structured: cols("id tenant_id participant_id level status method reviewed_by_staff_id expires_at created_at updated_at") } },
+  { table: "homes_inspection_agent_ratings", participantErasure: { owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)"], redact: cols("comment"), structured: cols("id tenant_id booking_id agent_id requester_participant_id source_event_id created_at") } },
+  { table: "homes_inspection_agent_slots", participantErasure: { structured: cols("id tenant_id agent_id starts_at ends_at status created_at updated_at") } },
+  { table: "homes_inspection_agents", participantErasure: { owner: ["participant_id = $2"], redact: cols("city service_area scope_summary approval_reference"), redactJson: cols("services languages"), erasedByStep: cols("display_name"), structured: cols("id tenant_id participant_id status currency fee_cadence approved_at approval_expires_at created_at updated_at") } },
+  { table: "homes_inspection_applications", participantErasure: { erasedByStep: cols("display_name experience review_reference"), structured: cols("id tenant_id participant_id status reviewed_by created_at updated_at") } },
+  { table: "homes_inspection_arrangements", participantErasure: { erasedByStep: cols("access_note"), structured: cols("tenant_id listing_id updated_at") } },
+  { table: "homes_inspection_bank_events", participantErasure: { structured: cols("id tenant_id participant_id destination_id action source_event_id created_at") } },
+  { table: "homes_inspection_bookings", participantErasure: { heldBy: "not_held", owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("scope cancellation_reason"), structured: cols("id tenant_id request_id agent_id slot_id listing_id requester_participant_id status starts_at ends_at currency confirmed_at cancelled_at created_at updated_at") } },
+  { table: "homes_inspection_events", participantErasure: { structured: cols("id tenant_id request_id booking_id listing_id actor_participant_id actor_role event_type from_status to_status source_event_id trace_id metadata_json created_at") } },
+  { table: "homes_inspection_evidence", participantErasure: { heldBy: "not_held", owner: ["created_by_participant_id = $2"], party: ["request_id IN (SELECT id FROM homes_inspection_requests WHERE tenant_id = $1 AND requester_participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("notes"), redactJson: cols("checklist_json"), structured: cols("id tenant_id request_id booking_id listing_id kind listing_media_id storage_key content_type content_sha256 visibility created_by_participant_id source_event_id created_at") } },
+  { table: "homes_inspection_mutation_results", participantErasure: { erasedByStep: cols("result_json"), structured: cols("tenant_id actor_id operation source_event_id payload_hash created_at") } },
+  { table: "homes_inspection_offers", participantErasure: { erasedByStep: cols("includes expense_description refund_terms"), structured: cols("id tenant_id request_id agent_id status slot_id report_due_at expires_at created_at") } },
+  { table: "homes_inspection_payment_attempts", participantErasure: { structured: cols("id tenant_id booking_id charge_kind recipient_participant_id status provider_reference quote_digest capture_journal_id created_at updated_at") } },
+  { table: "homes_inspection_payment_destinations", participantErasure: { erasedByStep: cols("bank_code bank_name account_number_encrypted account_last4 account_name"), structured: cols("id tenant_id participant_id status created_at updated_at") } },
+  { table: "homes_inspection_photo_cleanup", participantErasure: { structured: cols("storage_key tenant_id created_at") } },
+  { table: "homes_inspection_provider_preferences", participantErasure: { erasedByStep: cols("areas_json"), structured: cols("tenant_id participant_id updated_at") } },
+  { table: "homes_inspection_reports", participantErasure: { heldBy: "not_held", owner: ["agent_participant_id = $2"], party: ["request_id IN (SELECT id FROM homes_inspection_requests WHERE tenant_id = $1 AND requester_participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("summary findings"), redactJson: cols("checklist_json"), structured: cols("id tenant_id request_id booking_id listing_id agent_participant_id status submitted_at created_at updated_at") } },
+  { table: "homes_inspection_requests", participantErasure: { heldBy: "not_held", owner: ["requester_participant_id = $2"], party: ["agent_id IN (SELECT id FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = $2)", "listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("scope note quote_scope"), writtenByOthers: cols("quote_scope"), structured: cols("id tenant_id listing_id requester_participant_id agent_id status currency quote_expires_at chosen_slot_id source_event_id created_at updated_at preferred_start preferred_end selected_offer_id") } },
+  { table: "homes_interests", participantErasure: { structured: cols("id tenant_id match_id listing_id subscription_id seeker_participant_id status review_digest expressed_at created_at updated_at") } },
+  { table: "homes_introduction_consents", participantErasure: { structured: cols("id tenant_id match_id interest_id participant_id party status match_digest consented_at source_event_id created_at updated_at") } },
+  { table: "homes_introductions", participantErasure: { structured: cols("id tenant_id match_id interest_id listing_id subscription_id seeker_participant_id lister_participant_id status introduction_digest introduced_at created_at disclosure_revoked_at") } },
+  { table: "homes_journey_events", participantErasure: { erasedByStep: cols("actor_id metadata_json"), structured: cols("id tenant_id participant_id subject_id event_type source_event_id created_at") } },
+  { table: "homes_listing_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id listing_id owner_participant_id event_type from_status to_status source_event_id created_at") } },
+  { table: "homes_listing_fees", participantErasure: { heldBy: "not_held", owner: ["owner_participant_id = $2"], redactDistinct: cols("label"), structured: cols("id tenant_id listing_id owner_participant_id currency cadence source_event_id created_at updated_at due_timing") } },
+  { table: "homes_listing_media", participantErasure: { heldBy: "not_held", owner: ["owner_participant_id = $2"], redact: cols("original_name room_label"), structured: cols("id tenant_id listing_id owner_participant_id classification media_type status provider provider_media_id provider_message_id source_event_id content_type content_sha256 storage_key created_at approved_at removed_at capture_date") } },
+  { table: "homes_listing_relationships", participantErasure: { notPersonal: cols("label"), structured: cols("code") } },
+  { table: "homes_listing_report_evidence", participantErasure: { heldBy: { report: "report_id" }, owner: ["report_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $1 AND reporter_participant_id = $2)"], party: ["report_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $1 AND listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2))", `report_id IN (SELECT id FROM homes_listing_reports WHERE tenant_id = $1 AND ${HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS})`], redactDistinct: cols("note"), structured: cols("id tenant_id report_id evidence_kind created_at") } },
+  { table: "homes_listing_reports", participantErasure: { heldBy: { report: "id" }, owner: ["reporter_participant_id = $2"], party: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)", HOMES_REPORTS_ABOUT_AGENT_INSPECTIONS], redact: cols("reason details outcome_reason escalation_reason"), writtenByOthers: cols("outcome_reason escalation_reason"), staffText: cols("outcome_reason escalation_reason"), structured: cols("id tenant_id listing_id reporter_participant_id status source_event_id created_at updated_at reviewed_by_user_id reviewed_at escalated_by_user_id escalated_at") } },
+  { table: "homes_listing_risk_signals", participantErasure: { heldBy: { listing: "listing_id" }, owner: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)"], redact: cols("summary review_note"), redactJson: cols("evidence_json"), writtenByOthers: cols("summary review_note"), staffText: cols("summary review_note"), structured: cols("id tenant_id listing_id kind severity evidence_hash status reviewed_by_staff_id created_at updated_at") } },
+  { table: "homes_listings", participantErasure: { heldBy: "not_held", owner: ["owner_participant_id = $2"], redact: cols("apartment_type area_label"), erasedByStep: cols("conversation_identity rental_costs_json"), structured: cols("id tenant_id owner_participant_id source_route_id source_event_id status currency rent_period availability_date location_source location_provenance_event_id review_digest expires_at published_at withdrawn_at rejected_at created_at updated_at") } },
+  { table: "homes_match_alerts", participantErasure: { erasedByStep: cols("conversation_identity"), structured: cols("id tenant_id match_id recipient_participant_id route_id eligibility_digest status idempotency_key outbox_command_id provider_reference_hash error_code created_at updated_at delivered_at") } },
+  { table: "homes_matches", participantErasure: { structured: cols("id tenant_id listing_id subscription_id seeker_participant_id lister_participant_id status eligibility_digest reason_json distance_evidence_type travel_evidence_id created_at updated_at") } },
+  { table: "homes_media_chapters", participantErasure: { structured: cols("id tenant_id media_id storage_key content_sha256 created_at") } },
+  { table: "homes_media_cleanup", participantErasure: { structured: cols("storage_key tenant_id media_id created_at") } },
+  { table: "homes_media_dispatches", participantErasure: { structured: cols("tenant_id participant_id match_id category item_id status source_event_id created_at") } },
+  { table: "homes_media_images", participantErasure: { structured: cols("tenant_id media_id storage_key content_sha256 created_at") } },
+  { table: "homes_media_preference", participantErasure: { structured: cols("tenant_id participant_id mode updated_at") } },
+  { table: "homes_mobile_auth_challenges", participantErasure: { erasedByStep: cols("canonical_phone"), structured: cols("id tenant_id route_id mode code_hash expires_at consumed_at created_at") } },
+  { table: "homes_mobile_device_tokens", participantErasure: { erasedByStep: cols("push_token"), structured: cols("id tenant_id participant_id session_id platform token_fingerprint app_version status revoked_reason revoked_at replaced_by_token_id created_at updated_at") } },
+  { table: "homes_mobile_listing_profiles", participantErasure: { heldBy: "not_held", owner: ["owner_participant_id = $2"], redact: cols("agency_name"), structured: cols("tenant_id listing_id owner_participant_id lister_role created_at updated_at") } },
+  { table: "homes_mobile_notification_deliveries", participantErasure: { structured: cols("notification_id device_id token_fingerprint delivered_at provider_reference") } },
+  { table: "homes_mobile_notification_preferences", participantErasure: { structured: cols("tenant_id participant_id kind updated_at") } },
+  { table: "homes_mobile_notifications", participantErasure: { erasedByStep: cols("title body deep_link payload_json last_error"), structured: cols("id tenant_id participant_id kind target_type target_id idempotency_key status delivery_channel read_at delivered_at created_at updated_at") } },
+  { table: "homes_mobile_privacy_settings", participantErasure: { structured: cols("tenant_id participant_id updated_at") } },
+  { table: "homes_mobile_session_events", participantErasure: { erasedByStep: cols("actor_id metadata_json"), structured: cols("id tenant_id session_id participant_id event_type source_event_id created_at") } },
+  { table: "homes_mobile_sessions", participantErasure: { erasedByStep: cols("canonical_phone device_label"), structured: cols("id tenant_id route_id participant_id token_hash platform expires_at revoked_at created_at last_seen_at") } },
+  { table: "homes_mover_declarations", participantErasure: { structured: cols("tenant_id listing_id participant_id relationship_code status verification_reference property_identity verified_by verified_at updated_at") } },
+  { table: "homes_mover_rewards", participantErasure: { notPersonal: cols("disclosure_json"), structured: cols("id tenant_id listing_id match_id introduction_id seeker_participant_id mover_participant_id property_identity policy_version currency disclosure_digest accepted_at seeker_confirmed_at mover_confirmed_at expires_at payment_status provider provider_reference checkout_url capture_journal_id reversal_journal_id payout_status payout_reference payout_journal_id created_at updated_at") } },
+  { table: "homes_operations_tasks", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("question reply"), redactJson: cols("context_json"), structured: cols("id tenant_id participant_id match_id kind status owner_user_id source_event_id created_at updated_at") } },
+  { table: "homes_participants", participantErasure: { erasedByStep: cols("canonical_phone"), structured: cols("id tenant_id source_channel created_at updated_at user_id erased_at") } },
+  { table: "homes_privacy_requests", participantErasure: { notPersonal: cols("acknowledgement deleted_summary retained_records"), structured: cols("id tenant_id participant_id request_type subject_id status source_event_id confirmation_token created_at updated_at completed_at") } },
+  { table: "homes_profile_photos", participantErasure: { structured: cols("tenant_id participant_id version storage_key content_type content_sha256 updated_at") } },
+  { table: "homes_rental_cost_drafts", participantErasure: { erasedByStep: cols("input_json"), structured: cols("tenant_id listing_id owner_participant_id updated_at") } },
+  { table: "homes_rental_cost_reviews", participantErasure: { heldBy: "not_held", owner: ["owner_participant_id = $2"], redactJson: cols("input_json breakdown_json previous_breakdown_json previous_legacy_json"), structured: cols("id tenant_id listing_id owner_participant_id digest request_key request_digest created_at expires_at confirmed_at") } },
+  { table: "homes_rental_fee_types", participantErasure: { notPersonal: cols("display_name short_name aliases_json percentage_bases_json payment_stages_json default_payment_stage"), structured: cols("id") } },
+  { table: "homes_renter_context", participantErasure: { structured: cols("tenant_id participant_id selected_match_id pending_kind pending_visit_id updated_at") } },
+  { table: "homes_report_reasons", participantErasure: { notPersonal: cols("label guidance evidence_kinds"), structured: cols("id reason_code created_at") } },
+  { table: "homes_reward_adjustments", participantErasure: { structured: cols("provider_reference adjustment_type provider_case_reference currency source_event_id occurred_at journal_id") } },
+  { table: "homes_reward_events", participantErasure: { structured: cols("id tenant_id reward_id listing_id actor_id event_type source_event_id payload_digest created_at") } },
+  { table: "homes_reward_payment_attempts", participantErasure: { structured: cols("provider_reference reward_id provider status capture_journal_id refund_journal_id created_at updated_at") } },
+  { table: "homes_reward_policies", participantErasure: { notPersonal: cols("eligibility_milestone fraud_review_rules cancellation_rule reversal_rule dispute_rule payout_eligibility_rule"), structured: cols("version tenant_id environment currency effective_at settlement_policy_version") } },
+  { table: "homes_reward_provider_events", participantErasure: { structured: cols("provider event_id reward_id payload_digest journal_id created_at") } },
+  { table: "homes_search_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id subscription_id participant_id event_type from_status to_status source_event_id created_at") } },
+  { table: "homes_search_subscriptions", participantErasure: { erasedByStep: cols("conversation_identity apartment_type area_label hard_requirements preferences"), structured: cols("id tenant_id participant_id source_route_id source_event_id status reference_location_source reference_location_event_id currency max_rent_period fee_treatment move_in_start move_in_end travel_mode notification_preference notification_consent_at notification_consent_event_id review_digest activated_at paused_at expires_at deleted_at created_at updated_at") } },
+  { table: "homes_self_visits", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("access_evidence outcome charges_text meeting_details preferred_slots"), structured: cols("id tenant_id participant_id match_id status slot_at created_at updated_at") } },
+  { table: "homes_shortlist", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("note"), structured: cols("tenant_id participant_id match_id updated_at") } },
+  { table: "homes_staff_action_events", participantErasure: { erasedByStep: cols("metadata_json reason"), deferred: cols("outcome trace_id"), structured: cols("id tenant_id actor_user_id actor_role action_type subject_type subject_id source_event_id created_at") } },
+  { table: "homes_staff_launch_controls", participantErasure: { structured: cols("tenant_id updated_by_user_id updated_at") } },
+  { table: "homes_travel_evidence", participantErasure: { structured: cols("id tenant_id listing_id subscription_id evidence_type provider travel_mode observed_at fresh_until provider_reference_hash created_at") } },
+  { table: "homes_verification_reviews", participantErasure: { heldBy: { listing: "listing_id" }, owner: ["listing_id IN (SELECT id FROM homes_listings WHERE tenant_id = $1 AND owner_participant_id = $2)", "inspection_report_id IN (SELECT id FROM homes_inspection_reports WHERE tenant_id = $1 AND agent_participant_id = $2)"], redact: cols("review_note"), writtenByOthers: cols("review_note"), staffText: cols("review_note"), structured: cols("id tenant_id listing_id inspection_report_id status reviewed_by_staff_id valid_from expires_at created_at updated_at") } },
+  { table: "homes_visit_reminders", participantErasure: { structured: cols("id tenant_id participant_id visit_id due_at status route_id completed_by updated_at") } },
+  { table: "homes_workplace_changes", participantErasure: { structured: cols("tenant_id participant_id source_event_id payload_digest created_at") } },
+  { table: "homes_workplaces", participantErasure: { erasedByStep: cols("label location_source"), structured: cols("tenant_id participant_id updated_at") } },
+  { table: "inbox_events", participantErasure: { erasedByStep: cols("conversation_key payload_json result_json error_message trace_id"), structured: cols("id provider event_type provider_event_id occurred_at provider_sequence payload_hash status next_attempt_at lease_owner lease_expires_at error_type completed_at created_at updated_at outcome tenant_id domain event_contract_version privacy_erased_at") } },
+  { table: "outbox_aggregate_sequences", participantErasure: { erasedByStep: cols("aggregate_id"), structured: cols("aggregate_type") } },
+  { table: "outbox_commands", participantErasure: { erasedByStep: cols("aggregate_id canonical_payload_json response_json error_message provider_reference trace_id"), structured: cols("id command_type aggregate_type action_id idempotency_key provider status next_attempt_at lease_owner lease_expires_at reconciliation_status error_type completed_at created_at updated_at tenant_id domain command_contract_version privacy_erased_at") } },
+  { table: "platform_pending_confirmations", participantErasure: { erasedByStep: cols("actor_id session_id canonical_payload_json displayed_summary result_json idempotency_key confirmation_event_id"), structured: cols("id tenant_id domain action_type action_contract_version payload_schema_version subject_type subject_id payload_digest status expires_at confirmation_digest created_at updated_at completed_at") } },
+];
+
+/** Columns an erasure entry leaves unclassified, classifies twice, or names but the table lacks. */
+export function participantErasureColumnGaps(entry: ParticipantErasureTableClassification, columns: readonly string[]): string[] {
+  const listed = participantErasureLists(entry.participantErasure).flatMap(([, list]) => list);
+  const counts = new Map<string, number>();
+  for (const column of listed) counts.set(column, (counts.get(column) ?? 0) + 1);
+  const gaps = columns.filter((column) => counts.get(column) !== 1);
+  for (const column of counts.keys()) if (!columns.includes(column)) gaps.push(`${column} (not a column)`);
+  return gaps.sort();
+}
+
+export function participantErasureLists(columns: ParticipantErasureColumns): Array<[keyof ParticipantErasureColumns, readonly string[]]> {
+  return (["redact", "redactDistinct", "redactJson", "erasedByStep", "structured", "notPersonal", "deferred"] as const)
+    .map((key) => [key, columns[key] ?? []] as [keyof ParticipantErasureColumns, readonly string[]]);
+}
+
+export function assertParticipantErasureClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Homes participant erasure", HOMES_PARTICIPANT_ERASURE_CLASSIFICATION, tables);
+}
+
+function assertDataClassificationCovers(label: string, registry: readonly { table: string }[], tables: readonly string[]): void {
+  const registered = new Set(registry.map((entry) => entry.table));
   const missing = tables.filter((table) => !registered.has(table));
   const extra = [...registered].filter((table) => !tables.includes(table));
   if (missing.length > 0 || extra.length > 0) {
-    throw new Error(`Neo Core data classification mismatch. Missing: ${missing.join(", ") || "none"}. Extra: ${extra.join(", ") || "none"}.`);
+    throw new Error(`${label} data classification mismatch. Missing: ${missing.join(", ") || "none"}. Extra: ${extra.join(", ") || "none"}.`);
   }
+}
+
+export function assertNeoCoreDataClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Neo Core", NEO_CORE_DATA_CLASSIFICATION, tables);
+}
+
+export function assertPlatformIdentityDataClassificationCovers(tables: readonly string[]): void {
+  assertDataClassificationCovers("Platform identity", PLATFORM_IDENTITY_DATA_CLASSIFICATION, tables);
 }

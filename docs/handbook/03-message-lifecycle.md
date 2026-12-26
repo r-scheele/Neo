@@ -10,7 +10,7 @@ Example:
 
 Meta sends a signed webhook to Neo.
 
-The HTTP boundary verifies the request, accepts only a bounded safe request ID or creates one, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. The request ID is returned in `x-request-id`, appears in structured HTTP logs, and becomes the durable lifecycle trace at the inbox/queue handoff. It never contains payload text, credentials, phone numbers, addresses, coordinates, or private evidence. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
+The HTTP boundary verifies the request, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Each receipt gets its own server-generated `x-request-id`. The inbox assigns an independent execution trace that stays with the queue work through retries. Duplicate receipts keep the original trace. A verified receipt returns the execution trace in `X-Neo-Execution-Trace`. Retained receipt logs use the separate acknowledgement ID. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
 
 ```mermaid
 sequenceDiagram
@@ -35,7 +35,7 @@ Why this matters: OpenAI or another downstream dependency can be slow or unavail
 
 The worker claims the inbox event and resolves the conversation identity from the route ID plus canonical sender phone number. This prevents the same person using two Neo numbers from sharing one vertical conversation lock or checkpoint.
 
-The selected route also follows every outbound command. The worker resolves the route-specific provider credential and exact receiving `phone_number_id`; if either binding is absent, it sends nothing. Delivery lifecycle events include the non-secret route ID, while health and release evidence expose only hashes of Meta account, phone-number, and display-number identifiers.
+The selected route also follows every outbound command. The worker resolves the route-specific provider credential and exact receiving `phone_number_id`; if either binding is absent, it sends nothing. The queue trace projection excludes route credentials and provider identifiers. Provider health and release evidence use hashes of Meta account, phone-number, and display-number identifiers.
 
 Neo processes one conversation in order. PostgreSQL advisory locks and state versions prevent two workers from safely believing they both own the same turn. Provider sequence and occurrence metadata identify late messages.
 

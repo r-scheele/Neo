@@ -1,3 +1,4 @@
+import { grantHomesStaffProof } from "./homes-erasure-fixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -90,12 +91,15 @@ test("operations can review occupancy; support cannot, and revoked staff session
     const sessionId = randomUUID();
     const now = new Date().toISOString();
     const expiry = new Date(Date.now() + 3600000).toISOString();
-    await f.db.execute("INSERT INTO users (id,phone_number,name,roles_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$5)", [id, `fixture:${id}`, role, JSON.stringify([role]), now]);
+    const phone = role === "ops_admin" ? "+2348000071001" : "+2348000071002";
+    await f.db.execute("INSERT INTO users (id,phone_number,name,roles_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$5)", [id, phone, role, JSON.stringify([role]), now]);
     const participantId = randomUUID();
-    await f.db.execute("INSERT INTO homes_participants (id,tenant_id,canonical_phone,source_channel,created_at,updated_at) VALUES ($1,$2,$3,'whatsapp',$4,$4)", [participantId, f.tenantId, `fixture:${id}`, now]);
+    await f.db.execute("INSERT INTO homes_participants (id,tenant_id,canonical_phone,source_channel,user_id,created_at,updated_at) VALUES ($1,$2,$3,'whatsapp',$4,$5,$5)", [participantId, f.tenantId, phone, id, now]);
     await f.db.execute(`INSERT INTO homes_mobile_sessions (id,tenant_id,route_id,participant_id,canonical_phone,token_hash,platform,expires_at,created_at,last_seen_at)
-      VALUES ($1,$2,'fixture-homes',$3,$4,$1,'native',$5,$6,$6)`, [sessionId, f.tenantId, participantId, `fixture:${id}`, expiry, now]);
-    return { userId: id, sessionId, participantId, tenantId: f.tenantId };
+      VALUES ($1,$2,'fixture-homes',$3,$4,$1,'native',$5,$6,$6)`, [sessionId, f.tenantId, participantId, phone, expiry, now]);
+    const session = { sessionId, tenantId: f.tenantId, routeId: "fixture-homes", participantId, userId: id };
+    const { authorizationId } = await grantHomesStaffProof(f.db, session);
+    return { ...session, authorizationId };
   }
   try {
     const ops = await staff("ops_admin");

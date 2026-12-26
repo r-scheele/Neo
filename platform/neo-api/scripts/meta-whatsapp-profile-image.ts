@@ -1,11 +1,14 @@
 import { readFile } from "node:fs/promises";
 
 import { neoBrandForDomain } from "../src/shared/brand";
-import { envSourceFromDotEnv } from "../src/shared/env";
+import { envSourceFromDotEnv, hasStagingEnvironmentMarkers } from "../src/shared/env";
 import { whatsappBusinessProfile } from "../src/shared/meta-whatsapp-profile";
 import { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "../src/shared/whatsapp-routing";
 
 const env = envSourceFromDotEnv();
+if (env.APP_ENV?.trim() === "staging" || hasStagingEnvironmentMarkers(env)) {
+  throw new Error("Meta profile changes are unavailable in staging.");
+}
 const routeId = argument("--route");
 const apply = process.argv.includes("--apply-profile-image");
 

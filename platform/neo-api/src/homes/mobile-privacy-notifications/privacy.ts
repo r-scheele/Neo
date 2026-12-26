@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
-import { deleteHomesParticipantData } from "../homes-privacy";
+import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../../shared/identity";
+import { withHomesCapabilityDispatchGate } from "../../shared/platform/homes-capability-dispatch";
+import { deleteHomesParticipantData, HOMES_ERASURE_HOLD_RETAINED_RECORD } from "../homes-privacy";
 import { confirmHomesSearchAction, stageHomesSearchAction } from "../homes-searches";
 import { revokeHomesDeviceTokensForParticipant } from "./devices";
 import { homesPrivacyRequestType, type HomesPrivacyRequestStatus, type HomesPrivacyRequestType } from "./types";
@@ -30,6 +32,15 @@ type PrivacyRequestRow = {
   updated_at: string; completed_at: string | null; confirmation_token: string | null;
 };
 
+export function homesContactVisible(input: {
+  owner?: boolean;
+  staff?: boolean;
+  introduced: boolean;
+  contactVisibleAfterIntroduction: boolean;
+}): boolean {
+  return input.owner === true || input.staff === true || (input.introduced && input.contactVisibleAfterIntroduction);
+}
+
 export async function readHomesPrivacySettings(
   db: AppDatabase,
   input: { tenantId: string; participantId: string },
@@ -57,8 +68,9 @@ export async function updateHomesPrivacySettings(
   },
 ): Promise<HomesPrivacySettings> {
   return await db.transaction(async (transaction) => {
+    // A disclosure and a privacy change serialize even before a settings row exists.
     const participant = await transaction.queryOne(
-      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+      "SELECT id FROM homes_participants WHERE tenant_id = $1 AND id = $2 AND erased_at IS NULL FOR NO KEY UPDATE",
       [input.tenantId, input.participantId],
     );
     if (!participant) throw new Error("Homes participant is unavailable.");
@@ -114,7 +126,7 @@ export async function readHomesListingView(
   const introduced = await hasCompletedIntroduction(db, { tenantId: input.tenantId, listingId: listing.id, participantId: input.participantId });
   const ownerSettings = await readHomesPrivacySettings(db, { tenantId: input.tenantId, participantId: listing.owner_participant_id });
   const exactVisible = owner || staff || (introduced && ownerSettings.exactLocationVisible);
-  const contactVisible = owner || staff || (introduced && ownerSettings.contactVisibleAfterIntroduction);
+  const contactVisible = homesContactVisible({ owner, staff, introduced, contactVisibleAfterIntroduction: ownerSettings.contactVisibleAfterIntroduction });
   const contact = contactVisible
     ? await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [listing.owner_participant_id, input.tenantId])
     : undefined;
@@ -230,7 +242,40 @@ export async function createHomesPrivacyRequest(
  * The Homes information deletion keeps the records the platform must keep, so
  * the request ends in an honest state that names what stayed and why.
  */
+const confirmingErasure = new WeakMap<AppDatabase, Map<string, Promise<HomesPrivacyRequest>>>();
+
 export async function confirmHomesPrivacyRequest(
+  db: AppDatabase,
+  input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
+): Promise<HomesPrivacyRequest> {
+  const request = await db.queryOne<PrivacyRequestRow>(
+    "SELECT * FROM homes_privacy_requests WHERE id = $1 AND tenant_id = $2 AND participant_id = $3",
+    [input.requestId, input.tenantId, input.participantId],
+  );
+  if (!request) throw new Error("Homes privacy request is not available for this participant.");
+  if (request.status === "completed" || request.status === "completed_with_retained_records") return mapPrivacyRequest(request);
+  if (request.request_type === "search_deletion") return confirmHomesPrivacyRequestLocked(db, input);
+
+  const key = JSON.stringify([input.tenantId, input.participantId, input.requestId]);
+  let waiting = confirmingErasure.get(db);
+  if (!waiting) confirmingErasure.set(db, waiting = new Map());
+  const existing = waiting.get(key);
+  if (existing) return existing;
+  const operation = withHomesCapabilityDispatchGate(db, input.tenantId, [input.participantId], async () => {
+    const participant = await db.queryOne<{ canonical_phone: string }>(
+      "SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2",
+      [input.participantId, input.tenantId],
+    );
+    const confirm = () => confirmHomesPrivacyRequestLocked(db, input);
+    return participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+      ? withCanonicalParticipantLock(db, participant.canonical_phone, confirm)
+      : confirm();
+  });
+  waiting.set(key, operation);
+  try { return await operation; } finally { waiting.delete(key); }
+}
+
+async function confirmHomesPrivacyRequestLocked(
   db: AppDatabase,
   input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
 ): Promise<HomesPrivacyRequest> {
@@ -280,17 +325,22 @@ export async function confirmHomesPrivacyRequest(
     actorId: `participant:${input.participantId}`,
     sourceEventId: input.confirmationEventId,
     traceId: `mobile:${input.confirmationEventId}`,
+    authority: { kind: "homes_privacy_request", requestId: row.id },
     now,
   });
 
+  // Evidence of a report still held for the safety team goes when the hold is released.
   await db.execute(`DELETE FROM homes_listing_report_evidence WHERE tenant_id=$1 AND report_id IN
-    (SELECT id FROM homes_listing_reports WHERE tenant_id=$1 AND reporter_participant_id=$2)`, [input.tenantId,input.participantId]);
+    (SELECT id FROM homes_listing_reports WHERE tenant_id=$1 AND reporter_participant_id=$2)
+    AND report_id NOT IN (SELECT report_id FROM homes_privacy_erasure_holds WHERE tenant_id=$1 AND participant_id=$2 AND status='active')`, [input.tenantId,input.participantId]);
   const retained = [
     "Audit history of listing and search changes",
     "Homes event history kept for the platform record",
     "Records that belong to the other person in a match or an introduction",
+    "Inspection requests, bookings and reports that belong to someone else, and staff notes on your listings. Any value in them that names your number is removed; an inspection quote you gave as an agent stays in the renter's records unless it names your number. Staff notes keep their wording with your number cut out",
+    ...(result.holds > 0 ? [HOMES_ERASURE_HOLD_RETAINED_RECORD] : []),
   ];
-  const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value.`;
+  const summary = `Searches deleted: ${result.searchesDeleted}. Listings withdrawn: ${result.listingsWithdrawn}. Queued alerts suppressed: ${result.alertsSuppressed}. The Homes account phone was replaced with a non identifying value. Every signed in device, verification code, push registration and staff access was removed.`;
   await db.execute(
     `UPDATE homes_privacy_requests SET status = 'completed_with_retained_records', deleted_summary = $1, retained_records = $2,
        acknowledgement = $3, completed_at = $4, updated_at = $4 WHERE id = $5`,

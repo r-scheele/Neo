@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
+import { homesContactVisible } from "../mobile-privacy-notifications/privacy";
 import { publicHomesAreaLabel } from "../homes-listings";
 import { homesCostBreakdown, type HomesCostFee } from "../homes-costs";
 import type {
@@ -242,15 +243,19 @@ export async function listInterestedPeople(db: AppDatabase, scope: HomesConnecti
 
 /** Applies the contact owner's privacy switch to a canonical participant relationship. */
 export async function readHomesConnectionContact(db: AppDatabase, scope: HomesConnectionsScope, ownerParticipantId: string): Promise<HomesConnectionContactProjection> {
+  // An erased owner has no contact to show, and a revoked introduction discloses nothing.
   const owner = await db.queryOne<{ canonical_phone: string; contact_visible: boolean; introduced: boolean }>(`
     SELECT p.canonical_phone, COALESCE(privacy.contact_visible_after_introduction, TRUE) AS contact_visible,
       EXISTS(SELECT 1 FROM homes_introductions intro WHERE intro.tenant_id = p.tenant_id AND intro.status = 'introduced'
+        AND intro.disclosure_revoked_at IS NULL
         AND ((intro.seeker_participant_id = $3 AND intro.lister_participant_id = p.id)
           OR (intro.lister_participant_id = $3 AND intro.seeker_participant_id = p.id))) AS introduced
     FROM homes_participants p LEFT JOIN homes_mobile_privacy_settings privacy ON privacy.tenant_id = p.tenant_id AND privacy.participant_id = p.id
-    WHERE p.tenant_id = $1 AND p.id = $2`, [scope.tenantId, ownerParticipantId, scope.participantId]);
+    WHERE p.tenant_id = $1 AND p.id = $2 AND p.erased_at IS NULL`, [scope.tenantId, ownerParticipantId, scope.participantId]);
   const isOwner = scope.participantId === ownerParticipantId;
-  const visible = !!owner && (isOwner || scope.authorizedStaff === true || (owner.introduced && owner.contact_visible));
+  const visible = !!owner && homesContactVisible({
+    owner: isOwner, staff: scope.authorizedStaff, introduced: owner.introduced, contactVisibleAfterIntroduction: owner.contact_visible,
+  });
   return { visible, canonicalPhone: visible ? owner!.canonical_phone : null,
     basis: !visible ? "not_authorized" : isOwner ? "owner" : scope.authorizedStaff ? "staff" : "completed_introduction" };
 }

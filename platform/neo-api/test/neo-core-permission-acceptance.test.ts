@@ -9,8 +9,7 @@ import { createAddress, createMerchant, createUser } from "../src/commerce/comme
 import { createSellerAuthChallenge, sellerSessionCookie, verifySellerAuthChallenge } from "../src/commerce/seller-auth";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import { createHomesMobileSession, HOMES_MOBILE_DEFAULT_TENANT_ID, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
-import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
+import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { NEO_FOOTBALL_COMPETITION_EXAMPLE, NEO_TRAINING_ACADEMY_EXAMPLE } from "../src/neo-core/application-examples";
 import { createNeoApplicationDraft, previewNeoApplicationDefinition, publishNeoApplicationDefinition, retireNeoApplicationDefinition } from "../src/neo-core/application-lifecycle";
 import { sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
@@ -34,6 +33,7 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage, WhatsAppProv
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { syntheticPdf } from "./neo-core-public-document-fixture";
 import { mockProgrammePaystack, programmeSandboxSecret } from "./neo-core-public-payment-fixture";
+import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
 const secret = "synthetic-permission-acceptance-session-key";
 const origin = "http://127.0.0.1:9452";
@@ -62,7 +62,7 @@ async function createSessions(db: AppDatabase, user: Awaited<ReturnType<typeof c
     businessName: user.name, category: "services", status: "active", verificationStatus: "verified", kycLevel: "basic",
   });
   const seller = await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, user.phoneNumber)).token);
-  const participant = await getOrCreateHomesParticipant(db, { tenantId: HOMES_MOBILE_DEFAULT_TENANT_ID, phoneNumber: user.phoneNumber });
+  const participant = await verifiedHomesParticipant(db, user.phoneNumber);
   const workspace = await createHomesMobileSession(db, { participantId: participant.id, canonicalPhone: user.phoneNumber, platform: "web" });
   return {
     seller: sellerSessionCookie(seller, secret).split(";")[0]!,

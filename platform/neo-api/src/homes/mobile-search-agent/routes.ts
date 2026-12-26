@@ -186,8 +186,19 @@ export function createHomesSearchAgentHandler(options: HomesSearchAgentRouteOpti
           ctx.sendJson(422, { error: "capture_too_long", message: "Keep the description under 600 characters." });
           return true;
         }
+        const budgetConfirmation = optionalString(body, "budgetConfirmation");
+        const budgetAnswer = optionalString(body, "budgetAnswer");
+        const budgetMeaning = optionalString(body, "budgetMeaning");
+        if ([budgetConfirmation, budgetAnswer, budgetMeaning].some(reply => (reply?.length ?? 0) > 600)) {
+          ctx.sendJson(422, { error: "capture_too_long", message: "Keep the budget reply under 600 characters." });
+          return true;
+        }
         const searchId = optionalString(body, "searchId");
-        const result = await runHomesSearchAgentCommand(ctx.db, session, agent, { type: "capture_text", text, ...(searchId ? { searchId, expectedVersion: expectedVersion(body) } : {}) });
+        const result = await runHomesSearchAgentCommand(ctx.db, session, agent, {
+          type: "capture_text", text,
+          ...(budgetConfirmation || budgetAnswer || budgetMeaning ? { budgetReplies: { budgetConfirmation, budgetAnswer, budgetMeaning } } : {}),
+          ...(searchId ? { searchId, expectedVersion: expectedVersion(body) } : {}),
+        });
         ctx.sendJson(200, {
           outcome: result.outcome,
           ...(result.screen ? { screen: result.screen } : {}),

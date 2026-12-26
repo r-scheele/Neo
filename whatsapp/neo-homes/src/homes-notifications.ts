@@ -6,8 +6,13 @@ import { publicHomesAreaLabel } from '../../../platform/neo-api/src/homes/homes-
 import { formatNaira, homesCostBreakdown, type HomesCostFee } from '../../../platform/neo-api/src/homes/homes-costs';
 import { dispatchHomesMatchAlert, dispatchHomesListerConsentNotification, dispatchHomesIntroductionNotification, dispatchHomesMatchMedia, homesRentalCostNotificationAllowed, costListing, type HomesMatch, type MatchAlertListing, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from '../../../platform/neo-api/src/homes/homes-matching';
 import { homesMediaPreview } from './homes-native-media';
+import { retireShownHomesOffer } from './homes-offers';
 
 export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage, mediaConfig?: { baseUrl: string; secret: string }, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+  // Before any dispatch transaction: the journal write must not wait on the locks a send holds.
+  // An introduction resolves its number at send time, so it names the recipient instead.
+  await retireShownHomesOffer(db, { tenantId: command.tenantId, sourceEventId: command.id, traceId: command.traceId,
+    ...(command.payload.kind === "introduction" ? { participantId: command.payload.recipientParticipantId } : { phoneNumber: command.payload.toPhoneNumber }) });
   if (command.payload.kind === "rental_cost_change") {
     const payload = command.payload;
 
@@ -43,11 +48,11 @@ return delivery;
 }
 
 async function deliverIntroductionNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "introduction" }>>, provider: WhatsAppProvider): Promise<{ providerReference: string; response?: unknown }> {
-return await dispatchHomesIntroductionNotification(db, command, async (otherPhoneNumber) => {
-const body = otherPhoneNumber === null
+return await dispatchHomesIntroductionNotification(db, command, async (contacts) => {
+const body = contacts.otherPhoneNumber === null
   ? "Your Neo Homes introduction is complete. The other person has chosen to keep their WhatsApp number private."
-  : `Both people consented. You can now contact the other person on ${otherPhoneNumber}. This introduction is Neo Homes' terminal MVP outcome; Neo has not arranged rent, inspection, escrow, or tenancy.`;
-const delivery = await provider.sendMessage({ toPhoneNumber: command.payload.toPhoneNumber, messageType: "text", body, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+  : `Both people consented. You can now contact the other person on ${contacts.otherPhoneNumber}. This introduction is Neo Homes' terminal MVP outcome; Neo has not arranged rent, inspection, escrow, or tenancy.`;
+const delivery = await provider.sendMessage({ toPhoneNumber: contacts.toPhoneNumber, messageType: "text", body, channelAddress: command.payload.channelAddress, commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
 return delivery;
 });
 }

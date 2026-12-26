@@ -29,7 +29,7 @@ export function homesMobileDistanceRewardHandler(options: {
       const staff = ctx.pathname.startsWith("/api/homes/mover-rewards/staff/") ? await ctx.requireStaffSession() : null;
       principal = { tenantId: session.tenantId, participantId: session.participantId, verified: true,
         transport: ctx.req.headers.authorization?.startsWith("Bearer ") ? "bearer" : "cookie",
-        ...(staff ? { staff: { sessionId: staff.sessionId, tenantId: staff.tenantId, participantId: staff.participantId, userId: staff.userId } } : {}) };
+        ...(staff ? { staff: { sessionId: staff.sessionId, tenantId: staff.tenantId, routeId: staff.routeId, participantId: staff.participantId, userId: staff.userId, authorizationId: staff.staffAuthorizationId } } : {}) };
     }
     const response = await handleHomesDistanceRewardRequest(request, {
       db: ctx.db, environment: ctx.env.APP_ENV,

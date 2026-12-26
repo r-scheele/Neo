@@ -4,7 +4,7 @@ import type { AppDatabase } from "../db";
 import type { VersionedContractId } from "./domain-tools";
 
 export const DOMAIN_CONFIRMATION_REGISTRATION_VERSION = "neo-domain-confirmation-registration-v1" as const;
-export type PlatformConfirmationStatus = "awaiting_confirmation" | "executing" | "completed" | "cancelled" | "expired" | "invalidated";
+export type PlatformConfirmationStatus = "awaiting_confirmation" | "executing" | "completed" | "cancelled" | "rejected" | "expired" | "invalidated";
 
 export type DomainConfirmationCodec<TPayload> = {
   payloadSchemaVersion: VersionedContractId;
@@ -80,7 +80,7 @@ export async function createDomainConfirmation<TDomain extends string, TAction e
   const id = randomUUID();
   const canonicalPayload = canonicalJson(input.payload);
   const subjectType = input.subjectType ?? "domain_subject";
-  const payloadDigest = digest([registration.domain, input.actionType, input.actorId, input.subjectId, input.sessionId, canonicalPayload].join("\n"));
+  const payloadDigest = confirmationPayloadDigest({ ...input, domain: registration.domain }, canonicalPayload);
   try {
     await db.transaction(async (transaction) => {
       await transaction.execute(
@@ -114,14 +114,8 @@ export async function claimDomainConfirmation<TDomain extends string, TAction ex
   registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
   input: { tenantId: string; token: string; actorId: string; subjectId: string; sessionId: string; confirmationEventId: string; now?: string },
 ): Promise<PlatformConfirmation<TDomain, TAction, TPayload>> {
-  const parsed = parseConfirmationToken(input.token);
-  if (!parsed || parsed.domain !== registration.domain) throw new PlatformDomainConfirmationError("invalid_token", "Confirmation token is invalid.");
   const now = input.now ?? new Date().toISOString();
-  const current = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: parsed.id });
-  if (current.actorId !== input.actorId || current.subjectId !== input.subjectId || current.sessionId !== input.sessionId || current.actionType !== parsed.actionType
-    || !safeEqual(current.payloadDigest, parsed.payloadDigest)) {
-    throw new PlatformDomainConfirmationError("binding_mismatch", "Confirmation does not match the exact actor, subject, session, action, and payload.");
-  }
+  const current = await readBoundDomainConfirmation(db, registration, input);
   if (current.status !== "awaiting_confirmation") throw new PlatformDomainConfirmationError("not_open", "Confirmation is no longer open.");
   if (current.expiresAt <= now) {
     await db.execute("UPDATE platform_pending_confirmations SET status = 'expired', updated_at = $1 WHERE id = $2 AND status = 'awaiting_confirmation'", [now, current.id]);
@@ -129,12 +123,27 @@ export async function claimDomainConfirmation<TDomain extends string, TAction ex
   }
   const confirmationDigest = digest([input.confirmationEventId, current.payloadDigest, current.idempotencyKey].join("\n"));
   const changed = await db.execute(
-    `UPDATE platform_pending_confirmations SET status = 'executing', confirmation_event_id = $1, confirmation_digest = $2, updated_at = $3
+    `UPDATE platform_pending_confirmations SET status = 'executing', confirmation_event_id = $1, confirmation_digest = $2, claimed_at = $3::text::timestamptz, updated_at = $3
      WHERE id = $4 AND tenant_id = $5 AND domain = $6 AND status = 'awaiting_confirmation'`,
     [input.confirmationEventId, confirmationDigest, now, current.id, input.tenantId, registration.domain],
   );
   if (Number(changed.changes) !== 1) throw new PlatformDomainConfirmationError("not_open", "Confirmation was already claimed.");
   return await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: current.id });
+}
+
+export async function readBoundDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
+  db: AppDatabase,
+  registration: DomainConfirmationRegistration<TDomain, TAction, TPayload>,
+  input: { tenantId: string; token: string; actorId: string; subjectId: string; sessionId: string },
+): Promise<PlatformConfirmation<TDomain, TAction, TPayload>> {
+  const parsed = parseConfirmationToken(input.token);
+  if (!parsed || parsed.domain !== registration.domain) throw new PlatformDomainConfirmationError("invalid_token", "Confirmation token is invalid.");
+  const current = await getDomainConfirmation(db, registration, { tenantId: input.tenantId, id: parsed.id });
+  if (current.actorId !== input.actorId || current.subjectId !== input.subjectId || current.sessionId !== input.sessionId || current.actionType !== parsed.actionType
+    || !safeEqual(current.payloadDigest, parsed.payloadDigest)) {
+    throw new PlatformDomainConfirmationError("binding_mismatch", "Confirmation does not match the exact actor, subject, session, action, and payload.");
+  }
+  return current;
 }
 
 export async function completeDomainConfirmation<TDomain extends string, TAction extends string, TPayload>(
@@ -220,6 +229,23 @@ export async function cancelDomainConfirmation<TDomain extends string, TAction e
 
 export function domainConfirmationToken(confirmation: PlatformConfirmation): string {
   return `confirm:${confirmation.domain}:${confirmation.actionType}:${confirmation.id}:${confirmation.payloadDigest}`;
+}
+
+/** Recheck the stored payload and, once claimed, its binding to the confirmation event. */
+export function verifyDomainConfirmationDigests(confirmation: PlatformConfirmation): boolean {
+  if (!safeEqual(confirmation.payloadDigest, confirmationPayloadDigest(confirmation))) return false;
+  if (!confirmation.confirmationEventId || !confirmation.confirmationDigest) {
+    return !confirmation.confirmationEventId && !confirmation.confirmationDigest && confirmation.status === "awaiting_confirmation";
+  }
+  const expected = digest([confirmation.confirmationEventId, confirmation.payloadDigest, confirmation.idempotencyKey].join("\n"));
+  return safeEqual(confirmation.confirmationDigest, expected);
+}
+
+function confirmationPayloadDigest(
+  input: Pick<PlatformConfirmation, "domain" | "actionType" | "actorId" | "subjectId" | "sessionId" | "payload">,
+  canonicalPayload = canonicalJson(input.payload),
+): string {
+  return digest([input.domain, input.actionType, input.actorId, input.subjectId, input.sessionId, canonicalPayload].join("\n"));
 }
 
 function parseConfirmationToken(value: string): { domain: string; actionType: string; id: string; payloadDigest: string } | undefined {

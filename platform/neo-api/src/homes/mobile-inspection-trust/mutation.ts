@@ -1,5 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
-import { inspectionConflict } from "./authorization";
+import { inspectionConflict, inspectionNotSignedIn } from "./authorization";
 import { boundedText, sha256 } from "./support";
 import type { ResolvedInspectionActor } from "./types";
 
@@ -18,6 +18,13 @@ export async function inspectionMutation<T>(db: AppDatabase, actor: ResolvedInsp
   const hash = sha256(JSON.stringify(canonical(payload)));
   return await db.transaction(async (transaction) => {
     await transaction.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`inspection:${actor.tenantId}:${actorId}:${operation}:${key}`]);
+    // The actor was resolved before this transaction. A share lock on the participant waits for an
+    // erasure in flight, so a request that raced it writes nothing for the erased participant.
+    if (actor.participantId) {
+      const participant = await transaction.queryOne<{ erased_at: string | null }>(
+        "SELECT erased_at FROM homes_participants WHERE tenant_id = $1 AND id = $2 FOR SHARE", [actor.tenantId, actor.participantId]);
+      if (!participant || participant.erased_at) throw inspectionNotSignedIn();
+    }
     const existing = await transaction.queryOne<{ payload_hash: string; result_json: string }>(
       "SELECT payload_hash, result_json FROM homes_inspection_mutation_results WHERE tenant_id = $1 AND actor_id = $2 AND operation = $3 AND source_event_id = $4", [actor.tenantId, actorId, operation, key]);
     if (existing) {

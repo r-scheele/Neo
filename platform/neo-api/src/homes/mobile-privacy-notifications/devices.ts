@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
+import { requireLiveHomesParticipant } from "../homes-listings";
 import { homesDevicePlatform, type HomesDevicePlatform } from "./types";
 
 export type HomesDeviceTokenStatus = "active" | "revoked" | "replaced";
@@ -57,6 +58,9 @@ export async function registerHomesDeviceToken(
   const fingerprint = homesDeviceTokenFingerprint(input.tenantId, pushToken);
   return await db.withAdvisoryLock(`homes-mobile-device-session:${input.tenantId}:${input.sessionId ?? input.participantId}:${platform}`, () =>
     db.withAdvisoryLock(`homes-mobile-token:${input.tenantId}:${fingerprint}`, () => db.transaction(async (transaction) => {
+    // The session was resolved before this transaction: wait for an erasure in flight, and never
+    // register a token for an erased participant. Taken before the token rows, as erasure does.
+    await requireLiveHomesParticipant(transaction, input.tenantId, input.participantId);
     // Lock all affected rows in one order, including the token being handed over.
     await transaction.query(`SELECT id FROM homes_mobile_device_tokens WHERE tenant_id=$1
       AND (token_fingerprint=$2 OR (participant_id=$3 AND session_id=$4 AND platform=$5 AND status='active'))
