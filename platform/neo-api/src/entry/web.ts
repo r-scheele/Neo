@@ -6603,7 +6603,8 @@ function productPath(page: PublicProductPage, affiliateCode?: string): string {
 
 /** Names the variant on sale. A product without real options has a single one called "Default". */
 function variantOption(variant: ProductVariantRecord): string {
-  const attributes = Object.entries(variant.attributes).filter(([, value]) => optionalText(value));
+  // Stored as text by every writer, but the page must not fail on an older or odd value.
+  const attributes = Object.entries(variant.attributes ?? {}).map(([key, value]) => [key, String(value ?? "")] as const).filter(([, value]) => optionalText(value));
   // The name is left out when an attribute already says it, such as "M" with size M.
   const named = /^default$/i.test(variant.name) || attributes.some(([, value]) => value.trim().toLowerCase() === variant.name.trim().toLowerCase());
   const label = [...(named ? [] : [`Option: ${variant.name}`]), ...attributes.map(([key, value]) => `${titleCase(key)}: ${value}`)].join(", ");

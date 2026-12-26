@@ -751,6 +751,14 @@ test("web checkout names the option it shows and sells that one or none", async 
       assert.equal((await order()).status, 201);
       assert.deepEqual(await sold(), [[large, 9_000_00]]);
 
+      // Attributes stored as something other than text must not break either page.
+      const stored = (await db.queryOne<{ value: string }>("SELECT attributes_json AS value FROM product_variants WHERE id = $1", [large]))!.value;
+      for (const [odd, label] of [['{"size":42,"color":null}', "<p>Option: Large, Size: 42</p>"], ["null", "<p>Option: Large</p>"]]) {
+        await db.execute("UPDATE product_variants SET attributes_json = $1 WHERE id = $2", [odd, large]);
+        for (const url of [path, `${path}/checkout`]) assert.ok((await (await fetch(url)).text()).includes(label!), `${url} ${odd}`);
+      }
+      await db.execute("UPDATE product_variants SET attributes_json = $1 WHERE id = $2", [stored, large]);
+
       await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity WHERE id = $1", [small]);
       const before = await orderCount();
       for (const variantId of [small, ...otherProducts, "missing", "\0"]) {

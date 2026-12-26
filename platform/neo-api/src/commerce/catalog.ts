@@ -357,16 +357,24 @@ export async function searchPublishedProductsWithOptions(
         a.row.id.localeCompare(b.row.id) ||
         a.row.variant_id.localeCompare(b.row.variant_id),
     );
-  const byProduct = new Map<string, ProductSearchRow>();
+  const byProduct = new Map<string, (typeof ranked)[number]>();
 
-  for (const { row } of ranked) {
-    if (!byProduct.has(row.id)) {
-      byProduct.set(row.id, row);
+  for (const entry of ranked) {
+    const best = byProduct.get(entry.row.id);
+    // Replacing the option keeps the product's place in the results.
+    if (!best || (entry.relevance.rankingMatches === best.relevance.rankingMatches && winsPriceTie(entry.row, best.row))) {
+      byProduct.set(entry.row.id, entry);
     }
   }
 
-  const results = [...byProduct.values()].map(mapSearchResult);
+  const results = [...byProduct.values()].map(({ row }) => mapSearchResult(row));
   return options.limit === undefined ? results : results.slice(0, Math.max(0, options.limit));
+}
+
+/** The same choice as the web pages: when a product's options share a price, the one added first is offered. */
+function winsPriceTie(row: ProductSearchRow, best: ProductSearchRow): boolean {
+  return row.variant_price === best.variant_price
+    && (row.variant_created_at < best.variant_created_at || (row.variant_created_at === best.variant_created_at && row.variant_id < best.variant_id));
 }
 
 /** Every active variant of a published product that can be sold right now, including fresh merchant-system projections only. */
@@ -431,7 +439,7 @@ export async function catalogueOverview(db: AppDatabase, options: { now?: string
   const cheapest = new Map<string, ProductSearchRow>();
   for (const row of await availablePublishedRows(db, options.now)) {
     const existing = cheapest.get(row.id);
-    if (!existing || row.variant_price < existing.variant_price || (row.variant_price === existing.variant_price && row.variant_id < existing.variant_id)) cheapest.set(row.id, row);
+    if (!existing || row.variant_price < existing.variant_price || winsPriceTie(row, existing)) cheapest.set(row.id, row);
   }
   const byCategory = new Map<string, ProductSearchRow[]>();
   for (const row of [...cheapest.values()].sort((a, b) => a.variant_price - b.variant_price || a.id.localeCompare(b.id))) {
