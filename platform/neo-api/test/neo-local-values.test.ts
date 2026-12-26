@@ -170,6 +170,20 @@ test("words, spaces and marks far from an amount keep the reading they had befor
     assert.deepEqual(amounts, expected, message.slice(0, 60));
   }
   assert.deepEqual(scanLocalValues(`5 january${gap}.${gap}`, "reply").dates, [`5 january${gap}`]);
+
+  // Rare wordings, each of which catches one mistake in the scan that the cases above let through.
+  const rare: [message: string, amounts: string[]][] = [
+    ["wont go,like5,over2naira", ["14-24 floor clear"]],
+    ["4m/yr monthly", ["0-2 exact"]],
+    ["cant suppose,please,over5naira", ["20-30 cap clear"]],
+    ["no'less thaN624", ["3-15 cap clear"]],
+    ["won’t negotiable go ,, mind over  5k", ["28-36 unclear clear"]],
+  ];
+  for (const [message, expected] of rare) {
+    const amounts = scanLocalValues(message, "search").amounts.map(({ start, end, qualifier, clear }) => `${start}-${end} ${qualifier}${clear ? " clear" : ""}`);
+    assert.deepEqual(amounts, expected, message);
+  }
+  assert.equal(scanLocalValues("(above9)", "search").text, ";above9;");
 });
 
 test("the work to read amounts grows in step with the length of the message", () => {
