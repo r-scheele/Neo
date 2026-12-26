@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
@@ -82,6 +83,7 @@ export type RuntimeEnv = {
   PROCESS_ROLE?: ProcessRole;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
+  NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -387,6 +389,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
     issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
   }
+  const accountTimeZone = source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim() || undefined;
+  if (accountTimeZone && !isTimezone(accountTimeZone)) issues.push("NEO_WHATSAPP_ACCOUNT_TIMEZONE must be an IANA time zone.");
   if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
     issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
   }
@@ -460,6 +464,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PROCESS_ROLE: processRole,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
+    NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,

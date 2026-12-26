@@ -38,7 +38,7 @@ The response includes:
 
 | Runtime path under `platform/neo-api/src` | Calls without automatic cost events |
 | --- | --- |
-| `shared/whatsapp-provider.ts` | Standard WhatsApp model planner, about/reply generation, model-provided web lookup, direct and existing outbox sends, Meta media upload/download, catalogue, and Flow/Graph calls. The separate notification dispatcher can use the exported recorder. |
+| `shared/whatsapp-provider.ts` | Standard WhatsApp model planner, about/reply generation, model-provided web lookup, direct and existing outbox sends, Meta media upload/download, catalogue, and Flow/Graph calls. The separate notification dispatcher records its own sends; see #515. |
 | `shared/conversation-review.ts` | Model grading, review and retry attempts. |
 | `shared/payments.ts`, `neo-core/programme-payment-intents.ts` | Paystack and Flutterwave checkout initialisation, charge/verification, refunds, status lookups, and programme sandbox checkout. |
 | `shared/payout-provider.ts`, `shared/identity.ts`, `shared/nin-verification.ts` | Paystack recipients, transfers, transfer reconciliation, balance, bank account resolution and Dojah NIN checks. |
