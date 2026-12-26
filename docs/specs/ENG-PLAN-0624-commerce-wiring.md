@@ -127,5 +127,6 @@ tap now gets the out-of-date reply instead of browsing. Rows sent before this ch
 
 Bound rows and buttons live for 30 minutes, order-card buttons for 24 hours, and are retired by the next set of bound
 choices other than a greeting's. A later tap gets the out-of-date reply, except that an expired order card for the
-selected order gets a fresh card. A second tap with nothing in between repeats the first reply and runs nothing. Messages sent before this change
+selected order gets a fresh card. A second tap runs nothing; it resends the first reply only while that is still current, and keeps message ids rather than reply
+text. Messages sent before this change
 still carry the old ids and behave as before. Coverage: `platform/neo-api/test/commerce-bound-choices.test.ts`.

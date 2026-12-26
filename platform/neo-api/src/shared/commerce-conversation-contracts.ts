@@ -199,19 +199,25 @@ type ConversationPresentationMetadata = {
   choiceFromGreeting?: boolean;
   /** The offer a greeting's buttons were sent after. It stays usable under its own record check and expiry. */
   heldChoiceOffer?: PresentationOffer;
-  /** The last bound tap acted on, so a second tap repeats its replies instead of acting again. */
+  /**
+   * The last bound tap acted on, so a second tap repeats its replies instead of acting again. It holds message ids,
+   * never reply text: a reply is rebuilt from the message's own record, which erasure already covers.
+   */
   lastChoiceTap?: {
     controlId: string;
     label: string;
     stateVersion: number;
     at: string;
-    replies: Array<{ messageId: string; content: WhatsAppOutboundMessageContent }>;
+    messageIds: string[];
+    /** The order the tap was about, and its status once the tap was handled. */
+    orderId?: string;
+    orderStatus?: string;
   };
 };
 
 /**
- * Offers and repeat-tap replies are bookkeeping for taps, and the stored replies name buyers, so they are left out
- * wherever a conversation is copied elsewhere: the planner's context and a support case's resume point.
+ * Offers and the last tap are bookkeeping for taps, so they are left out wherever a conversation is copied elsewhere:
+ * the planner's context and a support case's resume point.
  */
 export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(metadata: T): T {
   if (!metadata?.presentation) return metadata;

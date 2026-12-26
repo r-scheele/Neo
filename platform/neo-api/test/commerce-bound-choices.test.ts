@@ -299,32 +299,11 @@ test("a second tap on Cancel this task repeats the cancellation reply", async ()
 test("under outbox delivery a second tap does not supersede the reply that is still queued", async () => {
   await withDb(async (db) => {
     const { sessionId, orderId, button } = await cardToPrepare(db);
-    const delivered: string[] = [];
-    let holding = true;
-    const provider: WhatsAppProvider = {
-      ...mockWhatsAppProvider,
-      sendMessage(message) {
-        if (holding) throw new TransientProviderError("temporary outage");
-        delivered.push(message.body ?? message.interactive?.body ?? "");
-        return { providerMessageId: `delivered-${delivered.length}`, rawPayload: { accepted: true } };
-      },
-    };
-    const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
-    let sequence = 100;
-    const receive = async (eventId: string) => {
-      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: "interactive", body: button.id, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
-      await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
-      await runDurableWorkerOnce(db, handlers);
-    };
-    const drain = async () => {
-      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE status = 'retry'", ["2000-01-01T00:00:00.000Z"]);
-      for (let index = 0; index < 8; index += 1) await runDurableWorkerOnce(db, handlers);
-    };
-
+    const { delivered, receive, drain, hold } = outboxPipeline(db, button.id);
     await receive("outbox-prepare-once");
     assert.equal((await getOrder(db, orderId)).status, "preparing");
     await receive("outbox-prepare-twice");
-    holding = false;
+    hold(false);
     await drain();
     assert.equal(delivered.filter((body) => /is now being prepared/.test(body)).length, 1, JSON.stringify(delivered));
     assert.equal(delivered.some((body) => /out of date/.test(body)), false, JSON.stringify(delivered));
@@ -358,6 +337,7 @@ test("an order card tapped after a day gets a fresh card and changes nothing on 
     assert.equal((await getOrder(db, orderId)).status, status);
     assert.match(bodyOf(fresh), /had expired/);
     assert.match(bodyOf(fresh), /Serum · NGN[\s\S]*Status: Accepted/);
+    assert.equal(bodyOf(await tap(db, button.id, SELLER)), bodyOf(fresh));
     await tap(db, choice(fresh, "Mark preparing").id, SELLER);
     assert.equal((await getOrder(db, orderId)).status, "preparing");
   });
@@ -441,5 +421,98 @@ test("stored tap replies and offers reach neither the planner nor a support case
     const cases = await db.query<{ resume_state_json: string }>("SELECT resume_state_json FROM support_cases");
     assert.equal(cases.length, 1);
     assert.doesNotMatch(cases[0]!.resume_state_json, /lastChoiceTap|choiceOffer|cpick-/);
+  });
+});
+
+/** The worker pipeline in outbox mode, with a provider that can be made to fail so replies stay queued. */
+function outboxPipeline(db: AppDatabase, controlId: string) {
+  const delivered: string[] = [];
+  let holding = true;
+  let sequence = 100;
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      if (holding) throw new TransientProviderError("temporary outage");
+      delivered.push(message.body ?? message.interactive?.body ?? "");
+      return { providerMessageId: `delivered-${delivered.length}`, rawPayload: { accepted: true } };
+    },
+  };
+  const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+  return {
+    delivered,
+    hold: (value: boolean) => { holding = value; },
+    receive: async (eventId: string) => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: "interactive", body: controlId, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
+      await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+      await runDurableWorkerOnce(db, handlers);
+    },
+    drain: async () => {
+      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE status = 'retry'", ["2000-01-01T00:00:00.000Z"]);
+      for (let index = 0; index < 8; index += 1) await runDurableWorkerOnce(db, handlers);
+    },
+  };
+}
+
+test("a reply that was dead-lettered is sent again, not waited for", async () => {
+  await withDb(async (db) => {
+    const { orderId, button } = await cardToPrepare(db);
+    const { delivered, receive, drain, hold } = outboxPipeline(db, button.id);
+    await receive("dead-prepare-once");
+    await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE status IN ('pending', 'retry')");
+    hold(false);
+    await receive("dead-prepare-twice");
+    await drain();
+    assert.equal(delivered.filter((body) => /is now being prepared/.test(body)).length, 1, JSON.stringify(delivered));
+    assert.equal((await getOrder(db, orderId)).status, "preparing");
+  });
+});
+
+const notice = (db: AppDatabase, to: string) => sendWhatsAppMessage(db, { toPhoneNumber: to, messageType: "text", body: "An update about your order." });
+const cancelElsewhere = (db: AppDatabase, orderId: string) => db.execute("UPDATE orders SET status = 'cancelled' WHERE id = $1", [orderId]);
+
+test("a second tap never resends an order card that may be out of date", async () => {
+  for (const { notified, cancelled } of [{ notified: true, cancelled: true }, { notified: true, cancelled: false }, { notified: false, cancelled: true }]) {
+    await withDb(async (db) => {
+      await seed(db, { paidOrders: true });
+      const list = await sellerList(db);
+      const row = choices(list)[0]!;
+      const card = await tap(db, row.id, SELLER);
+      assert.match(bodyOf(card), /Status: Paid/);
+      const orderId = (await selectedOrder(db, list.session.id))!;
+      if (cancelled) await cancelElsewhere(db, orderId);
+      if (notified) await notice(db, SELLER);
+
+      const label = `notified=${notified} cancelled=${cancelled}`;
+      const again = await tap(db, row.id, SELLER);
+      assert.match(bodyOf(again), /here is the order as it is now/, label);
+      assert.match(bodyOf(again), cancelled ? /Status: Cancelled/ : /Status: Paid/, label);
+      assert.equal((await getOrder(db, orderId)).status, cancelled ? "cancelled" : "paid", label);
+      // And a third tap repeats that fresh card.
+      assert.equal(bodyOf(await tap(db, row.id, SELLER)), bodyOf(again), label);
+    });
+  }
+});
+
+test("a second tap after a notice is out of date when there is no order to show", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    await search(db);
+    const cancel = choice(await ingest(db, "hello", BUYER), "Cancel this task");
+    const cancelled = await tap(db, cancel.id, BUYER);
+    await notice(db, BUYER);
+    const again = await tap(db, cancel.id, BUYER);
+    assert.match(bodyOf(again), /out of date/);
+    assert.equal(again.session.state, cancelled.session.state);
+  });
+});
+
+test("the seller's stored tap state never holds a buyer's phone number", async () => {
+  await withDb(async (db) => {
+    const { sessionId, button } = await cardToPrepare(db);
+    const done = await tap(db, button.id, SELLER);
+    assert.match(bodyOf(done), /\+2348070000009/, "the reply itself names the buyer");
+    const stored = await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM chat_sessions WHERE id = $1", [sessionId]);
+    assert.match(stored!.metadata_json, /lastChoiceTap/);
+    assert.doesNotMatch(stored!.metadata_json, /2348070000009/);
   });
 });

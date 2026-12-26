@@ -248,11 +248,17 @@ A tap changes nothing and gets an out-of-date reply when it comes from another c
 - **A greeting.** Its Continue / Cancel buttons do not replace the list or card sent before them. Both stay usable, each under its own record check and expiry.
 - **An expired order card** whose order is still the selected one. Neo sends the order as it stands now, with working buttons, and does not run the old action.
 
-**A second tap** on the same button, with nothing in between and within 30 minutes, never acts again. If the reply to the first tap is still waiting to be delivered, Neo leaves it to arrive. If it has been delivered, Neo sends it again.
+**A second tap** on the same button, with no other turn from that chat in between and within 30 minutes, never acts again.
+
+1. If the first reply is still queued for delivery (`pending`, `processing` or `retry`), Neo leaves it to arrive.
+2. Otherwise Neo sends it again, but only while it is still the latest message to that chat and any order it was about still has the same status.
+3. If not, Neo shows that order as it is now, or says the option is out of date.
+
+Only message ids are kept for this. A reply is rebuilt from its outbox command, which erasure empties, or in local direct delivery from what the mock provider echoed. A direct delivery through another provider keeps no content to resend, so it falls to step 3.
 
 A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before. While support holds a chat, a tap runs nothing and the history records the label that was tapped.
 
-Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers and replies are left out of the planner's context and of a support case's resume point.
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers and last tap are left out of the planner's context and of a support case's resume point.
 
 To check: `test/commerce-bound-choices.test.ts` in `platform/neo-api`.
 
