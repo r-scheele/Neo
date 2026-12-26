@@ -332,6 +332,13 @@ test("Paystack parses signed refund and chargeback evidence without treating it 
   assert.equal(opened.kind, "adjustment");
   if (opened.kind !== "adjustment") assert.fail("Expected payment adjustment event");
   assert.equal(opened.status, "opened");
+
+  const resolved = (resolution: string) => {
+    const event = parse({ event: "charge.dispute.resolve", data: { id: 72, refund_amount: 400_00, currency: "NGN", resolution, transaction: { reference: "payment-ref-1" } } });
+    return event.kind === "adjustment" ? event.status : undefined;
+  };
+  assert.deepEqual(["merchant-accepted", "auto-accepted", "declined"].map(resolved), ["lost", "lost", "won"]);
+  assert.throws(() => resolved("something-new"), /Unsupported Paystack dispute resolution/);
 });
 
 test("Flutterwave provider initializes hosted checkout with integrity fields", async () => {

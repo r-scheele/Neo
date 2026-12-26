@@ -446,7 +446,8 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         const currencyValue = required(event.data?.currency ?? event.data?.transaction?.currency, "Paystack dispute currency").toUpperCase();
         if (!Number.isSafeInteger(amount) || amount <= 0 || !isCurrency(currencyValue)) throw new Error("Paystack dispute amount or currency is invalid.");
         const resolution = event.data?.resolution?.toLowerCase();
-        const status = eventType === "charge.dispute.create" ? "opened" : resolution === "merchant-accepted" || resolution === "lost" ? "lost" : resolution === "won" || resolution === "declined" ? "won" : undefined;
+        // Paystack accepts a dispute for the merchant when nobody answers it in time.
+        const status = eventType === "charge.dispute.create" ? "opened" : ["merchant-accepted", "auto-accepted", "lost"].includes(resolution ?? "") ? "lost" : resolution === "won" || resolution === "declined" ? "won" : undefined;
         if (!status) throw new Error("Unsupported Paystack dispute resolution.");
         return { kind: "adjustment", eventId: `${eventType}:${providerCaseReference}`, providerReference, providerCaseReference,
           adjustmentType: "chargeback", status, amount, currency: currencyValue, occurredAt: new Date().toISOString(), rawPayload: event };

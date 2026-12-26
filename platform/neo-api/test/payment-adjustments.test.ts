@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ import {
   queuePaymentRefund,
   processPaymentAdjustmentInboxEvent,
 } from "../src/commerce/payment-adjustments";
-import { getPayment, initiatePayment, processPaymentWebhook, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
+import { createPaystackPaymentProvider, getPayment, initiatePayment, processPaymentWebhook, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { receivePaymentCallback } from "../src/shared/provider-runtime";
 
@@ -168,6 +169,30 @@ test("durably receives a signed adjustment before any money state is processed",
     await processPaymentAdjustmentInboxEvent(db, received.event as never, "mock");
     assert.equal((await getPayment(db, confirmed.payment.id)).status, "refunded");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events WHERE event_type = 'payment_adjustment_callback' AND provider_event_id = $1", [event.eventId]))?.count, 1);
+  });
+});
+
+test("a Paystack dispute that nobody answered in time is recorded as a lost chargeback, once", async () => {
+  await withAdjustmentFixture(async (db, fixture) => {
+    const { order, payment } = await confirmFixturePayment(db, fixture.order);
+    await completeOrder(db, order.id);
+    await payoutLedgerForMerchant(db, fixture.merchantId);
+    await db.execute("UPDATE payments SET provider = 'paystack' WHERE id = $1", [payment.id]);
+    const provider = createPaystackPaymentProvider({ secretKey: "sk_test_disputes", baseUrl: "https://paystack.test" });
+    // The shape of Paystack's published webhook examples.
+    const receive = async (event: string, data: object) => {
+      const rawBody = JSON.stringify({ event, data: { id: 358949, refund_amount: payment.amount, currency: "NGN", category: "chargeback", transaction_reference: null, ...data,
+        transaction: { id: 896467592, reference: payment.providerReference, amount: payment.amount, currency: "NGN", metadata: "" } } });
+      const received = await receivePaymentCallback(db, { provider, rawBody, payload: { rawBody, signature: createHmac("sha512", "sk_test_disputes").update(rawBody).digest("hex") } });
+      return await processPaymentAdjustmentInboxEvent(db, received.event as never, "mock");
+    };
+    await receive("charge.dispute.create", { status: "awaiting-merchant-feedback", resolution: null });
+    assert.equal((await getOrder(db, order.id)).status, "disputed");
+    for (const outcome of ["applied", "duplicate"]) assert.equal((await receive("charge.dispute.resolve", { status: "resolved", resolution: "auto-accepted" })).outcome, outcome);
+    assert.equal((await getPayment(db, payment.id)).status, "refunded");
+    assert.equal((await getOrder(db, order.id)).status, "refunded");
+    assert.deepEqual(await recipientSettlementBalance(db, { paymentId: payment.id, recipientType: "merchant", recipientId: fixture.merchantId, currency: "NGN" }), { held: 0, available: 0, total: 0 });
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM financial_journal_transactions WHERE transaction_type = 'payment_chargeback' AND source_id = $1", [payment.id]))?.count, 1);
   });
 });
 
