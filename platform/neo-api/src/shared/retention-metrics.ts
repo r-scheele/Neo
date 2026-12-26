@@ -1,4 +1,5 @@
 import type { AppDatabase } from "./db";
+import { extraPaymentSql } from "./finance/extra-payments";
 import { recordRetentionEvent } from "./retention";
 
 export type RetentionMetric = { numerator: number; denominator: number; rate: number };
@@ -102,7 +103,7 @@ export async function recordExactFollowUpConversion(
      WHERE receipt.id = $1 AND receipt.action_type = 'seller_customer_follow_up' AND receipt.status = 'completed'
        AND order_record.status NOT IN ('cancelled', 'refunded')
        AND EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'confirmed')
-       AND NOT EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'refunded')`,
+       AND NOT EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'refunded' AND NOT ${extraPaymentSql("payment")})`,
     [input.actionReceiptId, input.orderId],
   );
   if (!binding || binding.subject_id !== binding.order_buyer_id || binding.merchant_id !== binding.order_merchant_id) {
@@ -152,6 +153,6 @@ const QUALIFIED_PURCHASES_SQL = `
   SELECT order_record.buyer_id, order_record.merchant_id, order_record.id AS order_id,
          COALESCE(payment.confirmed_at, payment.updated_at) AS purchased_at
   FROM orders order_record
-  INNER JOIN payments payment ON payment.order_id = order_record.id AND payment.status = 'confirmed'
+  INNER JOIN payments payment ON payment.order_id = order_record.id AND payment.status = 'confirmed' AND NOT ${extraPaymentSql("payment")}
   WHERE order_record.status NOT IN ('cancelled', 'refunded')
-    AND NOT EXISTS (SELECT 1 FROM payments refunded WHERE refunded.order_id = order_record.id AND refunded.status = 'refunded')`;
+    AND NOT EXISTS (SELECT 1 FROM payments refunded WHERE refunded.order_id = order_record.id AND refunded.status = 'refunded' AND NOT ${extraPaymentSql("refunded")})`;

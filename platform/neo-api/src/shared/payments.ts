@@ -16,12 +16,13 @@ import {
   isPaymentStatus,
 } from "./domain";
 import type { RuntimeEnv } from "./env";
+import { holdExtraPayment, isExtraPayment, orderPaidByAnotherPayment, orderPaymentPriority, reportSecondCharge } from "./finance/extra-payments";
 import { postPaymentCaptureAllocation } from "./finance/ledger";
 import {
   assertOperationalEffectClear,
   executeOperationalEffect,
 } from "./operations/convergence-scanner";
-import { type OrderRecord, getOrder, orderDisplayName } from "../commerce/orders";
+import { type OrderRecord, getOrder, lockOrder, orderDisplayName } from "../commerce/orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
 
 type PaymentRow = {
@@ -896,11 +897,8 @@ export async function initiatePayment(
     throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
   }
 
-  const existing = await paymentForOrder(db, order.id);
-
-  if (existing && existing.status !== "expired" && existing.status !== "failed") {
-    return existing;
-  }
+  const existing = await openPaymentForOrder(db, order.id);
+  if (existing) return existing;
 
   await assertOperationalEffectClear(db, {
     effectType: "payment_initialization",
@@ -936,23 +934,28 @@ export async function initiatePaymentAsync(
     throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
   }
 
-  const existing = await paymentForOrder(db, order.id);
-
-  if (existing && existing.status !== "expired" && existing.status !== "failed") {
-    return existing;
-  }
+  const existing = await openPaymentForOrder(db, order.id);
+  if (existing) return existing;
 
   const attempt = await paymentAttemptNumber(db, order.id);
   const idempotencyKey = paymentAttemptKey(order, attempt);
-  const providerPayment = await executeOperationalEffect(db, {
-    effectType: "payment_initialization",
-    scopes: [{ scopeType: "order", scopeId: order.id }],
-  }, async () => await input.provider.initiatePayment({
-      ...await paymentProviderRequest(db, order, method, input.callbackUrl),
-      idempotencyKey,
-      attempt,
-      traceId: `payment:${idempotencyKey}`,
-    }));
+  let providerPayment: PaymentProviderInitiation;
+  try {
+    providerPayment = await executeOperationalEffect(db, {
+      effectType: "payment_initialization",
+      scopes: [{ scopeType: "order", scopeId: order.id }],
+    }, async () => await input.provider.initiatePayment({
+        ...await paymentProviderRequest(db, order, method, input.callbackUrl),
+        idempotencyKey,
+        attempt,
+        traceId: `payment:${idempotencyKey}`,
+      }));
+  } catch (error) {
+    // Another request for this order may have used the same provider key first. The buyer gets that checkout.
+    const opened = await openPaymentForOrder(db, order.id);
+    if (opened) return opened;
+    throw error;
+  }
   return await persistInitiatedPayment(db, { actor: input.actor, order, provider: input.provider, providerPayment });
 }
 
@@ -969,14 +972,16 @@ export async function queuePaymentInitialization(
   },
 ): Promise<PaymentRecord> {
   const method = input.method ?? "bank_transfer";
-  const order = await getOrder(db, input.orderId);
   assertPaymentMethod(method);
   assertPaymentProviderName(input.provider.name);
-  if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
-  const existing = await paymentForOrder(db, order.id);
-  if (existing && existing.status !== "expired" && existing.status !== "failed") return existing;
 
   return await db.transaction(async (transaction) => {
+    // Locked before looking for an open payment, so two requests at the same moment get the same one.
+    const order = await lockOrder(transaction, input.orderId);
+    if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
+    const existing = await openPaymentForOrder(transaction, order.id);
+    if (existing) return existing;
+
     const paymentId = randomUUID();
     const idempotencyKey = `payment_initialize:${order.id}:${paymentId}`;
     const { command } = await enqueueOutboxCommand<PaymentInitializeCommandPayload>(transaction, {
@@ -1062,14 +1067,16 @@ async function persistQueuedPaymentInitialization(
   assertPaymentMethod(providerPayment.method);
   const order = await getOrder(db, command.payload.orderId);
   return await db.transaction(async (transaction) => {
-    const before = await getPayment(transaction, command.payload.paymentId);
+    const before = await lockPaymentWithOrder(transaction, { id: command.payload.paymentId }) ?? await getPayment(transaction, command.payload.paymentId);
+    // Staff may have closed this payment, and the buyer may have a new one, while the provider's answer was missing.
+    const stillOpen = before.status === "initiated" || before.status === "pending";
     if (before.providerReference !== `outbox:${command.id}` && before.providerReference !== providerPayment.providerReference) {
       throw new Error("Queued payment was changed before provider result persistence.");
     }
     await transaction.execute(
       `UPDATE payments SET provider_reference = $1, method = $2, status = $3, virtual_account_number = $4, bank_name = $5,
        account_name = $6, checkout_url = $7, updated_at = $8 WHERE id = $9 AND provider_reference IN ($10, $11)`,
-      [providerPayment.providerReference, providerPayment.method, providerPayment.status, providerPayment.virtualAccountNumber ?? null,
+      [providerPayment.providerReference, providerPayment.method, stillOpen ? providerPayment.status : before.status, providerPayment.virtualAccountNumber ?? null,
         providerPayment.bankName ?? null, providerPayment.accountName ?? null, providerPayment.checkoutUrl ?? null,
         new Date().toISOString(), before.id, `outbox:${command.id}`, providerPayment.providerReference],
     );
@@ -1078,7 +1085,7 @@ async function persistQueuedPaymentInitialization(
     if (before.providerReference !== after.providerReference) {
       await insertAuditLogAsync(transaction, { actor: command.payload.actor, action: "payment.initiated", entityType: "payment", entityId: before.id, before, after });
     }
-    if (command.payload.notification) {
+    if (command.payload.notification && stillOpen) {
       const displayName = orderDisplayName(order);
       const paymentBody = providerPayment.checkoutUrl
         ? `Your secure payment link for ${displayName} is ready: ${providerPayment.checkoutUrl}`
@@ -1123,6 +1130,10 @@ async function persistInitiatedPayment(
   assertPaymentMethod(providerPayment.method);
 
   const { payment, cancelled } = await db.transaction(async (transaction) => {
+    // Another request may have opened a checkout while this one was at the provider. The buyer gets that one, and this link is never shown.
+    const current = await lockOrder(transaction, order.id);
+    const opened = ["awaiting_payment", "payment_pending"].includes(current.status) ? await openPaymentForOrder(transaction, order.id) : undefined;
+    if (opened) return { payment: opened, cancelled: false };
     await transaction.execute(
       `INSERT INTO payments (
         id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference,
@@ -1164,6 +1175,12 @@ async function persistInitiatedPayment(
   });
   if (cancelled) throw new Error("Cannot initiate payment for order in cancelled status.");
   return payment;
+}
+
+/** The checkout this order already has. A failed or expired one can be replaced. */
+async function openPaymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
+  const payment = await paymentForOrder(db, orderId);
+  return payment && payment.status !== "expired" && payment.status !== "failed" ? payment : undefined;
 }
 
 async function paymentAttemptNumber(db: AppDatabase, orderId: string): Promise<number> {
@@ -1239,11 +1256,19 @@ export async function processPaymentWebhookEvent(
       [randomUUID(), beforePayment.id, providerName, event.eventId, JSON.stringify(event.rawPayload), new Date().toISOString()],
     );
 
+    if (event.status === "confirmed" && beforePayment.status === "confirmed" && beforePayment.providerTransactionId
+      && event.providerTransactionId && event.providerTransactionId !== beforePayment.providerTransactionId) {
+      await reportSecondCharge(transaction, { order: beforeOrder, payment: beforePayment, transactionId: event.providerTransactionId });
+      return { payment: beforePayment, order: beforeOrder, duplicate: false };
+    }
+
     let afterPayment = beforePayment;
     let afterOrder = beforeOrder;
 
     if (beforePayment.status !== event.status) {
-      if (!canTransitionPaymentStatus(beforePayment.status, event.status)) {
+      // A buyer can still pay an old link after it failed or expired here. The provider's signed confirmation wins.
+      const paidOldLink = event.status === "confirmed" && ["failed", "expired"].includes(beforePayment.status);
+      if (!paidOldLink && !canTransitionPaymentStatus(beforePayment.status, event.status)) {
         throw new Error(`Cannot move payment from ${beforePayment.status} to ${event.status}.`);
       }
 
@@ -1266,6 +1291,14 @@ export async function processPaymentWebhookEvent(
         before: beforePayment,
         after: afterPayment,
       });
+    }
+
+    const isExtra = event.status === "confirmed" && (beforePayment.status === "confirmed"
+      ? await isExtraPayment(transaction, beforePayment.id)
+      : await orderPaidByAnotherPayment(transaction, beforePayment));
+    if (isExtra) {
+      await holdExtraPayment(transaction, { order: beforeOrder, payment: afterPayment, sourceEventId: `${providerName}:${event.eventId}` });
+      return { payment: afterPayment, order: beforeOrder, duplicate: false };
     }
 
     if (event.status === "confirmed" && beforeOrder.status !== "paid") {
@@ -1346,7 +1379,8 @@ export async function paymentReceiptsForPayment(db: AppDatabase, paymentId: stri
 }
 
 export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
-  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
+  // The payment that paid the order, or the newest one while the order is unpaid.
+  const row = await db.queryOne<PaymentRow>(`SELECT * FROM payments WHERE order_id = $1 ORDER BY ${orderPaymentPriority("payments")} LIMIT 1`, [orderId]);
   return row ? mapPayment(row) : undefined;
 }
 

@@ -54,7 +54,7 @@ export async function merchantRiskContext(db: AppDatabase, merchantId: string): 
   const orderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1", [merchant.id]);
   const paidRefundReviewCount = await count(
     db,
-    `SELECT COUNT(*) AS count
+    `SELECT COUNT(DISTINCT o.id) AS count
        FROM orders o
        JOIN payments p ON p.order_id = o.id
        WHERE o.merchant_id = $1

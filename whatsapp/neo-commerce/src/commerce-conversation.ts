@@ -3379,6 +3379,8 @@ async function ensureWhatsAppPaymentConfirmations(
     logisticsProvider?: LogisticsProvider;
   },
 ): Promise<{ outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
+  // An extra payment did not pay this order, so it must not be announced as the order's payment.
+  if (input.order.paymentId !== input.payment.id) return {};
   const user = await getUser(db, input.order.buyerId);
   const merchant = await getMerchant(db, input.order.merchantId);
   const merchantOwner = await getUser(db, merchant.ownerUserId);

@@ -184,6 +184,10 @@ The buyer receives `Payment confirmed` only after the provider evidence passes. 
 
 Payment initialization uses a stable key tied to the order and attempt. Duplicate callbacks converge on one event and one legal state.
 
+An order has one open checkout. Two requests at the same moment get the same one, and only a failed or expired one can be replaced.
+
+A buyer can still pay an old link at the provider. If the order is unpaid, that money pays it. If another payment already paid the order, the new one is an extra payment: it is recorded as confirmed and booked as owed to the buyer, never to the seller, and the order does not change. Operations sees a critical alert under Refunds and chargebacks and decides on the refund. Nothing is refunded automatically. A refund or chargeback of an extra payment does not touch the order or the seller's payout.
+
 ## Delivery
 
 `src/shipments.ts` owns current quotes, booking commands, shipment state, and tracking events.
