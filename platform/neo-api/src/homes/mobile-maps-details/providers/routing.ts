@@ -91,7 +91,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
       const profile = profileByMode[input.travelMode] ?? input.travelMode;
       const coordinates = `${input.originLongitude},${input.originLatitude};${input.destinationLongitude},${input.destinationLatitude}`;
       const url = `${baseUrl.replace(/\/$/, "")}/route/v1/${profile}/${coordinates}?overview=false&alternatives=false&steps=false`;
-      const outcome = await homesProviderFetchJson(url, undefined, options);
+      const outcome = await homesProviderFetchJson(url, undefined, { ...options, ...(input.priority ? { priority: input.priority } : {}) });
       const observedAt = input.now ?? new Date().toISOString();
       if (!outcome.ok) {
         return {

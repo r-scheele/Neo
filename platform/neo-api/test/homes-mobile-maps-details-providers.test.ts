@@ -10,6 +10,7 @@ import { homesRouteEstimate } from "../src/homes/mobile-maps-details/distance";
 import { homesGreatCircleDistanceKm, homesCoordinateInTile, homesLooksLikeExactStreetAddress, homesTileCoordinateAt } from "../src/homes/mobile-maps-details/geo";
 import { createGoogleRoutingAdapter, createOsrmRoutingAdapter, createOpenRouteServiceRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
 import { createGooglePlacesAmenitiesAdapter, createOverpassAmenitiesAdapter } from "../src/homes/mobile-maps-details/providers/amenities";
+import { homesProviderFetchJson } from "../src/homes/mobile-maps-details/providers/http";
 import { homesMapsProvidersFromEnv } from "../src/homes/mobile-maps-details/providers/registry";
 
 type StubRequest = { url: string; method: string; body: string };
@@ -77,7 +78,7 @@ test("many homes in one request is off by default and never used on a shared pub
   assert.deepEqual(batched(own), []);
   assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true" }), []);
   assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", ...own }), ["driving"], "walking still uses the public server");
-  for (const host of ["routing.openstreetmap.de", "ROUTING.openstreetmap.de:443", "router.project-osrm.org", "map.project-osrm.org"]) {
+  for (const host of ["routing.openstreetmap.de", "ROUTING.openstreetmap.de:443", "router.project-osrm.org", "map.project-osrm.org", "routing.openstreetmap.de.", "router.project-osrm.org.:443"]) {
     assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_OSRM_DRIVING_URL: `https://${host}/routed-car`, HOMES_MAPS_OSRM_WALKING_URL: `https://${host}/routed-foot` }), [], host);
   }
   assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_GOOGLE_API_KEY: "server-side-test-key" }), []);
@@ -91,6 +92,33 @@ test("the shared public OSRM server is still asked at most once in 1.1 seconds",
   await Promise.all([ask(), ask(), ask()]);
   // A timer may fire a few milliseconds early by the wall clock.
   assert.ok(askedAt[1]! - askedAt[0]! >= 1_080 && askedAt[2]! - askedAt[1]! >= 1_080, askedAt.join(", "));
+});
+
+test("in the line for the shared public server a page goes before a refresh, and a refresh before background measuring", async () => {
+  const asked: string[] = [];
+  const askedAt: number[] = [];
+  const options = (name: string) => ({ userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => { asked.push(name); askedAt.push(Date.now()); return new Response(JSON.stringify({ code: "Ok", routes: [{ distance: 1000, duration: 120 }] })); } });
+  const osrm = "routing.openstreetmap.de";
+  const ask = async (name: string, host: string, priority?: "refresh" | "background") => ({ ok: (await createOsrmRoutingAdapter({ baseUrlByMode: { driving: `https://${host}/routed-car` }, ...options(name) })
+    .computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving", ...(priority ? { priority } : {}) })).status === "ok" });
+  // Ten searches measuring in the background used to fill the line for eleven seconds, so a page failed at once.
+  const background = Array.from({ length: 10 }, (_, index) => ask(`background-${index}`, osrm, "background"));
+  const refresh = ask("refresh", `${osrm}.`, "refresh");
+  const pages = [homesProviderFetchJson("https://nominatim.openstreetmap.org/search", undefined, options("page-1")), ask("page-2", `${osrm}.`)];
+  assert.deepEqual((await Promise.all([...pages, refresh])).map((outcome) => outcome.ok), [true, true, true]);
+  assert.deepEqual(asked.filter((name) => !name.startsWith("background-0")).slice(0, 3), ["page-1", "page-2", "refresh"]);
+  assert.ok((await Promise.all(background)).every((outcome) => outcome.ok), "background requests wait, they do not fail");
+  assert.deepEqual(asked.filter((name) => name.startsWith("background")), background.map((_, index) => `background-${index}`));
+  for (let index = 1; index < askedAt.length; index += 1) assert.ok(askedAt[index]! - askedAt[index - 1]! >= 1_080, "a trailing dot in the host name does not get past the spacing");
+});
+
+test("a page still gets an answer at once when the line of pages is too long", async () => {
+  const ask = () => homesProviderFetchJson("https://nominatim.openstreetmap.org/x", undefined, { userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response("{}") });
+  const pages = Array.from({ length: 10 }, ask);
+  const started = Date.now();
+  const last = await pages[9]!;
+  assert.ok(!last.ok && /busy/.test(last.message) && Date.now() - started < 500);
+  await Promise.all(pages);
 });
 
 test("MD-43 the OSRM adapter reports a missing route as unavailable and never invents a distance", async () => {

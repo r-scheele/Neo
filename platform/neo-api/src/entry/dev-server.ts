@@ -239,11 +239,11 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== session.tenantId || route.environment !== env.APP_ENV) {
         return { status: "unavailable", message: "Matching needs the configured Homes channel. Your search is saved." };
       }
-      return await refreshHomesSearchMatches({ db: searchDb, search, routing: homesMapsProviders().routing, answerBy, evaluate: async () => {
-        const eventId = randomUUID();
-        await evaluateHomesSearchMatches(searchDb, { tenantId: session.tenantId, subscriptionId: search.id, routeId: route.routeId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
-          channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId: eventId, traceId: eventId });
-      } });
+      const eventId = randomUUID();
+      const matching = { tenantId: session.tenantId, subscriptionId: search.id, routeId: route.routeId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
+        channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId: eventId, traceId: eventId };
+      return await refreshHomesSearchMatches({ db: searchDb, search, routing: homesMapsProviders().routing, answerBy,
+        matchAll: () => evaluateHomesSearchMatches(searchDb, matching), matchHome: (listingId) => evaluateHomesListingMatches(searchDb, { ...matching, listingId }) });
     },
   });
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId

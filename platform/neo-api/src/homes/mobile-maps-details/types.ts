@@ -278,6 +278,9 @@ export type HomesRawAmenitiesProviderResult = {
   reason?: string;
 };
 
+/** A page goes before a search refresh somebody waits for, and that goes before measuring after the answer. */
+export type HomesRequestPriority = "page" | "refresh" | "background";
+
 export interface HomesRoutingProviderAdapter {
   readonly provider: string;
   readonly attribution: string;
@@ -289,6 +292,8 @@ export interface HomesRoutingProviderAdapter {
     destinationLongitude: number;
     travelMode: HomesTravelMode;
     now?: string;
+    /** Place in the line for a shared public server. */
+    priority?: HomesRequestPriority;
   }): Promise<HomesRawRouteProviderResult>;
   /** Modes that `computeRoutes` may be used for. Empty or absent: ask about one home at a time. */
   readonly batchTravelModes?: readonly HomesTravelMode[];

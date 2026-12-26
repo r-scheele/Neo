@@ -11,6 +11,8 @@ import { inspect } from "node:util";
 
 import { createAppServer } from "../src/entry/dev-server";
 import { createHomesMobileSession } from "../src/homes/homes-mobile-auth";
+import { refreshHomesSearchMatches } from "../src/homes/homes-search-refresh";
+import { createOsrmRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 
@@ -87,7 +89,7 @@ after(async () => {
   await db?.close();
 });
 
-beforeEach(() => { reply = answer; asked = []; printed = ""; ownServerTable(false); });
+beforeEach(() => { reply = answer; asked = []; printed = ""; delete process.env.HOMES_MAPS_ROUTE_FRESHNESS_SECONDS; ownServerTable(false); });
 
 /** The provider set and the route answers are kept per process. A test starts without either. */
 function ownServerTable(enabled: boolean): void {
@@ -96,6 +98,19 @@ function ownServerTable(enabled: boolean): void {
   delete kept[Symbol.for("neo.homes.maps.providers")];
   delete kept[Symbol.for("neo.homes.maps.provider-cache")];
 }
+
+/** How long the route service's answers may be used. The default is 15 minutes. */
+function freshFor(seconds: number): void {
+  ownServerTable(false);
+  process.env.HOMES_MAPS_ROUTE_FRESHNESS_SECONDS = String(seconds);
+}
+
+/** Makes the database slow or broken where a row is added to a table. */
+async function trigger(tableName: string, body: string): Promise<void> {
+  await db.execute(`CREATE FUNCTION travel_test_${tableName}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} RETURN NEW; END $$`);
+  await db.execute(`CREATE TRIGGER travel_test BEFORE INSERT ON ${tableName} FOR EACH ROW EXECUTE FUNCTION travel_test_${tableName}()`);
+}
+const noTrigger = async (tableName: string) => await db.execute(`DROP FUNCTION travel_test_${tableName}() CASCADE`);
 
 /** Homes that fit, a little further away each time. All are inside the time limit. */
 const fitting = (count: number, prefix = "fit"): Home[] => Array.from({ length: count }, (_, index) => ({ id: `${prefix}-${String(index).padStart(3, "0")}`, latitude: WORK.latitude + 0.001 + index * 0.0004, longitude: WORK.longitude - 0.002 }));
@@ -142,6 +157,7 @@ async function refresh(person: Seeker): Promise<{ status: string; message?: stri
 
 const matched = async (searchId: string) => (await db.query<{ listing_id: string }>("SELECT listing_id FROM homes_matches WHERE subscription_id = $1 ORDER BY listing_id", [searchId])).map((row) => row.listing_id);
 const evidence = async (searchId: string) => await db.query<Record<string, unknown>>("SELECT listing_id, evidence_type, provider, travel_mode, duration_minutes, provider_reference_hash FROM homes_travel_evidence WHERE subscription_id = $1 ORDER BY listing_id, observed_at", [searchId]);
+const measured = async (searchId: string) => [...new Set((await evidence(searchId)).map((row) => String(row.listing_id)))];
 /** What the one-home-at-a-time code has always written for a home. */
 const expectedEvidence = (homes: Home[]) => homes.map((home) => ({ listing_id: home.id, evidence_type: "provider_route_time", provider: "osrm", travel_mode: "driving", duration_minutes: minutes(home),
   provider_reference_hash: createHash("sha256").update(`osrm:driving:${Math.round(metres(WORK, home))}:${minutes(home)}`).digest("hex") }));
@@ -175,7 +191,8 @@ for (const size of [10, 25, 160]) {
     await market([...misfits, ...fit, slow]);
     const first = await refresh(person);
     assert.ok(first.status === "ready" || MESSAGE.checking.test(first.message ?? ""), first.message ?? first.status);
-    await until(async () => (await matched(person.searchId)).length >= fit.length, "every home that fits is matched");
+    await until(async () => (await measured(person.searchId)).length > fit.length, "every home that passes the other rules is measured");
+    await oneAlertEach(person, fit);
     assert.deepEqual(await matched(person.searchId), ids(fit));
     assert.deepEqual(askedPins(), pinsOf([...fit, slow]), "one question for each home that passes the other rules, none for the rest");
     assert.deepEqual(await evidence(person.searchId), expectedEvidence([...fit, slow]));
@@ -300,7 +317,7 @@ test("a home that is changed or withdrawn meanwhile is never matched on old fact
 
 test("a search that is paused meanwhile ends the measuring", { timeout: 60_000 }, async () => {
   const person = await seeker();
-  await market(fitting(12));
+  const homes = await market(fitting(12));
   reply = async (res, ask) => {
     if (ask.index === 3) await db.execute("UPDATE homes_search_subscriptions SET status = 'paused', version = version + 1, updated_at = $1 WHERE id = $2", [new Date().toISOString(), person.searchId]);
     await answer(res, ask);
@@ -308,7 +325,118 @@ test("a search that is paused meanwhile ends the measuring", { timeout: 60_000 }
   await refresh(person);
   await quiet();
   assert.equal(asked.length, 3);
-  assert.deepEqual(await matched(person.searchId), []);
+  assert.deepEqual(await matched(person.searchId), ids(homes.slice(0, 2)), "only the two that were measured and matched before the pause");
+});
+
+test("a search whose start point is moved meanwhile gets no match on times from the old point", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  await market(fitting(8));
+  reply = async (res, ask) => {
+    if (ask.index === 3) await db.execute("UPDATE homes_search_subscriptions SET reference_latitude = $1, version = version + 1, updated_at = $2 WHERE id = $3", [WORK.latitude + 0.3, new Date().toISOString(), person.searchId]);
+    await answer(res, ask);
+  };
+  await refresh(person);
+  await quiet();
+  assert.equal(asked.length, 3, "the old start point is not asked about any more");
+  const current = await db.query("SELECT m.id FROM homes_matches m JOIN homes_search_subscriptions s ON s.id = m.subscription_id AND s.version = m.subscription_version WHERE s.id = $1", [person.searchId]);
+  assert.equal(current.length, 0, "a search that is still active is not matched on old times");
+});
+
+test("travel times that expire during a long run: every measured home is matched, the run ends in time and later refreshes reach the rest", { timeout: 60_000 }, async () => {
+  freshFor(3);
+  const person = await seeker();
+  const homes = await market(fitting(20));
+  reply = async (res, ask) => { await pause(300); await answer(res, ask); };
+  await refresh(person);
+  await quiet();
+  assert.deepEqual(await matched(person.searchId), await measured(person.searchId), "nothing that was measured is lost");
+  assert.ok(asked.length < homes.length, "the run ends before its first travel times expire");
+  for (let round = 2; round <= 7 && (await matched(person.searchId)).length < homes.length; round += 1) { freshFor(3); await refresh(person); await quiet(); }
+  assert.deepEqual(await matched(person.searchId), ids(homes), "a few refreshes reach every home");
+});
+
+test("a database error half-way: what was measured is matched, the log says no more than a code, and the next refresh goes on", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(16));
+  reply = async (res, ask) => { await pause(250); await answer(res, ask); };
+  const secret = `pin ${WORK.latitude},${WORK.longitude} of ${person.participantId}`;
+  await trigger("homes_travel_evidence", `IF NEW.listing_id = '${homes[10]!.id}' THEN RAISE EXCEPTION '${secret}'; END IF;`);
+  try {
+    const first = await refresh(person);
+    assert.match(first.message ?? "", MESSAGE.checking);
+    await until(() => printed.includes("travel_refresh_stopped"), "the run has stopped");
+  } finally { await noTrigger("homes_travel_evidence"); }
+  assert.deepEqual(await matched(person.searchId), ids(homes.slice(0, 10)));
+  await oneAlertEach(person, homes.slice(0, 10));
+  assert.equal(printed, "'homes.search.travel_refresh_stopped'\n", "neither the error text nor a map point is in the log");
+  await refresh(person);
+  await until(async () => (await matched(person.searchId)).length === homes.length, "the next refresh measures the rest");
+});
+
+test("a home that was measured but not matched when the process stopped is matched by the next refresh, without a new question", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(5));
+  await refresh(person);
+  await oneAlertEach(person, homes);
+  await db.execute("DELETE FROM homes_match_alerts WHERE match_id IN (SELECT id FROM homes_matches WHERE listing_id = ANY($1))", [[homes[1]!.id, homes[3]!.id]]);
+  await db.execute("DELETE FROM homes_matches WHERE listing_id = $1", [homes[1]!.id]);
+  await db.execute("DELETE FROM outbox_commands WHERE aggregate_id = $1", [person.searchId]);
+  asked = [];
+  assert.equal((await refresh(person)).status, "ready");
+  await oneAlertEach(person, homes);
+  assert.equal(asked.length, 0);
+});
+
+test("slow matching does not hold back the answer", { timeout: 60_000 }, async () => {
+  ownServerTable(true);
+  const person = await seeker();
+  const homes = await market(fitting(50));
+  await trigger("homes_matches", "PERFORM pg_sleep(0.1);");
+  try {
+    const started = Date.now();
+    const first = await refresh(person);
+    assert.ok(Date.now() - started < 3_500, `answered after ${Date.now() - started} ms`);
+    assert.match(first.message ?? "", MESSAGE.checking);
+    await until(async () => (await matched(person.searchId)).length === homes.length, "the rest is matched after the answer");
+  } finally { await noTrigger("homes_matches"); }
+});
+
+test("a search with nothing left to measure does not say it is still checking when another search used up the time", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(5));
+  await refresh(person);
+  await oneAlertEach(person, homes);
+  // Refreshed first, because it is newer. Its matching alone takes longer than a person waits for travel times.
+  const other = await addSearch(person.participantId, "b", null);
+  await db.execute("UPDATE homes_search_subscriptions SET updated_at = $1 WHERE id = $2", [new Date(Date.parse(LONG_AGO) + 60_000).toISOString(), other]);
+  await trigger("homes_matches", "PERFORM pg_sleep(0.4);");
+  try {
+    assert.equal((await refresh(person)).status, "ready");
+    assert.deepEqual(await matched(other), ids(homes));
+    await db.execute("DELETE FROM homes_matches WHERE subscription_id = $1", [other]);
+    await db.execute("UPDATE homes_listings SET updated_at = $1, version = 2 WHERE id = $2", [new Date().toISOString(), homes[0]!.id]);
+    ownServerTable(false);
+    reply = async (res, ask) => { await pause(1_000); await answer(res, ask); };
+    assert.match((await refresh(person)).message ?? "", MESSAGE.checking, "one home has to be measured again");
+  } finally { await noTrigger("homes_matches"); }
+});
+
+test("measuring steps back in the line for the shared server as soon as nobody waits for it", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(6));
+  const asOsrm = createOsrmRoutingAdapter({ baseUrlByMode: { driving: process.env.HOMES_MAPS_OSRM_DRIVING_URL! }, userAgent: "test" });
+  const priorities: (string | undefined)[] = [];
+  const done: string[] = [];
+  const result = await refreshHomesSearchMatches({
+    db, search: { id: person.searchId, tenantId: TENANT, participantId: person.participantId, version: 1, desiredTravelMinutes: LIMIT_MINUTES }, answerBy: Date.now() + 500,
+    routing: { ...asOsrm, computeRoute: async (input) => { priorities.push(input.priority); await pause(200); return await asOsrm.computeRoute(input); } },
+    matchAll: async () => assert.fail("a search with a travel limit is matched home by home"), matchHome: async (id) => { done.push(id); },
+  });
+  assert.match(result.message ?? "", MESSAGE.checking);
+  await until(() => done.length === homes.length, "all homes are measured");
+  assert.equal(priorities[0], "refresh");
+  assert.equal(priorities.at(-1), "background");
+  assert.deepEqual(priorities, [...priorities].sort().reverse(), "once in the background it stays there");
 });
 
 test("two refreshes at the same time share one run: no double question, match or alert", { timeout: 60_000 }, async () => {

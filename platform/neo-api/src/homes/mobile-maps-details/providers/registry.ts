@@ -1,5 +1,6 @@
 import type { HomesMapTileSource } from "../types";
 import { createGooglePlacesAmenitiesAdapter, createOverpassAmenitiesAdapter } from "./amenities";
+import { homesProviderHost } from "./http";
 import { createGoogleRoutingAdapter, createOpenRouteServiceRoutingAdapter, createOsrmRoutingAdapter } from "./routing";
 
 export type HomesMapsProviderEnv = Record<string, string | undefined>;
@@ -46,7 +47,7 @@ export function homesMapsProvidersFromEnv(env: HomesMapsProviderEnv = process.en
     const baseUrlByMode: Partial<Record<import("../types").HomesTravelMode, string>> = { driving: drivingUrl, walking: walkingUrl };
     // `table` is for a server Neo runs itself. The shared public servers do not say it is allowed, so the switch never applies to them.
     const tableModes = env.HOMES_MAPS_OSRM_TABLE_ENABLED?.trim() === "true"
-      ? (["driving", "walking"] as const).filter((mode) => URL.canParse(baseUrlByMode[mode]!) && !SHARED_OSRM_HOSTS.includes(new URL(baseUrlByMode[mode]!).hostname)) : [];
+      ? (["driving", "walking"] as const).filter((mode) => URL.canParse(baseUrlByMode[mode]!) && !SHARED_OSRM_HOSTS.includes(homesProviderHost(baseUrlByMode[mode]!))) : [];
     routing = createOsrmRoutingAdapter({ baseUrlByMode, userAgent, freshnessSeconds: routeFreshnessSeconds, tableModes });
   }
 

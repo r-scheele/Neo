@@ -44,9 +44,12 @@ Neo does not broadcast every listing to every user. A travel estimate must ident
 
 When a person refreshes or resumes a search with a travel-time limit in the app, Neo:
 
-1. asks the route service only about homes that already pass every other rule of the search, and about all of them. A home with a fresh travel time is not asked about again;
-2. waits at most 1.5 seconds for travel times, for all of the person's searches together, then matches the homes it knows and answers. If homes are still open, the answer says that Neo is still checking. The app shows that text only after a refresh of a matches screen that is still empty;
-3. goes on measuring after the answer, then matches and alerts by the same rules. This work lives in the web process. After a restart it is not resumed by itself: the next refresh asks only about the homes that are left.
+1. asks the route service only about homes that already pass every other rule of the search, and about all of them. A home with a fresh travel time is not asked about again. Homes that were never measured come first, then the ones measured longest ago;
+2. matches and alerts each home as soon as its travel time is known, by the same rules as every other match;
+3. waits at most 1.5 seconds for this work, for all of the person's searches together, then answers with the matches it has. The answer says that Neo is still checking only when a home still has no travel time or no match decision. The app shows that text only after a refresh of a matches screen that is still empty;
+4. goes on after the answer. A run asks nothing more after two thirds of the time for which a travel time stays fresh: 10 of the default 15 minutes, or about 540 homes at the pace of the shared public server when no other request uses it. The next refresh goes on with the homes that are left. This work lives in the web process. After a restart or an error it is not resumed by itself; homes that were measured but not yet matched are matched at the next refresh.
+
+At the shared public servers, requests stand in one line, 1.1 seconds apart. A page that somebody waits for (place search, travel times of a home) goes first, then a refresh that has no answer yet, then measuring after the answer. A page is refused at once when it would wait more than 8 seconds behind other pages; measuring just waits. Each web process has its own line.
 
 A home without a travel time stays unknown and is never matched. If the service says it is busy, or fails twice in a row, Neo stops asking until the next refresh. A home that is changed or withdrawn meanwhile is read again before it is asked about and before it is matched.
 

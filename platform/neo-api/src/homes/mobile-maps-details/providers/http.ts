@@ -6,6 +6,8 @@
  * traffic blocked.
  */
 
+import type { HomesRequestPriority } from "../types";
+
 export type HomesProviderFetchOutcome =
   | { ok: true; status: number; body: unknown }
   | { ok: false; kind: "network" | "http" | "parse"; message: string; status?: number };
@@ -14,10 +16,44 @@ export type HomesProviderHttpOptions = {
   userAgent: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Place in the line for a shared public server. Without it: somebody is waiting for a page. */
+  priority?: HomesRequestPriority;
 };
 
 const DEFAULT_TIMEOUT_MS = 8_000;
-let publicRoutingNextRequestAt = 0;
+const PUBLIC_SPACING_MS = 1_100;
+const PRIORITIES: readonly HomesRequestPriority[] = ["page", "refresh", "background"];
+const publicLine: { place: number; go: () => void }[] = [];
+let publicNextRequestAt = 0;
+let publicTimer: NodeJS.Timeout | undefined;
+
+/** The host of a provider address. A trailing dot means the same host, so it is left out. */
+export function homesProviderHost(url: string): string {
+  return new URL(url).hostname.replace(/\.+$/, "");
+}
+
+function callNextInLine(): void {
+  if (publicTimer || !publicLine.length) return;
+  publicTimer = setTimeout(() => {
+    publicTimer = undefined;
+    publicNextRequestAt = Date.now() + PUBLIC_SPACING_MS;
+    publicLine.shift()!.go();
+    callNextInLine();
+  }, Math.max(0, publicNextRequestAt - Date.now()));
+}
+
+/** Waits for a turn at the shared public servers. False when a page would have to wait too long. */
+async function publicTurn(priority: HomesRequestPriority): Promise<boolean> {
+  const place = PRIORITIES.indexOf(priority);
+  const pagesAhead = publicLine.filter((request) => request.place === 0).length;
+  if (place === 0 && publicNextRequestAt - Date.now() + pagesAhead * PUBLIC_SPACING_MS > 8000) return false;
+  await new Promise<void>((go) => {
+    publicLine.push({ place, go });
+    publicLine.sort((left, right) => left.place - right.place);
+    callNextInLine();
+  });
+  return true;
+}
 
 /**
  * Tells a fault of the service from a fault of the one route that was asked for.
@@ -34,11 +70,8 @@ export async function homesProviderFetchJson(
   options: HomesProviderHttpOptions,
 ): Promise<HomesProviderFetchOutcome> {
   // The public routing and place-search hosts permit one request per second.
-  if (["routing.openstreetmap.de", "nominatim.openstreetmap.org"].includes(new URL(url).hostname)) {
-    const waitMs = Math.max(0, publicRoutingNextRequestAt - Date.now());
-    if (waitMs > 8000) return { ok: false, kind: "network", message: "The route service is busy. Try again shortly." };
-    publicRoutingNextRequestAt = Date.now() + waitMs + 1100;
-    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  if (["routing.openstreetmap.de", "nominatim.openstreetmap.org"].includes(homesProviderHost(url)) && !await publicTurn(options.priority ?? "page")) {
+    return { ok: false, kind: "network", message: "The route service is busy. Try again shortly." };
   }
   const fetchImpl = options.fetchImpl ?? fetch;
   const controller = new AbortController();

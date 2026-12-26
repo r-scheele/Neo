@@ -190,15 +190,17 @@ export type HomesTravelQuestion = { searchVersion: number; homes: { listingId: s
 
 /**
  * The homes that pass every rule of a travel-limited search except the travel time, and have no usable
- * travel evidence yet. Only these are worth asking the route service about. The pins are private: they
- * are for that question only. Returns undefined when the search may not be matched at all.
+ * travel evidence yet. Only these are worth asking the route service about. Homes that were never
+ * measured come first, then the ones measured longest ago, so a few refreshes reach every home. The pins
+ * are private: they are for that question only. Returns undefined when the search may not be matched at all.
  */
 export async function homesAwaitingTravelEvidence(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string; listingIds?: string[] }): Promise<HomesTravelQuestion | undefined> {
   const search = await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3", [input.tenantId, input.now, input.subscriptionId]);
   if (!search) return undefined;
-  const homes: HomesTravelQuestion["homes"] = [];
+  const homes: (HomesTravelQuestion["homes"][number] & { measuredAt: string })[] = [];
   for (let after = ""; ;) {
-    const rows = await db.query<ListingRow>(`SELECT l.* FROM homes_listings l WHERE l.tenant_id = $1 AND l.status = 'published' AND l.published_at IS NOT NULL
+    const rows = await db.query<ListingRow & { measured_at: string | null }>(`SELECT l.*, (SELECT max(e.observed_at) FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6) AS measured_at
+      FROM homes_listings l WHERE l.tenant_id = $1 AND l.status = 'published' AND l.published_at IS NOT NULL
       AND (l.expires_at IS NULL OR l.expires_at > $2) AND l.latitude IS NOT NULL AND l.longitude IS NOT NULL AND l.owner_participant_id <> $3
       AND l.id > $4 AND ($5::text[] IS NULL OR l.id = ANY($5::text[]))
       AND NOT EXISTS (SELECT 1 FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6
@@ -207,11 +209,28 @@ export async function homesAwaitingTravelEvidence(db: AppDatabase, input: { tena
     const fees = rows.length ? await matchCostFeesBatch(db, input.tenantId, rows.map((row) => row.id)) : new Map<string, HomesCostFee[]>();
     for (const listing of rows) {
       const decision = await matchDecision(db, listing, fees.get(listing.id) ?? [], { ...search, desired_travel_minutes: null }, input.now);
-      if (decision.eligible) homes.push({ listingId: listing.id, latitude: Number(listing.latitude), longitude: Number(listing.longitude) });
+      if (decision.eligible) homes.push({ listingId: listing.id, latitude: Number(listing.latitude), longitude: Number(listing.longitude), measuredAt: listing.measured_at ?? "" });
     }
-    if (rows.length < 500) return { searchVersion: search.version, homes };
+    if (rows.length < 500) return { searchVersion: search.version, homes: homes.sort((left, right) => left.measuredAt < right.measuredAt ? -1 : left.measuredAt > right.measuredAt ? 1 : 0) };
     after = rows[rows.length - 1]!.id;
   }
+}
+
+/**
+ * Homes whose usable travel time is inside the limit, but whose match or alert was never written, for
+ * example because the process stopped in between. Homes without a match come first.
+ */
+export async function homesMeasuredWithoutAlert(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string }): Promise<{ listingId: string; matched: boolean }[]> {
+  const rows = await db.query<{ id: string; matched: boolean }>(`SELECT DISTINCT l.id, m.id IS NOT NULL AS matched
+    FROM homes_search_subscriptions s
+    JOIN homes_listings l ON l.tenant_id = s.tenant_id AND l.status = 'published'
+    JOIN homes_travel_evidence e ON e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = s.id AND e.travel_mode = s.travel_mode
+      AND e.fresh_until > $3 AND e.observed_at >= s.updated_at AND e.observed_at >= l.updated_at AND e.duration_minutes <= s.desired_travel_minutes
+    LEFT JOIN homes_matches m ON m.tenant_id = l.tenant_id AND m.listing_id = l.id AND m.listing_version = l.version AND m.subscription_id = s.id AND m.subscription_version = s.version
+    WHERE s.tenant_id = $1 AND s.id = $2
+      AND NOT EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.outbox_command_id IS NOT NULL)
+    ORDER BY matched, l.id`, [input.tenantId, input.subscriptionId, input.now]);
+  return rows.map((row) => ({ listingId: row.id, matched: row.matched }));
 }
 
 export async function homesRentalCostNotificationAllowed(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>): Promise<boolean> {

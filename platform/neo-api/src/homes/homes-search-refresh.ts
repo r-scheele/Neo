@@ -8,18 +8,19 @@ export type HomesSearchRefreshResult = { status: "ready" | "unavailable"; messag
 /** How long a person waits for travel times. The rest is measured after the answer. */
 export const HOMES_TRAVEL_WAIT_MS = 1_500;
 
-type TravelRun = { finished: Promise<{ unavailable: number }>; answered: boolean };
+/** `planned` settles as soon as `open` is known. `waiting` counts the people who have no answer yet. */
+type TravelRun = { finished: Promise<{ unavailable: number }>; planned: Promise<void>; open: number; unavailable: number; waiting: number };
 const running = new Map<string, TravelRun>();
 
 /**
  * Refresh the matches of one active search.
  *
  * A search with a travel-time limit first needs a real travel time for each home
- * that fits. The shared route service allows about one question a second, so this
- * waits until `answerBy`, matches the homes measured so far and goes on measuring
- * after the answer. Whatever comes later is matched then, by the same matcher and
- * with the same alerts. Nothing is lost when the process stops: measured homes are
- * stored, and the next refresh asks only about the others.
+ * that fits. The shared route service allows about one question a second, so a run
+ * measures the homes one after the other and matches each of them at once. The
+ * person gets an answer at `answerBy`; the run goes on after it. Nothing is lost
+ * when it stops: the next refresh matches what was measured and asks only about
+ * the others.
  *
  * Two refreshes of the same search at the same time share one run.
  */
@@ -28,40 +29,45 @@ export async function refreshHomesSearchMatches(input: {
   search: Pick<HomesSearchSubscription, "id" | "tenantId" | "participantId" | "version" | "desiredTravelMinutes">;
   routing?: HomesRoutingProviderAdapter;
   answerBy: number;
-  evaluate: () => Promise<unknown>;
+  /** Matches all published homes. Only for a search without a travel-time limit. */
+  matchAll: () => Promise<unknown>;
+  matchHome: (listingId: string) => Promise<unknown>;
 }): Promise<HomesSearchRefreshResult> {
-  const { db, search, evaluate } = input;
-  const measure = () => homesRefreshSearchTravelEvidence(db, { tenantId: search.tenantId, participantId: search.participantId, subscriptionId: search.id }, { routing: input.routing });
+  const { search } = input;
   if (search.desiredTravelMinutes === undefined) {
-    await measure();
-    await evaluate();
+    await input.matchAll();
     return { status: "ready" };
   }
 
   const key = JSON.stringify([search.tenantId, search.participantId, search.id, search.version]);
-  const run = running.get(key) ?? start(key, measure, evaluate);
+  const run = running.get(key) ?? start(key, input);
   let timer: NodeJS.Timeout | undefined;
-  const travel = await Promise.race([
-    run.finished,
-    new Promise<undefined>((resolve) => { timer = setTimeout(resolve, Math.max(0, input.answerBy - Date.now()), undefined); }),
-  ]).finally(() => clearTimeout(timer));
-  if (!travel) run.answered = true;
-  // A home without a travel time cannot match, so matching what is known so far is safe.
-  await evaluate();
-  if (!travel) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };
-  return travel.unavailable ? { status: "unavailable", message: "Some travel estimates are unavailable. Your search is saved." } : { status: "ready" };
+  run.waiting += 1;
+  try {
+    const finished = await Promise.race([
+      run.finished,
+      new Promise<undefined>((resolve) => { timer = setTimeout(resolve, Math.max(0, input.answerBy - Date.now()), undefined); }),
+    ]);
+    // Another search may have used up the time. What is left to do here is known after one look at the homes.
+    if (!finished) await Promise.race([run.finished, run.planned]);
+    if (!finished && run.open > 0) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };
+    return (finished ?? run).unavailable ? { status: "unavailable", message: "Some travel estimates are unavailable. Your search is saved." } : { status: "ready" };
+  } finally {
+    clearTimeout(timer);
+    run.waiting -= 1;
+  }
 }
 
-function start(key: string, measure: () => Promise<{ unavailable: number }>, evaluate: () => Promise<unknown>): TravelRun {
-  const run: TravelRun = {
-    answered: false,
-    finished: measure().then(async (travel) => {
-      if (run.answered) await evaluate();
-      return travel;
-    }).finally(() => running.delete(key)),
-  };
+function start(key: string, { db, search, routing, matchHome }: Parameters<typeof refreshHomesSearchMatches>[0]): TravelRun {
+  let planned!: () => void;
+  const run: TravelRun = { open: 0, unavailable: 0, waiting: 0, planned: new Promise((resolve) => { planned = resolve; }), finished: Promise.resolve({ unavailable: 0 }) };
+  run.finished = homesRefreshSearchTravelEvidence(db, { tenantId: search.tenantId, participantId: search.participantId, subscriptionId: search.id }, { routing }, {
+    matchHome,
+    priority: () => run.waiting ? "refresh" : "background",
+    onProgress: (progress) => { Object.assign(run, progress); planned(); },
+  }).finally(() => running.delete(key));
   running.set(key, run);
-  // Nobody is waiting any more after the answer. The error text is left out of the log.
-  run.finished.catch(() => { if (run.answered) console.error("homes.search.travel_refresh_stopped"); });
+  // Nobody is waiting any more after the answer. The error text is left out of the log, because it can hold private facts.
+  run.finished.catch(() => { if (!run.waiting) console.error("homes.search.travel_refresh_stopped"); });
   return run;
 }
