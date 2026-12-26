@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
 
-import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
+import { dispatchHomesMatchAlert, evaluateHomesListingMatches, type HomesMatchAlertCommandPayload } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
+import { getOutboxCommand } from "../src/shared/durable-queue";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 
 const tenantId = "neo-homes";
@@ -67,17 +68,50 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
     await context.test("waits for a person being erased instead of deadlocking on their search", async () => {
       await activeSearches(db, 3);
       // Erasure locks the person first and their searches afterwards.
-      const result = await whileHolding(db, "SELECT pg_backend_pid() AS pid FROM homes_participants WHERE id = 'p-02' FOR UPDATE", () => publish(db, "l-5"),
+      const result = await whileHolding(db, (holder) => holder.query("SELECT id FROM homes_participants WHERE id = 'p-02' FOR UPDATE"), () => publish(db, "l-5"),
         (erasure) => erasure.query("SELECT id FROM homes_search_subscriptions WHERE participant_id = 'p-02' FOR UPDATE NOWAIT"));
       assert.equal(result.queuedAlerts, 3);
     });
 
     await context.test("a search activated while the listing is published again waits before writing, so neither deadlocks", async () => {
       await activeSearches(db, 3);
-      const activated = await whileHolding(db, "SELECT pg_backend_pid() AS pid FROM homes_listings WHERE id = 'l-8' FOR UPDATE", () => publish(db, "l-8", "s-02"),
+      const activated = await whileHolding(db, (holder) => holder.query("SELECT id FROM homes_listings WHERE id = 'l-8' FOR UPDATE"), () => publish(db, "l-8", "s-02"),
         async (publication) => assert.equal((await publish(publication, "l-8")).queuedAlerts, 3));
       assert.deepEqual([activated.eligible.length, activated.queuedAlerts], [1, 0]);
       assert.deepEqual(await written(db, "l-8"), { matches: 3, alerts: 3, commands: 3, events: 3 });
+    });
+
+    await context.test("a person whose two searches are refreshed together gets one alert", async () => {
+      await activeSearches(db, 4);
+      await db.execute("UPDATE homes_search_subscriptions SET participant_id = 'p-03' WHERE id = 's-04'");
+      const second = await whileHolding(db, (holder) => publish(holder, "l-9", "s-03"), () => publish(db, "l-9", "s-04"), async () => undefined);
+      assert.deepEqual([second.eligible.length, second.queuedAlerts], [1, 0]);
+      assert.deepEqual(await written(db, "l-9"), { matches: 2, alerts: 1, commands: 1, events: 1 });
+      await db.execute("UPDATE homes_search_subscriptions SET participant_id = 'p-04' WHERE id = 's-04'");
+    });
+
+    await context.test("refreshes finish while an alert for the same listing is being sent, even with more of them than connections", async (context) => {
+      await activeSearches(db, 14);
+      assert.equal((await publish(db, "l-10")).queuedAlerts, 14);
+      // One person's alert is still to be queued: that writes, but adds no match, so it must not wait either.
+      await db.execute("UPDATE homes_match_alerts SET status = 'failed', outbox_command_id = NULL WHERE recipient_participant_id = 'p-14' AND match_id IN (SELECT id FROM homes_matches WHERE listing_id = 'l-10')");
+      const { id } = (await db.queryOne<{ id: string }>("SELECT a.outbox_command_id AS id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id WHERE m.listing_id = 'l-10' AND a.recipient_participant_id = 'p-01'"))!;
+      const command = await getOutboxCommand<HomesMatchAlertCommandPayload>(db, id);
+      context.mock.timers.enable({ apis: ["Date"], now: Date.parse(command.nextAttemptAt) });
+      let started!: () => void, finish!: () => void;
+      const sending = new Promise<void>((resolve) => { started = resolve; });
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      const sent = dispatchHomesMatchAlert(db, command, async () => { started(); await finished; return { providerMessageId: "sent", rawPayload: {} }; });
+      let waiting: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([sending, sent.then(() => { throw new Error("the alert was not sent"); })]);
+        const refreshes = Promise.all(Array.from({ length: 13 }, (_, index) => publish(db, "l-10", `s-${String(index + 2).padStart(2, "0")}`)));
+        refreshes.catch(() => undefined);
+        const results = await Promise.race([refreshes, new Promise<undefined>((resolve) => { waiting = setTimeout(() => resolve(undefined), 15_000); })]);
+        assert.ok(results, "refreshes waited for the alert being sent");
+        assert.deepEqual(results.map(({ eligible, queuedAlerts }) => [eligible.length, queuedAlerts]), [...Array(12).fill([1, 0]), [1, 1]]);
+      } finally { clearTimeout(waiting); finish(); }
+      assert.equal((await sent).providerReference, "sent");
     });
 
     await context.test("alerts everyone once, in order, when two listings are published together and one of them twice", async () => {
@@ -93,12 +127,12 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
   } finally { await db.close(); }
 });
 
-/** Eight published listings by one lister, and `searches` people with one matching search each. */
+/** Eleven published listings by one lister, and `searches` people with one matching search each. */
 async function marketplace(db: AppDatabase, searches: number): Promise<void> {
   const draft = { tenantId, sourceRouteId: "homes-primary", now: "2026-08-03T10:00:00.000Z" };
   const { listing } = await createOrResumeHomesListingDraft(db, { ...draft, actorId: "lister", phoneNumber: "+2348000000001", conversationIdentity: "homes:lister", sourceEventId: "listing", traceId: "listing" });
   const { subscription, participant } = await createOrResumeHomesSearchDraft(db, { ...draft, actorId: "seeker", phoneNumber: "+2348000000002", conversationIdentity: "homes:seeker", sourceEventId: "search", traceId: "search" });
-  await db.execute(`INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 8) n, jsonb_populate_record(l, jsonb_build_object('id', 'l-' || n, 'source_event_id', 'listing-' || n, 'status', 'published', 'apartment_type', 'Two-bedroom flat',
+  await db.execute(`INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 11) n, jsonb_populate_record(l, jsonb_build_object('id', 'l-' || n, 'source_event_id', 'listing-' || n, 'status', 'published', 'apartment_type', 'Two-bedroom flat',
     'area_label', 'Yaba, Lagos', 'rent_minor_units', 350000000, 'rent_period', 'annual', 'rent_periods_due_upfront', 1, 'currency', 'NGN', 'fees_confirmed', TRUE, 'availability_date', '2026-09-01', 'published_at', $2::text)) r WHERE l.id = $1`, [listing.id, now]);
   await db.execute("INSERT INTO homes_participants SELECT r.* FROM homes_participants p, generate_series(1, $2::int) n, jsonb_populate_record(p, jsonb_build_object('id', 'p-' || lpad(n::text, 2, '0'), 'user_id', NULL, 'canonical_phone', '+23481' || lpad(n::text, 8, '0'))) r WHERE p.id = $1", [participant.id, searches]);
   await db.execute(`INSERT INTO homes_search_subscriptions SELECT r.* FROM homes_search_subscriptions s, generate_series(1, $2::int) n, jsonb_populate_record(s, jsonb_build_object('id', 's-' || lpad(n::text, 2, '0'), 'participant_id', 'p-' || lpad(n::text, 2, '0'),
@@ -114,13 +148,14 @@ async function trips<T>(context: TestContext, action: () => Promise<T>): Promise
   return { result, count };
 }
 
-/** Takes `lock` in a transaction, starts `action` outside it, waits until that is blocked, then runs `next` in the same transaction. */
-async function whileHolding<T>(db: AppDatabase, lock: string, action: () => Promise<T>, next: (holder: AppDatabase) => Promise<unknown>): Promise<T> {
+/** Runs `hold` in a transaction, starts `action` outside it, waits until that is blocked, then runs `next` in the same transaction. */
+async function whileHolding<T>(db: AppDatabase, hold: (holder: AppDatabase) => Promise<unknown>, action: () => Promise<T>, next: (holder: AppDatabase) => Promise<unknown>): Promise<T> {
   let locked!: (pid: number) => void, release!: () => void;
   const holding = new Promise<number>((resolve) => { locked = resolve; });
   const released = new Promise<void>((resolve) => { release = resolve; });
   const holder = db.transaction(async (transaction) => {
-    locked((await transaction.queryOne<{ pid: number }>(lock))!.pid);
+    await hold(transaction);
+    locked((await transaction.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
     await released;
     await next(transaction);
   });

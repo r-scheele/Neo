@@ -163,11 +163,18 @@ export async function evaluateHomesListingMatches(db: AppDatabase, input: {
     if (decision.eligible) matched.push({ search, decision });
   }
   if (!matched.length) return { eligible: [], queuedAlerts: 0 };
-  // The listing, as publication does, then people, as erasure does, then the writes in one order: concurrent changes wait here instead of deadlocking.
+  const saved = await savedMatches(db, listing, matched);
+  const unsaved = matched.some((item) => !saved.has(savedMatchKey(item)));
+  // Nothing to write means no lock: an alert being sent holds the listing, and refreshes waiting for it could use up the connections it needs.
+  if (!unsaved) {
+    const entries = entriesOf(matched, saved);
+    if (!(await alertsDue(db, listing, entries)).length) return { eligible: entries.map(({ match }) => match), queuedAlerts: 0 };
+  }
+  // New matches lock the listing, as publication does, then people, as erasure does, then the writes in one order: concurrent changes wait here instead of deadlocking.
   return await db.transaction(async (transaction) => {
-    const people = await transaction.query<{ id: string; canonical_phone: string }>("SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) ORDER BY p.id FOR KEY SHARE OF l, p", [listing.id, input.tenantId, matched.map(({ search }) => search.participant_id)]);
-    const eligible = await upsertMatches(transaction, listing, matched, now);
-    return { eligible, queuedAlerts: await queueMatchAlerts(transaction, listing, eligible.map((match, index) => ({ match, search: matched[index]!.search })), new Map(people.map((row) => [row.id, row.canonical_phone])), input, now) };
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) ORDER BY p.id FOR KEY SHARE OF ${unsaved ? "l, p" : "p"}`, [listing.id, input.tenantId, matched.map(({ search }) => search.participant_id)]);
+    const entries = entriesOf(matched, unsaved ? await saveMatches(transaction, listing, matched, saved, now) : saved);
+    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, listing, entries, new Map(people.map((row) => [row.id, row.canonical_phone])), input, now) };
   });
 }
 
@@ -599,6 +606,7 @@ export async function findHomesRequestedListings(db: AppDatabase, input: { tenan
 
 type MatchDecision = { eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string };
 type MatchedSearch = { search: SearchRow; decision: MatchDecision };
+type MatchedEntry = { match: HomesMatch; search: SearchRow };
 type TravelEvidence = Map<string, { id: string; duration_minutes: number }>;
 
 async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string, browsing = false, travel?: TravelEvidence): Promise<MatchDecision> {
@@ -643,30 +651,35 @@ async function freshTravelEvidence(db: AppDatabase, listing: ListingRow, searche
   return new Map(rows.map((row) => [row.subscription_id, row]));
 }
 
+const savedMatchKey = ({ search }: MatchedSearch) => `${search.id}:${search.version}`;
+
+async function savedMatches(db: AppDatabase, listing: ListingRow, matched: MatchedSearch[]): Promise<Map<string, HomesMatch>> {
+  return new Map((await db.query<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = ANY($4::text[])",
+    [listing.tenant_id, listing.id, listing.version, matched.map(({ search }) => search.id)])).map((row) => [`${row.subscription_id}:${row.subscription_version}`, mapMatch(row)]));
+}
+
 /** One match per search, in the same order. */
-async function upsertMatches(db: AppDatabase, listing: ListingRow, matched: MatchedSearch[], now: string): Promise<HomesMatch[]> {
-  const read = async () => new Map((await db.query<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = ANY($4::text[])",
-    [listing.tenant_id, listing.id, listing.version, matched.map(({ search }) => search.id)])).map((row) => [`${row.subscription_id}:${row.subscription_version}`, row]));
-  const keyOf = ({ search }: MatchedSearch) => `${search.id}:${search.version}`;
-  let rows = await read();
-  const missing = matched.filter((item) => !rows.has(keyOf(item)));
-  if (missing.length) {
-    await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, distance_km, distance_evidence_type, travel_evidence_id, created_at, updated_at)
-      SELECT m.id,$1,$2,$3,m.search_id,m.search_version,m.seeker_id,$4,'eligible',m.digest,m.reasons,m.annual_total,m.distance_km,CASE WHEN m.distance_km IS NOT NULL THEN 'great_circle' END,m.travel_id,$5,$5
-      FROM unnest($6::text[],$7::text[],$8::int[],$9::text[],$10::text[],$11::text[],$12::bigint[],$13::numeric[],$14::text[])
-        AS m(id,search_id,search_version,seeker_id,digest,reasons,annual_total,distance_km,travel_id) ON CONFLICT DO NOTHING`,
-    [listing.tenant_id, listing.id, listing.version, listing.owner_participant_id, now,
-      missing.map(() => randomUUID()), missing.map(({ search }) => search.id), missing.map(({ search }) => search.version), missing.map(({ search }) => search.participant_id),
-      missing.map(({ search, decision }) => sha256(JSON.stringify({ listingId: listing.id, listingVersion: listing.version, subscriptionId: search.id, subscriptionVersion: search.version, annualTotal: decision.annualTotal, distanceKm: decision.distanceKm, travelEvidenceId: decision.travelEvidenceId, reasons: decision.reasons }))),
-      missing.map(({ decision }) => JSON.stringify(decision.reasons)), missing.map(({ decision }) => decision.annualTotal),
-      missing.map(({ decision }) => decision.distanceKm ?? null), missing.map(({ decision }) => decision.travelEvidenceId ?? null)]);
-    rows = await read();
-  }
+function entriesOf(matched: MatchedSearch[], saved: Map<string, HomesMatch>): MatchedEntry[] {
   return matched.map((item) => {
-    const row = rows.get(keyOf(item));
-    if (!row) throw new Error("Homes match creation did not converge.");
-    return mapMatch(row);
+    const match = saved.get(savedMatchKey(item));
+    if (!match) throw new Error("Homes match creation did not converge.");
+    return { match, search: item.search };
   });
+}
+
+/** Saves the matches that were missing and returns all of them. */
+async function saveMatches(db: AppDatabase, listing: ListingRow, matched: MatchedSearch[], saved: Map<string, HomesMatch>, now: string): Promise<Map<string, HomesMatch>> {
+  const missing = matched.filter((item) => !saved.has(savedMatchKey(item)));
+  await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, distance_km, distance_evidence_type, travel_evidence_id, created_at, updated_at)
+    SELECT m.id,$1,$2,$3,m.search_id,m.search_version,m.seeker_id,$4,'eligible',m.digest,m.reasons,m.annual_total,m.distance_km,CASE WHEN m.distance_km IS NOT NULL THEN 'great_circle' END,m.travel_id,$5,$5
+    FROM unnest($6::text[],$7::text[],$8::int[],$9::text[],$10::text[],$11::text[],$12::bigint[],$13::numeric[],$14::text[])
+      AS m(id,search_id,search_version,seeker_id,digest,reasons,annual_total,distance_km,travel_id) ON CONFLICT DO NOTHING`,
+  [listing.tenant_id, listing.id, listing.version, listing.owner_participant_id, now,
+    missing.map(() => randomUUID()), missing.map(({ search }) => search.id), missing.map(({ search }) => search.version), missing.map(({ search }) => search.participant_id),
+    missing.map(({ search, decision }) => sha256(JSON.stringify({ listingId: listing.id, listingVersion: listing.version, subscriptionId: search.id, subscriptionVersion: search.version, annualTotal: decision.annualTotal, distanceKm: decision.distanceKm, travelEvidenceId: decision.travelEvidenceId, reasons: decision.reasons }))),
+    missing.map(({ decision }) => JSON.stringify(decision.reasons)), missing.map(({ decision }) => decision.annualTotal),
+    missing.map(({ decision }) => decision.distanceKm ?? null), missing.map(({ decision }) => decision.travelEvidenceId ?? null)]);
+  return await savedMatches(db, listing, matched);
 }
 
 // The paid urgency benefits are a rollout. Off means the alert path behaves
@@ -678,36 +691,43 @@ function homesUrgencyAccessRolloutEnabled(explicit?: boolean): boolean {
   return explicit === true;
 }
 
-/** Queues at most one alert per person for this listing version and returns how many were queued. Needs an open transaction. */
-async function queueMatchAlerts(db: AppDatabase, listing: ListingRow, entries: { match: HomesMatch; search: SearchRow }[], phones: Map<string, string>, input: { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; urgencyAccessEnabled?: boolean }, now: string): Promise<number> {
+/** The alerts still to queue: at most one per person for this listing version, and none for a person who opted out. */
+async function alertsDue(db: AppDatabase, listing: ListingRow, entries: MatchedEntry[]): Promise<(MatchedEntry & { key: string; id?: string })[]> {
   const people = [...new Set(entries.map(({ search }) => search.participant_id))];
-  await db.query("SELECT pg_advisory_xact_lock(key) FROM (SELECT DISTINCT hashtext(name) AS key FROM unnest($1::text[]) AS name ORDER BY key) AS keys",
-    [people.map((id) => `homes-alert:${input.tenantId}:${id}:${listing.id}:${listing.version}`)]);
-  const optedOut = new Set((await db.query<{ participant_id: string }>("SELECT participant_id FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=ANY($2::text[]) AND kind='match_alert' AND enabled=FALSE", [input.tenantId, people])).map((row) => row.participant_id));
+  const optedOut = new Set((await db.query<{ participant_id: string }>("SELECT participant_id FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=ANY($2::text[]) AND kind='match_alert' AND enabled=FALSE", [listing.tenant_id, people])).map((row) => row.participant_id));
   const alerted = new Set((await db.query<{ recipient_participant_id: string }>(`SELECT a.recipient_participant_id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
-    WHERE a.tenant_id=$1 AND a.recipient_participant_id=ANY($2::text[]) AND m.listing_id=$3 AND m.listing_version=$4 AND a.status IN ('pending','reconciling','delivered')`, [input.tenantId, people, listing.id, listing.version])).map((row) => row.recipient_participant_id));
+    WHERE a.tenant_id=$1 AND a.recipient_participant_id=ANY($2::text[]) AND m.listing_id=$3 AND m.listing_version=$4 AND a.status IN ('pending','reconciling','delivered')`, [listing.tenant_id, people, listing.id, listing.version])).map((row) => row.recipient_participant_id));
   const keyOf = (match: HomesMatch) => `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
   const existing = new Map((await db.query<{ id: string; idempotency_key: string; outbox_command_id: string | null }>("SELECT id, idempotency_key, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = ANY($1::text[])", [entries.map(({ match }) => keyOf(match))])).map((row) => [row.idempotency_key, row]));
-  const alerts: { id: string; key: string; phone: string; match: HomesMatch; search: SearchRow }[] = [];
-  for (const { match, search } of entries) {
+  return entries.flatMap(({ match, search }) => {
     const key = keyOf(match);
     const known = existing.get(key);
-    const phone = phones.get(search.participant_id);
-    if (optedOut.has(search.participant_id) || alerted.has(search.participant_id) || phone === undefined || known?.outbox_command_id) continue;
+    if (optedOut.has(search.participant_id) || alerted.has(search.participant_id) || known?.outbox_command_id) return [];
     if (!known) alerted.add(search.participant_id);
-    alerts.push({ id: known?.id ?? randomUUID(), key, phone, match, search });
-  }
-  if (!alerts.length) return 0;
-  const created = alerts.filter(({ key }) => !existing.has(key));
+    return [{ match, search, key, id: known?.id }];
+  });
+}
+
+/** Queues the alerts that are due and returns how many. Needs an open transaction. */
+async function queueMatchAlerts(db: AppDatabase, listing: ListingRow, entries: MatchedEntry[], phones: Map<string, string>, input: { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; urgencyAccessEnabled?: boolean }, now: string): Promise<number> {
+  // One person at a time per listing: without this, two searches refreshed together would each send them an alert.
+  await db.query("SELECT pg_advisory_xact_lock(key) FROM (SELECT DISTINCT hashtext(name) AS key FROM unnest($1::text[]) AS name ORDER BY key) AS keys",
+    [entries.map(({ search }) => `homes-alert:${input.tenantId}:${search.participant_id}:${listing.id}:${listing.version}`)]);
+  const due = (await alertsDue(db, listing, entries)).flatMap(({ id, ...alert }) => {
+    const phone = phones.get(alert.search.participant_id);
+    return phone === undefined ? [] : [{ ...alert, phone, id: id ?? randomUUID(), created: !id }];
+  });
+  if (!due.length) return 0;
+  const created = due.filter((alert) => alert.created);
   if (created.length) await db.execute(`INSERT INTO homes_match_alerts (id, tenant_id, match_id, recipient_participant_id, route_id, conversation_identity, eligibility_digest, status, idempotency_key, created_at, updated_at)
     SELECT a.id,$1,a.match_id,a.participant_id,$2,a.conversation_identity,a.digest,'pending',a.key,$3,$3
     FROM unnest($4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[]) AS a(id,match_id,participant_id,conversation_identity,digest,key)`,
   [input.tenantId, input.routeId, now, created.map(({ id }) => id), created.map(({ match }) => match.id), created.map(({ search }) => search.participant_id),
     created.map(({ search }) => search.conversation_identity), created.map(({ match }) => match.eligibilityDigest), created.map(({ key }) => key)]);
   const plans = homesUrgencyAccessRolloutEnabled(input.urgencyAccessEnabled)
-    ? await homesAccessAlertDeliveryPlans(db, { tenantId: input.tenantId, participantIds: alerts.map(({ search }) => search.participant_id), listedAt: now, now })
+    ? await homesAccessAlertDeliveryPlans(db, { tenantId: input.tenantId, participantIds: due.map(({ search }) => search.participant_id), listedAt: now, now })
     : undefined;
-  const queued = await enqueueOutboxCommands<HomesMatchAlertCommandPayload>(db, alerts.map(({ id, key, phone, match, search }) => {
+  const queued = await enqueueOutboxCommands<HomesMatchAlertCommandPayload>(db, due.map(({ id, key, phone, match, search }) => {
     const plan = plans?.get(search.participant_id);
     return {
       tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
@@ -716,9 +736,9 @@ async function queueMatchAlerts(db: AppDatabase, listing: ListingRow, entries: {
     };
   }));
   await db.execute("UPDATE homes_match_alerts a SET outbox_command_id = q.command_id, updated_at = $1 FROM unnest($2::text[], $3::text[]) AS q(alert_id, command_id) WHERE a.id = q.alert_id AND a.outbox_command_id IS NULL",
-    [now, alerts.map(({ id }) => id), queued.map(({ command }) => command.id)]);
-  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: alerts.map(({ id }) => id), actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
-  return alerts.length;
+    [now, due.map(({ id }) => id), queued.map(({ command }) => command.id)]);
+  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: due.map(({ id }) => id), actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
+  return due.length;
 }
 
 export async function currentMatchEligibility(db: AppDatabase, matchId: string, now: string, allowInterested = false): Promise<HomesMatch | undefined> {

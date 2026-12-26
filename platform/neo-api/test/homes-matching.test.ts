@@ -757,20 +757,30 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
     assert.equal(both[0].queuedAlerts + both[1].queuedAlerts, 12);
     assert.deepEqual(await counts(shared.id), once);
 
-    const dropped = await seedSearch(db, "+2348000000633", "Gwarinpa", 4_000_000_00, true);
-    let homes = 0;
-    const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
-      homes += 1;
-      if (homes === 6) {
-        const { pid } = (await transaction.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    // The connection drops at the sixth home: before its first write, then just after it.
+    for (const [cut, phone] of [["before", "+2348000000633"], ["after", "+2348000000634"]] as const) {
+      const dropped = await seedSearch(db, phone, "Gwarinpa", 4_000_000_00, true);
+      let homes = 0;
+      const drop = async (transaction: AppDatabase) => {
+        const { pid, matches } = (await transaction.queryOne<{ pid: number; matches: number }>("SELECT pg_backend_pid() AS pid, COUNT(*)::int AS matches FROM homes_matches WHERE subscription_id = $1", [dropped.id]))!;
+        assert.equal(matches, cut === "before" ? 5 : 6, `${cut}: matches the lost connection could see`);
         assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
-      }
-      return await action(transaction);
-    }) });
-    await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, "dropped")));
-    assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 });
-    assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, "retried"))).queuedAlerts, 7);
-    assert.deepEqual(await counts(dropped.id), once);
+      };
+      const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
+        homes += 1;
+        if (homes !== 6) return await action(transaction);
+        if (cut === "before") await drop(transaction);
+        return await action(interceptDatabase(transaction, { execute: async (sql, params) => {
+          const result = await transaction.execute(sql, params);
+          if (sql.includes("INSERT INTO homes_matches")) await drop(transaction);
+          return result;
+        } }));
+      }) });
+      await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${cut}`)), (error: Error) => error.name !== "AssertionError");
+      assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 }, cut);
+      assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${cut}`))).queuedAlerts, 7);
+      assert.deepEqual(await counts(dropped.id), once);
+    }
   } finally { await other.close(); await db.close(); }
 });
 

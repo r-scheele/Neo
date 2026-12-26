@@ -150,7 +150,8 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
 }
 
 /** Queues commands for different aggregates together and returns them in the input order. An aggregate may appear only once. */
-export async function enqueueOutboxCommands<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, inputs: OutboxCommandInput<T, TCommandType>[]): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }[]> {
+export async function enqueueOutboxCommands<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, commands: OutboxCommandInput<T, TCommandType>[]): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }[]> {
+  const inputs = commands.map((input) => ({ ...input, idempotencyKey: required(input.idempotencyKey, "Outbox idempotency key") }));
   return await db.transaction(async (transaction) => {
     const readStored = async () => new Map((await transaction.query<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = ANY($1::text[])",
       [inputs.map((input) => input.idempotencyKey)])).map((row) => [row.idempotency_key, row]));
@@ -177,7 +178,7 @@ export async function enqueueOutboxCommands<T, TCommandType extends string = Out
         if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
         return [ids.get(input), tenantId, input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
           input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
-          required(input.idempotencyKey, "Outbox idempotency key"), sequence, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
+          input.idempotencyKey, sequence, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
           notBefore, traces.get(tenantId) ?? newExecutionTraceId(), now, now];
       });
       // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the
