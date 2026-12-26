@@ -2,10 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../shared/db";
 import {
   HOMES_DEVICE_NOTIFICATION_COPY,
-  homesSearchAlertsLive,
+  HOMES_SEARCH_ALERTS_LIVE_SQL,
   readHomesNotificationPreferences,
   type HomesNotificationPreference,
-  type HomesSearchAlertState,
 } from "./notifications";
 
 /**
@@ -52,39 +51,31 @@ export async function syncHomesMobileNotifications(db: AppDatabase, input: { ten
   // An unusable event still stops the run after the events before it are saved.
   const unusable = events.findIndex((event) => !preferences.has(event.kind) || !event.target_id.trim());
   const usable = unusable < 0 ? events : events.slice(0, unusable);
-  const searchIds = [...new Set(usable.filter((event) => event.kind === "match_alert" && preferences.get(event.kind)).map((event) => event.search_id))];
-  const save = async (on: AppDatabase): Promise<number> => {
-    // Held until the save commits: a consent withdrawal waits, then suppresses these rows like any others.
-    const searches = new Map(searchIds.length === 0 ? [] : (await on.query<HomesSearchAlertState & { id: string }>(
-      `SELECT id, notification_consent, status, expires_at FROM homes_search_subscriptions
-        WHERE id = ANY($1::text[]) AND tenant_id = $2 AND participant_id = $3 ORDER BY id FOR SHARE`,
-      [searchIds, input.tenantId, input.participantId],
-    )).map((search) => [search.id, search]));
-    // One timestamp for the batch: ascending ids keep the inbox tiebreak (created_at, id) in event order.
-    const ids = usable.map(() => randomUUID()).sort();
-    const rows = usable.map((event, index) => {
-      const id = ids[index]!;
-      const allowed = preferences.get(event.kind) && (event.kind !== "match_alert" || homesSearchAlertsLive(searches.get(event.search_id), now));
-      return {
-        id, kind: event.kind, target_type: event.target_type, target_id: event.target_id,
-        idempotency_key: `canonical:${event.id}:${input.participantId}`,
-        ...(allowed
-          ? { ...HOMES_DEVICE_NOTIFICATION_COPY[event.kind], deep_link: `/homes/privacy-notifications/notification/${id}`, status: "queued" }
-          : { title: "Notification paused", body: "", deep_link: "/homes/privacy-notifications", status: "suppressed" }),
-      };
-    });
-    // Rows go in event order, so two opens at once wait for each other instead of deadlocking.
-    const inserted = await on.query<{ status: string }>(
-      `INSERT INTO homes_mobile_notifications
-         (id,tenant_id,participant_id,kind,title,body,deep_link,target_type,target_id,payload_json,idempotency_key,status,delivery_channel,attempts,created_at,updated_at)
-       SELECT r.id,$2,$3,r.kind,r.title,r.body,r.deep_link,r.target_type,r.target_id,'{}',r.idempotency_key,r.status,'local',0,$4,$4
-         FROM jsonb_to_recordset($1::jsonb) AS r(id text,kind text,title text,body text,deep_link text,target_type text,target_id text,idempotency_key text,status text)
-       ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING status`,
-      [JSON.stringify(rows), input.tenantId, input.participantId, now],
-    );
-    return inserted.filter((row) => row.status === "queued").length;
-  };
-  const created = usable.length === 0 ? 0 : searchIds.length === 0 ? await save(db) : await db.transaction(save);
+  // Ascending ids in event order keep the inbox tiebreak (created_at, id), because the batch shares one timestamp.
+  const ids = usable.map(() => randomUUID()).sort();
+  const rows = usable.map((event, index) => ({
+    id: ids[index]!, kind: event.kind, ...HOMES_DEVICE_NOTIFICATION_COPY[event.kind], enabled: preferences.get(event.kind) === true,
+    target_type: event.target_type, target_id: event.target_id, search_id: event.search_id,
+    idempotency_key: `canonical:${event.id}:${input.participantId}`,
+  }));
+  // One statement on purpose: consent is read as the rows are written, and no search lock is held that a pause,
+  // an erasure or an alert being sent could wait for. Event order keeps two opens at once from deadlocking.
+  const inserted = rows.length === 0 ? [] : await db.query<{ status: string }>(
+    `INSERT INTO homes_mobile_notifications
+       (id,tenant_id,participant_id,kind,title,body,deep_link,target_type,target_id,payload_json,idempotency_key,status,delivery_channel,attempts,created_at,updated_at)
+     SELECT id,$2,$3,kind,
+         CASE WHEN live THEN title ELSE 'Notification paused' END,
+         CASE WHEN live THEN body ELSE '' END,
+         CASE WHEN live THEN '/homes/privacy-notifications/notification/' || id ELSE '/homes/privacy-notifications' END,
+         target_type,target_id,'{}',idempotency_key,
+         CASE WHEN live THEN 'queued' ELSE 'suppressed' END,'local',0,$4,$4
+       FROM (SELECT r.*, r.enabled AND (r.kind<>'match_alert' OR EXISTS (SELECT 1 FROM homes_search_subscriptions s
+             WHERE s.id=r.search_id AND s.tenant_id=$2 AND s.participant_id=$3 AND ${HOMES_SEARCH_ALERTS_LIVE_SQL})) AS live
+           FROM jsonb_to_recordset($1::jsonb) AS r(id text,kind text,title text,body text,enabled boolean,target_type text,target_id text,search_id text,idempotency_key text)) events
+       ORDER BY id
+     ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING status`,
+    [JSON.stringify(rows), input.tenantId, input.participantId, now],
+  );
   if (unusable >= 0) throw new Error(preferences.has(events[unusable]!.kind) ? "Homes notification needs a target." : "Homes notification kind is not supported.");
-  return created;
+  return inserted.filter((row) => row.status === "queued").length;
 }

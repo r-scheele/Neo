@@ -12,7 +12,8 @@ test("pure projection advances past a full page of suppressed canonical events",
       if(sql.includes("pg_constraint"))return[{clause:"CHECK (kind = ANY (ARRAY['match_alert','interest_request','connection_update']))"}];
       if(sql.includes("notification_preferences"))return[{kind:"match_alert",enabled:false},{kind:"interest_request",enabled:true}];
       if(sql.includes("INSERT INTO homes_mobile_notifications")){
-        const rows=(JSON.parse(params[0] as string) as Array<{idempotency_key:string;status:string}>).filter(row=>!recorded.has(row.idempotency_key));
+        const rows=(JSON.parse(params[0] as string) as Array<{idempotency_key:string;enabled:boolean}>).filter(row=>!recorded.has(row.idempotency_key))
+          .map(row=>({idempotency_key:row.idempotency_key,status:row.enabled?"queued":"suppressed"}));
         for(const row of rows)recorded.set(row.idempotency_key,row.status);
         return rows;
       }

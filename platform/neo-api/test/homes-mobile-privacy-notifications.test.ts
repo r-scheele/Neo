@@ -812,7 +812,7 @@ test("a notification backlog is saved in one write with the same rules, order an
     };
     let statements=0;
     const counted:AppDatabase={dialect:db.dialect,query:(sql,params)=>{statements++;return db.query(sql,params);},queryOne:(sql,params)=>{statements++;return db.queryOne(sql,params);},
-      execute:(sql,params)=>{statements++;return db.execute(sql,params);},transaction:action=>{statements+=2;return db.transaction(()=>action(counted));},
+      execute:(sql,params)=>{statements++;return db.execute(sql,params);},transaction:db.transaction.bind(db),
       withAdvisoryLock:db.withAdvisoryLock.bind(db),close:async()=>{}};
     const sync=async(participantId=seeker,on=counted)=>{statements=0;return syncHomesMobileNotifications(on,{tenantId:TENANT,participantId,now:NOW});};
     const saved=()=>db.query<{status:string;kind:string;title:string;count:number}>("SELECT kind,status,title,COUNT(*)::int AS count FROM homes_mobile_notifications WHERE participant_id=$1 GROUP BY 1,2,3 ORDER BY 1,2,3",[seeker]);
@@ -821,7 +821,7 @@ test("a notification backlog is saved in one write with the same rules, order an
     assert.equal(statements,1,"an open with nothing new stays one read");
     await addEvents("alert",liveMatch.id,20);await addEvents("alert",withdrawnMatch.id,20);await addEvents("declined",liveMatch.id,20);
     assert.equal(await sync(),40);
-    assert.ok(statements<=7,`60 events took ${statements} statements`);
+    assert.ok(statements<=4,`60 events took ${statements} statements`);
     assert.deepEqual(await saved(),[
       {kind:"connection_update",status:"queued",title:"Introduction update",count:20},
       {kind:"match_alert",status:"queued",title:"New apartment match",count:20},
@@ -839,16 +839,23 @@ test("a notification backlog is saved in one write with the same rules, order an
     assert.equal((await saved())[0]!.count,170);
     assert.equal(await sync(),0);
 
-    // Consent withdrawn while alerts are being saved waits for the save, then suppresses every one of them.
+    // Expiry compares as plain text, the same in the batch and in the single path: a lower-case t sorts after T, so this counts as later than NOW.
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at='2026-10-21t09:00:00.000Z' WHERE id=$1",[live.id]);
+    await addEvents("alert",liveMatch.id,1);
+    assert.equal(await sync(),1);
+    assert.equal((await enqueueHomesDeviceNotification(db,{tenantId:TENANT,participantId:seeker,kind:"match_alert",targetType:"match",targetId:liveMatch.id,searchId:live.id,idempotencyKey:"backlog-expiry",now:NOW})).created,true);
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at=$2 WHERE id=$1",[live.id,NOW]);
+    await addEvents("alert",liveMatch.id,1);
+    assert.equal(await sync(),0,"a search that expires now is no longer live");
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at=NULL WHERE id=$1",[live.id]);
+
+    // Consent is read by the write itself, so a withdrawal after the events were found still counts.
     await addEvents("alert",liveMatch.id,20);
-    let withdraw!:()=>void;
-    const withdrawal=new Promise<void>(resolve=>{withdraw=resolve;}).then(()=>setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:live.id,consent:false,sourceEventId:"backlog-race",now:NOW}));
-    const racing:AppDatabase={...counted,transaction:action=>db.transaction(()=>action({...counted,query:async(sql,params)=>{
-      if(sql.includes("INSERT INTO homes_mobile_notifications")){withdraw();await Promise.race([withdrawal,new Promise(resolve=>setTimeout(resolve,300))]);}
+    const withdrawing:AppDatabase={...counted,query:async(sql,params)=>{
+      if(sql.includes("INSERT INTO homes_mobile_notifications"))await setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:live.id,consent:false,sourceEventId:"backlog-race",now:NOW});
       return db.query(sql,params);
-    }}))};
-    assert.equal(await sync(seeker,racing),20);
-    await withdrawal;
+    }};
+    assert.equal(await sync(seeker,withdrawing),0);
     assert.equal((await saved()).filter(row=>row.kind==="match_alert"&&row.status==="queued").length,0);
 
     // An unusable event reports the same error and leaves the events before it saved.
@@ -860,6 +867,65 @@ test("a notification backlog is saved in one write with the same rules, order an
         VALUES ($1,$2,'match',$3,'fixture','introduction_declined',$1,'test','{}',$4)`,[id,TENANT,matchId,NOW]);
     await assert.rejects(()=>sync(),/Homes notification needs a target\./);
     assert.deepEqual((await db.query<{idempotency_key:string}>("SELECT idempotency_key FROM homes_mobile_notifications WHERE participant_id=$1 AND idempotency_key LIKE 'canonical:0000000_-%'",[seeker])).map(row=>row.idempotency_key),[`canonical:00000000-first:${seeker}`]);
+  } finally {await db.close();}
+});
+
+test("opening notifications never deadlocks with a pause, deletion or erasure, and never waits for an alert being sent", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const { dispatchHomesMatchAlert, evaluateHomesListingMatches } = await import("../src/homes/homes-matching");
+    const { deleteHomesParticipantData } = await import("../src/homes/homes-privacy");
+    const { homesErasureAuthority } = await import("./homes-erasure-fixture");
+    const lister=await seedParticipant(db,"+2348000000989");
+    const personWithAlert=async(phone:string,tag:string)=>{
+      const participantId=await seedParticipant(db,phone),search=await seedSearch(db,participantId,phone,true,tag),listing=await seedListing(db,lister,9,7);
+      const evaluated=await evaluateHomesListingMatches(db,{tenantId:TENANT,listingId:listing.id,subscriptionId:search.id,routeId:"homes-primary",channelAddress:{businessAccountId:"fixture-waba",phoneNumberId:"fixture-phone"},sourceEventId:`listing-${tag}`,traceId:"test",now:NOW});
+      assert.equal(evaluated.queuedAlerts,1);
+      const {version}=(await db.queryOne<{version:number}>("SELECT version FROM homes_search_subscriptions WHERE id=$1",[search.id]))!;
+      return {participantId,version,scope:{tenantId:TENANT,actorId:phone,participantId,subscriptionId:search.id,conversationIdentity:`homes-primary:${phone}:${tag}`}};
+    };
+    const open=(on:AppDatabase,participantId:string)=>syncHomesMobileNotifications(on,{tenantId:TENANT,participantId,now:NOW});
+
+    // The same database, with one kind of read passed through a hook, inside transactions too.
+    const hooked=(on:AppDatabase,method:"query"|"queryOne",hook:(sql:string,run:()=>Promise<unknown>)=>Promise<unknown>):AppDatabase=>new Proxy(on,{get(target,key){
+      const value=Reflect.get(target,key) as unknown;
+      if(key===method)return (sql:string,params?:unknown[])=>hook(sql,()=>target[method](sql,params));
+      if(key==="transaction")return (action:(tx:AppDatabase)=>Promise<unknown>)=>target.transaction(tx=>action(hooked(tx,method,hook)));
+      return typeof value==="function"?value.bind(target):value;
+    }});
+    for(const [index,kind] of (["pause_search","delete_search","erasure"] as const).entries()) {
+      const person=await personWithAlert(`+234800000099${index}`,`race-${kind}`);
+      // The other side stops once it holds the person's row and goes on to the search only after the save has started.
+      let start!:()=>void,holds!:()=>void,proceed!:()=>void;
+      const started=new Promise<void>(resolve=>{start=resolve;}),holding=new Promise<void>(resolve=>{holds=resolve;}),saving=new Promise<void>(resolve=>{proceed=resolve;});
+      const paused=(on:AppDatabase):AppDatabase=>hooked(on,"queryOne",async(sql,run)=>{const row=await run();if(/FROM homes_participants .*FOR UPDATE/s.test(sql)){holds();await saving;}return row;});
+      let change:(on:AppDatabase)=>Promise<unknown>;
+      if(kind==="erasure") {
+        const authority=await homesErasureAuthority(db,TENANT,person.participantId);
+        change=on=>deleteHomesParticipantData(on,{tenantId:TENANT,participantId:person.participantId,actorId:"fixture",sourceEventId:"race-erasure",traceId:"test",authority,now:NOW});
+      } else {
+        const review=await stageHomesSearchAction(db,{...person.scope,action:kind,expectedVersion:person.version,sourceEventId:`review-${kind}`,traceId:"test",expiresAt:"2026-10-21T11:00:00.000Z",now:NOW});
+        change=on=>confirmHomesSearchAction(on,{...person.scope,action:kind,token:review.token,confirmationEventId:`confirm-${kind}`,traceId:"test",now:NOW});
+      }
+      const changed=started.then(()=>change(paused(db))).finally(()=>holds());
+      const racing=(on:AppDatabase):AppDatabase=>hooked(on,"query",async(sql,run)=>{if(sql.includes("INSERT INTO homes_mobile_notifications")){start();await holding;setTimeout(proceed,200);}return run();});
+      const [opened,other]=await Promise.allSettled([open(racing(db),person.participantId),changed]);
+      assert.equal(other.status==="rejected"?String(other.reason):"done","done",kind);
+      assert.equal(opened.status==="rejected"?String(opened.reason):opened.value,1,kind);
+      assert.equal((await db.queryOne<{status:string}>("SELECT status FROM homes_search_subscriptions WHERE id=$1",[person.scope.subscriptionId]))?.status,kind==="pause_search"?"paused":"deleted");
+    }
+
+    const person=await personWithAlert("+2348000000993","race-send");
+    const row=(await db.queryOne<{id:string;trace_id:string;canonical_payload_json:string}>("SELECT o.* FROM homes_match_alerts a JOIN outbox_commands o ON o.id=a.outbox_command_id WHERE a.recipient_participant_id=$1",[person.participantId]))!;
+    let sending!:()=>void,finish!:()=>void;
+    const inSend=new Promise<void>(resolve=>{sending=resolve;}),sent=new Promise<void>(resolve=>{finish=resolve;});
+    const dispatch=dispatchHomesMatchAlert(db,{id:row.id,tenantId:TENANT,traceId:row.trace_id,createdAt:NOW,payload:JSON.parse(row.canonical_payload_json)} as Parameters<typeof dispatchHomesMatchAlert>[1],
+      async()=>{sending();await sent;return {providerMessageId:"mock",rawPayload:{}} as never;});
+    await Promise.race([inSend,dispatch]);
+    const opening=open(db,person.participantId);
+    try { assert.equal(await Promise.race([opening,new Promise(resolve=>setTimeout(()=>resolve("waited for the send"),10_000))]),1); }
+    finally { finish();await Promise.all([dispatch,opening]); }
   } finally {await db.close();}
 });
 
