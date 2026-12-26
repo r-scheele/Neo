@@ -11,7 +11,7 @@ const find = (node, matches) => !node || typeof node !== 'object' ? undefined : 
 function browse(answer) {
   const state = [], requests = [], navigations = [];
   let cursor = 0, load;
-  const useState = initial => { const index = cursor++; if (!(index in state)) state[index] = initial; return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next; }]; };
+  const useState = initial => { const index = cursor++; if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial; return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next; }]; };
   const components = Object.fromEntries(['Alert', 'Button', 'IconButton', 'Skeleton', 'Text', 'TextField'].map(name => [name, name]));
   const modules = {
     react: { useState, useRef: value => ({ current: value }), useCallback: callback => callback },
@@ -19,6 +19,7 @@ function browse(answer) {
     'react-native': { Keyboard: { dismiss() {} }, RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View', useWindowDimensions: () => ({ fontScale: 1 }) },
     'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) }, '@/components/ui': components,
     '@/lib/auth/local-session': { useLocalAuth: () => ({ isSignedIn: true }) }, '@/lib/homes/format': { formatNairaMinorUnits: String },
+    '@/lib/homes/last-browse': { lastBrowse() {}, keepBrowse() {}, recentEnough: () => true },
     '@/lib/local-api': { apiJson: async path => { requests.push(Object.fromEntries(new URL(path, 'http://app').searchParams)); return answer(requests.at(-1)); } },
   };
   const module = { exports: {} };
