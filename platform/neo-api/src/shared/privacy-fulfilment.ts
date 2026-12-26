@@ -200,7 +200,7 @@ const identityHandler = defineHandler({
           OR ((position($4 in COALESCE(before_snapshot, '')) > 0
             OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS})`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber, HOMES_STAFF_AUDIT_ENTITY_TYPES,
-        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber).replace(/^\+/, "") : null],
+        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber) : null],
     );
     await db.execute(
       `UPDATE users

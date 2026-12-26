@@ -94,7 +94,9 @@ export default function SignIn() {
           // Keep only digits and a leading + (another country's code) so number-pad input,
           // paste and iOS autofill all land as one canonical number instead of a partial value.
           const plus = text.trim().startsWith("+") ? "+" : "";
-          setPhone(plus + text.replace(/\D/g, "").slice(0, plus ? 15 : 13));
+          // "(0)" in a pasted "+44 (0)7700 900123" is not dialled from abroad.
+          const dialled = plus ? text.replace("(0)", "") : text;
+          setPhone(plus + dialled.replace(/\D/g, "").slice(0, plus ? 15 : 13));
           setFieldError(undefined);
           setNotice(undefined);
         }}

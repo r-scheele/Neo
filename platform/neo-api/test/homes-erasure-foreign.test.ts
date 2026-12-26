@@ -52,5 +52,9 @@ test("erasing a foreign number leaves the Nigerian number with the same last ten
     for (const text of ["+2348035550123", "08035550123"]) assert.ok(await matches(db, "+2348035550123", text), text);
     assert.ok(!await matches(db, "+2348035550123", "+18035550123"));
     assert.ok(await matches(db, "+447700900123", "447700900123"));
+    assert.ok(await matches(db, "+447700900123", "+44 (0)7700 900123"));
+    const cut = async (text: string) => (await db.queryOne<{ text: string }>(
+      "SELECT homes_privacy_cut_number($1, homes_privacy_phone_pattern(homes_privacy_phone_key('+14155550123'))) AS text", [text]))!.text;
+    for (const text of ["+14155550123", "0014155550123"]) assert.equal(await cut(text), "[number removed]", text);
   } finally { await db.close(); }
 });

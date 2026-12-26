@@ -23,7 +23,9 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
           || homes_privacy_digit_class('2') || homes_privacy_digit_class('3') || homes_privacy_digit_class('4') || sep
           || '(?:\(?' || zero || '\)?' || sep || ')?|\(?' || zero || '\)?' || sep || ')?'
         END
-      || (SELECT string_agg(homes_privacy_digit_class(digit), sep ORDER BY position)
+      || (SELECT string_agg(homes_privacy_digit_class(digit),
+            -- Another country's number may be written with "(0)" after its country code.
+            sep || CASE WHEN left(phone_digits, 1) = '+' THEN '(?:\(' || zero || '\)' || sep || ')?' ELSE '' END ORDER BY position)
           FROM unnest(regexp_split_to_array(ltrim(phone_digits, '+'), '')) WITH ORDINALITY AS split(digit, position))
       || '(?!' || any_digit || ')'
   FROM parts;
