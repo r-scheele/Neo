@@ -27,7 +27,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, REPLY_PRIORITY, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -120,10 +120,40 @@ export type RuntimeWorkerDependencies = {
   homesMobileAuth?: { env: RuntimeEnv; route?: ChannelRoute };
 };
 
+/**
+ * An answer to somebody who just wrote moves ahead of standard work, unless an older message to the same person
+ * is already waiting: then it queues behind that one, so the chat keeps its order.
+ */
+async function replyPriority(db: AppDatabase, phoneNumber: string): Promise<number | undefined> {
+  const key = canonicalParticipantPhoneKeyOf(phoneNumber);
+  if (!key) return undefined;
+  // Most payloads carry the number. Introductions, notifications and programme messages name the person by ID.
+  const waiting = await db.queryOne(
+    `SELECT 1 FROM outbox_commands command
+     WHERE command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1 AND command.priority > $2
+       AND (strpos(command.canonical_payload_json, $3) > 0
+         OR (command.command_type = 'domain_notification' AND command.canonical_payload_json LIKE ANY (ARRAY(
+           SELECT '%' || person.id || '%' FROM homes_participants person WHERE canonical_participant_phone_key(person.canonical_phone) = $4)))
+         OR (command.command_type = 'neo_notification' AND EXISTS (SELECT 1 FROM neo_notification_deliveries delivery
+           JOIN users person ON person.id = delivery.participant_id
+           WHERE delivery.outbox_id = command.id AND canonical_participant_phone_key(person.phone_number) = $4))
+         OR (command.command_type = 'neo_application_message' AND EXISTS (SELECT 1 FROM neo_application_messages message
+           JOIN users person ON person.id = message.recipient_user_id
+           WHERE message.outbox_id = command.id AND canonical_participant_phone_key(person.phone_number) = $4)))
+     LIMIT 1`,
+    [new Date().toISOString(), REPLY_PRIORITY, key.slice(-10), key],
+  );
+  return waiting ? undefined : REPLY_PRIORITY;
+}
+
 export function createOutboxWhatsAppProvider(
   db: AppDatabase,
   provider: WhatsAppProvider,
-  context: { sourceEventId: string; aggregateId: string; traceId: string; tenantId?: string; domain?: string; commandContractVersion?: string },
+  context: {
+    sourceEventId: string; aggregateId: string; traceId: string; tenantId?: string; domain?: string; commandContractVersion?: string;
+    /** The person whose message is being answered. Only sends to this number are replies. */
+    replyTo?: string;
+  },
 ): WhatsAppProvider {
   let sequence = 0;
   return {
@@ -155,6 +185,7 @@ export function createOutboxWhatsAppProvider(
         },
         idempotencyKey: `${context.sourceEventId}:whatsapp_response:${orderingSequence}`,
         orderingSequence,
+        priority: context.replyTo === message.toPhoneNumber ? await replyPriority(db, message.toPhoneNumber) : undefined,
         provider: provider.name,
         traceId: context.traceId,
       });
@@ -355,6 +386,7 @@ async function enqueueWhatsAppFlowFailureFallback(
     },
     idempotencyKey: `${command.idempotencyKey}:flow_failure_fallback`,
     orderingSequence: command.orderingSequence + 1,
+    priority: command.priority === REPLY_PRIORITY ? await replyPriority(db, fallback.toPhoneNumber) : undefined,
     provider: command.provider,
     traceId: command.traceId,
   });
@@ -784,7 +816,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
         || (inbound.channelRoute?.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
       const deliveryProvider = useOutbox
-        ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId })
+        ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId, replyTo: inbound.fromPhoneNumber })
         : routeProvider;
       const provider = inbound.channelAddress
         ? createRoutedWhatsAppProvider(deliveryProvider, inbound.channelAddress, inbound.channelRoute?.routeId)
@@ -948,6 +980,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
             tenantId: event.tenantId,
             domain: "homes",
             commandContractVersion: "neo-homes-provider-commands-v1",
+            replyTo: event.payload.fromPhoneNumber,
           })
           : routeProvider;
         const provider = event.payload.channelAddress
@@ -1069,6 +1102,7 @@ async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorke
   const deliveryProvider = useOutbox
     ? createOutboxWhatsAppProvider(db, routeProvider, {
       sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId,
+      replyTo: event.payload.fromPhoneNumber,
       ...(domain === "homes" && { domain, commandContractVersion: "neo-homes-provider-commands-v1" }),
     })
     : routeProvider;
