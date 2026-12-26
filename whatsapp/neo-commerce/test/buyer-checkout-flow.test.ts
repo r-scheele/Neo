@@ -11,7 +11,7 @@ import {
   validateBuyerCheckoutFlowCompletion,
   BuyerCheckoutFlowError,
 } from "../src/buyer-checkout-flow";
-import { createProduct, createProductVariant, publishProduct, updateProductVariantForStore } from "../../../platform/neo-api/src/commerce/catalog";
+import { createProduct, createProductVariant, publishProduct, setVariantStockForStore, updateProductVariantForStore } from "../../../platform/neo-api/src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser, getUser } from "../../../platform/neo-api/src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { reviewForOrder } from "../../../platform/neo-api/src/commerce/reviews";
@@ -166,14 +166,18 @@ test("buyer_checkout opens twelve cross-seller offers, compares up to three, sho
       attributes: reviewedVariant.variant.attributes,
       price: reviewedVariant.variant.price + 100_000,
     });
+    await setVariantStockForStore(db, reviewedVariant.fixture.store.id, reviewedVariant.variant.id, { quantityAvailable: 4, reason: "count" });
     const changed = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "DETAIL", flow_token: launch.flowToken, data: { offer_id: offers[0]!.id } },
       tokenSecret: TOKEN_SECRET,
     });
     assert.equal(changed.screen, "DETAIL");
     assert.match(String(changed.data.detail_notice), /Price changed.*Review the current offer/i);
+    assert.doesNotMatch(String(changed.data.detail_notice), /stock/i);
     assert.deepEqual((await getBuyerCheckoutFlowSession(db, launch.session.id)).state.items, []);
 
+    // One fewer in stock is not a reason to ask again.
+    await setVariantStockForStore(db, reviewedVariant.fixture.store.id, reviewedVariant.variant.id, { quantityAvailable: 3, reason: "count" });
     const products = await processBuyerCheckoutFlowRequest(db, {
       request: { version: "3.0", action: "data_exchange", screen: "DETAIL", flow_token: launch.flowToken, data: { offer_id: offers[0]!.id } },
       tokenSecret: TOKEN_SECRET,

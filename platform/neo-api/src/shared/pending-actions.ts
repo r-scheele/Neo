@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
+import type { ReviewedItemDetails } from "../commerce/checkout-review";
 import type { AppDatabase } from "./db";
 import type { Currency, LogisticsProviderName, OrderStatus, PaymentStatus } from "./domain";
 
@@ -48,8 +49,20 @@ export type PendingPlaceOrderItem = {
   productTitle: string;
   quantity: number;
   unitPrice: number;
+  /** Read only for reviews without `reviewed`, and by servers from before it. */
   variantUpdatedAt: string;
   availableForSale: number;
+  /** Missing in reviews made before these details were kept. */
+  reviewed?: ReviewedItemDetails;
+};
+
+/** One thing that changed since the review before this one, in the words the buyer reads. `item` counts from 1; without it the change is about the whole order. */
+export type PendingOrderChange = {
+  kind: "total" | "price" | "delivery" | "option" | "name" | "shop" | "details" | "description" | "picture" | "stock";
+  item?: number;
+  lines: string[];
+  /** The old amount of a price or total. */
+  was?: number;
 };
 
 export type PendingPlaceOrderPayload = {
@@ -79,6 +92,8 @@ export type PendingPlaceOrderPayload = {
     variantUpdatedAt: string;
   };
   items?: PendingPlaceOrderItem[];
+  /** Only in a review that replaced an older one. */
+  changes?: PendingOrderChange[];
   expiresAt: string;
 };
 
