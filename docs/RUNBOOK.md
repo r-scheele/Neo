@@ -84,6 +84,8 @@ Then refresh the checkout screen in the app and tap Activate.
 - Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
 - `100_homes_alert_priority.sql` adds `outbox_commands.priority` (default 100) so a paid
   priority-10 alert can be claimed before standard work.
+  An answer to somebody who just wrote is queued at 50, unless an older message to the same person is
+  waiting. Every fifth claim gives replies no head start, so standard work still goes out when replies are constant.
 - `npm run db:start` and `npm test` default to Docker container `neo-postgres-test` on
   `127.0.0.1:5432/neo_test`. Override `NEO_TEST_POSTGRES_URL` when targeting a custom local port
   (such as `127.0.0.1:5549/neo_test`) or a dedicated per-worktree database (`neo_test_<issue>`).

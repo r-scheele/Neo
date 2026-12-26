@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
 
-import { ProviderResponseError, TransientProviderError, claimNextInboxEvent, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { ProviderResponseError, REPLY_PRIORITY, TransientProviderError, claimNextInboxEvent, claimNextOutboxCommand, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, replayOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { openDatabase, openTestDatabase, runMigrations } from "../src/shared/db";
 import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers, receiveWhatsAppCallback, WebhookReceiptError, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
@@ -902,6 +902,7 @@ test("a rejected Meta Flow preserves error details and automatically delivers it
       },
       idempotencyKey: "fashion-source-event:whatsapp_response:0",
       orderingSequence: 0,
+      priority: REPLY_PRIORITY,
       provider: provider.name,
     })).command;
     await db.execute(
@@ -932,6 +933,7 @@ test("a rejected Meta Flow preserves error details and automatically delivers it
     assert.ok(fallbackRow);
     const pendingFallback = await getOutboxCommand<WhatsAppSendCommandPayload>(db, fallbackRow.id);
     assert.equal(pendingFallback.status, "pending");
+    assert.equal(pendingFallback.priority, REPLY_PRIORITY);
     assert.equal(pendingFallback.payload.chatSessionId, seeded.session.id);
 
     await runDurableWorkerOnce(db, handlers);
@@ -1098,6 +1100,95 @@ test("a cross-conversation seller notification is not superseded by seller recen
     assert.equal(delivered.status, "completed");
     assert.equal(delivered.providerReference, "provider-cross-conversation-2");
     assert.deepEqual(attemptedBodies, ["Existing seller reply", "New Neo order NEO-TEST was created."]);
+  } finally {
+    await db.close();
+  }
+});
+
+test("an answer to a buyer who just wrote is a reply; every other send keeps the standard place", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: mockWhatsAppProvider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true,
+  });
+  try {
+    await enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "other-person", payload: { message: { toPhoneNumber: "+2348000000061" } },
+      idempotencyKey: "alert-for-somebody-else", orderingSequence: 0, provider: "mock",
+    });
+    const rawBody = JSON.stringify({ eventId: "reply-priority", providerMessageId: "reply-priority", fromPhoneNumber: "+2348000000060", messageType: "text", body: "Hello Neo" });
+    await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+    await handlers.inbox((await claimNextInboxEvent(db, "turn"))!);
+    const reply = await db.queryOne<{ priority: number }>("SELECT priority FROM outbox_commands WHERE aggregate_id LIKE '%8000000060'");
+    assert.equal(reply?.priority, REPLY_PRIORITY);
+
+    const send = async (sourceEventId: string, toPhoneNumber: string, replyTo?: string) => {
+      const provider = createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId, aggregateId: sourceEventId, traceId: sourceEventId, replyTo });
+      await provider.sendMessage({ toPhoneNumber, messageType: "text", body: "Order update" });
+      return (await db.queryOne<{ priority: number }>("SELECT priority FROM outbox_commands WHERE aggregate_id = $1", [sourceEventId]))?.priority;
+    };
+    assert.equal(await send("payment-notice", "+2348000000062"), 100);
+    assert.equal(await send("notice-to-the-other-side", "+2348000000063", "+2348000000064"), 100);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a reply never passes an older message waiting for the same person", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let count = 0;
+  // Each case is a new person with one older row, then a reply. Returns the reply priority.
+  const replyAfter = async (older: { commandType?: "whatsapp_send" | "payment_initialize" | "domain_notification" | "neo_notification" | "neo_application_message"; byPerson?: boolean; priority?: number; status?: string; notBefore?: string }) => {
+    const index = ++count;
+    const phone = `+23480000007${String(index).padStart(2, "0")}`;
+    const person = `person-${index}`;
+    const at = "2026-07-14T10:00:00.000Z";
+    const { command } = await enqueueOutboxCommand(db, {
+      commandType: older.commandType ?? "whatsapp_send", aggregateType: "older", aggregateId: `older-${index}`,
+      payload: older.byPerson ? { recipientParticipantId: person } : { message: { toPhoneNumber: phone } },
+      idempotencyKey: `older-${index}`, orderingSequence: 0, priority: older.priority, provider: "mock", now: at, notBefore: older.notBefore,
+    });
+    if (older.status) await db.execute("UPDATE outbox_commands SET status = $1 WHERE id = $2", [older.status, command.id]);
+    await db.transaction(async (tx) => {
+      // Only the columns the reply lookup reads matter here, so the parent rows are left out.
+      await tx.execute("SET LOCAL session_replication_role = replica");
+      await tx.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) VALUES ($1, 'neo', $2, 'whatsapp', $3, $3)", [person, phone, at]);
+      await tx.execute("INSERT INTO users (id, phone_number, roles_json, created_at, updated_at) VALUES ($1, $2, '[]', $3, $3)", [person, phone, at]);
+      if (older.commandType === "neo_notification") await tx.execute(
+        "INSERT INTO neo_notification_deliveries (id, participant_id, route_id, outbox_id, created_at, updated_at) VALUES ($1, $1, 'route', $2, $3, $3)", [person, command.id, at]);
+      if (older.commandType === "neo_application_message") await tx.execute(
+        `INSERT INTO neo_application_messages (id, workspace_id, instance_id, submission_id, recipient_user_id, channel, purpose, template_id, occurrence_key, outbox_id, status, estimated_minor_units, currency, created_at)
+         VALUES ($1, 'w', 'i', 's', $1, 'whatsapp', 'utility', 't', $1, $2, 'queued', 0, 'NGN', $3)`, [person, command.id, at]);
+    });
+    await createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId: `turn-${index}`, aggregateId: phone, traceId: `turn-${index}`, replyTo: phone })
+      .sendMessage({ toPhoneNumber: phone, messageType: "text", body: "Reply" });
+    return (await db.queryOne<{ priority: number }>("SELECT priority FROM outbox_commands WHERE aggregate_id = $1", [phone]))?.priority;
+  };
+  try {
+    assert.equal(await replyAfter({}), 100, "an alert, photo or reply queued before this change");
+    assert.equal(await replyAfter({ status: "retry" }), 100, "a retry that is due");
+    assert.equal(await replyAfter({ commandType: "domain_notification", byPerson: true }), 100, "an introduction, which names the person by ID");
+    assert.equal(await replyAfter({ commandType: "neo_notification", byPerson: true }), 100, "a notification");
+    assert.equal(await replyAfter({ commandType: "neo_application_message", byPerson: true }), 100, "a programme message");
+    // In an equal place the older row goes first. The last two kinds need their own workers, so they are not claimed here.
+    const order: string[] = [];
+    for (let command = await claimNextOutboxCommand(db, "worker"); command; command = await claimNextOutboxCommand(db, "worker")) order.push(command.aggregateId);
+    for (let index = 1; index <= 3; index++) {
+      assert.ok(order.includes(`older-${index}`));
+      assert.ok(order.indexOf(`older-${index}`) < order.indexOf(`+23480000007${String(index).padStart(2, "0")}`), `person ${index}: ${order.join(", ")}`);
+    }
+
+    assert.equal(await replyAfter({ status: "retry", notBefore: "2099-01-01T00:00:00.000Z" }), 100, "a retry that is not due yet");
+    assert.equal(await replyAfter({ status: "processing" }), 100, "a message being sent now");
+    assert.equal(await replyAfter({ commandType: "payment_initialize" }), REPLY_PRIORITY, "a payment job is not a message, so checkout replies stay ahead");
+    assert.equal(await replyAfter({ priority: 10 }), REPLY_PRIORITY, "a paid-pass alert already goes first");
+    assert.equal(await replyAfter({ priority: 20 }), REPLY_PRIORITY, "an action-required notification already goes first");
+    assert.equal(await replyAfter({ notBefore: "2099-01-01T00:00:00.000Z" }), REPLY_PRIORITY, "a deferred row is not due");
+    assert.equal(await replyAfter({ status: "dead_letter" }), REPLY_PRIORITY, "a dead row will not be sent");
+    assert.equal(await replyAfter({ status: "completed" }), REPLY_PRIORITY, "a finished row was sent");
   } finally {
     await db.close();
   }

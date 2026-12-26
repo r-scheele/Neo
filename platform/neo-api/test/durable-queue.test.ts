@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   AmbiguousProviderError,
+  REPLY_PRIORITY,
   TransientProviderError,
   claimNextInboxEvent,
   claimNextOutboxCommand,
@@ -317,6 +318,33 @@ test("a dead-lettered WhatsApp send does not freeze later replies while conseque
     assert.equal(claimedFirstPayment?.id, firstPayment.id);
     await failOutboxCommand(db, claimedFirstPayment!, new Error("Payment initialization was rejected"));
     assert.equal(await claimNextOutboxCommand(db, "payment-worker"), undefined);
+  } finally {
+    await db.close();
+  }
+});
+
+test("replies go ahead of waiting alerts, behind paid and action-required sends, and never hold alerts back for good", async () => {
+  const db = await queueDb();
+  try {
+    const add = async (name: string, minute: number, priority?: number) => enqueueOutboxCommand(db, {
+      commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: name, payload: { body: name },
+      idempotencyKey: name, orderingSequence: 0, priority, provider: "meta", now: `2026-07-14T10:${String(minute).padStart(2, "0")}:00.000Z`,
+    });
+    for (let index = 0; index < 10; index++) await add(`alert-${index}`, index);
+    for (let index = 0; index < 10; index++) await add(`reply-${index}`, 20 + index, REPLY_PRIORITY);
+    await add("action-required", 40, 20);
+    await add("paid-pass", 41, 10);
+
+    const claimed: string[] = [];
+    for (let index = 0; index < 12; index++) {
+      const command = await claimNextOutboxCommand(db, "whatsapp-worker", { now: "2026-07-14T11:00:00.000Z" });
+      claimed.push(command!.aggregateId);
+      await completeOutboxCommand(db, command!.id);
+    }
+    assert.deepEqual(claimed.slice(0, 2), ["paid-pass", "action-required"]);
+    // Ten claims in a row hold two alert turns wherever the count started.
+    assert.deepEqual(claimed.slice(2).filter((name) => name.startsWith("alert")), ["alert-0", "alert-1"]);
+    assert.deepEqual(claimed.slice(2).filter((name) => name.startsWith("reply")), Array.from({ length: 8 }, (_, index) => `reply-${index}`));
   } finally {
     await db.close();
   }
