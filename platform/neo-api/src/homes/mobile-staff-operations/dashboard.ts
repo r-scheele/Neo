@@ -118,10 +118,10 @@ export async function staffPerformanceDashboard(
   );
   const publicationToFirstInterestSecondsAverage = await scalar(
     `SELECT AVG(EXTRACT(EPOCH FROM (first_interest.expressed_at::timestamptz - listings.published_at::timestamptz))) AS value
-     FROM homes_listings listings JOIN LATERAL (
-       SELECT MIN(interests.expressed_at) AS expressed_at FROM homes_interests interests
-       WHERE interests.tenant_id = listings.tenant_id AND interests.listing_id = listings.id AND interests.expressed_at IS NOT NULL
-     ) first_interest ON first_interest.expressed_at IS NOT NULL
+     FROM homes_listings listings JOIN (
+       SELECT interests.listing_id, MIN(interests.expressed_at) AS expressed_at FROM homes_interests interests
+       WHERE interests.tenant_id = $1 AND interests.expressed_at IS NOT NULL GROUP BY interests.listing_id
+     ) first_interest ON first_interest.listing_id = listings.id
      WHERE listings.tenant_id = $1 AND listings.published_at IS NOT NULL ${inWindow("listings.published_at")}
        AND (listings.area_label = $4 OR $4::text IS NULL)`,
   );
