@@ -694,9 +694,15 @@ test("Homes deliveries cannot lock up with the requests and erasures that wait f
       assert.equal(checks, 2, "one blocked check, and the other workspace's own");
       assert.deepEqual(await states(), Array(3).fill({ status: "pending", attempts: 0 }));
 
-      // An alert past its wait limit still tries, and uses its normal attempts.
+      // An alert past its wait limit waits for the others' block too. Its own blocked try then uses an attempt, so it cannot wait for ever.
       const lateId = await queueAlert(late, home.id, tenantId);
       await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(Date.now() - 15 * 60_000).toISOString(), lateId]);
+      await drain();
+      assert.equal(checks, 2);
+      const waited = await getOutboxCommand(db, lateId);
+      assert.deepEqual([waited.status, waited.attempts], ["pending", 0]);
+      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = ANY($2::text[])", [new Date(start + 62_000).toISOString(), ids]);
+      setTime(start + 32_000);
       await drain();
       assert.equal(checks, 3);
       const tried = await getOutboxCommand(db, lateId);
@@ -704,7 +710,7 @@ test("Homes deliveries cannot lock up with the requests and erasures that wait f
 
       release();
       await held;
-      setTime(start + 31_000);
+      setTime(start + 63_000);
       await drain();
       assert.deepEqual(sent.sort(), [...waiting, late, other, reply].sort());
       assert.deepEqual(await states(), Array(3).fill({ status: "completed", attempts: 1 }));

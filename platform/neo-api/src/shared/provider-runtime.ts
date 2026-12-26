@@ -299,13 +299,14 @@ type HomesAllowanceWait = { limitMs: number; blockedUntil: Map<string, number>; 
 /**
  * Binds the allowance check that runs just before a Homes notification is sent. Nothing has been sent yet, so a
  * blocked, lost or restarting database waits without using an attempt. After `wait.limitMs` it uses the normal attempts.
- * One blocked try makes the workspace's other alerts wait too, so they do not each hold a worker lane for seconds.
+ * One blocked try makes the workspace's other alerts wait too, whatever their age, so they do not each hold a worker
+ * lane for seconds. Each kind of notification sends one message; one that sends more could repeat the first here.
  */
 function bindHomesAllowance(command: OutboxCommand, wait: HomesAllowanceWait, check: () => Promise<void>): () => Promise<void> {
   const bound = bindReservedConnection(check);
   return async () => {
     const until = wait.blockedUntil.get(command.tenantId) ?? 0;
-    if (until > Date.now() && Date.now() - Date.parse(command.createdAt) < wait.limitMs) {
+    if (until > Date.now()) {
       throw wait.blocked = new DeferredCommandError(new Date(until).toISOString(), "Homes message allowance is blocked.");
     }
     try {
