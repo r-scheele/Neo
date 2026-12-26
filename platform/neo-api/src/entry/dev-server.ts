@@ -342,6 +342,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const notifications: NotificationRuntime = {
     enabled: notificationsEnabled,
     environment: env.APP_ENV,
+    whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
     routes: whatsappRoutesById,
     maxTemplateAgeMs: (env.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? 24) * 3_600_000,
     adapters: new Map([...whatsappProvidersByRouteId].filter(([, provider]) => notificationsEnabled && provider.name === "mock")
@@ -352,7 +353,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     domainQueueRegistrations: [
       ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
-        recipients: new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
+        recipients: env.STAGING_OPEN_ACCESS_ENABLED ? undefined : new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
         async certifyRoute(tx, routeId) {
           const target = whatsappCertificationTargetsByRouteId.get(routeId);
           if (!target) throw new Error("Staging application messaging requires a configured WhatsApp route.");
@@ -866,6 +867,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
             channelRoutes: whatsappChannelRoutes,
             registrationProgrammes,
             environment: env.APP_ENV,
+            whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
             allowMockNotificationRoute: notificationsEnabled,

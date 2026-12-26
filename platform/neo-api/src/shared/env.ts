@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
@@ -84,6 +85,7 @@ export type RuntimeEnv = {
   PROCESS_ROLE?: ProcessRole;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
+  NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -107,6 +109,7 @@ export type RuntimeEnv = {
   HOMES_ACCESS_SANDBOX_SECRET?: string;
   HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
+  STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -345,6 +348,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
     issues,
   );
+  const stagingOpenAccessEnabled = readBoolean(source.STAGING_OPEN_ACCESS_ENABLED, false, "STAGING_OPEN_ACCESS_ENABLED", issues);
   const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
@@ -390,6 +394,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
     issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
   }
+  const accountTimeZone = source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim() || undefined;
+  if (accountTimeZone && !isTimezone(accountTimeZone)) issues.push("NEO_WHATSAPP_ACCOUNT_TIMEZONE must be an IANA time zone.");
   if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
     issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
   }
@@ -430,6 +436,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -463,6 +470,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PROCESS_ROLE: processRole,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
+    NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
@@ -721,7 +729,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
-    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()) return true;
+    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
+    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true") return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -735,6 +744,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");

@@ -461,6 +461,7 @@ type WhatsAppCallbackInput = {
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
   environment?: AppEnv;
+  whatsappAccountTimeZone?: string;
 };
 type WhatsAppStatusReceiver = (verifiedReceipts: readonly MetaWhatsAppStatusReceipt[]) => Promise<boolean>;
 type WhatsAppInboxReceipt = Awaited<ReturnType<typeof receiveInboxEvent>>;
@@ -491,6 +492,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     });
     const notificationStatus = await receiveVerifiedNotificationStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
+      input.whatsappAccountTimeZone,
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
       if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;

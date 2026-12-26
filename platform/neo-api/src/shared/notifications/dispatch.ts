@@ -9,6 +9,7 @@ import {
 import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
 import { notificationCategory, type NotificationIntent } from "./contract";
+import { estimateNotificationCost, recordNotificationCost } from "./cost";
 import { guardNotificationContent } from "./disclosure";
 import { loadJobReportCopy, type JobReportCopy } from "./job-report";
 import { decideNotificationDelivery, notificationSuppression, type DeliveryEligibility } from "./policy";
@@ -62,6 +63,8 @@ export type NotificationRuntime = {
   hasEntitlement?: (db: AppDatabase, intent: NotificationIntent, now: string) => Promise<boolean>;
   hasBudget?: (db: AppDatabase, intents: readonly NotificationIntent[], cost: Cost, now: string) => Promise<boolean>;
   onSendOutcome?: (observation: SendObservation) => void | Promise<void>;
+  /** The Meta account billing time zone. Without it, delivered service messages stay unpriced. */
+  whatsappAccountTimeZone?: string;
 };
 
 export function notificationQueue(runtime: NotificationRuntime) {
@@ -133,9 +136,11 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       const now = clock();
       if (previous.state === "started" || previous.state === "unknown") {
         await markAttemptUnknown(tx, current.id, previous.id, previous.provider_reference, now);
+        await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
         await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", previous.provider_reference ?? undefined), now);
       } else {
         await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
+        await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
       }
       return;
     }
@@ -219,6 +224,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
         await recordProviderMarketingOptOut(tx, delivery.participant_id);
       }
     }
+    await recordNotificationCost(tx, prepared.attemptId, runtime.whatsappAccountTimeZone);
     return true;
   })).catch(async () => {
     await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
@@ -226,6 +232,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       if (!await canUseClaim(tx, command, now)) return;
       await markAttemptUnknown(tx, delivery.id, prepared.attemptId, null, now);
       await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt."), now);
+      await recordNotificationCost(tx, prepared.attemptId, runtime.whatsappAccountTimeZone);
     })).catch(() => { throw new AmbiguousProviderError("Notification outcome requires a receipt."); });
     result = { outcome: "unknown" };
     return true;
@@ -310,24 +317,41 @@ async function prepareAttempt(
       : Math.max(...allowed.map((intent) => intent.cost.estimatedMinor ?? 0)),
     currency: first.cost.currency,
   };
-  const budgetAvailable = runtime.hasBudget ? await runtime.hasBudget(tx, allowed, cost, clock()) : cost.estimatedMinor === 0;
-  const decisionTime = clock();
-  const day = notificationDay(decisionTime, preferences.timezone ?? first.timezone);
-  const rate = await tx.queryOne<{ count: number }>(
-    `SELECT count(*)::int AS count FROM neo_notification_attempts attempt
-     JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
-     WHERE delivery.participant_id = $1 AND attempt.started_at >= $2 AND attempt.started_at < $3 AND attempt.state <> 'rejected'`,
-    [first.participantId, day.start, day.end],
-  );
-  const decideAt = (at: string) => decideNotificationDelivery({
+  const preferredZone = preferences.timezone ?? first.timezone;
+  const sentToday = async (at: string) => {
+    const day = notificationDay(at, preferredZone);
+    return (await tx.queryOne<{ count: number }>(
+      `SELECT count(*)::int AS count FROM neo_notification_attempts attempt
+       JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
+       WHERE delivery.participant_id = $1 AND attempt.started_at >= $2 AND attempt.started_at < $3 AND attempt.state <> 'rejected'`,
+      [first.participantId, day.start, day.end],
+    ))?.count ?? 0;
+  };
+  const decide = (at: string, count: number, budgetAvailable: boolean) => decideNotificationDelivery({
     intents: allowed, now: at, route, preferences, consent: grant?.granted === true,
     identityValid, taskRelevant: taskRelevant && (!task?.deadline || task.deadline.getTime() > Date.parse(at)),
     entitled: true, superseded: false, duplicate: false,
     purposePausedUntil: grant?.pausedUntil, taskPausedUntil: taskPause?.pausedUntil, taskPaused: task?.state === "paused",
-    lastInboundAt: window?.last.toISOString(), sentToday: rate?.count ?? 0, providerEligible: routeValid && Boolean(adapter),
+    lastInboundAt: window?.last.toISOString(), sentToday: count, providerEligible: routeValid && Boolean(adapter),
     budgetAvailable, templates, report, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
   });
-  const decision = decideAt(decisionTime);
+  // Without a publisher estimate, price the message this send would be, and only from a rate record.
+  let deferral: ReturnType<typeof decide> | undefined;
+  if (cost.estimatedMinor === null && cost.currency === "NGN" && route) {
+    const at = clock();
+    const preview = decide(at, await sentToday(at), true);
+    // A send that must wait anyway is deferred now; its price and budget are checked when it is due.
+    if ("blocked" in preview && preview.blocked.disposition === "defer") deferral = preview;
+    if (!("blocked" in preview)) cost.estimatedMinor = await estimateNotificationCost(tx, {
+      provider: route.provider, phone, occurredAt: new Date(at),
+      category: preview.eligibility.mode === "in_session" ? "service" : notificationCategory(first.purpose),
+    });
+  }
+  const budgetAvailable = deferral ? true : runtime.hasBudget ? await runtime.hasBudget(tx, allowed, cost, clock()) : cost.estimatedMinor === 0;
+  const decisionTime = clock();
+  const count = await sentToday(decisionTime);
+  const decideAt = (at: string) => decide(at, count, budgetAvailable);
+  const decision = deferral ?? decideAt(decisionTime);
   if ("blocked" in decision) {
     const { blocked } = decision;
     if (blocked.disposition === "defer") {
@@ -407,6 +431,7 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
       if (active) {
         // A local error after committing the marker is ambiguous regardless of queue retry classification.
         await markAttemptUnknown(tx, delivery.id, active.id, active.provider_reference, now);
+        await recordNotificationCost(tx, active.id);
         await tx.execute(
           `UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', lease_owner = NULL,
              lease_expires_at = NULL, error_type = 'AmbiguousProviderError', error_message = 'Notification outcome requires a receipt.'

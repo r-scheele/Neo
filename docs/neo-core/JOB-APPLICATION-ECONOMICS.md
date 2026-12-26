@@ -103,6 +103,8 @@ The free allowance is per business number and shared with all other Neo traffic,
 
 ### Needs a live pilot before it can be trusted
 
+
+**Tailoring tokens, measured 26 December 2026.** `gpt-5.6-luna` at medium effort, reached through the signed-in Codex CLI on 20 synthetic applicants per cover-letter style, with Codex's own roughly 15,000-token overhead subtracted. Template letter: mean 786 input and 220 output tokens. Model-written letter: 890 and 350. At USD 0.20 / 1.20 per million and 1,396.96 NGN per USD, 300 applications cost about NGN 176 and NGN 251 per customer, against about NGN 1,106 for the 6,000 / 1,200 assumption, which is left in place. Not an API bill: real CVs and adverts are longer and messier, retries are not counted, and letter quality was only read, not scored.
 Browser seconds, CPU, peak memory and bytes per real permitted form (the fixture measured only its own); completion and handoff rate; tokens and model quality per tailored application; support minutes; delivered messages per customer; how much discovery is shareable; whether official feeds give 1,500 relevant results without web search; whether any employer source permits automated submission at all.
 
 ## Scenarios, strategies, scales and exchange rate
