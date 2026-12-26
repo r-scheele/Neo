@@ -401,7 +401,9 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
 }
 
 export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: unknown, now: string = new Date().toISOString()): Promise<InboxEvent> {
-  const terminal = event.attempts >= event.maxAttempts || !isTransientProviderFailure(error);
+  // A handler whose connection dropped before it saved anything can run again. After a save it may repeat an answer, so it stays visible.
+  const nothingSaved = (error as { nothingSaved?: boolean } | null)?.nothingSaved === true;
+  const terminal = event.attempts >= event.maxAttempts || !(nothingSaved || isTransientProviderFailure(error));
   const status: InboxStatus = terminal ? "dead_letter" : "retry";
   const next = terminal ? now : retryAt(event.attempts, now, event.id);
   return await db.transaction(async (transaction) => {
@@ -1304,7 +1306,8 @@ export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
+  // "Conversation state conflict": another lane changed the chat first, and the handler rolled back.
+  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network|state conflict/i.test(message);
 }
 export function isAmbiguousProviderFailure(error: unknown): boolean {
   if (error instanceof AmbiguousProviderError) return true;

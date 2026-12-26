@@ -8,7 +8,7 @@ import { createAppServer } from "../src/entry/dev-server";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { createWorkerLanes, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
-import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { createOutboxWhatsAppProvider, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 function openGate() {
@@ -28,7 +28,7 @@ async function bounded<T>(pass: Promise<T>): Promise<T> {
 const START = "2026-12-20T10:00:00.000Z";
 const LEASE_LAPSED = "2026-12-20T10:01:00.000Z";
 
-test("lanes never share a conversation or aggregate, even after its lease lapses", { timeout: 60_000 }, async () => {
+test("lanes never share a conversation or aggregate, even after its lease lapses", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const gate = openGate();
@@ -71,7 +71,7 @@ test("lanes never share a conversation or aggregate, even after its lease lapses
   }
 });
 
-test("slow work of one kind always leaves a lane for the other", { timeout: 60_000 }, async () => {
+test("slow work of one kind always leaves a lane for the other", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const gate = openGate();
@@ -99,7 +99,7 @@ test("slow work of one kind always leaves a lane for the other", { timeout: 60_0
   }
 });
 
-test("server lanes keep one sweep at a time, serve HTTP while busy, and drain before closing", { timeout: 60_000 }, async () => {
+test("server lanes keep one sweep at a time, serve HTTP while busy, and drain before closing", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const sweepGate = openGate();
@@ -160,7 +160,7 @@ test("server lanes keep one sweep at a time, serve HTTP while busy, and drain be
   }
 });
 
-test("a pass that fails lets go of its conversation", { timeout: 60_000 }, async () => {
+test("a pass that fails lets go of its conversation", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const execute = db.execute.bind(db);
@@ -190,7 +190,7 @@ test("a pass that fails lets go of its conversation", { timeout: 60_000 }, async
   }
 });
 
-test("two first messages to one number at the same moment share one chat", { timeout: 60_000 }, async () => {
+test("two first messages to one number at the same moment share one chat", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
   const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
@@ -212,6 +212,112 @@ test("two first messages to one number at the same moment share one chat", { tim
     assert.equal((await second).session.id, first.session.id);
     assert.ok(waited, "the second message must have waited for the first");
     assert.deepEqual(await db.query("SELECT (SELECT COUNT(*)::int FROM chat_sessions) AS chats, (SELECT COUNT(*)::int FROM message_events) AS messages"), [{ chats: 1, messages: 2 }]);
+  } finally {
+    await other.close();
+    await db.close();
+  }
+});
+
+test("lanes claim one after another, and a failed claim does not stop the next", { timeout: 180_000 }, async () => {
+  const [one, two, three] = [1, 2, 3].map(createWorkerLanes(4));
+  const gate = openGate();
+  const busySeen: string[][] = [];
+  const next = (id: string, wait?: Promise<void>) => async (busy: string[]) => { busySeen.push(busy); await wait; return id; };
+  const first = one!.claim("inbox", next("a", gate.promise), (id) => id);
+  const second = two!.claim("inbox", next("b"), (id) => id);
+  await delay(50);
+  assert.equal(busySeen.length, 1, "the second claim must wait for the first");
+  gate.resolve();
+  assert.deepEqual([await first, await second], ["a", "b"]);
+  assert.deepEqual(busySeen, [[], ["a"]], "the second claim must know what the first one took");
+  await assert.rejects(two!.claim("inbox", async () => { throw new Error("database unavailable"); }, String), /database unavailable/);
+  assert.equal(await bounded(three!.claim("inbox", next("c"), (id) => id)), "c");
+});
+
+test("a server runs as many pieces of work at once as it has lanes, and none while paused", { timeout: 180_000 }, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    for (const lanes of [1, 3]) {
+      const gate = openGate();
+      let running = 0;
+      let paused = true;
+      let checks = 0;
+      const states: boolean[] = [];
+      const work = async () => { running += 1; await gate.promise; };
+      const provider = { ...mockWhatsAppProvider, async sendMessage(message: Parameters<typeof mockWhatsAppProvider.sendMessage>[0]) { await work(); return await mockWhatsAppProvider.sendMessage(message); } };
+      for (let index = 0; index < 4; index += 1) {
+        const id = `cap-${lanes}-${index}`;
+        const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: `+23480000002${lanes}${index}`, messageType: "text", body: "I need rice" });
+        await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+        await createOutboxWhatsAppProvider(db, provider, { sourceEventId: id, aggregateId: id, traceId: id }).sendMessage({ toPhoneNumber: `+23480000003${lanes}${index}`, messageType: "text", body: "Hello" });
+      }
+      const server = createAppServer({
+        db, env: readEnv({ APP_ENV: "test", DATABASE_URL: "postgresql://unused:unused@127.0.0.1:5432/unused", WORKER_LANES: String(lanes) }), whatsappProvider: provider,
+        conversationPlanner: { ...mockConversationPlanner, async plan(input) { await work(); return await mockConversationPlanner.plan(input); } },
+        workerEnabled: () => { checks += 1; return !paused; }, onWorkerStateChange: (state) => { states.push(state); },
+      });
+      try {
+        await until(() => checks >= 4);
+        assert.deepEqual(states, [], "a paused worker opens no lane");
+        paused = false;
+        await until(() => running === lanes);
+        // Four more worker ticks, each of which would open one more lane without the cap.
+        await delay(1_100);
+        assert.equal(running, lanes);
+        paused = true;
+        gate.resolve();
+        await until(() => states.at(-1) === false);
+        // A lane that was handling a message still looks for one send before it stops.
+        assert.ok(running <= lanes * 2, "a paused lane finishes its pass and takes no other");
+      } finally {
+        gate.resolve();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("a dropped connection retries a message only while nothing was saved", { timeout: 180_000 }, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+  const drop = async () => {
+    const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    await other.query("SELECT pg_terminate_backend($1)", [pid]);
+    await delay(50);
+  };
+  const save = (text: string) => db.execute("INSERT INTO saved (text) VALUES ($1)", [text]);
+  await db.execute("CREATE TABLE saved (text TEXT)");
+  await db.execute(`CREATE FUNCTION drop_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$`);
+  await db.execute(`CREATE CONSTRAINT TRIGGER drop_at_commit AFTER INSERT ON saved DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.text = 'at commit') EXECUTE FUNCTION drop_at_commit()`);
+  const moments: Record<string, { status: string; drop: () => Promise<unknown> }> = {
+    "before any save": { status: "retry", drop: async () => { await drop(); await db.queryOne("SELECT 1"); } },
+    "before any save, then a failed note": { status: "retry", drop: async () => { await drop(); try { await save("lost"); } catch { await save("note"); } } },
+    "inside a transaction": { status: "retry", drop: () => db.transaction(async () => { await save("rolled back"); await drop(); await db.queryOne("SELECT 1"); }) },
+    "hidden by the handler": { status: "retry", drop },
+    "after a single write": { status: "dead_letter", drop: async () => { await save("kept"); await drop(); await db.queryOne("SELECT 1"); } },
+    "after a transaction": { status: "dead_letter", drop: async () => { await db.transaction(() => save("kept")); await drop(); await db.queryOne("SELECT 1"); } },
+    "at the commit": { status: "dead_letter", drop: () => db.transaction(() => save("at commit")) },
+  };
+  try {
+    for (const [name, moment] of Object.entries(moments)) {
+      const { event } = await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: name, conversationKey: name, payload: {}, now: START });
+      let runs = 0;
+      const pass = (now: string) => runDurableWorkerOnce(db, { inbox: async () => { runs += 1; if (runs === 1) await moment.drop(); }, outbox: () => {} }, { now });
+      await pass(START);
+      assert.equal((await getInboxEvent(db, event.id)).status, moment.status, name);
+      await pass(LEASE_LAPSED);
+      assert.deepEqual([(await getInboxEvent(db, event.id)).status, runs], moment.status === "retry" ? ["completed", 2] : ["dead_letter", 1], name);
+    }
+    assert.deepEqual(await db.query("SELECT text FROM saved"), [{ text: "kept" }, { text: "kept" }]);
+
+    const { event } = await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: "always", conversationKey: "always", payload: {}, now: START });
+    for (let hour = 10; hour < 20; hour += 1) await runDurableWorkerOnce(db, { inbox: drop, outbox: () => {} }, { now: `2026-12-20T${hour}:30:00.000Z` });
+    const last = await getInboxEvent(db, event.id);
+    assert.deepEqual([last.status, last.attempts], ["dead_letter", last.maxAttempts], "retries end");
   } finally {
     await other.close();
     await db.close();

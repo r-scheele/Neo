@@ -3394,6 +3394,7 @@ async function ensureWhatsAppPaymentConfirmations(
     const sellerSession = await latestWhatsAppDomainSession(transaction, merchant.whatsappNumber, "commerce")
       ?? await getOrCreateWhatsAppSession(transaction, merchant.whatsappNumber, now);
     // Both chats are locked in one order and the buyer's is read again, so what a message saved a moment ago is kept.
+    // The new version makes a message that read the chat before this notice start again.
     await transaction.query("SELECT id FROM chat_sessions WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE", [[buyerChat.id, sellerSession.id]]);
     const session = await getChatSession(transaction, buyerChat.id);
     const metadata = readChatMetadata(session);
@@ -3412,7 +3413,7 @@ async function ensureWhatsAppPaymentConfirmations(
     await transaction.execute(
       `UPDATE chat_sessions
        SET user_id = $1, role_context = 'buyer', current_intent = 'buyer_discovery', state = 'buyer_order_paid',
-           metadata_json = $2, last_message_at = $3
+           metadata_json = $2, last_message_at = $3, state_version = state_version + 1
        WHERE id = $4`,
       [user.id, JSON.stringify(nextMetadata), now, session.id],
     );

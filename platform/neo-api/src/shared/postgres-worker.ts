@@ -24,6 +24,9 @@ let testSchema: string | undefined;
 let dropSchemaOnClose = false;
 const transactions = new Map<string, { client: PoolClient; owned: boolean }>();
 const locks = new Map<string, { client: PoolClient; key: string; owned: boolean; transactional: boolean }>();
+// Tells a dropped advisory-lock connection whose work can safely run again from one that may have saved something.
+const broken = new WeakSet<PoolClient>();
+const saved = new WeakSet<PoolClient>();
 
 parentPort?.on("message", (request: Request) => { void handle(request); });
 
@@ -32,8 +35,8 @@ async function handle(request: Request): Promise<void> {
     const result = await execute(request);
     parentPort?.postMessage({ ok: true, ...result, requestId: request.requestId });
   } catch (error) {
-    const typed = error as Error & { code?: string };
-    parentPort?.postMessage({ ok: false, error: { name: typed.name, message: typed.message, code: typed.code }, requestId: request.requestId });
+    const typed = error as Error & { code?: string; nothingSaved?: boolean };
+    parentPort?.postMessage({ ok: false, error: { name: typed.name, message: typed.message, code: typed.code, nothingSaved: typed.nothingSaved }, requestId: request.requestId });
   }
 }
 
@@ -50,7 +53,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     }
     pool = new Pool({ connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
-    pool.on("connect", (client) => client.on("error", () => {}));
+    pool.on("connect", (client) => client.on("error", () => { broken.add(client); }));
     pool.on("error", () => {});
     await pool.query("SELECT 1");
     return {};
@@ -59,7 +62,9 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   if (request.operation === "query") {
     const client = request.transactionId ? transactions.get(request.transactionId)?.client : request.lockId ? locks.get(request.lockId)?.client : undefined;
     if ((request.transactionId || request.lockId) && !client) throw new Error("Postgres query connection is not active.");
-    const result = await (client ?? activePool).query(required(request.sql, "SQL"), request.params ?? []);
+    const sql = required(request.sql, "SQL");
+    if (client && !request.transactionId && !broken.has(client) && !/^\s*SELECT\b/i.test(sql)) saved.add(client);
+    const result = await (client ?? activePool).query(sql, request.params ?? []);
     return { rows: result.rows, rowCount: result.rowCount ?? 0 };
   }
   if (request.operation === "begin") {
@@ -74,6 +79,8 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const id = required(request.transactionId, "Transaction id");
     const transaction = transactions.get(id);
     if (!transaction) throw new Error("Postgres transaction is not active.");
+    // Marked before it is sent: a commit whose answer is lost may still have been saved.
+    if (request.operation === "commit" && !broken.has(transaction.client)) saved.add(transaction.client);
     try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); }
     finally { transactions.delete(id); if (transaction.owned) transaction.client.release(); }
     return {};
@@ -84,6 +91,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const client = held?.client ?? await activePool.connect();
     const lockId = randomUUID();
     const key = required(request.key, "Advisory lock key");
+    if (!held) saved.delete(client);
     try {
       const fn = request.tryLock
         ? request.transactionId ? "pg_try_advisory_xact_lock" : "pg_try_advisory_lock"
@@ -103,6 +111,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
     try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); }
+    catch (error) { throw Object.assign(error as Error, { nothingSaved: !saved.has(lock.client) }); }
     finally { locks.delete(lockId); if (lock.owned) lock.client.release(); }
     return {};
   }

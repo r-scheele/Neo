@@ -268,7 +268,7 @@ type WorkerRequest = {
 };
 type WorkerResponse = {
   ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
-  error?: { name: string; message: string; code?: string };
+  error?: { name: string; message: string; code?: string; nothingSaved?: boolean };
 };
 
 function sqliteSql(sql: string): string { return sql.replace(/\$(\d+)/g, "?"); }
@@ -291,9 +291,10 @@ function workerExecArgv(args: string[]): string[] {
   }
   return allowed;
 }
-function workerError(response: WorkerResponse): Error & { code?: string } {
-  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string };
+function workerError(response: WorkerResponse): Error & { code?: string; nothingSaved?: boolean } {
+  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string; nothingSaved?: boolean };
   error.name = response.error?.name ?? "PostgresError";
   error.code = response.error?.code;
+  if (response.error?.nothingSaved) error.nothingSaved = true;
   return error;
 }

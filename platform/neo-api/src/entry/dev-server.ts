@@ -1199,6 +1199,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const server = createAppServer({ db, env });
   server.once("close", () => { void db.close(); });
 
+  if (env.PROCESS_ROLE !== "web") console.log(`Neo worker lanes: ${env.WORKER_LANES ?? 1}`);
   if (env.PROCESS_ROLE === "worker") {
     console.log("Neo durable worker running without an HTTP listener.");
   } else {
