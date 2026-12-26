@@ -10,6 +10,7 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, Whats
 import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-demand-conversation";
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
 import { resolveHomesJourneyReply } from "./homes-offer-replies";
+import { routeHomesDecline } from "./homes-refusals";
 import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
@@ -63,6 +64,14 @@ export async function processHomesConversation(
   input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
 ): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
+  const declined = await routeHomesDecline(db, input);
+  if (declined) {
+    const next = { ...input, event: { ...input.event, body: declined.body } };
+    const answered = declined.owner === "supply" ? await processHomesSupplyConversation(db, next)
+      : declined.owner === "connection" ? await processHomesConnectionConversation(db, next)
+        : await processHomesDemandConversation(db, { ...next, skipOfferResolution: declined.body.startsWith("homes:") });
+    if (answered) return answered;
+  }
   // Consume an engine-rendered offer tap before any vertical routing so a stale/foreign tap is
   // never read as free text by the supply, connection, or renter handlers.
   const journey = await resolveHomesJourneyReply(db, input);
@@ -77,10 +86,9 @@ export async function processHomesConversation(
   const features = input.features ?? { supply: true, demand: true, matching: true };
   const body = input.event.body?.trim() ?? "";
   // A publish review's own buttons belong to the listing even when a newer search draft is open.
-  if (features.supply && /^(?:cancel:)?confirm:homes:publish_listing:/.test(body)) return await processHomesSupplyConversation(db, input);
+  if (features.supply && /^confirm:homes:publish_listing:/.test(body)) return await processHomesSupplyConversation(db, input);
   if (features.supply && (body.startsWith("homes:listing-relationship:") || (!isHomesDemandIntent(body) && isRentalListingDescription(body)))) return await processHomesSupplyConversation(db, input);
-  // Declining is honoured with matching off too: photo permissions use the same button.
-  if (features.matching || body.startsWith("homes:connection:not-now")) {
+  if (features.matching) {
     const connection = await processHomesConnectionConversation(db, input);
     if (connection) return connection;
   }

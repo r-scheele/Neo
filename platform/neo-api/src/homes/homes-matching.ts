@@ -418,7 +418,7 @@ export async function stageHomesInterest(db: AppDatabase, input: {
   const costSummary = costsListing ? homesCostBreakdown(costListing(costsListing), await matchCostFees(db, input.tenantId, match.listingId)).lines.join("\n") : "Total package not confirmed";
   const summary = costSummary + "\n\n" + `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person who listed this apartment also consents.`;
   const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: interest.id, sessionId: input.conversationIdentity, actionType: "express_interest" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "express_interest", actorId: input.actorId, subjectType: "homes_interest", subjectId: interest.id,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, listingId: match.listingId, listingVersion: match.listingVersion, subscriptionId: match.subscriptionId, subscriptionVersion: match.subscriptionVersion, seekerParticipantId: input.seekerParticipantId, eligibilityDigest: match.eligibilityDigest },
@@ -456,11 +456,11 @@ export async function stageHomesListerConsent(db: AppDatabase, input: {
   if (!interest || interest.status !== "expressed" || match.status !== "interested" || match.listerParticipantId !== input.listerParticipantId || !(await currentMatchEligibility(db, match.id, now, true))) throw new Error("Homes introduction consent requires a current expressed interest for this lister.");
   const summary = `A qualified searcher asked to connect about your listing. Share both WhatsApp numbers with each other? The workflow ends after introduction.`;
   const open = await findOpenDomainConfirmation(db, CONSENT_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, actionType: "consent_introduction" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, CONSENT_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "consent_introduction", actorId: input.actorId, subjectType: "homes_interest", subjectId: input.interestId,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, interestId: input.interestId, listingId: match.listingId, listingVersion: match.listingVersion, listerParticipantId: input.listerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}${input.sourceEventId ? `:${input.sourceEventId}` : ""}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}:${input.sourceEventId ?? input.expiresAt}`, now,
   });
   return { summary, token: confirmation.token };
 }

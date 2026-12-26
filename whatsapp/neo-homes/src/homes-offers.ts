@@ -4,6 +4,7 @@ import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/sh
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import {
   DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
+  normalizeReplyText,
   renderPresentation,
   type Interaction,
   type PresentationOffer,
@@ -28,6 +29,11 @@ const OFFER_RETIRED_EVENT = "search_offer_retired";
 
 export type HomesOfferInput = { tenantId: string; sourceEventId: string; traceId: string; event: Pick<WhatsAppInboundWebhookEvent, "fromPhoneNumber"> };
 export type HomesOfferTarget = { subscriptionId: string; participantId: string; version: number };
+
+/** A whole message that turns down what was just asked. */
+export function isHomesRefusal(body: string): boolean {
+  return /^(?:no|nope|nah|no,? thanks|no,? thank you|no alerts|not now|cancel|never ?mind|(?:don['’]?t|do not) (?:share|confirm|notify me)(?: (?:it|this|my (?:contact|number|details)))?)[.!]*$/.test(normalizeReplyText(body));
+}
 
 /** A worker retry with the same sourceEventId renders the same offer, so either delivered copy's buttons work. */
 export function homesOfferId(sourceEventId: string): string {
@@ -92,6 +98,18 @@ export async function retireHomesOffer(db: AppDatabase, input: HomesOfferInput, 
   await insertOfferEvent(db, input, target, OFFER_RETIRED_EVENT, `${input.sourceEventId}:retire:${offerId}`, { offerId, ...answer }, now);
 }
 
+const ALERTS_DECLINED_EVENT = "search_alerts_declined";
+
+/** Kept on the search itself, so it holds whether or not the question had a stored offer. */
+export async function recordHomesAlertsDeclined(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, now: string): Promise<void> {
+  await insertOfferEvent(db, input, target, ALERTS_DECLINED_EVENT, `${input.sourceEventId}:alerts-declined`, {}, now);
+}
+
+export async function hasDeclinedHomesAlerts(db: AppDatabase, tenantId: string, subscriptionId: string): Promise<boolean> {
+  return !!(await db.queryOne<{ id: string }>("SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3 LIMIT 1",
+    [tenantId, subscriptionId, ALERTS_DECLINED_EVENT]));
+}
+
 /** True when the latest retirement of this offer was the customer declining it. */
 export async function isHomesOfferDeclined(db: AppDatabase, tenantId: string, subscriptionId: string, offerId: string): Promise<boolean> {
   const latest = await db.queryOne<{ declined: string | null }>(
@@ -112,8 +130,8 @@ async function insertOfferEvent(db: AppDatabase, input: HomesOfferInput, target:
   );
 }
 
-export type StoredHomesOffer = { offer: PresentationOffer; target: HomesOfferTarget; retired: boolean };
-type OfferRow = { metadata_json: string; subscription_id: string; participant_id: string; subscription_version: number };
+export type StoredHomesOffer = { offer: PresentationOffer; target: HomesOfferTarget; retired: boolean; createdAt: string };
+type OfferRow = { metadata_json: string; subscription_id: string; participant_id: string; subscription_version: number; created_at: string };
 
 /**
  * The participant's offer with this id, or the latest one rendered to them when no id is given.
@@ -121,7 +139,7 @@ type OfferRow = { metadata_json: string; subscription_id: string; participant_id
  */
 export async function readParticipantOffer(db: AppDatabase, input: { tenantId: string; participantId: string; offerId?: string; retryOf?: string }): Promise<StoredHomesOffer | undefined> {
   const row = await db.queryOne<OfferRow>(
-    `SELECT metadata_json, subscription_id, participant_id, subscription_version FROM homes_search_events
+    `SELECT metadata_json, subscription_id, participant_id, subscription_version, created_at FROM homes_search_events
      WHERE tenant_id = $1 AND participant_id = $2 AND event_type = $3
        AND ($4::text IS NULL OR metadata_json::jsonb ->> 'offerId' = $4)
      ORDER BY created_at DESC, subscription_version DESC, id DESC LIMIT 1`,
@@ -138,6 +156,7 @@ export async function readParticipantOffer(db: AppDatabase, input: { tenantId: s
     offer,
     target: { subscriptionId: row.subscription_id, participantId: row.participant_id, version: row.subscription_version },
     retired: await isHomesOfferRetired(db, input.tenantId, row.subscription_id, offer.offerId, input.retryOf),
+    createdAt: row.created_at,
   };
 }
 

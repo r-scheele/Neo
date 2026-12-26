@@ -46,8 +46,11 @@ import {
 import {
   HOMES_OFFER_PURPOSE,
   HOMES_OFFER_TTL_MS,
+  hasDeclinedHomesAlerts,
   isHomesOfferDeclined,
   isHomesOfferRetired,
+  isHomesRefusal,
+  recordHomesAlertsDeclined,
   renderHomesOffer,
   retireHomesOffer,
 } from "./homes-offers";
@@ -92,9 +95,12 @@ export async function processHomesDemandConversation(
   const keep = body.match(/^homes:search:keep(?::([0-9a-f-]{36}))?$/i);
   if (keep) {
     const declined = keep[1] ? await declineHomesConfirmation(db, { tenantId: input.tenantId, confirmationId: keep[1], actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, now }) : undefined;
-    const current = draft ?? (participant
-      ? (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true })).find((item) => item.status === "active" || item.status === "paused")
-      : undefined);
+    const searches = participant ? await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true }) : [];
+    const current = searches.find((item) => item.id === declined?.subjectId) ?? draft ?? searches.find((item) => item.status === "active" || item.status === "paused");
+    if (declined?.status === "already_confirmed") {
+      const choices = current?.status === "active" || current?.status === "paused" ? searchStatusChoices(current.status) : [{ id: "new home search", title: "New home search" }];
+      return response("homes_search_review_kept", homesReply(`That was already confirmed, so “Not now” did not undo it.${current ? ` Your Homes search is ${current.status}.` : ""}`, choices), 0, current?.id);
+    }
     const state = current?.status === "active" ? "active" : current?.status === "paused" ? "paused" : "private and not active";
     return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), declined?.status === "cancelled" ? 1 : 0, current?.id);
   }
@@ -188,7 +194,7 @@ export async function processHomesDemandConversation(
     return response("homes_search_input_unsupported", await renderDemandPrompt(db, input, participant!, draft, (await homesSearchMissingFields(db, scope))[0], now), 0, draft.id);
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
-    if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
+    if (missing === "notification consent" && isHomesRefusal(body)) {
       await declineConsentOffer(db, input, draft, now);
       return await requestedResults(db, input, draft, now, true);
     }
@@ -263,7 +269,9 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, moveInStart: window.moveInStart, ...(window.moveInEnd ? { moveInEnd: window.moveInEnd } : {}), sourceEventId, traceId, now }); return true;
   }
   if (missing === "notification consent") {
-    if (!/^(?:yes|i agree|consent|notify me|yes,? notify me)$/i.test(body)) return false;
+    // After a "no", only words that ask for alerts turn them on.
+    const accepted = await hasDeclinedHomesAlerts(db, scope.tenantId, search.id) ? /^(?:yes,? )?notify me[.!]*$/i : /^(?:yes|i agree|consent|notify me|yes,? notify me)$/i;
+    if (!accepted.test(body)) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationConsent: true,
       notificationPreference: search.notificationPreference ?? "standard", expiresAt: new Date(Date.parse(now) + 30 * 24 * 60 * 60_000).toISOString(), sourceEventId, traceId, now }); return true;
   }
@@ -414,6 +422,7 @@ type OfferTurn = { tenantId: string; sourceEventId: string; traceId: string; eve
 
 async function declineConsentOffer(db: AppDatabase, input: OfferTurn, draft: HomesSearchSubscription, now: string): Promise<void> {
   const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  await recordHomesAlertsDeclined(db, input, offerTarget(draft), now);
   if (current?.offer.purpose === CONSENT_OFFER_PURPOSE) await retireHomesOffer(db, input, offerTarget(draft), current.offer.offerId, now, { declined: true });
 }
 
@@ -491,7 +500,8 @@ async function resolveHomesSearchOfferReply(
 
   if (resolution.status === "resolved") return { kind: "matched", reply: resolvedBody(resolution.choice) };
   // A reply that asks anything else retires the offer so a later "1"/"the first" cannot pick today.
-  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now);
+  // A typed "no" is recorded as one here: the first retirement of a turn is the one that is kept.
+  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now, offer.purpose === CONSENT_OFFER_PURPOSE && isHomesRefusal(body) ? { declined: true } : undefined);
   return { kind: "none" };
 }
 

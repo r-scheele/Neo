@@ -191,9 +191,13 @@ The confirmation control carries the action identity and digest. Execution reche
 
 ### Declining
 
-On Homes WhatsApp, “Not now” on a confirmation offer cancels that pending confirmation for the same person and chat. The older confirm button, or its typed label, then changes nothing and says so. This covers the search action review, interest review, contact-sharing consent and photo or video permission, and it applies even when matching is off. Saying no to match alerts retires that offer in the same way, though a fresh typed opt-in still works.
+On Homes WhatsApp, saying no cancels the pending confirmation for the same person and chat. The older confirm button, or its typed label, then changes nothing and says so. This covers the search action review, interest review, contact-sharing consent, photo or video permission, listing publication and visit time acceptance.
 
-A button sent before this behaviour was added carries no confirmation id, so declining it cancels nothing and the confirmation lapses with its own window. While staff own a conversation, taps are ignored, including “Not now”. `whatsapp/neo-homes/test/homes-decline-confirmation.test.ts` checks these cases.
+Saying no means the decline button, or a typed message that is only a refusal, such as “no”, “no thanks”, “not now”, “cancel” or “don't share”. A typed refusal answers the review on screen. A permission, publication or visit review has no stored offer, so it takes the refusal only while no listing, search or renter question has moved on since. A decline is honoured even while staff own the conversation or matching is off, and a late “Not now” after a confirmation says it was already confirmed.
+
+Saying no to match alerts is kept on that search. From then on a bare “yes” does not turn alerts on; the customer has to say “notify me” or tap an accept button on a newly asked question.
+
+A button sent before this behaviour was added carries no confirmation id, so declining it cancels nothing and the confirmation lapses with its own window. `whatsapp/neo-homes/test/homes-decline-confirmation.test.ts` checks these cases.
 
 ## Conversation state machines
 

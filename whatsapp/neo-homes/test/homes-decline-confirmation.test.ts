@@ -13,7 +13,7 @@ import {
 } from "../../../platform/neo-api/src/homes/homes-listings";
 import { confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch } from "../../../platform/neo-api/src/homes/homes-searches";
 import { evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
-import { homesOperationsQueue, proposeHomesSelfVisit, requestHomesSelfVisit, updateHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { homesOperationsQueue, proposeHomesSelfVisit, requestHomesOperation, requestHomesSelfVisit, updateHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import { confirmFixtureRentalCosts } from "../../../platform/neo-api/test/homes-rental-cost-fixture";
 import { processHomesConversation } from "../src/homes-conversation";
 
@@ -34,12 +34,12 @@ const button = (result: Result, title: string) => {
 };
 
 /** A clock that advances one second per turn, and one chat per phone. */
-function chats(db: AppDatabase, clock: { set(value: number): void }) {
+function chats(db: AppDatabase, clock: { set(value: number): void; skipped: number }) {
   let sequence = 0;
   return async (phone: string, body: string, features?: Features): Promise<Result> => {
     sequence += 1;
     const id = `decline-${sequence}`;
-    const at = Date.parse(NOW) + sequence * 1_000;
+    const at = Date.parse(NOW) + sequence * 1_000 + clock.skipped;
     clock.set(at);
     const event: WhatsAppInboundWebhookEvent = {
       eventId: id, providerMessageId: id, fromPhoneNumber: phone, body, rawPayload: {},
@@ -82,12 +82,13 @@ async function setup(db: AppDatabase) {
 const open = async (db: AppDatabase, actionType: string) => Number((await db.queryOne<{ count: number }>(
   "SELECT COUNT(*) AS count FROM platform_pending_confirmations WHERE action_type = $1 AND status = 'awaiting_confirmation'", [actionType]))?.count);
 
-async function world(context: test.TestContext, run: (db: AppDatabase, turn: ReturnType<typeof chats>) => Promise<void>) {
+async function world(context: test.TestContext, run: (db: AppDatabase, turn: ReturnType<typeof chats>, skip: (ms: number) => void) => Promise<void>) {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    await run(db, chats(db, { set: (value) => context.mock.timers.setTime(value) }));
+    const clock = { set: (value: number) => context.mock.timers.setTime(value), skipped: 0 };
+    await run(db, chats(db, clock), (ms) => { clock.skipped += ms; });
   } finally { await db.close(); }
 }
 
@@ -261,5 +262,198 @@ test("declining match alerts closes that question: the older accept button and i
     const last = await turn(RENTER, "resume");
     assert.equal((await turn(RENTER, button(last, "Enable match alerts"))).outcome, "homes_search_review_ready");
     assert.equal(await consented(), true);
+  });
+});
+
+async function staffMember(db: AppDatabase) {
+  const user = await createUser(db, { phoneNumber: "+2348000000999", name: "Test staff", roles: ["ops_admin"] });
+  const challenge = await createAdminAuthChallenge(db, user.phoneNumber);
+  const session = await verifyAdminAuthChallenge(db, challenge.token);
+  return (await adminSessionContext(db, adminSessionCookie(session, "test-secret"), "test-secret"))!;
+}
+
+/** Staff claim a support request, which hands them the person's conversation. */
+async function staffOwns(db: AppDatabase, staff: Awaited<ReturnType<typeof staffMember>>, phone: string) {
+  const participant = (await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone = $1", [phone]))!;
+  await requestHomesOperation(db, { tenantId: "neo-homes", participantId: participant.id }, { kind: "support", question: "Please help.", sourceEventId: `support:${phone}` });
+  const task = (await homesOperationsQueue(db, "neo-homes", staff)).find((item) => item.kind === "support" && item.status !== "claimed")!;
+  await updateHomesOperation(db, "neo-homes", staff, { id: task.id, version: task.version, action: "claim", sourceEventId: `claim:${phone}` });
+}
+
+async function alertsQuestion(turn: ReturnType<typeof chats>) {
+  await turn(RENTER, "Find an apartment");
+  await turn(RENTER, "Two-bedroom flat");
+  await turn(RENTER, "Gwarinpa, Abuja");
+  await turn(RENTER, "₦4m annual");
+  return await turn(RENTER, "This month");
+}
+
+const consented = async (db: AppDatabase) => (await db.queryOne<{ notification_consent: boolean }>("SELECT notification_consent FROM homes_search_subscriptions"))?.notification_consent;
+
+test("a typed refusal declines the review on screen", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    for (const refusal of ["no", "No thanks", "cancel", "don’t share"]) {
+      const confirm = button(await turn(RENTER, "pause search"), "Confirm pause");
+      assert.equal((await turn(RENTER, refusal)).outcome, "homes_search_review_kept", refusal);
+      assert.equal(await open(db, "pause_search"), 0, refusal);
+      assert.equal((await turn(RENTER, confirm)).outcome, "homes_search_confirmation_rejected", refusal);
+    }
+
+    const interest = button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest");
+    assert.equal((await turn(RENTER, "no")).outcome, "homes_connection_review_kept");
+    assert.equal((await turn(RENTER, interest)).outcome, "homes_interest_confirmation_rejected");
+
+    await turn(RENTER, button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest"));
+    const row = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests");
+    const share = button(await turn(LISTER, `homes:lister-consent:${x.match.id}:${row!.id}`), "Confirm sharing");
+    assert.equal((await turn(LISTER, "Don't share")).outcome, "homes_connection_review_kept");
+    assert.equal((await turn(LISTER, share)).outcome, "homes_introduction_confirmation_rejected");
+    assert.deepEqual(await db.query("SELECT id FROM homes_introductions"), []);
+  });
+});
+
+test("a typed refusal declines a review that stores no offer: permission, publication and visit", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    const permission = button(await turn(LISTER, "share listing photos with matched renters"), "Confirm permission");
+    const declined = await turn(LISTER, "no");
+    assert.equal(declined.outcome, "homes_connection_review_kept");
+    assert.match(declined.message.body ?? "", /No new permission was given/);
+    assert.equal(await open(db, "permit_matched_media"), 0);
+    assert.match((await turn(LISTER, permission)).message.body ?? "", /No permission changed/);
+
+    const scope = { tenantId: "neo-homes", participantId: x.participantId };
+    const staff = await staffMember(db);
+    const visit = await requestHomesSelfVisit(db, scope, x.match.id, "visit");
+    const task = (await homesOperationsQueue(db, scope.tenantId, staff)).find((item) => item.kind === "visit")!;
+    await updateHomesOperation(db, scope.tenantId, staff, { id: task.id, version: task.version, action: "claim", sourceEventId: "claim" });
+    await proposeHomesSelfVisit(db, scope.tenantId, staff, { id: visit.id, version: visit.version, slotAt: "2026-10-09T12:00:00Z", accessEvidence: "Supplier confirmed access by phone", sourceEventId: "proposal" });
+    const accept = button(await turn(RENTER, `homes:visitstatus:${visit.id}`), "Accept exact slot");
+    const kept = await turn(RENTER, "cancel");
+    assert.match(kept.message.body ?? "", /visit is unchanged/);
+    assert.equal((await turn(RENTER, accept)).outcome, "homes_visit_confirmation_rejected");
+
+    const supplier = await completeListing(db, "+2348000000934", "homes:renter");
+    assert.equal((await turn("+2348000000934", "no")).outcome, "homes_listing_review_cancelled");
+    assert.equal((await turn("+2348000000934", supplier.review.token)).outcome, "homes_listing_confirmation_rejected");
+  });
+});
+
+test("a 'no' that answers a newer question leaves an older permission review alone", async (context) => {
+  await world(context, async (db, turn) => {
+    await setup(db);
+    await turn(LISTER, "share listing photos with matched renters");
+    await turn(LISTER, "Find an apartment");
+    await turn(LISTER, "Two-bedroom flat");
+    await turn(LISTER, "Gwarinpa, Abuja");
+    await turn(LISTER, "₦4m annual");
+    await turn(LISTER, "This month");
+    assert.equal((await turn(LISTER, "no")).outcome, "homes_search_saved_private");
+    assert.equal(await open(db, "permit_matched_media"), 1);
+  });
+});
+
+test("a late 'Not now' after a confirmed pause or delete says what really happened", async (context) => {
+  await world(context, async (db, turn) => {
+    await setup(db);
+    for (const [command, label, state] of [["pause search", "Confirm pause", "paused"], ["delete search", "Confirm delete", "deleted"]] as const) {
+      const review = await turn(RENTER, command);
+      assert.equal((await turn(RENTER, button(review, label))).outcome, `homes_search_${state}`);
+      const late = await turn(RENTER, button(review, "Not now"));
+      assert.match(late.message.body ?? "", /already confirmed/, command);
+      assert.match(late.message.body ?? "", new RegExp(`search is ${state}`), command);
+      assert.doesNotMatch(late.message.body ?? "", /No change was made/, command);
+    }
+  });
+});
+
+for (const refusal of ["no", "not now"]) {
+  test(`typed '${refusal}' to the match alerts question is remembered as a decline`, async (context) => {
+    await world(context, async (db, turn) => {
+      const accept = button(await alertsQuestion(turn), "Enable match alerts");
+      assert.equal((await turn(RENTER, refusal)).outcome, "homes_search_saved_private");
+      const tapped = await turn(RENTER, accept);
+      assert.match(tapped.message.body ?? "", /turned that down\. Nothing was changed/);
+      assert.equal((await turn(RENTER, "Enable match alerts")).outcome, "homes_search_offer_rejected");
+      assert.equal(await consented(db), false);
+    });
+  });
+}
+
+test("after declining match alerts a bare yes does not consent; 'notify me' does", async (context) => {
+  await world(context, async (db, turn) => {
+    const question = await alertsQuestion(turn);
+    await turn(RENTER, button(question, "No alerts"));
+    await turn(RENTER, "yes");
+    assert.equal(await consented(db), false, "straight after the decline");
+    await turn(RENTER, "resume");
+    await turn(RENTER, "yes");
+    assert.equal(await consented(db), false, "after the question is asked again");
+    await turn(RENTER, "i agree");
+    assert.equal(await consented(db), false);
+    await turn(RENTER, "notify me");
+    assert.equal(await consented(db), true);
+  });
+});
+
+test("declines are honoured while staff own the conversation", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    const staff = await staffMember(db);
+    const search = await turn(RENTER, "pause search");
+    await staffOwns(db, staff, RENTER);
+    assert.equal((await turn(RENTER, button(search, "Not now"))).outcome, "homes_search_review_kept");
+    assert.equal(await open(db, "pause_search"), 0);
+    assert.equal((await turn(RENTER, button(search, "Confirm pause"))).outcome, "homes_staff_owned", "accepting stays with staff");
+
+    const permission = await turn(LISTER, "share listing photos with matched renters");
+    const video = await turn(LISTER, "share listing videos with matched renters");
+    await staffOwns(db, staff, LISTER);
+    assert.equal((await turn(LISTER, button(permission, "Not now"))).outcome, "homes_connection_review_kept");
+    assert.equal((await turn(LISTER, "no")).outcome, "homes_connection_review_kept");
+    assert.ok(button(video, "Confirm permission"));
+    assert.equal(await open(db, "permit_matched_media"), 0);
+    assert.equal(await open(db, "permit_matched_videos"), 0);
+    assert.equal((await turn(RENTER, `homes:decline:${x.match.id}`)).outcome, "homes_match_declined");
+  });
+});
+
+for (const [name, decline] of [["tapped", undefined], ["typed", "no thanks"]] as const) {
+  test(`a ${name} connection decline is honoured while staff own the conversation`, async (context) => {
+    await world(context, async (db, turn) => {
+      const x = await setup(db);
+      const review = await turn(RENTER, `homes:interest:${x.match.id}`);
+      await staffOwns(db, await staffMember(db), RENTER);
+      assert.equal((await turn(RENTER, decline ?? button(review, "Not now"))).outcome, "homes_connection_review_kept");
+      assert.equal(await open(db, "express_interest"), 0);
+    });
+  });
+}
+
+test("a match alerts decline is honoured while staff own the conversation", async (context) => {
+  await world(context, async (db, turn) => {
+    const accept = button(await alertsQuestion(turn), "Enable match alerts");
+    await staffOwns(db, await staffMember(db), RENTER);
+    assert.equal((await turn(RENTER, "no")).outcome, "homes_search_saved_private");
+    assert.notEqual((await turn(RENTER, accept)).outcome, "homes_search_review_ready");
+    assert.equal(await consented(db), false);
+  });
+});
+
+test("an expired interest or contact-sharing review is replaced by a live one", async (context) => {
+  await world(context, async (db, turn, skip) => {
+    const x = await setup(db);
+    const stale = button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest");
+    skip(16 * 60_000);
+    const fresh = button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest");
+    assert.equal((await turn(RENTER, stale)).outcome === "homes_interest_expressed", false);
+    assert.equal((await turn(RENTER, fresh)).outcome, "homes_interest_expressed");
+
+    const row = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests");
+    const consent = `homes:lister-consent:${x.match.id}:${row!.id}`;
+    await turn(LISTER, consent);
+    skip(16 * 60_000);
+    assert.equal((await turn(LISTER, button(await turn(LISTER, consent), "Confirm sharing"))).outcome, "homes_introduction_created");
   });
 });

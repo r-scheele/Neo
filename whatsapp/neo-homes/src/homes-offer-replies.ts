@@ -39,8 +39,9 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
   // Every turn spends it, except a number typed at a confirmation, which is asked for again below.
   const spend = async () => { if (shown) await retireHomesOffer(db, input, shown.target, shown.offer.offerId, now); };
 
-  // Staff ownership blocks every tap (confirm, consent or list) as it blocks the typed handlers.
-  if (tapped && await homesStaffOwnsConversation(db, scope)) { await spend(); return homesStaffOwnedReply(); }
+  // Staff ownership blocks every tap (confirm, consent or list) as it blocks the typed handlers,
+  // except saying no.
+  if (tapped && !(tappedOffer && tapsDecline(tappedOffer, body)) && await homesStaffOwnsConversation(db, scope)) { await spend(); return homesStaffOwnedReply(); }
   // Typing the confirm label of a review whose confirmation was declined says so instead of falling through.
   if (!tapped && input.event.messageType === "text" && latest?.retired && await confirmationCancelled(db, input.tenantId, latest, body)) {
     return { outcome: "homes_confirmation_closed", writes: 0, listingId: latest.target.subscriptionId,
@@ -76,7 +77,7 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
 
   const staffOwned = async () => !tapped && await homesStaffOwnsConversation(db, scope);
   if (resolution.status === "resolved") {
-    if (await staffOwned()) return homesStaffOwnedReply();
+    if (!declines(offer.purpose, resolution.choice) && await staffOwned()) return homesStaffOwnedReply();
     return await dispatch(db, input, stored, await replyFor(db, input.tenantId, resolution.choice.action.args), resolution.choice.effect === "read");
   }
   if (resolution.status === "paginate") return undefined;
@@ -87,8 +88,7 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
   const control = tapped ? offer.controls.find((item) => item.kind === "choice" && item.controlId === body) : undefined;
   const named = control?.kind === "choice" ? offer.interaction.choices[control.choiceIndex]
     : tapped ? undefined : offer.interaction.choices.find((choice) => normalizeReplyText(choice.label) === normalizeReplyText(body));
-  if (late && named?.effect === "read" && (review || offer.purpose === HOMES_OFFER_PURPOSE.interest || offer.purpose === HOMES_OFFER_PURPOSE.listerConsent)) {
-    if (await staffOwned()) return homesStaffOwnedReply();
+  if (late && named && declines(offer.purpose, named)) {
     return await dispatch(db, input, stored, await replyFor(db, input.tenantId, named.action.args), true);
   }
 
@@ -100,6 +100,18 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
   }
   if (late && named) return rejectedOfferReply(resolution.reason, target.subscriptionId);
   return undefined;
+}
+
+/** A review's or a contact consent's "Not now". */
+function declines(purpose: string, choice: { effect: string }): boolean {
+  return choice.effect === "read" && (purpose === HOMES_OFFER_PURPOSE.review || purpose === HOMES_OFFER_PURPOSE.interest || purpose === HOMES_OFFER_PURPOSE.listerConsent);
+}
+
+/** Whether the tapped button says no, including to the match alerts question. */
+function tapsDecline(stored: StoredHomesOffer, controlId: string): boolean {
+  const control = stored.offer.controls.find((item) => item.kind === "choice" && item.controlId === controlId);
+  const choice = control?.kind === "choice" ? stored.offer.interaction.choices[control.choiceIndex] : undefined;
+  return !!choice && (declines(stored.offer.purpose, choice) || choice.action.args.reply === "no thanks");
 }
 
 /** Whether `body` is the exact confirm label of an offer whose pending confirmation was cancelled. */

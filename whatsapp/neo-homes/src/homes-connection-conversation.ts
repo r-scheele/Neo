@@ -21,6 +21,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
     const declined = notNow[1] ? await declineHomesConfirmation(db, { tenantId: input.tenantId, confirmationId: notNow[1], actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, now }) : undefined;
     const reply = declined?.status === "already_confirmed" ? "That was already confirmed, so “Not now” did not undo it."
       : declined?.actionType.startsWith("permit_matched_") ? "No new permission was given. Nothing changed."
+        : declined?.actionType === "accept_self_visit" ? "You have not accepted that visit time. Your visit is unchanged."
         : "No contact details were shared. Your current Homes request remains unchanged.";
     return text("homes_connection_review_kept", reply, declined?.status === "cancelled" ? 1 : 0);
   }
