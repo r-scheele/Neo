@@ -141,7 +141,7 @@ export function stagingWhatsAppDispatchGuard(env: RuntimeEnv, phoneNumberId: str
     const canonicalRecipient = `+${value.replace(/[^\d]/g, "")}`;
     const sender = message.channelAddress?.phoneNumberId ?? phoneNumberId;
     if (!sender || sender !== phoneNumberId || forbiddenSenders.has(sender)
-      || !/^\+?[\d ()-]+$/.test(value) || !recipients.has(canonicalRecipient)) {
+      || !/^\+?[\d ()-]+$/.test(value) || (!env.STAGING_OPEN_ACCESS_ENABLED && !recipients.has(canonicalRecipient))) {
       throw new StagingWhatsAppDispatchError();
     }
   };

@@ -63,6 +63,16 @@ test("staging environment isolation rejects each poisoned target without echoing
   }
 });
 
+test("the open-access switch is off unless set and is refused outside staging", () => {
+  assert.equal(readEnv({ ...source, APP_ENV: "staging" }).STAGING_OPEN_ACCESS_ENABLED, false);
+  assert.equal(readEnv({ ...source, APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true" }).STAGING_OPEN_ACCESS_ENABLED, true);
+  for (const APP_ENV of ["local", "production"]) {
+    assert.throws(() => readEnv({ DATABASE_URL: source.DATABASE_URL, APP_ENV, STAGING_OPEN_ACCESS_ENABLED: "true" }), /APP_ENV.*staging|STAGING_OPEN_ACCESS_ENABLED/);
+  }
+  const env = readEnv({ ...source, APP_ENV: "staging" });
+  assert.ok(validateEnvironmentIsolation({ ...env, APP_ENV: "production", STAGING_OPEN_ACCESS_ENABLED: true }).includes("STAGING_OPEN_ACCESS_ENABLED"));
+});
+
 test("exact shared WABA acknowledgement cannot authorize a production sender", () => {
   const shared = { ...source, APP_ENV: "staging", META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10001",
     META_WHATSAPP_PHONE_NUMBER_ID: "20002", STAGING_ACKNOWLEDGED_SHARED_WABA_ID: "10001" };
