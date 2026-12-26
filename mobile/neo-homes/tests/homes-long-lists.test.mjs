@@ -124,3 +124,16 @@ test('Matches shows loading, empty and failed refresh states as before', () => {
   agent = found([{ id: 'other', type: 'notice_card', data: {} }]); assert.deepEqual(count(matches()()), [0, 0, 0, 1, 0]);
   agent = found(cards(3), { error: 'offline' }); assert.deepEqual(count(matches()()), [3, 0, 0, 0, 1]);
 });
+
+test('both lists keep every row drawn on Android, know rows by id and refresh when pulled', () => {
+  let pulled = 0;
+  mine = { ...loaded(homes(3)), refresh: () => { pulled++; } };
+  agent = found(cards(3), { refreshMatches: async () => { pulled++; } });
+  for (const [tree, id] of [[listings()(), 'l-2'], [matches()(), 'm-2']]) {
+    // Android turns this on by default, which can leave rows blank after a fast scroll.
+    assert.equal(tree.props.removeClippedSubviews, false);
+    assert.ok(tree.props.data.map(tree.props.keyExtractor).includes(id));
+    tree.props.refreshControl.props.onRefresh();
+  }
+  assert.equal(pulled, 2);
+});
