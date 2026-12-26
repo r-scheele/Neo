@@ -146,6 +146,9 @@ jobs:
 
   server-image:
     name: Production image
+    needs: scope
+    # A failed Scope job must run the check, not skip it.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
