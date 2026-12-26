@@ -1,6 +1,6 @@
 import { publicHomesAreaLabel } from "../homes-listings";
 import { homesGreatCircleDistanceMeters } from "./geo";
-import { homesCachedAmenities, homesCoordinateKey, homesStoreAmenities } from "./providers/cache";
+import { homesCachedAmenities, homesCoordinateKey, homesSharedProviderRequest, homesStoreAmenities } from "./providers/cache";
 import type {
   HomesAmenitiesProviderAdapter,
   HomesNearbyAmenitiesResult,
@@ -69,13 +69,8 @@ export async function homesNearbyAmenities(
   }
   const cacheKey = `${context.tenantId ?? ""}:${provider.provider}:${homesCoordinateKey(context.listingLatitude, context.listingLongitude)}:${radiusMeters}:${limit}`;
   const cached = homesCachedAmenities(cacheKey);
-  const result = cached ?? await provider.searchNearby({
-    latitude: context.listingLatitude,
-    longitude: context.listingLongitude,
-    radiusMeters,
-    limit,
-    now: observedAt,
-  });
+  const search = { latitude: context.listingLatitude, longitude: context.listingLongitude, radiusMeters, limit, now: observedAt };
+  const result = cached ?? await homesSharedProviderRequest(`amenities:${cacheKey}:${options.now ?? ""}`, () => provider.searchNearby(search));
   if (!cached && result.status === "ok") {
     homesStoreAmenities(cacheKey, result, (options.freshnessSeconds ?? 3600) * 1000);
   }

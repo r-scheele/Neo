@@ -240,6 +240,9 @@ export type HomesApartmentDetailProjection = {
   };
 };
 
+/** The apartment without the two parts that need an outside map service. A client has to ask for it. */
+export type HomesApartmentCoreProjection = Omit<HomesApartmentDetailProjection, "distanceComparison" | "nearbyAmenities">;
+
 /**
  * The provider's own answer, before anything is projected for a guest. It holds
  * no geometry: providers are asked for distances and durations only, so a

@@ -106,6 +106,8 @@ export default function HomesApartmentDetailScreen() {
           <>
           <ApartmentBody
             detail={projection}
+            routes={detail.routes}
+            places={detail.places}
             mode={travelMode}
             onChangeMode={setTravelMode}
             tileAttribution={config.data?.tileAttribution}

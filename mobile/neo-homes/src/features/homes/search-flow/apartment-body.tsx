@@ -5,7 +5,7 @@ import { Linking, Pressable, ScrollView, View, useWindowDimensions } from "react
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Pill } from "@/components/homes/handoff";
-import { Button, Icon, Text } from "@/components/ui";
+import { Button, Icon, Skeleton, Text } from "@/components/ui";
 import {
   homesFormatNaira,
   homesFormatDistanceKm,
@@ -14,10 +14,13 @@ import {
   homesPrepareMedia,
   homesTravelModeLabel,
   HomesMapView,
+  type HomesRoutesByMode,
+  type Loadable,
 } from "@/features/homes/maps-details";
 import type {
-  HomesApartmentDetailProjection,
+  HomesApartmentCoreProjection,
   HomesApprovedMediaProjection,
+  HomesNearbyAmenitiesResult,
   HomesTravelMode,
 } from "@/features/homes/maps-details/types";
 
@@ -26,7 +29,7 @@ import { Card, KeyValueRow, NoMediaBlock, Notice, SectionLabel, Segments, TextAc
 
 const MODES: HomesTravelMode[] = ["driving", "walking", "transit"];
 
-function priceOf(detail: HomesApartmentDetailProjection): { amount: number; period: string } {
+function priceOf(detail: HomesApartmentCoreProjection): { amount: number; period: string } {
   const rent = detail.costs.rentUpfront;
   if (rent) {
     const perPeriod = Math.round(rent.amountMinorUnits / Math.max(1, rent.periods));
@@ -35,7 +38,7 @@ function priceOf(detail: HomesApartmentDetailProjection): { amount: number; peri
   return { amount: detail.costs.knownUpfrontMinorUnits, period: "" };
 }
 
-function otherFeesOf(detail: HomesApartmentDetailProjection): number {
+function otherFeesOf(detail: HomesApartmentCoreProjection): number {
   return detail.costs.fees.reduce((total, fee) => total + fee.amountMinorUnits, 0);
 }
 
@@ -43,7 +46,7 @@ function otherFeesOf(detail: HomesApartmentDetailProjection): number {
 /* Gallery                                                             */
 /* ------------------------------------------------------------------ */
 
-function Gallery({ detail }: { detail: HomesApartmentDetailProjection }) {
+function Gallery({ detail }: { detail: HomesApartmentCoreProjection }) {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const [prepared, setPrepared] = useState<Record<string, HomesApprovedMediaProjection[]>>({});
@@ -151,18 +154,84 @@ function Gallery({ detail }: { detail: HomesApartmentDetailProjection }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Travel: both parts arrive after the page                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One row that keeps its height while loading, with places, without them and
+ * after a failure, so an answer that arrives late moves nothing below it.
+ */
+function NearbyPlaces({ places }: { places: Loadable<HomesNearbyAmenitiesResult> }) {
+  const { fontScale } = useWindowDimensions();
+  const height = 44 * Math.max(1, fontScale);
+  const status = places.data?.status;
+  const items = places.data?.items.slice(0, 6) ?? [];
+  const failed = !status || status === "unavailable" || status === "provider_error";
+
+  if (items.length > 0) {
+    return (
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ height, flexGrow: 0 }} contentContainerClassName="items-center gap-2 px-5">
+        {items.map((item) => (
+          <View key={item.id} className="h-8 justify-center rounded-sm bg-surface-muted px-2.5">
+            <Text variant="caption">{item.name}</Text>
+          </View>
+        ))}
+      </ScrollView>
+    );
+  }
+  if (failed && places.loading) {
+    return (
+      <View accessible accessibilityLabel="Loading nearby places" accessibilityState={{ busy: true }} style={{ height }} className="flex-row items-center gap-2 px-5">
+        <Skeleton className="h-8 w-24 rounded-sm" />
+        <Skeleton className="h-8 w-32 rounded-sm" />
+        <Skeleton className="h-8 w-20 rounded-sm" />
+      </View>
+    );
+  }
+  return (
+    <View style={{ height }} className="flex-row items-center justify-between gap-3 px-5">
+      <Text variant="caption" tone="muted" className="flex-1" numberOfLines={1} accessibilityLiveRegion="polite">
+        {!status ? "Nearby places did not load."
+          : failed ? "Nearby places are not available."
+            : status === "missing_coordinates" ? "Nearby places are not known yet."
+              : "No nearby places were found."}
+      </Text>
+      {failed ? <TextAction title="Try again" onPress={() => void places.refresh()} /> : null}
+    </View>
+  );
+}
+
+const PROVIDER_ERROR = "Real route time is unavailable from this provider.";
+const LONGEST_OBSERVED = "Observed 28 March, 08:48";
+
+function routeMessage(routes: Loadable<HomesRoutesByMode>, mode: HomesTravelMode): string {
+  const estimate = routes.data?.[mode];
+  if (!estimate) return routes.loading ? "Checking the route…" : "The route did not load.";
+  if (estimate.status === "ok" && estimate.routeDistanceKm !== null) {
+    return `${homesFormatDistanceKm(estimate.routeDistanceKm)} by ${homesTravelModeLabel(mode).toLowerCase()}, about ${homesFormatDuration(estimate.durationMinutes)}.`;
+  }
+  if (estimate.status === "missing_coordinates") return "No travel evidence is recorded yet.";
+  if (estimate.status === "provider_error") return PROVIDER_ERROR;
+  return "Real route time is unavailable for this mode.";
+}
+
+/* ------------------------------------------------------------------ */
 /* Body                                                                */
 /* ------------------------------------------------------------------ */
 
 export function ApartmentBody({
   detail,
+  routes,
+  places,
   mode,
   onChangeMode,
   tileAttribution,
   onRefreshTravel,
   refreshingTravel,
 }: {
-  detail: HomesApartmentDetailProjection;
+  detail: HomesApartmentCoreProjection;
+  routes: Loadable<HomesRoutesByMode>;
+  places: Loadable<HomesNearbyAmenitiesResult>;
   mode: HomesTravelMode;
   onChangeMode?: (mode: HomesTravelMode) => void;
   tileAttribution?: string;
@@ -170,9 +239,10 @@ export function ApartmentBody({
   refreshingTravel?: boolean;
 }) {
   const price = priceOf(detail);
-  const estimate = detail.distanceComparison.routesByMode[mode];
+  const estimate = routes.data?.[mode];
+  const checkingRoute = !estimate && routes.loading;
   const available = formatDateShort(detail.availableFrom);
-  const providerError = estimate.status === "provider_error";
+  const providerError = estimate?.status === "provider_error";
   const interested = detail.matchStatus === "interested" || detail.matchStatus === "introduced";
 
   return (
@@ -222,15 +292,7 @@ export function ApartmentBody({
         </Card>
       </View>
 
-      {detail.nearbyAmenities.items.length > 0 ? (
-        <View className="flex-row flex-wrap gap-2 px-5">
-          {detail.nearbyAmenities.items.slice(0, 6).map((item) => (
-            <View key={item.id} className="h-8 justify-center rounded-sm bg-surface-muted px-2.5">
-              <Text variant="caption">{item.name}</Text>
-            </View>
-          ))}
-        </View>
-      ) : null}
+      <NearbyPlaces places={places} />
 
       <View className="px-5">
         <Card style={{ padding: 0, overflow: "hidden" }}>
@@ -261,30 +323,41 @@ export function ApartmentBody({
           disabled={providerError}
         />
         <View className="flex-row items-start justify-between gap-3">
-          <View className="flex-1">
-            <Text variant="body" className="font-jakarta-medium">
-              {estimate.status === "ok" ? homesFormatDuration(estimate.durationMinutes) : "—"}
-            </Text>
-            <Text variant="footnote" tone="muted" className="mt-1">
-              {estimate.status === "ok" && estimate.routeDistanceKm !== null
-                ? `${homesFormatDistanceKm(estimate.routeDistanceKm)} by ${homesTravelModeLabel(mode).toLowerCase()}, about ${homesFormatDuration(estimate.durationMinutes)}.`
-                : estimate.status === "missing_coordinates"
-                  ? "No travel evidence is recorded yet."
-                  : "Real route time is unavailable for this mode."}
-            </Text>
-            <Text variant="footnote" tone="subtle" className="mt-1">
-              {homesFormatObservedAt(estimate.observedAt)}
-            </Text>
+          {/* The longest answer, unseen, holds the room, and the action beside it takes no width from it, so the photos below never move. */}
+          <View className="w-1/2 shrink-0">
+            <View className="opacity-0" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <Text variant="body" className="font-jakarta-medium">—</Text>
+              <Text variant="footnote" className="mt-1">{PROVIDER_ERROR}</Text>
+              <Text variant="footnote" className="mt-1">{LONGEST_OBSERVED}</Text>
+            </View>
+            <View className="absolute inset-x-0 top-0">
+              {checkingRoute ? <Skeleton className="my-1 h-4 w-16 rounded-sm" /> : (
+                <Text variant="body" className="font-jakarta-medium">
+                  {estimate?.status === "ok" ? homesFormatDuration(estimate.durationMinutes) : "—"}
+                </Text>
+              )}
+              <Text variant="footnote" tone={providerError ? "danger" : "muted"} className="mt-1" accessibilityLiveRegion="polite">
+                {routeMessage(routes, mode)}
+              </Text>
+              {estimate ? (
+                <Text variant="footnote" tone="subtle" className="mt-1">
+                  {homesFormatObservedAt(estimate.observedAt)}
+                </Text>
+              ) : null}
+            </View>
           </View>
-          <TextAction
-            title="Refresh travel evidence"
-            onPress={() => onRefreshTravel?.()}
-            disabled={refreshingTravel}
-          />
+          <View className="flex-1 items-end">
+            {estimate || checkingRoute ? (
+              <TextAction
+                title="Refresh travel evidence"
+                onPress={() => onRefreshTravel?.()}
+                disabled={refreshingTravel || checkingRoute}
+              />
+            ) : (
+              <TextAction title="Try again" onPress={() => void routes.refresh()} />
+            )}
+          </View>
         </View>
-        {providerError ? (
-          <Notice tone="danger" message="Real route time is unavailable from this provider." />
-        ) : null}
       </View>
 
       <View className="gap-2 px-5">
@@ -321,11 +394,11 @@ export function ApartmentBody({
   );
 }
 
-export function apartmentTitle(detail: HomesApartmentDetailProjection): string {
+export function apartmentTitle(detail: HomesApartmentCoreProjection): string {
   return `${detail.apartmentType} · ${detail.areaLabel}`;
 }
 
-export function apartmentPriceLine(detail: HomesApartmentDetailProjection): string {
+export function apartmentPriceLine(detail: HomesApartmentCoreProjection): string {
   const price = priceOf(detail);
   return `${homesFormatNaira(price.amount)}${price.period ? ` ${price.period}` : ""}`;
 }

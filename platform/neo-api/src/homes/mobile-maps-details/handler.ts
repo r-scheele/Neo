@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../../shared/db";
 import { homesPropertyDetail } from "../homes-renter-journey";
-import { homesApartmentDetailProjection, homesPrepareApartmentMedia } from "./apartment-detail";
+import { homesApartmentCoreProjection, homesApartmentDetailProjection, homesPrepareApartmentMedia } from "./apartment-detail";
 import { homesListingDisclosure } from "./disclosure";
 import { homesNearbyAmenities } from "./amenities";
 import { homesAreaCatalog } from "./area-catalog";
@@ -256,7 +256,11 @@ async function handleMapsDetails(ctx: HomesMapsDetailsRouteContext, providers: H
     const session = await ctx.requireSession();
     const matchId = ctx.url.searchParams.get("matchId")?.trim();
     if (!matchId) return respond(ctx, 400, { error: "matchId is required." });
-    const detail = await homesApartmentDetailProjection(ctx.db, { tenantId: session.tenantId, participantId: session.participantId }, matchId, providers, { env: ctx.env });
+    const scope = { tenantId: session.tenantId, participantId: session.participantId };
+    // Only a client that loads travel into its own cards asks for this. Every other client gets the full answer.
+    const detail = ctx.url.searchParams.get("travel") === "separate"
+      ? await homesApartmentCoreProjection(ctx.db, scope, matchId, { env: ctx.env })
+      : await homesApartmentDetailProjection(ctx.db, scope, matchId, providers, { env: ctx.env });
     ctx.sendJson(200, { apartment: detail });
     return true;
   }
@@ -280,7 +284,7 @@ async function handleMapsDetails(ctx: HomesMapsDetailsRouteContext, providers: H
     const mode = travelMode && ["driving", "walking", "transit"].includes(travelMode) ? travelMode : (context.travelMode ?? "driving");
     const clientContext = await homesClientContextForMatch(ctx.db, session, matchId, context);
     const comparison = await homesDistanceComparison(clientContext, providers.routing);
-    ctx.sendJson(200, { estimate: comparison.routesByMode[mode], straightLine: comparison.straightLine, activeTravelMode: mode });
+    ctx.sendJson(200, { estimate: comparison.routesByMode[mode], straightLine: comparison.straightLine, activeTravelMode: mode, routesByMode: comparison.routesByMode });
     return true;
   }
 
