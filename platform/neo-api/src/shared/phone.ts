@@ -29,11 +29,16 @@ function canonicalFromDigits(digits: string, rules: PhoneRules): string | undefi
   return rules.nationalMobile.test(national) ? `+${rules.callingCode}${national}` : undefined;
 }
 
-// Stored WhatsApp identity callers retain their original normalization contract.
+// Stored WhatsApp identity callers retain their original normalization contract for Nigerian numbers.
+// A "+" number outside 234 is another country's and is kept as written; without "+" a number is read as Nigerian.
 const whatsAppIdentityRules = { ...nigerianMobileRules, nationalMobile: /^[789]\d{9}$/ };
 
 export function normalizeNigerianWhatsAppPhone(value: string): string {
-  const canonical = canonicalFromDigits(value.replace(/\D/g, ""), whatsAppIdentityRules);
-  if (!canonical) throw new Error("Enter a valid Nigerian WhatsApp number.");
+  const digits = value.replace(/\D/g, "");
+  const foreign = value.trim().startsWith("+") && !digits.startsWith(whatsAppIdentityRules.callingCode);
+  const canonical = foreign
+    ? (/^[1-9]\d{7,14}$/.test(digits) ? `+${digits}` : undefined)
+    : canonicalFromDigits(digits, whatsAppIdentityRules);
+  if (!canonical) throw new Error("Enter a valid WhatsApp number. Outside Nigeria, start with + and the country code.");
   return canonical;
 }

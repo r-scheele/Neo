@@ -124,3 +124,13 @@ test("owner adapters keep references out of budget fields and preserve exact kob
   const nested = extractHomesFollowUpDemandCriteria("my annual rent budget is under 2.5m", now);
   assert.equal(nested.criteria.maxRentMinorUnits, 250_000_000);
 });
+
+test("WhatsApp numbers from other countries are kept, and a number without + is read as Nigerian", () => {
+  for (const [source, expected] of [["+447700900123", "+447700900123"], ["+1 (415) 555-0123", "+14155550123"],
+    ["+8613800138000", "+8613800138000"], ["+9595123456", "+9595123456"], ["08015550100", "+2348015550100"]] as const) {
+    assert.equal(normalizeNigerianWhatsAppPhone(source), expected);
+  }
+  for (const source of ["447700900123", "+2341234", "+234601234567", "+0447700900123", "+4412", "+1234567890123456"]) {
+    assert.throws(() => normalizeNigerianWhatsAppPhone(source), /valid WhatsApp number/, source);
+  }
+});

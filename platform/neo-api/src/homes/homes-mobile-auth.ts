@@ -240,7 +240,7 @@ export async function createHomesMobileAuthChallenge(
   try {
     canonicalPhone = normalizeNigerianWhatsAppPhone(input.phoneNumber);
   } catch {
-    throw new HomesMobileAuthError("invalid_phone_number", "Enter a valid Nigerian WhatsApp number.");
+    throw new HomesMobileAuthError("invalid_phone_number", "Enter a valid WhatsApp number. Outside Nigeria, start with + and the country code.");
   }
   const mode = input.mode ?? "whatsapp_code";
   const now = input.now ?? new Date().toISOString();
