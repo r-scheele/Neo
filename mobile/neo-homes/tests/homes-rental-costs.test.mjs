@@ -103,11 +103,14 @@ test('actual and legacy match cards distinguish annual rent, Total package and p
   assert.match(legacy, /Total package ₦3,850,000.01/);
   assert.doesNotMatch(legacy, /Annual cost/);
 
+  // Draws what the list would show: its header, then a card for every row or the empty view.
+  const FlatList = ({ data, renderItem, ListHeaderComponent, ListEmptyComponent }) => h('FlatList', null, ListHeaderComponent,
+    data.length ? data.map((item, index) => renderItem({ item, index })) : ListEmptyComponent);
   const Matches = load('../src/app/homes/search-agent/matches.tsx', {
     'expo-status-bar': ui, 'expo-router': { useRouter: () => ({}), useFocusEffect() {} },
     react: { useState: value => [value, () => {}], useCallback: fn => fn, useMemo: fn => fn() },
-    'react-native': ui, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) },
-    '@/components/homes/handoff': ui, '@/components/ui': ui, '@/features/homes/listings/format': money,
+    'react-native': new Proxy({ FlatList }, { get: (list, name) => list[name] ?? name }), 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) },
+    '@/components/homes/handoff': ui, '@/components/ui': ui, '@/features/homes/listings/format': money, '@/lib/cn': { cn: () => '' },
     '@/features/homes/search-agent/cards': matchCards,
     '@/features/homes/distance-reward/query': { useHomesWorkplaceComparisons: () => ({ comparisons: [], failure: null }) },
     '@/features/homes/distance-reward/workplace-distance': { HomesWorkplaceDistance: 'HomesWorkplaceDistance' },
