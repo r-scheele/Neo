@@ -113,6 +113,7 @@ import {
 } from "../shared/identity";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { createOutboxWhatsAppProvider } from "../shared/provider-runtime";
+import { decideChargedTwice, type ChargedTwiceDecision } from "../commerce/payment-adjustments";
 import { parseWhatsAppNumberRoutes } from "../shared/whatsapp-routing";
 import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "../shared/privacy";
 import {
@@ -139,7 +140,7 @@ import {
   type PaymentRecord,
   type PaymentReceiptRecord,
 } from "../shared/payments";
-import { decideChargedTwice, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type ChargedTwiceDecision, type PaymentAdjustmentAttempt } from "../commerce/payment-adjustments";
+import { paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type PaymentAdjustmentAttempt } from "../commerce/payment-adjustments";
 import { recipientSettlementBalance, settlementNegativeBalance, type SettlementNegativeBalance } from "../shared/finance/ledger";
 import {
   acknowledgeFinancialReconciliationCase,

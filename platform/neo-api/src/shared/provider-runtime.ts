@@ -196,8 +196,9 @@ export async function deliverWhatsAppOutboxCommand(
   );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
 
-  // The recipient's data was erased after or before this was queued. Nobody is left to write to, so the command ends here.
-  if (isErasedPhone(command.payload.message.toPhoneNumber)) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "recipient_erased" } };
+  // The recipient's data was erased, so nobody is left to write to. Erasure empties a command that was already queued and marks its key.
+  const wasEmptied = !command.payload.message && isErasedPhone(command.idempotencyKey);
+  if (wasEmptied || isErasedPhone(command.payload.message.toPhoneNumber)) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "recipient_erased" } };
 
   let homesMediaUrl: string | undefined;
   if (command.domain === "homes" && command.payload.message.mediaUrl) {

@@ -102,7 +102,7 @@ async function overlap<A, B>(first: (session: AppDatabase) => Promise<A>, second
 
 /** A refund or chargeback event from the provider. Without `ref` it is one that Neo did not start. */
 const adjust = (payment: PaymentRecord, status: "pending" | "failed" | "succeeded" | "opened" | "won" | "lost", { amount = payment.amount, ref = randomUUID() as string, type = "refund" as "refund" | "chargeback", transaction = undefined as string | undefined } = {}) =>
-  processPaymentAdjustmentEvent(db, { provider: "mock", notificationProvider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: ref, providerTransactionId: transaction,
+  processPaymentAdjustmentEvent(db, { provider: payment.provider, notificationProvider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: ref, providerTransactionId: transaction,
     adjustmentType: type, status, amount, currency: payment.currency, occurredAt: new Date().toISOString(), rawPayload: {} } });
 const noticesFor = async (paymentId: string) => (await db.query<{ payload: string }>("SELECT canonical_payload_json AS payload FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_id = $1 ORDER BY ordering_sequence", [paymentId]))
   .map((notice) => JSON.parse(notice.payload).message as { toPhoneNumber: string; body: string });
@@ -771,7 +771,7 @@ test("a chargeback that opened before the second charge never leaves the order s
     assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.message), [
       `A chargeback of NGN 11500.00 was already open on payment ${payment.id} for order ${order.orderNumber} when the provider reported a second charge. The order is disputed and the seller's payout is on hold. ${CHOOSE}`]);
     if (end) await adjust(payment, end, { ref, type: "chargeback" });
-    if (end === "lost") assert.match((await heldFor(payment.id))[0]!.message, /The chargeback opened before Neo knew of the second charge, so the order is disputed and the seller's payout is on hold until you choose\./);
+    if (end === "lost") assert.match((await heldFor(payment.id))[0]!.message, /The order is disputed and the seller's payout is on hold until you choose\./);
     if (choice) await decide(payment.id, choice);
     assert.deepEqual(await heldFor(payment.id), []);
     assert.deepEqual(await stateOf(order.id, payment.id), expected);
@@ -873,6 +873,10 @@ test("nothing is sent to an erased buyer, and the payer's details do not come ba
   const paying = await open(order.id);
   await send(db, paying, "confirmed");
   await advance(order.id, "completed");
+  await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE status IN ('pending', 'retry')");
+  await db.execute("UPDATE inbox_events SET status = 'dead_letter' WHERE status IN ('pending', 'retry')");
+  const queueNotice = async (message?: unknown) => (await enqueueOutboxCommand(db, { commandType: "whatsapp_send", aggregateType: "payment_adjustment_notice", aggregateId: randomUUID(), payload: { message }, idempotencyKey: randomUUID(), orderingSequence: 0, provider: "mock" })).command;
+  const queuedBefore = await queueNotice({ toPhoneNumber: phone, messageType: "text", body: "Your refund was confirmed." });
   const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
   const uploadStorage = { async put() { throw new Error("unused"); }, async get() { return undefined; }, async remove() {} } as never;
   const erase = () => reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "erase", executionEnabled: true, uploadStorage });
@@ -881,6 +885,19 @@ test("nothing is sent to an erased buyer, and the payer's details do not come ba
     if (task.category === "provider_records" && task.status !== "completed") await recordPrivacyProviderFulfilmentEvidence(db, { actor: admin, taskId: task.id, outcome: "deleted", providerReference: "test", notes: "test" });
   }
   assert.equal((await erase()).status, "completed");
+
+  // Erasure empties a message that was still waiting. The queue ends it without a retry or an alarm.
+  assert.deepEqual((await getOutboxCommand(db, queuedBefore.id)).payload, {});
+  const sent: unknown[] = [], failures: unknown[] = [];
+  const whatsapp = { name: "mock", sendMessage(message: { toPhoneNumber: string }) { sent.push(message.toPhoneNumber); return { providerMessageId: randomUUID() }; } } as never;
+  const work = () => runDurableWorkerOnce(db, { inbox: () => undefined, outbox: (claimed) => deliverWhatsAppOutboxCommand(db, claimed as never, whatsapp), afterOutboxFailure: (_command, error) => { failures.push(error); } });
+  assert.equal((await work()).outbox?.id, queuedBefore.id);
+  const ended = await getOutboxCommand(db, queuedBefore.id);
+  assert.deepEqual([ended.status, ended.attempts, sent.length, failures.length], ["completed", 1, 0, 0]);
+  // An empty message for any other reason is still a fault that staff must see.
+  const broken = await queueNotice();
+  await work();
+  assert.deepEqual([(await getOutboxCommand(db, broken.id)).status, failures.length], ["dead_letter", 1]);
 
   const payload = { eventId: randomUUID(), providerReference: link.providerReference, status: "confirmed" as const, payerName: "Erase Me", rawPayload: { customer: "Erase Me" } };
   const callbacks: PaymentProvider = { ...mockPaymentProvider, parseWebhook: () => payload };
@@ -1013,4 +1030,196 @@ test("a partly refunded order is not counted as a purchase because of an extra p
   await adjust(paying, "succeeded", { amount: 1_000_00 });
   assert.deepEqual(await counted(), [false, Number(purchases) - 1]);
   await assert.rejects(recordExactFollowUpConversion(db, { actionReceiptId: receiptId, orderId: before.id }), /requires the exact durable/);
+});
+
+const paystack = createPaystackPaymentProvider({ secretKey: "test-key" });
+const HALF = 5_000_00;
+/** Runs `action` while the provider's API gives this answer. */
+async function answering<T>(answer: unknown, action: () => Promise<T>): Promise<T> {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => Response.json(!String(url).includes("/balance") ? answer
+    : String(url).includes("paystack") ? { status: true, data: [{ currency: "NGN", balance: 1e12 }] } : { status: "success", data: { available_balance: 1e10, currency: "NGN" } })) as typeof fetch;
+  try { return await action(); } finally { globalThis.fetch = realFetch; }
+}
+/** A completed order with a refund that Neo sent through the real adapter. The seller pays all of a part. */
+async function neoRefund(name: "paystack" | "flutterwave", { amount = HALF, twice = false, atOnce = false } = {}) {
+  const { order, payment: { id: paymentId } } = await chargedTwice(twice);
+  await db.execute("UPDATE payments SET provider = $1 WHERE id = $2", [name, paymentId]);
+  const payment = await getPayment(db, paymentId);
+  await db.execute("UPDATE orders SET status = 'refund_requested' WHERE id = $1", [order.id]);
+  const provider = name === "paystack" ? paystack : flutterwave;
+  const id = randomInt(1e6, 9e8);
+  const answer = (status: string) => name === "paystack" ? { status: true, data: { id, status, amount, currency: "NGN" } } : { status: "success", data: { id, status: status === "processed" ? "succeeded" : status, amount: amount / 100, currency: "NGN" } };
+  const queued = await answering(answer(atOnce ? "processed" : "pending"), async () => {
+    const result = await queuePaymentRefund(db, { actor: admin, paymentId: payment.id, provider, reason: "Buyer returned the kettle", refundsEnabled: true, notificationProvider: "mock",
+      ...(amount < payment.amount && { amount, owners: { merchant: amount, creator: 0, courier: 0, neo: 0 } }) });
+    await deliverPaymentRefundCommand(db, result.command, provider, true);
+    return result;
+  });
+  return {
+    order, payment, id, left: amount < payment.amount ? 10_000_00 - amount : 0,
+    attempt: () => getPaymentAdjustmentAttempt(db, queued.attempt.id),
+    poll: () => answering(answer("processed"), () => pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider, note: "No answer yet." })),
+    /** A signed event. Without `ref` or `id` the provider sent none. */
+    event: async (status: string, { ref, id: refundId }: { ref?: string; id?: number | string } = {}) => {
+      const rawBody = JSON.stringify(name === "paystack"
+        ? { event: `refund.${status}`, data: { status, transaction_reference: payment.providerReference, refund_reference: ref ?? null, ...(refundId && { id: refundId }), amount: String(amount), currency: "NGN" } }
+        : { event: "refund.completed", id: randomUUID(), data: { status, tx_ref: payment.providerReference, refund_id: refundId, amount: amount / 100, currency: "NGN" } });
+      const parsed = provider.parseWebhook(name === "paystack" ? { rawBody, signature: createHmac("sha512", "test-key").update(rawBody).digest("hex") } : { rawBody, signature: createHmac("sha256", "test-hash").update(rawBody).digest("base64") });
+      assert.equal(parsed.kind, "adjustment");
+      return (await processPaymentAdjustmentEvent(db, { provider: name, event: parsed as Extract<typeof parsed, { kind: "adjustment" }>, notificationProvider: "mock" })).outcome;
+    },
+  };
+}
+type NeoRefund = Awaited<ReturnType<typeof neoRefund>>;
+
+test("a refund that Neo already counted is not taken from the seller again", async () => {
+  const ways: [string, "paystack" | "flutterwave", boolean, (refund: NeoRefund) => Promise<unknown>, string][] = [
+    ["poll, then event", "paystack", false, async ({ poll, event, id }) => { await poll(); return await event("processed", { ref: `TRF_${id}`, id }); }, "observed"],
+    ["poll, then event with only the id", "paystack", false, async ({ poll, event, id }) => { await poll(); return await event("processed", { id }); }, "observed"],
+    ["event, then poll", "paystack", false, async ({ poll, event, id }) => { const outcome = await event("processed", { ref: `TRF_${id}`, id }); await poll(); return outcome; }, "applied"],
+    ["done at once, then event", "paystack", true, async ({ event, id }) => event("processed", { ref: `TRF_${id}`, id }), "observed"],
+    ["done at once, then event without the id", "paystack", true, async ({ event, id }) => event("processed", { ref: `TRF_${id}` }), "observed"],
+    ["poll, then event", "flutterwave", false, async ({ poll, event, id }) => { await poll(); return await event("completed", { id }); }, "observed"],
+    ["event with another reference, then poll", "flutterwave", false, async ({ poll, event, id }) => { const outcome = await event("completed", { id: `x${id}` }); await poll(); return outcome; }, "applied"],
+  ];
+  for (const twice of [false, true]) for (const amount of [HALF, 11_500_00]) for (const [name, provider, atOnce, run, outcome] of ways) {
+    const label = `${provider}: ${name}, charged ${twice ? "twice" : "once"}, ${amount / 100}`;
+    const refund = await neoRefund(provider, { amount, twice, atOnce });
+    // On a link that was charged twice, an event that names nothing Neo knows is a question for staff.
+    const isUnknown = twice && (name.includes("without the id") || name.includes("another reference"));
+    assert.equal(await run(refund), isUnknown ? "conflict" : outcome, label);
+    assert.equal((await heldFor(refund.payment.id)).length, isUnknown ? 1 : 0, label);
+    assert.equal(await owed(refund.payment.id, "merchant"), refund.left, label);
+    assert.equal((await noticesFor(refund.payment.id)).length, 2, `${label}: the buyer and the seller are told once`);
+    assert.equal((await refund.attempt()).status, "succeeded", label);
+    assert.deepEqual((await alertsFor(refund.payment.id)).filter((alert) => alert.alert_type === "payment_adjustment_conflict"), [], label);
+    if (!isUnknown && name.includes("another reference")) {
+      assert.equal(await refund.event("completed", { id: `x${refund.id}` }), "observed", `${label}: the same event sent again after the poll`);
+      assert.equal(await owed(refund.payment.id, "merchant"), refund.left, label);
+    }
+    if (isUnknown) {
+      assert.match((await heldFor(refund.payment.id))[0]!.message, name.includes("poll") ? /waits for the answer\. Poll it first/ : /Neo also sent its own refund of NGN [\d.]+ on this payment and already counted it\. If this is the same refund, choose "Leave the order as it is"\./);
+      await decide(refund.payment.id, "count");
+      assert.equal(await owed(refund.payment.id, "merchant"), refund.left, `${label}: a wrong answer does not take it twice either`);
+    }
+  }
+});
+
+test("another refund of the same payment still counts, whichever event comes first", async () => {
+  const counted = async (refund: NeoRefund) => (await db.query("SELECT id FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status = 'succeeded'", [refund.payment.id])).length;
+  for (const [provider, shape] of [
+    ["paystack", ["ref", "id"]], ["paystack", ["ref"]], ["flutterwave", ["id"]],
+  ] as const) for (const isPolled of [true, false]) for (const ownFirst of [true, false]) {
+    const refund = await neoRefund(provider);
+    const naming = (id: number) => ({ ...(shape.includes("ref" as never) && { ref: `TRF_${id}` }), ...(shape.includes("id" as never) && { id }) });
+    const own = naming(refund.id), other = naming(refund.id + 1);
+    if (isPolled) await refund.poll();
+    for (const event of ownFirst ? [own, other] : [other, own]) await refund.event(provider === "paystack" ? "processed" : "completed", event);
+    if (!isPolled) await refund.poll();
+    const label = `${provider}, event has ${shape.join(" and ")}, polled first: ${isPolled}, Neo's own first: ${ownFirst}`;
+    assert.equal(await counted(refund), 2, label);
+    assert.equal((await refund.attempt()).status, "succeeded", label);
+    assert.equal(await owed(refund.payment.id, "platform", "psp_clearing"), -(11_500_00 - 2 * HALF), label);
+  }
+});
+
+test("a chargeback is not taken for the refund that Neo is waiting for", async () => {
+  const refund = await neoRefund("paystack");
+  assert.equal((await adjust(refund.payment, "opened", { type: "chargeback", amount: HALF })).outcome, "observed");
+  assert.equal((await adjust(refund.payment, "lost", { type: "chargeback", amount: HALF })).outcome, "applied");
+  assert.equal((await refund.attempt()).status, "reconciling");
+  assert.equal(await refund.event("processed", { ref: `TRF_${refund.id}`, id: refund.id }), "applied");
+  assert.equal(await owed(refund.payment.id, "platform", "psp_clearing"), -(11_500_00 - 2 * HALF));
+});
+
+test("a refund that fails or waits first keeps the split that staff chose", async () => {
+  for (const [name, provider, run] of [
+    ["Paystack failed, then processed", "paystack", async ({ event, id }) => { await event("needs-attention", { ref: `TRF_${id}` }); await event("processed", { ref: `TRF_${id}` }); }],
+    ["Flutterwave failed, then completed", "flutterwave", async ({ event, id }) => { await event("failed", { id: `x${id}` }); await event("completed", { id: `x${id}` }); }],
+    ["pending, polled, then processed", "paystack", async ({ event, poll, id }) => { await event("pending", { ref: `TRF_${id}` }); await poll(); await event("processed", { ref: `TRF_${id}` }); }],
+  ] as [string, "paystack" | "flutterwave", (refund: NeoRefund) => Promise<void>][]) {
+    const refund = await neoRefund(provider);
+    await run(refund);
+    const attempt = await refund.attempt();
+    assert.deepEqual([attempt.status, attempt.providerReference], ["succeeded", String(refund.id)], name);
+    assert.notEqual(attempt.providerCaseReference, attempt.providerReference, "the event's reference is kept beside the one for polling");
+    assert.equal(await owed(refund.payment.id, "merchant"), 5_000_00, name);
+    assert.deepEqual([await owed(refund.payment.id, "platform", "courier_payable"), await owed(refund.payment.id, "platform", "neo_service_revenue")], [1_000_00, 500_00], name);
+    await refund.poll();
+    assert.equal(await owed(refund.payment.id, "merchant"), 5_000_00, `${name}: a later poll changes nothing`);
+  }
+});
+
+test("a chargeback whose events arrive in the wrong order leaves no order stuck", async () => {
+  for (const [events, choice, expected] of [
+    [["second", "lost", "opened"], "count", ["refunded", 0, 0]],
+    [["second", "lost", "opened"], "leave", ["completed", 10_000_00, 10_000_00]],
+    [["second", "won", "opened"], undefined, ["completed", 10_000_00, 10_000_00]],
+    [["won", "opened", "second"], undefined, ["completed", 10_000_00, 10_000_00]],
+    [["won", "second", "opened"], undefined, ["completed", 10_000_00, 10_000_00]],
+    [["won", "opened"], undefined, ["completed", 10_000_00, 10_000_00]],
+  ] as const) {
+    const { order, payment } = await chargedTwice(false);
+    const ref = randomUUID();
+    for (const event of events) event === "second" ? await send(db, payment, "confirmed", randomUUID(), "tx-2") : await adjust(payment, event, { ref, type: "chargeback" });
+    if (choice) {
+      assert.match((await heldFor(payment.id))[0]!.message, /^The provider reported a lost chargeback/, "the question is still about the result");
+      await decide(payment.id, choice);
+    }
+    assert.deepEqual(await heldFor(payment.id), [], events.join());
+    assert.deepEqual(await stateOf(order.id, payment.id), expected, events.join());
+    assert.equal(await reserved(payment.id), 0);
+  }
+  // A case that opens again after its result is not taken for a late event. It still fails, so that somebody looks at it.
+  const { payment } = await chargedTwice(false);
+  const again = { ref: randomUUID(), type: "chargeback" as const };
+  await adjust(payment, "opened", again);
+  await adjust(payment, "won", again);
+  await assert.rejects(adjust(payment, "opened", again), /cannot be reopened/);
+});
+
+test("one chargeback has one question, and a third charge does not ask again", async () => {
+  for (const [choice, isAnsweredFirst, expected] of [
+    ["leave", false, ["completed", 10_000_00, 10_000_00]], ["count", false, ["refunded", 0, 0]],
+    ["leave", true, ["completed", 10_000_00, 10_000_00]], ["count", true, ["refunded", 0, 0]],
+  ] as const) {
+    const { order, payment } = await chargedTwice(false);
+    const ref = randomUUID();
+    await adjust(payment, "opened", { ref, type: "chargeback" });
+    await send(db, payment, "confirmed", randomUUID(), "tx-2");
+    const [asked] = await heldFor(payment.id);
+    if (isAnsweredFirst) await decide(payment.id, choice);
+    await send(db, payment, "confirmed", randomUUID(), "tx-3");
+    await adjust(payment, "lost", { ref, type: "chargeback" });
+    await send(db, payment, "confirmed", randomUUID(), "tx-2");
+    await send(db, payment, "confirmed", randomUUID(), "tx-4");
+    if (!isAnsweredFirst) {
+      assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.id), [asked!.id], "the first question now tells about the result");
+      await decide(payment.id, choice);
+    }
+    assert.deepEqual(await heldFor(payment.id), []);
+    assert.deepEqual(await stateOf(order.id, payment.id), expected);
+  }
+});
+
+test("staff are asked again when the provider names the other charge than they chose", async () => {
+  for (const [first, transaction, text, second, expected] of [
+    ["leave", "tx-1", "the provider named the order's own transaction tx-1. Staff chose \"Leave the order as it is\" for it before. Neo did not change the order or the seller's payout.", "count", ["refunded", 0, 0]],
+    ["count", "tx-2", "the provider named transaction tx-2, not the order's own transaction tx-1. Staff chose \"Count it against the order\" for it before. The order is disputed and the seller's payout is on hold until you choose.", "leave", ["completed", 10_000_00, 10_000_00]],
+  ] as const) {
+    const { order, payment } = await chargedTwice();
+    const ref = randomUUID();
+    await adjust(payment, "opened", { ref, type: "chargeback" });
+    await decide(payment.id, first);
+    assert.equal((await adjust(payment, "lost", { ref, type: "chargeback", transaction })).outcome, "conflict");
+    assert.equal(await owed(payment.id, "merchant"), 10_000_00, "nothing is taken before they answer");
+    assert.ok((await heldFor(payment.id))[0]!.message.includes(text));
+    await decide(payment.id, second);
+    assert.deepEqual(await stateOf(order.id, payment.id), expected);
+    assert.equal(await reserved(payment.id), 0);
+    await adjust(payment, "lost", { ref, type: "chargeback" });
+    assert.deepEqual(await heldFor(payment.id), []);
+    assert.deepEqual(await stateOf(order.id, payment.id), expected, "the last answer is the one that counts");
+  }
 });
