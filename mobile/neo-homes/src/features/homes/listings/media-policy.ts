@@ -31,3 +31,25 @@ export function mediaClientId(fileName: string, byteSize: number): string {
   const name = fileName.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 40) || "media";
   return `${name}-${byteSize}-${stamp}`;
 }
+
+/**
+ * Adds the date a photo was taken, and nothing else, to a JPEG as EXIF DateTimeOriginal.
+ * Answers undefined when there is no usable date or the bytes are not a JPEG.
+ */
+export function withCaptureDate(jpeg: Uint8Array, taken: unknown): Uint8Array | undefined {
+  if (typeof taken !== "string" || !/^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(taken)) return undefined;
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return undefined;
+  const segment = [
+    0xff, 0xe1, 0, 72, // APP1 and its length
+    0x45, 0x78, 0x69, 0x66, 0, 0, // "Exif"
+    0x4d, 0x4d, 0, 42, 0, 0, 0, 8, // big-endian TIFF, first directory at 8
+    0, 1, 0x87, 0x69, 0, 4, 0, 0, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, // one entry: the EXIF directory is at 26
+    0, 1, 0x90, 0x03, 0, 2, 0, 0, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, // one entry: DateTimeOriginal, 20 bytes at 44
+    ...Array.from(taken, (character) => character.charCodeAt(0)), 0,
+  ];
+  const dated = new Uint8Array(jpeg.length + segment.length);
+  dated.set(jpeg.subarray(0, 2));
+  dated.set(segment, 2);
+  dated.set(jpeg.subarray(2), 2 + segment.length);
+  return dated;
+}
