@@ -107,6 +107,7 @@ export type RuntimeEnv = {
   HOMES_ACCESS_SANDBOX_SECRET?: string;
   HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
+  STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -344,6 +345,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
     issues,
   );
+  const stagingOpenAccessEnabled = readBoolean(source.STAGING_OPEN_ACCESS_ENABLED, false, "STAGING_OPEN_ACCESS_ENABLED", issues);
   const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
@@ -431,6 +433,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -720,7 +723,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
-    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()) return true;
+    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
+    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true") return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -734,6 +738,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");
