@@ -1,3 +1,4 @@
+import { createOpenAiAssistant, type AssistantTool, type AssistantTurnResult, type AssistantTurnRunner } from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +11,7 @@ import { reviewedItemChanges, reviewedItemDetails, reviewedShop } from "../../..
 import { checkoutReviewBody, checkoutReviewChanges, pendingOrderItems } from "./checkout-review-message";
 import { WHATSAPP_PRESENTATION_LIMITS } from "../../../platform/neo-api/src/shared/presentation/limits";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
-import { createReorderCart, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
+import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { type DeliveryMode } from "../../../platform/neo-api/src/shared/durable-queue";
@@ -58,7 +59,7 @@ import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/s
 import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
-import { optional, required, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
+import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
 import { asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
@@ -401,7 +402,8 @@ export function createOpenAiConversationPlanner(config: OpenAiConversationPlanne
     interpret: (output, input) => constrainConversationPlan(normalizeConversationPlan(output), input),
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
     schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
-  }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config) };
+  }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config),
+    assist: createOpenAiAssistant({ apiKey: config.apiKey ?? "", model: optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL, baseUrl: optional(config.baseUrl) ?? DEFAULT_OPENAI_API_BASE_URL }) };
 }
 
 export const mockCatalogueAiProvider: CatalogueAiProvider = {
@@ -439,6 +441,7 @@ export async function ingestWhatsAppWebhook(
     automatedCommerceWritesEnabled?: boolean;
     commerceEnabled?: boolean;
     webLookupEnabled?: boolean;
+    assistantToolsEnabled?: boolean;
     webLookupProvider?: WebLookupProvider;
     stagingCommerceEnv?: RuntimeEnv;
     assistantDialoguePolicyEnabled?: boolean;
@@ -537,7 +540,7 @@ export async function ingestWhatsAppWebhook(
   // The stored message keeps what the buyer sent; only the parsers see the resolved category.
   const inboundBody = event.body;
   if (categoryResolution.kind === "matched") event = { ...event, body: categoryResolution.reply };
-  const existingUserIdentity = event.forwarded || !commerceEnabled || webLookupLive
+  const existingUserIdentity = event.forwarded || !commerceEnabled || webLookupLive || input.assistantToolsEnabled
     ? await db.queryOne<{ id: string; identity_state: string }>("SELECT id, identity_state FROM users WHERE phone_number = $1", [event.fromPhoneNumber])
     : undefined;
   const existingSenderMerchant = commerceEnabled && event.forwarded && existingUserIdentity
@@ -804,8 +807,8 @@ export async function ingestWhatsAppWebhook(
   const awaitingTypedStep = Boolean(pendingOrderConfirmation || pendingGroupDealConfirmation || pendingOrderRemedyConfirmation || pendingPrivacyDeletionConfirmation || pendingPrivacyDeletionCancellation)
     || activeShopNameChange
     || Boolean(commerceEnabled && existingSession && awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now));
-  const webLookupCandidate = (!commerceEnabled || plan.intent === "unknown")
-    && !pureGreetingRequested
+  // Turns that may be answered or searched outside a workflow. A pending step, choice or protected request never is.
+  const openTurn = !pureGreetingRequested
     && !input.lateEvent
     && !supportRequested
     && !conversationSupportHold
@@ -820,7 +823,23 @@ export async function ingestWhatsAppWebhook(
     && !hasSensitiveIdentityEvent(event)
     && !returnLaterContinueRequested
     && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
-    && event.messageType === "text"
+    && event.messageType === "text";
+  // With assistant tools on, the model reads the chat and answers ordinary turns, and shopping searches Neo has nothing for.
+  const assistantTurn = input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
+    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
+    && ((plan.intent === "unknown" && plan.conversationalAct === "chat")
+      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview && !input.supplyComparisonEnabled
+        && Boolean(plan.extractedEntities?.productQuery?.trim())
+        && !(await searchPublishedProducts(db, plan.extractedEntities!.productQuery!.trim(), 1, now)).length))
+    ? await answerWithAssistant(db, conversationPlanner.assist, {
+        event, commerceEnabled, now,
+        chatSessionId: existingSession?.id,
+        webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
+      })
+    : undefined;
+  const webLookupCandidate = !assistantTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
         commerceEnabled,
@@ -829,7 +848,10 @@ export async function ingestWhatsAppWebhook(
         hasMedia: Boolean(event.media),
       })
     : undefined;
-  let preparedWebLookupReply: WebLookupReplyResult | undefined;
+  // Both kinds of reply answer the turn outright, leaving workflow state as it was.
+  let preparedWebLookupReply: WebLookupReplyResult | undefined = assistantTurn
+    ? { body: assistantTurn.reply, source: "sources", sourceUrls: assistantTurn.sourceUrls, latencyMs: assistantTurn.latencyMs }
+    : undefined;
   if (webLookupCandidate) {
     if (existingUserIdentity && existingUserIdentity.identity_state !== "active") {
       preparedWebLookupReply = {
@@ -856,6 +878,8 @@ export async function ingestWhatsAppWebhook(
         },
       });
     }
+  }
+  if (preparedWebLookupReply) {
     plan = { ...plan, intent: "unknown", requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
     route = routeFromConversationPlan(plan);
@@ -2284,7 +2308,8 @@ export async function ingestWhatsAppWebhook(
     } else if (isWebLookupTurn && preparedWebLookupReply) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
       roleContext = commerceEnabled ? session.roleContext : "unknown";
-      state = commerceEnabled ? session.state : "web_lookup_answered";
+      // A step left waiting before the chat went quiet is not revived by an assistant answer.
+      state = !commerceEnabled ? "web_lookup_answered" : assistantTurn && isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedWebLookupReply.body), now);
@@ -2963,6 +2988,7 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
+      ...(assistantTurn ? { assistant: { tools: assistantTurn.toolsUsed, latencyMs: assistantTurn.latencyMs } } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -8969,6 +8995,80 @@ async function latestInboundMessageBody(db: AppDatabase, chatSessionId: string):
  * under a legal hold keeps the messages, and the number's next account inherits the session. Nothing older than the
  * account, or than the retention window, is read.
  */
+/**
+ * True when nothing is waiting on this person: no workflow step, no shown choice and no wording that names earlier work.
+ * The assistant answers only then, so it can never swallow a reply a handler is expecting.
+ */
+function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: string | undefined, now: string): boolean {
+  if (parseBuyerProductReference(body) || parseBuyerGoalTerminalRequest(body) || parseBuyerWorkflowReference(body) || parseSellerWorkflowReference(body)
+    || isSellerAttentionRequest(body) || isCommerceDisabledRequest({ body, routeIntent: "unknown", hasCommercePayload: false })) return false;
+  if (!session) return true;
+  const metadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+  const waiting = [metadata.sellerRegistration, metadata.productCreation, metadata.sellerOrders, metadata.sellerCustomers, metadata.buyerReturn]
+    .some((workflow) => workflow && !["completed", "submitted"].includes(workflow.step));
+  // A finished purchase keeps its recommendations on record; they are no longer a choice on screen.
+  const shown = !["ordered", "paid"].includes(metadata.buyerDiscovery?.step ?? "")
+    && (metadata.buyerDiscovery?.recommendations?.length || metadata.buyerDiscovery?.externalRecommendations?.length);
+  return !waiting && !shown && (BUYER_BROWSE_IDLE_STATES.has(session.state) || isInactiveConversation(session.lastMessageAt, now));
+}
+
+/** Runs one assistant turn with the tools this chat is allowed, bound to the person who sent the message. */
+async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner, turn: {
+  event: { eventId: string; body?: string; fromPhoneNumber: string; channelRoute?: Parameters<typeof findOrCreateWhatsAppUser>[3] };
+  commerceEnabled: boolean;
+  now: string;
+  chatSessionId?: string;
+  webLookupProvider?: WebLookupProvider;
+}): Promise<AssistantTurnResult | undefined> {
+  const message = turn.event.body?.trim();
+  if (!message || message.length > 1_000) return undefined;
+  // A first message may need a search. Bind every read to its owner.
+  const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
+  const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
+  if (identity?.identity_state !== "active") return undefined;
+  const history = turn.chatSessionId
+    ? await readConversationHistory(db, turn.chatSessionId, turn.event.fromPhoneNumber, turn.now).catch(() => undefined)
+    : undefined;
+  const provider = turn.webLookupProvider;
+  let searches = 0;
+  const tools: AssistantTool[] = [
+    ...(provider ? [{
+      name: "web_search" as const,
+      web: true,
+      description: "Search the public web. Returns page titles, short extracts and links.",
+      argument: { name: "query", description: "What to search for, without names, phone numbers or other personal details." },
+      async run(query: string) {
+        searches += 1;
+        const found = await provider.lookup({
+          query, participantUserId: owner.id, messageEventId: `${turn.event.eventId}:${searches}`, now: turn.now,
+          ...(turn.chatSessionId ? { chatSessionId: turn.chatSessionId } : {}),
+        });
+        if (found.status !== "ok") return { output: { error: `Web search is unavailable (${found.reason}).` } };
+        const sources = found.sources.filter(({ sourceUrl }) => /^https:\/\/\S+$/.test(sourceUrl)).slice(0, 3);
+        return { output: { results: sources.map(({ sourceUrl, title, snippet }) => ({ url: sourceUrl, title, extract: snippet })) }, urls: sources.map(({ sourceUrl }) => sourceUrl) };
+      },
+    }] : []),
+    ...(turn.commerceEnabled ? [{
+      name: "search_neo_catalogue" as const,
+      description: "Search products listed for sale on Neo right now.",
+      argument: { name: "query", description: "Product name or category." },
+      async run(query: string) {
+        const found = query ? await searchPublishedProducts(db, query, 5, turn.now) : [];
+        return { output: { products: found.map((item) => ({ title: item.product.title, variant: item.variant.name, price: formatNaira(item.variant.price), shop: item.storeName, inStock: item.availableForSale })) } };
+      },
+    }, {
+      name: "list_my_orders" as const,
+      private: true,
+      description: "This person's own most recent Neo orders.",
+      async run() {
+        const orders = await listBuyerOrders(db, owner.id, 5);
+        return { output: { orders: orders.map((order) => ({ number: order.orderNumber, shop: order.merchantName, items: order.itemTitles, total: formatNaira(order.total), status: order.status, payment: order.paymentStatus, delivery: order.shipmentStatus, placed: order.createdAt })) } };
+      },
+    }] : []),
+  ];
+  return assist({ message, history, tools, now: turn.now });
+}
+
 async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, now: string): Promise<ConversationHistory | undefined> {
   const owner = await db.queryOne<{ created_at: string }>(
     `SELECT users.created_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id

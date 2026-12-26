@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { neoDocumentDownloadResponse } from "./neo-document-download";
 import { neoBookingResponse } from "./neo-bookings";
 import { neoProgrammeReportResponse } from "./neo-programme-reports";
+import { costAdminGate, neoCostAdminResponse } from "./neo-cost-admin";
 import { neoProfileMemoryResponse } from "./neo-profile-memory";
 import type { NeoApplicationCreationPlanner } from "../neo-core/application-creation";
 import { neoIndustryTemplateResponse } from "./neo-industry-templates";
@@ -1279,6 +1280,13 @@ async function adminWebResponse(
       const message = error instanceof Error ? error.message : "Admin step-up failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
     }
+  }
+
+  if (parts.length === 2 && parts[1] === "operating-costs") {
+    const gate = costAdminGate(session?.role);
+    if (gate === "claim") return htmlResponse(renderAdminClaimPage());
+    if (gate === "forbidden") return forbiddenResponse("Ops admin access is required.");
+    return await neoCostAdminResponse(db, { method, search: url.searchParams, actorUserId: session!.user.id });
   }
 
   return notFoundResponse("That admin page does not exist yet.");
