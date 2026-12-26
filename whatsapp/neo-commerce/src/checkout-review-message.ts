@@ -26,7 +26,7 @@ export function checkoutReviewChanges(input: {
     if (changes.includes("price")) add("price", [`Old price: ${naira(before.unitPrice)}${each}`, `New price: ${naira(current.variant.price)}${each}`], before.unitPrice);
     if (reviewed && changes.includes("option")) add("option", oldAndNew("option", options(reviewed, { variantName: current.variant.name, variantAttributes: current.variant.attributes })));
     if (changes.includes("name")) add("name", oldAndNew("name", fromDifference(before.productTitle, current.product.title, 80)));
-    if (reviewed && changes.includes("description")) add("description", oldAndNew("description", fromDifference(reviewed.description, current.product.description, 100)));
+    if (reviewed && changes.includes("description")) add("description", oldAndNew("description", fromDifference(reviewed.description, current.product.description, 100, true)));
     if (changes.includes("picture")) {
       const url = input.pictureUrl(firstImage(current));
       add("picture", [url && url.length <= 200 ? `New picture: ${url}` : firstImage(current) ? "New picture." : "The picture was removed."]);
@@ -195,7 +195,7 @@ function oldAndNew(what: string, [before, now]: [string, string]): string[] {
 }
 
 /** Both texts in at most `limit` characters. When the first difference comes late, they start at the word before it. */
-function fromDifference(before: string | undefined, now: string | undefined, limit: number): [string, string] {
+function fromDifference(before: string | undefined, now: string | undefined, limit: number, saysMore = false): [string, string] {
   const [left, right] = [oneLine(before ?? ""), oneLine(now ?? "")];
   let start = 0;
   if (Math.max(left.length, right.length) > limit) {
@@ -204,7 +204,13 @@ function fromDifference(before: string | undefined, now: string | undefined, lim
     start = start <= limit / 2 ? 0 : start - word <= limit / 2 ? word : start - Math.floor(limit / 4);
     if (/[\uDC00-\uDFFF]/.test(left[start] ?? "")) start -= 1;
   }
-  const from = (text: string) => start ? `…${short(text.slice(start), limit - 1)}` : short(text, limit) || "none";
+  // A small change early in a description must not hide a bigger one after the part that fits.
+  let same = 0;
+  while (same < Math.min(left.length, right.length) - start && left.at(-1 - same) === right.at(-1 - same)) same += 1;
+  const from = (text: string) => {
+    const shown = start ? `…${short(text.slice(start), limit - 1)}` : short(text, limit) || "none";
+    return saysMore && text.length - same > start + limit - 2 && shown.endsWith("…") ? `${shown} (more changed)` : shown;
+  };
   return [from(left), from(right)];
 }
 
@@ -216,10 +222,11 @@ function options(before: Option, now: Option): [string, string] {
   const [old, current] = [before, now].map(({ variantName, variantAttributes }) => new Map([["", variantName], ...Object.entries(variantAttributes ?? {}).map(([key, value]): [string, string] => [key, text(value)])]));
   const parts = [...new Set([...old!.keys(), ...current!.keys()])].filter((key) => old!.get(key) !== current!.get(key)).map((key) => {
     const values = fromDifference(old!.get(key), current!.get(key), 30);
-    return [old!, current!].map((side, index) => side.has(key) ? `${key ? `${short(key, 20)}: ` : ""}${values[index]}` : undefined);
+    // "not given" and not "none": the option can still be there under its name.
+    return [old!, current!].map((side, index) => `${key ? `${short(key, 20)}: ` : ""}${side.has(key) ? values[index] : "not given"}`);
   });
   const more = parts.length > 3 ? ` · and ${parts.length - 2} more` : "";
-  const line = (index: number) => (parts.slice(0, more ? 2 : 3).flatMap((part) => part[index] ?? []).join(" · ") || "none") + more;
+  const line = (index: number) => parts.slice(0, more ? 2 : 3).map((part) => part[index]).join(" · ") + more;
   return [line(0), line(1)];
 }
 
