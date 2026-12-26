@@ -570,7 +570,7 @@ async function copyListings(db: AppDatabase, listingId: string, prefix: string, 
     FROM homes_listings l, generate_series(1, $3::int) g WHERE l.id = $1`, [listingId, prefix, count, ...params]);
 }
 
-function interceptDatabase(db: AppDatabase, handlers: Partial<Pick<AppDatabase, "query" | "queryOne" | "execute" | "withAdvisoryLock">>): AppDatabase {
+function interceptDatabase(db: AppDatabase, handlers: Partial<Pick<AppDatabase, "query" | "queryOne" | "execute" | "transaction" | "withAdvisoryLock">>): AppDatabase {
   return new Proxy(db, { get(target, key) {
     const value = handlers[key as keyof typeof handlers] ?? Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;
@@ -758,17 +758,17 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
     assert.deepEqual(await counts(shared.id), once);
 
     const dropped = await seedSearch(db, "+2348000000633", "Gwarinpa", 4_000_000_00, true);
-    let alerts = 0;
-    const failing = interceptDatabase(db, { withAdvisoryLock: (key, action) => db.withAdvisoryLock(key, async () => {
-      alerts += 1;
-      if (alerts === 6) {
-        const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    let homes = 0;
+    const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
+      homes += 1;
+      if (homes === 6) {
+        const { pid } = (await transaction.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
         assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
       }
-      return await action();
+      return await action(transaction);
     }) });
     await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, "dropped")));
-    assert.deepEqual(await counts(dropped.id), { matches: 6, homes: 6, alerts: 5, commands: 5, events: 5 });
+    assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 });
     assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, "retried"))).queuedAlerts, 7);
     assert.deepEqual(await counts(dropped.id), once);
   } finally { await other.close(); await db.close(); }
