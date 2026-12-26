@@ -51,7 +51,7 @@ export async function homesMediaPreview(db: AppDatabase, input: Omit<MediaInput,
   if (!cover) return fallback('homes_property_no_photo', `${body}\nPhoto unavailable: this unit has no approved, permissioned photo. Ask staff here if you need one.`);
   try {
     const config = settings(input);
-    const prepared = await withinInboxLease(preparedPhoto(db, config.storage, cover));
+    const prepared = await withinInboxLease(preparedPhoto(db, config.storage, cover, true));
     const caption = `${description}\n\n${sourceLabel(cover, prepared.captureDate ?? null)}`;
     if (caption.length > 1024) return fallback('homes_property_text_preview', `${body}\nFull details are shown here.`);
     return { outcome: 'homes_property_photo_preview', writes: 0, message: mediaReply('image', caption, signedUrl(config, { ...scope, matchId: detail.id, listingId: detail.listingId, mediaId: cover.id, routeId: input.routeId ?? await propertyRoute(db, detail), expiry: Date.now() + 5 * 60_000 }), propertyButtons(detail.id)) };
@@ -137,7 +137,7 @@ export async function homesNativeMediaConversation(db: AppDatabase, input: Media
       const { item, index, prior } = chosen;
       let captureDate: string | undefined;
       try {
-        const prepared = await withinInboxLease(preparedPhoto(db, config.storage, item));
+        const prepared = await withinInboxLease(preparedPhoto(db, config.storage, item, true));
         captureDate = prepared.captureDate;
         await db.execute("UPDATE homes_media_dispatches SET status='prepared' WHERE tenant_id=$1 AND participant_id=$2 AND source_event_id=$3 AND status='failed'", [scope.tenantId, scope.participantId, input.sourceEventId]);
       } catch {

@@ -216,7 +216,7 @@ async function homesApprovedMediaProjection(
     };
     if (!storage || !signing) { projection.push(base); continue; }
     const chapters = item.media_type === "video" ? await preparedChapters(db, storage, item) : undefined;
-    if (!chapters) await preparedPhoto(db, storage, item);
+    if (!chapters) await preparedPhoto(db, storage, item, true);
     for (const chapter of chapters ?? [undefined]) projection.push({
       ...base, id: chapter ? `${item.id}:${chapter.chapter_index}` : item.id,
       ...(chapter ? { chapterLabel: `Part ${chapter.chapter_index + 1} of ${chapters!.length}` } : {}),

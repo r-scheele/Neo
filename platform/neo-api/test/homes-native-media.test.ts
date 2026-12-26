@@ -82,7 +82,10 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     const secondVideo = Buffer.concat([shortVideo, padding]);
     assert.equal(secondVideo.length, HOMES_MAX_VIDEO_BYTES, 'a playable walkthrough at the upload boundary');
     const jpeg = await readFile(photoPath);
-    const datedJpeg = Buffer.concat([jpeg.subarray(0,2),jpegExif(exifDate('2026:10:06 23:30:12')),jpeg.subarray(2)]);
+    const cameraPath = join(directory, 'camera-room.jpg');
+    await run('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=gray:s=2400x1800', '-frames:v', '1', '-c:v', 'mjpeg', '-y', cameraPath], { timeout: 10_000, maxBuffer: 64_000 });
+    const camera = await readFile(cameraPath);
+    const datedJpeg = Buffer.concat([camera.subarray(0,2),jpegExif(exifDate('2026:10:06 23:30:12')),camera.subarray(2)]);
     const webp = await readFile(new URL('../assets/seed/catalogue/category-10/product-02.webp', import.meta.url));
     const listingDraft = await createOrResumeHomesListingDraft(db, { tenantId: 'neo-homes', phoneNumber: supplierPhone, actorId: supplierPhone, conversationIdentity: 'homes:supplier', sourceRouteId: 'homes-primary', sourceEventId: 'native-listing', traceId: 'native-listing', now });
     const ls = { tenantId: 'neo-homes', ownerParticipantId: listingDraft.participant.id, actorId: supplierPhone, listingId: listingDraft.listing.id, conversationIdentity: 'homes:supplier' };
@@ -144,6 +147,8 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     assert.match(preview.message.body ?? '', /metadata says it was taken on 6 Oct 2026.*haven't verified that date/s);
     assert.equal((await db.queryOne<{capture_date:string|null}>('SELECT capture_date FROM homes_listing_media WHERE id=$1',[photoIds[0]]))?.capture_date,null,'date comes from the private original without storing another metadata record');
     assert.match((await turn(`homes:detail:${match.id}`)).message.body ?? '', /metadata says it was taken on 6 Oct 2026/,'existing uploads read their original metadata too');
+    const datedCopy = (await db.queryOne<{ storage_key: string }>('SELECT storage_key FROM homes_media_images WHERE media_id=$1', [photoIds[0]]))!;
+    assert.equal(blobs.get(datedCopy.storage_key)!.includes(Buffer.from('Exif')), false, 'the date above came from the original while only a copy without metadata is sent');
     assert.doesNotMatch(preview.message.body ?? '', /https?:\/\//);
     assert.ok((preview.message.body ?? '').length < 700, 'production preview is readable without hiding unknown costs');
     assert.equal(preview.message.interactive?.type, 'button');
@@ -161,6 +166,7 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     assert.match((await turn('details')).message.body ?? '', /Two-bedroom flat|Gwarinpa/);
     const previewUrl = new URL(preview.message.mediaUrl!);
     assert.equal((await homesPhotoResponse(db, env, previewUrl, storage)).status, 200);
+    assert.ok(blobs.get(datedCopy.storage_key)!.equals((await homesPhotoResponse(db, env, previewUrl, storage)).body as Buffer), 'WhatsApp is given the copy');
     assert.equal(Buffer.from((await homesPhotoResponse(db, env, previewUrl, storage)).body).includes(Buffer.from('PRIVATE_GPS_MARKER')),false);
     const recoveryMessages: WhatsAppOutboundMessage[] = [];
     const recoveryProvider = { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) { recoveryMessages.push(message); return { providerMessageId: 'native-recovery', rawPayload: {} }; } };

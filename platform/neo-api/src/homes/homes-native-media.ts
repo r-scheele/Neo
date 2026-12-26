@@ -116,15 +116,17 @@ export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv,
       if (!await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
       return { status: 200, contentType: 'video/mp4', body: bytes, headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' } };
     }
-    const image = allowed.media.content_type === 'image/webp'
-      ? await db.queryOne<{ storage_key: string; byte_size: number; content_sha256: string }>('SELECT storage_key,byte_size,content_sha256 FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [allowed.proof.tenantId, allowed.proof.mediaId])
-      : undefined;
-    if (allowed.media.content_type === 'image/webp' && !image) return noMedia;
-    const key = image?.storage_key ?? allowed.media.storage_key;
-    const type = image ? 'image/jpeg' : allowed.media.content_type;
-    const original = await source.get(key);
-    if (original.length !== Number(image?.byte_size ?? allowed.media.byte_size) || createHash('sha256').update(original).digest('hex') !== (image?.content_sha256 ?? allowed.media.content_sha256)) return noMedia;
-    const bytes = safePhoto(original, type);
+    const webp = allowed.media.content_type === 'image/webp';
+    const image = await db.queryOne<{ storage_key: string; byte_size: number; content_sha256: string }>('SELECT storage_key,byte_size,content_sha256 FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [allowed.proof.tenantId, allowed.proof.mediaId]);
+    if (webp && !image) return noMedia;
+    const read = async (stored: { storage_key: string; byte_size: number; content_sha256: string }, type: string) => {
+      const data = await source.get(stored.storage_key);
+      if (data.length !== Number(stored.byte_size) || createHash('sha256').update(data).digest('hex') !== stored.content_sha256) throw new Error('Photo bytes changed');
+      return { type, bytes: safePhoto(data, type) };
+    };
+    const copy = image && await read(image, 'image/jpeg').catch(() => undefined);
+    if (webp && !copy) return noMedia;
+    const { type, bytes } = copy ?? await read(allowed.media, allowed.media.content_type);
     if (!await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
     return { status: 200, contentType: type, body: bytes, headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' } };
   } catch { return noMedia; }
