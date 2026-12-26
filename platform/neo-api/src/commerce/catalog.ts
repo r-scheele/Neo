@@ -341,8 +341,8 @@ export async function searchPublishedProductsWithOptions(
     return [];
   }
 
-  // ponytail: in-memory ranking is fine until catalogue size needs PostgreSQL full-text search.
-  const rows = await availablePublishedRows(db, options.now);
+  // PostgreSQL drops rows that cannot match. The checks below still decide what matches and in which order.
+  const rows = await availablePublishedRows(db, options.now, intent);
 
   const ranked = rows
     .filter((row) => matchesSearchIntent(row, intent))
@@ -370,7 +370,9 @@ export async function searchPublishedProductsWithOptions(
 }
 
 /** Every active variant of a published product that can be sold right now, including fresh merchant-system projections only. */
-async function availablePublishedRows(db: AppDatabase, now?: string): Promise<ProductSearchRow[]> {
+async function availablePublishedRows(db: AppDatabase, now?: string, intent?: SearchIntent): Promise<ProductSearchRow[]> {
+  const params: unknown[] = [now ?? new Date().toISOString()];
+  const candidates = intent ? searchCandidateSql(intent, params) : "";
   return await db.query<ProductSearchRow>(
     `SELECT
       products.*,
@@ -412,8 +414,8 @@ async function availablePublishedRows(db: AppDatabase, now?: string): Promise<Pr
            AND merchant_system_connections.status = 'connected'
            AND merchant_system_connections.provider_state <> 'disabled'
          )
-       )`,
-    [now ?? new Date().toISOString()],
+       )${candidates}`,
+    params,
   );
 }
 
@@ -1215,6 +1217,36 @@ function searchStem(value: string): string {
   if (value.length > 5 && /(?:ches|shes|xes|zes|sses)$/.test(value)) return value.slice(0, -2);
   if (value.length > 3 && value.endsWith("s") && !value.endsWith("ss")) return value.slice(0, -1);
   return value;
+}
+
+/**
+ * The letters every word matching `term` starts with: the first 4 of the term's stem, or 3 when the fourth is a "y"
+ * that may stand for "ies". A shorter stem must match whole.
+ */
+function searchTermPrefix(term: string): string {
+  const stem = searchStem(term);
+  return stem.length < 4 ? stem : stem.slice(0, stem[3] === "y" ? 3 : 4);
+}
+
+/** Conditions met by every row that matchesSearchIntent and searchRelevance accept. Adds their values to `params`. */
+function searchCandidateSql(intent: SearchIntent, params: unknown[]): string {
+  const bind = (value: unknown) => "$" + params.push(value);
+  const patterns = (terms: string[]) => bind(terms.map((term) => `%${searchTermPrefix(term)}%`)) + "::text[]";
+  // U+0130 and U+212A are the only non-ASCII characters that toLowerCase() turns into ASCII letters.
+  const text = `replace(replace(lower(concat_ws(' ', products.title, products.category, products.description, product_variants.name,
+    product_variants.sku, product_variants.attributes_json) COLLATE "C"), chr(304), 'i'), chr(8490), 'k')`;
+  // Attributes with escapes, or that are not an object of strings, can read differently after JSON.parse, so they always pass.
+  const unsure = `strpos(product_variants.attributes_json, chr(92)) > 0
+    OR product_variants.attributes_json ~ '^[[:space:]]*[^{[:space:]]|:[[:space:]]*[^"[:space:]]'`;
+  const conditions: string[] = [];
+  if (intent.terms.length > 0) conditions.push(`(${text} LIKE ALL (${patterns(intent.terms)}) OR ${unsure})`);
+  if (intent.colors.length > 0 && intent.colors.every((color) => /^[a-z0-9]+$/.test(color))) {
+    conditions.push(`(${text} LIKE ANY (${patterns(intent.colors)}) OR ${unsure})`);
+  }
+  if (Number.isFinite(intent.minPrice)) conditions.push(`product_variants.price >= ${bind(intent.minPrice)}::numeric`);
+  if (Number.isFinite(intent.maxPrice)) conditions.push(`product_variants.price <= ${bind(intent.maxPrice)}::numeric`);
+  if (intent.verifiedOnly) conditions.push("merchants.verification_status = 'verified'");
+  return conditions.map((condition) => ` AND ${condition}`).join("");
 }
 
 const SEARCH_RANKING_TERMS = new Set(["affordable", "cheap", "deliver", "delivered", "delivery", "dispatch", "fast", "faster", "fastest", "inexpensive", "nearby", "quick", "quickly", "today", "tomorrow"]);
