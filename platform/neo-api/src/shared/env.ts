@@ -36,6 +36,8 @@ export type RuntimeEnv = {
   COMMERCE_WHATSAPP_ENABLED?: boolean;
   WEB_LOOKUP_ENABLED?: boolean;
   ASSISTANT_TOOLS_ENABLED?: boolean;
+  SEARXNG_URL?: string;
+  WEB_SEARCH_DAILY_LIMIT_PER_PERSON?: number;
   FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
@@ -326,6 +328,14 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "ASSISTANT_TOOLS_ENABLED",
     issues,
   );
+  const webSearchDailyLimit = Number(source.WEB_SEARCH_DAILY_LIMIT_PER_PERSON?.trim() || 20);
+  if (!Number.isSafeInteger(webSearchDailyLimit) || webSearchDailyLimit < 1) {
+    issues.push("WEB_SEARCH_DAILY_LIMIT_PER_PERSON must be a whole number above zero.");
+  }
+  const searxngUrl = source.SEARXNG_URL?.trim() || undefined;
+  if (searxngUrl && !/^https?:$/.test(URL.parse(searxngUrl)?.protocol ?? "")) {
+    issues.push("SEARXNG_URL must be an http or https address.");
+  }
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
@@ -413,6 +423,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
     WEB_LOOKUP_ENABLED: webLookupEnabled,
     ASSISTANT_TOOLS_ENABLED: assistantToolsEnabled,
+    SEARXNG_URL: searxngUrl,
+    WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
