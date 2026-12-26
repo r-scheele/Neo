@@ -997,15 +997,20 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
+        let sent: string | undefined;
         try {
           return await deliverHomesDomainNotification(db, typed, {
             ...provider,
             async sendMessage(message) {
               await requireAllowance();
-              return await provider.sendMessage(message);
+              const delivery = await provider.sendMessage(message);
+              sent = delivery.providerMessageId;
+              return delivery;
             },
           }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
+          // Some kinds send inside a transaction. Once sent, a later failure must never send again.
+          if (sent !== undefined) throw new AmbiguousProviderError("Provider outcome requires verification.", sent);
           if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
           }
