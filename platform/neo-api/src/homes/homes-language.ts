@@ -1,5 +1,6 @@
 import { formatNaira } from "./homes-costs";
 import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
+import { inOrder } from "../shared/words-in-order";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
 
 export type HomesInitialDemandCriteria = Partial<Pick<
@@ -21,7 +22,8 @@ export function isHomesDemandIntent(value: string): boolean {
 }
 
 export function isHomesSupplyIntent(value: string): boolean {
-  return /\b(?:moving|move)\s+out\b|\b(?:list|listing|share)\b[\s\S]*\b(?:flat|house|home|place|apartment|duplex|bungalow|studio|self[- ]contain(?:ed)?|(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)\b/i.test(value);
+  return /\b(?:moving|move)\s+out\b/i.test(value)
+    || inOrder(value, /\b(?:list|listing|share)\b/i, /\b(?:flat|house|home|place|apartment|duplex|bungalow|studio|self[- ]contain(?:ed)?|(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)\b/i);
 }
 
 export type HomesDemandContext = {
@@ -44,10 +46,11 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
-  const directArea = body.match(directLocation);
-  const proximity = body.match(proximityLocation);
-  const area = locationSpan(directArea ?? proximity);
-  const proximityReference = directArea ? locationSpan(proximity)?.label : undefined;
+  const places = hideOtherAfters(body);
+  const directArea = places.match(directLocation);
+  const proximity = places.match(proximityLocation);
+  const area = locationSpan(body, directArea ?? proximity);
+  const proximityReference = directArea ? locationSpan(body, proximity)?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
   const { budget, question, amounts } = readBudget(body, context, searchTermsEnd, now);
   if (area) {
@@ -122,6 +125,8 @@ const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go
   + String.raw`|i|we|me|us|my|our|own|it|it['’]s|e|the|a|an|this|that|what|which|is|na|be|are|am|will|would|should|must|can|could|fit|go|not|no|nothing|never|ready|willing|able|want|wan|need|have|looking|like|prefer|think|say|using|to|of|by|for|at|on|as|with|or|and`
   + String.raw`|ok|okay|yes|yeah|sure|alright|fine|abeg|please|pls|just|only|o|sir|ma|maybe|around|about|roughly|approximately|exactly|strictly|more|less|above|below|under|over|beyond|than|up|from|most|least|max|maximum|exceed(?:ing)?|pass|suppose|between|within`
   + String.raw`|(?:current\s+)?(?:budget|limit)|rent|rental|price|amount|figure|range|total|entire|whole|all[ -]?in|package|(?:paid )?upfront|naira|month|year|new|for now|earlier|flat|apartment|house|home|studio|duplex|bungalow|bedrooms?)\b`, "gi");
+// The lookbehind starts only at the first character of a run, so a long run of spaces is read once.
+const replyEnding = /(?<![\s.!])[\s.!]+$/;
 const agreement = /^\s*(?:yes|yeah|yep|yea|yh|correct|right|exactly|sure|ok(?:ay)?|na so|it is|that(?:['’]?s| is) (?:right|correct|it))\b/i;
 const packageAnswer = /^(?:(?:my|the) )?(?:total(?: package| upfront)?|(?:entire|whole) budget|all[ -]?in|package|upfront)(?: limit)?$/i;
 const rentAnswer = /^(?:(?:my|the) )?rent(?: limit)?$/i;
@@ -135,17 +140,35 @@ const requirementBreak = /\b(?:no|not|without|excluding|including|direct|availab
 // Stop the location before the condition without consuming it from the budget reply.
 const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?=[ \t]+[a-z])|after[ \t]+(?:approval|(?:(?!(?:and|but)\b)[a-z][a-z'’-]*[ \t]+)*approved))\b`;
 const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
-const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|$)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b)`, "i");
 const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;\r\n]|\band\b|\bwithin\b|$))`, "i");
+
+/**
+ * "after … approved" is a condition only when nothing but words stand between the two. Looking ahead for "approved" from
+ * every "after" froze the server on a long message, so this reads each run of words once, from its end, and changes the
+ * first letter of every "after" that is not a condition. The text keeps its length.
+ */
+function hideOtherAfters(body: string): string {
+  return body.replace(/(?<![a-z'’-])[a-z][a-z'’-]*(?:[ \t]+[a-z][a-z'’-]*)+(?!\w)/gi, (run) => {
+    const parts = run.split(/([ \t]+)/);
+    let approved = false;
+    for (let i = parts.length - 1; i >= 0; i -= 2) {
+      const word = parts[i]!;
+      if (/^after$/i.test(word) && !approved && !/^approval\b/i.test(parts[i + 2] ?? "")) parts[i] = `x${word.slice(1)}`;
+      approved = /^approved\b/i.test(word) || approved && !/^(?:and|but)\b/i.test(word);
+    }
+    return parts.join("");
+  });
+}
 
 type LocationSpan = { label: string; start: number; end: number };
 
-function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined {
+function locationSpan(body: string, match: RegExpMatchArray | null): LocationSpan | undefined {
   if (!match) return undefined;
-  const raw = match[1]!;
-  const label = raw.trimEnd();
   const start = match.index ?? 0;
-  return { label, start, end: start + match[0].length - (raw.length - label.length) };
+  const end = start + match[0].length;
+  const label = body.slice(end - match[1]!.length, end).trimEnd();
+  return { label, start, end: end - (match[1]!.length - label.length) };
 }
 
 const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:(?:un)?furnished\s+)?$/i;
@@ -205,10 +228,10 @@ function readBudgetAnswer(body: string, amounts: BudgetReading["amounts"]) {
   if (amounts.length && (!amount || !amount.money.ok || amount.range || !/^(?:exact|cap)$/.test(amount.qualifier)
     || amount.money.value.qualifier === "range" || !amount.money.value.minorUnits)) return undefined;
   let answer = amount ? `${body.slice(0, amount.at)} @ ${body.slice(amount.end)}` : body;
-  answer = answer.trim().replace(/[\s.!]+$/, "").replace(/\s+please$/i, "").replace(agreement, "").replace(/^[\s,]+/, "");
+  answer = answer.trim().replace(replyEnding, "").replace(/(?<!\s)\s+please$/i, "").replace(agreement, "").replace(/^[\s,]+/, "");
   // A separately stated income can accompany a direct reference to the figure already pending.
   let value = amount?.money.ok && amount.money.value.qualifier !== "range" ? amount.money.value.minorUnits : undefined;
-  const [income, choice, extra] = answer.split(/\s+but\s+/i);
+  const [income, choice, extra] = answer.split(/(?<!\s)\s+but\s+/i);
   if (value && !extra && choice && earlierBudget.test(choice) && /^(?:i|we) earn\s+@$/i.test(stripBudgetPeriod(income!).trim())) {
     answer = choice;
     value = undefined;
@@ -250,7 +273,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
 
   if (pending || replacingBudget) {
     const { minorUnits, unconfirmedPeriod } = pending ?? {};
-    const reply = body.trim().replace(/[\s.!]+$/, "");
+    const reply = body.trim().replace(replyEnding, "");
     if (minorUnits && /^(?:no|nope|nah)(?:,?\s+(?:thanks|thank you))?$/i.test(reply)) {
       return ask(budgetKnown ? "Okay, your saved limit has not changed."
         : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
@@ -297,7 +320,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     const period = periods.size === 1 ? [...periods][0] : undefined;
     const total = /\b(?:entire|total|all[ -]?in|package)\b/i.test(beside) || (!period && /\bupfront\b/i.test(beside));
     const governed = amount.qualifier === "cap" || /\b(?:budget|limit|max(?:imum)?)\b/i.test(beside) || canPay.test(left);
-    const alone = /^\W*(?:(?:annual|monthly|yearly)\s+)?(?:rent(?:\s+of)?)?\W*$/i.test(left);
+    const alone = /^\W*(?:(?:(?:annual|monthly|yearly)\s(?:\s*rent(?:\s+of)?)?|rent(?:\s+of)?)\W*)?$/i.test(left);
     const bare = left.replace(/\b(?:for|at)\s*$/i, "");
     // The amount belongs to something else when the clause before or after it says so: "My salary, 300k monthly" or "500k yearly, that is my salary".
     const explained = amountExplanation.exec(following.slice(right.length))?.[1];

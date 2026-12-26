@@ -93,7 +93,7 @@ export type ConversationHistory = {
 /** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
 function promptHistory(history: ConversationHistory) {
   const clean = (text: string) => Array.from(text
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
+    .replace(/(?:https?:\/\/|www\.)\S+|\b(?<!\w-*(?:\.-+)*\.?)[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
     .replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]"))
     .slice(0, 300).join("");
   return {
@@ -146,7 +146,7 @@ export function webSearchTarget(body: string): string | undefined {
   const journey = command.match(/^(?:go|get)\s+(?:online|on(?:to)?\s+(?:the\s+)?(?:web|internet))\s+(?:and\s+|to\s+)(.+)$/i);
   const request = journey?.[1] ?? command;
   if (PAGE_COMMAND.test(request)) return request;
-  const news = request.match(/^(?:get|find|show|check|give|fetch|tell)(?: me)? (?:the )?((?:most recent|latest|breaking|current|live) (?:news|headlines|scores|rates|prices|updates)\b.*?)(?: for me)?[?.!]*$/i);
+  const news = request.match(/^(?:get|find|show|check|give|fetch|tell)(?: me)? (?:the )?((?:most recent|latest|breaking|current|live) (?:news|headlines|scores|rates|prices|updates)\b.*?)(?: for me)?(?:(?<![?.!])[?.!]+)?$/i);
   if (news) return news[1];
   const trailing = request.match(/^(?:check|find(?: out)?|search(?: for)?|look up|look|verify|research|get|compare|confirm|see|show me)\s+(.+?)\s+(?:up\s+)?(?:online|(?:on|using|from) (?:the )?(?:web|internet))(?: for me)?[?.!]*$/i);
   // Bare Google and research can be sentence subjects, so require a request or colon.
@@ -163,7 +163,7 @@ export function webSearchTarget(body: string): string | undefined {
 const WEB_ACCESS_QUESTION = /\b(?:(?:can|could|would)\s+(?:you|neo)\s+(?:please\s+)?(?:(?:actually|also)\s+)?(?:(?:do\s+(?:a\s+|any\s+)?)?(?:web|internet|online)\s+search|(?:search|browse|access|read|open|visit|go\s+online|use\s+the\s+(?:web|internet))\b|look\s+up\b|look\b[^?.!]{0,30}\bup\b|(?:get|find|fetch|pull\s+up|provide|give|show|tell)\b[^?.!]{0,60}\b(?:(?:from|on|using)\s+(?:the\s+)?(?:web|internet)|online)\b)|(?:are|is)\s+(?:you|neo)\s+(?:able|capable|allowed)\s+to\s+(?:search|browse|access|use|read|open|visit|check|find|fetch|get|pull\s+up|provide|look\s+up)\b|(?:do|does)\s+(?:you|neo)\s+(?:ever\s+)?(?:search|browse|access|read|look\s+up|go\s+online)\b|(?:do|does)\s+(?:you|neo)\s+(?:have|got)\s+(?:(?:any|a|an|live|real[- ]time|web|internet|online|public)\s+)*(?:access(?:\s+to\s+(?:the\s+)?(?:web|internet))?|internet(?:\s+access)?|web(?:\s+access)?|online(?:\s+access)?|browsing|search)\b(?=$|\s*[,?]|\s+(?:here|in this chat|at all|yet|too|now|right now|or|and)\b|\s+(?:to|for)\s+(?:live|real[- ]time|current|latest|up[- ]to[- ]date|me)\b)|(?:is|are)\s+(?:(?:your|the)\s+)?(?:(?:live|web|internet|online)\s+)*(?:browsing|web|internet|online|search)(?:\s+(?:access|search|browsing))?\s+(?:available|enabled|on|working|live)\b)/i;
 
 export function asksAboutWebAccess(body: string): boolean {
-  const question = body.trim().replace(/^(?:hey\s+)?neo[,\s]+/i, "").replace(/[?.!]+$/, "").replace(/\s+/g, " ");
+  const question = body.trim().replace(/^(?:hey\s+)?neo[,\s]+/i, "").replace(/(?<![?.!])[?.!]+$/, "").replace(/\s+/g, " ");
   if (/https?:\/\//i.test(question) || webSearchTarget(question)) return false;
   if (/^(?:can|could|would) you (?:please )?look (?:that|it|this) up(?: for me)?$/i.test(question)) return true;
   const webTopic = /\b(?:web(?:sites?)?|internet|online|brows(?:e|ing)|live search|search engine|(?:latest|most recent|up[- ]to[- ]date|current|real[- ]time|live) (?:search|information|info|data|news|updates?))\b/i;
@@ -377,7 +377,7 @@ function numberTokens(text: string): string[] {
   // A bare "m" is left alone: "3m of fabric" is metres.
   const scale: Record<string, number> = { k: 1e3, thousand: 1e3, million: 1e6, bn: 1e9, billion: 1e9 };
   return [...text.matchAll(/(\p{Nd}[\p{Nd},.]*)(?:\s*(k|thousand|million|bn|billion)\b)?/giu)].map((match) => {
-    const digits = (match[1] ?? "").replace(/[,.]+$/u, "").replace(/,/g, "");
+    const digits = (match[1] ?? "").replace(/(?<![,.])[,.]+$/u, "").replace(/,/g, "");
     const multiplier = scale[(match[2] ?? "").toLowerCase()];
     return multiplier ? String(Math.round(Number(digits) * multiplier)) : digits;
   });

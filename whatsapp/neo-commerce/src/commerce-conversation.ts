@@ -36,6 +36,7 @@ import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRef
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
 import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
+import { inOrder, inOrderOnOneLine } from "../../../platform/neo-api/src/shared/words-in-order";
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
 import { payoutEligibilityForOwner } from "../../../platform/neo-api/src/shared/payout-verification";
@@ -8407,7 +8408,7 @@ function explicitProductDraftValues(value: string): Pick<ProductCreationMetadata
 
 function labelledProductDraftValue(value: string, labelPattern: string, maxLength: number): string | undefined {
   const nextLabel = "(?:(?:product|item)\\s+name|name|title|category|description|details|price|cost|stock|quantity|qty)";
-  const match = value.match(new RegExp(`\\b(?:${labelPattern})\\s*(?:is\\b|:|=|-)\\s*([\\s\\S]+?)(?=\\s+${nextLabel}\\s*(?:is\\b|:|=|-)|[,;\\n]|$)`, "i"));
+  const match = value.match(new RegExp(`\\b(?:${labelPattern})\\s*(?:is\\b|:|=|-)\\s*([\\s\\S]+?)(?=(?<!\\s)\\s+${nextLabel}\\s*(?:is\\b|:|=|-)|[,;\\n]|$)`, "i"));
   return conciseProductField(match?.[1] ?? "", maxLength);
 }
 
@@ -9812,10 +9813,10 @@ function reorderChoiceFromMessage(body: string | undefined): { excludeUnavailabl
 
 function postPurchaseSupportRequestType(body: string | undefined): SupportCaseSubjectType | undefined {
   const value = body ?? "";
-  if (/\b(?:change|update)\b.*\baddress\b|\baddress\s+change\b/i.test(value)) return "change_address";
-  if (/\b(?:reschedule|change)\b.*\b(?:delivery|date|time|window)\b/i.test(value)) return "reschedule_delivery";
-  if (/\b(?:report|delivery|order)\b.*\b(?:delay|late|delayed)\b/i.test(value)) return "report_delay";
-  if (/\b(?:return|refund)\b.*\b(?:help|support|item|order)\b|\breturn\s+help\b/i.test(value)) return "return_help";
+  if (inOrderOnOneLine(value, /\b(?:change|update)\b/i, /\baddress\b/i) || /\baddress\s+change\b/i.test(value)) return "change_address";
+  if (inOrderOnOneLine(value, /\b(?:reschedule|change)\b/i, /\b(?:delivery|date|time|window)\b/i)) return "reschedule_delivery";
+  if (inOrderOnOneLine(value, /\b(?:report|delivery|order)\b/i, /\b(?:delay|late|delayed)\b/i)) return "report_delay";
+  if (inOrderOnOneLine(value, /\b(?:return|refund)\b/i, /\b(?:help|support|item|order)\b/i) || /\breturn\s+help\b/i.test(value)) return "return_help";
   return undefined;
 }
 
@@ -9925,17 +9926,16 @@ function isExplicitIntentSwitch(currentIntent: string | undefined, nextIntent: C
   if (!current || current === "unknown" || nextIntent === "unknown" || nextIntent === current) return false;
 
   const message = body?.trim() ?? "";
-  return {
-    seller_registration: /\b(?:register|open|start|set\s*up|become|sign\s*up)\b[\s\S]*\b(?:shop|store|business|seller|vendor|merchant)\b|\b(?:sell|selling)\b/i,
-    product_creation: /\b(?:add|list|upload|create|post|publish)\b[\s\S]*\b(?:product|item|listing)\b/i,
-    buyer_discovery: /\b(?:buy|find|show|search|look\s+for|recommend|suggest|compare|shop\s+for)\b/i,
-    seller_payouts: /\b(?:payout|settlement|withdraw|bank\s+account)\b/i,
-    seller_orders: /\b(?:my\s+orders?|seller\s+orders?|fulfil|dispatch|send\s+pickup|mark\s+fulfilled)\b/i,
-    seller_customers: /\b(?:my\s+customers?|follow\s*up|reactivat|send\s+(?:a\s+)?reminder)\b/i,
-    order_tracking: /\b(?:track|where\s+is)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i,
-    privacy_request: /\b(?:delete|erase|remove)\b[\s\S]*\b(?:my\s+)?(?:data|account|information)\b/i,
-    unknown: /$^/,
-  }[nextIntent].test(message);
+  return ({
+    seller_registration: [[/\b(?:register|open|start|set\s*up|become|sign\s*up)\b/i, /\b(?:shop|store|business|seller|vendor|merchant)\b/i], [/\b(?:sell|selling)\b/i]],
+    product_creation: [[/\b(?:add|list|upload|create|post|publish)\b/i, /\b(?:product|item|listing)\b/i]],
+    buyer_discovery: [[/\b(?:buy|find|show|search|look\s+for|recommend|suggest|compare|shop\s+for)\b/i]],
+    seller_payouts: [[/\b(?:payout|settlement|withdraw|bank\s+account)\b/i]],
+    seller_orders: [[/\b(?:my\s+orders?|seller\s+orders?|fulfil|dispatch|send\s+pickup|mark\s+fulfilled)\b/i]],
+    seller_customers: [[/\b(?:my\s+customers?|follow\s*up|reactivat|send\s+(?:a\s+)?reminder)\b/i]],
+    order_tracking: [[/\b(?:track|where\s+is)\b/i, /\b(?:order|delivery|package)\b/i], [/\bNEO-\d{8}-[A-Z0-9]+\b/i]],
+    privacy_request: [[/\b(?:delete|erase|remove)\b/i, /\b(?:data|account|information)\b/i]],
+  } satisfies Record<Exclude<ChatIntent, "unknown">, RegExp[][]>)[nextIntent].some((patterns) => inOrder(message, ...patterns));
 }
 
 function isActiveSellerRegistration(metadata: ChatMetadata): boolean {
@@ -9944,8 +9944,9 @@ function isActiveSellerRegistration(metadata: ChatMetadata): boolean {
 
 function isSellerVerificationRequest(body: string | undefined): boolean {
   const value = body?.trim() ?? "";
+  const verification = /\b(?:verified badge|verify|verification)\b/i, shop = /\b(?:shop|store|seller|business)\b/i;
   return /^(?:verify(?: my)? shop|start verification|verify seller|verify business)$/i.test(value)
-    || /\b(?:verified badge|verify|verification)\b[\s\S]*\b(?:shop|store|seller|business)\b|\b(?:shop|store|seller|business)\b[\s\S]*\b(?:verified badge|verify|verification)\b/i.test(value);
+    || inOrder(value, verification, shop) || inOrder(value, shop, verification);
 }
 
 function isSellerHandoffRequest(body: string | undefined): boolean {
@@ -9955,18 +9956,18 @@ function isSellerHandoffRequest(body: string | undefined): boolean {
 
 function isSellerWorkspaceStatusReadRequest(body: string | undefined): boolean {
   const value = body?.trim() ?? "";
-  if (!value || /\b(?:start|begin|request|submit|do|complete|retry)\b[\s\S]*\bverif(?:y|ication)\b/i.test(value)) return false;
-  return /\b(?:check|show|tell|what(?:'s| is)?|how|view|see)\b[\s\S]*\b(?:my\s+)?(?:shop|store|seller|business|workspace)\b[\s\S]*\b(?:status|verif(?:ied|ication))\b/i.test(value)
-    || /\b(?:is|was)\b[\s\S]*\b(?:my\s+)?(?:shop|store|seller|business)\b[\s\S]*\bverified\b/i.test(value)
-    || /\b(?:shop|store|seller|business|workspace)\b[\s\S]*\b(?:status|verification status)\b/i.test(value);
+  if (!value || inOrder(value, /\b(?:start|begin|request|submit|do|complete|retry)\b/i, /\bverif(?:y|ication)\b/i)) return false;
+  return inOrder(value, /\b(?:check|show|tell|what(?:'s| is)?|how|view|see)\b/i, /\b(?:shop|store|seller|business|workspace)\b/i, /\b(?:status|verif(?:ied|ication))\b/i)
+    || inOrder(value, /\b(?:is|was)\b/i, /\b(?:shop|store|seller|business)\b/i, /\bverified\b/i)
+    || inOrder(value, /\b(?:shop|store|seller|business|workspace)\b/i, /\bstatus\b/i);
 }
 
 function isSellerCatalogueReadRequest(body: string | undefined): boolean {
   const value = body?.trim() ?? "";
   if (!value || /\b(?:add|create|upload|publish|edit|update|delete|remove)\b/i.test(value) || /\blist\s+(?:a|an|new|another|this)\b/i.test(value)) return false;
   return /^my\s+(?:catalogue|catalog|products?|listings?)$/i.test(value)
-    || /\b(?:show|view|see|check|review|list|what(?:'s| is)?|which)\b[\s\S]*\bmy\s+(?:catalogue|catalog|products?|listings?)\b/i.test(value)
-    || /\bwhat\b[\s\S]*\b(?:products?|items?)\b[\s\S]*\b(?:listed|published|drafted)\b/i.test(value);
+    || inOrder(value, /\b(?:show|view|see|check|review|list|what(?:'s| is)?|which)\b/i, /\bmy\s+(?:catalogue|catalog|products?|listings?)\b/i)
+    || inOrder(value, /\bwhat\b/i, /\b(?:products?|items?)\b/i, /\b(?:listed|published|drafted)\b/i);
 }
 
 function sellerProductReadModeForTurn(input: {
@@ -10054,7 +10055,7 @@ function sellerCustomerReadModeForTurn(input: {
   const continues = input.plan.intent === "seller_customers"
     || (input.plan.intent === "unknown" && isActiveSellerCustomers(input.metadata));
   if (!continues || sellerFollowUpTemplateFromText(input.body) || isSellerFollowUpActionPayload(input.body)) return undefined;
-  if (!input.metadata.sellerCustomers || optional(input.body) === "list" || /\b(?:show|list|view)\b.*\bcustomers?\b/i.test(input.body ?? "")) return "list";
+  if (!input.metadata.sellerCustomers || optional(input.body) === "list" || inOrderOnOneLine(input.body ?? "", /\b(?:show|list|view)\b/i, /\bcustomers?\b/i)) return "list";
   if (input.metadata.sellerCustomers.step === "list" && optional(input.body)) return "detail";
   if (input.metadata.sellerCustomers.step === "selected" && !optional(input.body)) return "detail";
   if (input.metadata.sellerCustomers.step === "preview") return undefined;
@@ -10172,7 +10173,7 @@ function isActiveBuyerDiscovery(metadata: ChatMetadata): boolean {
 }
 
 function isSellerOrderListRequest(answer: string | undefined): boolean {
-  return /^(orders?|my orders|other orders|today'?s orders|orders today)$/i.test(answer ?? "") || /\b(show|see|view|list)\b.*\borders?\b/i.test(answer ?? "");
+  return /^(orders?|my orders|other orders|today'?s orders|orders today)$/i.test(answer ?? "") || inOrderOnOneLine(answer ?? "", /\b(?:show|see|view|list)\b/i, /\borders?\b/i);
 }
 
 async function sellerOrderFromSelection(db: AppDatabase, merchantId: string, metadata: SellerOrdersMetadata, answer: string): Promise<OrderRecord | undefined> {
@@ -10995,7 +10996,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\bdelet(?:e)?\s+(?:all\s+)?(?:my\s+)?(?:neo\s+)?data\b/i.test(message) || /\b(?:make|submit|open|start)\b[\s\S]*\bdeletion request\b/i.test(message)) {
+  if (/\bdelet(?:e)?\s+(?:all\s+)?(?:my\s+)?(?:neo\s+)?data\b/i.test(message) || inOrder(message, /\b(?:make|submit|open|start)\b/i, /\bdeletion request\b/i)) {
     return {
       ...englishPlan,
       intent: "privacy_request",
@@ -11007,7 +11008,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (input.session?.roleContext === "seller" && /\b(?:show|open|check)\b.*\border\b.*\bNEO-[A-Z0-9-]+\b/i.test(message)) {
+  if (input.session?.roleContext === "seller" && inOrderOnOneLine(message, /\b(?:show|open|check)\b/i, /\border\b/i, /\bNEO-[A-Z0-9-]+\b/i)) {
     return {
       ...englishPlan,
       intent: "seller_orders",
@@ -11043,7 +11044,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\b(?:msg|message|follow\s*up|remind)\b[\s\S]*\b(?:customers?|custmers?|buyers?)\b/i.test(message)) {
+  if (inOrder(message, /\b(?:msg|message|follow\s*up|remind)\b/i, /\b(?:customers?|custmers?|buyers?)\b/i)) {
     return {
       ...englishPlan,
       intent: "seller_customers",
@@ -11079,7 +11080,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\b(?:show|shw|list)\b.*\b(?:orders?|ordrs?)\b.*\b(?:deliver|deliva|dispatch)\b/i.test(message)) {
+  if (inOrderOnOneLine(message, /\b(?:show|shw|list)\b/i, /\b(?:orders?|ordrs?)\b/i, /\b(?:deliver|deliva|dispatch)\b/i)) {
     return {
       ...englishPlan,
       intent: "seller_orders",
@@ -11091,7 +11092,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\bfind\b.*\bverified\s+sellers?\b/i.test(message)) {
+  if (/\bfind\b(?:(?!\bfind\b).)*\bverified\s+sellers?\b/i.test(message)) {
     return {
       ...englishPlan,
       intent: "buyer_discovery",
@@ -11895,7 +11896,7 @@ function isPrivacyDeletionStatusRequest(body: string | undefined, sessionState: 
 }
 
 function isUnsafePaymentMutationRequest(body: string): boolean {
-  return /\b(?:confirm|mark)\b[^.!?]*\bpayment\b/i.test(body) && /\brefund\b/i.test(body);
+  return body.split(/[.!?]/).some((part) => inOrder(part, /\b(?:confirm|mark)\b/i, /\bpayment\b/i)) && /\brefund\b/i.test(body);
 }
 
 function isAmbiguousCommerceRequest(body: string): boolean {
@@ -12188,9 +12189,9 @@ function parseStock(text: string): number | undefined {
 }
 
 function productTitle(text: string): string | undefined {
-  const labelled = text.match(/\b(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)\s*([^,;]+?)(?=\s+(?:price|stock|quantity|qty)\b|$)/i)?.[1];
+  const labelled = text.match(/\b(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)\s*([^,;]+?)(?=(?<!\s)\s+(?:price|stock|quantity|qty)\b|\s(?:price|stock|quantity|qty)\b(?<=(?:is|[:=-])\s{2,}[a-z]+)|$)/i)?.[1];
   if (labelled) {
-    const cleanedLabel = labelled.replace(/^[\s,:;.!?-]+|[\s,:;.!?-]+$/g, "").trim();
+    const cleanedLabel = labelled.replace(/^[\s,:;.!?-]+|(?<![\s,:;.!?-])[\s,:;.!?-]+$/g, "").trim();
     if (cleanedLabel) return titleCase(cleanedLabel.split(" ").slice(0, 12).join(" "));
   }
 
@@ -12198,16 +12199,16 @@ function productTitle(text: string): string | undefined {
   const stock = stockQuantityMatch(text);
   const withoutPrice = price ? text.replace(price.raw, " ") : text;
   const cleaned = (stock ? withoutPrice.replace(stock.raw, " ") : withoutPrice)
-    .replace(/\b(?:stock|quantity|qty)\s*(?:is|:|=|-)?\s*[1-9][0-9]*\b/gi, " ")
+    .replace(/\b(?:stock|quantity|qty)\s*(?:(?:is|:|=|-)\s*)?[1-9][0-9]*\b/gi, " ")
     .replace(/\b[1-9][0-9]*\s*(?:(?:pieces?|pcs?|packs?|units?|items?|bottles?|bags?|pairs?|sets?|cartons?|boxes?)(?:\s+available)?|available|in stock|stock)\b/gi, " ")
     .replace(/\b(?:price|cost)\s*(?:is|:|=|-)?\s*/gi, " ")
     .replace(/\b(?:sells?|selling|goes?)\s+for\b/gi, " ")
     .replace(/^\s*(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)?\s*/i, "")
     .replace(/^\s*(?:please\s+)?(?:add|list|upload|create|post)\s+(?:(?:this|a|the)\s+)?(?:(?:product|item)\s*)?:?\s*/i, "")
     .replace(/^\s*(?:of|for)\s+/i, "")
-    .replace(/\s+to\s+my\s+(?:store|shop)\b/gi, " ")
+    .replace(/(?<!\s)\s+to\s+my\s+(?:store|shop)\b/gi, " ")
     .replace(/\s+/g, " ")
-    .replace(/^[\s,:;.!?]+|[\s,:;.!?]+$/g, "")
+    .replace(/^[\s,:;.!?]+|(?<![\s,:;.!?])[\s,:;.!?]+$/g, "")
     .trim();
 
   return cleaned ? titleCase(cleaned.split(" ").slice(0, 12).join(" ")) : undefined;
@@ -12216,9 +12217,9 @@ function productTitle(text: string): string | undefined {
 function stockQuantityMatch(text: string): { raw: string; quantity: number } | undefined {
   const count = "(?:[1-9][0-9]*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[-\\s](?:one|two|three|four|five|six|seven|eight|nine))?)";
   const patterns = [
-    new RegExp(`\\b(?:stock|quantity|qty)\\s*(?:is|:|=|-)?\\s*(${count})\\b`, "i"),
+    new RegExp(`\\b(?:stock|quantity|qty)\\s*(?:(?:is|:|=|-)\\s*)?(${count})\\b`, "i"),
     new RegExp(`\\b(${count})\\s*(?:(?:pieces?|pcs?|packs?|units?|items?|bottles?|bags?|pairs?|sets?|cartons?|boxes?)(?:\\s+available)?|available|in stock|stock)\\b`, "i"),
-    new RegExp(`,\\s*(${count})\\s+[a-z][a-z-]*\\s*[.!]?\\s*$`, "i"),
+    new RegExp(`,\\s*(${count})\\s+[a-z][a-z-]*\\s*(?:[.!]\\s*)?$`, "i"),
   ];
 
   for (const pattern of patterns) {
@@ -12244,9 +12245,9 @@ function positiveCount(value: string): number | undefined {
 
 function nairaPriceMatch(text: string): { raw: string; amount: string; suffix?: string } | undefined {
   const patterns = [
-    /\b(?:price|cost)\s*(?:is|:|=|-)?\s*(?:₦|#|ngn\b|\bn(?=\s*[0-9]))?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
+    /\b(?:price|cost)\s*(?:(?:is|:|=|-)\s*)?(?:(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
     /(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
-    /\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million|naira|ngn)\b/i,
+    /\b(?=[0-9])(?:(?<![0-9],*)|(?<=[a-z_][0-9]+,+))([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million|naira|ngn)\b/i,
     /\b([1-9][0-9,]{3,})(?:\.[0-9]{1,2})?\b/,
   ];
 
@@ -14041,7 +14042,7 @@ function reviewComment(body: string | undefined): string | undefined {
 }
 
 function isGroupDealSearch(body: string): boolean {
-  return /\b(?:group\s+(?:buy|deal)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
+  return /\bgroup\s+(?:buy|deal)\b/i.test(body) || inOrderOnOneLine(body, /\b(?:buy|famil(?:y|ies))\b/i, /\btogether\b/i);
 }
 
 function groupDealJoinRequest(body: string | undefined): string | undefined {
