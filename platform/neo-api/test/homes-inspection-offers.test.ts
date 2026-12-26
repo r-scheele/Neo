@@ -331,6 +331,24 @@ test("each refusal reason closes the list, the single check and the alert togeth
   } finally { await f.db.close(); }
 });
 
+test("an inspector suspended while their offer is being checked is refused", { timeout: 120_000 }, async () => {
+  const f = await fixture();
+  const schema = (await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const staff = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    let offered: Promise<string> | undefined;
+    await staff.transaction(async tx => {
+      await tx.execute("UPDATE homes_inspection_agents SET status='paused' WHERE id=$1", [f.a.agent.id]);
+      offered = submitInspectionOffer(f.db, f.providerA, { ...f.offer(f.request.id, 1_000), ...key("while-suspended") }).then(() => "accepted", (error: Error) => error.message);
+      const waiting = `SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE NOT l.granted AND a.datname=current_database() AND a.query LIKE '%homes_inspection_agents%'
+        AND EXISTS (SELECT 1 FROM pg_locks t WHERE t.pid=a.pid AND t.relation='homes_inspection_agents'::regclass)`;
+      while (!await f.db.queryOne(waiting)) await new Promise(resolve => setTimeout(resolve, 20));
+    });
+    assert.match(await offered!, /not open/);
+    assert.deepEqual(await listInspectionOffers(f.db, f.providerA), []);
+  } finally { await staff.close(); await f.db.close(); }
+});
+
 test("open requests and alerts read each table a fixed number of times and never load private details", async () => {
   const f = await fixture();
   try {
