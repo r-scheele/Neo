@@ -284,7 +284,8 @@ export async function processPaymentAdjustmentEvent(
       await insertEvidence(transaction, input, payment.id, undefined, zeroOwners(), "observed", NOTHING_NOTE);
       return { outcome: "observed", payment, order };
     }
-    const own = await findOwnRefund(transaction, payment.id, input.event, input.attemptId);
+    // Staff who count a refund were told about Neo's own one and say that this is another.
+    const own = input.countedByStaff ? undefined : await findOwnRefund(transaction, payment.id, input.event, input.attemptId);
     const attempt = own?.attempt;
     if (!input.countedByStaff && !own?.isCertain) {
       const kept = await keepApart(transaction, input, payment, order, own);
@@ -612,7 +613,8 @@ async function keepApart(db: AppDatabase, input: Parameters<typeof insertEvidenc
   const isQuestion = (!decision || isContradicted) && (["succeeded", "lost"].includes(event.status)
     || ((event.status === "opened" || (event.status === "failed" && own?.attempt.status === "reconciling")) && (isContradicted || !questions.length)));
   await insertEvidence(db, input, payment.id, undefined, zeroOwners(), isQuestion ? "conflict" : "observed", isQuestion ? HELD_NOTE : decision === "leave" ? LEFT_NOTE : NOTHING_NOTE);
-  if (event.status === "won") await closeQuestions(db, payment.id, event.providerCaseReference);
+  // A changed question is a new one, so an answer from a page that still shows the old one is refused.
+  if (isQuestion || event.status === "won") await closeQuestions(db, payment.id, event.providerCaseReference);
   if (!isQuestion) return { outcome: "observed" as const, payment, order };
   const what = event.status === "opened" ? `opened a ${event.adjustmentType}` : event.status === "failed" ? `reported a failed ${event.adjustmentType}` : `reported a ${event.status === "lost" ? "lost " : ""}${event.adjustmentType}`;
   const sent = event.adjustmentType === "refund" && own && own.attempt.status !== "queued" ? own : undefined;
@@ -620,9 +622,7 @@ async function keepApart(db: AppDatabase, input: Parameters<typeof insertEvidenc
     : isNamedOwn ? `the provider named the order's own transaction ${named}` : `the provider named transaction ${named}, not the order's own transaction ${payment.providerTransactionId}`}.${
     decision ? ` Staff chose "${CHOICES[decision]}" for it before.` : ""} ${onHold ? "The order is disputed and the seller's payout is on hold until you choose." : "Neo did not change the order or the seller's payout."}${
     !sent ? "" : ` Neo also sent its own refund of ${amountText(sent.attempt)} on this payment and ${sent.isCounted ? "already counted it" : 'waits for the answer. Poll it first, under "Adjustment attempts"'}. If this is the same refund, choose "${CHOICES.leave}".`} ${CHOOSE}`;
-  const open = questions.find((question) => question.status === "open");
-  if (open) await db.execute("UPDATE financial_operations_alerts SET message = $1 WHERE id = $2", [message, open.id]);
-  else await alertStaff(db, { type: HELD_ALERT, entityId: `${payment.id}:${event.eventId}`, order, payment, now: new Date().toISOString(), message });
+  await alertStaff(db, { type: HELD_ALERT, entityId: `${payment.id}:${event.eventId}`, order, payment, now: new Date().toISOString(), message });
   return { outcome: "conflict" as const, payment, order };
 }
 

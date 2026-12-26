@@ -1100,8 +1100,8 @@ test("a refund that Neo already counted is not taken from the seller again", asy
     }
     if (isUnknown) {
       assert.match((await heldFor(refund.payment.id))[0]!.message, name.includes("poll") ? /waits for the answer\. Poll it first/ : /Neo also sent its own refund of NGN [\d.]+ on this payment and already counted it\. If this is the same refund, choose "Leave the order as it is"\./);
-      await decide(refund.payment.id, "count");
-      assert.equal(await owed(refund.payment.id, "merchant"), refund.left, `${label}: a wrong answer does not take it twice either`);
+      await decide(refund.payment.id, "leave");
+      assert.equal(await owed(refund.payment.id, "merchant"), refund.left, label);
     }
   }
 });
@@ -1121,6 +1121,28 @@ test("another refund of the same payment still counts, whichever event comes fir
     assert.equal(await counted(refund), 2, label);
     assert.equal((await refund.attempt()).status, "succeeded", label);
     assert.equal(await owed(refund.payment.id, "platform", "psp_clearing"), -(11_500_00 - 2 * HALF), label);
+  }
+});
+
+test("a refund that staff count on a link charged twice is taken, also when it equals one that Neo already counted", async () => {
+  for (const [provider, atOnce, naming] of [
+    ["paystack", true, (id: number) => ({ ref: `TRF_${id}`, id })], ["paystack", false, (id: number) => ({ ref: `TRF_${id}`, id })],
+    ["paystack", false, (id: number) => ({ ref: `TRF_${id}` })], ["flutterwave", false, (id: number) => ({ id })],
+  ] as const) {
+    const refund = await neoRefund(provider, { twice: true, atOnce });
+    if (!atOnce) await refund.poll();
+    const label = `${provider}, at once: ${atOnce}, ${Object.keys(naming(1)).join(" and ")}`;
+    const done = provider === "paystack" ? "processed" : "completed";
+    assert.equal(await refund.event(done, naming(refund.id + 1)), "conflict", label);
+    assert.equal(await owed(refund.payment.id, "merchant"), refund.left, `${label}: nothing is taken before they answer`);
+    await decide(refund.payment.id, "count");
+    assert.equal(await owed(refund.payment.id, "platform", "psp_clearing"), -(11_500_00 - 2 * HALF), `${label}: both refunds are taken`);
+    const left = await owed(refund.payment.id, "merchant");
+    assert.ok(left < refund.left, label);
+    await refund.event(done, naming(refund.id));
+    if ((await heldFor(refund.payment.id)).length) await decide(refund.payment.id, "leave");
+    assert.equal(await owed(refund.payment.id, "merchant"), left, `${label}: Neo's own event takes nothing more`);
+    assert.deepEqual(await heldFor(refund.payment.id), [], label);
   }
 });
 
@@ -1195,7 +1217,11 @@ test("one chargeback has one question, and a third charge does not ask again", a
     await send(db, payment, "confirmed", randomUUID(), "tx-2");
     await send(db, payment, "confirmed", randomUUID(), "tx-4");
     if (!isAnsweredFirst) {
-      assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.id), [asked!.id], "the first question now tells about the result");
+      const open = await heldFor(payment.id);
+      assert.equal(open.length, 1, "one question");
+      assert.match(open[0]!.message, /^The provider reported a lost chargeback/, "it is about the result");
+      await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: asked!.id, decision: choice, note: "From an old page." }), /already closed/);
+      assert.equal(await owed(payment.id, "merchant"), 10_000_00, "an answer to the old question changes nothing");
       await decide(payment.id, choice);
     }
     assert.deepEqual(await heldFor(payment.id), []);

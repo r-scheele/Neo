@@ -195,7 +195,7 @@ Four cases need a person or have to wait:
   - *Count it against the order*: it was about the order's own charge. It then takes effect in the normal way.
   - *Leave the order as it is*: it was about the second charge, or is already counted. If the chargeback had opened before Neo knew of the second charge, the order and the payout return to what they were.
 
-  Each refund or chargeback has one open question. If its result arrives before the answer, the question is updated and the answer applies to the result. Later news follows the last answer, but operations is asked again when the provider then names the other charge. A chargeback that is won needs no choice. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
+  Each refund or chargeback has one open question. If its result arrives before the answer, a new question replaces it, and an answer from a page that still shows the old one is refused. Later news follows the last answer, but operations is asked again when the provider then names the other charge. A chargeback that is won needs no choice. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
 - **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied. The buyer is told only about the part that Neo still holds, and hears nothing extra when all of it already went back.
 - **The payment was refunded by an earlier version before it was confirmed.** Nothing is held, and operations is asked to have the records checked.
 
