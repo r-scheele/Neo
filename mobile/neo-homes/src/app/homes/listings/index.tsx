@@ -1,7 +1,7 @@
 import { StatusBar } from "expo-status-bar";
 import { useRouter } from "expo-router";
-import { useCallback, useState } from "react";
-import { RefreshControl, ScrollView, View } from "react-native";
+import { useCallback, useMemo, useState } from "react";
+import { FlatList, RefreshControl, View } from "react-native";
 
 import { EmptyBlock, ListGroup } from "@/components/homes/handoff";
 import { Skeleton, Text } from "@/components/ui";
@@ -11,6 +11,7 @@ import { ListingRow } from "@/features/homes/listings-flow/components/listing-ro
 import { CONNECTION_MESSAGE, FlowAlert, FlowButton, flowErrorMessage } from "@/features/homes/listings-flow/components/bits";
 import { stepNumber } from "@/features/homes/listings-flow";
 import type { HomesListingSummary } from "@/features/homes/listings/types";
+import { cn } from "@/lib/cn";
 
 // "My listings": the drafts, published listings and withdrawn or expired
 // listings this account owns. Nothing here belongs to another lister.
@@ -42,6 +43,10 @@ export default function MyListings() {
     router.push(`/homes/listings/${listing.id}` as never);
   };
 
+  const rows = useMemo(
+    () => (loading || !data ? [] : [...data].sort((a, b) => listingRank(a.status) - listingRank(b.status))),
+    [data, loading],
+  );
   const empty = !loading && !error && (!data || data.length === 0);
   const showPrimary = !empty;
   const banner = notice
@@ -61,68 +66,80 @@ export default function MyListings() {
         : undefined;
 
   return (
-    <ScrollView
+    <FlatList
       className="flex-1 bg-surface"
       contentContainerClassName="px-5 pt-16 pb-28"
       contentInsetAdjustmentBehavior="automatic"
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
-    >
-      <StatusBar style="dark" />
+      ListHeaderComponent={
+        <>
+          <StatusBar style="dark" />
 
-      {banner && !(error && errorDismissed) ? (
-        <View className="mb-4">
-          <FlowAlert
-            tone="danger"
-            message={banner.message}
-            action={banner.action}
-            onDismiss={banner.dismiss}
-          />
+          {banner && !(error && errorDismissed) ? (
+            <View className="mb-4">
+              <FlowAlert
+                tone="danger"
+                message={banner.message}
+                action={banner.action}
+                onDismiss={banner.dismiss}
+              />
+            </View>
+          ) : null}
+
+          <Text tone="muted" className="mt-2">
+            Drafts stay private. Published homes can be withdrawn at any time.
+          </Text>
+
+          {showPrimary ? (
+            <View className="mt-5">
+              <FlowButton title="List an apartment" icon="plus" loading={starting} onPress={() => void beginListing()} />
+            </View>
+          ) : null}
+        </>
+      }
+      data={rows}
+      keyExtractor={(listing) => listing.id}
+      windowSize={5}
+      // On by default on Android, where it can leave rows blank after a fast scroll.
+      removeClippedSubviews={false}
+      renderItem={({ item, index }) => (
+        <View
+          className={cn(
+            "overflow-hidden border-x border-border bg-surface",
+            index === 0 && "mt-8 rounded-t-lg border-t",
+            index === rows.length - 1 && "rounded-b-lg border-b",
+          )}
+        >
+          <ListingRow listing={item} first={index === 0} onPress={() => openListing(item)} />
         </View>
-      ) : null}
-
-      <Text tone="muted" className="mt-2">
-        Drafts stay private. Published homes can be withdrawn at any time.
-      </Text>
-
-      {showPrimary ? (
-        <View className="mt-5">
-          <FlowButton title="List an apartment" icon="plus" loading={starting} onPress={() => void beginListing()} />
-        </View>
-      ) : null}
-
-      {loading ? (
-        <View className="mt-8">
-          <ListGroup>
-            {[0, 1, 2, 3].map((index) => (
-              <View key={index} className={index === 0 ? "flex-row gap-3.5 px-4 py-3.5" : "flex-row gap-3.5 border-t border-border px-4 py-3.5"}>
-                <Skeleton className="size-14 rounded-md" />
-                <View className="flex-1">
-                  <Skeleton className="h-7 w-24 rounded-sm" />
-                  <Skeleton className="mt-2 h-4 w-3/5 rounded-sm" />
-                  <Skeleton className="mt-2 h-3 w-2/5 rounded-sm" />
+      )}
+      ListEmptyComponent={
+        loading ? (
+          <View className="mt-8">
+            <ListGroup>
+              {[0, 1, 2, 3].map((index) => (
+                <View key={index} className={index === 0 ? "flex-row gap-3.5 px-4 py-3.5" : "flex-row gap-3.5 border-t border-border px-4 py-3.5"}>
+                  <Skeleton className="size-14 rounded-md" />
+                  <View className="flex-1">
+                    <Skeleton className="h-7 w-24 rounded-sm" />
+                    <Skeleton className="mt-2 h-4 w-3/5 rounded-sm" />
+                    <Skeleton className="mt-2 h-3 w-2/5 rounded-sm" />
+                  </View>
                 </View>
-              </View>
-            ))}
-          </ListGroup>
-        </View>
-      ) : empty ? (
-        <EmptyBlock
-          className="mt-16"
-          icon="home"
-          title="No listings yet"
-          message="List the apartment you are moving out of, or one you represent as an agent. You can stop and finish later."
-          action={{ title: "List an apartment", onPress: () => void beginListing(), icon: "plus" }}
-        />
-      ) : data && data.length > 0 ? (
-        <View className="mt-8">
-          <ListGroup>
-            {[...data].sort((a, b) => listingRank(a.status) - listingRank(b.status)).map((listing, index) => (
-              <ListingRow key={listing.id} listing={listing} first={index === 0} onPress={() => openListing(listing)} />
-            ))}
-          </ListGroup>
-        </View>
-      ) : null}
-    </ScrollView>
+              ))}
+            </ListGroup>
+          </View>
+        ) : empty ? (
+          <EmptyBlock
+            className="mt-16"
+            icon="home"
+            title="No listings yet"
+            message="List the apartment you are moving out of, or one you represent as an agent. You can stop and finish later."
+            action={{ title: "List an apartment", onPress: () => void beginListing(), icon: "plus" }}
+          />
+        ) : null
+      }
+    />
   );
 }
 
