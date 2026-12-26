@@ -150,7 +150,7 @@ export function sellerSessionCookie(session: SellerSessionRecord, secret: string
 
 export function sellerVerifyPath(
   challenge: Pick<SellerAuthChallenge, "token">,
-  options: { returnTo?: "/seller/catalogue/connect" | "/seller/handoff" } = {},
+  options: { returnTo?: "/seller/catalogue/connect" | "/seller/handoff" | `/seller/handoff/${string}` } = {},
 ): string {
   const query = new URLSearchParams({ token: challenge.token });
   if (options.returnTo) query.set("returnTo", options.returnTo);

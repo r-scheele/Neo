@@ -97,6 +97,7 @@ import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
 import { databaseTargetSha256 } from "../shared/release-qualification";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
+import { declaredCommerceFlows } from "../shared/published-commerce-flows";
 import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
 import { adminSessionContext } from "../commerce/admin-auth";
@@ -378,6 +379,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     buyerCheckoutFlowEnabled: env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED,
     sellerCatalogImportEnabled: env.SELLER_CATALOG_IMPORT_ENABLED,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
+    publishedFlows: declaredCommerceFlows(env, whatsappRoutesById.values()),
     identityHashSecret: env.AUTH_SESSION_SECRET,
     ninVerificationProvider,
     uploadStorage,

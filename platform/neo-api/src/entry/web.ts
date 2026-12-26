@@ -169,7 +169,9 @@ import {
 } from "../shared/payout-verification";
 import { riskFlagsForMerchant, type RiskFlag } from "../shared/risk";
 import { createOrderReview, reviewForOrder, type PublicReview, type ReviewRecord, type ReviewSummary } from "../commerce/reviews";
-import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge } from "../commerce/seller-auth";
+import { createSellerAuthChallenge, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge, type SellerSessionContext } from "../commerce/seller-auth";
+import { SELLER_HANDOFF_LINK_PATH, sellerHandoffAccess, sellerHandoffSubject } from "../commerce/seller-handoff-link";
+import { planScopedWebHandoffSubmit, ScopedWebHandoffError, verifyScopedWebHandoff } from "../shared/presentation/web-handoff";
 import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "../shared/creator-auth";
 import type { CreatorRecord } from "../commerce/creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "../commerce/seller-orders";
@@ -1590,6 +1592,70 @@ export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout
   );
 }
 
+function sellerPickupAddressForm(rawBody: WebRequestBody, contentType: string | undefined, session: SellerSessionContext) {
+  const form = parseIncomingForm(rawBody, contentType);
+  return {
+    actorUserId: session.user.id,
+    merchantId: session.merchant.id,
+    recipientName: required(form.get("recipientName") ?? undefined, "Handoff contact name"),
+    phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
+    line1: required(form.get("line1") ?? undefined, "Street or pickup point"),
+    line2: form.get("line2") ?? undefined,
+    city: required(form.get("city") ?? undefined, "City or area"),
+    state: required(form.get("state") ?? undefined, "State"),
+    country: "Nigeria",
+    landmark: form.get("landmark") ?? undefined,
+    deliveryInstructions: form.get("deliveryInstructions") ?? undefined,
+  };
+}
+
+/** The handoff page opened from a WhatsApp order: bound to that order and usable for one save. */
+async function sellerHandoffLinkResponse(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string,
+  token: string,
+  session: SellerSessionContext,
+  csrfToken: string | undefined,
+  rawBody: WebRequestBody,
+  contentType: string | undefined,
+): Promise<WebResponse> {
+  const viewer = { userId: session.user.id, merchantId: session.merchant.id };
+  const unusable = (): WebResponse => ({
+    status: 410,
+    contentType: "text/html; charset=utf-8",
+    body: renderSellerHandoffUnusablePage(env.PUBLIC_WHATSAPP_PHONE_NUMBER),
+  });
+  let orderId: string;
+  try {
+    orderId = (await verifyScopedWebHandoff(sellerHandoffAccess(db, token, viewer))).subjectId;
+  } catch (error) {
+    if (error instanceof ScopedWebHandoffError) return unusable();
+    throw error;
+  }
+  const subject = await sellerHandoffSubject(db, viewer.merchantId, orderId);
+  if (!subject) return unusable();
+  const context = { action: `/seller/handoff/${token}`, orderNumber: subject.orderNumber };
+  const page = async () => await getSellerDashboardPage(db, session);
+  if (method === "GET") return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, undefined, context));
+
+  try {
+    const address = sellerPickupAddressForm(rawBody, contentType, session);
+    // One transaction: a save that fails leaves the link unused.
+    const plan = await db.transaction(async (tx) => {
+      const submit = await planScopedWebHandoffSubmit(sellerHandoffAccess(tx, token, viewer));
+      if (submit.status === "accepted") await setMerchantPickupAddress(tx, address);
+      return submit;
+    });
+    if (plan.status === "rejected") return unusable();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The private courier handoff point could not be saved.";
+    return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerHandoffPage(await page(), message, csrfToken, undefined, context) };
+  }
+  const notice = `Private courier handoff point saved. Order ${subject.orderNumber} is not accepted yet: return to WhatsApp and choose Accept order.`;
+  return htmlResponse(renderSellerHandoffPage(await page(), undefined, csrfToken, notice));
+}
+
 async function sellerWebResponse(
   db: AppDatabase,
   env: RuntimeEnv,
@@ -1640,7 +1706,8 @@ async function sellerWebResponse(
     try {
       const verifiedSession = await verifySellerAuthChallenge(db, url.searchParams.get("token") ?? "");
       const requestedReturn = url.searchParams.get("returnTo");
-      const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff" ? requestedReturn : "/seller";
+      const returnTo = requestedReturn === "/seller/catalogue/connect" || requestedReturn === "/seller/handoff"
+        || SELLER_HANDOFF_LINK_PATH.test(requestedReturn ?? "") ? requestedReturn! : "/seller";
       return redirectResponse(returnTo, {
         "Set-Cookie": sellerSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
@@ -1665,24 +1732,20 @@ async function sellerWebResponse(
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, contentType);
     if (csrfError) return csrfError;
     try {
-      const form = parseIncomingForm(rawBody, contentType);
-      await setMerchantPickupAddress(db, {
-        actorUserId: session.user.id,
-        merchantId: session.merchant.id,
-        recipientName: required(form.get("recipientName") ?? undefined, "Handoff contact name"),
-        phoneNumber: requiredPhone(form.get("phoneNumber") ?? undefined),
-        line1: required(form.get("line1") ?? undefined, "Street or pickup point"),
-        line2: form.get("line2") ?? undefined,
-        city: required(form.get("city") ?? undefined, "City or area"),
-        state: required(form.get("state") ?? undefined, "State"),
-        country: "Nigeria",
-        landmark: form.get("landmark") ?? undefined,
-        deliveryInstructions: form.get("deliveryInstructions") ?? undefined,
-      });
+      await setMerchantPickupAddress(db, sellerPickupAddressForm(rawBody, contentType, session));
       return redirectResponse("/seller/handoff?saved=1");
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerHandoffPage(await page(), error instanceof Error ? error.message : "The private courier handoff point could not be saved.", csrfToken) };
     }
+  }
+
+  if (parts.length === 3 && parts[1] === "handoff") {
+    if (!session) return method === "GET" ? htmlResponse(renderSellerClaimPage()) : forbiddenResponse("Sign in as the shop owner to manage the courier handoff point.");
+    if (method === "POST") {
+      const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET, contentType);
+      if (csrfError) return csrfError;
+    }
+    return await sellerHandoffLinkResponse(db, env, method, parts[2] ?? "", session, csrfToken, rawBody, contentType);
   }
 
   if (parts.length >= 2 && parts[1] === "orders") {
@@ -2900,7 +2963,22 @@ export function renderSellerDashboardPage(page: SellerDashboardPage, neoWhatsApp
   );
 }
 
-export function renderSellerHandoffPage(page: SellerDashboardPage, error?: string, csrfToken?: string, notice?: string): string {
+export function renderSellerHandoffUnusablePage(whatsappPhoneNumber?: string): string {
+  const whatsapp = whatsappPhoneNumber?.replace(/\D/g, "");
+  return pageShell(
+    "Courier handoff link",
+    `<main class="seller-shell">
+      ${sellerSidebar("handoff")}
+      <section class="seller-main">
+        <div class="seller-topline"><div><p class="eyebrow">Private delivery setup</p><h1>This handoff link can’t be used</h1><p class="lede">It may have expired, been used, or been replaced by a newer one, or the order may have changed. Nothing was saved or accepted.</p></div></div>
+        <section class="seller-panel"><p>In WhatsApp, send “Show my orders” and open the order again to get a new link. You can also <a href="/seller/handoff">manage your handoff point here</a>.</p>
+        ${whatsapp ? `<a class="secondary" href="https://wa.me/${escapeAttr(whatsapp)}">Return to WhatsApp</a>` : ""}</section>
+      </section>
+    </main>`,
+  );
+}
+
+export function renderSellerHandoffPage(page: SellerDashboardPage, error?: string, csrfToken?: string, notice?: string, link?: { action: string; orderNumber: string }): string {
   const address = page.pickupAddress;
   return pageShell(
     `${page.merchant.businessName} courier handoff`,
@@ -2910,8 +2988,9 @@ export function renderSellerHandoffPage(page: SellerDashboardPage, error?: strin
         <div class="seller-topline"><div><p class="eyebrow">Private delivery setup</p><h1>Courier handoff point</h1><p class="lede">This can be your home, workspace, warehouse, an agreed rider pickup point, or a drop-off point. It is used privately for delivery quotes and is never shown as a public shop location.</p></div></div>
         ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
         ${notice ? `<p class="success" role="status">${escapeHtml(notice)}</p>` : ""}
+        ${link ? `<p class="muted">For order ${escapeHtml(link.orderNumber)}. Saving this point does not accept the order.</p>` : ""}
         ${address ? `<section class="seller-panel"><h2>Current handoff point</h2><p><strong>${escapeHtml(address.recipientName)}</strong><br>${escapeHtml(address.line1)}${address.line2 ? `<br>${escapeHtml(address.line2)}` : ""}<br>${escapeHtml(address.city)}, ${escapeHtml(address.state)}</p><p class="muted">Private courier use only. Buyers see only their own delivery address.</p></section>` : `<section class="seller-panel"><h2>No handoff point yet</h2><p>Buyers can save a delivery address, but checkout cannot calculate delivery for this shop until you add a private courier handoff point.</p></section>`}
-        <form class="seller-panel catalogue-form" method="post" action="/seller/handoff">
+        <form class="seller-panel catalogue-form" method="post" action="${escapeAttr(link?.action ?? "/seller/handoff")}">
           ${csrfInput(csrfToken)}
           <h2>${address ? "Update handoff point" : "Add handoff point"}</h2>
           <label>Handoff contact name <input name="recipientName" autocomplete="name" required value="${escapeAttr(address?.recipientName ?? page.user.name ?? "")}"></label>
