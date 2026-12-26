@@ -191,7 +191,7 @@ A buyer can still pay an old link at the provider. If the order is unpaid, that 
 Four cases need a person or have to wait:
 
 - **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told. If the provider confirms the first payment later, the check closes, the other payment becomes an ordinary extra payment, and the buyer is told.
-- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order or the payout until they choose:
+- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order, but no payout of this payment can be asked for or sent until they choose:
   - *Count it against the order*: it was about the order's own charge. It then takes effect in the normal way.
   - *Leave the order as it is*: it was about the second charge, or is already counted. If the chargeback had opened before Neo knew of the second charge, the order and the payout return to what they were.
 

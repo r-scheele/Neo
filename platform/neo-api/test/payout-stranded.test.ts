@@ -31,7 +31,8 @@ import { createRuntimeWorkerHandlers, receivePayoutCallback } from "../src/share
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { postSettlementReserve } from "../src/shared/finance/ledger";
-import { deliverPaymentRefundCommand, paymentAdjustmentOperationsPage } from "../src/commerce/payment-adjustments";
+import { decideChargedTwice, deliverPaymentRefundCommand, paymentAdjustmentOperationsPage } from "../src/commerce/payment-adjustments";
+import { processPaymentWebhookEvent } from "../src/shared/payments";
 import { applySellerOrderAction } from "../src/commerce/seller-orders";
 import { buyerOrderRefundEligibility } from "../src/commerce/orders";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
@@ -767,6 +768,61 @@ test("staff can read which order an amount that does not fit keeps on hold, and 
   const { orderNumber } = await getOrder(db, payout.orderId);
   const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => row.entity_id === payout.paymentId && row.alert_type === "payment_adjustment_conflict");
   assert.equal(alert?.message, `Adjustment exceeds the remaining captured allocation. The provider reported a chargeback (lost) of NGN 10100.00 on payment ${payout.paymentId} for order ${orderNumber}, and Neo did not count it. If a part of this payment was lost to a chargeback, the seller's payout stays on hold while this alert is open.`);
+});
+
+test("a payout waits until staff say which charge a chargeback is about, and goes on after the answer", async (t) => {
+  /** The only link of a completed order is charged a second time, and then a chargeback opens without naming a charge. */
+  const asked = async (payout: Payout) => {
+    await db.execute("UPDATE payments SET provider_transaction_id = 'tx-1' WHERE id = $1", [payout.paymentId]);
+    const { providerReference } = await getPayment(db, payout.paymentId);
+    await processPaymentWebhookEvent(db, { provider: "mock", event: { eventId: crypto.randomUUID(), providerReference, status: "confirmed", providerTransactionId: "tx-2", rawPayload: {} } });
+    await report(payout, "opened", FULL);
+    assert.equal(await alerts(payout, "payment_adjustment_held"), 1);
+    assert.equal((await getOrder(db, payout.orderId)).status, "completed");
+  };
+  const answer = async (payout: Payout, decision: "count" | "leave") => {
+    const question = await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND status = 'open' AND entity_id LIKE $1 || ':%'", [payout.paymentId]);
+    await decideChargedTwice(db, { actor: admin(payout), alertId: question!.id, decision, note: "Checked with the provider." });
+  };
+  const isSentOnce = async (payout: Payout, attempts: string[], commands: string[]) =>
+    await assertMoney(payout, { payout: "paid", attempts, commands, sent: 1, order: "completed", recovery: 0 });
+  await t.test("before the seller asks for it", async () => {
+    const payout = await executablePayout();
+    await asked(payout);
+    await assert.rejects(queue(payout), /Neo is checking/);
+    const another = await executablePayout();
+    await queue(another);
+    await deliver(another);
+    await isSentOnce(another, ["paid"], ["completed"]);
+    await answer(payout, "leave");
+    await queue(payout);
+    await deliver(payout);
+    await isSentOnce(payout, ["paid"], ["completed"]);
+  });
+  await t.test("after it was queued", async () => {
+    const payout = await executablePayout();
+    await queue(payout);
+    await asked(payout);
+    await deliver(payout);
+    assert.deepEqual(payout.calls, []);
+    await answer(payout, "leave");
+    await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "The answer is given." });
+    assert.equal(await readStatus(payout), "eligible");
+    await queue(payout);
+    await deliver(payout);
+    assert.equal(payout.calls.length, 1);
+  });
+  await t.test("staff count it, so the chargeback itself holds the payout until it ends", async () => {
+    const payout = await executablePayout();
+    await asked(payout);
+    await answer(payout, "count");
+    assert.deepEqual(await stateOf(payout), { order: "disputed", payout: "held", amount: 0, held: FULL, available: 0 });
+    await report(payout, "won", FULL);
+    assert.equal(await readStatus(payout), "eligible");
+    await queue(payout);
+    await deliver(payout);
+    await isSentOnce(payout, ["paid"], ["completed"]);
+  });
 });
 
 test("orders that something else holds do not hide a stuck order from operations", async () => {
