@@ -91,7 +91,7 @@ import {
 import { createConversationPlannerFromEnv, mockConversationPlanner } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createMetaWhatsAppProvider, createMetaWhatsAppProviderFromEnv, mockWhatsAppProvider, stagingWhatsAppDispatchGuard } from "../shared/whatsapp-provider";
 import { type ConversationPlanner } from "../shared/commerce-conversation-contracts";
-import { createFirecrawlSearchProvider, type WebLookupProvider } from "../shared/conversation-web-lookup";
+import { createFirecrawlSearchProvider, createSearxngSearchProvider, type WebLookupProvider } from "../shared/conversation-web-lookup";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../shared/whatsapp-contracts";
 import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform/domain-observability";
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
@@ -389,9 +389,14 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
     commerceEnabled: env.COMMERCE_WHATSAPP_ENABLED ?? true,
     webLookupEnabled: env.WEB_LOOKUP_ENABLED ?? false,
+    // Staging first: production stays off with web lookup until #694 is signed off.
+    assistantToolsEnabled: Boolean(env.ASSISTANT_TOOLS_ENABLED) && !isProductionEnv(env),
     // Production stays off until the data-handling and cost sign-off in #694.
     webLookupProvider: !env.WEB_LOOKUP_ENABLED ? undefined : input.webLookupProvider
-      ?? (env.FIRECRAWL_API_KEY && !isProductionEnv(env) ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY }) : undefined),
+      ?? (isProductionEnv(env) ? undefined
+        // A self-hosted SearXNG costs nothing per search, so it wins over the paid service when both are set.
+        : env.SEARXNG_URL ? createSearxngSearchProvider(input.db, { baseUrl: env.SEARXNG_URL, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON })
+          : env.FIRECRAWL_API_KEY ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON }) : undefined),
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,

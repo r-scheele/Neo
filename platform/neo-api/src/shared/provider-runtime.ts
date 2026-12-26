@@ -96,6 +96,7 @@ export type RuntimeWorkerDependencies = {
   automatedCommerceWritesEnabled: boolean;
   commerceEnabled?: boolean;
   webLookupEnabled?: boolean;
+  assistantToolsEnabled?: boolean;
   webLookupProvider?: WebLookupProvider;
   stagingCommerceEnv?: RuntimeEnv;
   assistantDialoguePolicyEnabled?: boolean;
@@ -817,6 +818,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
         commerceEnabled: dependencies.commerceEnabled,
         webLookupEnabled: dependencies.webLookupEnabled,
+        assistantToolsEnabled: dependencies.assistantToolsEnabled,
         webLookupProvider: dependencies.webLookupProvider,
         stagingCommerceEnv: dependencies.stagingCommerceEnv,
         assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
