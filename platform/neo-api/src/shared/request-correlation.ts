@@ -42,13 +42,14 @@ export function storedExecutionTraceId(traceId: string, rowId: string): string {
   return traceId || `trace_${rowId}`;
 }
 
-export async function queuedExecutionTraceId(db: AppDatabase, tenantId: string): Promise<string> {
+/** The trace of the event or command being handled, for work it queues in the same tenant. */
+export async function parentExecutionTraceId(db: AppDatabase, tenantId: string): Promise<string | undefined> {
   const parent = executionTrace.getStore();
-  if (!parent || parent.tenantId !== tenantId) return newExecutionTraceId();
+  if (!parent || parent.tenantId !== tenantId) return undefined;
   const table = parent.kind === "inbox" ? "inbox_events" : "outbox_commands";
   const stored = await db.queryOne<{ trace_id: string }>(
     `SELECT trace_id FROM ${table} WHERE id = $1 AND tenant_id = $2
       AND privacy_erased_at IS NULL AND trace_id <> '[erased]'`, [parent.id, tenantId],
   );
-  return stored ? storedExecutionTraceId(stored.trace_id, parent.id) : newExecutionTraceId();
+  return stored && storedExecutionTraceId(stored.trace_id, parent.id);
 }

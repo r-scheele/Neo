@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { Worker } from "node:worker_threads";
+
+import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
+import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+
+const tenantId = "neo-homes";
+const now = "2026-08-03T13:00:00.000Z";
+const publish = (db: AppDatabase, listingId: string, subscriptionId?: string) => evaluateHomesListingMatches(db, {
+  tenantId, listingId, subscriptionId, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" },
+  sourceEventId: `publish:${listingId}`, traceId: `publish:${listingId}`, now,
+});
+
+test("publishing a listing to many matching searches", { timeout: 180_000 }, async (context) => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    await marketplace(db, 60);
+
+    await context.test("takes the same number of database trips for two matches as for sixty", async (context) => {
+      await activeSearches(db, 2);
+      const few = await trips(context, () => publish(db, "l-1"));
+      await activeSearches(db, 60);
+      const many = await trips(context, () => publish(db, "l-2"));
+      assert.deepEqual([few.result.eligible.length, few.result.queuedAlerts, many.result.eligible.length, many.result.queuedAlerts], [2, 2, 60, 60]);
+      assert.equal(many.count, few.count);
+      assert.ok(many.count <= 24, `${many.count} trips`);
+      assert.deepEqual(many.result.eligible.map((match) => match.subscriptionId), Array.from({ length: 60 }, (_, index) => `s-${String(index + 1).padStart(2, "0")}`), "matches keep search order");
+      assert.deepEqual(await db.query(`SELECT c.aggregate_id, c.ordering_sequence, c.priority, c.next_attempt_at, c.status, a.status AS alert, c.canonical_payload_json::jsonb ->> 'toPhoneNumber' = p.canonical_phone AS own_phone
+        FROM outbox_commands c JOIN homes_match_alerts a ON a.outbox_command_id = c.id JOIN homes_participants p ON p.id = a.recipient_participant_id WHERE c.aggregate_id IN ('s-01', 's-60') ORDER BY 1, 2`), [
+        { aggregate_id: "s-01", ordering_sequence: 0, priority: 100, next_attempt_at: now, status: "pending", alert: "pending", own_phone: true },
+        { aggregate_id: "s-01", ordering_sequence: 1, priority: 100, next_attempt_at: now, status: "pending", alert: "pending", own_phone: true },
+        { aggregate_id: "s-60", ordering_sequence: 0, priority: 100, next_attempt_at: now, status: "pending", alert: "pending", own_phone: true },
+      ]);
+      const again = await publish(db, "l-2");
+      assert.deepEqual([again.eligible.length, again.queuedAlerts], [60, 0], "a second run queues nothing new");
+      assert.deepEqual(await written(db, "l-2"), { matches: 60, alerts: 60, commands: 60, events: 60 });
+    });
+
+    await context.test("sends a person one alert per listing, on the first matching search, and none after opting out", async () => {
+      await activeSearches(db, 4);
+      await db.execute("UPDATE homes_search_subscriptions SET participant_id = 'p-02' WHERE id = 's-03'");
+      await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) VALUES ($1, 'p-04', 'match_alert', FALSE, $2)", [tenantId, now]);
+      const { eligible, queuedAlerts } = await publish(db, "l-3");
+      assert.deepEqual([eligible.length, queuedAlerts], [4, 2]);
+      assert.deepEqual((await db.query<{ id: string }>("SELECT m.subscription_id AS id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id WHERE m.listing_id = 'l-3' ORDER BY 1")).map((row) => row.id), ["s-01", "s-02"]);
+      await db.execute("UPDATE homes_search_subscriptions SET participant_id = 'p-03' WHERE id = 's-03'");
+      await db.execute("DELETE FROM homes_mobile_notification_preferences");
+    });
+
+    await context.test("leaves nothing behind when one search in the middle fails, and a retry completes", async () => {
+      await activeSearches(db, 5);
+      await db.execute("CREATE FUNCTION fail_one_search() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.aggregate_id = 's-03' THEN RAISE EXCEPTION 'one search failed'; END IF; RETURN NEW; END $$");
+      await db.execute("CREATE TRIGGER fail_one_search BEFORE INSERT ON outbox_commands FOR EACH ROW EXECUTE FUNCTION fail_one_search()");
+      const events = await eventCount(db);
+      await assert.rejects(publish(db, "l-4"), /one search failed/);
+      assert.deepEqual(await written(db, "l-4"), { matches: 0, alerts: 0, commands: 0, events: 0 });
+      assert.equal(await eventCount(db), events);
+      await db.execute("DROP FUNCTION fail_one_search() CASCADE");
+      assert.equal((await publish(db, "l-4")).queuedAlerts, 5);
+      assert.deepEqual(await written(db, "l-4"), { matches: 5, alerts: 5, commands: 5, events: 5 });
+    });
+
+    await context.test("waits for a person being erased instead of deadlocking on their search", async () => {
+      await activeSearches(db, 3);
+      // Erasure locks the person first and their searches afterwards.
+      const result = await whileHolding(db, "SELECT pg_backend_pid() AS pid FROM homes_participants WHERE id = 'p-02' FOR UPDATE", () => publish(db, "l-5"),
+        (erasure) => erasure.query("SELECT id FROM homes_search_subscriptions WHERE participant_id = 'p-02' FOR UPDATE NOWAIT"));
+      assert.equal(result.queuedAlerts, 3);
+    });
+
+    await context.test("a search activated while the listing is published again waits before writing, so neither deadlocks", async () => {
+      await activeSearches(db, 3);
+      const activated = await whileHolding(db, "SELECT pg_backend_pid() AS pid FROM homes_listings WHERE id = 'l-8' FOR UPDATE", () => publish(db, "l-8", "s-02"),
+        async (publication) => assert.equal((await publish(publication, "l-8")).queuedAlerts, 3));
+      assert.deepEqual([activated.eligible.length, activated.queuedAlerts], [1, 0]);
+      assert.deepEqual(await written(db, "l-8"), { matches: 3, alerts: 3, commands: 3, events: 3 });
+    });
+
+    await context.test("alerts everyone once, in order, when two listings are published together and one of them twice", async () => {
+      await activeSearches(db, 20);
+      const next = () => db.query<{ id: string; next: number }>("SELECT aggregate_id AS id, next_value::int AS next FROM outbox_aggregate_sequences WHERE aggregate_type = 'homes_subscription' AND aggregate_id <= 's-20' ORDER BY 1");
+      const before = await next();
+      const results = await Promise.all(["l-6", "l-7", "l-6"].map((id) => db.transaction((transaction) => publish(transaction, id))));
+      assert.equal(results.reduce((sum, result) => sum + result.queuedAlerts, 0), 40);
+      for (const id of ["l-6", "l-7"]) assert.deepEqual(await written(db, id), { matches: 20, alerts: 20, commands: 20, events: 20 });
+      assert.deepEqual(await next(), before.map((row) => ({ ...row, next: row.next + 2 })));
+      assert.equal(await db.queryOne("SELECT 1 AS repeated FROM outbox_commands GROUP BY aggregate_type, aggregate_id, ordering_sequence HAVING count(*) > 1 LIMIT 1"), undefined);
+    });
+  } finally { await db.close(); }
+});
+
+/** Eight published listings by one lister, and `searches` people with one matching search each. */
+async function marketplace(db: AppDatabase, searches: number): Promise<void> {
+  const draft = { tenantId, sourceRouteId: "homes-primary", now: "2026-08-03T10:00:00.000Z" };
+  const { listing } = await createOrResumeHomesListingDraft(db, { ...draft, actorId: "lister", phoneNumber: "+2348000000001", conversationIdentity: "homes:lister", sourceEventId: "listing", traceId: "listing" });
+  const { subscription, participant } = await createOrResumeHomesSearchDraft(db, { ...draft, actorId: "seeker", phoneNumber: "+2348000000002", conversationIdentity: "homes:seeker", sourceEventId: "search", traceId: "search" });
+  await db.execute(`INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 8) n, jsonb_populate_record(l, jsonb_build_object('id', 'l-' || n, 'source_event_id', 'listing-' || n, 'status', 'published', 'apartment_type', 'Two-bedroom flat',
+    'area_label', 'Yaba, Lagos', 'rent_minor_units', 350000000, 'rent_period', 'annual', 'rent_periods_due_upfront', 1, 'currency', 'NGN', 'fees_confirmed', TRUE, 'availability_date', '2026-09-01', 'published_at', $2::text)) r WHERE l.id = $1`, [listing.id, now]);
+  await db.execute("INSERT INTO homes_participants SELECT r.* FROM homes_participants p, generate_series(1, $2::int) n, jsonb_populate_record(p, jsonb_build_object('id', 'p-' || lpad(n::text, 2, '0'), 'user_id', NULL, 'canonical_phone', '+23481' || lpad(n::text, 8, '0'))) r WHERE p.id = $1", [participant.id, searches]);
+  await db.execute(`INSERT INTO homes_search_subscriptions SELECT r.* FROM homes_search_subscriptions s, generate_series(1, $2::int) n, jsonb_populate_record(s, jsonb_build_object('id', 's-' || lpad(n::text, 2, '0'), 'participant_id', 'p-' || lpad(n::text, 2, '0'),
+    'conversation_identity', 'homes:' || n, 'source_event_id', 'search-' || n, 'status', 'paused', 'apartment_type', 'Two-bedroom flat', 'area_label', 'Yaba, Lagos', 'max_rent_minor_units', 400000000, 'max_rent_period', 'annual', 'currency', 'NGN', 'fee_treatment', 'rent_only',
+    'move_in_start', '2026-09-01', 'move_in_end', '2026-09-30', 'notification_preference', 'standard', 'notification_consent', TRUE, 'notification_consent_at', $3::text, 'notification_consent_event_id', 'consent-' || n, 'activated_at', $3::text)) r WHERE s.id = $1`, [subscription.id, searches, now]);
+}
+
+async function trips<T>(context: TestContext, action: () => Promise<T>): Promise<{ result: T; count: number }> {
+  const post = context.mock.method(Worker.prototype, "postMessage");
+  const result = await action();
+  const count = post.mock.callCount();
+  post.mock.restore();
+  return { result, count };
+}
+
+/** Takes `lock` in a transaction, starts `action` outside it, waits until that is blocked, then runs `next` in the same transaction. */
+async function whileHolding<T>(db: AppDatabase, lock: string, action: () => Promise<T>, next: (holder: AppDatabase) => Promise<unknown>): Promise<T> {
+  let locked!: (pid: number) => void, release!: () => void;
+  const holding = new Promise<number>((resolve) => { locked = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const holder = db.transaction(async (transaction) => {
+    locked((await transaction.queryOne<{ pid: number }>(lock))!.pid);
+    await released;
+    await next(transaction);
+  });
+  const pid = await holding;
+  const waiting = action();
+  try {
+    for (let tries = 0; !(await db.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))", [pid])); tries++) {
+      assert.ok(tries < 500, "the action never waited for the lock");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally { release(); }
+  return (await Promise.all([waiting, holder]))[0];
+}
+
+async function activeSearches(db: AppDatabase, count: number): Promise<void> {
+  await db.execute("UPDATE homes_search_subscriptions SET status = CASE WHEN id <= 's-' || lpad($1::text, 2, '0') THEN 'active' ELSE 'paused' END WHERE id LIKE 's-%'", [String(count)]);
+}
+
+async function eventCount(db: AppDatabase): Promise<number> {
+  return (await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM homes_connection_events"))!.count;
+}
+
+async function written(db: AppDatabase, listingId: string) {
+  return await db.queryOne(`SELECT count(DISTINCT m.id)::int AS matches, count(DISTINCT a.id)::int AS alerts, count(DISTINCT c.id)::int AS commands, count(DISTINCT e.id)::int AS events
+    FROM homes_matches m LEFT JOIN homes_match_alerts a ON a.match_id = m.id LEFT JOIN outbox_commands c ON c.id = a.outbox_command_id
+      LEFT JOIN homes_connection_events e ON e.subject_id = a.id AND e.event_type = 'match_alert_queued' WHERE m.listing_id = $1`, [listingId]);
+}

@@ -8,6 +8,7 @@ import {
   claimNextOutboxCommand,
   completeOutboxCommand,
   enqueueOutboxCommand,
+  enqueueOutboxCommands,
   failOutboxCommand,
   getInboxEvent,
   getOutboxCommand,
@@ -183,6 +184,32 @@ test("concurrent enqueues of one idempotency key all return the same command wit
     const stored = settled.find((result) => !result.duplicate)!.command;
     assert.ok(settled.every((result) => JSON.stringify(result.command.payload) === JSON.stringify(stored.payload)), "losing callers receive the stored payload, not their own");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*)::int AS count FROM outbox_commands WHERE idempotency_key = $1", [stored.idempotencyKey]))?.count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("many commands queued together get the ordering numbers, limits and duplicate answers of single sends", async () => {
+  const db = await queueDb();
+  try {
+    const input = (aggregateId: string, key = aggregateId, extra: Partial<Parameters<typeof enqueueOutboxCommand>[1]> = {}) => ({
+      commandType: "logistics_quote" as const, aggregateType: "order", aggregateId, payload: { body: key }, idempotencyKey: `batch:${key}`, orderingSequence: 0, provider: "mock", now: "2026-07-14T10:00:00.000Z", ...extra,
+    });
+    await enqueueOutboxCommand(db, input("order-b", "earlier"));
+    const queued = await enqueueOutboxCommands(db, [
+      input("order-c", "c", { orderingSequence: 7, priority: 5, notBefore: "2026-07-14T11:00:00.000Z", maxAttempts: 3 }), input("order-a"), input("order-b"),
+    ]);
+    assert.deepEqual(queued.map(({ command, duplicate }) => [command.aggregateId, command.orderingSequence, command.priority, command.nextAttemptAt, command.maxAttempts, duplicate]), [
+      ["order-c", 7, 5, "2026-07-14T11:00:00.000Z", 3, false],
+      ["order-a", 0, 100, "2026-07-14T10:00:00.000Z", 8, false],
+      ["order-b", 1, 100, "2026-07-14T10:00:00.000Z", 8, false],
+    ]);
+    const again = await enqueueOutboxCommands(db, [input("order-a"), input("order-d"), input("order-b", "earlier", { payload: { body: "not stored" } })]);
+    assert.deepEqual(again.map(({ command, duplicate }) => [command.aggregateId, command.orderingSequence, (command.payload as { body: string }).body, duplicate]), [["order-a", 0, "order-a", true], ["order-d", 0, "order-d", false], ["order-b", 0, "earlier", true]]);
+    assert.equal((await enqueueOutboxCommand(db, input("order-c", "after"))).command.orderingSequence, 8);
+    await assert.rejects(enqueueOutboxCommands(db, [input("order-e", "e-1"), input("order-e", "e-2")]), /second time/);
+    assert.deepEqual(await enqueueOutboxCommands(db, []), []);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM outbox_commands"))?.count, 6);
   } finally {
     await db.close();
   }

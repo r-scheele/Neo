@@ -45,6 +45,8 @@ export type HomesAccessDeliveryPolicy = {
   maxActiveSearches: number;
 };
 
+export type HomesAccessAlertDeliveryPlan = { deliverAfter: string; priority: number; instantAlerts: boolean; earlyAccess: boolean };
+
 export type HomesAccessBenefitPresentation = {
   code: HomesAccessBenefit;
   label: string;
@@ -61,22 +63,37 @@ export async function homesAccessBenefitSnapshot(db: AppDatabase, input: {
   participantId: string;
   now?: string;
 }): Promise<HomesAccessBenefitSnapshot> {
+  return (await homesAccessBenefitSnapshots(db, { ...input, participantIds: [input.participantId] })).get(input.participantId)!;
+}
+
+async function homesAccessBenefitSnapshots(db: AppDatabase, input: {
+  tenantId: string;
+  participantIds: string[];
+  now?: string;
+}): Promise<Map<string, HomesAccessBenefitSnapshot>> {
   const now = input.now ?? new Date().toISOString();
   const rows = await db.query<{
     id: string;
+    participant_id: string;
     benefits_json: string;
     starts_at: string | null;
     expires_at: string | null;
     product_code: string;
   }>(
-    `SELECT g.id, g.benefits_json, g.starts_at, g.expires_at, p.code AS product_code
+    `SELECT g.id, g.participant_id, g.benefits_json, g.starts_at, g.expires_at, p.code AS product_code
      FROM homes_access_grants g JOIN homes_access_products p ON p.id = g.product_id AND p.tenant_id = g.tenant_id
      LEFT JOIN homes_access_payment_evidence e ON e.id = g.payment_evidence_id AND e.tenant_id = g.tenant_id AND e.participant_id = g.participant_id
-     WHERE g.tenant_id = $1 AND g.participant_id = $2 AND g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > $3)
+     WHERE g.tenant_id = $1 AND g.participant_id = ANY($2::text[]) AND g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > $3)
        AND (g.source <> 'payment_evidence' OR e.status = 'confirmed')
      ORDER BY g.expires_at NULLS LAST, g.created_at, g.id`,
-    [input.tenantId, input.participantId, now],
+    [input.tenantId, input.participantIds, now],
   );
+  const grants = new Map<string, typeof rows>();
+  for (const row of rows) grants.set(row.participant_id, [...grants.get(row.participant_id) ?? [], row]);
+  return new Map(input.participantIds.map((participantId) => [participantId, benefitSnapshot(participantId, grants.get(participantId) ?? [])]));
+}
+
+function benefitSnapshot(participantId: string, rows: { id: string; benefits_json: string; starts_at: string | null; expires_at: string | null; product_code: string }[]): HomesAccessBenefitSnapshot {
   const grants: HomesAccessGrantSummary[] = rows.map((row) => ({
     grantId: row.id,
     productCode: row.product_code,
@@ -87,7 +104,7 @@ export async function homesAccessBenefitSnapshot(db: AppDatabase, input: {
   const benefits = [...new Set(grants.flatMap((grant) => grant.benefits))].sort();
   const expiries = grants.map((grant) => grant.expiresAt).filter((value): value is string => Boolean(value)).sort();
   return {
-    participantId: input.participantId,
+    participantId,
     benefits,
     grants,
     ...(expiries[0] ? { expiresAt: expiries[0] } : {}),
@@ -138,12 +155,25 @@ export async function homesAccessAlertDeliveryPlan(db: AppDatabase, input: {
   participantId: string;
   listedAt: string;
   now?: string;
-}): Promise<{ deliverAfter: string; priority: number; instantAlerts: boolean; earlyAccess: boolean }> {
-  const now = input.now ?? new Date().toISOString();
-  const snapshot = await homesAccessBenefitSnapshot(db, { tenantId: input.tenantId, participantId: input.participantId, now });
+}): Promise<HomesAccessAlertDeliveryPlan> {
+  return (await homesAccessAlertDeliveryPlans(db, { ...input, participantIds: [input.participantId] })).get(input.participantId)!;
+}
+
+/** The same decision for everyone a new listing matches, with one read. */
+export async function homesAccessAlertDeliveryPlans(db: AppDatabase, input: {
+  tenantId: string;
+  participantIds: string[];
+  listedAt: string;
+  now?: string;
+}): Promise<Map<string, HomesAccessAlertDeliveryPlan>> {
+  const snapshots = await homesAccessBenefitSnapshots(db, input);
+  return new Map([...snapshots].map(([participantId, snapshot]) => [participantId, alertDeliveryPlan(snapshot, input.listedAt)]));
+}
+
+function alertDeliveryPlan(snapshot: HomesAccessBenefitSnapshot, listedAt: string): HomesAccessAlertDeliveryPlan {
   const policy = homesAccessDeliveryPolicy(snapshot);
   const delayMinutes = policy.standardAlertDelayMinutes;
-  const deliverAfter = new Date(Date.parse(input.listedAt) + delayMinutes * 60_000).toISOString();
+  const deliverAfter = new Date(Date.parse(listedAt) + delayMinutes * 60_000).toISOString();
   return {
     deliverAfter,
     priority: policy.priority,

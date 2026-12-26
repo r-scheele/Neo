@@ -66,7 +66,7 @@
       "queueHomesListerConsentNotification enqueueOutboxCommand",
       "queueHomesMatchMediaNotifications enqueueOutboxCommand",
       "queueHomesRentalCostChangeNotifications enqueueOutboxCommand",
-      "queueMatchAlert enqueueOutboxCommand"
+      "queueMatchAlerts enqueueOutboxCommands"
     ]
   },
   "platform/neo-api/src/homes/homes-mobile-auth-delivery.ts": {
