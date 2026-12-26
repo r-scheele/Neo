@@ -186,6 +186,34 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
   return { eligible, queuedAlerts };
 }
 
+export type HomesTravelQuestion = { searchVersion: number; homes: { listingId: string; latitude: number; longitude: number }[] };
+
+/**
+ * The homes that pass every rule of a travel-limited search except the travel time, and have no usable
+ * travel evidence yet. Only these are worth asking the route service about. The pins are private: they
+ * are for that question only. Returns undefined when the search may not be matched at all.
+ */
+export async function homesAwaitingTravelEvidence(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string; listingIds?: string[] }): Promise<HomesTravelQuestion | undefined> {
+  const search = await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3", [input.tenantId, input.now, input.subscriptionId]);
+  if (!search) return undefined;
+  const homes: HomesTravelQuestion["homes"] = [];
+  for (let after = ""; ;) {
+    const rows = await db.query<ListingRow>(`SELECT l.* FROM homes_listings l WHERE l.tenant_id = $1 AND l.status = 'published' AND l.published_at IS NOT NULL
+      AND (l.expires_at IS NULL OR l.expires_at > $2) AND l.latitude IS NOT NULL AND l.longitude IS NOT NULL AND l.owner_participant_id <> $3
+      AND l.id > $4 AND ($5::text[] IS NULL OR l.id = ANY($5::text[]))
+      AND NOT EXISTS (SELECT 1 FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6
+        AND e.travel_mode = $7 AND e.fresh_until > $2 AND e.observed_at >= $8 AND e.observed_at >= l.updated_at)
+      ORDER BY l.id LIMIT 500`, [input.tenantId, input.now, search.participant_id, after, input.listingIds ?? null, search.id, search.travel_mode, search.updated_at]);
+    const fees = rows.length ? await matchCostFeesBatch(db, input.tenantId, rows.map((row) => row.id)) : new Map<string, HomesCostFee[]>();
+    for (const listing of rows) {
+      const decision = await matchDecision(db, listing, fees.get(listing.id) ?? [], { ...search, desired_travel_minutes: null }, input.now);
+      if (decision.eligible) homes.push({ listingId: listing.id, latitude: Number(listing.latitude), longitude: Number(listing.longitude) });
+    }
+    if (rows.length < 500) return { searchVersion: search.version, homes };
+    after = rows[rows.length - 1]!.id;
+  }
+}
+
 export async function homesRentalCostNotificationAllowed(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>): Promise<boolean> {
  const payload = command.payload;
  const allowed = await db.queryOne(`SELECT p.canonical_phone FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id

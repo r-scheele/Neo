@@ -7,6 +7,7 @@
  * session, and always returns allowlisted generative cards.
  */
 
+import { HOMES_TRAVEL_WAIT_MS, type HomesSearchRefreshResult } from "../homes-search-refresh";
 import type { HomesSearchSubscription } from "../homes-searches";
 import type { AppDatabase } from "../../shared/db";
 import {
@@ -35,7 +36,7 @@ const SEARCH_AGENT_PREFIXES = ["/api/homes/search-agent", "/api/homes/searches"]
 export type HomesSearchAgentRouteOptions = {
   /** Overrides the planner. The default is the canonical Homes capture. */
   planner?: HomesSearchAgent["planner"];
-  refreshMatches?: (input: { db: AppDatabase; session: HomesMobileSession; search: HomesSearchSubscription }) => Promise<{ status: "ready" | "unavailable"; message?: string }>;
+  refreshMatches?: (input: { db: AppDatabase; session: HomesMobileSession; search: HomesSearchSubscription; answerBy: number }) => Promise<HomesSearchRefreshResult>;
 };
 
 export function createHomesSearchAgentHandler(options: HomesSearchAgentRouteOptions = {}): HomesMobileFeatureHandler {
@@ -43,14 +44,17 @@ export function createHomesSearchAgentHandler(options: HomesSearchAgentRouteOpti
 
   async function refreshMatching(db: AppDatabase, session: HomesMobileSession, searchId?: string) {
     if (!options.refreshMatches) return { status: "unavailable", message: "Matching refresh is unavailable right now. Your saved searches are unchanged." };
+    // One time limit for all searches together. A search that is not ready does not hold back the others.
+    const answerBy = Date.now() + HOMES_TRAVEL_WAIT_MS;
+    let notReady: HomesSearchRefreshResult | undefined;
     try {
       for (const search of await participantSearches(db, session)) {
         if (search.status === "active" && (!searchId || search.id === searchId) && (!search.expiresAt || search.expiresAt > new Date().toISOString())) {
-          const result = await options.refreshMatches({ db, session, search });
-          if (result.status !== "ready") return result;
+          const result = await options.refreshMatches({ db, session, search, answerBy });
+          if (result.status !== "ready") notReady ??= result;
         }
       }
-      return { status: "ready" };
+      return notReady ?? { status: "ready" };
     } catch {
       return { status: "error", message: "Matching could not refresh. Your search is saved. Try refreshing matches again." };
     }

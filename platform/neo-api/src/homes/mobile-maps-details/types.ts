@@ -256,6 +256,8 @@ export type HomesRawRouteProviderResult = {
   freshUntil: string;
   providerReference: string;
   reason?: string;
+  /** Set when the service itself failed, so a caller with more homes to ask about can stop. */
+  failure?: "busy" | "down";
 };
 
 export type HomesRawAmenityCandidate = {
@@ -288,6 +290,16 @@ export interface HomesRoutingProviderAdapter {
     travelMode: HomesTravelMode;
     now?: string;
   }): Promise<HomesRawRouteProviderResult>;
+  /** Modes that `computeRoutes` may be used for. Empty or absent: ask about one home at a time. */
+  readonly batchTravelModes?: readonly HomesTravelMode[];
+  /** One request for one origin and several destinations. Returns one answer per destination, in the order asked. */
+  computeRoutes?(input: {
+    originLatitude: number;
+    originLongitude: number;
+    destinations: readonly { latitude: number; longitude: number }[];
+    travelMode: HomesTravelMode;
+    now?: string;
+  }): Promise<HomesRawRouteProviderResult[]>;
 }
 
 export interface HomesAmenitiesProviderAdapter {

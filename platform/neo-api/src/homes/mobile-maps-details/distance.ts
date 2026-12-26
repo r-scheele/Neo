@@ -1,5 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
-import { recordHomesTravelEvidence } from "../homes-matching";
+import { homesAwaitingTravelEvidence, recordHomesTravelEvidence } from "../homes-matching";
 import { homesSafeViewportFor } from "./location";
 import { homesGreatCircleDistanceKm } from "./geo";
 import { homesCachedRoute, homesCoordinateKey, homesStoreRoute } from "./providers/cache";
@@ -240,14 +240,24 @@ export async function homesRefreshTravelEvidence(
   return { estimate: { ...estimate, evidenceId }, evidenceId };
 }
 
-/** Prepare real travel evidence before the first time-limited match exists. */
+/** The most homes put in one `computeRoutes` request, which keeps the address of the request short. */
+const HOMES_PER_BATCH = 100;
+
+/**
+ * Prepare real travel evidence before the first time-limited match exists.
+ *
+ * Asks only about homes that already pass every other rule, and about all of
+ * them. Each home is read again just before it is asked about, so a changed or
+ * withdrawn home is never measured on old facts. When the service is busy, or
+ * fails twice in a row, the remaining homes stay unknown.
+ */
 export async function homesRefreshSearchTravelEvidence(
   db: AppDatabase,
   scope: { tenantId: string; participantId: string; subscriptionId: string },
   providers: { routing?: HomesRoutingProviderAdapter },
-  options: { now?: string; afterListingId?: string } = {},
-): Promise<{ recorded: number; unavailable: number; nextListingId: string | null }> {
-  const now = options.now ?? new Date().toISOString();
+  options: { now?: string } = {},
+): Promise<{ recorded: number; unavailable: number }> {
+  const clock = () => options.now ?? new Date().toISOString();
   const search = await db.queryOne<{
     reference_latitude: string | number | null; reference_longitude: string | number | null;
     desired_travel_minutes: number | null; travel_mode: HomesTravelMode | null; max_distance_km: string | number | null;
@@ -256,27 +266,41 @@ export async function homesRefreshSearchTravelEvidence(
       FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2 AND id = $3 AND status <> 'deleted'`,
     [scope.tenantId, scope.participantId, scope.subscriptionId]);
   if (!search) throw new Error("Homes search unavailable.");
-  if (search.status !== "active" || search.desired_travel_minutes === null || !search.travel_mode) return { recorded: 0, unavailable: 0, nextListingId: null };
-  if (search.reference_latitude === null || search.reference_longitude === null) return { recorded: 0, unavailable: 1, nextListingId: null };
-  const listings = await db.query<{ id: string; latitude: string | number; longitude: string | number }>(
-    `SELECT id, latitude, longitude FROM homes_listings WHERE tenant_id = $1 AND status = 'published'
-      AND (expires_at IS NULL OR expires_at > $2) AND latitude IS NOT NULL AND longitude IS NOT NULL
-      AND id > $3 ORDER BY id LIMIT 11`, [scope.tenantId, now, options.afterListingId ?? ""]);
+  if (search.status !== "active" || search.desired_travel_minutes === null || !search.travel_mode) return { recorded: 0, unavailable: 0 };
+  if (search.reference_latitude === null || search.reference_longitude === null) return { recorded: 0, unavailable: 1 };
+  const travelMode = search.travel_mode;
+  const origin = { searchLatitude: Number(search.reference_latitude), searchLongitude: Number(search.reference_longitude) };
+  const waiting = (await homesAwaitingTravelEvidence(db, { ...scope, now: clock() }))?.homes.map((home) => home.listingId) ?? [];
+  const routing = providers.routing;
+  if (!routing?.supportedTravelModes.includes(travelMode)) return { recorded: 0, unavailable: waiting.length };
+
+  const batch = routing.computeRoutes && routing.batchTravelModes?.includes(travelMode) ? HOMES_PER_BATCH : 1;
   let recorded = 0;
   let unavailable = 0;
-  for (const listing of listings.slice(0, 10)) {
-    const current = await db.queryOne<{ version: number; status: string }>("SELECT version, status FROM homes_search_subscriptions WHERE id = $1 AND tenant_id = $2 AND participant_id = $3", [scope.subscriptionId, scope.tenantId, scope.participantId]);
-    if (!current || current.version !== search.version || current.status !== "active") throw new Error("Homes search changed. Refresh matches again.");
-    const context: HomesMatchLocationContext = {
-      ...scope, listingId: listing.id,
-      listingLatitude: Number(listing.latitude), listingLongitude: Number(listing.longitude),
-      searchLatitude: Number(search.reference_latitude), searchLongitude: Number(search.reference_longitude),
-      desiredTravelMinutes: search.desired_travel_minutes, travelMode: search.travel_mode,
-      ...(search.max_distance_km !== null ? { maxDistanceKm: Number(search.max_distance_km) } : {}),
-    };
-    if (homesStraightLineSummary(context).withinSearchLimit === false) continue;
-    const result = await homesRefreshTravelEvidence(db, context, providers.routing, { now });
-    if (result.evidenceId) recorded += 1; else unavailable += 1;
+  let failuresInARow = 0;
+  for (let at = 0; at < waiting.length; at += batch) {
+    if (failuresInARow >= 2) { unavailable += waiting.length - at; break; }
+    // Taken before the homes are read: a home that changes while the service works then has older evidence, which never matches.
+    const now = clock();
+    const current = await homesAwaitingTravelEvidence(db, { ...scope, now, listingIds: waiting.slice(at, at + batch) });
+    if (current?.searchVersion !== search.version) throw new Error("Homes search changed. Refresh matches again.");
+    const answers = current.homes.length > 1
+      ? await routing.computeRoutes!({ originLatitude: origin.searchLatitude, originLongitude: origin.searchLongitude, destinations: current.homes, travelMode, now }) : undefined;
+    let failure: "busy" | "down" | undefined;
+    for (const [index, home] of current.homes.entries()) {
+      const answering: HomesRoutingProviderAdapter = { ...routing, computeRoute: async (input) => {
+        const answer = answers ? answers[index]! : await routing.computeRoute(input);
+        failure = answer.failure;
+        return answer;
+      } };
+      const result = await homesRefreshTravelEvidence(db, {
+        ...scope, ...origin, listingId: home.listingId, listingLatitude: home.latitude, listingLongitude: home.longitude,
+        desiredTravelMinutes: search.desired_travel_minutes, travelMode,
+        ...(search.max_distance_km !== null ? { maxDistanceKm: Number(search.max_distance_km) } : {}),
+      }, answering, { now });
+      if (result.evidenceId) recorded += 1; else unavailable += 1;
+    }
+    failuresInARow = failure === "busy" ? 2 : failure ? failuresInARow + 1 : 0;
   }
-  return { recorded, unavailable, nextListingId: listings.length > 10 ? listings[9]!.id : null };
+  return { recorded, unavailable };
 }

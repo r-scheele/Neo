@@ -38,9 +38,19 @@ Each new or materially changed listing is evaluated only against active subscrip
 - apartment type;
 - canonical location and distance;
 - availability;
-- travel evidence only when a future supported provider adapter supplies it.
+- travel evidence, when the search has a travel-time limit and the configured route service supplied it.
 
 Neo does not broadcast every listing to every user. A travel estimate must identify its evidence type and freshness; it is never inferred from straight-line distance or presented as a guarantee.
+
+When a person refreshes or resumes a search with a travel-time limit in the app, Neo:
+
+1. asks the route service only about homes that already pass every other rule of the search, and about all of them. A home with a fresh travel time is not asked about again;
+2. waits at most 1.5 seconds for travel times, for all of the person's searches together, then matches the homes it knows and answers. If homes are still open, the answer says that Neo is still checking. The app shows that text only after a refresh of a matches screen that is still empty;
+3. goes on measuring after the answer, then matches and alerts by the same rules. This work lives in the web process. After a restart it is not resumed by itself: the next refresh asks only about the homes that are left.
+
+A home without a travel time stays unknown and is never matched. If the service says it is busy, or fails twice in a row, Neo stops asking until the next refresh. A home that is changed or withdrawn meanwhile is read again before it is asked about and before it is matched.
+
+The route service receives the search pin, the pin of a home and the travel mode. It receives no name, number, id or address. Pins never appear in answers, alerts or logs. Check this behaviour with `test/homes-travel-search.test.ts`, which uses a local stub and calls no live service.
 
 ### 4. Connect
 

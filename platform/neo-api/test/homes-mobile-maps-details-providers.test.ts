@@ -71,6 +71,28 @@ test("MD-43 the OSRM adapter reads a real route answer and asks for no geometry"
   }
 });
 
+test("many homes in one request is off by default and never used on a shared public OSRM server", () => {
+  const batched = (env: Record<string, string>) => homesMapsProvidersFromEnv(env).routing?.batchTravelModes ?? [];
+  const own = { HOMES_MAPS_OSRM_DRIVING_URL: "http://osrm.internal:5000/car" };
+  assert.deepEqual(batched(own), []);
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true" }), []);
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", ...own }), ["driving"], "walking still uses the public server");
+  for (const host of ["routing.openstreetmap.de", "ROUTING.openstreetmap.de:443", "router.project-osrm.org", "map.project-osrm.org"]) {
+    assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_OSRM_DRIVING_URL: `https://${host}/routed-car`, HOMES_MAPS_OSRM_WALKING_URL: `https://${host}/routed-foot` }), [], host);
+  }
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_GOOGLE_API_KEY: "server-side-test-key" }), []);
+});
+
+test("the shared public OSRM server is still asked at most once in 1.1 seconds", async () => {
+  const askedAt: number[] = [];
+  const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: "https://routing.openstreetmap.de/routed-car" }, userAgent: "NeoHomesMobile/1.0 (test)",
+    fetchImpl: async () => { askedAt.push(Date.now()); return new Response(JSON.stringify({ code: "Ok", routes: [{ distance: 1000, duration: 120 }] })); } });
+  const ask = () => adapter.computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" });
+  await Promise.all([ask(), ask(), ask()]);
+  // A timer may fire a few milliseconds early by the wall clock.
+  assert.ok(askedAt[1]! - askedAt[0]! >= 1_080 && askedAt[2]! - askedAt[1]! >= 1_080, askedAt.join(", "));
+});
+
 test("MD-43 the OSRM adapter reports a missing route as unavailable and never invents a distance", async () => {
   const stub = await startStub(() => ({ status: 200, body: JSON.stringify({ code: "NoRoute", routes: [] }) }));
   try {

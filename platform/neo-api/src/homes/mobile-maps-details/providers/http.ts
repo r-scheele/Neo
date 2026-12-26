@@ -19,6 +19,14 @@ export type HomesProviderHttpOptions = {
 const DEFAULT_TIMEOUT_MS = 8_000;
 let publicRoutingNextRequestAt = 0;
 
+/**
+ * Tells a fault of the service from a fault of the one route that was asked for.
+ * "busy" means stop asking; "down" means the service did not give a usable answer.
+ */
+export function homesProviderFailure(outcome: Extract<HomesProviderFetchOutcome, { ok: false }>): { failure?: "busy" | "down" } {
+  if (outcome.status === 429) return { failure: "busy" };
+  return outcome.kind !== "http" || (outcome.status ?? 0) >= 500 ? { failure: "down" } : {};
+}
 
 export async function homesProviderFetchJson(
   url: string,

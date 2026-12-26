@@ -1,0 +1,392 @@
+/**
+ * Refreshing a home search with a travel-time limit, through the real server.
+ * The route service is a stub on this machine. No request leaves it.
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import test, { after, before, beforeEach } from "node:test";
+import { inspect } from "node:util";
+
+import { createAppServer } from "../src/entry/dev-server";
+import { createHomesMobileSession } from "../src/homes/homes-mobile-auth";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { readEnv } from "../src/shared/env";
+
+const TENANT = "neo-homes";
+const WORK = { latitude: 9.1234, longitude: 7.4567 };
+const LIMIT_MINUTES = 30;
+const MESSAGE = { checking: /still checking travel times/i, unknown: /travel estimates are unavailable/i };
+const LONG_AGO = "2026-08-03T10:00:00.000Z";
+
+type Pin = { latitude: number; longitude: number };
+type Home = Pin & { id: string; rent?: number; type?: string; status?: string; owner?: string };
+type Reply = (res: ServerResponse, ask: { index: number; origin: Pin; homes: Pin[]; table: boolean }) => unknown;
+
+let db: AppDatabase;
+let app: Server;
+let stub: Server;
+let base = "";
+let asked: { homes: Pin[]; table: boolean; url: string }[] = [];
+let reply: Reply;
+let printed = "";
+let people = 0;
+const originals = { error: console.error, log: console.log, warn: console.warn };
+
+const metres = (from: Pin, to: Pin) => Math.hypot(from.latitude - to.latitude, from.longitude - to.longitude) * 155_400;
+const seconds = (distance: number) => distance / 8;
+const minutes = (home: Pin) => Math.max(1, Math.ceil(seconds(metres(WORK, home)) / 60));
+const send = (res: ServerResponse, value: unknown, status = 200) => { res.writeHead(status, { "content-type": "application/json" }); res.end(typeof value === "string" ? value : JSON.stringify(value)); };
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const waypoint = (pin: Pin) => ({ location: [pin.longitude, pin.latitude], distance: 0, name: "" });
+const table = (origin: Pin, homes: Pin[]) => {
+  const distances = homes.map((home) => metres(origin, home) as number | null);
+  return { code: "Ok", durations: [distances.map((value) => value === null ? null : seconds(value)) as (number | null)[]], distances: [distances], sources: [waypoint(origin)], destinations: homes.map(waypoint) };
+};
+const answer: Reply = (res, { origin, homes, table: many }) => {
+  if (many) return send(res, table(origin, homes));
+  const distance = metres(origin, homes[0]!);
+  send(res, { code: "Ok", routes: [{ distance, duration: seconds(distance) }] });
+};
+
+const channel = (domain: string, tenantId: string, displayPhoneNumber: string) => ({ routeId: `${domain}-primary`, businessAccountId: `waba-${domain}`, phoneNumberId: `phone-${domain}`, displayPhoneNumber, tenantId, domain, environment: "test",
+  eventContractVersion: `neo-${domain}-provider-events-v1`, turnContractVersion: `neo-${domain}-whatsapp-turn-v1`, credentialProfileId: `${domain}-meta-primary`, credentialVersion: `${domain}-meta-1`, featureProfileId: `${domain}-whatsapp-primary`,
+  templateProfileId: `${domain}-templates-primary`, flowProfileId: `${domain}-flows-primary`, evidenceProfileId: `${domain}-release-primary`, enabled: true });
+
+before(async () => {
+  for (const name of ["error", "log", "warn"] as const) console[name] = (...parts: unknown[]) => { printed += `${parts.map((part) => inspect(part, { depth: 8 })).join(" ")}\n`; };
+  stub = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const [, service, points] = /\/(route|table)\/v1\/driving\/([^?]+)/.exec(req.url ?? "") ?? [];
+    const pins = (points ?? "").split(";").map((pair) => pair.split(",").map(Number)).map(([longitude, latitude]) => ({ latitude: latitude!, longitude: longitude! }));
+    const [origin, ...homes] = pins;
+    asked.push({ homes, table: service === "table", url: req.url ?? "" });
+    void reply(res, { index: asked.length, origin: origin!, homes, table: service === "table" });
+  });
+  await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  process.env.HOMES_MAPS_OSRM_DRIVING_URL = `http://127.0.0.1:${(stub.address() as AddressInfo).port}/routed-car`;
+  db = openTestDatabase();
+  await runMigrations(db);
+  await db.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) VALUES ('lister', $1, '+2348000000001', 'whatsapp', $2, $2)", [TENANT, LONG_AGO]);
+  app = createAppServer({ db, env: readEnv({
+    APP_ENV: "test", APP_URL: "http://127.0.0.1", PROCESS_ROLE: "web", DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL, AUTH_SESSION_SECRET: "travel-search-test-session-secret-0001",
+    MOCK_WHATSAPP_PROVIDER: "true", MOCK_AI_PROVIDER: "true", MOCK_PAYMENT_PROVIDER: "true", MOCK_IDENTITY_PROVIDER: "true", MOCK_LOGISTICS_PROVIDER: "true",
+    HOMES_ENABLED: "true", HOMES_SUPPLY_ENABLED: "true", HOMES_DEMAND_ENABLED: "true", HOMES_MATCHING_ENABLED: "true",
+    HOMES_CLOSED_BETA_ENABLED: "true", HOMES_OPEN_BETA_ENABLED: "true", WHATSAPP_NUMBER_ROUTES: JSON.stringify([channel("commerce", "neo", "+2348012345678"), channel("homes", TENANT, "+2348098765432")]),
+  }) });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+});
+
+after(async () => {
+  Object.assign(console, originals);
+  stub?.closeAllConnections();
+  await new Promise<void>((resolve) => stub ? stub.close(() => resolve()) : resolve());
+  app?.closeAllConnections();
+  await new Promise<void>((resolve) => app ? app.close(() => resolve()) : resolve());
+  await db?.close();
+});
+
+beforeEach(() => { reply = answer; asked = []; printed = ""; ownServerTable(false); });
+
+/** The provider set and the route answers are kept per process. A test starts without either. */
+function ownServerTable(enabled: boolean): void {
+  if (enabled) process.env.HOMES_MAPS_OSRM_TABLE_ENABLED = "true"; else delete process.env.HOMES_MAPS_OSRM_TABLE_ENABLED;
+  const kept = globalThis as unknown as Record<symbol, unknown>;
+  delete kept[Symbol.for("neo.homes.maps.providers")];
+  delete kept[Symbol.for("neo.homes.maps.provider-cache")];
+}
+
+/** Homes that fit, a little further away each time. All are inside the time limit. */
+const fitting = (count: number, prefix = "fit"): Home[] => Array.from({ length: count }, (_, index) => ({ id: `${prefix}-${String(index).padStart(3, "0")}`, latitude: WORK.latitude + 0.001 + index * 0.0004, longitude: WORK.longitude - 0.002 }));
+
+async function market(homes: Home[]): Promise<Home[]> {
+  await db.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE status = 'published'");
+  for (const home of homes) {
+    home.id = `${people}-${home.id}`;
+    await db.execute(`INSERT INTO homes_listings (id, tenant_id, owner_participant_id, conversation_identity, source_route_id, source_event_id, status, apartment_type, rent_minor_units, currency, rent_period, fees_confirmed, availability_date,
+      latitude, longitude, location_source, location_provenance_event_id, area_label, version, expires_at, published_at, created_at, updated_at, rent_periods_due_upfront)
+      VALUES ($1, $2, $3, 'whatsapp:lister', 'homes-primary', $1, $4, $5, $6, 'NGN', 'annual', TRUE, '2026-09-01', $7, $8, 'whatsapp_pinned_location', $1, 'Gwarinpa', 1, '2099-01-01T00:00:00.000Z', $9, $9, $9, 1)`,
+    [home.id, TENANT, home.owner ?? "lister", home.status ?? "published", home.type ?? "2 bedroom flat", home.rent ?? 150_000_000, home.latitude, home.longitude, LONG_AGO]);
+  }
+  return homes;
+}
+
+type Seeker = { participantId: string; token: string; searchId: string };
+
+async function seeker(travel: { minutes: number | null } = { minutes: LIMIT_MINUTES }): Promise<Seeker> {
+  people += 1;
+  const participantId = `seeker-${people}`;
+  const phone = `+23480100${String(people).padStart(5, "0")}`;
+  await db.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) VALUES ($1, $2, $3, 'whatsapp', $4, $4)", [participantId, TENANT, phone, LONG_AGO]);
+  const searchId = await addSearch(participantId, "a", travel.minutes);
+  return { participantId, searchId, token: (await createHomesMobileSession(db, { tenantId: TENANT, participantId, canonicalPhone: phone, platform: "native" })).token };
+}
+
+async function addSearch(participantId: string, name: string, limit: number | null): Promise<string> {
+  const id = `${participantId}-${name}`;
+  await db.execute(`INSERT INTO homes_search_subscriptions (id, tenant_id, participant_id, conversation_identity, source_route_id, source_event_id, status, apartment_type, area_label, max_rent_minor_units, currency, max_rent_period, fee_treatment,
+      move_in_start, move_in_end, notification_preference, notification_consent, notification_consent_at, notification_consent_event_id, version, activated_at, expires_at, created_at, updated_at, allow_incomplete_costs,
+      reference_latitude, reference_longitude, reference_location_source, reference_location_event_id, desired_travel_minutes, travel_mode)
+    VALUES ($1, $2, $3, 'whatsapp:' || $3, 'homes-primary', $1, 'active', '2 bedroom flat', 'Gwarinpa', 200000000, 'NGN', 'annual', 'rent_only', '2026-10-01', '2026-10-30', 'instant', TRUE, $4, 'consent', 1, $4, '2099-01-01T00:00:00.000Z', $4, $4, TRUE,
+      $5, $6, 'whatsapp_pinned_location', 'pin', $7, $8)`, [id, TENANT, participantId, LONG_AGO, WORK.latitude, WORK.longitude, limit, limit === null ? null : "driving"]);
+  return id;
+}
+
+async function refresh(person: Seeker): Promise<{ status: string; message?: string; body: string }> {
+  const response = await fetch(`${base}/api/homes/search-agent/matches/refresh`, { method: "POST", headers: { authorization: `Bearer ${person.token}`, "content-type": "application/json" }, body: "{}" });
+  const body = await response.text();
+  assert.equal(response.status, 200, body);
+  return { ...(JSON.parse(body) as { matching: { status: string; message?: string } }).matching, body };
+}
+
+const matched = async (searchId: string) => (await db.query<{ listing_id: string }>("SELECT listing_id FROM homes_matches WHERE subscription_id = $1 ORDER BY listing_id", [searchId])).map((row) => row.listing_id);
+const evidence = async (searchId: string) => await db.query<Record<string, unknown>>("SELECT listing_id, evidence_type, provider, travel_mode, duration_minutes, provider_reference_hash FROM homes_travel_evidence WHERE subscription_id = $1 ORDER BY listing_id, observed_at", [searchId]);
+/** What the one-home-at-a-time code has always written for a home. */
+const expectedEvidence = (homes: Home[]) => homes.map((home) => ({ listing_id: home.id, evidence_type: "provider_route_time", provider: "osrm", travel_mode: "driving", duration_minutes: minutes(home),
+  provider_reference_hash: createHash("sha256").update(`osrm:driving:${Math.round(metres(WORK, home))}:${minutes(home)}`).digest("hex") }));
+const ids = (homes: Home[]) => homes.map((home) => home.id).sort();
+const askedPins = () => asked.flatMap((request) => request.homes).map((pin) => `${pin.latitude.toFixed(6)},${pin.longitude.toFixed(6)}`).sort();
+const pinsOf = (homes: Home[]) => homes.map((pin) => `${pin.latitude.toFixed(6)},${pin.longitude.toFixed(6)}`).sort();
+
+async function until(check: () => Promise<boolean> | boolean, what: string): Promise<void> {
+  const end = Date.now() + 20_000;
+  while (!await check()) { if (Date.now() > end) assert.fail(`Timed out waiting until ${what}.`); await pause(25); }
+}
+/** The alert is written just after its match, so this waits for the last one and then checks that no other follows. */
+async function oneAlertEach(person: Seeker, homes: Home[]): Promise<void> {
+  const alerted = async () => (await db.query<{ listing_id: string }>("SELECT m.listing_id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id WHERE m.subscription_id = $1 ORDER BY 1", [person.searchId])).map((row) => row.listing_id);
+  await until(async () => (await alerted()).length >= homes.length, "every match has its alert");
+  await pause(500);
+  assert.deepEqual(await alerted(), ids(homes), "one alert for each match, however it was found");
+}
+/** Waits until the route service has not been asked anything for a while. */
+async function quiet(): Promise<void> {
+  for (let seen = -1; seen !== asked.length;) { seen = asked.length; await pause(500); }
+}
+
+for (const size of [10, 25, 160]) {
+  test(`${size} homes: only those that pass every other rule are measured, and all that fit are matched`, { timeout: 60_000 }, async () => {
+    const person = await seeker();
+    const fit = fitting(size / 5);
+    const slow: Home = { id: "slow", latitude: WORK.latitude + 0.11, longitude: WORK.longitude };
+    const misfits: Home[] = Array.from({ length: size - fit.length - 1 }, (_, index) => ({ id: `a-misfit-${index}`, latitude: WORK.latitude - 0.001 * (index + 1), longitude: WORK.longitude + 0.003,
+      ...[{ rent: 900_000_000 }, { type: "Studio apartment" }, { owner: person.participantId }][index % 3] }));
+    await market([...misfits, ...fit, slow]);
+    const first = await refresh(person);
+    assert.ok(first.status === "ready" || MESSAGE.checking.test(first.message ?? ""), first.message ?? first.status);
+    await until(async () => (await matched(person.searchId)).length >= fit.length, "every home that fits is matched");
+    assert.deepEqual(await matched(person.searchId), ids(fit));
+    assert.deepEqual(askedPins(), pinsOf([...fit, slow]), "one question for each home that passes the other rules, none for the rest");
+    assert.deepEqual(await evidence(person.searchId), expectedEvidence([...fit, slow]));
+
+    const again = await refresh(person);
+    assert.equal(again.status, "ready");
+    assert.equal(asked.length, fit.length + 1, "a home with a fresh travel time is not asked about again");
+  });
+}
+
+test("no home that fits: the route service is not asked at all", async () => {
+  const person = await seeker();
+  await market(fitting(12).map((home) => ({ ...home, rent: 900_000_000 })));
+  assert.equal((await refresh(person)).status, "ready");
+  assert.equal(asked.length, 0);
+  assert.deepEqual(await matched(person.searchId), []);
+});
+
+test("a search without a travel limit asks nothing and matches as before", async () => {
+  const person = await seeker({ minutes: null });
+  const homes = await market(fitting(12));
+  assert.equal((await refresh(person)).status, "ready");
+  assert.equal(asked.length, 0);
+  assert.deepEqual(await matched(person.searchId), ids(homes));
+});
+
+test("a slow service: the person is answered while the rest is still being measured", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(8));
+  reply = async (res, ask) => { await pause(400); await answer(res, ask); };
+  const first = await refresh(person);
+  assert.match(first.message ?? "", MESSAGE.checking);
+  assert.ok(asked.length < homes.length, `answered after ${asked.length} questions`);
+  await until(async () => (await matched(person.searchId)).length === homes.length, "the rest is matched after the answer");
+  assert.deepEqual(await evidence(person.searchId), expectedEvidence(homes));
+  await oneAlertEach(person, homes);
+});
+
+test("a silent service: the person is answered, two failures end the run, and the next refresh recovers", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(12));
+  const held: ServerResponse[] = [];
+  reply = (res) => { held.push(res); };
+  const first = await refresh(person);
+  assert.match(first.message ?? "", MESSAGE.checking);
+  assert.equal(asked.length, 1);
+  reply = (res) => { res.destroy(); };
+  held[0]!.destroy();
+  await until(() => asked.length === 2, "the second home is tried");
+  await quiet();
+  assert.equal(asked.length, 2, "a dead service is not asked about the other ten");
+  assert.deepEqual(await matched(person.searchId), []);
+  assert.deepEqual(await evidence(person.searchId), []);
+  reply = answer;
+  await refresh(person);
+  await until(async () => (await matched(person.searchId)).length === homes.length, "all are matched once the service is back");
+});
+
+for (const [status, questions] of [[429, 1], [500, 2]] as const) {
+  test(`a service that answers ${status}: ${questions} question(s), nothing is matched or invented, and the next refresh recovers`, { timeout: 60_000 }, async () => {
+    const person = await seeker();
+    const homes = await market(fitting(8));
+    reply = (res) => send(res, { code: "Error" }, status);
+    const first = await refresh(person);
+    assert.equal(first.status, "unavailable");
+    assert.match(first.message ?? "", MESSAGE.unknown);
+    assert.equal(asked.length, questions);
+    assert.deepEqual(await evidence(person.searchId), []);
+    assert.deepEqual(await matched(person.searchId), []);
+    reply = answer;
+    await refresh(person);
+    await until(async () => (await matched(person.searchId)).length === homes.length, "all are matched once the service is back");
+  });
+}
+
+test("broken answers for some homes: those stay unknown, the others are matched", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(8));
+  const broken = [
+    (res: ServerResponse) => send(res, { code: "NoRoute", message: "Impossible route between points" }, 400),
+    (res: ServerResponse) => send(res, "<html>busy</html>"),
+    (res: ServerResponse) => send(res, { code: "Ok", routes: [{ distance: 1000, duration: null }] }),
+    (res: ServerResponse) => send(res, { code: "Ok", routes: [{ distance: 1000, duration: -5 }] }),
+  ];
+  // Every other home gets a broken answer.
+  reply = (res, ask) => ask.index % 2 ? broken[(ask.index - 1) / 2]!(res) : answer(res, ask);
+  const first = await refresh(person);
+  assert.match(first.message ?? "", MESSAGE.unknown);
+  const known = homes.filter((_, index) => index % 2);
+  assert.deepEqual(await matched(person.searchId), ids(known));
+  assert.deepEqual(await evidence(person.searchId), expectedEvidence(known));
+});
+
+test("a home that is changed or withdrawn meanwhile is never matched on old facts", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(6));
+  const [moving, , withdrawn, dearer, moved, last] = homes as [Home, Home, Home, Home, Home, Home];
+  const change = async (home: Home, set: string, ...values: unknown[]) => await db.execute(`UPDATE homes_listings SET ${set}, version = version + 1, updated_at = $1 WHERE id = $2`, [new Date().toISOString(), home.id, ...values]);
+  const oldPins = { moving: pinsOf([moving])[0]!, moved: pinsOf([moved])[0]! };
+  reply = async (res, ask) => {
+    if (ask.index === 1) {
+      await pause(5);
+      // The first home moves far away while its old pin is being measured. Three later ones change before their turn.
+      moving.latitude = WORK.latitude + 0.2; moved.latitude = WORK.latitude + 0.05;
+      await change(moving, "latitude = $3", moving.latitude);
+      await change(withdrawn, "status = 'withdrawn'");
+      await change(dearer, "rent_minor_units = $3", 900_000_000);
+      await change(moved, "latitude = $3", moved.latitude);
+    }
+    await answer(res, ask);
+  };
+  await refresh(person);
+  await quiet();
+  assert.deepEqual(await matched(person.searchId), ids([homes[1]!, moved, last]));
+  assert.ok(askedPins().includes(oldPins.moving) && !askedPins().includes(oldPins.moved), "a home that moved before its turn is measured at its new pin");
+  assert.equal(asked.length, 4, "the withdrawn and the dearer home are not asked about");
+  await refresh(person);
+  await quiet();
+  assert.deepEqual(askedPins().filter((pin) => pin === pinsOf([moving])[0]).length, 1, "the next refresh measures the new pin");
+  assert.deepEqual(await matched(person.searchId), ids([homes[1]!, moved, last]), "and it is too far away");
+});
+
+test("a search that is paused meanwhile ends the measuring", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  await market(fitting(12));
+  reply = async (res, ask) => {
+    if (ask.index === 3) await db.execute("UPDATE homes_search_subscriptions SET status = 'paused', version = version + 1, updated_at = $1 WHERE id = $2", [new Date().toISOString(), person.searchId]);
+    await answer(res, ask);
+  };
+  await refresh(person);
+  await quiet();
+  assert.equal(asked.length, 3);
+  assert.deepEqual(await matched(person.searchId), []);
+});
+
+test("two refreshes at the same time share one run: no double question, match or alert", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(8));
+  reply = async (res, ask) => { await pause(300); await answer(res, ask); };
+  await Promise.all([refresh(person), refresh(person)]);
+  await until(async () => (await matched(person.searchId)).length === homes.length, "every home is matched");
+  await quiet();
+  assert.deepEqual(askedPins(), pinsOf(homes));
+  assert.deepEqual(await evidence(person.searchId), expectedEvidence(homes));
+  await oneAlertEach(person, homes);
+});
+
+test("a search that waits for travel times does not hold back the person's other search", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const other = await addSearch(person.participantId, "b", null);
+  // The newest search is refreshed first, so the one that waits comes before the other.
+  await db.execute("UPDATE homes_search_subscriptions SET updated_at = $1 WHERE id = $2", [new Date(Date.parse(LONG_AGO) + 60_000).toISOString(), person.searchId]);
+  const homes = await market(fitting(6));
+  reply = (res) => send(res, { code: "Error" }, 500);
+  const first = await refresh(person);
+  assert.match(first.message ?? "", MESSAGE.unknown);
+  assert.deepEqual(await matched(other), ids(homes));
+});
+
+test("private pins stay out of answers, logs, alerts and queued messages", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(6).map((home, index) => ({ ...home, latitude: Number((9.1371823 + index * 0.0007).toFixed(7)), longitude: 7.4519237 })));
+  reply = (res, ask) => ask.index === 2 ? send(res, `failed for ${ask.homes[0]!.latitude}`, 500) : answer(res, ask);
+  let shown = (await refresh(person)).body;
+  await quiet();
+  shown += (await refresh(person)).body;
+  assert.ok((await matched(person.searchId)).length >= 5);
+  shown += printed + JSON.stringify(await db.query("SELECT canonical_payload_json, response_json FROM outbox_commands")) + JSON.stringify(await db.query("SELECT metadata_json FROM homes_connection_events"));
+  for (const secret of [...homes.map((home) => String(home.latitude)), "7.4519237", String(WORK.latitude), String(WORK.longitude)]) assert.equal(shown.includes(secret), false, "a private coordinate was shown");
+  for (const { url, homes: pins } of asked) {
+    assert.equal(url, `/routed-car/route/v1/driving/${WORK.longitude},${WORK.latitude};${pins[0]!.longitude},${pins[0]!.latitude}?overview=false&alternatives=false&steps=false`, "the service receives two points and nothing about the person or the home");
+  }
+});
+
+test("on a server of our own one request covers up to 100 homes, with the same evidence as one by one", { timeout: 60_000 }, async () => {
+  const oneByOne = await seeker();
+  const homes = await market(fitting(102));
+  await refresh(oneByOne);
+  await until(async () => (await matched(oneByOne.searchId)).length === homes.length, "all are matched one by one");
+  assert.equal(asked.length, 102);
+  ownServerTable(true); asked = [];
+  const together = await seeker();
+  const first = await refresh(together);
+  await until(async () => (await matched(together.searchId)).length === homes.length, first.message ?? "all are matched together");
+  assert.deepEqual(asked.map((request) => [request.table, request.homes.length]), [[true, 100], [true, 2]]);
+  assert.deepEqual(await evidence(together.searchId), await evidence(oneByOne.searchId));
+});
+
+test("a batch with missing, reordered, estimated or empty rows never gives a home another home's time", { timeout: 60_000 }, async () => {
+  type Table = ReturnType<typeof table>;
+  const cases: [string, (body: Table) => unknown, number[]][] = [
+    ["a row short", (body) => ({ ...body, durations: [body.durations[0]!.slice(1)] }), []],
+    ["fewer homes", (body) => ({ ...body, durations: [body.durations[0]!.slice(0, 3)], distances: [body.distances[0]!.slice(0, 3)], destinations: body.destinations.slice(0, 3) }), []],
+    ["reordered", (body) => ({ ...body, durations: [[...body.durations[0]!].reverse()], distances: [[...body.distances[0]!].reverse()], destinations: [...body.destinations].reverse() }), []],
+    ["estimated by the service", (body) => ({ ...body, fallback_speed_cells: [[0, 1]] }), []],
+    ["no destinations", (body) => ({ ...body, destinations: undefined }), []],
+    ["an error code", () => ({ code: "TooBig", message: "Too many table coordinates" }), []],
+    ["two homes without a road", (body) => { body.durations[0]![1] = null; body.distances[0]![4] = null; return body; }, [0, 2, 3, 5]],
+    ["one unreadable time", (body) => { body.durations[0]![2] = -1; return body; }, [0, 1, 3, 4, 5]],
+  ];
+  for (const [name, damage, known] of cases) {
+    ownServerTable(true); asked = [];
+    const person = await seeker();
+    // Far enough apart that every home has its own road point.
+    const homes = await market(fitting(6).map((home, index) => ({ ...home, latitude: WORK.latitude + 0.004 * (index + 1) })));
+    reply = (res, ask) => send(res, damage(table(ask.origin, ask.homes)));
+    const first = await refresh(person);
+    assert.match(first.message ?? "", MESSAGE.unknown, name);
+    assert.equal(asked.length, 1, name);
+    const expected = homes.filter((_, index) => known.includes(index));
+    assert.deepEqual(await matched(person.searchId), ids(expected), name);
+    assert.deepEqual(await evidence(person.searchId), expectedEvidence(expected), name);
+  }
+});

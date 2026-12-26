@@ -34,7 +34,7 @@ import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepN
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
 import { createHomesSearchAgentHandler } from "../homes/mobile-search-agent/index";
 import { homesMobileMapsDetailsHandler } from "../homes/mobile-maps-details/handler";
-import { homesRefreshSearchTravelEvidence } from "../homes/mobile-maps-details/distance";
+import { refreshHomesSearchMatches } from "../homes/homes-search-refresh";
 import { homesMapsProviders } from "../homes/mobile-maps-details/providers/instance";
 import { evaluateHomesSearchMatches, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications } from "../homes/homes-matching";
 import { RentalCostError } from "../homes/homes-rental-costs";
@@ -234,17 +234,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
   const homesSearchHandler = createHomesSearchAgentHandler({
-    refreshMatches: async ({ db: searchDb, session, search }) => {
+    refreshMatches: async ({ db: searchDb, session, search, answerBy }) => {
       const route = whatsappRoutesById.get(session.routeId);
       if (!env.HOMES_MATCHING_ENABLED || !route?.enabled || route.domain !== "homes" || route.tenantId !== session.tenantId || route.environment !== env.APP_ENV) {
         return { status: "unavailable", message: "Matching needs the configured Homes channel. Your search is saved." };
       }
-      const travel = await homesRefreshSearchTravelEvidence(searchDb, { tenantId: session.tenantId, participantId: session.participantId, subscriptionId: search.id }, homesMapsProviders());
-      if (travel.unavailable || travel.nextListingId) return { status: "unavailable", message: "Some travel estimates are unavailable. Your search is saved." };
-      const eventId = randomUUID();
-      await evaluateHomesSearchMatches(searchDb, { tenantId: session.tenantId, subscriptionId: search.id, routeId: route.routeId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
-        channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId: eventId, traceId: eventId });
-      return { status: "ready" };
+      return await refreshHomesSearchMatches({ db: searchDb, search, routing: homesMapsProviders().routing, answerBy, evaluate: async () => {
+        const eventId = randomUUID();
+        await evaluateHomesSearchMatches(searchDb, { tenantId: session.tenantId, subscriptionId: search.id, routeId: route.routeId, urgencyAccessEnabled: env.HOMES_URGENCY_ACCESS_ENABLED ?? false,
+          channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId }, sourceEventId: eventId, traceId: eventId });
+      } });
     },
   });
   const rawWhatsAppProvidersByRouteId = input.whatsappProvidersByRouteId
