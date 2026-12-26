@@ -97,6 +97,8 @@ async function waitFor(db: AppDatabase, sql: string, params: unknown[]) {
   for (let attempt = 0; attempt < 150; attempt++) {
     if (await db.queryOne(sql, params)) return true;
     await delay(10);
+    // Inside a transaction PostgreSQL keeps showing the activity it saw first.
+    await db.query("SELECT pg_stat_clear_snapshot()");
   }
   return false;
 }

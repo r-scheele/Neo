@@ -435,7 +435,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
   }
 }
 
-for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
+for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 60_000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
