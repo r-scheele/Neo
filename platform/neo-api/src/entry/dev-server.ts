@@ -388,6 +388,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
     commerceEnabled: env.COMMERCE_WHATSAPP_ENABLED ?? true,
     webLookupEnabled: env.WEB_LOOKUP_ENABLED ?? false,
+    // Staging first: production stays off with web lookup until #694 is signed off.
+    assistantToolsEnabled: Boolean(env.ASSISTANT_TOOLS_ENABLED) && !isProductionEnv(env),
     // Production stays off until the data-handling and cost sign-off in #694.
     webLookupProvider: !env.WEB_LOOKUP_ENABLED ? undefined : input.webLookupProvider
       ?? (env.FIRECRAWL_API_KEY && !isProductionEnv(env) ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY }) : undefined),

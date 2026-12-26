@@ -35,6 +35,7 @@ export type RuntimeEnv = {
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
   COMMERCE_WHATSAPP_ENABLED?: boolean;
   WEB_LOOKUP_ENABLED?: boolean;
+  ASSISTANT_TOOLS_ENABLED?: boolean;
   FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
@@ -319,6 +320,12 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "WEB_LOOKUP_ENABLED",
     issues,
   );
+  const assistantToolsEnabled = readBoolean(
+    source.ASSISTANT_TOOLS_ENABLED,
+    false,
+    "ASSISTANT_TOOLS_ENABLED",
+    issues,
+  );
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
@@ -405,6 +412,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
     WEB_LOOKUP_ENABLED: webLookupEnabled,
+    ASSISTANT_TOOLS_ENABLED: assistantToolsEnabled,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
