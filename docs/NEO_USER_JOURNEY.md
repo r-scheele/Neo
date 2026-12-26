@@ -346,6 +346,7 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 - **Recommended writing:** **Prompt:** “Your shop is currently {generated_name}. Send the new name. You can change it only once.” **Review:** “Change your shop name from {old} to {new}? You can do this only once.” **Done:** “Your shop is now {new}. This was your one allowed name change.”
 - **Primary action:** `Name shop` until used; then only the highest-priority incomplete setup action
 - **Private handoff rule:** A seller does not need a public physical shop. Before delivery can be quoted, they add a private home, workspace, warehouse, agreed rider pickup point, or drop-off point. This address is never shown to buyers and never replaces that same user's buyer delivery addresses.
+- **Order-bound handoff link:** When a paid order cannot be accepted because no handoff point is saved, `Add handoff point` opens a page bound to that order. The link lasts 30 minutes, saves once, and is replaced by a newer link for the same order. It still needs the signed-in shop owner, and the order is checked again when the page loads and when it saves. A link that is expired, used, replaced, altered, someone else's, or for a changed order saves nothing and says so. Saving the point never accepts the order.
 
 ## 3. Verify identity
 
