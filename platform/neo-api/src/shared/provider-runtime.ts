@@ -1,7 +1,8 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
-import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
+import { isNotificationTap, isStaffOwnedConversation, notificationTapHandlers, resolveNotificationTap } from "./notifications/taps";
+import { jobReportTapReply } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -761,6 +762,8 @@ export async function receivePayoutCallback(db: AppDatabase, input: { provider: 
 }
 
 export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: RuntimeWorkerDependencies) {
+  // Notification kinds with a reply of their own to a tapped button.
+  notificationTapHandlers.job_updates = jobReportTapReply;
   const commerceTurnModule = defineDomainModule<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>({
     schemaVersion: "neo-domain-module-registration-v1",
     domain: "commerce",

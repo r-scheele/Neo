@@ -33,6 +33,10 @@ export type NotificationTapResolution = { reply: string } & (
 
 export type NotificationTap = {
   participantId: string;
+  /** The tenant of the route the tap arrived on. */
+  tenantId: string;
+  /** The inbound event, for audit records. */
+  eventId: string;
   purpose: NotificationPurpose;
   choiceKey: string;
   /** The exact wire payload. */
@@ -42,12 +46,7 @@ export type NotificationTap = {
 /**
  * Plug-in point for a reply specific to one notification kind, keyed by purpose. It runs only for a
  * verified, unexpired, unsuperseded tap. Return undefined to keep the default task behaviour.
- * After PR #832 merges, attach the job report reply with:
- *
- *   notificationTapHandlers.job_updates = async (db, tap) => {
- *     const found = await findJobReportForChoice(db, tap.participantId, tap.payload);
- *     return found ? jobReportText(found.report) : undefined;
- *   };
+ * Handlers are registered where the runtime worker is composed.
  */
 export type NotificationTapHandler = (db: AppDatabase, tap: NotificationTap) => Promise<string | undefined>;
 export const notificationTapHandlers: Partial<Record<NotificationPurpose, NotificationTapHandler>> = {};
@@ -145,7 +144,9 @@ export async function resolveNotificationTap(
   if (!live.length) return recover("expired");
 
   const [{ purpose, taskId, aboutPause, publishedAt }] = live;
-  const custom = await notificationTapHandlers[purpose]?.(db, { participantId: delivery.participantId, purpose, choiceKey, payload });
+  const custom = await notificationTapHandlers[purpose]?.(db, {
+    participantId: delivery.participantId, tenantId: route.tenantId, eventId: event.eventId, purpose, choiceKey, payload,
+  });
   if (custom) return { status: "handled", reply: custom };
 
   // Digests are built per task, so one delivery never covers two. Anything this resolver does not own is decided in the app.
