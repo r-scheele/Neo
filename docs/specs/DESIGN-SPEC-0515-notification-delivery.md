@@ -64,6 +64,10 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   and job updates. Replies name what was turned off. HELP and ordinary inbound leave consent
   unchanged. Only an explicit new marketing grant from the customer clears a provider marketing
   opt-out recorded here. Meta may still refuse the message.
+- A whole-message "start notifications", "start alerts", "turn on notifications", "subscribe" or
+  "opt in" lifts a global STOP, but only if it is dated after that STOP. It restores no purpose grant,
+  so nothing is sent until the customer chooses updates again. STOP also withdraws legacy retention
+  alert consent. A bare "start" does not count. It leaves a provider marketing opt-out in place.
   Full Meta envelope batching and native button normalisation require the optional #624 parser.
   The settings command service returns reply text for presentation, including quiet-hours conflicts.
 - Content is checked twice by the outbound disclosure guard: typed values before the outbox command
