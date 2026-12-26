@@ -253,6 +253,8 @@ type CheckoutInput = {
   quantity?: number;
   paymentMethod: PaymentMethod;
   affiliateCode?: string;
+  /** Price of one item on the page the buyer sent. Only compared with the real price, never charged. */
+  shownPrice?: number;
 };
 
 type DisputeInput = {
@@ -704,14 +706,15 @@ export async function webResponseForRequest(
 
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
     // The form names the variant the buyer was shown. Sell that one or none, even if another is now the cheapest.
-    const shownVariantId = method === "GET" ? undefined : optionalText(new URLSearchParams(textBody).get("variantId") ?? undefined);
+    const form = method === "GET" ? undefined : new URLSearchParams(textBody);
+    const shownVariantId = optionalText(form?.get("variantId") ?? undefined);
     const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "", shownVariantId);
 
     if (!productPage) {
       const currentPage = shownVariantId ? await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "") : undefined;
       if (!currentPage) return notFoundResponse("We could not find that product for checkout.");
       const message = "The option you were ordering is no longer available. Check the option and price shown here before you order.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(currentPage, message, url.searchParams.get("ref") ?? undefined) };
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(currentPage, message, url.searchParams.get("ref") ?? undefined, form, "option") };
     }
 
     if (method === "GET") {
@@ -728,7 +731,12 @@ export async function webResponseForRequest(
       return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout, env.PUBLIC_WHATSAPP_PHONE_NUMBER) };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Checkout failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined) };
+      if (error instanceof CheckoutPriceRoseError) {
+        // The price may have changed after the page was read, so ask about the one the order would have used.
+        productPage.selected.variant.price = error.price;
+        return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined, form, "price") };
+      }
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined, form) };
     }
   }
 
@@ -1490,9 +1498,15 @@ export function renderSellerWaitlistPage(error?: string, notice?: string): strin
   );
 }
 
-export function renderCheckoutPage(page: PublicProductPage, error?: string, affiliateCode?: string): string {
+/** `form` is what the buyer sent, shown again. `asks` says what changed since, and the form then continues on what is shown now. */
+export function renderCheckoutPage(page: PublicProductPage, error?: string, affiliateCode?: string, form?: URLSearchParams, asks?: "price" | "option"): string {
   const product = page.selected.product;
   const variant = page.selected.variant;
+  const typed = (name: string) => form?.has(name) ? ` value="${escapeAttr(form.get(name) ?? "")}"` : "";
+  const sentPrice = shownPriceFrom(form);
+  // After another mistake the lowest price the buyer has seen stays in the form, so a rise is still asked about.
+  const shownPrice = asks ? variant.price : Math.min(sentPrice ?? variant.price, variant.price);
+  const priceEach = `${formatPrice(variant.price, product.currency)} each`;
   const hiddenAffiliateCode = affiliateCode ? `<input type="hidden" name="affiliateCode" value="${escapeAttr(affiliateCode)}">` : "";
 
   return pageShell(
@@ -1506,19 +1520,19 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
             <input type="hidden" name="variantId" value="${escapeAttr(variant.id)}">
             <p class="eyebrow">Checkout</p>
             <h1>${escapeHtml(product.title)}</h1>
-            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+            ${asks ? checkoutQuestion(page, error ?? "", Number(form?.get("quantity") ?? 1), sentPrice) : error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
             <fieldset>
               <legend>Quantity</legend>
-              <label>How many <input name="quantity" type="number" inputmode="numeric" min="1" max="${variant.availableForSale}" value="1" required></label>
+              <label>How many <input name="quantity" type="number" inputmode="numeric" min="1" max="${variant.availableForSale}"${typed("quantity") || ` value="1"`} required></label>
             </fieldset>
             <fieldset>
               <legend>Delivery address</legend>
-              <label>Full name <input name="buyerName" autocomplete="name" required></label>
-              <label>WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
-              <label>Street address <input name="line1" autocomplete="street-address" required></label>
+              <label>Full name <input name="buyerName" autocomplete="name"${typed("buyerName")} required></label>
+              <label>WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel"${typed("phoneNumber")} required></label>
+              <label>Street address <input name="line1" autocomplete="street-address"${typed("line1")} required></label>
               <div class="field-row">
-                <label>City <input name="city" autocomplete="address-level2" required></label>
-                <label>State <input name="state" autocomplete="address-level1" required></label>
+                <label>City <input name="city" autocomplete="address-level2"${typed("city")} required></label>
+                <label>State <input name="state" autocomplete="address-level1"${typed("state")} required></label>
               </div>
             </fieldset>
             <fieldset>
@@ -1529,20 +1543,40 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
                 </select>
               </label>
             </fieldset>
-            <button class="primary submit" type="submit">Create order</button>
+            <input type="hidden" name="shownPrice" value="${shownPrice}">
+            <button class="primary submit" type="submit">${asks ? `Order at ${escapeHtml(priceEach)}` : "Create order"}</button>
           </form>
           <aside class="summary">
             <h2>Order summary</h2>
             <p>${escapeHtml(product.title)}</p>
             ${variantOption(variant)}
             <p>${variant.availableForSale} available</p>
-            <p class="price">${formatPrice(variant.price, product.currency)} each</p>
+            <p class="price">${priceEach}</p>
             <p class="muted">Payment is confirmed before dispatch. Delivery timing is confirmed in WhatsApp.</p>
           </aside>
         </section>
       </main>
     `,
   );
+}
+
+/** Tells the buyer what changed since the page they sent, with the old and the new amounts. */
+function checkoutQuestion(page: PublicProductPage, message: string, quantity: number, sentPrice: number | undefined): string {
+  const { product, variant, availableForSale } = page.selected;
+  const amount = (label: string, count: number) => {
+    const now = formatPrice(variant.price * count, product.currency);
+    const line = sentPrice === undefined ? now
+      : sentPrice === variant.price ? `${now}, the same as before`
+      : `was ${formatPrice(sentPrice * count, product.currency)}, now ${now}`;
+    return `<p>${label}: ${escapeHtml(line)}</p>`;
+  };
+  return `<div class="error" role="alert">
+              <p>${escapeHtml(message)}</p>
+              ${variantOption(variant)}
+              ${amount("Price for one", 1)}
+              ${Number.isInteger(quantity) && quantity > 1 && quantity <= availableForSale ? amount(`Total for ${quantity}`, quantity) : ""}
+              <p>Nothing has been ordered or paid. To go on, press the button at the end of this form.</p>
+            </div>`;
 }
 
 export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout: CheckoutResult, neoWhatsAppPhoneNumber?: string): string {
@@ -4043,6 +4077,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
       deliveryAddressId: address.id,
       actor: { actorType: "user", actorId: buyer.id },
     });
+    assertPriceNotAbove(order, input.shownPrice);
     await attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
     const payment = await initiatePayment(db, {
       orderId: order.id,
@@ -4108,6 +4143,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
       deliveryAddressId: address.id,
       actor: { actorType: "user", actorId: buyer.id },
     });
+    assertPriceNotAbove(order, input.shownPrice);
     await attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
 
     return { buyer, deliveryAddressId: address.id, order };
@@ -4140,6 +4176,18 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
     await cancelCheckoutOrder(db, created.order.id, created.buyer.id);
     throw error;
   }
+}
+
+class CheckoutPriceRoseError extends Error {
+  constructor(readonly price: number) {
+    super("The price went up while you were filling in this form.");
+  }
+}
+
+/** Run inside the order's transaction: throwing undoes the order and its stock before any payment starts. A lower price needs no question. */
+function assertPriceNotAbove(order: OrderRecord, shownPrice: number | undefined): void {
+  const price = order.items[0]!.priceSnapshot;
+  if (shownPrice !== undefined && price > shownPrice) throw new CheckoutPriceRoseError(price);
 }
 
 async function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | undefined, orderId: string, buyerId: string): Promise<void> {
@@ -6397,7 +6445,14 @@ function parseCheckoutForm(rawBody: string): CheckoutInput {
     quantity: checkoutQuantity(Number(form.get("quantity") ?? "1")),
     paymentMethod,
     affiliateCode: optionalText(form.get("affiliateCode") ?? undefined),
+    shownPrice: shownPriceFrom(form),
   };
+}
+
+/** Undefined on a page opened before this field existed, or when the value is not a price: nothing is compared then. */
+function shownPriceFrom(form: URLSearchParams | undefined): number | undefined {
+  const value = form?.get("shownPrice") ?? "";
+  return /^\d{1,15}$/.test(value) ? Number(value) : undefined;
 }
 
 function checkoutQuantity(value: number | undefined, availableForSale?: number): number {
