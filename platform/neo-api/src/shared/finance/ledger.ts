@@ -353,8 +353,9 @@ async function releaseWhatIsLeft(
 
 /**
  * What lost chargebacks took from each owner of a payment that may still pay out, or nothing when it may not. A payment that
- * partly went back pays out the rest only when lost chargebacks are the whole reason. A refund keeps all of it on hold, and so
- * does an amount that Neo could not count or a balance below zero, because then it is not sure what is left.
+ * partly went back pays out the rest only when lost chargebacks are the whole reason and all of them ended. A refund keeps all
+ * of it on hold, and so does an amount that Neo could not count, a question to staff or a balance below zero, because then it
+ * is not sure what is left.
  */
 export async function chargebackLosses(db: AppDatabase, payment: Pick<PaymentRecord, "id" | "status">): Promise<SettlementAdjustmentOwners | undefined> {
   const losses: SettlementAdjustmentOwners = { merchant: 0, creator: 0, courier: 0, neo: 0 };
@@ -364,7 +365,9 @@ export async function chargebackLosses(db: AppDatabase, payment: Pick<PaymentRec
     "SELECT provider_status, owner_allocation_json FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('succeeded', 'lost')", [payment.id]);
   if (!counted.length || counted.some((row) => row.provider_status !== "lost")) return undefined;
   if (await db.queryOne(
-    `SELECT 1 AS unsure WHERE EXISTS (SELECT 1 FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND entity_type = 'payment' AND entity_id = $1 AND status = 'open')
+    `SELECT 1 AS unsure WHERE EXISTS (SELECT 1 FROM financial_operations_alerts WHERE entity_type = 'payment' AND status = 'open'
+         AND ((alert_type = 'payment_adjustment_conflict' AND entity_id = $1) OR (alert_type = 'payment_adjustment_held' AND entity_id LIKE $1 || ':%')))
+       OR EXISTS (SELECT 1 FROM settlement_reserve_lots WHERE payment_id = $1 AND status = 'active')
        OR EXISTS (SELECT 1 FROM financial_journal_entries e JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id JOIN financial_accounts a ON a.id = e.account_id
          WHERE t.source_type = 'payment' AND t.source_id = $1 AND a.account_code IN ('merchant_payable_held', 'creator_payable_held')
          GROUP BY a.id HAVING SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) < 0)`, [payment.id])) return undefined;
@@ -455,6 +458,40 @@ export async function platformClearingBalance(db: AppDatabase, currency: Currenc
   return row?.balance ?? 0;
 }
 
+type ReserveLot = { id: string; payment_id: string; provider_case_reference: string; owner_type: PayoutRecipientType; owner_id: string; currency: Currency; reserved_from_available: number; status: string };
+/** Every lot of the case in $1. A case that opened again has one more lot each time. */
+const LOTS_OF_CASE_SQL = "(provider_case_reference = $1 OR starts_with(provider_case_reference, $1 || ':reopened:'))";
+
+/** A chargeback has an active reserve exactly while it is open. */
+export async function isCaseReserved(db: AppDatabase, providerCaseReference: string): Promise<boolean> {
+  return Boolean(await db.queryOne(`SELECT id FROM settlement_reserve_lots WHERE ${LOTS_OF_CASE_SQL} AND status = 'active' LIMIT 1`, [providerCaseReference]));
+}
+
+async function activeReserveLots(db: AppDatabase, providerCaseReference: string): Promise<ReserveLot[]> {
+  return await db.query<ReserveLot>(`SELECT * FROM settlement_reserve_lots WHERE ${LOTS_OF_CASE_SQL} AND status = 'active' ORDER BY created_at, id`, [providerCaseReference]);
+}
+
+async function postReserveRelease(db: AppDatabase, lot: ReserveLot, unused: number, occurredAt: string): Promise<void> {
+  // Reserved money can repay a debt of its owner or cover a loss in another case meanwhile, so only what is still held goes back.
+  const { held } = await recipientSettlementBalance(db, { paymentId: lot.payment_id, recipientType: lot.owner_type, recipientId: lot.owner_id, currency: lot.currency });
+  const amount = Math.min(unused, held);
+  await postJournalTransaction(db, {
+    transactionType: "settlement_reserve_release",
+    sourceType: "payment",
+    sourceId: lot.payment_id,
+    sourceEventId: `${lot.provider_case_reference}:${lot.owner_type}:release`,
+    idempotencyKey: `reserve:${lot.provider_case_reference}:${lot.owner_type}:${lot.owner_id}:release`,
+    policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+    currency: lot.currency,
+    description: `Release settlement reserve ${lot.provider_case_reference}.`,
+    occurredAt,
+    entries: amount === 0 ? [] : [
+      entry(recipientAccount(lot.owner_type, lot.owner_id, "held", lot.currency), "debit", amount, "Release held adjustment reserve."),
+      entry(recipientAccount(lot.owner_type, lot.owner_id, "available", lot.currency), "credit", amount, "Restore eligible settlement after case resolution."),
+    ],
+  });
+}
+
 export async function postSettlementReserve(
   db: AppDatabase,
   input: {
@@ -474,22 +511,20 @@ export async function postSettlementReserve(
     const ownerId = owner === "merchant" ? input.merchantId : input.creatorId;
     if (amount === 0) continue;
     if (!ownerId) throw new Error("Creator reserve requires the original creator owner.");
-    const existing = await db.queryOne<{ status: string }>(
-      "SELECT status FROM settlement_reserve_lots WHERE provider_case_reference = $1 AND owner_type = $2 AND owner_id = $3",
+    const existing = await db.query<{ status: string }>(
+      `SELECT status FROM settlement_reserve_lots WHERE ${LOTS_OF_CASE_SQL} AND owner_type = $2 AND owner_id = $3`,
       [input.providerCaseReference, owner, ownerId],
     );
-    if (existing) {
-      if (existing.status !== "active") throw new Error("A terminal reserve lot cannot be reopened.");
-      continue;
-    }
+    if (existing.some((lot) => lot.status === "active")) continue;
+    const caseReference = existing.length ? `${input.providerCaseReference}:reopened:${existing.length}` : input.providerCaseReference;
     const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: owner, recipientId: ownerId, currency: input.currency });
     const reservedFromAvailable = Math.min(amount, balance.available);
     const journal = await postJournalTransaction(db, {
       transactionType: "settlement_reserve",
       sourceType: "payment",
       sourceId: input.paymentId,
-      sourceEventId: `${input.providerCaseReference}:${owner}:reserve`,
-      idempotencyKey: `reserve:${input.providerCaseReference}:${owner}:${ownerId}`,
+      sourceEventId: `${caseReference}:${owner}:reserve`,
+      idempotencyKey: `reserve:${caseReference}:${owner}:${ownerId}`,
       policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
       currency: input.currency,
       description: `Reserve ${owner} settlement for ${input.providerCaseReference}.`,
@@ -505,39 +540,52 @@ export async function postSettlementReserve(
         currency, status, reason, created_at, released_at, consumed_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11, NULL, NULL, $12)
        ON CONFLICT DO NOTHING`,
-      [randomUUID(), input.paymentId, input.orderId, input.providerCaseReference, owner, ownerId, amount,
+      [randomUUID(), input.paymentId, input.orderId, caseReference, owner, ownerId, amount,
         reservedFromAvailable, input.currency, input.reason, input.occurredAt, input.occurredAt],
     );
     void journal;
   }
 }
 
+/** Gives back what the case still reserves. A reserve that a loss used up stays used. */
 export async function releaseSettlementReserve(
   db: AppDatabase,
   input: { providerCaseReference: string; occurredAt: string },
 ): Promise<void> {
-  const lots = await db.query<{
-    id: string; payment_id: string; owner_type: PayoutRecipientType; owner_id: string; currency: Currency; reserved_from_available: number; status: string;
-  }>("SELECT * FROM settlement_reserve_lots WHERE provider_case_reference = $1 ORDER BY created_at, id", [input.providerCaseReference]);
-  for (const lot of lots) {
-    if (lot.status === "released") continue;
-    if (lot.status !== "active") throw new Error("Consumed reserve lots cannot be released.");
+  for (const lot of await activeReserveLots(db, input.providerCaseReference)) {
+    await postReserveRelease(db, lot, lot.reserved_from_available, input.occurredAt);
+    await db.execute("UPDATE settlement_reserve_lots SET status = 'released', released_at = $1, updated_at = $2 WHERE id = $3 AND status = 'active'", [input.occurredAt, input.occurredAt, lot.id]);
+  }
+}
+
+/**
+ * An earlier version kept the unlost part of a reserve on hold for good. When every case of a payment has ended and its money was
+ * released before, nothing may stay held, so this moves the rest back. It runs once for each owner.
+ */
+export async function returnUnusedReserves(db: AppDatabase, paymentId: string, occurredAt: string): Promise<void> {
+  const unused = await db.query<{ owner_type: PayoutRecipientType; owner_id: string; currency: Currency; amount: number }>(
+    `SELECT a.owner_type, a.owner_id, t.currency, SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END)::int AS amount
+     FROM financial_journal_entries e JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id JOIN financial_accounts a ON a.id = e.account_id
+     WHERE t.source_type = 'payment' AND t.source_id = $1 AND a.account_code IN ('merchant_payable_held', 'creator_payable_held')
+       AND EXISTS (SELECT 1 FROM financial_journal_transactions WHERE idempotency_key = $2)
+     GROUP BY a.owner_type, a.owner_id, t.currency HAVING SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) > 0`,
+    [paymentId, `payment:${paymentId}:payable-release`]);
+  for (const { owner_type: owner, owner_id: ownerId, currency, amount } of unused) {
     await postJournalTransaction(db, {
       transactionType: "settlement_reserve_release",
       sourceType: "payment",
-      sourceId: lot.payment_id,
-      sourceEventId: `${input.providerCaseReference}:${lot.owner_type}:release`,
-      idempotencyKey: `reserve:${input.providerCaseReference}:${lot.owner_type}:${lot.owner_id}:release`,
+      sourceId: paymentId,
+      sourceEventId: `unused:${paymentId}:${owner}:release`,
+      idempotencyKey: `reserve:unused:${paymentId}:${owner}:${ownerId}:release`,
       policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
-      currency: lot.currency,
-      description: `Release settlement reserve ${input.providerCaseReference}.`,
-      occurredAt: input.occurredAt,
-      entries: lot.reserved_from_available === 0 ? [] : [
-        entry(recipientAccount(lot.owner_type, lot.owner_id, "held", lot.currency), "debit", lot.reserved_from_available, "Release held adjustment reserve."),
-        entry(recipientAccount(lot.owner_type, lot.owner_id, "available", lot.currency), "credit", lot.reserved_from_available, "Restore eligible settlement after case resolution."),
+      currency,
+      description: `Return the unused chargeback reserve of ${paymentId}.`,
+      occurredAt,
+      entries: [
+        entry(recipientAccount(owner, ownerId, "held", currency), "debit", amount, "Release held adjustment reserve."),
+        entry(recipientAccount(owner, ownerId, "available", currency), "credit", amount, "Restore eligible settlement after case resolution."),
       ],
     });
-    await db.execute("UPDATE settlement_reserve_lots SET status = 'released', released_at = $1, updated_at = $2 WHERE id = $3 AND status = 'active'", [input.occurredAt, input.occurredAt, lot.id]);
   }
 }
 
@@ -557,6 +605,10 @@ export async function postPaymentAdjustmentLedger(
 ): Promise<{ transaction: FinancialJournalTransaction; negativeBalances: SettlementNegativeBalance[] }> {
   const amount = Object.values(input.owners).reduce((sum, value) => sum + value, 0);
   assertPositiveMinorUnits(amount, "Payment adjustment amount");
+  // The part of the case's reserve that was not lost goes back to the available money it came from.
+  for (const lot of await activeReserveLots(db, input.providerCaseReference)) {
+    await postReserveRelease(db, lot, Math.max(0, lot.reserved_from_available - input.owners[lot.owner_type]), input.occurredAt);
+  }
   const entries: EntryInput[] = [];
   const shortages: OwnerShortage[] = [];
   for (const ownerType of (["merchant", "creator"] as const)) {
@@ -585,7 +637,7 @@ export async function postPaymentAdjustmentLedger(
   });
   const now = new Date().toISOString();
   for (const shortage of shortages) await recordOwnerShortage(db, shortage, input.currency, now);
-  await db.execute("UPDATE settlement_reserve_lots SET status = 'consumed', consumed_at = $1, updated_at = $2 WHERE provider_case_reference = $3 AND status = 'active'", [input.occurredAt, now, input.providerCaseReference]);
+  await db.execute(`UPDATE settlement_reserve_lots SET status = 'consumed', consumed_at = $2, updated_at = $3 WHERE ${LOTS_OF_CASE_SQL} AND status = 'active'`, [input.providerCaseReference, input.occurredAt, now]);
   return {
     transaction,
     negativeBalances: await Promise.all(shortages.map(async (shortage) => await settlementNegativeBalance(db, { ownerType: shortage.ownerType, ownerId: shortage.ownerId, currency: input.currency }))),

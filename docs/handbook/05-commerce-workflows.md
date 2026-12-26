@@ -205,7 +205,9 @@ A chargeback that is lost for a part of the amount takes only that part. When no
 
 If an order stayed disputed after such a loss, operations can release its payout under Payout execution, Stopped payouts, with a note.
 
-An "opened" event that arrives after the result of its chargeback is only recorded.
+When the first "opened" event of a chargeback arrives after its result, Neo records it, tells operations and holds nothing. When a chargeback that opened and ended opens again, Neo holds the seller's payout until the provider reports the new result, and tells operations. A loss after that counts as a second loss. The same loss reported again without a new opening counts once, and operations are told.
+
+A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`. If a part of the payment was already lost, the payout stays held while that alert is open. Operations have no button to close it.
 
 The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
 

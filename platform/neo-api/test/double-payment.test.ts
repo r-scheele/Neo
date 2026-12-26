@@ -761,6 +761,31 @@ test("a partial loss on a link charged twice returns the order only when staff h
   assert.deepEqual((await stateOf(order.id, payment.id)).slice(0, 1), ["disputed"]);
   await decide(payment.id, "leave");
   assert.deepEqual(await stateOf(order.id, payment.id), ["completed", LEFT, LEFT]);
+  // A new question comes when the order is already back. The payout waits for the answer.
+  assert.equal((await adjust(payment, "opened", { ref: randomUUID(), type: "chargeback", amount: 1_000_00 })).outcome, "conflict");
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", 0, LEFT]);
+  assert.deepEqual(await db.query("SELECT status, amount FROM payouts WHERE order_id = $1", [order.id]), [{ status: "held", amount: 0 }]);
+  await decide(payment.id, "leave");
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", LEFT, LEFT]);
+});
+
+test("staff are asked about a chargeback that opened again before the second charge, and a win still ends it", async () => {
+  const amount = 5_000_00;
+  for (const isAnswered of [true, false]) {
+    const { order, payment } = await chargedTwice(false);
+    const ref = randomUUID();
+    for (const status of ["opened", "lost", "opened"] as const) await adjust(payment, status, { ref, type: "chargeback", amount });
+    await send(db, payment, "confirmed", randomUUID(), "tx-2");
+    assert.equal((await heldFor(payment.id)).length, 1);
+    assert.deepEqual(await stateOf(order.id, payment.id), ["disputed", 0, 5_652_17]);
+    if (isAnswered) await decide(payment.id, "leave");
+    else {
+      assert.equal((await adjust(payment, "won", { ref, type: "chargeback", amount })).outcome, "applied");
+      assert.deepEqual(await heldFor(payment.id), []);
+    }
+    assert.deepEqual(await stateOf(order.id, payment.id), ["completed", 5_652_17, 5_652_17]);
+    assert.equal(await reserved(payment.id), 0);
+  }
 });
 
 test("staff and the provider count the same partial loss at the same moment only once", async () => {
@@ -1239,12 +1264,14 @@ test("a chargeback whose events arrive in the wrong order leaves no order stuck"
     assert.deepEqual(await stateOf(order.id, payment.id), expected, events.join());
     assert.equal(await reserved(payment.id), 0);
   }
-  // A case that opens again after its result is not taken for a late event. It still fails, so that somebody looks at it.
-  const { payment } = await chargedTwice(false);
+  // A case that opens again after its result is not taken for a late event. It holds the order until it ends again.
+  const { order, payment } = await chargedTwice(false);
   const again = { ref: randomUUID(), type: "chargeback" as const };
   await adjust(payment, "opened", again);
   await adjust(payment, "won", again);
-  await assert.rejects(adjust(payment, "opened", again), /cannot be reopened/);
+  assert.equal((await adjust(payment, "opened", again)).outcome, "observed");
+  assert.deepEqual((await stateOf(order.id, payment.id))[0], "disputed");
+  assert.equal((await alertsFor(payment.id)).filter((alert) => alert.alert_type === "provider_chargeback_reopened").length, 1);
 });
 
 test("one chargeback has one question, and a third charge does not ask again", async () => {

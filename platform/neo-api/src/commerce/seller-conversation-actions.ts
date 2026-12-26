@@ -21,6 +21,7 @@ import type { AppDatabase } from "../shared/db";
 import { enqueueOutboxCommand, getOutboxCommand, type DeliveryMode } from "../shared/durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "../shared/domain";
 import { getOrder, type OrderRecord } from "./orders";
+import { chargebackLosses } from "../shared/finance/ledger";
 import { paymentForOrder } from "../shared/payments";
 import { activePayoutAccountForMerchant } from "../shared/identity";
 import { payoutTransferAttemptsForOwner } from "../shared/payout-execution";
@@ -545,7 +546,8 @@ export async function executeSellerOrderFulfilmentAction(
     if (before.merchantId !== merchantId) throw new Error("Order is not linked to this seller.");
     if (before.status !== input.expectedOrderStatus) throw new Error("Seller order state is stale; refresh before acting.");
     const payment = await paymentForOrder(db, orderId);
-    if (payment?.status !== "confirmed" || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
+    // An order that came back after a chargeback was lost for a part goes on like any other paid order.
+    if (!payment || !await chargebackLosses(db, payment) || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
       throw new Error("Seller fulfilment requires a confirmed buyer payment and current paid order state.");
     }
     const shipmentBefore = await shipmentForOrder(db, orderId);

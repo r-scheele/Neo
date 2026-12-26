@@ -194,10 +194,12 @@ async function stoppedPayouts(db: AppDatabase): Promise<StoppedPayout[]> {
               WHERE attempt.payout_id = payout.id AND attempt.status IN ('queued', 'processing', 'reconciling')))
         OR (payout.status IN ('held', 'dispute_held') AND order_record.status = 'disputed' AND EXISTS (SELECT 1 FROM payment_adjustment_evidence evidence
               WHERE evidence.payment_id = payout.payment_id AND evidence.provider_status IN ('won', 'lost') AND evidence.outcome = 'applied'))
-     ORDER BY payout.updated_at, payout.id LIMIT 200`,
+     ORDER BY payout.updated_at, payout.id`,
   );
   const stopped: StoppedPayout[] = [];
   for (const { id, lost_payment_id: lostPaymentId } of rows) {
+    // Counted after the check below, so orders that something else still holds cannot hide one that staff can release.
+    if (stopped.length === 200) break;
     if (lostPaymentId && !await orderStatusBeforeChargeback(db, lostPaymentId)) continue;
     const payout = await getPayout(db, id);
     const attempts = await payoutTransferAttemptsForPayout(db, id);
