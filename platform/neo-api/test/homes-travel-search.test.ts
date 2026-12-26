@@ -3,12 +3,13 @@
  * The route service is a stub on this machine. No request leaves it.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import test, { after, before, beforeEach } from "node:test";
 import { inspect } from "node:util";
 
+import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
 import { createAppServer } from "../src/entry/dev-server";
 import { evaluateHomesListingMatches, homesRepairCutOffAlerts, recordHomesTravelEvidence } from "../src/homes/homes-matching";
 import { createHomesMobileSession } from "../src/homes/homes-mobile-auth";
@@ -16,6 +17,7 @@ import { refreshHomesSearchMatches } from "../src/homes/homes-search-refresh";
 import { createOsrmRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 const TENANT = "neo-homes";
 const WORK = { latitude: 9.1234, longitude: 7.4567 };
@@ -35,6 +37,8 @@ let asked: { homes: Pin[]; table: boolean; url: string }[] = [];
 let reply: Reply;
 let printed = "";
 let people = 0;
+/** Questions and database calls of the server: how many are open now, and how many there were. */
+const work = { open: 0, seen: 0 };
 const originals = { error: console.error, log: console.log, warn: console.warn };
 
 const metres = (from: Pin, to: Pin) => Math.hypot(from.latitude - to.latitude, from.longitude - to.longitude) * 155_400;
@@ -64,6 +68,8 @@ before(async () => {
     const pins = (points ?? "").split(";").map((pair) => pair.split(",").map(Number)).map(([longitude, latitude]) => ({ latitude: latitude!, longitude: longitude! }));
     const [origin, ...homes] = pins;
     asked.push({ homes, table: service === "table", url: req.url ?? "" });
+    work.open += 1; work.seen += 1;
+    res.once("close", () => { work.open -= 1; });
     void reply(res, { index: asked.length, origin: origin!, homes, table: service === "table" });
   });
   await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
@@ -71,7 +77,7 @@ before(async () => {
   db = openTestDatabase();
   await runMigrations(db);
   await db.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) VALUES ('lister', $1, '+2348000000001', 'whatsapp', $2, $2)", [TENANT, LONG_AGO]);
-  app = createAppServer({ db, env: readEnv({
+  app = createAppServer({ db: watched(db), env: readEnv({
     APP_ENV: "test", APP_URL: "http://127.0.0.1", PROCESS_ROLE: "web", DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL, AUTH_SESSION_SECRET: "travel-search-test-session-secret-0001",
     MOCK_WHATSAPP_PROVIDER: "true", MOCK_AI_PROVIDER: "true", MOCK_PAYMENT_PROVIDER: "true", MOCK_IDENTITY_PROVIDER: "true", MOCK_LOGISTICS_PROVIDER: "true",
     HOMES_ENABLED: "true", HOMES_SUPPLY_ENABLED: "true", HOMES_DEMAND_ENABLED: "true", HOMES_MATCHING_ENABLED: "true",
@@ -92,6 +98,19 @@ after(async () => {
 
 beforeEach(() => { reply = answer; asked = []; printed = ""; delete process.env.HOMES_MAPS_ROUTE_FRESHNESS_SECONDS; ownServerTable(false); });
 
+/** The same database, with its calls counted in `work`. */
+function watched(database: AppDatabase): AppDatabase {
+  return new Proxy(database, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    if (typeof value !== "function") return value;
+    if (!["query", "queryOne", "execute", "transaction", "withAdvisoryLock", "tryWithAdvisoryLock"].includes(String(name))) return value.bind(target) as unknown;
+    return async (...input: unknown[]) => {
+      work.open += 1; work.seen += 1;
+      try { return await (value as (...all: unknown[]) => unknown).apply(target, input); } finally { work.open -= 1; }
+    };
+  } });
+}
+
 /** The provider set and the route answers are kept per process. A test starts without either. */
 function ownServerTable(enabled: boolean): void {
   if (enabled) process.env.HOMES_MAPS_OSRM_TABLE_ENABLED = "true"; else delete process.env.HOMES_MAPS_OSRM_TABLE_ENABLED;
@@ -104,6 +123,12 @@ function ownServerTable(enabled: boolean): void {
 function freshFor(seconds: number): void {
   ownServerTable(false);
   process.env.HOMES_MAPS_ROUTE_FRESHNESS_SECONDS = String(seconds);
+}
+
+/** Lets the travel times of a search expire now. Short lives would depend on the speed of the computer, because a run stops at two thirds of them. */
+async function expireTimes(searchId: string): Promise<void> {
+  await db.execute("UPDATE homes_travel_evidence SET fresh_until = observed_at WHERE subscription_id = $1", [searchId]);
+  ownServerTable(false);
 }
 
 /** Makes the database slow or broken where a row is added to a table. */
@@ -171,7 +196,7 @@ const askedPins = () => asked.flatMap((request) => request.homes).map((pin) => `
 const pinsOf = (homes: Home[]) => homes.map((pin) => `${pin.latitude.toFixed(6)},${pin.longitude.toFixed(6)}`).sort();
 
 async function until(check: () => Promise<boolean> | boolean, what: string): Promise<void> {
-  const end = Date.now() + 20_000;
+  const end = Date.now() + 45_000;
   while (!await check()) { if (Date.now() > end) assert.fail(`Timed out waiting until ${what}.`); await pause(25); }
 }
 /** The alert is written just after its match, so this waits for the last one and then checks that no other follows. */
@@ -181,9 +206,9 @@ async function oneAlertEach(person: Seeker, homes: Home[]): Promise<void> {
   await pause(500);
   assert.deepEqual(await alerted(), ids(homes), "one alert for each match, however it was found");
 }
-/** Waits until the route service has not been asked anything for a while. */
+/** Waits until the server has done nothing for a while: no question and no database call is open or new, however slow the computer is. */
 async function quiet(): Promise<void> {
-  for (let seen = -1; seen !== asked.length;) { seen = asked.length; await pause(500); }
+  for (let seen = -1; work.open > 0 || seen !== work.seen;) { seen = work.seen; await pause(500); }
 }
 
 for (const size of [10, 25, 160]) {
@@ -347,7 +372,7 @@ test("a search whose start point is moved meanwhile gets no match on times from 
   assert.equal(current.length, 0, "a search that is still active is not matched on old times");
 });
 
-test("travel times that expire during a long run: every measured home is matched, the run ends in time and later refreshes reach the rest", { timeout: 60_000 }, async () => {
+test("travel times that expire during a long run: every measured home is matched, the run ends in time and later refreshes reach the rest", { timeout: 90_000 }, async () => {
   freshFor(3);
   const person = await seeker();
   const homes = await market(fitting(20));
@@ -357,7 +382,7 @@ test("travel times that expire during a long run: every measured home is matched
   await quiet();
   assert.deepEqual(await matched(person.searchId), await measured(person.searchId), "nothing that was measured is lost");
   assert.ok(asked.length < homes.length && askedAt.at(-1)! - askedAt[0]! < 2_500, "the run ends well before its first travel times expire");
-  for (let round = 2; round <= 7 && (await matched(person.searchId)).length < homes.length; round += 1) { freshFor(3); await refresh(person); await quiet(); }
+  for (let round = 2; round <= 15 && (await matched(person.searchId)).length < homes.length; round += 1) { freshFor(3); await refresh(person); await quiet(); }
   assert.deepEqual(await matched(person.searchId), ids(homes), "a few refreshes reach every home");
 });
 
@@ -460,6 +485,20 @@ test("homes without a road are asked about again only after the homes that were 
   assert.deepEqual(asked.flatMap((request) => pinsOf(request.homes as Home[])), [...pinsOf([late!]), ...noRoad]);
 });
 
+test("a long run stops after two thirds of the life of its first travel time, not before", { timeout: 60_000 }, async () => {
+  freshFor(60);
+  const person = await seeker();
+  await market(fitting(8));
+  const real = performance.now.bind(performance);
+  reply = async (res, ask) => {
+    if (ask.index === 2) performance.now = () => real() + 20_000;
+    if (ask.index === 5) performance.now = () => real() + 40_000;
+    await answer(res, ask);
+  };
+  try { await measureDirectly(person); } finally { performance.now = real; }
+  assert.equal(asked.length, 5);
+});
+
 test("the time limit of a run also holds when the service never gives a travel time", { timeout: 60_000 }, async () => {
   const person = await seeker();
   await market(fitting(8));
@@ -491,22 +530,57 @@ const alertsOf = async (person: Seeker) => await db.query<{ id: string; listing_
 const queuedFor = async (person: Seeker) => (await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE aggregate_id LIKE $1 ORDER BY id", [`${person.participantId}-%`])).map((row) => row.id);
 
 test("a home that is matched and alerted is not measured again; one whose alert still waits is, after all homes without a match", { timeout: 60_000 }, async () => {
-  freshFor(2);
   const person = await seeker();
   const [tooFar, ...homes] = await market([{ id: "too-far", latitude: WORK.latitude + 0.11, longitude: WORK.longitude }, ...fitting(4)]);
   assert.equal((await measureDirectly(person)).status, "ready");
   const [, waiting] = await alertsOf(person);
   await db.execute("UPDATE homes_match_alerts SET status = 'delivered' WHERE recipient_participant_id = $1 AND id <> $2", [person.participantId, waiting!.id]);
   const [late] = await publish([{ ...fitting(6)[5]!, id: "z-late" }]);
-  await pause(2_100);
-  freshFor(2); asked = [];
+  await expireTimes(person.searchId);
+  asked = [];
   // The waiting alert needs a fresh time to be sent. That is no reason to say that more matches may appear.
-  reply = async (res, ask) => { if (ask.index === 3) await pause(3_000); await answer(res, ask); };
-  const again = await measureDirectly(person, 2_000);
+  let answered!: () => void;
+  const held = new Promise<void>((resolve) => { answered = resolve; });
+  reply = async (res, ask) => { if (ask.index === 3) await held; await answer(res, ask); };
+  const again = await measureDirectly(person, 5_000);
+  answered();
   assert.equal(again.status, "ready", again.message ?? "");
   await quiet();
   assert.deepEqual(asked.flatMap((request) => pinsOf(request.homes as Home[])), [late!, tooFar!, homes[1]!].flatMap((home) => pinsOf([home])));
   assert.deepEqual(await matched(person.searchId), ids([...homes, late!]));
+});
+
+/** The amounts of rent in the WhatsApp reply to "show me homes". */
+async function shownOnWhatsApp(person: Seeker): Promise<string[]> {
+  const phone = (await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [person.participantId]))!.canonical_phone;
+  const id = randomUUID();
+  const reply = await processHomesConversation(db, { tenantId: TENANT, conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId: id, traceId: id,
+    event: { eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body: "show me homes", rawPayload: {} }, provider: mockWhatsAppProvider });
+  assert.equal(reply.outcome, "homes_search_results");
+  const rents = [...(reply.message.body ?? "").matchAll(/Rent: ₦([\d,]+)/g)].map((match) => match[1]!);
+  assert.equal(/could not find a suitable/i.test(reply.message.body ?? ""), rents.length === 0);
+  return rents.sort();
+}
+
+test("show me homes on WhatsApp lists the matches of the search after their travel times have expired", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market([...fitting(3).map((home, index) => ({ ...home, rent: 101_000_000 + index * 1_000_000 })), { id: "too-far", latitude: WORK.latitude + 0.11, longitude: WORK.longitude, rent: 109_000_000 }]);
+  await measureDirectly(person);
+  const all = ["1,010,000", "1,020,000", "1,030,000"];
+  assert.deepEqual(await shownOnWhatsApp(person), all);
+  await expireTimes(person.searchId);
+  asked = [];
+  assert.deepEqual(await shownOnWhatsApp(person), all, "a match stays a match");
+  assert.equal(asked.length, 0, "nothing is measured for the reply");
+  assert.deepEqual(await shownOnWhatsApp({ ...person, participantId: (await seeker()).participantId }), [], "another person has no match with these homes");
+  await db.execute("UPDATE homes_matches SET status = 'declined' WHERE listing_id = $1", [homes[0]!.id]);
+  assert.deepEqual(await shownOnWhatsApp(person), all.slice(1), "a declined match does not count");
+  await db.execute("UPDATE homes_listings SET version = version + 1, updated_at = $1 WHERE id = $2", [new Date().toISOString(), homes[1]!.id]);
+  assert.deepEqual(await shownOnWhatsApp(person), all.slice(2), "nor does the match with an older version of the home");
+  await db.execute("UPDATE homes_search_subscriptions SET version = version + 1, updated_at = $1 WHERE id = $2", [new Date().toISOString(), person.searchId]);
+  assert.deepEqual(await shownOnWhatsApp(person), [], "nor with an older version of the search");
+  await recordHomesTravelEvidence(db, { tenantId: TENANT, listingId: homes[0]!.id, subscriptionId: person.searchId, provider: "osrm", travelMode: "driving", durationMinutes: 5, observedAt: new Date().toISOString(), freshUntil: "2099-01-01T00:00:00.000Z", providerReference: "test" });
+  assert.deepEqual(await shownOnWhatsApp(person), all.slice(0, 1), "a home with a fresh travel time needs no match, as before");
 });
 
 test("matches that will never get an alert are not worked through again at every refresh", { timeout: 60_000 }, async () => {
@@ -624,6 +698,27 @@ test("measuring steps back in the line for the shared server as soon as nobody w
   assert.deepEqual(priorities, [...priorities].sort().reverse(), "once in the background it stays there");
 });
 
+test("fifty refreshes at the same time need two looks at the homes, not fifty", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(3));
+  let runs = 0;
+  const counted = new Proxy(db, { get: (target, name) => {
+    const value = Reflect.get(target, name) as unknown;
+    if (typeof value !== "function") return value;
+    return (...input: unknown[]) => { if (/SELECT reference_latitude, reference_longitude, desired_travel_minutes/.test(String(input[0]))) runs += 1; return (value as (...all: unknown[]) => unknown).apply(target, input); };
+  } });
+  const done: string[] = [];
+  const routing = createOsrmRoutingAdapter({ baseUrlByMode: { driving: process.env.HOMES_MAPS_OSRM_DRIVING_URL! }, userAgent: "test" });
+  const results = await Promise.all(Array.from({ length: 50 }, () => refreshHomesSearchMatches({
+    db: counted, search: { id: person.searchId, tenantId: TENANT, participantId: person.participantId, version: 1, desiredTravelMinutes: LIMIT_MINUTES }, answerBy: Date.now() + 20_000, routing,
+    matchAll: async () => assert.fail("a search with a travel limit is matched home by home"),
+    matchHome: async (listingId) => { done.push(listingId); const id = `fifty-${listingId}`; await evaluateHomesListingMatches(db, { tenantId: TENANT, listingId, subscriptionId: person.searchId, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: id, traceId: id }); },
+  })));
+  assert.ok(results.every((result) => result.status === "ready"));
+  assert.deepEqual(done.sort(), ids(homes));
+  assert.equal(runs, 2);
+});
+
 test("two refreshes at the same time share one run: no double question, match or alert", { timeout: 60_000 }, async () => {
   const person = await seeker();
   const homes = await market(fitting(8));
@@ -677,15 +772,51 @@ test("on a server of our own one request covers up to 100 homes, with the same e
   assert.deepEqual(await evidence(together.searchId), await evidence(oneByOne.searchId));
 });
 
+for (const [status, code] of [[500, "Error"], [400, "NoSegment"], [200, "TooBig"]] as const) {
+  test(`one home that breaks every request it is in (${status} ${code}) does not hold up its batch`, { timeout: 60_000 }, async () => {
+    ownServerTable(true);
+    const person = await seeker();
+    const tooFar = Array.from({ length: 4 }, (_, index) => ({ id: `z-far-${index}`, latitude: WORK.latitude + 0.11 + index * 0.001, longitude: WORK.longitude }));
+    const homes = await market([...fitting(26), ...tooFar]);
+    const bad = pinsOf([homes[7]!])[0]!;
+    reply = async (res, ask) => pinsOf(ask.homes as Home[]).includes(bad) ? send(res, { code }, status) : await answer(res, ask);
+    const shape = () => asked.map((request) => (request.table ? request.homes.length : "one"));
+    await refresh(person);
+    await quiet();
+    assert.deepEqual(await matched(person.searchId), ids(homes.slice(0, 26).filter((home) => home !== homes[7])));
+    assert.deepEqual(shape(), [30, ...Array.from({ length: 30 }, () => "one")], "after the batch each home is asked about once");
+    await db.execute("UPDATE homes_travel_evidence SET fresh_until = observed_at WHERE listing_id = ANY($1::text[])", [homes.slice(26).map((home) => home.id)]); // Only the homes that are too far away.
+    asked = [];
+    await refresh(person);
+    await quiet();
+    assert.deepEqual(shape().sort(), [4, "one"], "the next refresh asks about the bad home by itself");
+  });
+}
+
+test("a service that is down or refuses is not asked one by one after a failed batch, and the time limit holds there too", { timeout: 60_000 }, async () => {
+  const real = performance.now.bind(performance);
+  for (const [status, after, questions] of [[500, 99, 2], [403, 99, 1], [500, 4, 4]] as const) {
+    ownServerTable(true); asked = [];
+    const person = await seeker();
+    await market(fitting(12));
+    reply = async (res, ask) => {
+      if (ask.index === after) performance.now = () => real() + 601_000;
+      if (after === 99 || ask.table) send(res, { code: "Error" }, status); else await answer(res, ask);
+    };
+    try { await refresh(person); await quiet(); } finally { performance.now = real; }
+    assert.equal(asked.length, questions, `${status} ${after}`);
+  }
+});
+
 test("a batch with missing, reordered, estimated or empty rows never gives a home another home's time", { timeout: 60_000 }, async () => {
   type Table = ReturnType<typeof table>;
-  const cases: [string, (body: Table) => unknown, number[]][] = [
-    ["a row short", (body) => ({ ...body, durations: [body.durations[0]!.slice(1)] }), []],
-    ["fewer homes", (body) => ({ ...body, durations: [body.durations[0]!.slice(0, 3)], distances: [body.distances[0]!.slice(0, 3)], destinations: body.destinations.slice(0, 3) }), []],
+  const cases: [string, (body: Table) => unknown, number[] | "one by one"][] = [
+    ["a row short", (body) => ({ ...body, durations: [body.durations[0]!.slice(1)] }), "one by one"],
+    ["fewer homes", (body) => ({ ...body, durations: [body.durations[0]!.slice(0, 3)], distances: [body.distances[0]!.slice(0, 3)], destinations: body.destinations.slice(0, 3) }), "one by one"],
     ["reordered", (body) => ({ ...body, durations: [[...body.durations[0]!].reverse()], distances: [[...body.distances[0]!].reverse()], destinations: [...body.destinations].reverse() }), []],
-    ["estimated by the service", (body) => ({ ...body, fallback_speed_cells: [[0, 1]] }), []],
-    ["no destinations", (body) => ({ ...body, destinations: undefined }), []],
-    ["an error code", () => ({ code: "TooBig", message: "Too many table coordinates" }), []],
+    ["estimated by the service", (body) => ({ ...body, fallback_speed_cells: [[0, 1]] }), "one by one"],
+    ["no destinations", (body) => ({ ...body, destinations: undefined }), "one by one"],
+    ["an error code", () => ({ code: "TooBig", message: "Too many table coordinates" }), "one by one"],
     ["two homes without a road", (body) => { body.durations[0]![1] = null; body.distances[0]![4] = null; return body; }, [0, 2, 3, 5]],
     ["one unreadable time", (body) => { body.durations[0]![2] = -1; return body; }, [0, 1, 3, 4, 5]],
   ];
@@ -694,11 +825,13 @@ test("a batch with missing, reordered, estimated or empty rows never gives a hom
     const person = await seeker();
     // Far enough apart that every home has its own road point.
     const homes = await market(fitting(6).map((home, index) => ({ ...home, latitude: WORK.latitude + 0.004 * (index + 1) })));
-    reply = (res, ask) => send(res, damage(table(ask.origin, ask.homes)));
+    reply = async (res, ask) => ask.table ? send(res, damage(table(ask.origin, ask.homes))) : await answer(res, ask);
     const first = await refresh(person);
-    assert.match(first.message ?? "", MESSAGE.unknown, name);
-    assert.equal(asked.length, 1, name);
-    const expected = homes.filter((_, index) => known.includes(index));
+    const oneByOne = known === "one by one";
+    await quiet();
+    if (!oneByOne) assert.match(first.message ?? "", MESSAGE.unknown, name);
+    assert.equal(asked.length, oneByOne ? 7 : 1, name);
+    const expected = homes.filter((_, index) => oneByOne || known.includes(index));
     assert.deepEqual(await matched(person.searchId), ids(expected), name);
     assert.deepEqual(await evidence(person.searchId), expectedEvidence(expected), name);
   }

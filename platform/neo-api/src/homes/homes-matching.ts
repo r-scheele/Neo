@@ -609,6 +609,16 @@ export async function homesMetrics(db: AppDatabase, tenantId: string): Promise<R
   };
 }
 
+/** The homes that this version of a travel-limited search already matched in their present version. */
+async function homesWithCurrentMatch(db: AppDatabase, search: SearchRow, listings: ListingRow[]): Promise<Set<string>> {
+  if (!search.id || search.desired_travel_minutes === null) return new Set();
+  const versions = new Map(listings.map((listing) => [listing.id, listing.version]));
+  const matches = await db.query<{ listing_id: string; listing_version: number }>(`SELECT listing_id, listing_version FROM homes_matches
+    WHERE tenant_id = $1 AND subscription_id = $2 AND subscription_version = $3 AND listing_id = ANY($4::text[]) AND status IN ('eligible','interested')`,
+    [search.tenant_id, search.id, search.version, [...versions.keys()]]);
+  return new Set(matches.filter((match) => match.listing_version === versions.get(match.listing_id)).map((match) => match.listing_id));
+}
+
 /** Read-only discovery uses the same criteria and cost rules without creating matches or alerts. */
 export async function findHomesRequestedListings(db: AppDatabase, input: { tenantId: string; criteria: Partial<HomesSearchSubscription>; now?: string; limit?: number; sort?: "newest" | "rent_asc" }): Promise<string[]> {
   const now = input.now ?? new Date().toISOString();
@@ -637,8 +647,11 @@ export async function findHomesRequestedListings(db: AppDatabase, input: { tenan
       ORDER BY ${sort.value} ${sort.direction},id LIMIT 100`, [input.tenantId, now, cursor?.value ?? null, cursor?.id ?? null, c.moveInEnd ?? c.moveInStart ?? null, annualMaximum ?? null]);
     if (!rows.length) break;
     const fees = await matchCostFeesBatch(db, input.tenantId, rows.map(row => row.id));
+    const matched = await homesWithCurrentMatch(db, search, rows);
     for (const listing of rows) {
-      if ((await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now, true)).eligible) ids.push(listing.id);
+      // The travel time of a match was checked when it was made. It expires after minutes, the match does not.
+      const rules = matched.has(listing.id) ? { ...search, desired_travel_minutes: null } : search;
+      if ((await matchDecision(db, listing, fees.get(listing.id) ?? [], rules, now, true)).eligible) ids.push(listing.id);
       if (ids.length >= (input.limit ?? 30)) return ids;
     }
     if (rows.length < 100) break;

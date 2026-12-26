@@ -252,17 +252,18 @@ const LONGEST_RUN_MS = 900_000 * RUN_SHARE_OF_FRESHNESS;
 /**
  * When a home last got no travel time, by search and home. Such a home goes behind the ones not tried yet;
  * otherwise two that always fail would end every run before the rest. Kept in this process only: after a
- * restart they are tried first once more, and the refresh after that goes past them.
+ * restart they are tried first once more, and the refresh after that goes past them. `alone` marks a home that
+ * failed when it was asked about by itself: it may be what breaks a batch, so it stays out of the next ones.
  */
-const failedAt = new Map<string, string>();
+const failedAt = new Map<string, { at: string; alone: boolean }>();
 const FAILURES_KEPT = 10_000;
 const FAILURE_KEPT_MS = 7 * 24 * 60 * 60_000;
 
-function rememberFailure(key: string, now: string): void {
+function rememberFailure(key: string, now: string, alone: boolean): void {
   failedAt.delete(key);
-  failedAt.set(key, now);
+  failedAt.set(key, { at: now, alone });
   // The oldest come first in a Map.
-  for (const [oldest, at] of failedAt) {
+  for (const [oldest, { at }] of failedAt) {
     if (failedAt.size <= FAILURES_KEPT && Date.parse(now) - Date.parse(at) <= FAILURE_KEPT_MS) break;
     failedAt.delete(oldest);
   }
@@ -285,8 +286,9 @@ export type HomesSearchMeasuring = {
  * them. Each home is read again just before it is asked about, so a changed or
  * withdrawn home is never measured on old facts. Homes that were never tried
  * come first, then the ones tried longest ago; homes that only have an alert
- * waiting come last. When the service is busy or refuses, or fails twice in a
- * row, the remaining homes stay unknown. A run also stops well before its first
+ * waiting come last. One bad home can break a whole batch, so the homes of a
+ * failed batch are asked about one by one. When the service is busy or refuses,
+ * or fails twice in a row, the remaining homes stay unknown. A run also stops well before its first
  * travel times expire. The next refresh goes on from there.
  */
 export async function homesRefreshSearchTravelEvidence(
@@ -312,8 +314,8 @@ export async function homesRefreshSearchTravelEvidence(
   if (options.matchHome) await homesRepairCutOffAlerts(db, { ...scope, now: clock() });
   const failureKey = (listingId: string) => JSON.stringify([scope.tenantId, scope.subscriptionId, listingId]);
   const homes = ((await homesAwaitingTravelEvidence(db, { ...scope, now: clock() }))?.homes ?? []).map((home) => {
-    const failed = failedAt.get(failureKey(home.listingId)) ?? "";
-    return { ...home, order: `${home.matched ? 1 : 0}${failed > home.measuredAt ? failed : home.measuredAt}` };
+    const { at: failed, alone } = failedAt.get(failureKey(home.listingId)) ?? { at: "", alone: false };
+    return { ...home, alone, order: `${home.matched ? 1 : 0}${failed > home.measuredAt ? failed : home.measuredAt}` };
   }).sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
   const waiting = homes.map((home) => home.listingId);
   const unmatched = homes.filter((home) => !home.matched).length;
@@ -335,14 +337,24 @@ export async function homesRefreshSearchTravelEvidence(
   const batch = routing.computeRoutes && routing.batchTravelModes?.includes(travelMode) ? HOMES_PER_BATCH : 1;
   let stopAt = startedAt + LONGEST_RUN_MS;
   let failuresInARow = 0;
-  for (let at = 0; at < waiting.length; at += batch) {
+  /** The homes before this place are asked about one by one, because their batch failed. */
+  let oneByOneUntil = 0;
+  for (let at = 0, size = 0; at < waiting.length; at += size) {
     if (failuresInARow >= 2 || performance.now() >= stopAt) { unavailable += unmatchedFrom(at); break; }
     // Taken before the homes are read: a home that changes while the service works then has older evidence, which never matches.
     const now = clock();
-    const current = await homesAwaitingTravelEvidence(db, { ...scope, now, listingIds: waiting.slice(at, at + batch) });
+    size = 1;
+    if (at >= oneByOneUntil && !homes[at]!.alone) while (size < batch && at + size < homes.length && !homes[at + size]!.alone) size += 1;
+    const current = await homesAwaitingTravelEvidence(db, { ...scope, now, listingIds: waiting.slice(at, at + size) });
     if (current?.searchVersion !== search.version) throw new Error("Homes search changed. Refresh matches again.");
     const answers = current.homes.length > 1
       ? await routing.computeRoutes!({ originLatitude: origin.searchLatitude, originLongitude: origin.searchLongitude, destinations: current.homes, travelMode, now }) : undefined;
+    if (answers?.every((answer) => answer.failure)) {
+      failuresInARow = answers.some((answer) => answer.failure === "busy") ? 2 : failuresInARow + 1;
+      oneByOneUntil = at + size;
+      size = 0;
+      continue;
+    }
     let failure: "busy" | "down" | undefined;
     for (const [index, home] of current.homes.entries()) {
       const answering: HomesRoutingProviderAdapter = { ...routing, computeRoute: async (input) => {
@@ -361,13 +373,13 @@ export async function homesRefreshSearchTravelEvidence(
         failedAt.delete(failureKey(home.listingId));
         await options.matchHome?.(home.listingId);
       } else {
-        rememberFailure(failureKey(home.listingId), now);
+        rememberFailure(failureKey(home.listingId), now, !answers);
         if (!home.matched) unavailable += 1;
       }
       open = unmatchedFrom(at + index + 1);
       report();
     }
-    open = unmatchedFrom(at + batch);
+    open = unmatchedFrom(at + size);
     report();
     failuresInARow = failure === "busy" ? 2 : failure ? failuresInARow + 1 : 0;
   }

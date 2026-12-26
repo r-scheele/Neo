@@ -134,7 +134,8 @@ test("the services tell a refusal from a fault, and a fault from a home without 
   assert.deepEqual(await ask(503, {}), ["down", "down", "down", "down"]);
   // openrouteservice answers 404 when there is no road near a home. For the others it means a wrong address.
   assert.deepEqual(await ask(404, {}), ["down", "down", "down", undefined]);
-  assert.deepEqual(await ask(400, { code: "NoRoute" }), [undefined, undefined, undefined, undefined]);
+  // For one home a 400 says that this home has no road. For a batch it says nothing about the single homes, so they are asked one by one.
+  assert.deepEqual(await ask(400, { code: "NoRoute" }), [undefined, "down", undefined, undefined]);
   assert.deepEqual((await ask(200, { code: "InvalidUrl", error: { message: "no" } })).slice(0, 3), ["down", "down", "down"]);
   assert.equal((await ask(200, { code: "NoRoute", routes: [] }))[0], undefined);
   assert.equal((await ask(200, { code: "NoSegment", routes: [] }))[0], undefined);

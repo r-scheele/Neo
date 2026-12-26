@@ -8,9 +8,13 @@ export type HomesSearchRefreshResult = { status: "ready" | "unavailable"; messag
 /** How long a person waits for travel times. The rest is measured after the answer. */
 export const HOMES_TRAVEL_WAIT_MS = 1_500;
 
-/** `planned` settles as soon as `open` is known. `waiting` counts the people who have no answer yet. */
-type TravelRun = { finished: Promise<{ unavailable: number }>; planned: Promise<void>; open: number; unavailable: number; waiting: number };
+/**
+ * `planned` settles as soon as `open` is known. `waiting` counts the people who have no answer yet.
+ * `newest` is the number of the last refresh that had come in when the run started.
+ */
+type TravelRun = { newest: number; finished: Promise<{ unavailable: number }>; planned: Promise<void>; open: number; unavailable: number; waiting: number };
 const running = new Map<string, TravelRun>();
+let refreshes = 0;
 
 /**
  * Refresh the matches of one active search.
@@ -22,7 +26,8 @@ const running = new Map<string, TravelRun>();
  * when it stops: the next refresh matches what was measured and asks only about
  * the others.
  *
- * Two refreshes of the same search at the same time share one run.
+ * Refreshes of the same search at the same time share one run, and after it one
+ * more for all who came in while it was going. `number` is for that second look.
  */
 export async function refreshHomesSearchMatches(input: {
   db: AppDatabase;
@@ -32,7 +37,7 @@ export async function refreshHomesSearchMatches(input: {
   /** Matches all published homes. Only for a search without a travel-time limit. */
   matchAll: () => Promise<unknown>;
   matchHome: (listingId: string) => Promise<unknown>;
-}): Promise<HomesSearchRefreshResult> {
+}, number = ++refreshes): Promise<HomesSearchRefreshResult> {
   const { search } = input;
   if (search.desiredTravelMinutes === undefined) {
     await input.matchAll();
@@ -40,8 +45,7 @@ export async function refreshHomesSearchMatches(input: {
   }
 
   const key = JSON.stringify([search.tenantId, search.participantId, search.id, search.version]);
-  const joined = running.get(key);
-  const run = joined ?? start(key, input);
+  const run = running.get(key) ?? start(key, input);
   let timer: NodeJS.Timeout | undefined;
   run.waiting += 1;
   try {
@@ -49,8 +53,8 @@ export async function refreshHomesSearchMatches(input: {
       run.finished,
       new Promise<undefined>((resolve) => { timer = setTimeout(resolve, Math.max(0, input.answerBy - Date.now()), undefined); }),
     ]);
-    // The run that was joined may have started before the newest home was published, so look once more.
-    if (joined && finished && !finished.unavailable) return await refreshHomesSearchMatches(input);
+    // A run that started before this refresh came in may have missed the newest home, so look once more.
+    if (run.newest < number && finished && !finished.unavailable) return await refreshHomesSearchMatches(input, number);
     // Another search may have used up the time. What is left to do here is known after one look at the homes.
     if (!finished) await Promise.race([run.finished, run.planned]);
     if (!finished && run.open > 0) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };
@@ -63,7 +67,7 @@ export async function refreshHomesSearchMatches(input: {
 
 function start(key: string, { db, search, routing, matchHome }: Parameters<typeof refreshHomesSearchMatches>[0]): TravelRun {
   let planned!: () => void;
-  const run: TravelRun = { open: 0, unavailable: 0, waiting: 0, planned: new Promise((resolve) => { planned = resolve; }), finished: Promise.resolve({ unavailable: 0 }) };
+  const run: TravelRun = { newest: refreshes, open: 0, unavailable: 0, waiting: 0, planned: new Promise((resolve) => { planned = resolve; }), finished: Promise.resolve({ unavailable: 0 }) };
   run.finished = homesRefreshSearchTravelEvidence(db, { tenantId: search.tenantId, participantId: search.participantId, subscriptionId: search.id }, { routing }, {
     matchHome,
     priority: () => run.waiting ? "refresh" : "background",

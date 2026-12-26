@@ -48,7 +48,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
         providerReference: `${provider}:${kind}:${travelMode}`, reason,
       });
       if (!outcome.ok) {
-        const failed = { ...unanswered(outcome.kind === "http" ? "provider_error" : "unavailable", "error", outcome.message), ...homesProviderFailure(outcome) };
+        const failed = { ...unanswered(outcome.kind === "http" ? "provider_error" : "unavailable", "error", outcome.message), failure: homesProviderFailure(outcome).failure ?? "down" as const };
         return destinations.map(() => failed);
       }
       const body = outcome.body as { code?: string; durations?: unknown[][]; distances?: unknown[][]; destinations?: Array<{ location?: unknown; distance?: unknown } | null>; fallback_speed_cells?: unknown };
