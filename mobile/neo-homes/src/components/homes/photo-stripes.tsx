@@ -22,7 +22,7 @@ export function PhotoStripes({ count, step, center }: { count: number; step: num
   ).join("");
   return (
     <RNSvg pointerEvents="none" style={StyleSheet.absoluteFill}>
-      <StyledPath d={d} strokeWidth={1} className="text-border" />
+      <StyledPath d={d} fill="none" strokeWidth={1} className="text-border" />
     </RNSvg>
   );
 }

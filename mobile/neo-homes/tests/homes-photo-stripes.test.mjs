@@ -14,8 +14,9 @@ function load(path, imports = {}) {
   return exports;
 }
 const cn = { cn: (...names) => names.filter(Boolean).join(' ') };
+let colour;
 const stripes = load('../src/components/homes/photo-stripes.tsx', {
-  nativewind: { styled: component => component },
+  nativewind: { styled: (component, mapping) => { colour = mapping; return component; } },
   'react-native': { StyleSheet: { absoluteFill: 'fill' } },
   'react-native-svg': { __esModule: true, default: 'Svg', Path: 'Path' },
 });
@@ -48,6 +49,14 @@ test('a photo placeholder keeps the hatching it had as turned views', () => {
     sameLines(lines(PhotoSlot({ width: 48, height })), turnedViews(Math.ceil((height + 360) / step) + 8, step, -410));
   }
   sameLines(lines(Photo({ tag: null })), turnedViews(26, 14, -240));
+});
+
+test('the stripes take the theme border colour and let taps through', () => {
+  const [svg, path] = nodes(Photo({ tag: null })).slice(1);
+  assert.deepEqual(colour, { className: { target: false, nativeStyleMapping: { color: 'stroke' } } });
+  assert.equal(path.props.className, 'text-border');
+  assert.deepEqual([path.props.strokeWidth, path.props.fill], [1, 'none']);
+  assert.deepEqual([svg.props.pointerEvents, svg.props.style], ['none', 'fill']);
 });
 
 test('a photo placeholder costs the same few views at every size', () => {
