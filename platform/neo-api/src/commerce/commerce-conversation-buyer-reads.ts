@@ -1,5 +1,5 @@
 import { publishedCatalogueVariant } from "./catalog";
-import { reviewedItemChanges, shopStoppedSelling } from "./checkout-review";
+import { reviewedItemChanges, reviewedShop } from "./checkout-review";
 import { getUser } from "./commerce";
 import type { AppDatabase } from "../shared/db";
 import {
@@ -217,7 +217,7 @@ export const COMMERCE_BUYER_READ_RUNTIME = defineDomainReadRuntime<
       const cartVersionMatches = !action.payload.cartId || Boolean(
         cart && cart.status === "active" && cart.version === action.payload.cartVersion,
       );
-      let itemsCurrent = !await shopStoppedSelling(context.db, action.payload.storeId);
+      let itemsCurrent = await reviewedShop(context.db, action.payload, action.createdAt) === "unchanged";
       for (const item of items) {
         const current = await publishedCatalogueVariant(context.db, item.productVariantId);
         if (!current

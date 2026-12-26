@@ -56,6 +56,15 @@ export type PendingPlaceOrderItem = {
   reviewed?: ReviewedItemDetails;
 };
 
+/** One thing that changed since the review before this one, in the words the buyer reads. `item` counts from 1; without it the change is about the whole order. */
+export type PendingOrderChange = {
+  kind: "total" | "price" | "delivery" | "option" | "name" | "shop" | "details" | "description" | "picture" | "stock";
+  item?: number;
+  lines: string[];
+  /** The old amount of a price or total. */
+  was?: number;
+};
+
 export type PendingPlaceOrderPayload = {
   cartId?: string;
   cartVersion?: number;
@@ -83,6 +92,8 @@ export type PendingPlaceOrderPayload = {
     variantUpdatedAt: string;
   };
   items?: PendingPlaceOrderItem[];
+  /** Only in a review that replaced an older one. */
+  changes?: PendingOrderChange[];
   expiresAt: string;
 };
 

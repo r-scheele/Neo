@@ -121,6 +121,7 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 - **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old `Pay Now` action and require a fresh review.
 - **What the buyer sees:** The old and new price, product name, option, shop, quote, address, or cart detail, and the new description or picture
+- **Length:** The review with its buttons always fits one WhatsApp message (1,024 characters). In a cart each change says which item it is about. When not everything fits, price and total stay, then option, name, shop, description and picture; the rest is counted with the items it is about. Every later message with that `Pay Now` button repeats the changes.
 - **When Neo asks again:** Only when something the buyer was shown or pays changed, or can no longer be delivered as agreed. A different stock count does not ask again while enough is left; neither does a change to another size. Too little stock, a withdrawn product, or a paused or suspended shop stops the checkout and creates nothing.
 - **How the buyer interacts:** Compare highlighted old/new values, accept the refreshed review, edit, or cancel
 - **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated checkout before continuing to payment.”

@@ -6,7 +6,9 @@ import { createSortableId, type DisputeType } from "../../../platform/neo-api/sr
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
 import { catalogueOverview, catalogueSummaryForStore, getProductVariant, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
 import { createExternalCheckoutRoute, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
-import { firstImage, reviewedItemChanges, reviewedItemDetails, shopStoppedSelling, type ReviewedItemChange } from "../../../platform/neo-api/src/commerce/checkout-review";
+import { reviewedItemChanges, reviewedItemDetails, reviewedShop } from "../../../platform/neo-api/src/commerce/checkout-review";
+import { checkoutReviewBody, checkoutReviewChanges, pendingOrderItems } from "./checkout-review-message";
+import { WHATSAPP_PRESENTATION_LIMITS } from "../../../platform/neo-api/src/shared/presentation/limits";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
@@ -33,7 +35,7 @@ import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, nor
 import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/neo-api/src/commerce/seller-auth";
 import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
-import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderItem, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
+import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
@@ -6523,6 +6525,7 @@ async function stagePendingPlaceOrderAction(
     actionReference: string;
     now: string;
     deliveryQuote?: PendingPlaceOrderPayload["deliveryQuote"];
+    changes?: PendingPlaceOrderPayload["changes"];
   },
 ): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
   const requested = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
@@ -6582,6 +6585,7 @@ async function stagePendingPlaceOrderAction(
       availableForSale: item.variant.availableForSale,
       reviewed: item.reviewed,
     })),
+    ...(input.changes?.length ? { changes: input.changes } : {}),
     expiresAt: deliveryQuote.expiresAt,
   };
 
@@ -6589,7 +6593,7 @@ async function stagePendingPlaceOrderAction(
     chatSessionId: input.session.id,
     actorUserId: input.user.id,
     payload,
-    displayedSummary: pendingOrderSummary(payload),
+    displayedSummary: checkoutReviewBody(payload),
     now: input.now,
   });
 }
@@ -6705,10 +6709,6 @@ async function advancePendingOrderConfirmation(
       return pendingActionRecoveryReply(db, input, existing, "This checkout changed because the product or requested quantity is no longer available. Nothing was created; please search again.");
     }
     const merchant = await getMerchant(db, payload.merchantId);
-    if (await shopStoppedSelling(db, payload.storeId)) {
-      await invalidatePendingAction(db, action.id, "The shop stopped selling before confirmation.", input.now);
-      return pendingActionRecoveryReply(db, input, existing, "This checkout was stopped because the shop is not selling on Neo right now. Nothing was created; please search again.");
-    }
     if (!input.logisticsProvider || !merchant.pickupAddressId) {
       await invalidatePendingAction(db, action.id, "Current delivery quote cannot be revalidated.", input.now);
       return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because a current courier quote is unavailable. Nothing was created.");
@@ -6731,7 +6731,13 @@ async function advancePendingOrderConfirmation(
       || merchant.pickupAddressId !== payload.deliveryQuote.pickupAddressId
       || !sameDeliveryQuoteTerms(payload.deliveryQuote, currentQuote);
 
-    if (commercialStateChanged) {
+    // Asked after the courier answered, which can take a while. Nothing but reads happens between this and the order.
+    const shop = await reviewedShop(db, payload, action.createdAt);
+    if (shop === "stopped") {
+      await invalidatePendingAction(db, action.id, "The shop stopped selling before confirmation.", input.now);
+      return pendingActionRecoveryReply(db, input, existing, "This checkout was stopped because the shop is not selling on Neo right now. Nothing was created. Please choose a product from another shop.");
+    }
+    if (commercialStateChanged || shop === "edited") {
       await invalidatePendingAction(db, action.id, "Price, product details, stock, pickup, or delivery quote changed before confirmation.", input.now);
       const replacementItems = [];
       for (const item of currentItems) {
@@ -6754,44 +6760,27 @@ async function advancePendingOrderConfirmation(
         actionReference: input.event.providerMessageId,
         now: input.now,
         deliveryQuote: currentQuote,
+        changes: checkoutReviewChanges({
+          before: payload,
+          items: currentItems.map((item) => ({ before: item.payload, current: item.current, changes: reviewedItemChanges(item.payload, payload, item.current, action.createdAt) })),
+          shopEdited: shop === "edited",
+          quote: currentQuote,
+          total: calculateOrderTotals({ items: currentItems.map((item) => ({ price: item.current.variant.price, quantity: item.payload.quantity })), deliveryFee: currentQuote.fee }).total,
+          pictureUrl: (stored) => publicMediaUrl(stored, input.appUrl),
+        }),
       });
-      const changedFacts: string[] = [];
-      for (const item of currentItems) {
-        const changes = reviewedItemChanges(item.payload, payload, item.current, action.createdAt);
-        if (changes.includes("price")) {
-          changedFacts.push(`Old price: ${formatNaira(item.payload.unitPrice)}`, `New price: ${formatNaira(item.current.variant.price)}`);
-        }
-        if (changes.includes("stock")) {
-          changedFacts.push(`Old stock: ${item.payload.availableForSale}`, `New stock: ${item.current.availableForSale}`);
-        }
-        changedFacts.push(...changedProductFacts(changes, item.payload, item.current, input.appUrl));
-      }
-      if (payload.deliveryQuote.fee !== currentQuote.fee) {
-        changedFacts.push(`Old delivery fee: ${formatNaira(payload.deliveryQuote.fee)}`, `New delivery fee: ${formatNaira(currentQuote.fee)}`);
-      }
-      if (payload.deliveryQuote.promisedDeliveryWindow !== currentQuote.promisedDeliveryWindow) {
-        changedFacts.push(`Old delivery timing: ${payload.deliveryQuote.promisedDeliveryWindow}`, `New delivery timing: ${currentQuote.promisedDeliveryWindow}`);
-      }
-      if (payload.deliveryQuote.pickupAddressId !== currentQuote.pickupAddressId) {
-        changedFacts.push("Old pickup: previously reviewed seller pickup", "New pickup: seller pickup updated");
-      }
-      const prefix = [
-        "Important checkout details changed. Please review the updated checkout before continuing to payment.",
-        ...changedFacts,
-        "The old continue action is disabled.",
-      ].join("\n");
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_reconfirmation",
         groundedFacts: [pendingCheckoutResponseFact(replacement, "checkout_terms_changed")],
         recovery: "review_confirmation",
         nextStep: "confirm_or_cancel",
         surface: "buttons",
-        body: pendingOrderConfirmationBody(replacement, prefix),
+        body: pendingOrderConfirmationBody(replacement),
       });
       return {
         buyerDiscovery: existing ? { ...existing, step: "confirm" as const, pendingActionId: replacement.id } : { step: "confirm" as const, recommendations: [selected], pendingActionId: replacement.id },
         state: "buyer_order_reconfirmation_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(replacement, prefix, responseComposition?.body), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(replacement, undefined, responseComposition?.body), input.now),
         recommendations: existing?.recommendations ?? [selected],
         selectedRecommendation: selected,
         responseComposition,
@@ -6989,44 +6978,9 @@ async function pendingActionRecoveryReply(
   };
 }
 
-function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
-  const address = [payload.stagedAddress.line1, payload.stagedAddress.city, payload.stagedAddress.state].join(", ");
-  const itemLines = pendingOrderItems(payload).map((item) => `${item.quantity} × ${item.productTitle}: ${formatNaira(item.unitPrice * item.quantity)}`);
-  return [
-    "🛒 Order summary",
-    "",
-    ...itemLines,
-    ...(itemLines.length > 1 ? [`Items subtotal: ${formatNaira(payload.subtotal)}`] : []),
-    "",
-    "Delivery",
-    `${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow}`,
-    formatNaira(payload.deliveryFee),
-    "",
-    `Deliver to: ${payload.stagedAddress.recipientName}, ${address}`,
-    "",
-    "Payment",
-    "Bank transfer",
-    "",
-    `Total: ${formatNaira(payload.total)}`,
-    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}.`,
-    "No order, stock reservation, or payment request exists until you tap Pay Now.",
-  ].join("\n");
-}
-
-function pendingOrderItems(payload: PendingPlaceOrderPayload) {
-  return payload.items?.length ? payload.items : [{
-    productId: payload.productId,
-    productVariantId: payload.productVariantId,
-    productTitle: payload.productTitle,
-    quantity: payload.quantity,
-    unitPrice: payload.priceVersion.unitPrice,
-    variantUpdatedAt: payload.priceVersion.variantUpdatedAt,
-    availableForSale: payload.stockVersion.availableForSale,
-  }];
-}
-
 function pendingOrderConfirmationBody(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string): string {
-  return prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary;
+  const body = prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary;
+  return body.length <= WHATSAPP_PRESENTATION_LIMITS.body ? body : checkoutReviewBody(action.payload, prefix);
 }
 
 function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string, composedBody?: string): WhatsAppOutboundMessageContent {
@@ -7038,28 +6992,6 @@ function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlac
   ]);
 }
 
-/** Old and new wording of the product details that changed. Kept short: one WhatsApp message also has to hold the new summary. */
-function changedProductFacts(changes: ReviewedItemChange[], item: PendingPlaceOrderItem, current: CatalogueSearchResult, appUrl: string | undefined): string[] {
-  const reviewed = item.reviewed;
-  const facts: string[] = [];
-  if (changes.includes("name")) facts.push(`Old name: ${shortText(item.productTitle, 80)}`, `New name: ${shortText(current.product.title, 80)}`);
-  if (!reviewed) return facts;
-  const title = shortText(current.product.title, 80);
-  const option = (value: { variantName: string; variantAttributes: Record<string, string> }) =>
-    shortText([value.variantName, ...Object.entries(value.variantAttributes).map(([key, text]) => `${key}: ${text}`)].join(" · "), 80);
-  if (changes.includes("option")) facts.push(`Old option: ${option(reviewed)}`, `New option: ${option({ variantName: current.variant.name, variantAttributes: current.variant.attributes })}`);
-  if (changes.includes("description")) facts.push(`New description of ${title}: ${current.product.description ? shortText(current.product.description, 120) : "none"}`);
-  if (changes.includes("picture")) {
-    const picture = publicMediaUrl(firstImage(current), appUrl);
-    facts.push(`${title} has ${picture && picture.length <= 200 ? `a new picture: ${picture}` : firstImage(current) ? "a new picture." : "no picture any more."}`);
-  }
-  if (changes.includes("shop")) {
-    const shop = (name: string, verified: boolean) => `${shortText(buyerFacingStoreName(name), 60)}${verified ? " (verified)" : " (not verified)"}`;
-    facts.push(`Old shop: ${shop(reviewed.storeName, reviewed.sellerVerified)}`, `New shop: ${shop(current.storeName, current.merchantVerificationStatus === "verified")}`);
-  }
-  return facts;
-}
-
 function sameDeliveryQuoteTerms(left: PendingPlaceOrderPayload["deliveryQuote"], right: PendingPlaceOrderPayload["deliveryQuote"]): boolean {
   return left.provider === right.provider
     && left.service === right.service
@@ -7067,10 +6999,6 @@ function sameDeliveryQuoteTerms(left: PendingPlaceOrderPayload["deliveryQuote"],
     && left.currency === right.currency
     && left.promisedDeliveryWindow === right.promisedDeliveryWindow
     && left.pickupAddressId === right.pickupAddressId;
-}
-
-function formatPendingActionExpiry(expiresAt: string): string {
-  return new Intl.DateTimeFormat("en-NG", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Africa/Lagos" }).format(new Date(expiresAt));
 }
 
 function isGenericOrWrongActionConfirmation(body: string | undefined): boolean {
