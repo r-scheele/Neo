@@ -39,6 +39,14 @@ Not every failure is safe to retry.
 
 A timeout after sending a courier booking may mean the courier accepted it. Blind retry could book twice. Reconciliation asks what actually happened.
 
+### Time limits on model and WhatsApp calls
+
+`src/shared/whatsapp-provider.ts` gives each request 10 seconds unless its caller sets another limit. The limit covers the whole answer, not only its headers, because a provider that stalls half-way would otherwise hold a worker for five minutes.
+
+- **Plan request:** a silent or stalled answer is not retried; the person gets the "please send your request again" reply. After a 408, 409, 429 or 5xx answer Neo tries up to three times. It waits as long as `retry-after` asks, at most 10 seconds, or else 0.5 and then 1 second. Three slow failures can therefore take 31.5 seconds, or 50 when the provider asks for the longest waits.
+- **Media download:** the limit applies to each silence, not to the whole file. A large video on a slow connection may take longer than 10 seconds while data keeps arriving. Size limits still apply.
+- **WhatsApp send:** when WhatsApp answers but does not finish its answer, it may already have the message. Neo never sends it again by itself: an ordinary reply or a Homes notice becomes a dead letter, and later replies to that person continue. Sign-in codes, registrations, programme messages and proactive notifications go to reconciliation.
+
 ## Ordering and concurrency
 
 PostgreSQL provides:

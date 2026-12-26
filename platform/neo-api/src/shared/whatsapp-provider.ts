@@ -160,7 +160,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
     const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
     const body = JSON.stringify(metaOutboundPayload(message));
     return async () => {
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
         {
           method: "POST",
@@ -172,8 +172,12 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
           body,
         },
         message.commandContext?.timeoutMs ?? requestTimeoutMs,
+        // WhatsApp already answered, so it may have the message. The queue retries a timeout, and a retry
+        // could deliver the message twice; this error is final.
+        (response) => readPayload(response).catch((cause) => {
+          throw new Error("WhatsApp answered the send but did not finish its answer.", { cause });
+        }),
       );
-      const payload = await responseJsonOrText(response);
       if (!response.ok) {
         throw new ProviderResponseError(
           `Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`,
@@ -206,21 +210,27 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
     async downloadMedia(media, options) {
       const maximumBytes = options?.maxBytes ?? 5_000_000;
       if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new Error("WhatsApp media download limit must be a positive integer.");
-      const metadataResponse = await fetchWithTimeout(
+      const { response: metadataResponse, payload: metadata } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(media.id)}`,
         { headers: { authorization: `Bearer ${accessToken}` } },
         requestTimeoutMs,
+        readPayload,
       );
-      const metadata = await responseJsonOrText(metadataResponse);
       if (!metadataResponse.ok) throw new Error(`Meta media metadata failed with HTTP ${metadataResponse.status}: ${metaErrorMessage(metadata)}`);
       const record = recordValue(metadata);
       const mediaUrl = assertMetaMediaUrl(required(stringValue(record?.url), "Meta media download URL"));
       const contentType = required(stringValue(record?.mime_type) ?? media.mimeType, "Meta media content type");
       const declaredSize = numberValue(record?.file_size);
       if (declaredSize !== undefined && declaredSize > maximumBytes) throw new Error("WhatsApp media exceeds its private-upload limit.");
-      const mediaResponse = await fetchWithTimeout(mediaUrl, { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" }, requestTimeoutMs);
-      if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
-      const data = await readBoundedResponseBody(mediaResponse, maximumBytes);
+      const data = await fetchWithTimeout(
+        mediaUrl,
+        { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" },
+        requestTimeoutMs,
+        async (mediaResponse, restartTimeout) => {
+          if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
+          return await readBoundedResponseBody(mediaResponse, maximumBytes, restartTimeout);
+        },
+      );
       const expectedHash = stringValue(record?.sha256) ?? media.sha256;
       if (expectedHash && !matchesSha256Digest(data, expectedHash)) throw new Error("WhatsApp media hash did not match Meta metadata.");
       return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
@@ -233,12 +243,12 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       const data = new Uint8Array(file.data.byteLength);
       data.set(file.data);
       form.set("file", new Blob([data], { type: file.contentType }), required(file.fileName, "WhatsApp media file name"));
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(phoneNumberId)}/media`,
         { method: "POST", headers: { authorization: `Bearer ${accessToken}` }, body: form },
         requestTimeoutMs,
+        readPayload,
       );
-      const payload = await responseJsonOrText(response);
       if (!response.ok) throw new ProviderResponseError(`Meta WhatsApp media upload failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`, payload, response.status);
       return { mediaId: required(stringValue(recordValue(payload)?.id), "Meta WhatsApp media id"), rawPayload: payload };
     },
@@ -271,7 +281,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
 
   const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${baseUrl}/responses`,
         {
           method: "POST",
@@ -283,8 +293,8 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
           signal,
         },
         requestTimeoutMs,
+        readPayload,
       );
-      const payload = await responseJsonOrText(response);
 
       if (response.ok) {
         let proposedOutput: Record<string, unknown>;
@@ -1010,13 +1020,19 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
   return payload;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+/** The limit covers the body too: a provider can send its headers and then stall. */
+async function fetchWithTimeout<T>(
+  url: string, init: RequestInit, timeoutMs: number, read: (response: Response, restartTimeout: () => void) => Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    return await fetch(url, { ...init, signal });
+    return await read(await fetch(url, { ...init, signal }), () => timeout.refresh());
+  } catch (error) {
+    controller.abort(); // An unread body would keep its connection open.
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
@@ -1045,7 +1061,7 @@ function matchesSha256Digest(data: Buffer, expected: string): boolean {
   return expectedBytes.byteLength === actual.byteLength && timingSafeEqual(expectedBytes, actual);
 }
 
-async function readBoundedResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
+async function readBoundedResponseBody(response: Response, maximumBytes: number, restartTimeout: () => void): Promise<Buffer> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
   if (!response.body) return Buffer.alloc(0);
@@ -1053,6 +1069,7 @@ async function readBoundedResponseBody(response: Response, maximumBytes: number)
   const chunks: Buffer[] = [];
   let total = 0;
   while (true) {
+    restartTimeout(); // Limit the silence between pieces: a large file on a slow connection may take longer in total.
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
@@ -1071,7 +1088,7 @@ function isRetryableOpenAiResponse(status: number, payload: unknown): boolean {
 }
 
 function openAiRetryDelayMs(response: Response, payload: unknown, attempt: number): number {
-  const retryAfter = Number(response.headers.get("retry-after"));
+  const retryAfter = Number(response.headers.get("retry-after") || Number.NaN); // Number(null) is 0, which would mean "do not wait".
   if (Number.isFinite(retryAfter) && retryAfter >= 0) return Math.min(10_000, retryAfter * 1_000);
   const match = openAiErrorMessage(payload).match(/try again in\s+(\d+)ms/i);
   if (match) return Math.min(10_000, Number(match[1]));
@@ -1080,6 +1097,10 @@ function openAiRetryDelayMs(response: Response, payload: unknown, attempt: numbe
 
 function waitFor(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, milliseconds)));
+}
+
+async function readPayload(response: Response): Promise<{ response: Response; payload: unknown }> {
+  return { response, payload: await responseJsonOrText(response) };
 }
 
 async function responseJsonOrText(response: Response): Promise<unknown> {

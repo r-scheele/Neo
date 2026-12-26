@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
@@ -16,7 +16,7 @@ import { createGroupDeal } from "../src/commerce/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/shared/whatsapp-flow-contracts";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/shared/whatsapp-flow-token";
 import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlan, type ConversationPlanner, type ConversationReplyMode } from "../src/shared/commerce-conversation-contracts";
-import { createMockWhatsAppSignature, createMetaWhatsAppProvider, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createMockWhatsAppSignature, createMetaWhatsAppProvider, createOpenAiJsonPlannerTransport, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, normalizeConversationPlan, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/commerce/orders";
@@ -44,6 +44,7 @@ import { conversationActionReplayResultDigest, createConversationReplayEnvelope,
 import { reexecuteConversationReplayTrace } from "../src/shared/conversation-replay-runtime";
 import { createCommerceSupplyOrchestrator, createExternalFixtureProvider, externalCheckoutDestination, type CommerceSupplyOffer, type CommerceSupplyOrchestrator } from "../src/commerce/commerce-supply";
 import { formatWebLookupUnavailableReply, type WebLookupProvider } from "../src/shared/conversation-web-lookup";
+import { answerJson, localProvider, stall } from "./helpers/local-provider";
 
 const ACTION_REPLAY_ATTESTATION_KEY = "test-action-replay-attestation-key";
 
@@ -252,6 +253,74 @@ test("Meta WhatsApp media download authenticates both reads and enforces the dec
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+/** Media links must point at Meta over HTTPS, so send those requests to the local server instead. */
+function routeMediaTo(t: TestContext, url: string) {
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: string, init?: RequestInit) => realFetch(input.replace("https://lookaside.fbsbx.com", url), init));
+}
+
+test("Meta media requests give up when the answer stalls after its headers", async (t) => {
+  let stalled = "";
+  const local = await localProvider(t, (response, request) => {
+    if (request.url === stalled) return stall(response);
+    return answerJson(response, { url: "https://lookaside.fbsbx.com/file", mime_type: "image/jpeg" });
+  });
+  routeMediaTo(t, local.url);
+  const provider = createMetaWhatsAppProvider({
+    appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiVersion: "v25.0", graphApiBaseUrl: local.url, requestTimeoutMs: 200,
+  });
+  const calls: Record<string, () => unknown> = {
+    "/v25.0/media-1": () => provider.downloadMedia!({ id: "media-1", kind: "image" }),
+    "/file": () => provider.downloadMedia!({ id: "media-1", kind: "image" }),
+    "/v25.0/phone/media": () => provider.uploadMedia!({ data: Buffer.from("photo"), contentType: "image/jpeg", fileName: "photo.jpg" }),
+  };
+  for (const [path, call] of Object.entries(calls)) {
+    stalled = path;
+    const startedAt = performance.now();
+    await assert.rejects(async () => await call(), { name: "AbortError" }, path);
+    const connection = local.requests.at(-1)!;
+    assert.equal(connection.path, path);
+    assert.ok(await connection.closed - startedAt < 2_500, `${path} kept its connection open`);
+  }
+});
+
+test("a media download may be slow in total but not silent", async (t) => {
+  const piece = Buffer.alloc(50_000, 7);
+  let silentAfter = Infinity;
+  const local = await localProvider(t, (response, request) => {
+    if (request.url !== "/file") return answerJson(response, { url: "https://lookaside.fbsbx.com/file", mime_type: "image/jpeg" });
+    response.writeHead(200, { "content-type": "image/jpeg" });
+    let sent = 0;
+    const timer = setInterval(() => {
+      if (sent === silentAfter) return;
+      response.write(piece);
+      sent += 1;
+      if (sent === 12) response.end();
+    }, 100);
+    const hangUp = setTimeout(() => response.destroy(), 4_000);
+    response.on("close", () => { clearInterval(timer); clearTimeout(hangUp); });
+  });
+  routeMediaTo(t, local.url);
+  const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiBaseUrl: local.url, requestTimeoutMs: 600 });
+  const startedAt = performance.now();
+  const file = await provider.downloadMedia!({ id: "media-1", kind: "image" });
+  assert.equal(file.data.byteLength, 600_000);
+  assert.ok(performance.now() - startedAt > 1_100, "the whole download must take longer than the limit for this test to mean anything");
+
+  silentAfter = 3;
+  await assert.rejects(async () => provider.downloadMedia!({ id: "media-1", kind: "image" }), { name: "AbortError" });
+});
+
+test("a refused media download does not keep its connection open", async (t) => {
+  const local = await localProvider(t, (response, request) => request.url === "/file"
+    ? stall(response, 404) : answerJson(response, { url: "https://lookaside.fbsbx.com/file", mime_type: "image/jpeg" }));
+  routeMediaTo(t, local.url);
+  const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiBaseUrl: local.url });
+  await assert.rejects(async () => provider.downloadMedia!({ id: "media-1", kind: "image" }), /failed with HTTP 404/);
+  const failedAt = performance.now();
+  assert.ok(await local.requests.at(-1)!.closed - failedAt < 2_000);
 });
 
 test("Meta WhatsApp media download accepts equivalent hex and URL-safe SHA-256 encodings", async () => {
@@ -844,6 +913,52 @@ test("OpenAI conversation planner retries a transient rate limit before returnin
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("a planner answer that stalls after its headers ends like a silent one", async (t) => {
+  let silent = false;
+  const local = await localProvider(t, (response) => { if (!silent) stall(response); });
+  const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test", baseUrl: local.url, requestTimeoutMs: 200 });
+  for (silent of [true, false]) {
+    local.requests.length = 0;
+    const startedAt = performance.now();
+    await assert.rejects(async () => planner.plan({ body: "Find shoes", messageType: "text" }), { name: "AbortError" });
+    assert.ok(await local.requests[0]!.closed - startedAt < 2_500);
+    assert.equal(local.requests.length, 1, "a timeout is not retried");
+  }
+});
+
+test("an outside cancel stops a planner request while its answer is read", async (t) => {
+  const outside = new AbortController();
+  const local = await localProvider(t, (response) => {
+    stall(response);
+    setTimeout(() => outside.abort(new DOMException("The turn ended.", "TimeoutError")), 100);
+  });
+  const { generate } = createOpenAiJsonPlannerTransport({ apiKey: "openai-test-key", model: "gpt-test", baseUrl: local.url });
+  const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
+  const startedAt = performance.now();
+  await assert.rejects(generate(() => ({}), outside.signal), { name: "TimeoutError", message: "The turn ended." });
+  assert.ok(await local.requests[0]!.closed - startedAt < 2_500);
+  assert.equal(timers(), 0, "the 10 s limit is still running");
+});
+
+test("OpenAI conversation planner waits 0.5 s and 1 s between tries when the provider names no wait", async (t) => {
+  let headers: Record<string, string> = {};
+  const local = await localProvider(t, (response) => answerJson(response, { error: { message: "Service unavailable" } }, 503, headers));
+  const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test", baseUrl: local.url });
+  const waits = async () => {
+    local.requests.length = 0;
+    await assert.rejects(async () => planner.plan({ body: "Find shoes", messageType: "text" }), /HTTP 503/);
+    assert.equal(local.requests.length, 3);
+    return [local.requests[1]!.at - local.requests[0]!.at, local.requests[2]!.at - local.requests[1]!.at];
+  };
+  const [first, second] = await waits();
+  assert.ok(first! >= 490, `first wait was ${first} ms`);
+  assert.ok(second! >= 990, `second wait was ${second} ms`);
+
+  headers = { "retry-after": "0" };
+  const [askedFirst, askedSecond] = await waits();
+  assert.ok(askedFirst! + askedSecond! < 1_000, "an explicit zero still means retry now");
 });
 
 test("OpenAI conversation planner capture can disable automatic provider retries", async () => {
