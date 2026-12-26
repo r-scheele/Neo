@@ -2,7 +2,7 @@
  * The look of Neo's public reading pages: legal pages and the docs guide.
  * The values match landing/landing-parent.html, so the homepage and the pages it links to read as one site.
  */
-export const PUBLIC_PAGE_HEAD = `<link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
+export const PUBLIC_PAGE_HEAD = `<link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark-128.png">
   <link rel="preload" href="/assets/fonts/ojuju/Ojuju.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/assets/fonts/source-sans-3/SourceSans3.woff2" as="font" type="font/woff2" crossorigin>
   <meta name="theme-color" content="#ffffff">

@@ -272,7 +272,8 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
   });
 
   for (const page of [renderPrivacyPolicyPage(), renderTermsPage(), renderDataDeletionPage()]) {
-    assert.match(page, /src="\/assets\/brand\/neo\/neo-mark\.png"/);
+    assert.match(page, /src="\/assets\/brand\/neo\/neo-mark-128\.png"/);
+    assert.doesNotMatch(page, /neo-mark\.png/);
     assert.match(page, /rel="icon"/);
     assert.match(page, /href="\/privacy"/);
     assert.match(page, /href="\/terms"/);
@@ -332,6 +333,10 @@ test("parent page uses one Neo number and never a product number", async () => {
     assert.match(landingHtml, /<h1 id="hero-title">Get things done <span class="said">on WhatsApp\.<\/span><\/h1>/);
     assert.match(landingHtml, /rel="canonical" href="\/"/);
     assert.match(landingHtml, /href="\/docs"/);
+    assert.match(landingHtml, /<img src="\/assets\/brand\/neo\/neo-mark-128\.png"/);
+    assert.doesNotMatch(landingHtml, /neo-mark\.png/);
+    const mark = await webResponseForRequest(db, testEnv, "GET", "/assets/brand/neo/neo-mark-128.png");
+    assert.ok(Buffer.isBuffer(mark?.body) && mark.body.length < 12_000, "the header logo stays small");
     const fonts = [...landingHtml.matchAll(/url\("(\/assets\/fonts\/[^"]+)"\)/g)].map((match) => match[1]);
     assert.equal(fonts.length, 2);
     for (const path of fonts) {
@@ -406,6 +411,8 @@ test("parent page uses one Neo number and never a product number", async () => {
       "/assets/fonts/source-sans-3/SourceSans3.woff2",
       "/assets/brand/neo/neo-logo.png",
       "/assets/brand/neo/neo-mark.png",
+      "/assets/brand/neo/neo-mark-128.png",
+      "/assets/brand/neo/neo-mark-256.png",
       "/assets/brand/commerce/neo-commerce-logo.png",
       "/assets/brand/commerce/neo-commerce-mark.png",
       "/assets/brand/homes/neo-homes-logo.png",
@@ -528,6 +535,14 @@ test("store catalogue page renders trust signals and WhatsApp actions", async ()
     assert.match(html, /Order now/);
     assert.match(html, new RegExp(`/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`));
     assert.doesNotMatch(html, /Hidden Wig/);
+    assert.match(html, /<img src="\/assets\/brand\/neo\/neo-mark-128\.png" srcset="\/assets\/brand\/neo\/neo-mark-128\.png 2x, \/assets\/brand\/neo\/neo-mark-256\.png 3x"/);
+
+    const [listed] = storefront.products;
+    assert.ok(listed);
+    const photo = (index: number) => ({ ...listed, product: { ...listed.product, images: [`https://example.test/${index}.jpg`] } });
+    const many = renderStoreCataloguePage({ ...storefront, products: Array.from({ length: 6 }, (_, index) => photo(index)) });
+    assert.deepEqual([...many.matchAll(/<img src="https:\/\/example\.test\/(\d)\.jpg"[^>]*>/g)].map(([tag, index]) => [index, tag.includes('loading="lazy"')]),
+      [["0", false], ["1", false], ["2", false], ["3", false], ["4", true], ["5", true]]);
   });
 });
 

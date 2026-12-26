@@ -41,7 +41,7 @@ function legalPage(path: (typeof LEGAL_LINKS)[number][0], title: string, descrip
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="site-header"><div class="wrap"><a class="brand" href="/" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark.png" alt="" width="30" height="30">Neo</a></div></header>
+  <header class="site-header"><div class="wrap"><a class="brand" href="/" aria-label="Neo home"><img src="/assets/brand/neo/neo-mark-128.png" alt="" width="30" height="30">Neo</a></div></header>
   <main class="legal wrap" id="main">${body}</main>
   <footer class="site-footer"><div class="wrap"><p>Neo Commerce Labs Ltd</p><nav aria-label="Legal">${links}<a href="${docsHref}">Docs</a></nav></div></footer>
 </body>
