@@ -190,12 +190,18 @@ A buyer can still pay an old link at the provider. If the order is unpaid, that 
 
 Four cases need a person or have to wait:
 
-- **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told.
-- **One link was charged twice.** While that alert is open, a refund or lost chargeback of the payment that Neo did not send itself is recorded and given to operations. It does not change the order or the payout, because the provider names only the link and not the charge. No page closes this alert.
-- **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied, and the buyer is not told that Neo holds the money.
+- **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told. If the provider confirms the first payment later, the check closes, the other payment becomes an ordinary extra payment, and the buyer is told.
+- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order or the payout until they choose:
+  - *Count it against the order*: it was about the order's own charge. It then takes effect in the normal way.
+  - *Leave the order as it is*: it was about the second charge, or is already counted. If the chargeback had opened before Neo knew of the second charge, the order and the payout return to what they were.
+
+  Later news about the same refund or chargeback follows that choice. A chargeback that is won needs no choice. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
+- **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied. The buyer is told only about the part that Neo still holds, and hears nothing extra when all of it already went back.
 - **The payment was refunded by an earlier version before it was confirmed.** Nothing is held, and operations is asked to have the records checked.
 
 The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
+
+A buyer whose data was erased gets no payment or refund message, and a late provider event does not store the payer's name or the provider's payload again. Operations still sees the alert.
 
 ## Delivery
 

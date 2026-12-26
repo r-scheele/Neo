@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { getUser } from "../../commerce/commerce";
 import type { OrderRecord } from "../../commerce/orders";
 import type { AppDatabase } from "../db";
-import type { Currency } from "../domain";
+import { isErasedPhone, type Currency } from "../domain";
 import { enqueueOutboxCommand } from "../durable-queue";
 import type { PaymentRecord } from "../payments";
 import { guardOutboundDisclosure } from "../platform/outbound-disclosure";
@@ -18,7 +18,7 @@ const EXTRA_CAPTURE = "extra_payment_capture";
 const EXTRA_PAYMENT_ALERT = "duplicate_order_payment";
 /** The order was marked paid by hand, so the "extra" payment may be the only real one. */
 const HAND_CONFIRMED_ALERT = "payment_confirmed_by_hand_check";
-const CHARGED_TWICE_ALERT = "payment_charged_twice";
+export const CHARGED_TWICE_ALERT = "payment_charged_twice";
 
 /** SQL that is true for an extra payment. Anything that counts or judges an order by its payments must leave these out. */
 export function extraPaymentSql(payment: string): string {
@@ -68,7 +68,7 @@ export async function isExtraPayment(db: AppDatabase, paymentId: string): Promis
  */
 export async function holdExtraPayment(
   db: AppDatabase,
-  input: { order: OrderRecord; payment: PaymentRecord; sourceEventId: string; notificationProvider?: string; handConfirmedPaymentId?: string },
+  input: { order: OrderRecord; payment: PaymentRecord; sourceEventId: string; returned: number; notificationProvider?: string; handConfirmedPaymentId?: string },
 ): Promise<void> {
   const { order, payment, handConfirmedPaymentId: byHand } = input;
   const now = new Date().toISOString();
@@ -93,13 +93,28 @@ export async function holdExtraPayment(
       message: `Order ${order.orderNumber} was marked paid by hand with payment ${byHand}. The provider has now confirmed another payment, ${payment.id}, of ${amountText(payment)}. Do not refund it yet: it may be the buyer's only real payment. First check with the provider or the bank whether the money for payment ${byHand} arrived. The new payment is held, the seller's payout has not changed and the buyer has not been told. If both arrived, queue a refund for payment ${payment.id}. If payment ${byHand} never arrived, do not refund; a developer must correct the records.` });
     return;
   }
+  await announceExtraPayment(db, input);
+}
+
+/** `returned` is the part that the provider already sent back to the buyer. When that is all of it, the refund message says enough. */
+export async function announceExtraPayment(
+  db: AppDatabase,
+  input: { order: OrderRecord; payment: PaymentRecord; sourceEventId: string; returned: number; notificationProvider?: string },
+): Promise<void> {
+  const { order, payment, returned } = input;
+  const now = new Date().toISOString();
+  const held = { amount: payment.amount - returned, currency: payment.currency };
+  const back = amountText({ ...held, amount: returned });
   await alertStaff(db, { type: EXTRA_PAYMENT_ALERT, entityId: payment.id, order, payment, now,
-    message: `Order ${order.orderNumber} was paid more than once. Extra payment ${payment.id} of ${amountText(payment)} is held for the buyer and is not in the seller's payout. Nothing has been refunded. Check it with the provider, then queue a refund for this payment id.` });
-  if (!input.notificationProvider) return;
+    message: `Order ${order.orderNumber} was paid more than once. Extra payment ${payment.id} of ${amountText(payment)} is held for the buyer and is not in the seller's payout. ${returned ? `${back} of it already went back; ${amountText(held)} is still held` : "Nothing has been refunded"}. Check it with the provider, then queue a refund for this payment id.` });
+  if (!input.notificationProvider || held.amount <= 0) return;
   const buyer = await getUser(db, order.buyerId);
+  if (isErasedPhone(buyer.phoneNumber)) return;
+  const holding = (money: string) => returned ? `${back} of it has already gone back, and we are holding the other ${amountText(held)} for you. Our team is checking it.`
+    : `We are holding ${money} for you and our team is checking it.`;
   const body = orderIsClosed(order)
-    ? `We received another payment of ${amountText(payment)} for order ${order.orderNumber}, which was already ${order.status}. We are holding this money for you and our team is checking it. Please do not pay for this order again.`
-    : `We received an extra payment of ${amountText(payment)} for order ${order.orderNumber}, which was already paid. Your order has not changed. We are holding the extra money for you and our team is checking it. Please do not pay again.`;
+    ? `We received another payment of ${amountText(payment)} for order ${order.orderNumber}, which was already ${order.status}. ${holding("this money")} Please do not pay for this order again.`
+    : `We received an extra payment of ${amountText(payment)} for order ${order.orderNumber}, which was already paid. Your order has not changed. ${holding("the extra money")} Please do not pay again.`;
   // The text carries no name, phone or address. If the guard refuses, the payment record and the staff alert stay.
   const disclosure = await guardOutboundDisclosure(db, {
     eventId: input.sourceEventId, purpose: "owner_reply", recipient: { tenantId: "neo", subjectKey: `user:${buyer.id}` }, fields: [],
@@ -125,16 +140,41 @@ export function orderIsClosed(order: Pick<OrderRecord, "status">): boolean {
 /** One link can be charged twice, for example by two bank transfers. Neo keeps one record per link, so staff must settle the second charge. */
 export async function reportSecondCharge(db: AppDatabase, input: { order: OrderRecord; payment: PaymentRecord; transactionId: string }): Promise<void> {
   const { order, payment, transactionId } = input;
-  await alertStaff(db, { type: CHARGED_TWICE_ALERT, entityId: `${payment.id}:${transactionId}`, order, payment, now: new Date().toISOString(),
-    message: `Payment ${payment.id} for order ${order.orderNumber} was charged twice by the provider: transaction ${payment.providerTransactionId}, then transaction ${transactionId}, ${amountText(payment)} each. The second charge is not in the seller's payout or in Neo's books, and Neo has not refunded it. Check both transactions with the provider. You can refund transaction ${transactionId} in the provider's dashboard: while this alert is open, Neo does not take that refund from the order or the seller. Do not use the refund form for it. No page in Neo closes this alert.` });
+  const entityId = `${payment.id}:${transactionId}`;
+  if (await db.queryOne("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND entity_id = $2", [CHARGED_TWICE_ALERT, entityId])) return;
+  const returned = await returnedAmount(db, payment.id);
+  const refund = `refund transaction ${transactionId} in the provider's dashboard: Neo then asks you about that refund before it changes the order or the seller's payout. Do not use the refund form for it. Close this alert when the second charge is settled.`;
+  await alertStaff(db, { type: CHARGED_TWICE_ALERT, entityId, order, payment, now: new Date().toISOString(),
+    message: `Payment ${payment.id} for order ${order.orderNumber} was charged twice by the provider: transaction ${payment.providerTransactionId}, then transaction ${transactionId}, ${amountText(payment)} each. The second charge is not in the seller's payout or in Neo's books${returned
+      ? `. Do not refund anything yet: ${amountText({ amount: returned, currency: payment.currency })} had already gone back on this payment before Neo saw the second charge, and Neo counted it as a return of transaction ${payment.providerTransactionId}. It may have been the second charge. Check both transactions with the provider. If transaction ${transactionId} already went back, do not refund it again; a developer must correct the order and the seller's balance. If it did not, you can ${refund}`
+      : `, and Neo has not refunded it. Check both transactions with the provider. You can ${refund}`}` });
 }
 
-/** While staff settle a second charge, a refund of this payment may be for either charge. */
-export async function isChargedTwice(db: AppDatabase, paymentId: string): Promise<boolean> {
+/**
+ * True when a refund or chargeback of this payment may be about its second charge, because the provider did not name the
+ * first one. This stays true after staff close the alert: the provider can report a refund or a chargeback weeks later.
+ */
+export async function mayBeSecondCharge(db: AppDatabase, payment: PaymentRecord, providerTransactionId: string | undefined): Promise<boolean> {
+  if (providerTransactionId && providerTransactionId === payment.providerTransactionId) return false;
   return Boolean(await db.queryOne(
-    "SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND entity_id LIKE $2 || ':%' AND status = 'open' LIMIT 1",
-    [CHARGED_TWICE_ALERT, paymentId],
+    "SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND entity_id LIKE $2 || ':%' LIMIT 1",
+    [CHARGED_TWICE_ALERT, payment.id],
   ));
+}
+
+/** What the provider already sent back on this payment, by refund or lost chargeback, as far as Neo counted it. */
+export async function returnedAmount(db: AppDatabase, paymentId: string): Promise<number> {
+  const row = await db.queryOne<{ amount: number }>(
+    "SELECT COALESCE(SUM(amount), 0) AS amount FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('succeeded', 'lost')", [paymentId]);
+  return Number(row?.amount ?? 0);
+}
+
+/** Closes the "paid by hand" checks of an order whose own payment is now proven, and returns the payments they were about. */
+export async function closeHandConfirmedChecks(db: AppDatabase, orderId: string): Promise<string[]> {
+  const checks = await db.query<{ id: string; entity_id: string }>(
+    "SELECT alert.id, alert.entity_id FROM financial_operations_alerts alert JOIN payments payment ON payment.id = alert.entity_id WHERE alert.alert_type = $1 AND alert.status = 'open' AND payment.order_id = $2", [HAND_CONFIRMED_ALERT, orderId]);
+  for (const check of checks) await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE id = $2", [new Date().toISOString(), check.id]);
+  return checks.map((check) => check.entity_id);
 }
 
 export async function alertStaff(db: AppDatabase, input: { type: string; entityId: string; message: string; order: OrderRecord; payment: PaymentRecord; now: string }): Promise<void> {

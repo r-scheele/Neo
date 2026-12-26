@@ -65,7 +65,7 @@ export async function retentionMetrics(db: AppDatabase, now = new Date()): Promi
   const funnel = await db.queryOne<{ carts: number; orders: number; purchases: number }>(
     `SELECT COUNT(DISTINCT event.cart_id) AS carts,
             COUNT(DISTINCT order_record.id) AS orders,
-            COUNT(DISTINCT CASE WHEN payment.status = 'confirmed' AND order_record.status NOT IN ('refunded', 'cancelled') THEN order_record.id END) AS purchases
+            COUNT(DISTINCT CASE WHEN payment.status = 'confirmed' AND NOT ${extraPaymentSql("payment")} AND order_record.status NOT IN ('refunded', 'cancelled') THEN order_record.id END) AS purchases
      FROM commerce_retention_events event
      LEFT JOIN orders order_record ON order_record.cart_id = event.cart_id
      LEFT JOIN payments payment ON payment.order_id = order_record.id
@@ -102,7 +102,7 @@ export async function recordExactFollowUpConversion(
      INNER JOIN orders order_record ON order_record.id = $2
      WHERE receipt.id = $1 AND receipt.action_type = 'seller_customer_follow_up' AND receipt.status = 'completed'
        AND order_record.status NOT IN ('cancelled', 'refunded')
-       AND EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'confirmed')
+       AND EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'confirmed' AND NOT ${extraPaymentSql("payment")})
        AND NOT EXISTS (SELECT 1 FROM payments payment WHERE payment.order_id = order_record.id AND payment.status = 'refunded' AND NOT ${extraPaymentSql("payment")})`,
     [input.actionReceiptId, input.orderId],
   );

@@ -1,7 +1,7 @@
 import { createBuyerOrderAuthChallenge } from "../src/commerce/buyer-auth";
 import { createCreatorAuthChallenge } from "../src/shared/creator-auth";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGroupDeal } from "../src/commerce/group-deals";
@@ -32,7 +32,8 @@ import { createAppServer } from "../src/entry/dev-server";
 import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/commerce/disputes";
 import { readEnv, type RuntimeEnv } from "../src/shared/env";
 import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
-import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, submitPaymentReceipt, type PaymentProvider } from "../src/shared/payments";
+import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
+import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, submitPaymentReceipt, type PaymentProvider } from "../src/shared/payments";
 import { createMockPayoutProvider } from "../src/shared/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
 import { riskFlagsForMerchantContext } from "../src/shared/risk";
@@ -3718,6 +3719,42 @@ test("ops admins queue approved refunds through the protected adjustment outbox"
       const sellerCookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
       const sellerPage = await fetch(`${baseUrl}/seller/payouts`, { headers: { cookie: sellerCookie } });
       assert.match(await sellerPage.text(), /Order has a dispute or refund review/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("ops admins answer the questions about a payment link that was charged twice", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const { payment } = checkout;
+    const webhook = (event: Record<string, unknown>) => processPaymentWebhookEvent(db, { provider: "mock", event: { eventId: randomUUID(), providerReference: payment.providerReference, rawPayload: {}, ...event } as never });
+    await db.execute("UPDATE payments SET provider_transaction_id = 'tx-1' WHERE id = $1", [payment.id]);
+    await webhook({ status: "confirmed", providerTransactionId: "tx-2" });
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: "case-1", adjustmentType: "chargeback", amount: payment.amount, currency: "NGN", status: "lost", occurredAt: new Date().toISOString(), rawPayload: {} } });
+    await createUser(db, { phoneNumber: "+2348077770302", roles: ["ops_admin"], name: "Refund Operator" });
+    const server = createAppServer({ db, env: testEnv, paymentProvider: mockPaymentProvider });
+    try {
+      const baseUrl = await listen(server);
+      await fetch(`${baseUrl}/admin/claim`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: "+2348077770302" }) });
+      const cookie = await adminCookieFor(db, baseUrl);
+      const read = async () => await (await fetch(`${baseUrl}/admin/payment-adjustments`, { headers: { cookie } })).text();
+      const alertId = async (type: string) => (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND status = 'open'", [type]))!.id;
+      const body = await read();
+      for (const label of ["Count it against the order", "Leave the order as it is", "Close this alert"]) assert.ok(body.includes(`>${label}</button>`), label);
+      const csrfToken = extractCsrfToken(body);
+      const answer = (values: Record<string, string>, as = cookie) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: as }, body: new URLSearchParams({ action: "decide", ...values }), redirect: "manual" });
+      const held = await alertId("payment_adjustment_held");
+      assert.equal((await answer({ alertId: held, decision: "leave", note: "Second charge." })).status, 403, "a form without the page's token is refused");
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: "Second charge." }, "")).status, 403);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "refund", note: "Second charge." })).status, 400);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: " " })).status, 400, "staff must say what the provider showed");
+      assert.equal(await alertId("payment_adjustment_held"), held);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: "The case is about tx-2." })).status, 303);
+      assert.equal((await answer({ csrfToken, alertId: await alertId("payment_charged_twice"), decision: "close", note: "tx-2 went back." })).status, 303);
+      assert.doesNotMatch(await read(), /name="decision"/);
+      assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
     } finally {
       await close(server);
     }

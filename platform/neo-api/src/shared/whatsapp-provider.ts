@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { isErasedPhone } from "./domain";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
 import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
@@ -696,6 +697,8 @@ function metaInboundPhoneNumber(phoneNumber: string): string {
 }
 
 function metaRecipientPhoneNumber(phoneNumber: string): string {
+  // Its digits can look like a stranger's number.
+  if (isErasedPhone(phoneNumber)) throw new Error("WhatsApp recipient was erased; nothing was sent.");
   const digits = required(phoneNumber, "Meta WhatsApp recipient phone number").replace(/\D/g, "");
 
   if (!digits) {

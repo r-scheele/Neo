@@ -6,8 +6,8 @@ import { getMerchant, getUser } from "./commerce";
 import { latestReturnCaseForOrder } from "./disputes";
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
-import type { Currency, PaymentProviderName } from "../shared/domain";
-import { alertStaff, amountText, isChargedTwice, isExtraPayment, orderIsClosed, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
+import { isErasedPhone, type Currency, type PaymentProviderName } from "../shared/domain";
+import { alertStaff, amountText, CHARGED_TWICE_ALERT, isExtraPayment, mayBeSecondCharge, orderIsClosed, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
 import {
   platformClearingBalance,
   postPaymentAdjustmentLedger,
@@ -22,6 +22,7 @@ import { cancelQueuedPayoutTransfers, withOrderPayoutLocks } from "../shared/pay
 import {
   getPayment,
   lockPaymentWithOrder,
+  NO_REFUND_REFERENCE,
   type PaymentAdjustmentWebhookEvent,
   type PaymentProvider,
   type PaymentRecord,
@@ -235,7 +236,7 @@ export async function processPaymentAdjustmentInboxEvent(db: AppDatabase, inbox:
 
 export async function processPaymentAdjustmentEvent(
   db: AppDatabase,
-  input: { provider: PaymentProviderName; event: PaymentAdjustmentWebhookEvent; inboxEventId?: string; notificationProvider?: string; actor?: AuditActor },
+  input: { provider: PaymentProviderName; event: PaymentAdjustmentWebhookEvent; inboxEventId?: string; notificationProvider?: string; actor?: AuditActor; countedByStaff?: boolean },
 ): Promise<{ outcome: "applied" | "observed" | "duplicate" | "conflict" | "unmatched"; payment?: PaymentRecord; order?: OrderRecord }> {
   const existing = await db.queryOne<{ outcome: "applied" | "observed" | "duplicate" | "conflict" | "unmatched"; payment_id: string | null }>(
     "SELECT outcome, payment_id FROM payment_adjustment_evidence WHERE provider = $1 AND provider_event_id = $2",
@@ -279,9 +280,13 @@ export async function processPaymentAdjustmentEvent(
     // An extra payment never paid for the order, so nothing below may change the order, its payout or the seller's balance.
     const isExtra = await isExtraPayment(transaction, payment.id);
     const allocation = await adjustmentAllocation(transaction, order, payment, isExtra);
-    let attempt = await findAttempt(transaction, payment.id, input.event.providerCaseReference);
-    if (["succeeded", "lost"].includes(input.event.status) && !isRefundNeoSent(attempt, input.event) && await isChargedTwice(transaction, payment.id)) {
-      return await holdForStaff(transaction, input, payment, order);
+    const attempt = await findAttempt(transaction, payment.id, input.event);
+    if (!input.countedByStaff && !isRefundNeoSent(attempt, input.event)) {
+      const decision = await staffDecision(transaction, payment.id, input.event.providerCaseReference);
+      if (decision === "leave" || (!decision && await mayBeSecondCharge(transaction, payment, input.event.providerTransactionId))) {
+        const kept = await keepApart(transaction, { ...input, decision, attempt }, payment, order);
+        if (kept) return kept;
+      }
     }
     let owners: SettlementAdjustmentOwners;
     if (attempt) {
@@ -295,12 +300,12 @@ export async function processPaymentAdjustmentEvent(
     }
     const actor: AuditActor = { actorType: "provider", actorId: input.provider };
     if (input.event.status === "pending" || input.event.status === "not_found") {
-      if (attempt) await markAttemptReconciling(transaction, attempt.id, input.event.status === "not_found" ? "Provider did not find the refund; operations evidence is required and no replay was issued." : "Provider reports the refund is pending.", input.event.providerCaseReference);
+      if (attempt) await markAttemptReconciling(transaction, attempt.id, input.event.status === "not_found" ? "Provider did not find the refund; operations evidence is required and no replay was issued." : "Provider reports the refund is pending.", newReference(attempt, input.event));
       await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "observed", input.event.status === "not_found" ? "Provider did not find the refund; no replay was issued." : "Provider adjustment remains pending.");
       return { outcome: "observed", payment, order };
     }
     if (input.event.status === "failed") {
-      if (attempt) await failAttempt(transaction, attempt.id, "Provider reported the refund failed.", input.event.providerCaseReference);
+      if (attempt) await failAttempt(transaction, attempt.id, "Provider reported the refund failed.", newReference(attempt, input.event));
       await releaseSettlementReserve(transaction, { providerCaseReference: attempt ? `refund-attempt:${attempt.id}` : input.event.providerCaseReference, occurredAt: input.event.occurredAt });
       await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", "Provider failure released the reserved settlement without moving money.");
       return { outcome: "applied", payment: await getPayment(transaction, payment.id), order: await getOrder(transaction, order.id) };
@@ -324,6 +329,7 @@ export async function processPaymentAdjustmentEvent(
       await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", isExtra ? "Chargeback on an extra payment was won; the money is still held for the buyer."
         : "Chargeback was won and its reserve was released; the payout goes through the normal checks again.");
       if (!isExtra) await restoreOrderAfterWonChargeback(transaction, payment.id, actor);
+      await closeQuestions(transaction, payment.id, input.event.providerCaseReference);
       return { outcome: "applied", payment, order: await getOrder(transaction, order.id) };
     }
 
@@ -349,6 +355,7 @@ export async function processPaymentAdjustmentEvent(
       await transaction.execute("UPDATE payment_adjustment_attempts SET status = 'succeeded', provider_reference = COALESCE(provider_reference, $1), provider_case_reference = $2, failure_reason = NULL, completed_at = $3, updated_at = $4 WHERE id = $5 AND status IN ('queued', 'processing', 'reconciling')", [input.event.providerCaseReference, input.event.providerCaseReference, input.event.occurredAt, new Date().toISOString(), attempt.id]);
     }
     await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", "Provider adjustment posted once against the original settlement allocation.");
+    await closeQuestions(transaction, payment.id, input.event.providerCaseReference);
     if (ledger.negativeBalances.length > 0) await createOperationsAlert(transaction, {
       type: "negative_settlement_balance", entityType: "payment", entityId: payment.id, severity: "critical",
       message: "A provider adjustment exceeded unpaid settlement and created a visible owner recovery balance.",
@@ -428,12 +435,12 @@ async function appliedOwners(db: AppDatabase, paymentId: string): Promise<Settle
   return rows.reduce((sum, row) => addOwners(sum, JSON.parse(row.owner_allocation_json) as SettlementAdjustmentOwners), zeroOwners());
 }
 
-async function findAttempt(db: AppDatabase, paymentId: string, providerCaseReference: string): Promise<PaymentAdjustmentAttempt | undefined> {
+async function findAttempt(db: AppDatabase, paymentId: string, event: PaymentAdjustmentWebhookEvent): Promise<PaymentAdjustmentAttempt | undefined> {
   const row = await db.queryOne<AttemptRow>(
     `SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1
-     AND (provider_reference = $2 OR provider_case_reference = $2 OR status IN ('queued', 'processing', 'reconciling'))
-     ORDER BY CASE WHEN provider_reference = $2 OR provider_case_reference = $2 THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
-    [paymentId, providerCaseReference],
+     AND (provider_reference IN ($2, $3) OR provider_case_reference IN ($2, $3) OR status IN ('queued', 'processing', 'reconciling'))
+     ORDER BY CASE WHEN provider_reference IN ($2, $3) OR provider_case_reference IN ($2, $3) THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
+    [paymentId, event.providerCaseReference, event.providerRefundId ?? event.providerCaseReference],
   );
   return row ? mapAttempt(row) : undefined;
 }
@@ -475,10 +482,14 @@ async function recordBeforePayment(db: AppDatabase, input: Parameters<typeof ins
 }
 
 /** What the provider reported for a payment before its confirmation. Earlier versions applied it at once. */
-export async function adjustmentsBeforePayment(db: AppDatabase, paymentId: string): Promise<{ waiting: boolean; applied: boolean }> {
-  const rows = await db.query<{ note: string; outcome: string; provider_status: string }>("SELECT note, outcome, provider_status FROM payment_adjustment_evidence WHERE payment_id = $1", [paymentId]);
-  return { waiting: rows.some((row) => row.note === BEFORE_PAYMENT_NOTE),
-    applied: rows.some((row) => row.outcome === "applied" && ["succeeded", "lost"].includes(row.provider_status)) };
+export async function adjustmentsBeforePayment(db: AppDatabase, payment: PaymentRecord): Promise<{ returned: number; applied: boolean }> {
+  const rows = (await db.query<{ note: string; outcome: string; provider_status: string; amount: number; currency: string }>(
+    "SELECT note, outcome, provider_status, amount, currency FROM payment_adjustment_evidence WHERE payment_id = $1 ORDER BY created_at, id", [payment.id]))
+    .filter((row) => ["succeeded", "lost"].includes(row.provider_status));
+  // The same order and the same limit as when they are applied, so this is the amount that will have gone back.
+  const returned = rows.filter((row) => row.note === BEFORE_PAYMENT_NOTE && row.currency === payment.currency)
+    .reduce((sum, row) => sum + row.amount <= payment.amount ? sum + row.amount : sum, 0);
+  return { returned, applied: rows.some((row) => row.outcome === "applied") };
 }
 
 export async function reportPaymentAfterRefund(db: AppDatabase, { order, payment }: { order: OrderRecord; payment: PaymentRecord }): Promise<void> {
@@ -486,14 +497,23 @@ export async function reportPaymentAfterRefund(db: AppDatabase, { order, payment
     message: `The provider confirmed payment ${payment.id} of ${amountText(payment)} for order ${order.orderNumber} after its refund was already recorded. Neo did not hold the money or tell the buyer. The old refund may have changed the order and the seller's balance by mistake, so a developer must check the records. Do not refund this payment again.` });
 }
 
+type ReportedAdjustmentRow = {
+  provider_event_id: string; provider_case_reference: string; adjustment_type: PaymentAdjustmentWebhookEvent["adjustmentType"];
+  provider_status: PaymentAdjustmentWebhookEvent["status"]; amount: number; currency: Currency; occurred_at: string;
+};
+
+/** An event that was recorded but not applied, to run again under its own id. */
+function reportedEvent(row: ReportedAdjustmentRow, payment: PaymentRecord, eventId: string): PaymentAdjustmentWebhookEvent {
+  return { kind: "adjustment", eventId, providerReference: payment.providerReference, providerCaseReference: row.provider_case_reference, adjustmentType: row.adjustment_type,
+    status: row.provider_status, amount: row.amount, currency: row.currency, occurredAt: row.occurred_at, rawPayload: {} };
+}
+
 /** Applies what was reported before the payment was confirmed. Safe to repeat. Call it without holding the payment's row lock. */
 export async function applyAdjustmentsBeforePayment(db: AppDatabase, payment: PaymentRecord, notificationProvider?: string): Promise<boolean> {
-  const rows = await db.query<{ provider_event_id: string; provider_case_reference: string; adjustment_type: PaymentAdjustmentWebhookEvent["adjustmentType"]; provider_status: PaymentAdjustmentWebhookEvent["status"]; amount: number; currency: Currency; occurred_at: string }>(
+  const rows = await db.query<ReportedAdjustmentRow>(
     "SELECT * FROM payment_adjustment_evidence WHERE payment_id = $1 AND note = $2 ORDER BY created_at, id", [payment.id, BEFORE_PAYMENT_NOTE]);
   for (const row of rows) {
-    await processPaymentAdjustmentEvent(db, { provider: payment.provider, notificationProvider, event: { kind: "adjustment", eventId: `${row.provider_event_id}:after-payment`,
-      providerReference: payment.providerReference, providerCaseReference: row.provider_case_reference, adjustmentType: row.adjustment_type, status: row.provider_status,
-      amount: row.amount, currency: row.currency, occurredAt: row.occurred_at, rawPayload: {} } });
+    await processPaymentAdjustmentEvent(db, { provider: payment.provider, notificationProvider, event: reportedEvent(row, payment, `${row.provider_event_id}:after-payment`) });
     await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND entity_id = $3 AND status = 'open'",
       [new Date().toISOString(), BEFORE_PAYMENT_ALERT, `${payment.id}:${row.provider_event_id}`]);
   }
@@ -502,17 +522,125 @@ export async function applyAdjustmentsBeforePayment(db: AppDatabase, payment: Pa
 
 /** A queued refund has not reached the provider yet, and one with another reference is not this one. */
 function isRefundNeoSent(attempt: PaymentAdjustmentAttempt | undefined, event: PaymentAdjustmentWebhookEvent): boolean {
-  if (!attempt) return false;
-  return attempt.providerReference ? attempt.providerReference === event.providerCaseReference : attempt.status !== "queued";
+  if (!attempt || event.adjustmentType !== "refund") return false;
+  if (!attempt.providerReference) return attempt.status !== "queued";
+  return [event.providerCaseReference, event.providerRefundId].includes(attempt.providerReference);
 }
 
-/** The provider names only the link, not which of its two charges went back, so a person must look. */
-async function holdForStaff(db: AppDatabase, input: Parameters<typeof insertEvidence>[1], payment: PaymentRecord, order: OrderRecord) {
-  const { event } = input;
-  await insertEvidence(db, input, payment.id, undefined, zeroOwners(), "conflict", "Payment was charged twice and Neo did not start this; not applied.");
-  await alertStaff(db, { type: "payment_adjustment_held", entityId: `${payment.id}:${event.providerCaseReference}`, order, payment, now: new Date().toISOString(),
-    message: `The provider reported a ${event.adjustmentType} of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice and Neo did not start this ${event.adjustmentType}, so Neo did not apply it to the order or the seller's payout. Check with the provider which transaction was returned. If it was the second charge, nothing more is needed. If it was the order's own payment, a developer must correct the records.` });
+/** The reference from the provider's answer to our refund stays: polling needs it, and an event can carry another one or none. */
+function newReference(attempt: PaymentAdjustmentAttempt, event: PaymentAdjustmentWebhookEvent): string | undefined {
+  return attempt.providerReference || event.providerCaseReference.startsWith(NO_REFUND_REFERENCE) ? undefined : event.providerCaseReference;
+}
+
+const HELD_ALERT = "payment_adjustment_held";
+const HELD_NOTE = "Payment was charged twice and this may be about the second charge; not applied. Staff must choose.";
+const LEFT_NOTE = "Staff chose: not about the order's own charge. The order and the seller's payout do not change.";
+const COUNTED = ":counted-by-staff";
+const CHOOSE = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. "Leave the order as it is": it is about the second charge, or it is already counted.`;
+
+/** What staff chose for this refund or chargeback. Later events about the same one follow it. */
+async function staffDecision(db: AppDatabase, paymentId: string, caseReference: string): Promise<"count" | "leave" | undefined> {
+  const row = await db.queryOne<{ note: string }>(
+    "SELECT note FROM payment_adjustment_evidence WHERE payment_id = $1 AND provider_case_reference = $2 AND (note = $3 OR provider_event_id LIKE '%' || $4) LIMIT 1",
+    [paymentId, caseReference, LEFT_NOTE, COUNTED]);
+  return row && (row.note === LEFT_NOTE ? "leave" : "count");
+}
+
+/** The chargeback opened before Neo knew of the second charge, so the order is already disputed and its payout is on hold. */
+async function openedOnOrder(db: AppDatabase, paymentId: string, caseReference?: string) {
+  return await db.query<{ provider_event_id: string; provider_case_reference: string; amount: number }>(
+    `SELECT opened.provider_event_id, opened.provider_case_reference, opened.amount FROM payment_adjustment_evidence opened
+     WHERE opened.payment_id = $1 AND opened.provider_status = 'opened' AND opened.outcome = 'observed' AND opened.note <> ALL($2::text[])
+       AND ($3::text IS NULL OR opened.provider_case_reference = $3)
+       AND NOT EXISTS (SELECT 1 FROM payment_adjustment_evidence ended WHERE ended.payment_id = $1 AND ended.provider_case_reference = opened.provider_case_reference
+         AND ((ended.outcome = 'applied' AND ended.provider_status IN ('won', 'lost')) OR ended.note = $4))`,
+    [paymentId, [HELD_NOTE, LEFT_NOTE, BEFORE_PAYMENT_NOTE], caseReference ?? null, LEFT_NOTE]);
+}
+
+/**
+ * The provider did not name the order's own charge, so this may be about the second one. It does not touch the order, and
+ * a person must choose. Returns nothing for a won chargeback that did change the order: the normal steps undo that.
+ */
+async function keepApart(db: AppDatabase, input: Parameters<typeof insertEvidence>[1] & { decision?: "count" | "leave"; attempt?: PaymentAdjustmentAttempt }, payment: PaymentRecord, order: OrderRecord) {
+  const { event, attempt } = input;
+  const onHold = (await openedOnOrder(db, payment.id, event.providerCaseReference)).length > 0;
+  if (event.status === "won" && onHold) return undefined;
+  const isQuestion = !input.decision && (["opened", "succeeded", "lost"].includes(event.status) || (event.status === "failed" && attempt?.status === "reconciling"));
+  await insertEvidence(db, input, payment.id, undefined, zeroOwners(), isQuestion ? "conflict" : "observed", input.decision ? LEFT_NOTE : isQuestion ? HELD_NOTE : "Payment was charged twice and Neo did not start this; nothing to change.");
+  if (isQuestion || event.status === "won") await closeQuestions(db, payment.id, event.providerCaseReference);
+  if (!isQuestion) return { outcome: "observed" as const, payment, order };
+  const what = event.status === "opened" ? `opened a ${event.adjustmentType}` : event.status === "failed" ? `reported a failed ${event.adjustmentType}` : `reported a ${event.status === "lost" ? "lost " : ""}${event.adjustmentType}`;
+  await alertStaff(db, { type: HELD_ALERT, entityId: `${payment.id}:${event.eventId}`, order, payment, now: new Date().toISOString(),
+    message: `The provider ${what} of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and ${event.providerTransactionId
+      ? `the provider named transaction ${event.providerTransactionId}, not the order's own transaction ${payment.providerTransactionId}` : "the provider did not say which charge it is about"}. ${onHold
+      ? "The chargeback opened before Neo knew of the second charge, so the order is disputed and the seller's payout is on hold until you choose."
+      : "Neo did not change the order or the seller's payout."}${event.adjustmentType === "refund" && attempt && ["processing", "reconciling"].includes(attempt.status)
+      ? ` Neo also sent its own refund of ${amountText(attempt)} on this payment and waits for the answer. Poll it first, under "Adjustment attempts". If this is the same refund, choose "Leave the order as it is".` : ""} ${CHOOSE}` });
   return { outcome: "conflict" as const, payment, order };
+}
+
+/** Staff can say at once which charge an open chargeback is about, instead of leaving the order disputed until it ends. */
+export async function askAboutOpenChargebacks(db: AppDatabase, { order, payment }: { order: OrderRecord; payment: PaymentRecord }): Promise<void> {
+  if (await isExtraPayment(db, payment.id)) return;
+  for (const opened of await openedOnOrder(db, payment.id)) {
+    if (await staffDecision(db, payment.id, opened.provider_case_reference)) continue;
+    await alertStaff(db, { type: HELD_ALERT, entityId: `${payment.id}:${opened.provider_event_id}`, order, payment, now: new Date().toISOString(),
+      message: `A chargeback of ${amountText({ amount: opened.amount, currency: payment.currency })} was already open on payment ${payment.id} for order ${order.orderNumber} when the provider reported a second charge. The order is disputed and the seller's payout is on hold. ${CHOOSE}` });
+  }
+}
+
+async function closeQuestions(db: AppDatabase, paymentId: string, caseReference: string): Promise<void> {
+  await db.execute(
+    `UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND status = 'open'
+     AND entity_id IN (SELECT payment_id || ':' || provider_event_id FROM payment_adjustment_evidence WHERE payment_id = $3 AND provider_case_reference = $4)`,
+    [new Date().toISOString(), HELD_ALERT, paymentId, caseReference]);
+}
+
+export type ChargedTwiceDecision = "count" | "leave" | "close";
+
+/** Staff finish an alert about a link that was charged twice. "close" is for the charged-twice alert itself. Nothing here moves money at the provider. */
+export async function decideChargedTwice(db: AppDatabase, input: { actor: AuditActor; alertId: string; decision: ChargedTwiceDecision; note: string; notificationProvider?: string }): Promise<void> {
+  await assertFinanceAdmin(db, input.actor);
+  const note = required(input.note, "Decision note");
+  const alert = await db.queryOne<{ alert_type: string; entity_id: string }>("SELECT alert_type, entity_id FROM financial_operations_alerts WHERE id = $1 AND entity_type = 'payment' AND status = 'open'", [input.alertId]);
+  if (!alert) throw new Error("This alert is already closed.");
+  const paymentId = alert.entity_id.split(":")[0]!;
+  const audit = async (session: AppDatabase) => await insertAuditLogAsync(session, { actor: input.actor, action: "payment.charged_twice_decided", entityType: "payment", entityId: paymentId,
+    before: null, after: { alertId: input.alertId, alertType: alert.alert_type, decision: input.decision, note } });
+  if (input.decision === "close") {
+    if (alert.alert_type !== CHARGED_TWICE_ALERT) throw new Error("This alert needs a choice between counting and leaving.");
+    await db.transaction(async (transaction) => {
+      const closed = await transaction.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE id = $2 AND status = 'open'", [new Date().toISOString(), input.alertId]);
+      if (Number(closed.changes) === 1) await audit(transaction);
+    });
+    return;
+  }
+  const held = alert.alert_type === HELD_ALERT ? await db.queryOne<ReportedAdjustmentRow & { provider: PaymentProviderName; note: string }>(
+    "SELECT * FROM payment_adjustment_evidence WHERE payment_id = $1 AND payment_id || ':' || provider_event_id = $2", [paymentId, alert.entity_id]) : undefined;
+  if (!held) throw new Error("This alert cannot be decided here.");
+  const payment = await getPayment(db, paymentId);
+  const event = reportedEvent(held, payment, input.decision === "leave" ? `${held.provider_event_id}:left-by-staff` : `${held.provider_event_id}${COUNTED}`);
+  if (input.decision === "count") {
+    if (held.provider_status === "failed") throw new Error("This refund failed, so there is nothing to count. Poll Neo's own refund if one is waiting.");
+    if (held.adjustment_type === "refund" && await db.queryOne("SELECT id FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling')", [payment.id])) {
+      throw new Error("Neo's own refund of this payment is still waiting for an answer. Poll it first, so one refund is not counted twice.");
+    }
+  }
+  await withOrderPayoutLocks(db, payment.id, payment.orderId, async () => await db.transaction(async (transaction) => {
+    await lockPaymentWithOrder(transaction, { id: payment.id });
+    if (!await transaction.queryOne("SELECT id FROM financial_operations_alerts WHERE id = $1 AND status = 'open'", [input.alertId])) throw new Error("This alert is already closed.");
+    if (input.decision === "leave") {
+      await insertEvidence(transaction, { provider: held.provider, event, actor: input.actor }, payment.id, undefined, zeroOwners(), "observed", LEFT_NOTE);
+      await releaseSettlementReserve(transaction, { providerCaseReference: event.providerCaseReference, occurredAt: new Date().toISOString() });
+      if (!await isExtraPayment(transaction, payment.id)) await restoreOrderAfterWonChargeback(transaction, payment.id, input.actor);
+    } else {
+      // The seller was already told about a chargeback that changed the order when it opened.
+      const result = await processPaymentAdjustmentEvent(transaction, { provider: held.provider, event, actor: input.actor, countedByStaff: true, notificationProvider: held.note === HELD_NOTE ? input.notificationProvider : undefined });
+      if (!["applied", "observed"].includes(result.outcome)) throw new Error("Neo could not count this against the order: it does not fit what is left of the payment. Nothing was changed.");
+    }
+    await closeQuestions(transaction, payment.id, event.providerCaseReference);
+    await audit(transaction);
+  }));
 }
 
 const CHARGEBACK_ORDER_STATUSES = ["paid", "delivered", "completed", "refund_requested"];
@@ -525,7 +653,8 @@ async function markOrderDisputed(db: AppDatabase, order: OrderRecord, actor: Aud
 }
 
 /**
- * Returns a disputed order to the status it had before the chargeback, once every chargeback has ended with a win.
+ * Returns a disputed order to the status it had before the chargeback, once every chargeback has ended with a win,
+ * or staff found that it was about a second charge of the same link.
  * This moves no money. The payout's normal eligibility checks read the order again. Call it under the payment lock.
  */
 export async function restoreOrderAfterWonChargeback(db: AppDatabase, paymentId: string, actor: AuditActor): Promise<boolean> {
@@ -534,12 +663,12 @@ export async function restoreOrderAfterWonChargeback(db: AppDatabase, paymentId:
   if (payment.status !== "confirmed" || order.status !== "disputed" || await latestReturnCaseForOrder(db, order.id)) return false;
   const cases = await db.queryOne<{ won: number; open: number; refunds: number }>(
     `SELECT
-       (SELECT COUNT(*) FROM payment_adjustment_evidence WHERE payment_id = $1 AND provider_status = 'won' AND outcome = 'applied') AS won,
-       (SELECT COUNT(*) FROM payment_adjustment_evidence opened WHERE opened.payment_id = $1 AND opened.provider_status = 'opened'
-          AND NOT EXISTS (SELECT 1 FROM payment_adjustment_evidence ended WHERE ended.payment_id = $1 AND ended.outcome = 'applied'
-            AND ended.provider_status IN ('won', 'lost') AND ended.provider_case_reference = opened.provider_case_reference)) AS open,
+       (SELECT COUNT(*) FROM payment_adjustment_evidence WHERE payment_id = $1 AND ((provider_status = 'won' AND outcome = 'applied') OR note = $2)) AS won,
+       (SELECT COUNT(*) FROM payment_adjustment_evidence opened WHERE opened.payment_id = $1 AND opened.provider_status = 'opened' AND opened.note <> $3
+          AND NOT EXISTS (SELECT 1 FROM payment_adjustment_evidence ended WHERE ended.payment_id = $1
+            AND ((ended.outcome = 'applied' AND ended.provider_status IN ('won', 'lost')) OR ended.note = $2) AND ended.provider_case_reference = opened.provider_case_reference)) AS open,
        (SELECT COUNT(*) FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling')) AS refunds`,
-    [paymentId],
+    [paymentId, LEFT_NOTE, HELD_NOTE],
   );
   if (!cases || Number(cases.won) === 0 || Number(cases.open) > 0 || Number(cases.refunds) > 0) return false;
   // Only the chargeback's own change is undone. If the order changed again for another reason, it stays disputed.
@@ -605,6 +734,7 @@ async function queueAdjustmentNotifications(
   // The seller was never credited for an extra payment, so there is nothing to tell them.
   const notices = input.isExtra ? [[buyer.phoneNumber, buyerBody]] as const : [[buyer.phoneNumber, buyerBody], [owner.phoneNumber, sellerBody]] as const;
   for (const [recipient, body] of notices) {
+    if (isErasedPhone(recipient)) continue;
     await enqueueOutboxCommand(db, {
       commandType: "whatsapp_send",
       aggregateType: "payment_adjustment_notice",
@@ -623,6 +753,7 @@ async function queueChargebackOpenedNotification(
 ) {
   const merchant = await getMerchant(db, input.order.merchantId);
   const owner = await getUser(db, merchant.ownerUserId);
+  if (isErasedPhone(owner.phoneNumber)) return;
   const amount = `${input.event.currency} ${(input.event.amount / 100).toFixed(2)}`;
   await enqueueOutboxCommand(db, {
     commandType: "whatsapp_send", aggregateType: "payment_adjustment_notice", aggregateId: input.payment.id,

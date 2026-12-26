@@ -139,7 +139,7 @@ import {
   type PaymentRecord,
   type PaymentReceiptRecord,
 } from "../shared/payments";
-import { paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type PaymentAdjustmentAttempt } from "../commerce/payment-adjustments";
+import { decideChargedTwice, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, queuePaymentRefund, type ChargedTwiceDecision, type PaymentAdjustmentAttempt } from "../commerce/payment-adjustments";
 import { recipientSettlementBalance, settlementNegativeBalance, type SettlementNegativeBalance } from "../shared/finance/ledger";
 import {
   acknowledgeFinancialReconciliationCase,
@@ -1093,7 +1093,15 @@ async function adminWebResponse(
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
     const form = new URLSearchParams(rawBody);
+    const notificationProvider = request?.whatsappProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta");
     try {
+      if (form.get("action") === "decide") {
+        const decision = form.get("decision") ?? "";
+        if (!["count", "leave", "close"].includes(decision)) throw new Error("Choose what to do with this alert.");
+        await decideChargedTwice(db, { actor: { actorType: "admin", actorId: session.user.id }, alertId: required(form.get("alertId") ?? undefined, "Alert"), decision: decision as ChargedTwiceDecision,
+          note: form.get("note") ?? "", notificationProvider });
+        return redirectResponse("/admin/payment-adjustments");
+      }
       const provider = request?.paymentProvider ?? createPaymentProviderFromEnv(env);
       if (form.get("action") === "poll") {
         await pollPaymentAdjustmentAttempt(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: required(form.get("attemptId") ?? undefined, "Refund attempt"), provider, note: required(form.get("note") ?? undefined, "Polling note") });
@@ -1115,7 +1123,7 @@ async function adminWebResponse(
         owners,
         reason: required(form.get("reason") ?? undefined, "Refund reason"),
         callbackUrl: new URL(`/webhooks/${provider.name}`, applicationUrl(env)).toString(),
-        notificationProvider: request?.whatsappProvider?.name ?? (env.MOCK_WHATSAPP_PROVIDER ? "mock" : "meta"),
+        notificationProvider,
         traceId: `admin-refund:${session.session.id}`,
         refundsEnabled: env.PAYMENT_REFUNDS_ENABLED ?? false,
       });
@@ -4682,6 +4690,16 @@ function renderAdminPayoutExecutionPage(
   </section></main>`);
 }
 
+/** The two alerts about a link that was charged twice end with a choice by staff. */
+function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): string {
+  const choices = alert.alert_type === "payment_adjustment_held" ? [["count", "Count it against the order"], ["leave", "Leave the order as it is"]]
+    : alert.alert_type === "payment_charged_twice" ? [["close", "Close this alert"]] : [];
+  if (!choices.length) return "";
+  return `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">
+    <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
+    <div class="actions">${choices.map(([value, label]) => `<button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</div></form>`;
+}
+
 function renderAdminPaymentAdjustmentsPage(
   page: Awaited<ReturnType<typeof paymentAdjustmentOperationsPage>>,
   session: AdminSessionContext,
@@ -4698,7 +4716,7 @@ function renderAdminPaymentAdjustmentsPage(
         <label>Merchant NGN <input name="merchantAmount" inputmode="decimal"></label><label>Creator NGN <input name="creatorAmount" inputmode="decimal"></label>
         <label>Courier NGN <input name="courierAmount" inputmode="decimal"></label><label>Neo NGN <input name="neoAmount" inputmode="decimal"></label></details>
       <button class="primary" type="submit">Check balances and queue provider refund</button></form></section>
-    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>`).join("")}</section>` : ""}
+    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>${chargedTwiceForm(alert, csrfToken)}`).join("")}</section>` : ""}
     ${page.negativeBalances.length ? `<section class="seller-panel"><h2>Outstanding recovery balances</h2>${page.negativeBalances.map((balance) => `<p><strong>${escapeHtml(titleCase(String(balance.owner_type)))}</strong> ${escapeHtml(String(balance.owner_id))} · ${formatPrice(Number(balance.amount), String(balance.currency))}</p>`).join("")}</section>` : ""}
     <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><button class="secondary" type="submit">Poll provider without replay</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
     <section class="seller-panel"><h2>Immutable provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>
