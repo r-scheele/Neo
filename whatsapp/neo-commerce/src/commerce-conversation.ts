@@ -3339,6 +3339,7 @@ export async function processWhatsAppPaymentWebhook(
   const result = await processPaymentWebhook(db, {
     provider: input.provider,
     payload: input.payload,
+    notificationProvider: (input.whatsappProvider ?? mockWhatsAppProvider).name,
   });
 
   if (result.payment.status !== "confirmed" || result.order.status !== "paid") {
@@ -3358,7 +3359,7 @@ export async function processWhatsAppPaymentEvent(
   db: AppDatabase,
   input: { provider: PaymentProvider["name"]; event: PaymentWebhookEvent; whatsappProvider?: WhatsAppProvider; appUrl?: string },
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean; outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
-  const result = await processPaymentWebhookEvent(db, { provider: input.provider, event: input.event });
+  const result = await processPaymentWebhookEvent(db, { provider: input.provider, event: input.event, notificationProvider: (input.whatsappProvider ?? mockWhatsAppProvider).name });
   if (result.payment.status !== "confirmed" || result.order.status !== "paid") return result;
   const notifications = await ensureWhatsAppPaymentConfirmations(db, {
     order: result.order,
@@ -3379,7 +3380,7 @@ async function ensureWhatsAppPaymentConfirmations(
     logisticsProvider?: LogisticsProvider;
   },
 ): Promise<{ outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
-  // An extra payment did not pay this order, so it must not be announced as the order's payment.
+  // An extra payment did not pay this order, so it must not be announced as the order's payment. The buyer gets its own message.
   if (input.order.paymentId !== input.payment.id) return {};
   const user = await getUser(db, input.order.buyerId);
   const merchant = await getMerchant(db, input.order.merchantId);

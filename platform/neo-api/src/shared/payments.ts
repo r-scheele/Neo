@@ -1198,17 +1198,18 @@ export async function processPaymentWebhook(
     provider?: PaymentProvider;
     payload: unknown;
     actor?: AuditActor;
+    notificationProvider?: string;
   },
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean }> {
   const provider = input.provider ?? mockPaymentProvider;
   const event = provider.parseWebhook(input.payload);
   if (event.kind === "adjustment") throw new Error("Payment adjustment events must use the durable adjustment processor.");
-  return await processPaymentWebhookEvent(db, { provider: provider.name, event, actor: input.actor });
+  return await processPaymentWebhookEvent(db, { provider: provider.name, event, actor: input.actor, notificationProvider: input.notificationProvider });
 }
 
 export async function processPaymentWebhookEvent(
   db: AppDatabase,
-  input: { provider: PaymentProviderName; event: PaymentWebhookEvent; actor?: AuditActor },
+  input: { provider: PaymentProviderName; event: PaymentWebhookEvent; actor?: AuditActor; notificationProvider?: string },
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean }> {
   const providerName = input.provider;
   const event = input.event;
@@ -1297,7 +1298,7 @@ export async function processPaymentWebhookEvent(
       ? await isExtraPayment(transaction, beforePayment.id)
       : await orderPaidByAnotherPayment(transaction, beforePayment));
     if (isExtra) {
-      await holdExtraPayment(transaction, { order: beforeOrder, payment: afterPayment, sourceEventId: `${providerName}:${event.eventId}` });
+      await holdExtraPayment(transaction, { order: beforeOrder, payment: afterPayment, sourceEventId: `${providerName}:${event.eventId}`, notificationProvider: input.notificationProvider });
       return { payment: afterPayment, order: beforeOrder, duplicate: false };
     }
 

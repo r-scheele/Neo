@@ -316,11 +316,13 @@ test("a chargeback on an extra payment leaves the order and the seller alone", a
   }
 });
 
-test("an extra payment is not announced as the order's payment", async () => {
+test("the buyer is told once about an extra payment, and not that it paid the order", async () => {
   const order = await placeOrder();
   const old = await open(order.id);
   await send(db, old, "expired");
   const paying = await open(order.id);
+  const notices = async (paymentId: string) => (await db.query<{ payload: string }>("SELECT canonical_payload_json AS payload FROM outbox_commands WHERE command_type = 'whatsapp_send' AND aggregate_id = $1 ORDER BY ordering_sequence", [paymentId]))
+    .map((notice) => JSON.parse(notice.payload).message);
   const event = (payment: PaymentRecord) => ({ provider: "mock" as const, event: { eventId: randomUUID(), providerReference: payment.providerReference, status: "confirmed" as const, rawPayload: {} } });
   assert.ok((await processWhatsAppPaymentEvent(db, event(paying))).outboundMessage);
   const messages = async () => Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))!.count);
@@ -331,6 +333,25 @@ test("an extra payment is not announced as the order's payment", async () => {
   assert.equal(await messages(), sent);
   const chat = await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM chat_sessions WHERE state = 'buyer_order_paid' AND metadata_json LIKE '%' || $1 || '%'", [order.id]);
   assert.equal(JSON.parse(chat!.metadata_json).buyerDiscovery.paymentId, paying.id);
+
+  const received = { toPhoneNumber: shop.buyerPhone, messageType: "text",
+    body: `We received an extra payment of NGN 11500.00 for order ${order.orderNumber}, which was already paid. Your order has not changed. We are holding the extra money for you and our team is checking it. Please do not pay again.` };
+  assert.deepEqual(await notices(paying.id), []);
+  assert.deepEqual(await notices(old.id), [received]);
+  await processWhatsAppPaymentEvent(db, event(old));
+  assert.deepEqual(await notices(old.id), [received], "another confirmation of the same payment is not told again");
+  await processPaymentAdjustmentEvent(db, { provider: "mock", notificationProvider: "mock", event: { kind: "adjustment", eventId: `refund-${old.id}`, providerReference: old.providerReference, providerCaseReference: `refund-${old.id}`,
+    adjustmentType: "refund", status: "succeeded", amount: old.amount, currency: old.currency, occurredAt: new Date().toISOString(), rawPayload: {} } });
+  assert.deepEqual((await notices(old.id)).map((notice) => notice.body.split(" ").slice(0, 2).join(" ")), ["We received", "A NGN"], "the refund message comes after it");
+
+  // The order may already be on its way when the second payment arrives.
+  const moved = await placeOrder();
+  const late = await open(moved.id);
+  await send(db, late, "expired");
+  await send(db, await open(moved.id), "confirmed");
+  await advance(moved.id, "accepted");
+  await processWhatsAppPaymentEvent(db, event(late));
+  assert.equal((await notices(late.id)).length, 1);
 });
 
 test("the ledger backfill skips an extra payment and still handles the others", async () => {

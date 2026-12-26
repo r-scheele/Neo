@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 
+import { getUser } from "../../commerce/commerce";
 import type { OrderRecord } from "../../commerce/orders";
 import type { AppDatabase } from "../db";
 import type { Currency } from "../domain";
+import { enqueueOutboxCommand } from "../durable-queue";
 import type { PaymentRecord } from "../payments";
 import { postJournalTransaction, type FinancialJournalTransaction } from "./ledger";
 import { ACTIVE_SETTLEMENT_POLICY_VERSION } from "./settlement-policy";
@@ -45,10 +47,10 @@ export async function isExtraPayment(db: AppDatabase, paymentId: string): Promis
   ));
 }
 
-/** Books the money as owed to the buyer and asks staff to look at it. Safe to repeat. */
+/** Books the money as owed to the buyer, asks staff to look at it and tells the buyer once. Safe to repeat. */
 export async function holdExtraPayment(
   db: AppDatabase,
-  input: { order: OrderRecord; payment: PaymentRecord; sourceEventId: string },
+  input: { order: OrderRecord; payment: PaymentRecord; sourceEventId: string; notificationProvider?: string },
 ): Promise<void> {
   const { order, payment } = input;
   const now = new Date().toISOString();
@@ -70,6 +72,19 @@ export async function holdExtraPayment(
   });
   await alertStaff(db, { type: EXTRA_PAYMENT_ALERT, entityId: payment.id, order, payment, now,
     message: `Order ${order.orderNumber} was paid more than once. Extra payment ${payment.id} of ${amountText(payment)} is held for the buyer and is not in the seller's payout. Nothing has been refunded. Check it with the provider, then queue a refund for this payment id.` });
+  if (!input.notificationProvider) return;
+  const buyer = await getUser(db, order.buyerId);
+  await enqueueOutboxCommand(db, {
+    commandType: "whatsapp_send",
+    // The same queue as the refund notice for this payment, so the buyer reads this one first.
+    aggregateType: "payment_adjustment_notice",
+    aggregateId: payment.id,
+    payload: { message: { toPhoneNumber: buyer.phoneNumber, messageType: "text",
+      body: `We received an extra payment of ${amountText(payment)} for order ${order.orderNumber}, which was already paid. Your order has not changed. We are holding the extra money for you and our team is checking it. Please do not pay again.` } },
+    idempotencyKey: `extra-payment:${payment.id}:received`,
+    orderingSequence: 0,
+    provider: input.notificationProvider,
+  });
 }
 
 /** One link can be charged twice, for example by two bank transfers. Neo keeps one record per link, so staff must settle the second charge. */
