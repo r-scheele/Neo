@@ -3,6 +3,8 @@ import { assertStagingCommerceWrite } from "./staging-writes";
 import type { RuntimeEnv } from "../shared/env";
 import type { AppDatabase } from "../shared/db";
 import type { DeliveryMode } from "../shared/durable-queue";
+import { isPaymentReserved } from "../shared/finance/ledger";
+import { paymentForOrder } from "../shared/payments";
 import type { OrderRecord } from "./orders";
 import { getOrder, transitionOrderStatus } from "./orders";
 import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, queueRetryableShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
@@ -71,6 +73,11 @@ export async function applySellerOrderAction(
   }
 
   await assertStagingCommerceWrite(db, input.stagingCommerceEnv, input.user.phoneNumber);
+  // After a chargeback was lost for a part, another one can hold or take the rest while the seller goes on with the order.
+  const payment = await paymentForOrder(db, input.order.id);
+  if (payment?.status === "refunded" || (payment?.status === "partially_refunded" && await isPaymentReserved(db, payment.id))) {
+    throw new Error("The payment for this order went back or is on hold, so this order cannot go on. Contact Neo support before you send anything.");
+  }
   const actor = { actorType: "user" as const, actorId: input.user.id };
 
   if (input.intent === "confirm_stock") {

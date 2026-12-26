@@ -203,11 +203,15 @@ A refund that Neo sent is counted once, whether Neo learns the result from the p
 
 A chargeback that is lost for a part of the amount takes only that part. When nothing else is open on the payment, the order goes back to the status it had before the chargeback, and the seller's payout becomes the recorded share that is left. The usual checks before a payout still apply. The order stays disputed while another chargeback, a refund, a return case or a question to operations is open, or when the order was changed after the chargeback opened. When all of the payment is lost, the order becomes refunded and nothing is paid out. A payment that Neo refunded in part is different: its payout stays held.
 
+After such a partial loss the buyer can still ask for a refund of the rest, and operations can refund it in any order status, but never more than what is left. The payout is held from the moment the refund is queued, and it stays held after the refund.
+
+When the rest of a payment goes back while the seller prepares the order, the order becomes refunded. When a courier is already booked, the order keeps its status so that tracking goes on, but the seller cannot complete it. In both cases operations get the alert `order_lost_its_payment`. While another chargeback on the rest is open, the seller cannot go on with the order, on the web or in WhatsApp.
+
 If an order stayed disputed after such a loss, operations can release its payout under Payout execution, Stopped payouts, with a note.
 
 When the first "opened" event of a chargeback arrives after its result, Neo records it, tells operations and holds nothing. When a chargeback that opened and ended opens again, Neo holds the seller's payout until the provider reports the new result, and tells operations. A loss after that counts as a second loss. The same loss reported again without a new opening counts once, and operations are told.
 
-A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`. If a part of the payment was already lost, the payout stays held while that alert is open. Operations have no button to close it.
+A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`, which names the order, the payment and the amount. If a part of the payment was lost, before or after the alert, the payout stays held while it is open. Operations have no button to close it.
 
 The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
 

@@ -7347,11 +7347,11 @@ async function advanceOrderTracking(
             orderNumber: order.orderNumber,
             expectedOrderStatus: order.status,
             expectedPaymentId: eligibility.payment!.id,
-            expectedPaymentStatus: "confirmed",
+            expectedPaymentStatus: eligibility.payment!.status === "partially_refunded" ? "partially_refunded" : "confirmed",
             reason,
             expiresAt,
           },
-          displayedSummary: orderRemedyRefundSummary(order, expiresAt),
+          displayedSummary: orderRemedyRefundSummary(order, payment, expiresAt),
           now: input.now,
         });
     const body = action.displayedSummary;

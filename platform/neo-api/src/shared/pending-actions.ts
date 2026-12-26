@@ -116,7 +116,7 @@ export type PendingCancelOrderPayload = {
 
 export type PendingRefundRequestPayload = PendingCancelOrderPayload & {
   expectedPaymentId: string;
-  expectedPaymentStatus: "confirmed";
+  expectedPaymentStatus: "confirmed" | "partially_refunded";
 };
 
 export type PendingPrivacyDeletionRequestPayload = {

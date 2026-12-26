@@ -373,6 +373,34 @@ test("a chargeback on an extra payment leaves the order and the seller alone", a
   }
 });
 
+test("a win after a part of an extra payment was lost is recorded and stops nothing", async () => {
+  await openShop();
+  const { before, extra } = await paidTwice("failed", "completed");
+  const ref = randomUUID();
+  assert.equal((await adjust(extra, "lost", { ref, type: "chargeback", amount: 1_000_00 })).outcome, "applied");
+  assert.equal((await adjust(extra, "won", { ref, type: "chargeback", amount: 1_000_00 })).outcome, "applied");
+  assert.deepEqual((await alertsFor(extra.id)).filter((alert) => alert.alert_type === "payment_adjustment_conflict"), []);
+  assert.equal(await owed(extra.id, "platform", "buyer_refund_payable"), extra.amount - 1_000_00);
+  assert.equal((await getOrder(db, before.id)).status, "completed");
+  assert.equal((await payoutFor(before.id))!.payout.status, "eligible");
+});
+
+test("the payout waits for a refund after a partial loss, also when the refund takes nothing from the seller", async () => {
+  const LEFT = 5_652_17;
+  const { order, payment } = await chargedTwice(false);
+  const ref = randomUUID();
+  for (const status of ["opened", "lost"] as const) await adjust(payment, status, { ref, type: "chargeback", amount: 5_000_00 });
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", LEFT, LEFT]);
+  const refund = async () => await queuePaymentRefund(db, { actor: admin, paymentId: payment.id, provider: mockPaymentProvider, amount: 100_00, owners: { merchant: 0, creator: 0, courier: 100_00, neo: 0 }, reason: "Late delivery", refundsEnabled: true });
+  const { attempt } = await refund();
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", 0, LEFT], "the refund waits");
+  await db.execute("UPDATE payment_adjustment_attempts SET status = 'failed' WHERE id = $1", [attempt.id]);
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", LEFT, LEFT], "a refund that failed took nothing");
+  await db.execute("UPDATE payment_adjustment_attempts SET status = 'reconciling' WHERE id = $1", [attempt.id]);
+  await adjust(payment, "succeeded", { amount: 100_00 });
+  assert.deepEqual(await stateOf(order.id, payment.id), ["completed", 0, LEFT], "after a refund by Neo the rest stays on hold");
+});
+
 test("the buyer is told once about an extra payment, and not that it paid the order", async () => {
   const order = await placeOrder();
   const old = await open(order.id);

@@ -60,9 +60,14 @@ export function orderRemedyCancellationSummary(order: OrderRecord, expiresAt: st
   ].join("\n");
 }
 
-export function orderRemedyRefundSummary(order: OrderRecord, expiresAt: string): string {
+/** A chargeback or an earlier refund can have taken a part, so the whole amount may not be promised. */
+function refundAmount(order: OrderRecord, payment: PaymentRecord | undefined): string {
+  return `${payment?.status === "partially_refunded" ? "what is left of " : ""}${formatNaira(payment?.amount ?? order.total)}`;
+}
+
+export function orderRemedyRefundSummary(order: OrderRecord, payment: PaymentRecord | undefined, expiresAt: string): string {
   return [
-    `Request refund review for ${order.orderNumber} (${formatNaira(order.total)} ${order.currency}).`,
+    `Request refund review for ${order.orderNumber} (${refundAmount(order, payment)} ${order.currency}).`,
     "This places the order in refund review and holds payout eligibility. It does not send money or call the payment provider.",
     `Confirmation expires ${formatExpiry(expiresAt)}. Nothing changes until you use Confirm refund below.`,
   ].join("\n");
@@ -76,7 +81,7 @@ export function orderRemedyRefundStatus(
   const nextUpdateAt = new Date(Date.parse(order.updatedAt) + 48 * 60 * 60 * 1_000).toISOString();
   return [
     stage === "complete" ? `Your refund of ${formatNaira(payment?.amount ?? order.total)} is complete.` : stage === "open" ? "Your refund request is open." : "Your refund is in progress.",
-    `Amount: ${formatNaira(payment?.amount ?? order.total)}`,
+    `Amount: ${refundAmount(order, payment)}`,
     `Stage: ${stage === "complete" ? "Complete" : stage === "open" ? "Review opened" : "Review in progress"}`,
     "Owner: Neo trust support",
     ...(stage === "open" ? ["No provider refund or money movement has been initiated."] : []),
