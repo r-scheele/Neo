@@ -22,10 +22,11 @@ export function checkoutReviewChanges(input: {
   input.items.forEach(({ before, current, changes }, index) => {
     const add = (kind: PendingOrderChange["kind"], lines: string[], was?: number) => facts.push({ kind, item: index + 1, lines, ...(was === undefined ? {} : { was }) });
     const reviewed = before.reviewed;
-    if (changes.includes("price")) add("price", [`Old price: ${naira(before.unitPrice)}`, `New price: ${naira(current.variant.price)}`], before.unitPrice);
-    if (reviewed && changes.includes("option")) add("option", [`Old option: ${option(reviewed.variantName, reviewed.variantAttributes)}`, `New option: ${option(current.variant.name, current.variant.attributes)}`]);
-    if (changes.includes("name")) add("name", [`Old name: ${short(before.productTitle, 80)}`, `New name: ${short(current.product.title, 80)}`]);
-    if (changes.includes("description")) add("description", [`New description: ${short(current.product.description ?? "", 120) || "none"}`]);
+    const each = before.quantity > 1 ? " each" : "";
+    if (changes.includes("price")) add("price", [`Old price: ${naira(before.unitPrice)}${each}`, `New price: ${naira(current.variant.price)}${each}`], before.unitPrice);
+    if (reviewed && changes.includes("option")) add("option", oldAndNew("option", options(reviewed, { variantName: current.variant.name, variantAttributes: current.variant.attributes })));
+    if (changes.includes("name")) add("name", oldAndNew("name", fromDifference(before.productTitle, current.product.title, 80)));
+    if (reviewed && changes.includes("description")) add("description", oldAndNew("description", fromDifference(reviewed.description, current.product.description, 100)));
     if (changes.includes("picture")) {
       const url = input.pictureUrl(firstImage(current));
       add("picture", [url && url.length <= 200 ? `New picture: ${url}` : firstImage(current) ? "New picture." : "The picture was removed."]);
@@ -36,12 +37,16 @@ export function checkoutReviewChanges(input: {
   if (input.shopEdited) facts.push({ kind: "shop", lines: ["The shop details were updated since your last review."] });
   // One order has one shop: say it once.
   const shop = input.items.find((item) => item.before.reviewed && item.changes.includes("shop"));
-  if (shop) facts.push({ kind: "shop", lines: [`Old shop: ${shopName(shop.before.reviewed!.storeName, shop.before.reviewed!.sellerVerified)}`, `New shop: ${shopName(shop.current.storeName, shop.current.merchantVerificationStatus === "verified")}`] });
+  if (shop) {
+    const [oldName, newName] = fromDifference(buyerFacingStoreName(shop.before.reviewed!.storeName), buyerFacingStoreName(shop.current.storeName), 60);
+    const verified = (yes: boolean) => yes ? " (verified)" : " (not verified)";
+    facts.push({ kind: "shop", lines: oldAndNew("shop", [oldName + verified(shop.before.reviewed!.sellerVerified), newName + verified(shop.current.merchantVerificationStatus === "verified")]) });
+  }
   const old = input.before.deliveryQuote;
   const delivery: string[] = [];
   if (old.fee !== input.quote.fee) delivery.push(`Old delivery fee: ${naira(old.fee)}`, `New delivery fee: ${naira(input.quote.fee)}`);
-  if (old.service !== input.quote.service) delivery.push(`Old delivery service: ${short(old.service, 60)}`, `New delivery service: ${short(input.quote.service, 60)}`);
-  if (old.promisedDeliveryWindow !== input.quote.promisedDeliveryWindow) delivery.push(`Old delivery timing: ${short(old.promisedDeliveryWindow, 60)}`, `New delivery timing: ${short(input.quote.promisedDeliveryWindow, 60)}`);
+  if (old.service !== input.quote.service) delivery.push(...oldAndNew("delivery service", fromDifference(old.service, input.quote.service, 60)));
+  if (old.promisedDeliveryWindow !== input.quote.promisedDeliveryWindow) delivery.push(...oldAndNew("delivery timing", fromDifference(old.promisedDeliveryWindow, input.quote.promisedDeliveryWindow, 60)));
   if (old.pickupAddressId !== input.quote.pickupAddressId) delivery.push("Old pickup: previously reviewed seller pickup", "New pickup: seller pickup updated");
   if (old.provider !== input.quote.provider) delivery.push("The courier changed.");
   if (delivery.length) facts.push({ kind: "delivery", lines: delivery });
@@ -51,7 +56,7 @@ export function checkoutReviewChanges(input: {
 
 /**
  * The review a buyer pays from: what changed, then the order. Always fits one WhatsApp button message.
- * Names are shortened first. What then still does not fit is counted, with the items it is about.
+ * Names are shortened first, then the address and the delivery service. What then still does not fit is counted, with the items it is about.
  */
 export function checkoutReviewBody(payload: PendingPlaceOrderPayload, prefix?: string): string {
   const intro = prefix ? `${short(prefix, 300)}\n\n` : "";
@@ -67,25 +72,29 @@ export function checkoutReviewBody(payload: PendingPlaceOrderPayload, prefix?: s
   // Price and total move into the order lines: that is the shortest way to say old and new.
   const inOrderLines = new Set(["price", "total"]);
   const rest = changes.filter((change) => !inOrderLines.has(change.kind)).sort((left, right) => ORDER_OF_IMPORTANCE.indexOf(left.kind) - ORDER_OF_IMPORTANCE.indexOf(right.kind));
-  const compose = (shown: PendingOrderChange[], width: number, listed = items.length) => {
+  const compose = (shown: PendingOrderChange[], width: number, listed = items.length, whole = { address: false, service: false }) => {
     const unlisted = changes.filter((change) => change.kind === "price" && change.item! > listed);
     const omitted = omittedLine([...unlisted, ...rest.filter((change) => !shown.includes(change))], items.length);
     return intro + [
       ...(changes.length ? ["Your checkout changed. Check it before you pay.", ...changeLines(shown, (item) => `Item ${item}:`, items.length > 1), ...(omitted ? [omitted] : []), ""] : []),
-      shortSummary(payload, items, changes, width, listed),
+      shortSummary(payload, items, changes, width, listed, whole),
     ].join("\n");
   };
-  let best: { body: string; shown: number } | undefined;
+  let best: { body: string; shown: PendingOrderChange[] } | undefined;
   for (const width of [60, 40, 28, 20, 16]) {
     const shown: PendingOrderChange[] = [];
     if (compose(shown, width).length > LIMIT) continue;
     // Stops at the first that does not fit, so a picture is never shown in place of a name.
     while (shown.length < rest.length && compose(rest.slice(0, shown.length + 1), width).length <= LIMIT) shown.push(rest[shown.length]!);
-    if (!best || shown.length > best.shown) best = { body: compose(shown, width), shown: shown.length };
+    if (!best || shown.length > best.shown.length) best = { body: compose(shown, width), shown };
+  }
+  if (best) for (const whole of [{ address: true, service: true }, { address: true, service: false }, { address: false, service: true }]) for (const width of [60, 40, 28, 20, 16]) {
+    const body = compose(best.shown, width, items.length, whole);
+    if (body.length <= LIMIT) return body;
   }
   for (let listed = items.length - 1; !best && listed >= 0; listed--) {
     const body = compose([], 16, listed);
-    if (body.length <= LIMIT) best = { body, shown: 0 };
+    if (body.length <= LIMIT) best = { body, shown: [] };
   }
   if (!best) throw new Error("The checkout review does not fit a WhatsApp message.");
   return best.body;
@@ -126,18 +135,20 @@ function fullSummary(payload: PendingPlaceOrderPayload, items: PendingPlaceOrder
   ].join("\n");
 }
 
-function shortSummary(payload: PendingPlaceOrderPayload, items: PendingPlaceOrderItem[], changes: PendingOrderChange[], width: number, listed: number): string {
+function shortSummary(payload: PendingPlaceOrderPayload, items: PendingPlaceOrderItem[], changes: PendingOrderChange[], width: number, listed: number, whole: { address: boolean; service: boolean }): string {
   const was = (kind: "price" | "total", item: number | undefined, quantity: number) => {
     const before = changes.find((change) => change.kind === kind && change.item === item)?.was;
     return before === undefined ? "" : ` (was ${naira(before * quantity).replace("NGN ", "")})`;
   };
   const unlisted = items.slice(listed);
+  const { recipientName, line1, city, state } = payload.stagedAddress;
+  const { service, promisedDeliveryWindow } = payload.deliveryQuote;
   return [
     "🛒 Order summary",
     ...items.slice(0, listed).map((item, index) => `${items.length > 1 ? `${index + 1}. ` : ""}${item.quantity} × ${short(item.productTitle, width)}: ${naira(item.unitPrice * item.quantity)}${was("price", index + 1, item.quantity)}`),
     ...(unlisted.length ? [`and ${unlisted.length} more ${unlisted.length === 1 ? "item" : "items"}: ${naira(unlisted.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0))}`] : []),
-    `Delivery: ${short(payload.deliveryQuote.promisedDeliveryWindow, 30)}, ${naira(payload.deliveryFee)}`,
-    `To: ${short(payload.stagedAddress.recipientName, 20)}, ${short(`${payload.stagedAddress.line1}, ${payload.stagedAddress.city}`, 40)}`,
+    `Delivery: ${whole.service ? oneLine(`${service} · ${promisedDeliveryWindow}`) : short(promisedDeliveryWindow, 30)}, ${naira(payload.deliveryFee)}`,
+    `To: ${whole.address ? oneLine(`${recipientName}, ${line1}, ${city}, ${state}`) : `${short(recipientName, 20)}, ${short(`${line1}, ${city}`, 40)}`}`,
     `Total by bank transfer: ${naira(payload.total)}${was("total", undefined, 1)}`,
     `Quote expires ${expiry(payload.expiresAt)}. Nothing is ordered until you tap Pay Now.`,
   ].join("\n");
@@ -146,7 +157,7 @@ function shortSummary(payload: PendingPlaceOrderPayload, items: PendingPlaceOrde
 function changeLines(changes: PendingOrderChange[], heading: (item: number) => string, cart: boolean): string[] {
   const lines: string[] = [];
   for (const item of [...new Set(changes.map((change) => change.item))].sort((left, right) => (left ?? Infinity) - (right ?? Infinity))) {
-    if (cart && item !== undefined) lines.push(heading(item));
+    if (cart) lines.push(item === undefined ? "Whole order:" : heading(item));
     for (const change of changes) if (change.item === item) lines.push(...change.lines);
   }
   return lines;
@@ -177,18 +188,49 @@ function itemRanges(items: number[]): string {
   return text.length > 24 ? `${items.length} items` : `${items.length === 1 ? "item" : "items"} ${text}`;
 }
 
-function option(name: string, attributes: Record<string, unknown>): string {
-  return short([name, ...Object.entries(attributes).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(", ") : value && typeof value === "object" ? JSON.stringify(value) : value}`)].join(" · "), 80);
+/** The two lines of a change. Texts that read the same are never shown as old and new. */
+function oldAndNew(what: string, [before, now]: [string, string]): string[] {
+  const seen = (text: string) => text.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "");
+  return seen(before) === seen(now) ? [`The ${what} changed in a part that is not shown here.`] : [`Old ${what}: ${before}`, `New ${what}: ${now}`];
 }
 
-function shopName(name: string, verified: boolean): string {
-  return `${short(buyerFacingStoreName(name), 60)}${verified ? " (verified)" : " (not verified)"}`;
+/** Both texts in at most `limit` characters. When the first difference comes late, they start at the word before it. */
+function fromDifference(before: string | undefined, now: string | undefined, limit: number): [string, string] {
+  const [left, right] = [oneLine(before ?? ""), oneLine(now ?? "")];
+  let start = 0;
+  if (Math.max(left.length, right.length) > limit) {
+    while (left[start] !== undefined && left[start] === right[start]) start += 1;
+    const word = left.lastIndexOf(" ", start - 1) + 1;
+    start = start <= limit / 2 ? 0 : start - word <= limit / 2 ? word : start - Math.floor(limit / 4);
+    if (/[\uDC00-\uDFFF]/.test(left[start] ?? "")) start -= 1;
+  }
+  const from = (text: string) => start ? `…${short(text.slice(start), limit - 1)}` : short(text, limit) || "none";
+  return [from(left), from(right)];
+}
+
+type Option = { variantName: string; variantAttributes: Record<string, unknown> };
+
+/** Only what differs: a buyer must not have to look for the size between the parts that stayed the same. */
+function options(before: Option, now: Option): [string, string] {
+  const text = (value: unknown): string => Array.isArray(value) ? value.join(", ") : value && typeof value === "object" ? JSON.stringify(value) : String(value);
+  const [old, current] = [before, now].map(({ variantName, variantAttributes }) => new Map([["", variantName], ...Object.entries(variantAttributes ?? {}).map(([key, value]): [string, string] => [key, text(value)])]));
+  const parts = [...new Set([...old!.keys(), ...current!.keys()])].filter((key) => old!.get(key) !== current!.get(key)).map((key) => {
+    const values = fromDifference(old!.get(key), current!.get(key), 30);
+    return [old!, current!].map((side, index) => side.has(key) ? `${key ? `${short(key, 20)}: ` : ""}${values[index]}` : undefined);
+  });
+  const more = parts.length > 3 ? ` · and ${parts.length - 2} more` : "";
+  const line = (index: number) => (parts.slice(0, more ? 2 : 3).flatMap((part) => part[index] ?? []).join(" · ") || "none") + more;
+  return [line(0), line(1)];
 }
 
 /** One line, never cut inside an emoji. */
 function short(value: string, limit: number): string {
-  const line = value.replace(/\s+/g, " ").trim();
+  const line = oneLine(value);
   return line.length <= limit ? line : `${line.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
+}
+
+function oneLine(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
 }
 
 function naira(amountMinor: number): string {

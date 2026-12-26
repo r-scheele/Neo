@@ -13,9 +13,9 @@ export type ReviewedItemDetails = {
   sellerVerified: boolean;
 };
 
-/** The chat keeps no description with a shown product, so that one is read when the review is made. */
-export async function reviewedItemDetails(db: AppDatabase, shown: BuyerRecommendation): Promise<ReviewedItemDetails> {
-  const { description } = await getProduct(db, shown.productId);
+/** The chat keeps no description with a shown product, so without `current` that one is read when the review is made. */
+export async function reviewedItemDetails(db: AppDatabase, shown: BuyerRecommendation, current?: CatalogueSearchResult): Promise<ReviewedItemDetails> {
+  const { description } = current?.product ?? await getProduct(db, shown.productId);
   return {
     variantName: shown.variantName,
     variantAttributes: shown.variantAttributes,

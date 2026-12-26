@@ -4921,12 +4921,16 @@ async function advanceBuyerDiscovery(
     ? input.buyerPendingCheckoutContext?.action
     : await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
   if (input.buyerPendingCheckoutContext?.fact.state === "pending" && !input.buyerPendingCheckoutContext.fact.readyForConfirmation) {
-    const body = "That saved checkout is no longer current because its cart, item price or stock, or delivery quote changed. Send a current catalogue cart again; I have not created an order or payment.";
+    const { action } = input.buyerPendingCheckoutContext;
+    const shopStopped = await reviewedShop(db, action.payload, action.createdAt) === "stopped";
+    const body = shopStopped
+      ? "That saved checkout was stopped because the shop is not selling on Neo right now. I have not created an order or payment. Please choose a product from another shop."
+      : "That saved checkout is no longer current because its cart, item price or stock, or delivery quote changed. Send a current catalogue cart again; I have not created an order or payment.";
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_recovery",
       groundedFacts: [{ source: "tool", sourceId: "get_buyer_pending_checkout", kind: "pending_checkout_stale", value: input.buyerPendingCheckoutContext.fact }],
-      recovery: "correct_cart",
-      nextStep: "send_single_shop_cart",
+      recovery: shopStopped ? "refresh_search" : "correct_cart",
+      nextStep: shopStopped ? "search_again" : "send_single_shop_cart",
       surface: "text",
       body,
     });
@@ -6542,7 +6546,8 @@ async function stagePendingPlaceOrderAction(
     user: UserRecord;
     selected: BuyerRecommendation;
     quantity: number;
-    items?: Array<{ selected: BuyerRecommendation; quantity: number }>;
+    /** `current` is the read `selected` and `changes` were made from. A second read could record something the buyer was never told. */
+    items?: Array<{ selected: BuyerRecommendation; quantity: number; current?: CatalogueSearchResult }>;
     cartId?: string;
     cartVersion?: number;
     stagedAddress: StagedDeliveryAddress;
@@ -6554,12 +6559,12 @@ async function stagePendingPlaceOrderAction(
     changes?: PendingPlaceOrderPayload["changes"];
   },
 ): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
-  const requested = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
+  const requested: NonNullable<typeof input.items> = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
   const stagedItems = [];
   for (const item of requested) {
-    const variant = await getProductVariant(db, item.selected.variantId);
+    const variant = item.current?.variant ?? await getProductVariant(db, item.selected.variantId);
     if (variant.availableForSale < item.quantity) throw new Error(`${item.selected.title} no longer has the requested quantity in stock.`);
-    stagedItems.push({ selected: item.selected, quantity: item.quantity, variant, reviewed: await reviewedItemDetails(db, item.selected) });
+    stagedItems.push({ selected: item.selected, quantity: item.quantity, variant, reviewed: await reviewedItemDetails(db, item.selected, item.current) });
   }
   if (new Set(stagedItems.map((item) => item.selected.merchantId)).size !== 1
     || new Set(stagedItems.map((item) => item.selected.storeId)).size !== 1) {
@@ -6735,6 +6740,12 @@ async function advancePendingOrderConfirmation(
       return pendingActionRecoveryReply(db, input, existing, "This checkout changed because the product or requested quantity is no longer available. Nothing was created; please search again.");
     }
     const merchant = await getMerchant(db, payload.merchantId);
+    const shopStopped = async () => {
+      await invalidatePendingAction(db, action.id, "The shop stopped selling before confirmation.", input.now);
+      return pendingActionRecoveryReply(db, input, existing, "This checkout was stopped because the shop is not selling on Neo right now. Nothing was created. Please choose a product from another shop.");
+    };
+    // Also asked before the courier: when the courier fails, the buyer still gets this answer.
+    if (await reviewedShop(db, payload, action.createdAt) === "stopped") return shopStopped();
     if (!input.logisticsProvider || !merchant.pickupAddressId) {
       await invalidatePendingAction(db, action.id, "Current delivery quote cannot be revalidated.", input.now);
       return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because a current courier quote is unavailable. Nothing was created.");
@@ -6759,17 +6770,16 @@ async function advancePendingOrderConfirmation(
 
     // Asked after the courier answered, which can take a while. Nothing but reads happens between this and the order.
     const shop = await reviewedShop(db, payload, action.createdAt);
-    if (shop === "stopped") {
-      await invalidatePendingAction(db, action.id, "The shop stopped selling before confirmation.", input.now);
-      return pendingActionRecoveryReply(db, input, existing, "This checkout was stopped because the shop is not selling on Neo right now. Nothing was created. Please choose a product from another shop.");
-    }
+    if (shop === "stopped") return shopStopped();
     if (commercialStateChanged || shop === "edited") {
       await invalidatePendingAction(db, action.id, "Price, product details, stock, pickup, or delivery quote changed before confirmation.", input.now);
       const replacementItems = [];
       for (const item of currentItems) {
-        const selected = await buyerRecommendationForVariant(db, item.current.variant.id);
-        if (!selected) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and a product is no longer available. Nothing was created.");
-        replacementItems.push({ selected, quantity: item.payload.quantity });
+        // The last read: the new review, its changes and its total all come from this one.
+        const latest = await publishedCatalogueVariant(db, item.current.variant.id);
+        const selected = latest && rankBuyerRecommendations([latest])[0];
+        if (!selected || latest.availableForSale < item.payload.quantity) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and a product is no longer available. Nothing was created.");
+        replacementItems.push({ selected, quantity: item.payload.quantity, current: latest, before: item.payload });
       }
       const selected = replacementItems[0]!.selected;
       const replacement = await stagePendingPlaceOrderAction(db, {
@@ -6788,10 +6798,10 @@ async function advancePendingOrderConfirmation(
         deliveryQuote: currentQuote,
         changes: checkoutReviewChanges({
           before: payload,
-          items: currentItems.map((item) => ({ before: item.payload, current: item.current, changes: reviewedItemChanges(item.payload, payload, item.current, action.createdAt) })),
-          shopEdited: shop === "edited",
+          items: replacementItems.map(({ before, current }) => ({ before, current, changes: reviewedItemChanges(before, payload, current, action.createdAt) })),
+          shopEdited: shop === "edited" || await reviewedShop(db, payload, action.createdAt) === "edited",
           quote: currentQuote,
-          total: calculateOrderTotals({ items: currentItems.map((item) => ({ price: item.current.variant.price, quantity: item.payload.quantity })), deliveryFee: currentQuote.fee }).total,
+          total: calculateOrderTotals({ items: replacementItems.map((item) => ({ price: item.current.variant.price, quantity: item.quantity })), deliveryFee: currentQuote.fee }).total,
           pictureUrl: (stored) => publicMediaUrl(stored, input.appUrl),
         }),
       });

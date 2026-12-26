@@ -107,6 +107,57 @@ test("a cart says which item each change is about, and the shop once", () => {
   assert.match(crowded, /\d+ more changes not shown here: .*name \(all items\).*description \(all items\), picture \(all items\)\./);
 });
 
+test("old and new never read the same, however late they differ", () => {
+  const leather = "Genuine leather with gold zip, two inner pockets, long strap and dust bag. Delivery nationwide, ask for more colours today. ";
+  const long = { material: "Genuine Italian leather", colour: "Dark chocolate brown", fit: "Regular width", size: "42" };
+  type Shown = { title?: string; name?: string; attributes?: Record<string, unknown>; description?: string; storeName?: string; service?: string; timing?: string };
+  const cases: Array<[string, Shown, Shown, RegExp]> = [
+    ["size after 80 characters", { attributes: long }, { attributes: { ...long, size: "43" } }, /\nOld option: size: 42\nNew option: size: 43\n/],
+    ["only the name of the option", { name: "Black / 42", attributes: { size: "42" } }, { name: "Black / 43", attributes: { size: "42" } }, /\nOld option: Black \/ 42\nNew option: Black \/ 43\n/],
+    ["option removed", { attributes: { size: "42", colour: "red" } }, { attributes: { size: "42" } }, /\nOld option: colour: red\nNew option: none\n/],
+    ["five options", { attributes: { a: "1", b: "1", c: "1", d: "1", e: "1" } }, { attributes: { a: "2", b: "2", c: "2", d: "2", e: "2" } }, /\nOld option: a: 1 · b: 1 · and 3 more\nNew option: a: 2 · b: 2 · and 3 more\n/],
+    ["options that hold nothing", { attributes: { size: "42" } }, { attributes: null as never }, /\nOld option: size: 42\nNew option: none\n/],
+    ["a list that reads like the text", { attributes: { colours: ["red, blue"] } }, { attributes: { colours: ["red", "blue"] } }, /\nThe option changed in a part that is not shown here\.\n/],
+    ["description after 120 characters", { description: `${leather}Brand new.` }, { description: `${leather}Used, one broken zip. No returns.` }, /\nOld description: …Brand new\.\nNew description: …Used, one broken zip\. No returns\.\n/],
+    ["end of the description removed", { description: `${leather}No returns.` }, { description: leather }, /\nOld description: …today\. No returns\.\nNew description: …today\.\n/],
+    ["only spaces in the description", { description: "Soft  leather" }, { description: "Soft leather" }, /\nThe description changed in a part that is not shown here\.\n/],
+    ["an invisible character in the name", { title: "Loafer" }, { title: "Loa\u200Bfer" }, /\nThe name changed in a part that is not shown here\.\n/],
+    ["name after 80 characters", { title: `${"Ladies office handbag ".repeat(5)}black` }, { title: `${"Ladies office handbag ".repeat(5)}brown` }, /\nOld name: …black\nNew name: …brown\n/],
+    ["one long word", { title: `${"漢".repeat(90)}甲` }, { title: `${"漢".repeat(90)}乙` }, /\nOld name: …漢{20}甲\nNew name: …漢{20}乙\n/],
+    ["emoji that share their first half", { title: `${"👜".repeat(60)}😀` }, { title: `${"👜".repeat(60)}😁` }, /\nOld name: …(?:👜)+😀\nNew name: …(?:👜)+😁\n/u],
+    ["shop name that Neo does not show", { storeName: "WhatsApp Shop 1234" }, { storeName: "WhatsApp Shop 5678" }, /\nThe shop changed in a part that is not shown here\.\n/],
+    ["delivery service", { service: `${"Standard ".repeat(9)}by bike` }, { service: `${"Standard ".repeat(9)}by van` }, /\nOld delivery service: …bike\nNew delivery service: …van\n/],
+    ["delivery timing", { timing: `${"business days ".repeat(6)}2-4` }, { timing: `${"business days ".repeat(6)}5-9` }, /\nOld delivery timing: …2-4\nNew delivery timing: …5-9\n/],
+  ];
+  for (const [name, from, to, words] of cases) {
+    const body = checkoutReviewBody(replaced([{ from, to }]));
+    assert.match(body, words, `${name}\n${body}`);
+    assert.ok(body.length <= 1024, name);
+    assert.doesNotMatch(body, /\p{Surrogate}/u, name);
+  }
+});
+
+test("a price says it is for each piece, and what is about the whole order says so in a cart", () => {
+  const dearer = { from: {}, to: { price: 4_600_000 } };
+  const three = checkoutReviewBody(replaced([{ ...dearer, quantity: 3 }], 300_000));
+  assert.match(three, /Old price: NGN 45,000\.00 each\nNew price: NGN 46,000\.00 each\nOld delivery fee/);
+  assert.match(three, /3 × Loafer: NGN 138,000\.00/);
+  assert.match(checkoutReviewBody(replaced([dearer])), /New price: NGN 46,000\.00\n/);
+  assert.match(checkoutReviewBody(replaced([dearer, dearer], 300_000)), /2\. Loafer\nOld price: .*\nNew price: .*\nWhole order:\nOld delivery fee: .*\nNew delivery fee: .*\nOld total: /);
+  const wide = { from: { description: "Leather ".repeat(30) }, to: { description: "Plastic ".repeat(30), price: 4_600_000 } };
+  assert.match(checkoutReviewBody(replaced([wide, wide], 300_000)), /Item 2:\nOld description: .*\nNew description: .*\nWhole order:\nOld delivery fee: /);
+});
+
+test("a shortened review keeps the whole address and the delivery service while they fit", () => {
+  const address = `Flat 12, Block C, Harmony Gardens Estate, ${"behind the filling station, ".repeat(16)}second gate`;
+  const kept = checkoutReviewBody({ ...replaced([{ from: {}, to: { price: 4_600_000 } }]), stagedAddress: { recipientName: "Oluwaseun Adebayo-Williams", line1: address, city: "Lekki Phase 1", state: "Lagos" } as PendingPlaceOrderPayload["stagedAddress"] });
+  assert.match(kept, /^Your checkout changed/);
+  assert.ok(kept.includes(`\nTo: Oluwaseun Adebayo-Williams, ${address}, Lekki Phase 1, Lagos\n`), kept);
+  assert.match(kept, /\nDelivery: Standard delivery · 2-4 business days, NGN 2,500\.00\n/);
+  const cut = checkoutReviewBody({ ...replaced([{ from: {}, to: { price: 4_600_000 } }]), stagedAddress: { recipientName: "Ada", line1: address.repeat(3), city: "Lekki Phase 1", state: "Lagos" } as PendingPlaceOrderPayload["stagedAddress"] });
+  assert.match(cut, /\nDelivery: Standard delivery · .*\nTo: Ada, Flat 12, .*…\n/);
+});
+
 test("a WhatsApp buyer pays after stock changes that do not affect them, for exactly what they reviewed", async () => {
   await withDb(async (db) => {
     const shop = await createShop(db);
@@ -177,7 +228,7 @@ test("a WhatsApp buyer reviews again when the price changed", async () => {
     const again = await priced.confirm(cheaper);
     assert.equal(again.session.state, "buyer_order_reconfirmation_required");
     assert.equal(again.order, undefined);
-    assert.match(again.outboundMessage?.body ?? "", /Old price: NGN 45,000\.00\nNew price: NGN 46,000\.00/);
+    assert.match(again.outboundMessage?.body ?? "", /Old price: NGN 45,000\.00 each\nNew price: NGN 46,000\.00 each/);
     assert.equal((await priced.review()).payload.items?.[0]?.unitPrice, 4_600_000);
   });
 });
@@ -287,6 +338,94 @@ test("a shop or seller suspended while the courier answers gets no order, and th
   });
 });
 
+test("whatever a seller saves while Pay Now is handled is told, or asked again: never only recorded", async () => {
+  await withDb(async (db) => {
+    const shop = await createShop(db);
+    const details = { title: "Canvas Loafer", description: "Soft leather", category: "fashion", images: ["https://img.example/one.jpg"], basePrice: 4_500_000 };
+    const save = (changes: Partial<typeof details>) => updateProductForStore(db, shop.store.id, shop.product.id, { ...details, ...changes });
+    const rename = (name: string) => db.execute("UPDATE stores SET name = $1, updated_at = $2 WHERE id = $3", [name, new Date().toISOString(), shop.store.id]);
+    const moments: Array<[string, boolean, "courier" | "last check", () => Promise<unknown>, RegExp]> = [
+      ["description", false, "last check", () => save({ title: "Canvas Sandal", description: "Plastic, no returns" }), /Old description: Soft leather\nNew description: Plastic, no returns/],
+      ["second name", false, "last check", () => save({ title: "Canvas Slipper" }), /Old name: Canvas Loafer\nNew name: Canvas Slipper\n[^]*2 × Canvas Slipper/],
+      ["picture", false, "last check", () => save({ title: "Canvas Sandal", images: ["https://img.example/two.jpg"] }), /New picture: https:\/\/img\.example\/two\.jpg/],
+      ["shop name", false, "last check", () => rename("Other Shoes"), /Old shop: Review Shoes \(not verified\)\nNew shop: Other Shoes \(not verified\)/],
+      ["shop name, older review", true, "last check", () => rename("Other Shoes"), /The shop details were updated since your last review\./],
+      ["price", false, "courier", () => updateProductVariantForStore(db, shop.store.id, shop.variant.id, { sku: "S", name: "Black / 42", attributes: { size: "42" }, price: 4_700_000 }), /New price: NGN 47,000\.00 each\n[^]*New total: NGN 96,500\.00[^]*2 × Canvas Sandal: NGN 94,000\.00[^]*Total: NGN 96,500\.00/],
+    ];
+    for (const [index, [name, older, moment, change, words]] of moments.entries()) {
+      const buyer = await reviewedBuyer(db, shop, `+234802000008${index}`);
+      const agreed = older ? await asOlderServer(db, await buyer.review()) : await buyer.review();
+      await save({ title: "Canvas Sandal" });
+      const reply = moment === "courier"
+        ? await buyer.confirm(agreed, async () => { await change(); })
+        : await buyer.confirm(agreed, async () => { buyer.after(SHOP_READ, change); });
+      assert.equal(reply.session.state, "buyer_order_reconfirmation_required", name);
+      assert.match(reply.outboundMessage?.body ?? "", words, name);
+      const next = await buyer.review();
+      const [recorded] = next.payload.items!;
+      const current = (await publishedCatalogueVariant(db, shop.variant.id))!;
+      assert.deepEqual([recorded!.productTitle, recorded!.unitPrice, recorded!.reviewed?.description, recorded!.reviewed?.storeName], [current.product.title, current.variant.price, current.product.description, current.storeName], name);
+      assert.equal(await buyer.ready(), true, name);
+      await save({});
+      await rename("Review Shoes");
+      await updateProductVariantForStore(db, shop.store.id, shop.variant.id, { sku: "S", name: "Black / 42", attributes: { size: "42" }, price: 4_500_000 });
+    }
+    assert.equal(await count(db, "orders"), 0);
+  });
+});
+
+test("what a seller saves after the last read is not in the new review, and is asked about next", async () => {
+  await withDb(async (db) => {
+    const shop = await createShop(db);
+    const buyer = await reviewedBuyer(db, shop, "+2348020000086");
+    const agreed = await buyer.review();
+    const soldOut = await reviewedBuyer(db, shop, "+2348020000087");
+    const last = await soldOut.review();
+    const details = { title: "Canvas Sandal", description: "Soft leather", category: "fashion", images: ["https://img.example/one.jpg"], basePrice: 4_500_000 };
+    await updateProductForStore(db, shop.store.id, shop.product.id, details);
+    const saveMore = async () => {
+      await updateProductForStore(db, shop.store.id, shop.product.id, { ...details, description: "Plastic" });
+      // Refused where Pay Now holds the price until it is done.
+      await db.transaction(async (transaction) => {
+        await transaction.execute("SET LOCAL lock_timeout = '200ms'");
+        await transaction.execute("UPDATE product_variants SET price = 4700000 WHERE id = $1", [shop.variant.id]);
+      }).catch(() => undefined);
+    };
+    const reply = await buyer.confirm(agreed, async () => { buyer.after(SHOP_READ, () => buyer.after(PRODUCT_READ, saveMore)); });
+    const body = reply.outboundMessage?.body ?? "";
+    assert.match(body, /Old name: Canvas Loafer\nNew name: Canvas Sandal\n/);
+    assert.match(body, /2 × Canvas Sandal: NGN 90,000\.00/);
+    assert.doesNotMatch(body, /description|New price|New total/);
+    const next = await buyer.review();
+    assert.deepEqual([next.payload.items?.[0]?.unitPrice, next.payload.items?.[0]?.reviewed?.description, next.payload.total], [4_500_000, "Soft leather", 9_250_000]);
+    assert.match((await buyer.confirm(next)).outboundMessage?.body ?? "", /Old description: Soft leather\nNew description: Plastic/);
+
+    const refused = await soldOut.confirm(last, async () => { await setVariantStockForStore(db, shop.store.id, shop.variant.id, { quantityAvailable: 1, reason: "count" }); });
+    assert.match(refused.outboundMessage?.body ?? "", /no longer available\. Nothing was created/);
+    assert.equal(await count(db, "orders"), 0);
+  });
+});
+
+test("a buyer of a suspended shop gets an answer when the courier fails, and is never sent back to that shop", async () => {
+  await withDb(async (db) => {
+    const shop = await createShop(db);
+    const buyer = await reviewedBuyer(db, shop, "+2348020000091");
+    const agreed = await buyer.review();
+    await db.execute("UPDATE stores SET status = 'suspended' WHERE id = $1", [shop.store.id]);
+    const chat = await buyer.say("yes");
+    assert.equal(chat.outboundMessage?.body, "That saved checkout was stopped because the shop is not selling on Neo right now. I have not created an order or payment. Please choose a product from another shop.");
+    const reply = await buyer.confirm(agreed, async () => { throw new Error("courier down"); });
+    assert.match(reply.outboundMessage?.body ?? "", /not selling on Neo right now\. Nothing was created\. Please choose a product from another shop\./);
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM pending_actions WHERE id = $1", [agreed.id]))?.status, "invalidated");
+
+    await db.execute("UPDATE stores SET status = 'active' WHERE id = $1", [shop.store.id]);
+    const other = await reviewedBuyer(db, shop, "+2348020000092");
+    await updateProductVariantForStore(db, shop.store.id, shop.variant.id, { sku: "S", name: "Black / 42", attributes: { size: "42" }, price: 4_600_000 });
+    assert.match((await other.say("yes")).outboundMessage?.body ?? "", /no longer current .* Send a current catalogue cart again/);
+    assert.equal(await count(db, "orders"), 0);
+  });
+});
+
 test("an option stored as a list does not ask again for ever", async () => {
   await withDb(async (db) => {
     const shop = await createShop(db);
@@ -324,6 +463,9 @@ test("another buyer's order of the same size does not make a review stale", asyn
 // The wording is not under test: every message here is a buyer shopping.
 const planner: ConversationPlanner = { name: "buyer", plan: async (input) => ({ ...await mockConversationPlanner.plan(input), intent: "buyer_discovery", roleContext: "buyer" }) };
 
+const SHOP_READ = "AS stopped";
+const PRODUCT_READ = "AS variant_attributes_json";
+
 type Review = { id: string; digest: string; summary: string; payload: PendingPlaceOrderPayload };
 
 async function createShop(db: AppDatabase, stock = 40, items = 1) {
@@ -353,11 +495,18 @@ async function createShop(db: AppDatabase, stock = 40, items = 1) {
 async function reviewedBuyer(db: AppDatabase, shop: Awaited<ReturnType<typeof createShop>>, phone: string) {
   let sequence = 0;
   let whileQuoting: (() => Promise<void>) | undefined;
+  let next: { read: string; change: () => unknown } | undefined;
+  const watched = afterEachRead(db, async (sql) => {
+    if (!next || !sql.includes(next.read)) return;
+    const { change } = next;
+    next = undefined;
+    await change();
+  });
   const logisticsProvider: LogisticsProvider = { ...mockLogisticsProvider, async quoteShipment(input) { await whileQuoting?.(); return await mockLogisticsProvider.quoteShipment(input); } };
   const send = (event: Record<string, unknown>) => {
     const id = `${phone}-${++sequence}`;
     const rawBody = JSON.stringify({ eventId: id, providerMessageId: id, fromPhoneNumber: phone, ...event });
-    return ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, assistantDialoguePolicyEnabled: true, metaCatalogId: "review-catalog", addressFlowId: "review-address-flow", logisticsProvider, identityHashSecret: "checkout-review-test-secret" });
+    return ingestWhatsAppWebhook(watched, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, assistantDialoguePolicyEnabled: true, metaCatalogId: "review-catalog", addressFlowId: "review-address-flow", logisticsProvider, identityHashSecret: "checkout-review-test-secret" });
   };
   await send({ messageType: "text", body: "Canvas loafer" });
   if (shop.cart.length > 1) {
@@ -384,6 +533,8 @@ async function reviewedBuyer(db: AppDatabase, shop: Awaited<ReturnType<typeof cr
       whileQuoting = duringQuote;
       try { return await send({ messageType: "interactive", body: `confirm_order:${review.id}:${review.digest}` }); } finally { whileQuoting = undefined; }
     },
+    /** Runs once, right after Neo reads that next. */
+    after(read: string, change: () => unknown) { next = { read, change }; },
     say: (body: string) => send({ messageType: "text", body }),
     /** What the chat itself believes about the open review. */
     async ready(): Promise<boolean | undefined> {
@@ -393,6 +544,42 @@ async function reviewedBuyer(db: AppDatabase, shop: Awaited<ReturnType<typeof cr
       return fact?.state === "pending" ? fact.readyForConfirmation : undefined;
     },
   };
+}
+
+/** The same database, with something happening after a read inside it. */
+function afterEachRead(db: AppDatabase, then: (sql: string) => Promise<void>): AppDatabase {
+  return new Proxy(db, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      if (typeof value !== "function") return value;
+      if (key === "transaction") return (run: (transaction: AppDatabase) => Promise<unknown>, ...rest: unknown[]) => value.call(target, (transaction: AppDatabase) => run(afterEachRead(transaction, then)), ...rest);
+      if (key === "queryOne") return async (sql: string, ...rest: unknown[]) => { const row: unknown = await value.call(target, sql, ...rest); await then(sql); return row; };
+      return value.bind(target);
+    },
+  });
+}
+
+/** A review that replaced one with other details, made the way Pay Now makes it. */
+function replaced(items: Array<{ quantity?: number; from: Record<string, unknown>; to: Record<string, unknown> }>, fee = 250_000): PendingPlaceOrderPayload {
+  type Shown = { title: string; name: string; attributes: Record<string, string>; description: string; storeName: string; price: number; service: string; timing: string };
+  const pairs = items.map(({ quantity = 1, from, to }) => {
+    const old = { title: "Loafer", name: "42", attributes: {}, description: "Leather", storeName: "Ada", price: 4_500_000, service: "Standard delivery", timing: "2-4 business days", ...from } as Shown;
+    const now = { ...old, ...to } as Shown;
+    const before = { ...item, quantity, productTitle: old.title, unitPrice: old.price, reviewed: { ...item.reviewed, variantName: old.name, variantAttributes: old.attributes, description: old.description, storeName: old.storeName } };
+    const current = changed({ title: now.title, description: now.description }, { name: now.name, attributes: now.attributes, price: now.price }, { storeName: now.storeName });
+    return { old, now, before, current, changes: reviewedItemChanges(before, review, current, REVIEWED_AT) };
+  });
+  const quote = (shown: Shown, amount: number) => ({ provider: "mock", service: shown.service, fee: amount, currency: "NGN", promisedDeliveryWindow: shown.timing, pickupAddressId: "a", expiresAt: REVIEWED_AT }) as unknown as PendingPlaceOrderPayload["deliveryQuote"];
+  const sum = (price: (pair: (typeof pairs)[number]) => number) => pairs.reduce((total, pair) => total + price(pair) * pair.before.quantity, 0);
+  const deliveryQuote = quote(pairs[0]!.now, fee);
+  const subtotal = sum((pair) => pair.now.price);
+  const before = { items: pairs.map((pair) => pair.before), deliveryQuote: quote(pairs[0]!.old, 250_000), total: sum((pair) => pair.old.price) + 250_000 } as unknown as PendingPlaceOrderPayload;
+  return {
+    ...before, deliveryQuote, deliveryFee: fee, subtotal, total: subtotal + fee, expiresAt: REVIEWED_AT,
+    items: pairs.map((pair) => ({ ...pair.before, productTitle: pair.now.title, unitPrice: pair.now.price })),
+    changes: checkoutReviewChanges({ before, items: pairs, shopEdited: false, quote: deliveryQuote, total: subtotal + fee, pictureUrl: (stored) => stored }),
+    stagedAddress: { recipientName: "Ada Buyer", phoneNumber: "+2348020000001", line1: "1 Buyer Street", city: "Lekki", state: "Lagos", country: "NG" },
+  } as unknown as PendingPlaceOrderPayload;
 }
 
 /** A review that replaced one where every named detail of every item was different. */
