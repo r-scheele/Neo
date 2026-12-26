@@ -1314,11 +1314,6 @@ export async function paymentReceiptsForPayment(db: AppDatabase, paymentId: stri
     .map(mapPaymentReceipt);
 }
 
-export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
-  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
-  return row ? mapPayment(row) : undefined;
-}
-
 /** `paymentForOrder` for several orders in one read, keyed by order id. */
 export async function paymentsForOrders(db: AppDatabase, orderIds: string[]): Promise<Map<string, PaymentRecord>> {
   const rows = await db.query<PaymentRow>(
@@ -1326,6 +1321,11 @@ export async function paymentsForOrders(db: AppDatabase, orderIds: string[]): Pr
     [orderIds],
   );
   return new Map(rows.map((row) => [row.order_id, mapPayment(row)]));
+}
+
+export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
+  return row ? mapPayment(row) : undefined;
 }
 
 const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {

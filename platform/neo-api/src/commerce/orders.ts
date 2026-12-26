@@ -523,6 +523,14 @@ export async function getMerchantOrderByNumber(db: AppDatabase, merchantId: stri
   return mapOrder(row, items.map(mapOrderItem));
 }
 
+export async function orderStatusCountsForMerchant(db: AppDatabase, merchantId: string): Promise<Partial<Record<OrderStatus, number>>> {
+  const rows = await db.query<{ status: OrderStatus; count: number }>(
+    "SELECT status, COUNT(*) AS count FROM orders WHERE merchant_id = $1 GROUP BY status",
+    [merchantId],
+  );
+  return Object.fromEntries(rows.map((row) => [row.status, row.count]));
+}
+
 export async function ordersForMerchant(
   db: AppDatabase,
   merchantId: string,
@@ -564,14 +572,6 @@ export async function ordersForMerchant(
   const items = new Map<string, OrderItemRecord[]>(rows.map((row) => [row.id, []]));
   for (const item of itemRows) items.get(item.order_id)?.push(mapOrderItem(item));
   return rows.map((row) => mapOrder(row, items.get(row.id) ?? []));
-}
-
-export async function orderStatusCountsForMerchant(db: AppDatabase, merchantId: string): Promise<Partial<Record<OrderStatus, number>>> {
-  const rows = await db.query<{ status: OrderStatus; count: number }>(
-    "SELECT status, COUNT(*) AS count FROM orders WHERE merchant_id = $1 GROUP BY status",
-    [merchantId],
-  );
-  return Object.fromEntries(rows.map((row) => [row.status, row.count]));
 }
 
 export async function buyerOrderCancellationEligibility(
