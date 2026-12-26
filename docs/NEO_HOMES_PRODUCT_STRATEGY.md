@@ -58,7 +58,7 @@ Web surfaces are reserved for protected operations or evidence that WhatsApp can
 
 Every consequential step is reviewable and resumable. Publishing a listing, activating a paid urgency benefit, sending a targeted alert, reporting abuse, and sharing contact details require the current actor, subject, state, and versioned action boundary.
 
-Who may see a person's number after an introduction is one rule, used for one person and for the whole connections list. An erased person, a switched-off contact setting or a revoked introduction shows no number.
+Who may see a person's number after an introduction is one rule, used for one person and for the whole connections list. The number shows only while the two people share a completed introduction that was not revoked. An erased person or a switched-off contact setting shows no number.
 
 ### Connected app discovery and forwarded listings
 

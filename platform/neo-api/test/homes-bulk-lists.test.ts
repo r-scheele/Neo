@@ -16,7 +16,7 @@ const scopeOf = (participantId: string): HomesConnectionsScope => ({ tenantId: T
 
 /** Listings from..to of one lister. Each has one interest from the same seeker and one introduction to a person of its own. */
 async function grow(db: AppDatabase, listingId: string, seekerId: string, from: number, to: number) {
-  const run = (sql: string, params: unknown[] = []) => db.execute(`${sql} FROM generate_series(${from},${to}) n ${params.length ? "JOIN homes_listings l ON l.id=$1" : ""}`, params);
+  const run = (sql: string, params: unknown[] = [], join = "") => db.execute(`${sql} FROM generate_series(${from},${to}) n ${params.length ? "JOIN homes_listings l ON l.id=$1" : ""} ${join}`, params);
   await run(`INSERT INTO homes_participants(id,tenant_id,canonical_phone,source_channel,created_at,updated_at,erased_at)
     SELECT 'person-'||n,'${TENANT}','+23480700'||lpad(n::text,5,'0'),'whatsapp','${NOW}','${NOW}',CASE WHEN n%4=0 THEN '${NOW}' END`);
   await run(`INSERT INTO homes_mobile_privacy_settings(tenant_id,participant_id,contact_visible_after_introduction,updated_at) SELECT '${TENANT}','person-'||n,n%4<>1,'${NOW}'`);
@@ -41,6 +41,14 @@ async function grow(db: AppDatabase, listingId: string, seekerId: string, from: 
   }
   await run(`INSERT INTO homes_introductions(id,tenant_id,match_id,interest_id,listing_id,subscription_id,seeker_participant_id,lister_participant_id,status,introduction_digest,introduced_at,created_at,disclosure_revoked_at)
     SELECT 'intro-'||n,'${TENANT}','met-m-'||n,'met-i-'||n,'listing-'||n,'met-s-'||n,'person-'||n,l.owner_participant_id,'introduced','intro-'||n,'${NOW}','${NOW}',CASE WHEN n%4=2 THEN '${NOW}' END`, [listingId]);
+  // None of these may change what the lister sees: everyone also shares with somebody else, and has records in another tenant that say the opposite.
+  await run(`INSERT INTO homes_matches SELECT (jsonb_populate_record(m,jsonb_build_object('id','other-m-'||n,'listing_version',m.listing_version+1,'lister_participant_id',$2::text))).*`, [listingId, seekerId], "JOIN homes_matches m ON m.id='met-m-'||n");
+  await run(`INSERT INTO homes_interests SELECT (jsonb_populate_record(i,jsonb_build_object('id','other-i-'||n,'match_id','other-m-'||n))).*`, [listingId], "JOIN homes_interests i ON i.id='met-i-'||n");
+  for (const [tenant, other] of [[TENANT, "$2"], ["another-tenant", "l.owner_participant_id"]] as const) {
+    await run(`INSERT INTO homes_introductions(id,tenant_id,match_id,interest_id,listing_id,subscription_id,seeker_participant_id,lister_participant_id,status,introduction_digest,introduced_at,created_at)
+      SELECT '${tenant}-'||n,'${tenant}','other-m-'||n,'other-i-'||n,'listing-'||n,'met-s-'||n,'person-'||n,${other},'introduced','${tenant}-'||n,'${NOW}','${NOW}'`, tenant === TENANT ? [listingId, seekerId] : [listingId]);
+  }
+  await run(`INSERT INTO homes_mobile_privacy_settings(tenant_id,participant_id,contact_visible_after_introduction,updated_at) SELECT 'another-tenant','person-'||n,n%4=1,'${NOW}'`);
 }
 
 test("Homes lists read a fixed number of statements and show what one-row reads show", async () => {
