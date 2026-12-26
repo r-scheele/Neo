@@ -2305,7 +2305,8 @@ export async function ingestWhatsAppWebhook(
     } else if (isWebLookupTurn && preparedWebLookupReply) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
       roleContext = commerceEnabled ? session.roleContext : "unknown";
-      state = commerceEnabled ? session.state : "web_lookup_answered";
+      // A step left waiting before the chat went quiet is not revived by an assistant answer.
+      state = !commerceEnabled ? "web_lookup_answered" : assistantTurn && isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedWebLookupReply.body), now);
@@ -9052,7 +9053,9 @@ function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: stri
   const metadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
   const waiting = [metadata.sellerRegistration, metadata.productCreation, metadata.sellerOrders, metadata.sellerCustomers, metadata.buyerReturn]
     .some((workflow) => workflow && !["completed", "submitted"].includes(workflow.step));
-  const shown = metadata.buyerDiscovery?.recommendations?.length || metadata.buyerDiscovery?.externalRecommendations?.length;
+  // A finished purchase keeps its recommendations on record; they are no longer a choice on screen.
+  const shown = !["ordered", "paid"].includes(metadata.buyerDiscovery?.step ?? "")
+    && (metadata.buyerDiscovery?.recommendations?.length || metadata.buyerDiscovery?.externalRecommendations?.length);
   return !waiting && !shown && (BUYER_BROWSE_IDLE_STATES.has(session.state) || isInactiveConversation(session.lastMessageAt, now));
 }
 

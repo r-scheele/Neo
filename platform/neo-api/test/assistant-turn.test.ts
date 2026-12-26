@@ -85,3 +85,18 @@ test("bare links, long numbers and secrets in history never pass", async () => {
   const content = String(seen[0]!.input[0]!.content);
   assert.doesNotMatch(content, /Palm Close|0123456789|secret/);
 });
+
+test("order numbers are ordinary text in a reply, and an order reply is withheld from a turn that can search", async () => {
+  assert.ok(acceptableAssistantReply("NEO-20261226-482913 is paid and NEO-20261226-93AF01BC is on its way.", new Set()));
+  const seen: Body[] = [];
+  await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("Sure.")]], seen) })({
+    message: "check online", tools: tools([]), now: "2026-12-26T08:00:00.000Z",
+    history: { recent: [{ from: "neo", text: "NEO-20261220-AB12CD34: blender, paid" }] },
+  });
+  assert.doesNotMatch(String(seen[0]!.input[0]!.content), /blender/);
+});
+
+test("a cut-off model reply is not sent", async () => {
+  const cut = (async () => new Response(JSON.stringify({ status: "incomplete", output: [say("Chowdeck is a")] }), { status: 200 })) as typeof fetch;
+  assert.equal(await run(cut, []), undefined);
+});

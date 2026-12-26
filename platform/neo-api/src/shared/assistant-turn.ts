@@ -46,7 +46,8 @@ const BARE_LINK_PATTERN = /\b(?:[a-z0-9-]+\.)+(?:com|net|org|ng|me|io|co|app|afr
 // Ten or more digits in one run: a phone or account number, not a price.
 const LONG_NUMBER_PATTERN = /\p{Nd}(?:[\s.()_\/\p{Pd}]*\p{Nd}){9,}/u;
 /** Earlier Neo replies about this person's orders are left out when the turn can search the web. */
-const ORDER_REPLY_PATTERN = /\bNEO-\d{8}-|\border(?:s|ed)?\b/i;
+const ORDER_REPLY_PATTERN = /\bNEO-|\border(?:s|ed)?\b/i;
+const ORDER_NUMBER_PATTERN = /\bNEO-\d{8}-[A-Z0-9]+/gi;
 
 const INSTRUCTIONS = [
   "You are Neo, a helpful assistant that people in Nigeria chat with on WhatsApp.",
@@ -74,7 +75,8 @@ export function createOpenAiAssistant(config: {
     const canSearch = turn.tools.some((tool) => tool.web);
     const earlierConversation = history && {
       ...history,
-      recent: history.recent.map((entry) => canSearch && entry.from === "neo" && ORDER_REPLY_PATTERN.test(entry.text) ? { ...entry, text: "[an earlier reply about their orders]" } : entry),
+      // Judged on the unredacted text, where an order number is still whole. Redaction keeps the entries in place.
+      recent: history.recent.map((entry, index) => canSearch && entry.from === "neo" && ORDER_REPLY_PATTERN.test(turn.history!.recent[index]!.text) ? { ...entry, text: "[an earlier reply about their orders]" } : entry),
     };
     const input: unknown[] = [{
       role: "user",
@@ -106,7 +108,10 @@ export function createOpenAiAssistant(config: {
           console.warn(`Assistant turn model request failed with HTTP ${response.status}.`);
           return undefined;
         }
-        const output = (await response.json() as { output?: Array<Record<string, unknown>> }).output ?? [];
+        const payload = await response.json() as { status?: string; output?: Array<Record<string, unknown>> };
+        // A reply cut off by the token cap is not an answer.
+        if (payload.status === "incomplete") return undefined;
+        const output = payload.output ?? [];
         const calls = output.filter((item) => item.type === "function_call");
         if (!calls.length) {
           const reply = acceptableAssistantReply(outputText(output), sourceUrls);
@@ -128,7 +133,7 @@ export function createOpenAiAssistant(config: {
             if (tool.web) webCalls += 1;
             readPrivate ||= Boolean(tool.private);
             toolsUsed.push(tool.name);
-            const ran = await tool.run(tool.argument ? stringArgument(call.arguments, tool.argument.name) : "");
+            const ran = await beforeDeadline(tool.run(tool.argument ? stringArgument(call.arguments, tool.argument.name) : ""), signal);
             for (const url of ran.urls ?? []) sourceUrls.add(url);
             result = ran.output;
           }
@@ -155,8 +160,18 @@ export function acceptableAssistantReply(value: string, sourceUrls: ReadonlySet<
   // A site may be named ("chowdeck.com") only when a search returned that site, and never with a path of its own.
   const hosts = new Set([...sourceUrls].flatMap((url) => URL.canParse(url) ? [new URL(url).hostname.replace(/^www\./, "")] : []));
   if ((prose.match(BARE_LINK_PATTERN) ?? []).some((link) => !hosts.has(link.toLowerCase()))) return undefined;
-  if (LONG_NUMBER_PATTERN.test(prose) || claimsNeoDidOrMadeSomething(prose)) return undefined;
+  if (LONG_NUMBER_PATTERN.test(prose.replace(ORDER_NUMBER_PATTERN, " ")) || claimsNeoDidOrMadeSomething(prose)) return undefined;
   return text;
+}
+
+/** The deadline bounds tools too, so a slow search cannot carry the turn past its time. */
+function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason as Error);
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason as Error);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 function toolDefinition(tool: AssistantTool): Record<string, unknown> {
