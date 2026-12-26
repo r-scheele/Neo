@@ -120,7 +120,8 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 ## 11. Important detail changed
 
 - **Best response display:** Show a warning first, then the old and new values on consecutive lines. Disable the old `Pay Now` action and require a fresh review.
-- **What the buyer sees:** The old and new price, stock, quote, address, or cart detail
+- **What the buyer sees:** The old and new price, product name, option, shop, quote, address, or cart detail, and the new description or picture
+- **When Neo asks again:** Only when something the buyer was shown or pays changed, or can no longer be delivered as agreed. A different stock count does not ask again while enough is left; neither does a change to another size. Too little stock, a withdrawn product, or a paused or suspended shop stops the checkout and creates nothing.
 - **How the buyer interacts:** Compare highlighted old/new values, accept the refreshed review, edit, or cancel
 - **Recommended writing:** “{fact} changed from {old} to {new}. Please review the updated checkout before continuing to payment.”
 - **Primary action:** `Review changes` or `Cancel`

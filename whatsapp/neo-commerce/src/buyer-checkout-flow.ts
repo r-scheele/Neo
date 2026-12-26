@@ -284,13 +284,9 @@ export async function processBuyerCheckoutFlowRequest(
     const offerId = requiredString(data.offer_id, "offer_id");
     if (offerId !== session.state.selectedOfferId) throw new BuyerCheckoutFlowError("tampered", "The selected offer does not match the reviewed detail.");
     const offer = await currentOffer(db, session.state, offerId);
-    if (offer.price !== session.state.selectedOfferPrice || offer.availableForSale !== session.state.selectedOfferAvailableForSale) {
+    if (offer.price !== session.state.selectedOfferPrice) {
       const formerPrice = session.state.selectedOfferPrice;
-      const formerStock = session.state.selectedOfferAvailableForSale;
-      const changes = [
-        ...(formerPrice === undefined || formerPrice === offer.price ? [] : [`Price changed from ${money(formerPrice)} to ${money(offer.price)}.`]),
-        ...(formerStock === undefined || formerStock === offer.availableForSale ? [] : [`Stock changed from ${formerStock} to ${offer.availableForSale}.`]),
-      ];
+      const changes = formerPrice === undefined ? [] : [`Price changed from ${money(formerPrice)} to ${money(offer.price)}.`];
       session = await updateSession(db, session, {
         ...session.state,
         selectedOfferPrice: offer.price,

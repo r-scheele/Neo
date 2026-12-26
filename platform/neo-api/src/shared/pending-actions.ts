@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 
+import type { ReviewedItemDetails } from "../commerce/checkout-review";
 import type { AppDatabase } from "./db";
 import type { Currency, LogisticsProviderName, OrderStatus, PaymentStatus } from "./domain";
 
@@ -48,8 +49,11 @@ export type PendingPlaceOrderItem = {
   productTitle: string;
   quantity: number;
   unitPrice: number;
+  /** Read only for reviews without `reviewed`, and by servers from before it. */
   variantUpdatedAt: string;
   availableForSale: number;
+  /** Missing in reviews made before these details were kept. */
+  reviewed?: ReviewedItemDetails;
 };
 
 export type PendingPlaceOrderPayload = {
