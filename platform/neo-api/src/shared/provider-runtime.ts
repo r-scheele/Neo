@@ -127,11 +127,12 @@ export type RuntimeWorkerDependencies = {
 async function replyPriority(db: AppDatabase, phoneNumber: string): Promise<number | undefined> {
   const key = canonicalParticipantPhoneKeyOf(phoneNumber);
   if (!key) return undefined;
-  // Most payloads carry the number. Introductions, notifications and programme messages name the person by ID.
+  // Only messages count: a payment or delivery job for the same person is not part of the chat. Most payloads carry
+  // the number. Introductions, notifications and programme messages name the person by ID.
   const waiting = await db.queryOne(
     `SELECT 1 FROM outbox_commands command
-     WHERE command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1 AND command.priority > $2
-       AND (strpos(command.canonical_payload_json, $3) > 0
+     WHERE (command.status IN ('retry', 'processing') OR (command.status = 'pending' AND command.next_attempt_at <= $1)) AND command.priority > $2
+       AND ((command.command_type IN ('whatsapp_send', 'domain_notification') AND strpos(command.canonical_payload_json, $3) > 0)
          OR (command.command_type = 'domain_notification' AND command.canonical_payload_json LIKE ANY (ARRAY(
            SELECT '%' || person.id || '%' FROM homes_participants person WHERE canonical_participant_phone_key(person.canonical_phone) = $4)))
          OR (command.command_type = 'neo_notification' AND EXISTS (SELECT 1 FROM neo_notification_deliveries delivery

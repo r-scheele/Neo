@@ -1141,7 +1141,7 @@ test("a reply never passes an older message waiting for the same person", async 
   await runMigrations(db);
   let count = 0;
   // Each case is a new person with one older row, then a reply. Returns the reply priority.
-  const replyAfter = async (older: { commandType?: "whatsapp_send" | "domain_notification" | "neo_notification" | "neo_application_message"; byPerson?: boolean; priority?: number; status?: string; notBefore?: string }) => {
+  const replyAfter = async (older: { commandType?: "whatsapp_send" | "payment_initialize" | "domain_notification" | "neo_notification" | "neo_application_message"; byPerson?: boolean; priority?: number; status?: string; notBefore?: string }) => {
     const index = ++count;
     const phone = `+23480000007${String(index).padStart(2, "0")}`;
     const person = `person-${index}`;
@@ -1181,6 +1181,9 @@ test("a reply never passes an older message waiting for the same person", async 
       assert.ok(order.indexOf(`older-${index}`) < order.indexOf(`+23480000007${String(index).padStart(2, "0")}`), `person ${index}: ${order.join(", ")}`);
     }
 
+    assert.equal(await replyAfter({ status: "retry", notBefore: "2099-01-01T00:00:00.000Z" }), 100, "a retry that is not due yet");
+    assert.equal(await replyAfter({ status: "processing" }), 100, "a message being sent now");
+    assert.equal(await replyAfter({ commandType: "payment_initialize" }), REPLY_PRIORITY, "a payment job is not a message, so checkout replies stay ahead");
     assert.equal(await replyAfter({ priority: 10 }), REPLY_PRIORITY, "a paid-pass alert already goes first");
     assert.equal(await replyAfter({ priority: 20 }), REPLY_PRIORITY, "an action-required notification already goes first");
     assert.equal(await replyAfter({ notBefore: "2099-01-01T00:00:00.000Z" }), REPLY_PRIORITY, "a deferred row is not due");

@@ -5,7 +5,7 @@ import test from "node:test";
 import { createNeoTask, getNeoTask, transitionNeoTask } from "../src/neo-core/tasks";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { REPLY_PRIORITY, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
@@ -184,6 +184,24 @@ test("a signed template button resumes its own task through the worker and repli
   assert.equal(f.replies[0].toPhoneNumber, phone);
   assert.match(f.replies[0].body ?? "", /active again/);
 }));
+
+const queuedReplyPriorities = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.db.query<{ priority: number }>(
+  "SELECT priority FROM outbox_commands WHERE command_type = 'whatsapp_send' ORDER BY id")).map(({ priority }) => priority);
+
+for (const [name, target] of [["Commerce", route], ["Homes", homesRoute]] as const) {
+  test(`a ${name} button tap is answered ahead of standard work`, () => withDb(async (f) => {
+    const button = await f.notify(await f.createTask());
+    await f.receive([{ id: "wamid.tap-priority", payload: button(RESUME) }]);
+    await f.work();
+    assert.deepEqual(await queuedReplyPriorities(f), [REPLY_PRIORITY]);
+  }, { route: target, runtime: { homesEnabled: true, whatsappDeliveryMode: "outbox" } }));
+}
+
+test("a Homes message is answered ahead of standard work", () => withDb(async (f) => {
+  await f.receive([{ id: "wamid.homes-priority", text: "help" }]);
+  await f.work();
+  assert.deepEqual(await queuedReplyPriorities(f), [REPLY_PRIORITY]);
+}, { route: homesRoute, runtime: { homesEnabled: true, whatsappDeliveryMode: "outbox" } }));
 
 test("a STOP delivered in the same batch as a tap is honoured", () => withDb(async (f) => {
   const task = await f.createTask();
