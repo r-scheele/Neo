@@ -37,12 +37,13 @@ export default function SignIn() {
       return;
     }
     const digits = text.replace(/\D/g, "");
-    const valid =
-      /^0\d{10}$/.test(digits) ||
+    const valid = text.trim().startsWith("+") && !digits.startsWith("234")
+      ? /^[1-9]\d{7,14}$/.test(digits)
+      : /^0\d{10}$/.test(digits) ||
       /^234\d{10}$/.test(digits) ||
       /^\d{10}$/.test(digits);
     if (!valid) {
-      setFieldError("Enter a valid Nigerian WhatsApp number.");
+      setFieldError("Enter a valid WhatsApp number. Outside Nigeria, start with +.");
       return;
     }
     setBusy(true);
@@ -90,10 +91,10 @@ export default function SignIn() {
         label="WhatsApp number"
         value={phone}
         onChangeText={(text) => {
-          // Keep only digits so number-pad input, paste and iOS autofill all
-          // land as one canonical Nigerian number instead of a partial value.
-          const digits = text.replace(/\D/g, "").slice(0, 13);
-          setPhone(digits);
+          // Keep only digits and a leading + (another country's code) so number-pad input,
+          // paste and iOS autofill all land as one canonical number instead of a partial value.
+          const plus = text.trim().startsWith("+") ? "+" : "";
+          setPhone(plus + text.replace(/\D/g, "").slice(0, plus ? 15 : 13));
           setFieldError(undefined);
           setNotice(undefined);
         }}

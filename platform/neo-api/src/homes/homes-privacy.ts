@@ -8,7 +8,7 @@ import {
 import { insertAuditLogAsync } from "../shared/audit";
 import { DURABLE_DISPATCH_COMMAND_TYPES } from "../shared/durable-queue";
 import type { AppDatabase } from "../shared/db";
-import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "../shared/identity";
 import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
@@ -81,7 +81,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     // The number pattern and the subject IDs select rows below; neither ever edits text.
     const selectors = phoneKey ? (await transaction.queryOne<{ pattern: string; subjects: string[] }>(
       "SELECT homes_privacy_phone_pattern($3) AS pattern, homes_privacy_subject_ids($1, $2, $3) AS subjects",
-      [input.tenantId, participant.id, phoneKey.slice(-10)],
+      [input.tenantId, participant.id, homesErasurePhoneKey(phoneKey)],
     ))! : undefined;
     // Safety reports still open when the request was made keep their evidence for staff. Held
     // first, so every step below can leave the held rows alone.
@@ -331,7 +331,7 @@ export async function releaseHomesErasureHold(
     const phoneKey = hold.retained_phone ? canonicalParticipantPhoneKeyOf(hold.retained_phone) : undefined;
     // Without a canonical number erasure replaced no registry text, and neither does release.
     const pattern = phoneKey
-      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [phoneKey.slice(-10)]))!.pattern
+      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [homesErasurePhoneKey(phoneKey)]))!.pattern
       : "$^";
     const textRedacted = phoneKey
       ? await replaceClassifiedParticipantText(transaction, { tenantId: hold.tenant_id, participantId: hold.participant_id, pattern, held: released })
@@ -515,7 +515,7 @@ async function revokeHomesAccess(
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
-  const digits = key.slice(-10);
+  const digits = homesErasurePhoneKey(key).replace(/^\+/, "");
   // Queue work first, while the challenge rows that bind auth sends still exist. Homes
   // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
   // from payloads, which another fulfilment step may already have blanked.

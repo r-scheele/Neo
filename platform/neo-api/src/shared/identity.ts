@@ -133,6 +133,11 @@ export function canonicalParticipantPhoneKeyOf(value: string): string | undefine
   return /^(\+?234|0)?[789][0-9]{9}$/.test(compact) ? `+234${compact.slice(-10)}` : undefined;
 }
 
+/** How Homes erasure names a canonical number; the TypeScript twin of SQL homes_privacy_phone_key. */
+export function homesErasurePhoneKey(canonicalPhone: string): string {
+  return canonicalPhone.startsWith("+234") ? canonicalPhone.slice(-10) : canonicalPhone;
+}
+
 export function isCanonicalHomesPhone(phone: string): boolean {
   return /^\+234[789][0-9]{9}$/.test(phone);
 }

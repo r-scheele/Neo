@@ -34,10 +34,12 @@ function canonicalFromDigits(digits: string, rules: PhoneRules): string | undefi
 const whatsAppIdentityRules = { ...nigerianMobileRules, nationalMobile: /^[789]\d{9}$/ };
 
 export function normalizeNigerianWhatsAppPhone(value: string): string {
-  const digits = value.replace(/\D/g, "");
-  const foreign = value.trim().startsWith("+") && !digits.startsWith(whatsAppIdentityRules.callingCode);
+  // "+44 (0)7700 900123" writes the trunk zero that is not dialled from abroad.
+  const text = value.trim().replace(/^(\+[\d ]+?)[ -]?\(0\)/, "$1");
+  const digits = text.replace(/\D/g, "");
+  const foreign = text.startsWith("+") && !digits.startsWith(whatsAppIdentityRules.callingCode);
   const canonical = foreign
-    ? (/^[1-9]\d{7,14}$/.test(digits) ? `+${digits}` : undefined)
+    ? (/^\+(?:\d|\(\d+\))(?:[ .-]?(?:\d|\(\d+\)))*$/.test(text) && /^[1-9]\d{7,14}$/.test(digits) ? `+${digits}` : undefined)
     : canonicalFromDigits(digits, whatsAppIdentityRules);
   if (!canonical) throw new Error("Enter a valid WhatsApp number. Outside Nigeria, start with + and the country code.");
   return canonical;
