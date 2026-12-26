@@ -739,6 +739,12 @@ export async function shipmentForOrder(db: AppDatabase, orderId: string): Promis
   return row ? mapShipment(row) : undefined;
 }
 
+/** `shipmentForOrder` for several orders in one read, keyed by order id. */
+export async function shipmentsForOrders(db: AppDatabase, orderIds: string[]): Promise<Map<string, ShipmentRecord>> {
+  const rows = await db.query<ShipmentRow>("SELECT * FROM shipments WHERE order_id = ANY($1::text[])", [orderIds]);
+  return new Map(rows.map((row) => [row.order_id, mapShipment(row)]));
+}
+
 export async function trackingEventsForShipment(db: AppDatabase, shipmentId: string): Promise<TrackingEventRecord[]> {
   return (await db.query<TrackingEventRow>("SELECT * FROM tracking_events WHERE shipment_id = $1 ORDER BY occurred_at ASC, id ASC", [shipmentId]))
     .map(mapTrackingEvent);

@@ -184,7 +184,7 @@ export type PublicStorefront = {
   reviewSummary: ReviewSummary;
 };
 
-export type PublicProductPage = PublicStorefront & {
+export type PublicProductPage = Omit<PublicStorefront, "products"> & {
   productRecentReviews: PublicReview[];
   productReviewSummary: ReviewSummary;
   selected: CatalogueSearchResult;
@@ -563,8 +563,8 @@ export async function getPublicProductPage(db: AppDatabase, storeSlug: string, p
     return undefined;
   }
 
-  const products = await publicProductsForStore(db, storefront.store.id);
-  const selected = products.find((result) => result.product.id === productId);
+  // The id comes from the URL. Postgres rejects a NUL character, which no stored id can contain.
+  const [selected] = productId.includes("\0") ? [] : await publicProductsForStore(db, storefront.store.id, productId);
 
   if (!selected) {
     return undefined;
@@ -572,7 +572,6 @@ export async function getPublicProductPage(db: AppDatabase, storeSlug: string, p
 
   return {
     ...storefront,
-    products,
     productRecentReviews: await publicReviewsForProduct(db, productId),
     productReviewSummary: await reviewSummaryForProduct(db, productId),
     recentReviews: await publicReviewsForMerchant(db, storefront.merchant.id),
@@ -607,19 +606,28 @@ export async function catalogueSummaryForStore(db: AppDatabase, storeId: string)
 export async function sellerCatalogueForStore(db: AppDatabase, storeId: string): Promise<SellerCatalogueItem[]> {
   const products = await db.query<ProductRow>("SELECT * FROM products WHERE store_id = $1 ORDER BY updated_at DESC, created_at DESC", [required(storeId, "Store id")]);
 
-  return await Promise.all(products.map(async (row) => {
-    const product = mapProduct(row);
-    const variants = await db.query<VariantRow>("SELECT * FROM product_variants WHERE product_id = $1 ORDER BY created_at ASC", [product.id]);
-    const mappedVariants = variants.map(mapVariant);
+  if (products.length === 0) return [];
+  // One sort per product, because one sort over all of them could reorder variants that share a created_at.
+  const variantRows = await db.query<VariantRow>(
+    `SELECT variants.*
+     FROM unnest($1::text[]) AS requested(id)
+     CROSS JOIN LATERAL (SELECT * FROM product_variants WHERE product_id = requested.id ORDER BY created_at ASC) variants`,
+    [products.map((row) => row.id)],
+  );
+  const variants = new Map<string, ProductVariantRecord[]>(products.map((row) => [row.id, []]));
+  for (const row of variantRows) variants.get(row.product_id)?.push(mapVariant(row));
+
+  return products.map((row) => {
+    const mappedVariants = variants.get(row.id) ?? [];
 
     return {
-      product,
+      product: mapProduct(row),
       variants: mappedVariants,
       quantityAvailable: mappedVariants.reduce((sum, variant) => sum + variant.quantityAvailable, 0),
       reservedQuantity: mappedVariants.reduce((sum, variant) => sum + variant.reservedQuantity, 0),
       availableForSale: mappedVariants.reduce((sum, variant) => sum + variant.availableForSale, 0),
     };
-  }));
+  });
 }
 
 export async function updateProductForStore(
@@ -1031,7 +1039,7 @@ async function storefrontBySlug(db: AppDatabase, storeSlug: string): Promise<Omi
   };
 }
 
-async function publicProductsForStore(db: AppDatabase, storeId: string): Promise<CatalogueSearchResult[]> {
+async function publicProductsForStore(db: AppDatabase, storeId: string, productId?: string): Promise<CatalogueSearchResult[]> {
   const now = new Date().toISOString();
   const rows = await db.query<ProductSearchRow>(
     `SELECT
@@ -1062,7 +1070,7 @@ async function publicProductsForStore(db: AppDatabase, storeId: string): Promise
        LEFT JOIN merchant_system_variant_projections ON merchant_system_variant_projections.neo_variant_id = product_variants.id
        LEFT JOIN merchant_system_product_projections ON merchant_system_product_projections.id = merchant_system_variant_projections.product_projection_id
        LEFT JOIN merchant_system_connections ON merchant_system_connections.id = merchant_system_variant_projections.connection_id
-       WHERE products.store_id = $1
+       WHERE products.store_id = $1${productId === undefined ? "" : " AND products.id = $3"}
          AND products.status = 'published'
          AND product_variants.status = 'active'
          AND product_variants.quantity_available > product_variants.reserved_quantity
@@ -1077,8 +1085,12 @@ async function publicProductsForStore(db: AppDatabase, storeId: string): Promise
            )
          )
        ORDER BY products.updated_at DESC, product_variants.price ASC`,
-    [storeId, now],
+    productId === undefined ? [storeId, now] : [storeId, now, productId],
   );
+  // Variants that tie for the lowest price have no defined order: the sort over the whole shop decides which one buyers get. Keep that choice.
+  if (productId !== undefined && rows.length > 1 && rows[0]!.variant_price === rows[1]!.variant_price) {
+    return (await publicProductsForStore(db, storeId)).filter((result) => result.product.id === productId);
+  }
   const byProduct = new Map<string, ProductSearchRow>();
 
   for (const row of rows) {
