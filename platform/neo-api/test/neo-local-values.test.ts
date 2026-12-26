@@ -202,17 +202,17 @@ test("the work to read amounts grows in step with the length of the message", ()
     ["spaces inside an amount", length => `5${" ".repeat(length)}k`],
     ["spaces after a date", length => `5 january${" ".repeat(length)}x`],
   ];
-  // CPU time of this thread, not time on the clock, so a busy machine does not count. The best of a few runs leaves out one-off work.
-  const cost = (message: string, runs: number) => Math.min(...Array.from({ length: runs }, () => {
+  // CPU time of this thread, not time on the clock, so a busy machine does not count. Some machines count it in steps of a millisecond or
+  // more, so both sides read the same number of characters: one long message, or sixteen short ones. The best of a few runs leaves out one-off work.
+  const cost = (message: string, times: number) => Math.min(...Array.from({ length: 5 }, () => {
     const before = process.threadCpuUsage();
-    scanLocalValues(message, "search");
+    for (let time = 0; time < times; time++) scanLocalValues(message, "search");
     const { user, system } = process.threadCpuUsage(before);
     return user + system;
   }));
   for (const [name, message] of messages) {
-    cost(message(2_048), 20);
-    const short = Math.max(cost(message(2_048), 20), 50), long = cost(message(32_768), 3);
-    // Sixteen times the text costs about sixteen times the work. Reading the rest of the text for each amount costs about 256 times.
-    assert.ok(long < short * 64, `${name}: ${short} µs for 2,048 characters, ${long} µs for 32,768`);
+    const short = cost(message(2_048), 16), long = cost(message(32_768), 1);
+    // The same work when it grows in step with the length. Reading the rest of the text for each amount makes the long one sixteen times as much.
+    assert.ok(long < Math.max(short, 5_000) * 4, `${name}: ${short} µs for sixteen messages of 2,048 characters, ${long} µs for one of 32,768`);
   }
 });
