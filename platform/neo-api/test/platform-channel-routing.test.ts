@@ -180,7 +180,7 @@ test("WhatsApp number routes expose redacted operational health and exact immuta
   assert.equal(homesHealth?.providerBound, true);
   assert.equal(homesHealth?.brandId, "homes");
   assert.equal(homesHealth?.brandName, "Neo Homes");
-  assert.equal(homesHealth?.expectedWhatsAppDisplayName, "Neo Homes");
+  assert.equal(homesHealth?.expectedWhatsAppDisplayName, "Neo");
   assert.equal(homesHealth?.displayPhoneNumberConfigured, true);
   assert.equal(homesHealth?.certificationRequired, true);
   assert.equal(homesHealth?.certified, false);
@@ -196,11 +196,18 @@ test("WhatsApp number routes expose redacted operational health and exact immuta
   assert.equal(target.routeId, "homes-primary");
   assert.equal(target.domain, "homes");
   assert.equal(target.brandId, "homes");
-  assert.equal(target.expectedWhatsAppDisplayName, "Neo Homes");
+  assert.equal(target.expectedWhatsAppDisplayName, "Neo");
   assert.equal(target.credentialProfileId, "homes-meta-primary");
   assert.equal(target.credentialVersion, "homes-meta-test-a");
   assert.equal(target.phoneNumberIdSha256, homesHealth?.phoneNumberIdSha256);
   assert.equal(JSON.stringify(target).includes("phone-homes"), false);
+  const stagingRoute = defineChannelRoute({ ...homesRoute, environment: "staging" });
+  assert.equal(whatsappNumberRouteHealth(createChannelRouteDirectory(stagingRoute))[0]?.expectedWhatsAppDisplayName, "Neo Test");
+  assert.equal(whatsappNumberRouteReleaseTarget(stagingRoute, {
+    applicationRelease: "neo-app@homes-candidate",
+    applicationImageDigest: `sha256:${"a".repeat(64)}`,
+    callbackUrl: "https://homes-staging.example/webhooks/whatsapp",
+  }).expectedWhatsAppDisplayName, "Neo Test");
   const certificationTarget = whatsappNumberRouteCertificationTarget(homesRoute, {
     environment: "test",
     capability: "whatsapp",

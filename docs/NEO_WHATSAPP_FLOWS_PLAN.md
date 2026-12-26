@@ -10,7 +10,7 @@ This plan and every currently named Flow asset belong to the Commerce number's F
 
 ## Brand and profile boundary
 
-The Commerce route is branded **Neo Commerce** and the separate Homes route is branded **Neo Homes**. Flow/template names and sender copy must name the correct vertical; a generic parent `Neo` is reserved for shared/legal contexts. `src/brand.ts` and route health expose the expected identity, while `npm run brand:meta:audit` reads the actual Meta profile without mutation. Display-name approval, registration, profile-picture upload, and Meta template approval remain account-side evidence; a local Flow, template, or configuration change does not prove them.
+The Commerce route is branded **Neo Commerce** and the separate Homes route is branded **Neo Homes**. Flow/template names and sender copy must name the correct vertical; a generic parent `Neo` is reserved for shared/legal contexts. The WhatsApp display name is `Neo` on every route; `Neo Test` on the staging number. `src/brand.ts` and route health expose the expected identity, while `npm run brand:meta:audit` reads the actual Meta profile without mutation. Display-name approval, registration, profile-picture upload, and Meta template approval remain account-side evidence; a local Flow, template, or configuration change does not prove them.
 
 ## Product decision
 

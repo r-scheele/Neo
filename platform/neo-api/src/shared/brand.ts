@@ -48,7 +48,7 @@ const BRANDS: Readonly<Record<NeoBrandId, NeoBrand>> = Object.freeze({
     logoPath: "/assets/brand/neo/neo-logo.png",
     markPath: "/assets/brand/neo/neo-mark.png",
     landingPath: "/commerce",
-    whatsappDisplayName: "Neo Commerce",
+    whatsappDisplayName: "Neo",
     themeColor: "#ef5b24",
   },
   homes: {
@@ -58,13 +58,19 @@ const BRANDS: Readonly<Record<NeoBrandId, NeoBrand>> = Object.freeze({
     logoPath: "/assets/brand/neo/neo-logo.png",
     markPath: "/assets/brand/neo/neo-mark.png",
     landingPath: "/homes",
-    whatsappDisplayName: "Neo Homes",
+    whatsappDisplayName: "Neo",
     themeColor: "#10a99a",
   },
 });
 
 export function neoBrand(id: NeoBrandId): NeoBrand {
   return BRANDS[id];
+}
+
+/** One Neo number serves every domain. Staging's own number carries a different name so testers can tell the chats apart. */
+export function expectedWhatsAppDisplayName(domain: string, environment: string | undefined): string | undefined {
+  const name = neoBrandForDomain(domain).whatsappDisplayName;
+  return name && environment?.trim() === "staging" ? "Neo Test" : name;
 }
 
 export function canonicalNeoBrandSiteUrl(id: NeoBrandId): string {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { canonicalNeoBrandSiteUrl, neoBrandForDomain } from "../src/shared/brand";
+import { canonicalNeoBrandSiteUrl, expectedWhatsAppDisplayName, neoBrandForDomain } from "../src/shared/brand";
 import { envSourceFromDotEnv } from "../src/shared/env";
 import { whatsappBusinessProfile } from "../src/shared/meta-whatsapp-profile";
 import { parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "../src/shared/whatsapp-routing";
@@ -10,6 +10,7 @@ type Route = {
   domain: string;
   phoneNumberId: string;
   credentialProfileId?: string;
+  environment?: string;
 };
 
 const env = envSourceFromDotEnv();
@@ -25,7 +26,7 @@ console.log(JSON.stringify({
 
 function configuredRoutes(): Route[] {
   const configured = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
-  if (configured?.length) return configured.map((route) => ({ routeId: route.routeId, domain: route.domain, phoneNumberId: route.phoneNumberId, credentialProfileId: route.credentialProfileId }));
+  if (configured?.length) return configured.map((route) => ({ routeId: route.routeId, domain: route.domain, phoneNumberId: route.phoneNumberId, credentialProfileId: route.credentialProfileId, environment: route.environment }));
   if (env.META_WHATSAPP_PHONE_NUMBER_ID?.trim()) return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID.trim() }];
   return [{ routeId: "commerce-primary", domain: "commerce", phoneNumberId: "", }];
 }
@@ -36,7 +37,7 @@ async function auditRoute(route: Route) {
   const base = {
     routeId: route.routeId,
     domain: route.domain,
-    expectedDisplayName: brand.whatsappDisplayName ?? brand.name,
+    expectedDisplayName: expectedWhatsAppDisplayName(route.domain, route.environment ?? env.APP_ENV) ?? brand.name,
     expectedWebsite,
     phoneNumberIdSha256: route.phoneNumberId ? sha256(route.phoneNumberId) : undefined,
   };
