@@ -116,6 +116,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_job_daily_reports", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id task_id"),
+    nonSensitiveFields: fields("report_date outcome provenance discovered prepared submitted failed needs_input created_at"),
+    retention: { kind: "while_active", note: "Keep daily application counts for the owning task." },
+    deletion: { method: "participant_erase", note: "Delete the participant’s job reports." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_notification_intents", category: "workspace_metadata",
     privacySensitiveFields: fields("id participant_id workspace_id task_id deduplication_key supersede_key intent delivery_id seen_at"),
     nonSensitiveFields: fields("route_id purpose delivery_mode expires_at digest_due_at created_at ordinal suppressed_reason"),
@@ -141,7 +149,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_notification_preferences", category: "workspace_metadata",
-    privacySensitiveFields: fields("participant_id last_receipt_order opted_out marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
+    privacySensitiveFields: fields("participant_id last_receipt_order opted_out opted_out_at marketing_opted_out paused_until timezone quiet_from quiet_to daily_cap digest_minute weekly_day delivery_preference include_no_change"),
     nonSensitiveFields: fields(""),
     retention: { kind: "while_active", note: "Keep while the participant uses Neo." },
     deletion: { method: "participant_erase", note: "Delete the participant’s preferences." },

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
@@ -35,6 +36,9 @@ export type RuntimeEnv = {
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
   COMMERCE_WHATSAPP_ENABLED?: boolean;
   WEB_LOOKUP_ENABLED?: boolean;
+  ASSISTANT_TOOLS_ENABLED?: boolean;
+  SEARXNG_URL?: string;
+  WEB_SEARCH_DAILY_LIMIT_PER_PERSON?: number;
   FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
@@ -79,6 +83,7 @@ export type RuntimeEnv = {
   PROCESS_ROLE?: ProcessRole;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
+  NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -319,6 +324,20 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "WEB_LOOKUP_ENABLED",
     issues,
   );
+  const assistantToolsEnabled = readBoolean(
+    source.ASSISTANT_TOOLS_ENABLED,
+    false,
+    "ASSISTANT_TOOLS_ENABLED",
+    issues,
+  );
+  const webSearchDailyLimit = Number(source.WEB_SEARCH_DAILY_LIMIT_PER_PERSON?.trim() || 20);
+  if (!Number.isSafeInteger(webSearchDailyLimit) || webSearchDailyLimit < 1) {
+    issues.push("WEB_SEARCH_DAILY_LIMIT_PER_PERSON must be a whole number above zero.");
+  }
+  const searxngUrl = source.SEARXNG_URL?.trim() || undefined;
+  if (searxngUrl && !/^https?:$/.test(URL.parse(searxngUrl)?.protocol ?? "")) {
+    issues.push("SEARXNG_URL must be an http or https address.");
+  }
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
@@ -370,6 +389,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
     issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
   }
+  const accountTimeZone = source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim() || undefined;
+  if (accountTimeZone && !isTimezone(accountTimeZone)) issues.push("NEO_WHATSAPP_ACCOUNT_TIMEZONE must be an IANA time zone.");
   if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
     issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
   }
@@ -405,6 +426,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
     WEB_LOOKUP_ENABLED: webLookupEnabled,
+    ASSISTANT_TOOLS_ENABLED: assistantToolsEnabled,
+    SEARXNG_URL: searxngUrl,
+    WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
@@ -440,6 +464,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PROCESS_ROLE: processRole,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
+    NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
