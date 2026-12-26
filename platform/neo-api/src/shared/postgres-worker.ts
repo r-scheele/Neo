@@ -20,6 +20,8 @@ type Request = {
   requestId: string;
 };
 
+// The idle limit frees the rows when the network dies and PostgreSQL cannot see that the client has gone.
+const RESERVED_BEGIN = "BEGIN; SET LOCAL lock_timeout = '3s'; SET LOCAL idle_in_transaction_session_timeout = '10s'";
 let pool: Pool | undefined;
 let reservedPool: Pool | undefined;
 let databaseUrl: string | undefined;
@@ -85,7 +87,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     // Closing the connection is the only end that cannot return an open transaction to the pool.
     const timer = request.reservedMs ? setTimeout(() => { if (transactions.delete(transactionId)) client.release(true); }, expiresAt - performance.now()) : undefined;
     transactions.set(transactionId, { client, owned: !held, timer });
-    try { await client.query(request.reservedMs ? "BEGIN; SET LOCAL lock_timeout = '3s'" : "BEGIN"); return { transactionId }; }
+    try { await client.query(request.reservedMs ? RESERVED_BEGIN : "BEGIN"); return { transactionId }; }
     catch (error) { endTransaction(transactionId); throw error; }
   }
   if (request.operation === "commit" || request.operation === "rollback") {

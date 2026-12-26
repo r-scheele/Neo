@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { bindReservedConnection, openDatabase, openTestDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -39,13 +40,49 @@ test("work on the reserved connection always ends, and never leaves its transact
 
     await context.test("a lock wait is limited inside the transaction, not when connecting", async () => {
       const key = `reserved-${randomUUID()}`;
-      const settings = "SELECT setting, reset_val FROM pg_settings WHERE name = 'lock_timeout'";
+      const settings = "SELECT name, setting, reset_val FROM pg_settings WHERE name IN ('lock_timeout', 'idle_in_transaction_session_timeout') ORDER BY name";
       await observer.withAdvisoryLock(key, async () => {
         await assert.rejects(bindReservedConnection(() => db.transaction(async (tx) => {
-          assert.deepEqual(await tx.queryOne(settings), { setting: "3000", reset_val: "0" });
+          assert.deepEqual(await tx.query(settings), [{ name: "idle_in_transaction_session_timeout", setting: "10000", reset_val: "0" }, { name: "lock_timeout", setting: "3000", reset_val: "0" }]);
           await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
         })), code("55P03"));
       });
+    });
+
+    await context.test("a lock is freed when the network dies while the work holds it", async () => {
+      const key = `reserved-${randomUUID()}`;
+      const target = new URL(testPostgresDatabaseUrl());
+      const sockets: Socket[] = [];
+      let dead = false;
+      // Once dead, neither side hears from the other again, not even that it closed.
+      const network = createServer((client) => {
+        const server = connect(Number(target.port || 5432), target.hostname);
+        for (const [from, to] of [[client, server], [server, client]] as const) {
+          sockets.push(from);
+          from.on("data", (data) => { if (!dead) to.write(data); }).on("error", () => {}).on("close", () => { if (!dead) to.destroy(); });
+        }
+      });
+      await new Promise<void>((resolve) => network.listen(0, "127.0.0.1", resolve));
+      const url = new URL(target);
+      url.hostname = "127.0.0.1";
+      url.port = String((network.address() as AddressInfo).port);
+      const remote = openDatabase(url.href);
+      try {
+        await assert.rejects(bindReservedConnection(() => remote.transaction(async (tx) => {
+          await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
+          dead = true;
+          await new Promise(() => {});
+        }), 500), code("55P03"));
+        await observer.transaction(async (tx) => {
+          await tx.execute("SET LOCAL lock_timeout = '15s'");
+          await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [key]);
+        });
+      } finally {
+        dead = false;
+        for (const socket of sockets) socket.destroy();
+        network.close();
+        await remote.close();
+      }
     });
 
     await context.test("a busy or lost reserved connection reports a connection failure", async () => {
