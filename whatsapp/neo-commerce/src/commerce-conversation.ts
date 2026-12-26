@@ -1,6 +1,7 @@
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnResult, type AssistantTurnRunner } from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
@@ -940,8 +941,9 @@ export async function ingestWhatsAppWebhook(
     ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }) }
     : undefined;
 
+  const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0 };
   try {
-    return await db.transaction(async (transaction) => {
+    return await choicesByTurn.run(turnChoices, () => db.transaction(async (transaction) => {
     const duplicate = await transaction.queryOne<WebhookEventRow>(
       "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
       [provider.name, event.eventId],
@@ -961,8 +963,7 @@ export async function ingestWhatsAppWebhook(
     if (boundChoice.kind === "matched" && session.stateVersion !== existingSession?.stateVersion) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    const turnChoices: TurnChoices = { sessionId: session.id, eventId: event.eventId, sends: 0 };
-    choicesByTurn.set(transaction, turnChoices);
+    turnChoices.sessionId = session.id;
     const storedMetadata = readChatMetadata(session);
     const activeMetadata: ChatMetadata = !commerceEnabled ? {} : pureGreetingRequested || categoryBrowseRequested
       ? storedMetadata
@@ -3172,6 +3173,8 @@ export async function ingestWhatsAppWebhook(
     } else if (boundChoice.kind === "matched" && boundChoice.retire) {
       nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, choiceOffer: undefined, choiceMessageId: undefined } };
     }
+    // Anything sent from here on would have no stored offer, so it keeps its own ids.
+    turnChoices.sessionId = undefined;
 
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
@@ -3232,7 +3235,7 @@ export async function ingestWhatsAppWebhook(
       },
     });
     return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
-    });
+    }));
   } catch (error) {
     await recordConversationProcessingFailure(db, {
       provider: provider.name,
@@ -8992,7 +8995,7 @@ async function insertOutboundWhatsAppMessage(
   message: WhatsAppOutboundMessageContent,
   now: string,
 ): Promise<MessageEventRecord> {
-  const turn = choicesByTurn.get(db);
+  const turn = choicesByTurn.getStore();
   const bound = turn?.sessionId === session.id
     ? bindChoices(message, { sessionId: session.id, seed: `${turn.eventId}:${++turn.sends}`, now, ttlMs: ACTIVE_CONVERSATION_TTL_MS })
     : undefined;
@@ -12600,8 +12603,8 @@ function renderCategoryBrowseOffer(session: ChatSessionRecord, overview: Catalog
 }
 
 /** The bound choices sent in each inbound turn's transaction, stored with the session when the turn commits. */
-type TurnChoices = { sessionId: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string } };
-const choicesByTurn = new WeakMap<AppDatabase, TurnChoices>();
+type TurnChoices = { sessionId?: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string } };
+const choicesByTurn = new AsyncLocalStorage<TurnChoices>();
 const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anything. Ask again for a fresh one, or type what you want to do.";
 
 /**

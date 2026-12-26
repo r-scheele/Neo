@@ -215,3 +215,17 @@ test("the exact label of a shown button works typed, and history keeps what was 
     choice(preview, "Confirm send");
   });
 });
+
+test("two chats handled at the same time each get their own bound rows", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    const [mine, theirs] = await Promise.all([search(db), search(db, OTHER_BUYER)]);
+    for (const listed of [mine, theirs]) {
+      const rows = choices(listed);
+      assert.ok(rows.length === 2 && rows.every((row) => CONTROL_ID.test(row.id)), JSON.stringify(rows));
+    }
+    const shown = await recommended(db, mine.session.id);
+    await tap(db, choices(mine)[1]!.id, BUYER);
+    assert.equal(await selectedVariant(db, mine.session.id), shown[1]!.variantId);
+  });
+});
