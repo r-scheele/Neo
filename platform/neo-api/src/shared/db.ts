@@ -24,15 +24,22 @@ export interface AppDatabase {
   close(): Promise<void>;
 }
 
-const reservedConnection = new AsyncLocalStorage<boolean>();
+const reservedConnection = new AsyncLocalStorage<number>();
 
 /**
  * Binds work that must commit while its caller still holds a connection. It runs outside the caller's
- * transaction, on the one connection kept for this, so it never waits for the shared pool. Its waits are
- * bounded: a busy connection or row fails as a lock timeout (55P03) and the caller can let go and retry.
+ * transaction, on the one connection kept for this, so it never waits for the shared pool. After `limitMs`
+ * the caller gets a lock timeout (55P03), whatever the work is waiting for, and its connection is closed.
  */
-export function bindReservedConnection<T>(action: () => Promise<T>): () => Promise<T> {
-  return AsyncLocalStorage.bind(() => reservedConnection.run(true, action));
+export function bindReservedConnection<T>(action: () => Promise<T>, limitMs = 10_000): () => Promise<T> {
+  return AsyncLocalStorage.bind(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("Reserved database work exceeded its deadline."), { code: "55P03" })), limitMs);
+    });
+    try { return await Promise.race([reservedConnection.run(performance.now() + limitMs, action), expired]); }
+    finally { clearTimeout(timer); }
+  });
 }
 
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
@@ -262,7 +269,8 @@ class PostgresDatabase implements AppDatabase {
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
-      this.#worker.postMessage({ ...request, reserved: reservedConnection.getStore(), requestId });
+      const deadline = reservedConnection.getStore();
+      this.#worker.postMessage({ ...request, reservedMs: deadline && Math.max(1, deadline - performance.now()), requestId });
     });
   }
 

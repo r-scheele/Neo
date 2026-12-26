@@ -459,7 +459,7 @@ async function deliverWhileRowsAreHeld(context: TestContext, db: AppDatabase, he
   });
   const delivery = runDurableWorkerOnce(db, handlers);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const stuck = await Promise.race([delivery.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(resolve, 10_000, true); })]);
+  const stuck = await Promise.race([delivery.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(resolve, 15_000, true); })]);
   clearTimeout(timer);
   if (stuck) await unblock();
   const { outbox } = await delivery;
@@ -482,7 +482,7 @@ async function openRowObserver(db: AppDatabase) {
   };
 }
 
-test("Homes deliveries cannot lock up with the requests and erasures that wait for their rows", { timeout: 120_000 }, async (context) => {
+test("Homes deliveries cannot lock up with the requests and erasures that wait for their rows", { timeout: 180_000 }, async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   const alertRows = /FROM homes_match_alerts WHERE id = \$1 AND tenant_id = \$2 FOR UPDATE/;
@@ -539,6 +539,71 @@ test("Homes deliveries cannot lock up with the requests and erasures that wait f
       assert.equal(sends(), 0);
       assert.equal(outbox?.status, "cancelled");
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE recipient_participant_id = $1", [participantId]))?.status, "suppressed");
+    });
+
+    await context.test("an allowance check that is blocked or loses its connection keeps the alert and its attempts", async (step) => {
+      const owner = await createUser(db, { phoneNumber: "+2348000000094", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+      const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" });
+      const billing = createNeoWorkspaceBilling(db);
+      await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('held-v1', 'held', 1, 'Held', '{"messages":10}')`);
+      await confirmTestBillingChange(billing, { workspaceId: tenantId, actorUserId: owner.id, operationId: "activate",
+        transition: { kind: "activate", planVersionId: "held-v1", period: { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-09-03T12:00:00.000Z" } } });
+      const home = await seedListing(db, "+2348000000095", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+      const search = await seedSearch(db, "+2348000000096", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      await evaluateHomesListingMatches(db, { ...alertInput, tenantId, listingId: home.id, subscriptionId: search.id, sourceEventId: "held-billing" });
+      const { outbox_command_id: id } = (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE tenant_id = $1", [tenantId]))!;
+      await only(id);
+      const now = Date.now();
+      const due = () => db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [new Date(now).toISOString(), id]);
+      const usage = () => db.query("SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = 'whatsapp_outbox'", [tenantId]);
+      const waits = { status: "pending", attempts: 0, nextAttemptAt: new Date(now + 30_000).toISOString() };
+      const state = (command?: OutboxCommand) => ({ status: command?.status, attempts: command?.attempts, nextAttemptAt: command?.nextAttemptAt });
+
+      // Another billing call of this process waits for the workspace, so the check waits in memory where no lock limit applies.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let billed: Promise<unknown> | undefined;
+      let locked!: () => void;
+      const holding = new Promise<void>((resolve) => { locked = resolve; });
+      const held = observer!.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${tenantId}`]);
+        locked();
+        await released;
+      });
+      await holding;
+      const queued = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        billed = billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "queued", metric: "messages", delta: 1 });
+        await rows.untilWaiting("%pg_advisory_xact_lock%", 1);
+      }, async () => release());
+      assert.deepEqual(state(queued.outbox), waits);
+      assert.equal(queued.sends(), 0);
+      release();
+      await Promise.all([held, billed]);
+
+      const loseConnection = () => deliverWhileRowsAreHeld(step, db, /SELECT response_json FROM outbox_commands/, async () => {
+        const dropped = await observer!.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE '%SELECT response_json FROM outbox_commands%'");
+        assert.equal(dropped.length, 1);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }, async () => undefined);
+      await due();
+      const lost = await loseConnection();
+      assert.deepEqual(state(lost.outbox), waits);
+      assert.equal(lost.sends(), 0);
+
+      // Waiting without an attempt ends 15 minutes after the alert was queued.
+      await due();
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(now - 15 * 60_000).toISOString(), id]);
+      const late = await loseConnection();
+      assert.equal(late.outbox?.status, "retry");
+      assert.equal(late.outbox?.attempts, 1);
+      assert.equal(late.sends(), 0);
+      assert.deepEqual(await usage(), []);
+
+      await due();
+      const delivered = await deliverWhileRowsAreHeld(step, db, alertRows, async () => undefined, async () => undefined);
+      assert.equal(delivered.outbox?.status, "completed");
+      assert.equal(delivered.sends(), 1);
+      assert.deepEqual(await usage(), [{ operation_id: id }]);
     });
   } finally { await db.close(); await observer?.close(); }
 });

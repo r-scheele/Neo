@@ -15,7 +15,8 @@ type Request = {
   lockId?: string;
   dropSchemaOnClose?: boolean;
   tryLock?: boolean;
-  reserved?: boolean;
+  /** Time left for work on the reserved connection. */
+  reservedMs?: number;
   requestId: string;
 };
 
@@ -24,19 +25,25 @@ let reservedPool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
 let dropSchemaOnClose = false;
-const transactions = new Map<string, { client: PoolClient; owned: boolean }>();
+const transactions = new Map<string, { client: PoolClient; owned: boolean; timer?: ReturnType<typeof setTimeout> }>();
 const locks = new Map<string, { client: PoolClient; key: string; owned: boolean; transactional: boolean }>();
 
 parentPort?.on("message", (request: Request) => { void handle(request); });
 
 async function handle(request: Request): Promise<void> {
   try {
-    const result = await execute(request);
+    const result = await (request.reservedMs ? execute(request).catch(reservedFailure) : execute(request));
     parentPort?.postMessage({ ok: true, ...result, requestId: request.requestId });
   } catch (error) {
     const typed = error as Error & { code?: string };
     parentPort?.postMessage({ ok: false, error: { name: typed.name, message: typed.message, code: typed.code }, requestId: request.requestId });
   }
+}
+
+/** Without a PostgreSQL code, the reserved connection itself failed. */
+function reservedFailure(error: Error & { code?: string }): never {
+  if (!/\d/.test(error.code ?? "")) error.code = "08006";
+  throw error;
 }
 
 async function execute(request: Request): Promise<Record<string, unknown>> {
@@ -52,17 +59,17 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     }
     const config = { connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) };
     pool = new Pool(config);
-    // Connects on first use. Every wait is bounded, because its caller holds a shared connection meanwhile.
-    reservedPool = new Pool({ ...config, max: 1, connectionTimeoutMillis: 5_000, lock_timeout: 3_000 });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
-    for (const each of [pool, reservedPool]) {
-      each.on("connect", (client) => client.on("error", () => {}));
-      each.on("error", () => {});
-    }
+    pool.on("connect", (client) => client.on("error", () => {}));
+    pool.on("error", () => {});
     await pool.query("SELECT 1");
+    // Connects on first use.
+    reservedPool = new Pool({ ...config, max: 1, connectionTimeoutMillis: 5_000 });
+    reservedPool.on("connect", (client) => client.on("error", () => {}));
+    reservedPool.on("error", () => {});
     return {};
   }
-  const activePool = requiredPool(request.reserved);
+  const activePool = requiredPool(Boolean(request.reservedMs));
   if (request.operation === "query") {
     const client = request.transactionId ? transactions.get(request.transactionId)?.client : request.lockId ? locks.get(request.lockId)?.client : undefined;
     if ((request.transactionId || request.lockId) && !client) throw new Error("Postgres query connection is not active.");
@@ -72,20 +79,21 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   if (request.operation === "begin") {
     const held = request.lockId ? locks.get(request.lockId) : undefined;
     if (request.lockId && !held) throw new Error("Postgres advisory lock is not active.");
-    const client = held?.client ?? await activePool.connect().catch((error: Error & { code?: string }) => {
-      if (request.reserved) error.code ??= "55P03";
-      throw error;
-    });
+    const expiresAt = performance.now() + (request.reservedMs ?? 0);
+    const client = held?.client ?? await activePool.connect();
     const transactionId = randomUUID();
-    try { await client.query("BEGIN"); transactions.set(transactionId, { client, owned: !held }); return { transactionId }; }
-    catch (error) { if (!held) client.release(); throw error; }
+    // Closing the connection is the only end that cannot return an open transaction to the pool.
+    const timer = request.reservedMs ? setTimeout(() => { if (transactions.delete(transactionId)) client.release(true); }, expiresAt - performance.now()) : undefined;
+    transactions.set(transactionId, { client, owned: !held, timer });
+    try { await client.query(request.reservedMs ? "BEGIN; SET LOCAL lock_timeout = '3s'" : "BEGIN"); return { transactionId }; }
+    catch (error) { endTransaction(transactionId); throw error; }
   }
   if (request.operation === "commit" || request.operation === "rollback") {
     const id = required(request.transactionId, "Transaction id");
     const transaction = transactions.get(id);
     if (!transaction) throw new Error("Postgres transaction is not active.");
     try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); }
-    finally { transactions.delete(id); if (transaction.owned) transaction.client.release(); }
+    finally { endTransaction(id); }
     return {};
   }
   if (request.operation === "lock") {
@@ -137,7 +145,14 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   throw new Error(`Unsupported Postgres worker operation: ${request.operation}.`);
 }
 
-function requiredPool(reserved = false): Pool {
+/** Releases a transaction's connection once, whoever ends it first. */
+function endTransaction(id: string): void {
+  const transaction = transactions.get(id);
+  clearTimeout(transaction?.timer);
+  if (transactions.delete(id) && transaction?.owned) transaction.client.release();
+}
+
+function requiredPool(reserved: boolean): Pool {
   const active = reserved ? reservedPool : pool;
   if (!active) throw new Error("Postgres worker is not initialized.");
   return active;

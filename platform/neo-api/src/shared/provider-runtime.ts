@@ -26,7 +26,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -292,6 +292,27 @@ async function settleHomesMatchAlertQuotaDenial(db: AppDatabase, command: Outbox
   return { providerReference: `homes-alert:${alertId}:suppressed` };
 }
 
+const HOMES_ALLOWANCE_WAIT_MS = 15 * 60_000;
+
+/**
+ * Binds the allowance check that runs just before a Homes notification is sent. Nothing has been sent yet, so a
+ * blocked or lost database connection waits without using an attempt. After 15 minutes it uses the normal attempts.
+ */
+function bindHomesAllowance(command: OutboxCommand, check: () => Promise<void>): () => Promise<void> {
+  const bound = bindReservedConnection(check);
+  return async () => {
+    try { await bound(); }
+    catch (error) {
+      if (!(error instanceof TransientProviderError) && !isRetryableDurablePreDispatchDatabaseError(error)) throw error;
+      const now = Date.now();
+      if (now - Date.parse(command.createdAt) < HOMES_ALLOWANCE_WAIT_MS) {
+        throw new DeferredCommandError(new Date(now + 30_000).toISOString(), "Homes message allowance is blocked.");
+      }
+      throw new TransientProviderError("Homes message allowance needs a retry.");
+    }
+  };
+}
+
 async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxCommand): Promise<void> {
   let quotaDenied = false;
   try {
@@ -316,7 +337,7 @@ async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxC
       }
     });
   } catch (error) {
-    if (!isRetryablePostgresError(error)) throw error;
+    if (!isRetryableDurablePreDispatchDatabaseError(error)) throw error;
     if (!quotaDenied) throw new TransientProviderError("Homes match alert allowance needs a retry.");
     // The marker write rolled back. Still settle the known denial through the alert path.
   }
@@ -994,7 +1015,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const provider = whatsappProviderForRoute(dependencies, payload.routeId);
         // Commit quota usage or denial outside the delivery transaction, even if it rolls back.
         // Delivery holds rows that requests wait on, so this must not wait for the pool they fill.
-        const requireAllowance = bindReservedConnection(() => matchAlert
+        const requireAllowance = bindHomesAllowance(typed, () => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
         try {
