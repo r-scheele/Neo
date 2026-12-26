@@ -25,6 +25,7 @@ let dropSchemaOnClose = false;
 const transactions = new Map<string, { client: PoolClient; owned: boolean }>();
 const locks = new Map<string, { client: PoolClient; key: string; owned: boolean; transactional: boolean }>();
 // Tells a dropped advisory-lock connection whose work can safely run again from one that may have saved something.
+// A plain SELECT counts as saving nothing, so a function that writes must be called inside a transaction.
 const broken = new WeakSet<PoolClient>();
 const saved = new WeakSet<PoolClient>();
 

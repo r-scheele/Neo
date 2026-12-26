@@ -1306,8 +1306,8 @@ export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  // "Conversation state conflict": another lane changed the chat first, and the handler rolled back.
-  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network|state conflict/i.test(message);
+  // "Conversation state conflict;": another lane changed the chat first, and the handler rolled back.
+  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network|^Conversation state conflict;/i.test(message);
 }
 export function isAmbiguousProviderFailure(error: unknown): boolean {
   if (error instanceof AmbiguousProviderError) return true;
