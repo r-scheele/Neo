@@ -58,10 +58,12 @@ export async function syncHomesMobileNotifications(db: AppDatabase, input: { ten
     target_type: event.target_type, target_id: event.target_id, search_id: event.search_id,
     idempotency_key: `canonical:${event.id}:${input.participantId}`,
   }));
-  // One statement on purpose: consent is read as the rows are written, and no search lock is held that a pause,
-  // an erasure or an alert being sent could wait for. Event order keeps two opens at once from deadlocking.
+  // One statement on purpose: consent is read as the rows are written, and no search is locked, so a pause or an alert
+  // being sent cannot deadlock with it. The person is locked first: an open that waited for an erasure saves nothing,
+  // and an erasure that waited for an open deletes its rows. Event order keeps two opens at once from deadlocking.
   const inserted = rows.length === 0 ? [] : await db.query<{ status: string }>(
-    `INSERT INTO homes_mobile_notifications
+    `WITH person AS (SELECT id FROM homes_participants WHERE id=$3 AND tenant_id=$2 AND erased_at IS NULL FOR KEY SHARE)
+     INSERT INTO homes_mobile_notifications
        (id,tenant_id,participant_id,kind,title,body,deep_link,target_type,target_id,payload_json,idempotency_key,status,delivery_channel,attempts,created_at,updated_at)
      SELECT id,$2,$3,kind,
          CASE WHEN live THEN title ELSE 'Notification paused' END,
@@ -72,6 +74,7 @@ export async function syncHomesMobileNotifications(db: AppDatabase, input: { ten
        FROM (SELECT r.*, r.enabled AND (r.kind<>'match_alert' OR EXISTS (SELECT 1 FROM homes_search_subscriptions s
              WHERE s.id=r.search_id AND s.tenant_id=$2 AND s.participant_id=$3 AND ${HOMES_SEARCH_ALERTS_LIVE_SQL})) AS live
            FROM jsonb_to_recordset($1::jsonb) AS r(id text,kind text,title text,body text,enabled boolean,target_type text,target_id text,search_id text,idempotency_key text)) events
+       WHERE EXISTS (SELECT 1 FROM person)
        ORDER BY id
      ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING status`,
     [JSON.stringify(rows), input.tenantId, input.participantId, now],

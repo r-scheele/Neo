@@ -870,7 +870,39 @@ test("a notification backlog is saved in one write with the same rules, order an
   } finally {await db.close();}
 });
 
-test("opening notifications never deadlocks with a pause, deletion or erasure, and never waits for an alert being sent", async (context) => {
+test("a notification backlog keeps every rule about who is told what", async () => {
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const seeker=await seedParticipant(db,"+2348000000995"),lister=await seedParticipant(db,"+2348000000996"),other=await seedParticipant(db,"+2348000000997");
+    const live=await seedSearch(db,seeker,"+2348000000995",true,"rules-live"),paused=await seedSearch(db,seeker,"+2348000000995",true,"rules-paused"),foreign=await seedSearch(db,other,"+2348000000997",true,"rules-foreign");
+    await db.execute("UPDATE homes_search_subscriptions SET status='paused' WHERE id=$1",[paused.id]);
+    const listing=await seedListing(db,lister,9,7);
+    const [liveMatch,pausedMatch,foreignMatch]=[await seedMatch(db,listing,live,seeker,lister),await seedMatch(db,listing,paused,seeker,lister),await seedMatch(db,listing,foreign,seeker,lister)];
+    const event=(id:string,subjectType:string,subjectId:string,type:string)=>db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+      VALUES ($1,$2,$3,$4,'fixture',$5,$1,'test','{}',$6)`,[id,TENANT,subjectType,subjectId,type,NOW]);
+    for(const [id,matchId,status] of [["alert-live",liveMatch.id,"delivered"],["alert-already-suppressed",liveMatch.id,"suppressed"],["alert-paused-search",pausedMatch.id,"delivered"],["alert-foreign-search",foreignMatch.id,"delivered"]] as const) {
+      await db.execute(`INSERT INTO homes_match_alerts (id,tenant_id,match_id,recipient_participant_id,route_id,conversation_identity,eligibility_digest,status,idempotency_key,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'homes-primary','rules',$1,$5,$1,$6,$6)`,[id,TENANT,matchId,seeker,status,NOW]);
+      await event(id,"alert",id,"match_alert_queued");
+    }
+    await db.execute(`INSERT INTO homes_interests (id,tenant_id,match_id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,status,review_digest,created_at,updated_at)
+      SELECT 'interest',tenant_id,id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,'expressed','fixture',$2,$2 FROM homes_matches WHERE id=$1`,[liveMatch.id,NOW]);
+    await event("interest","interest","interest","interest_expressed");
+    await event("declined","match",liveMatch.id,"introduction_declined");
+    await updateHomesNotificationPreference(db,{tenantId:TENANT,participantId:seeker,kind:"connection_update",enabled:false,now:NOW});
+    const opened=async(participantId:string)=>{
+      const queued=await syncHomesMobileNotifications(db,{tenantId:TENANT,participantId,now:NOW});
+      const rows=await db.query<{event:string;status:string}>("SELECT split_part(idempotency_key,':',2) AS event,status FROM homes_mobile_notifications WHERE participant_id=$1",[participantId]);
+      return {queued,...Object.fromEntries(rows.map(row=>[row.event,row.status]))};
+    };
+    // Muted, paused and someone else's search are saved as suppressed. Suppressed alerts and the lister's request are not saved.
+    assert.deepEqual(await opened(seeker),{queued:1,"alert-live":"queued","alert-paused-search":"suppressed","alert-foreign-search":"suppressed",declined:"suppressed"});
+    // Alerts belong to their recipient only.
+    assert.deepEqual(await opened(lister),{queued:2,interest:"queued",declined:"queued"});
+  } finally {await db.close();}
+});
+
+test("opening notifications never deadlocks with a pause, deletion or erasure, and never waits for an alert being sent", { timeout: 180_000 }, async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db=openTestDatabase();await runMigrations(db);
   try {
@@ -910,9 +942,10 @@ test("opening notifications never deadlocks with a pause, deletion or erasure, a
       }
       const changed=started.then(()=>change(paused(db))).finally(()=>holds());
       const racing=(on:AppDatabase):AppDatabase=>hooked(on,"query",async(sql,run)=>{if(sql.includes("INSERT INTO homes_mobile_notifications")){start();await holding;setTimeout(proceed,200);}return run();});
-      const [opened,other]=await Promise.allSettled([open(racing(db),person.participantId),changed]);
+      const [opened,other]=await Promise.allSettled([open(racing(db),person.participantId).finally(()=>{start();proceed();}),changed]);
       assert.equal(other.status==="rejected"?String(other.reason):"done","done",kind);
-      assert.equal(opened.status==="rejected"?String(opened.reason):opened.value,1,kind);
+      assert.equal(opened.status==="rejected"?String(opened.reason):opened.value,kind==="erasure"?0:1,kind);
+      assert.equal((await db.query("SELECT id FROM homes_mobile_notifications WHERE participant_id=$1",[person.participantId])).length,kind==="erasure"?0:1,`${kind}: rows kept`);
       assert.equal((await db.queryOne<{status:string}>("SELECT status FROM homes_search_subscriptions WHERE id=$1",[person.scope.subscriptionId]))?.status,kind==="pause_search"?"paused":"deleted");
     }
 
