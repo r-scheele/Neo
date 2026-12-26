@@ -260,6 +260,8 @@ export async function processPaymentAdjustmentEvent(
     return { outcome: "unmatched" };
   }
   return await withOrderPayoutLocks(db, paymentRow.id, paymentRow.order_id, async () => await db.transaction(async (transaction) => {
+    // A payout sync locks this row before it posts to the ledger. Taking it first here too prevents a deadlock.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR NO KEY UPDATE", [paymentRow.id]);
     const lockedDuplicate = await transaction.queryOne<{ payment_id: string }>(
       "SELECT payment_id FROM payment_adjustment_evidence WHERE provider = $1 AND provider_event_id = $2",
       [input.provider, input.event.eventId],
