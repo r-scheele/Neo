@@ -165,7 +165,8 @@ export async function resolveCanonicalParticipant(
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
-  if (!phone || (input.domain === "homes" && !isCanonicalHomesPhone(phone))) return undefined;
+  // Homes takes other countries' numbers; a +234 number must still be a Nigerian mobile.
+  if (!phone || (input.domain === "homes" && phone.startsWith("+234") && !isCanonicalHomesPhone(phone))) return undefined;
 
   return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
     // Erasure holds this lock while it empties the number's inbox events: a turn whose message

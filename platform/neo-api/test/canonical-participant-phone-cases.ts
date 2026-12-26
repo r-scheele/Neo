@@ -12,7 +12,7 @@ export const CANONICAL_PARTICIPANT_PHONE_CASES: ReadonlyArray<{ input: string; c
   { input: "0801 234 5678", canonical: "+2348012345678", homesEligible: true },
   { input: "+2347012345678", canonical: "+2347012345678", homesEligible: true },
   { input: "+2349012345678", canonical: "+2349012345678", homesEligible: true },
-  { input: "+447700900123", canonical: "+447700900123", homesEligible: false },
+  { input: "+447700900123", canonical: "+447700900123", homesEligible: true },
   { input: "+2346012345678", canonical: "+2346012345678", homesEligible: false },
   { input: "06012345678", canonical: undefined, homesEligible: false },
   { input: "+2348012345678 ext 1", canonical: undefined, homesEligible: false },
