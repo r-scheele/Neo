@@ -25,7 +25,8 @@ export type Loadable<T> = {
   data: T | undefined;
   error: Error | null;
   loading: boolean;
-  refresh: () => Promise<void>;
+  /** Whether this call brought a new answer. */
+  refresh: () => Promise<boolean>;
 };
 
 /**
@@ -40,14 +41,17 @@ function useLoadable<T>(load: () => Promise<T>, deps: unknown[], ready = true): 
   const sequence = useRef(0);
   const [state, setState] = useState<{ key: string; data?: T; error: Error | null; loading: boolean }>({ key, error: null, loading: true });
   const refresh = useCallback(async () => {
-    if (!ready) return;
+    if (!ready) return false;
     const request = ++sequence.current;
     setState((previous) => ({ key, data: previous.key === key ? previous.data : undefined, error: null, loading: true }));
     try {
       const data = await loader.current();
-      if (request === sequence.current) setState({ key, data, error: null, loading: false });
+      if (request !== sequence.current) return false;
+      setState({ key, data, error: null, loading: false });
+      return true;
     } catch (cause) {
       if (request === sequence.current) setState((previous) => ({ ...previous, error: cause instanceof Error ? cause : new Error("Could not load this record."), loading: false }));
+      return false;
     }
   }, [key, ready]);
   useFocusEffect(useCallback(() => {
@@ -119,7 +123,11 @@ export function useHomesApartmentDetail(matchId: string | undefined): Loadable<H
   }, ["places", matchId], !!detail.data && !includedPlaces);
   return {
     ...detail,
-    refresh: async () => { await Promise.all([detail.refresh(), routes.refresh(), places.refresh()]); },
+    // Fresh when the page and its routes are. The places say so themselves.
+    refresh: async () => {
+      const [page, route] = await Promise.all([detail.refresh(), routes.refresh(), places.refresh()]);
+      return page && (!!includedRoutes || route);
+    },
     routes: includedRoutes ? { ...detail, data: includedRoutes } : routes,
     places: includedPlaces ? { ...detail, data: includedPlaces } : places,
   };

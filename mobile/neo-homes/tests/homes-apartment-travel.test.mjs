@@ -57,7 +57,8 @@ function openScreen(matchId = 'match-a') {
     waiting: () => requests.filter(request => !request.done).map(request => request.name),
     async answer(name, value) { const request = requests.find(entry => entry.name === name && !entry.done); assert.ok(request, name); request.done = true; if (value instanceof Error) request.reject(value); else request.resolve(value); await settle(); return this.show(); },
     async focus(next) { focused = next; return this.show(); },
-    async open(id) { matchId = id; return this.show(); },
+    /** What is drawn first for another apartment, before anything is asked. */
+    switchTo(id) { matchId = id; return render(); },
   };
 }
 
@@ -113,9 +114,9 @@ test('leaving the screen drops late answers, coming back asks again and keeps wh
   await screen.focus(false);
   let view = await screen.answer('routes', { routesByMode: routesOf('unavailable') });
   assert.equal(view.routes.data, undefined);
-  await screen.answer('places', new Error('late failure'));
-  view = await screen.focus(true);
+  view = await screen.answer('places', new Error('late failure'));
   assert.equal(view.places.error, null);
+  await screen.focus(true);
   assert.deepEqual(screen.waiting().sort(), ['apartment', 'places', 'routes']);
   view = await screen.answer('routes', { routesByMode: routesOf('ok') });
   await screen.focus(false);
@@ -129,8 +130,9 @@ test('another apartment never shows the routes or places of the one before', asy
   await screen.show();
   await screen.answer('apartment', { apartment: apartment('match-a') });
   await screen.answer('routes', { routesByMode: routesOf('ok') });
-  await screen.open('match-b');
-  let view = await screen.answer('places', { amenities: placesOf('ok', ['Clinic of A']) });
+  let view = screen.switchTo('match-b'); await screen.show();
+  assert.deepEqual([view.data, view.routes.data, view.places.data], [undefined, undefined, undefined]);
+  view = await screen.answer('places', { amenities: placesOf('ok', ['Clinic of A']) });
   assert.deepEqual([view.data, view.routes.data, view.places.data], [undefined, undefined, undefined]);
   view = await screen.answer('apartment', { apartment: apartment('match-b') });
   assert.deepEqual([view.data.matchId, view.routes.data, view.places.data], ['match-b', undefined, undefined]);
@@ -195,17 +197,20 @@ test('every state of both cards keeps the same height', () => {
     [part(routesOf('provider_error')), part(placesOf('provider_error'))],
     [part(routesOf('missing_coordinates')), part(placesOf('missing_coordinates'))],
     [part(routesOf('ok'), { loading: true }), part(placesOf('empty'))],
+    [part({ ...routesOf('ok'), driving: { ...estimate('driving'), durationMinutes: 1425, routeDistanceKm: 1200 } }, { error: new Error('offline') }), part(placesOf('ok', ['A']), { error: new Error('offline') })],
   ].map(([routes, places]) => body(routes, places));
   for (const view of states) {
-    assert.deepEqual(view.heights, [44]);
-    // The unseen longest answer sets the room for the route text, at any width or text size.
-    const [room] = view.hidden; assert.equal(view.hidden.length, 1);
-    assert.equal(room.props.className, 'opacity-0'); assert.equal(room.props.importantForAccessibility, 'no-hide-descendants'); assert.equal(room.props.accessibilityElementsHidden, true);
+    assert.deepEqual(view.heights, []);
+    // The unseen longest answer sets the room for each part, at any width or text size.
+    const [placesRoom, room] = view.hidden; assert.equal(view.hidden.length, 2);
+    for (const { props } of view.hidden) { assert.match(props.className, /opacity-0/); assert.equal(props.importantForAccessibility, 'no-hide-descendants'); assert.equal(props.accessibilityElementsHidden, true); }
+    const [placesMessage] = placesRoom.props.children.map(node => node.props.children);
+    for (const word of view.words.filter(text => /^(No n|N)earby places/.test(text))) assert.ok(word.length <= placesMessage.length, word);
+    assert.equal(view.nodes.some(node => node.type === 'Text' && node.props.numberOfLines), false, 'no message is cut off');
     const lines = room.props.children.map(node => String(node.props.children));
     const shown = view.nodes.find(node => node.props.className === 'absolute inset-x-0 top-0');
-    const seen = [shown.props.children].flat().filter(node => node?.type === 'Text').map(node => String(node.props.children));
-    assert.equal(lines.length, 3); assert.ok(seen.length <= 3);
-    for (const line of seen) assert.ok(line.length <= Math.max(...lines.map(text => text.length)), line);
+    assert.equal(lines.length, 3); assert.equal(shown.props.children.length, 3);
+    shown.props.children.forEach((node, index) => { if (node?.type === 'Text') assert.ok(String(node.props.children).length <= lines[index].length, String(node.props.children)); });
     assert.equal(view.nodes.some(node => node.type === 'Notice'), false, 'a late notice would push the page down');
   }
 });
@@ -215,6 +220,8 @@ test('failed, missing and found answers each say what is true and offer the righ
   const failed = body(failedRoutes, failedPlaces);
   assert.ok(failed.says(/The route did not load/)); assert.ok(failed.says(/Nearby places did not load/));
   assert.deepEqual(failed.actions.map(action => action.title), ['Try again', 'Try again']);
+  const announced = view => view.nodes.filter(node => node.props.accessibilityLiveRegion === 'polite').map(node => [node.props.children].flat().join(''));
+  assert.deepEqual(announced(failed), ['Nearby places did not load.', 'The route did not load.'], 'Android reads these out');
   for (const action of failed.actions) action.onPress();
   assert.equal(failedRoutes.asked && failedPlaces.asked, true);
 
@@ -241,4 +248,91 @@ test('the app asks for the apartment without travel, and lets the two travel req
     ['/api/homes/routes/estimate?matchId=m%201', signal],
     ['/api/homes/amenities/nearby?matchId=m%201', signal],
   ]);
+});
+
+test('a page refresh asks for the routes and places again, and says whether fresh ones came', async () => {
+  const screen = openScreen();
+  await screen.show();
+  await screen.answer('apartment', { apartment: apartment('match-a') });
+  await screen.answer('routes', { routesByMode: routesOf('ok') });
+  let view = await screen.answer('places', { amenities: placesOf('ok', ['Clinic']) });
+
+  let result = view.refresh(); await screen.show();
+  assert.deepEqual(screen.waiting(), ['apartment', 'routes', 'places']);
+  await screen.answer('apartment', { apartment: apartment('match-a') });
+  await screen.answer('routes', { routesByMode: { ...routesOf('ok'), driving: { ...estimate('driving'), durationMinutes: 12 } } });
+  view = await screen.answer('places', new Error('offline'));
+  assert.equal(await result, true);
+  assert.equal(view.routes.data.driving.durationMinutes, 12);
+  assert.deepEqual([view.places.data.items[0].name, view.places.error.message], ['Clinic', 'offline']);
+
+  result = view.refresh(); await screen.show();
+  await screen.answer('apartment', { apartment: apartment('match-a') });
+  view = await screen.answer('routes', new Error('offline'));
+  await screen.answer('places', { amenities: placesOf('ok', ['Clinic']) });
+  assert.equal(await result, false, 'old routes are not fresh ones');
+  assert.deepEqual([view.data.matchId, view.routes.data.driving.durationMinutes, view.routes.error.message], ['match-a', 12, 'offline']);
+});
+
+test('values kept after a failed reload are called old and can be asked for again', () => {
+  const routes = part(routesOf('ok'), { error: new Error('offline') }), places = part(placesOf('ok', ['Clinic']), { error: new Error('offline') });
+  const view = body(routes, places);
+  assert.ok(view.says(/4\.2 km by driving/)); assert.ok(view.says(/^Reload failed\. Observed /));
+  assert.ok(view.says(/^Clinic$/)); assert.ok(view.says(/^Reload failed\. Older places:$/));
+  assert.deepEqual(view.actions.map(action => action.title), ['Try again', 'Try again']);
+  for (const action of view.actions) action.onPress();
+  assert.equal(routes.asked && places.asked, true);
+  assert.ok(body(part(routesOf('ok')), part(placesOf('empty'), { error: new Error('offline') })).says(/Nearby places did not load/));
+  assert.equal(body(part(routesOf('ok')), part(placesOf('ok', ['Clinic']))).says(/failed/), false);
+});
+
+/** The real apartment screen around a stand-in for its data. */
+function apartmentScreen(detail, refreshEvidence = async () => ({ evidenceId: 'evidence-1' })) {
+  const slots = [], went = []; let cursor = 0;
+  const element = (type, value) => ({ type, props: value });
+  const components = new Proxy({}, { get: (_, name) => name });
+  const connections = readFileSync('src/features/homes/connections/use-connections.ts', 'utf8');
+  const signIn = {}; vm.runInNewContext(ts.transpileModule(connections.slice(connections.indexOf('export function needsSignIn')), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: signIn, Error });
+  const Screen = load('src/app/homes/maps-details/apartment/[matchId].tsx', {
+    react: { useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = initial; return [slots[index], next => { slots[index] = next; }]; } },
+    'react/jsx-runtime': { jsx: element, jsxs: element, Fragment: 'Fragment' },
+    'react-native': components, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0 }) }, 'expo-status-bar': components,
+    'expo-router': { useRouter: () => ({ replace: path => went.push(path) }), useLocalSearchParams: () => ({ matchId: 'match-a' }) },
+    '@/components/ui': components, '@/components/homes/handoff': components, '@/features/homes/search-flow/ui': components,
+    '@/features/homes/search-flow/apartment-body': components, '@/features/homes/distance-reward/workplace-distance': components, '@/features/homes/distance-reward/thank-you-entry': components,
+    '@/features/homes/connections': signIn,
+    '@/features/homes/maps-details': { homesRefreshTravelEvidence: refreshEvidence, useHomesApartmentDetail: () => detail, useHomesMapsConfig: () => ({}) },
+  }, { Error }).default;
+  const find = type => {
+    cursor = 0; const found = [], walk = node => { if (Array.isArray(node)) return node.forEach(walk); if (!node || typeof node !== 'object') return; if (node.type === type) found.push(node.props); walk(node.props?.children); };
+    walk(Screen()); return found;
+  };
+  return { find, went, notices: () => find('Notice').map(notice => [notice.tone, notice.message]), async refreshTravel() { find('ApartmentBody')[0].onRefreshTravel(); await settle(); } };
+}
+const loaded = (over = {}) => ({ ...part(apartment('match-a')), routes: part(routesOf('ok')), places: part(placesOf('ok', ['Clinic'])), refresh: async () => true, ...over });
+const expired = () => Object.assign(new Error('unauthenticated'), { status: 401 });
+
+test('the page claims fresh travel evidence only when it was recorded and loaded', async () => {
+  const good = apartmentScreen(loaded()); await good.refreshTravel();
+  assert.deepEqual(good.notices(), [['success', 'Fresh travel evidence was recorded for this home and search.']]);
+  const answers = [true, false], lost = apartmentScreen(loaded({ refresh: async () => answers.shift() }));
+  await lost.refreshTravel(); await lost.refreshTravel();
+  assert.deepEqual(lost.notices(), [], 'the earlier success does not stay over a failed reload');
+  const none = apartmentScreen(loaded(), async () => ({ evidenceId: null })); await none.refreshTravel();
+  assert.deepEqual(none.notices(), [['danger', 'Neo could not record fresh travel evidence just now. Please try again.']]);
+});
+
+test('an expired session in any of the calls asks for sign-in instead of another try', async () => {
+  for (const name of ['page', 'routes', 'places']) {
+    const screen = apartmentScreen(loaded(name === 'page' ? { error: expired() } : { [name]: part(undefined, { error: expired() }) }));
+    assert.deepEqual([screen.find('ApartmentBody').length, screen.find('Notice').length, screen.find('Button').length], [0, 0, 0], name);
+    const [block] = screen.find('EmptyBlock'); assert.equal(block.title, 'Sign in to use Homes');
+    block.action.onPress(); assert.deepEqual(screen.went, ['/home']);
+  }
+  const lost = apartmentScreen(loaded({ routes: part(undefined, { error: Object.assign(new Error('offline'), { status: 500 }) }) }));
+  assert.deepEqual([lost.find('EmptyBlock').length, lost.find('ApartmentBody').length], [0, 1]);
+
+  const detail = loaded({ refresh: async () => { detail.error = expired(); return false; } });
+  const late = apartmentScreen(detail, async () => { throw expired(); }); await late.refreshTravel();
+  assert.deepEqual([late.find('EmptyBlock').length, late.find('Notice').length], [1, 0]);
 });

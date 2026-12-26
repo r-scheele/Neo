@@ -157,20 +157,39 @@ function Gallery({ detail }: { detail: HomesApartmentCoreProjection }) {
 /* Travel: both parts arrive after the page                            */
 /* ------------------------------------------------------------------ */
 
+const UNSEEN = { "aria-hidden": true, accessibilityElementsHidden: true, importantForAccessibility: "no-hide-descendants" } as const;
+const PLACES_UNAVAILABLE = "Nearby places are not available.";
+
 /**
- * One row that keeps its height while loading, with places, without them and
- * after a failure, so an answer that arrives late moves nothing below it.
+ * The longest message, unseen, holds the room, so an answer that arrives late
+ * moves nothing below it, at any width or text size.
  */
 function NearbyPlaces({ places }: { places: Loadable<HomesNearbyAmenitiesResult> }) {
-  const { fontScale } = useWindowDimensions();
-  const height = 44 * Math.max(1, fontScale);
+  return (
+    <View>
+      <View {...UNSEEN} className="min-h-11 flex-row items-center gap-3 px-5 opacity-0">
+        <Text variant="caption" className="flex-1">{PLACES_UNAVAILABLE}</Text>
+        <Text variant="button">Try again</Text>
+      </View>
+      <View className="absolute inset-0 justify-center"><PlacesRow places={places} /></View>
+    </View>
+  );
+}
+
+function PlacesRow({ places }: { places: Loadable<HomesNearbyAmenitiesResult> }) {
   const status = places.data?.status;
   const items = places.data?.items.slice(0, 6) ?? [];
-  const failed = !status || status === "unavailable" || status === "provider_error";
+  const failed = !!places.error || !status || status === "unavailable" || status === "provider_error";
 
   if (items.length > 0) {
     return (
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ height, flexGrow: 0 }} contentContainerClassName="items-center gap-2 px-5">
+      <ScrollView key={String(failed)} horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="items-center gap-2 px-5">
+        {failed ? (
+          <>
+            <Text variant="caption" tone="danger" accessibilityLiveRegion="polite">Reload failed. Older places:</Text>
+            <TextAction title="Try again" onPress={() => void places.refresh()} />
+          </>
+        ) : null}
         {items.map((item) => (
           <View key={item.id} className="h-8 justify-center rounded-sm bg-surface-muted px-2.5">
             <Text variant="caption">{item.name}</Text>
@@ -181,7 +200,7 @@ function NearbyPlaces({ places }: { places: Loadable<HomesNearbyAmenitiesResult>
   }
   if (failed && places.loading) {
     return (
-      <View accessible accessibilityLabel="Loading nearby places" accessibilityState={{ busy: true }} style={{ height }} className="flex-row items-center gap-2 px-5">
+      <View accessible accessibilityLabel="Loading nearby places" accessibilityState={{ busy: true }} className="flex-row items-center gap-2 px-5">
         <Skeleton className="h-8 w-24 rounded-sm" />
         <Skeleton className="h-8 w-32 rounded-sm" />
         <Skeleton className="h-8 w-20 rounded-sm" />
@@ -189,10 +208,10 @@ function NearbyPlaces({ places }: { places: Loadable<HomesNearbyAmenitiesResult>
     );
   }
   return (
-    <View style={{ height }} className="flex-row items-center justify-between gap-3 px-5">
-      <Text variant="caption" tone="muted" className="flex-1" numberOfLines={1} accessibilityLiveRegion="polite">
-        {!status ? "Nearby places did not load."
-          : failed ? "Nearby places are not available."
+    <View className="flex-row items-center justify-between gap-3 px-5">
+      <Text variant="caption" tone="muted" className="flex-1" accessibilityLiveRegion="polite">
+        {places.error || !status ? "Nearby places did not load."
+          : failed ? PLACES_UNAVAILABLE
             : status === "missing_coordinates" ? "Nearby places are not known yet."
               : "No nearby places were found."}
       </Text>
@@ -202,7 +221,8 @@ function NearbyPlaces({ places }: { places: Loadable<HomesNearbyAmenitiesResult>
 }
 
 const PROVIDER_ERROR = "Real route time is unavailable from this provider.";
-const LONGEST_OBSERVED = "Observed 28 March, 08:48";
+const LONGEST_DURATION = "100 hr 59 min";
+const LONGEST_OBSERVED = "Reload failed. Observed 28 March, 08:48";
 
 function routeMessage(routes: Loadable<HomesRoutesByMode>, mode: HomesTravelMode): string {
   const estimate = routes.data?.[mode];
@@ -325,8 +345,8 @@ export function ApartmentBody({
         <View className="flex-row items-start justify-between gap-3">
           {/* The longest answer, unseen, holds the room, and the action beside it takes no width from it, so the photos below never move. */}
           <View className="w-1/2 shrink-0">
-            <View className="opacity-0" aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-              <Text variant="body" className="font-jakarta-medium">—</Text>
+            <View {...UNSEEN} className="opacity-0">
+              <Text variant="body" className="font-jakarta-medium">{LONGEST_DURATION}</Text>
               <Text variant="footnote" className="mt-1">{PROVIDER_ERROR}</Text>
               <Text variant="footnote" className="mt-1">{LONGEST_OBSERVED}</Text>
             </View>
@@ -340,14 +360,14 @@ export function ApartmentBody({
                 {routeMessage(routes, mode)}
               </Text>
               {estimate ? (
-                <Text variant="footnote" tone="subtle" className="mt-1">
-                  {homesFormatObservedAt(estimate.observedAt)}
+                <Text variant="footnote" tone={routes.error ? "danger" : "subtle"} className="mt-1" accessibilityLiveRegion="polite">
+                  {`${routes.error ? "Reload failed. " : ""}${homesFormatObservedAt(estimate.observedAt)}`}
                 </Text>
               ) : null}
             </View>
           </View>
           <View className="flex-1 items-end">
-            {estimate || checkingRoute ? (
+            {(estimate || checkingRoute) && !routes.error ? (
               <TextAction
                 title="Refresh travel evidence"
                 onPress={() => onRefreshTravel?.()}
