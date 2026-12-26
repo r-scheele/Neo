@@ -38,10 +38,13 @@ export async function shrinkListingPhoto(asset: ImagePickerAsset, contentType: s
     const rendered = await context.renderAsync();
     held.push(rendered);
     smaller = new File((await rendered.saveAsync({ compress: QUALITY })).uri);
+    const saved = await smaller.bytes();
+    // A phone without free space can save half a photo and report no error.
+    if (saved[saved.length - 2] !== 0xff || saved[saved.length - 1] !== 0xd9) throw new Error("The small photo is cut off.");
     // Renters are told when a photo was taken, so the date stays. The location does not.
-    const dated = withCaptureDate(await smaller.bytes(), asset.exif?.DateTimeOriginal);
+    const dated = withCaptureDate(saved, asset.exif?.DateTimeOriginal);
     if (dated) smaller.write(dated);
-    if (smaller.size > 0 && (heic || smaller.size < byteSize)) return smaller;
+    if (smaller.size === (dated ?? saved).length && (heic || smaller.size < byteSize)) return smaller;
   } catch {
     // The original is sent instead.
   } finally {

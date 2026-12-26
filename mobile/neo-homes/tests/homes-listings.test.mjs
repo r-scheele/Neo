@@ -144,7 +144,7 @@ const smallJpeg = Uint8Array.from([255, 216, 255, 219, 0, 3, 1, 255, 217]);
 
 function pickerFor({
   granted = true, canceled = false, size = 100, type = 'image/jpeg', failure = false,
-  width = 4032, height = 3024, exif = null, resizer = false, broken = null, smallSize = null, os = 'ios',
+  width = 4032, height = 3024, exif = null, resizer = false, broken = null, smallSize = null, smallBytes = smallJpeg, os = 'ios',
 } = {}) {
   let reads = 0;
   let launches = 0;
@@ -179,7 +179,7 @@ function pickerFor({
           return ref({ async saveAsync(options) {
             step('save');
             resize.saves.push(options);
-            files.set('file:///small.jpg', { bytes: smallJpeg, size: smallSize ?? smallJpeg.length });
+            files.set('file:///small.jpg', { bytes: smallBytes, size: smallSize ?? smallBytes.length });
             return { uri: 'file:///small.jpg' };
           } });
         } });
@@ -270,7 +270,10 @@ test('screenshots, WebP, videos and small photos are sent as they are', async ()
 });
 
 test('an older build, a failed resize or a larger result sends the original as before', async () => {
-  const cases = [{resizer: false}, ...['load', 'render', 'save', 'bytes', 'write'].map((broken) => ({broken})), {smallSize: 100}, {smallSize: 0}];
+  const cases = [{resizer: false}, ...['load', 'render', 'save', 'bytes', 'write'].map((broken) => ({broken})), {smallSize: 0},
+    {smallBytes: Uint8Array.from([...smallJpeg.slice(0, 7), ...new Uint8Array(100), 255, 217])},
+    // No space left: the save, or adding the date, stops half-way without an error.
+    {smallBytes: smallJpeg.slice(0, 6)}, {smallBytes: new Uint8Array(0)}, {smallSize: 20}];
   for (const options of cases) {
     const picker = pickerFor({resizer: true, exif: {DateTimeOriginal: '2026:10:06 12:00:00'}, ...options});
     const photo = await picker.pick();
