@@ -13,9 +13,9 @@ const callbackPrefix = "neo-notification:";
 
 export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
   return {
-    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility }) {
+    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility, report }) {
       const [first] = intents;
-      const body = notificationBody(intents);
+      const body = notificationBody(intents, report);
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
       const choices = template?.quickReplies.map((reply) => ({ ...reply, id: `${callbackPrefix}${attemptId}:${reply.index}` })) ?? [];
       const components: Array<Record<string, unknown>> = [];

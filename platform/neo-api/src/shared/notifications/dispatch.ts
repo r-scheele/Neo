@@ -11,6 +11,7 @@ import { defineDomainQueueRegistration } from "../platform/domain-queue";
 import { notificationCategory, type NotificationIntent } from "./contract";
 import { estimateNotificationCost, recordNotificationCost } from "./cost";
 import { guardNotificationContent } from "./disclosure";
+import { loadJobReportCopy, type JobReportCopy } from "./job-report";
 import { decideNotificationDelivery, notificationSuppression, type DeliveryEligibility } from "./policy";
 import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding, recordProviderMarketingOptOut, syncNotificationInbox } from "./preferences";
 import {
@@ -28,6 +29,8 @@ type Cost = NotificationIntent["cost"];
 type SendInput = {
   attemptId: string; deliveryId: string; toPhoneNumber: string; route: ChannelRoute;
   intents: readonly NotificationIntent[]; eligibility: SendEligibility;
+  /** Loaded from the saved snapshot when this send is a job report. */
+  report?: JobReportCopy;
 };
 
 export type NotificationAdapter = {
@@ -306,6 +309,9 @@ async function prepareAttempt(
   }
   if (!allowed.length) return await finishWithoutSend(tx, command, delivery.id,
     lastReason === "delivery_preference" ? "held" : "suppressed", lastReason, now);
+  // A job report is scheduled, so it is never part of a bundle.
+  const report = allowed.length === 1 ? await loadJobReportCopy(tx, allowed[0]!, runtime.environment) : undefined;
+  if (report === null) return await finishWithoutSend(tx, command, delivery.id, "held", "report_snapshot_missing", now);
   const cost: Cost = {
     estimatedMinor: allowed.some((intent) => intent.cost.estimatedMinor === null) ? null
       : Math.max(...allowed.map((intent) => intent.cost.estimatedMinor ?? 0)),
@@ -327,7 +333,7 @@ async function prepareAttempt(
     entitled: true, superseded: false, duplicate: false,
     purposePausedUntil: grant?.pausedUntil, taskPausedUntil: taskPause?.pausedUntil, taskPaused: task?.state === "paused",
     lastInboundAt: window?.last.toISOString(), sentToday: count, providerEligible: routeValid && Boolean(adapter),
-    budgetAvailable, templates, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
+    budgetAvailable, templates, report, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
   });
   // Without a publisher estimate, price the message this send would be, and only from a rate record.
   let deferral: ReturnType<typeof decide> | undefined;
@@ -363,7 +369,7 @@ async function prepareAttempt(
   if (!route || !adapter || decisionTime >= (command.leaseExpiresAt ?? "")) return;
   const attemptId = randomUUID();
   const eligibility = decision.eligibility;
-  const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility });
+  const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility, report });
   const disclosure = await guardNotificationContent(tx, {
     eventId: delivery.id, tenantId: route.tenantId, participantId: first.participantId, ...prepared.content,
   });

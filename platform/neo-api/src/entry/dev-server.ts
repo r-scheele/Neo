@@ -876,7 +876,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
             : { ok: true, duplicate: result.duplicate, inboxEventId: result.event.id }), receiptHeaders(result?.event.traceId));
-          if (result) queueMicrotask(() => void runWorker());
+          if (result && result.event.status !== "completed") queueMicrotask(() => void runWorker());
         } catch (error) {
           const status = error instanceof WebhookReceiptError ? error.status : 400;
           recordProviderEvent({ ok: false, operation: "webhook.ingest", provider: "whatsapp", status });

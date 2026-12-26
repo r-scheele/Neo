@@ -211,8 +211,13 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/shared/notifications/store.ts", "queueNotificationDelivery enqueueOutboxCommand"],
     ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.send sendMessage"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
+    // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
+    // that includes personal data must pass the disclosure guard itself.
+    ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
+    // The opportunity queue accepts only its source refresh command and sends no message.
+    ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.
     ["platform/neo-api/src/shared/platform/domain-capability-provider.ts", "bindProviderCapability.execute enqueueOutboxCommand"],
     // The certification-wrapped telemetry adapter forwards the prepared send.
