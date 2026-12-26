@@ -1,5 +1,5 @@
 import { stagingCommerceWriteRefusal } from "../src/commerce/staging-writes";
-import { closedBetaPolicy, commerceWhatsAppAccessPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";
+import { closedBetaPolicy, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
@@ -162,6 +162,9 @@ test("staging open access lifts every tester-only gate, and only on staging", as
     assert.equal(await isClosedBetaPhoneAuthorized(db, closedBetaPolicy(open), outsider), true);
     assert.equal(await isClosedBetaPhoneAuthorized(db, commerceWhatsAppAccessPolicy(open), outsider), true);
     assert.equal(await isClosedBetaPhoneAuthorized(db, closedBetaPolicy({ ...open, APP_ENV: "production" }), outsider), false);
+    const homes = { ...open, HOMES_CLOSED_BETA_ENABLED: true };
+    assert.equal(await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy(homes), outsider), true);
+    assert.equal(await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy({ ...homes, APP_ENV: "production" }), outsider), false);
   } finally {
     await db.close();
   }

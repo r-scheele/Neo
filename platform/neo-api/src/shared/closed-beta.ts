@@ -55,7 +55,7 @@ export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,
     allowDurableEnrollments: false,
-    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED),
+    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED) || (env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED)),
   };
 }
 
