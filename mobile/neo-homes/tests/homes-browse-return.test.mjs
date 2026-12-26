@@ -22,13 +22,13 @@ function app(t) {
   const requests = [];
   function open() {
     const slots = [];
-    let cursor = 0, focused, cleanup;
+    let cursor = 0, focused, running, cleanup;
     const slot = initial => { const index = cursor++; if (!(index in slots)) slots[index] = initial(); return index; };
     const components = Object.fromEntries(['Alert', 'Button', 'IconButton', 'Skeleton', 'Text', 'TextField'].map(name => [name, name]));
     const modules = {
       react: {
         useState: initial => { const index = slot(() => typeof initial === 'function' ? initial() : initial); return [slots[index], next => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }]; },
-        useRef: initial => slots[slot(() => ({ current: initial }))], useCallback: callback => callback,
+        useRef: initial => slots[slot(() => ({ current: initial }))], useCallback: (callback, deps) => { const memo = slots[slot(() => ({}))]; if (!memo.deps || deps.some((dep, index) => !Object.is(dep, memo.deps[index]))) Object.assign(memo, { callback, deps }); return memo.callback; },
       },
       'expo-router': { useFocusEffect: callback => { focused = callback; }, useRouter: () => ({}) }, 'expo-status-bar': { StatusBar: 'StatusBar' },
       'react-native': { Keyboard: { dismiss() {} }, RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View', useWindowDimensions: () => ({ fontScale: 1 }) },
@@ -39,7 +39,14 @@ function app(t) {
     };
     const module = { exports: {} };
     new Function('exports', 'require', 'h', screenJs)(module.exports, name => modules[name], h);
-    const render = () => { cursor = 0; return all(module.exports.default()); };
+    const draw = () => { cursor = 0; return all(module.exports.default()); };
+    // Like the real focus effect: while the screen is open, a changed callback runs again.
+    const render = () => {
+      const nodes = draw();
+      if (!running || running === focused) return nodes;
+      cleanup?.(); running = focused; cleanup = running();
+      return draw();
+    };
     const press = title => render().find(node => node.type === 'Button' && node.props.title === title).props.onPress();
     const screen = {
       homes: () => render().filter(node => node.type === 'Text' && node.props.variant === 'title').map(words),
@@ -49,7 +56,7 @@ function app(t) {
       typed: () => render().find(node => node.type === 'TextField').props.value,
       spinning: () => render().find(node => node.type === 'ScrollView').props.refreshControl.props.refreshing,
       pull: () => render().find(node => node.type === 'ScrollView').props.refreshControl.props.onRefresh(),
-      focus() { render(); cleanup = focused(); }, blur() { cleanup?.(); }, press,
+      focus() { draw(); running = focused; cleanup = running(); }, blur() { cleanup?.(); running = undefined; }, press,
       type: text => render().find(node => node.type === 'TextField').props.onChangeText(text),
     };
     screen.firstFrame = screen.homes();
@@ -76,15 +83,17 @@ test('going back to Search shows the last list at once while the same request st
   assert.equal(screen.spinning(), false);
   assert.deepEqual(phone.requests.map(request => request.params), [{ text: '', sort: 'newest' }, { text: '', sort: 'newest' }]);
   // Home a was withdrawn and home b costs more: neither may look like a confirmed offer yet.
-  assert.equal(screen.lines().filter(line => line === 'Checking availability…').length, 2);
+  assert.equal(screen.lines().filter(line => line === 'Checking price and availability…').length, 2);
   assert.equal(screen.lines().some(line => line.startsWith('Available:')), false);
   screen.press('View costs');
-  assert.ok(screen.lines().includes('Checking availability…'));
+  assert.ok(screen.lines().includes('Checking price and availability…'));
   phone.requests[1].answer([home('b', 250)]);
   await settle();
   assert.deepEqual(screen.homes(), ['Home b']);
   assert.ok(screen.lines().includes('Rent: 250 a year'));
   assert.ok(screen.lines().includes('Available: 2027-01-15'));
+  phone.tick(15_000);
+  assert.equal(screen.alert(), undefined);
 });
 
 test('a failed refresh keeps the list and says so, a first load without a list keeps its own message', async t => {
@@ -94,7 +103,7 @@ test('a failed refresh keeps the list and says so, a first load without a list k
   await settle();
   assert.deepEqual(screen.homes(), ['Home a', 'Home b']);
   assert.match(screen.alert(), REFRESH_FAILED);
-  assert.equal(screen.lines().filter(line => line === 'Availability not confirmed').length, 2);
+  assert.equal(screen.lines().filter(line => line === 'Price and availability not confirmed').length, 2);
   screen.press('Search apartments');
   assert.equal(screen.alert(), undefined);
   phone.requests[2].answer([home('c')]);
@@ -115,7 +124,7 @@ test('a refresh that never answers is reported after 15 seconds, and a late answ
   assert.equal(screen.alert(), undefined);
   phone.tick(1);
   assert.match(screen.alert(), REFRESH_FAILED);
-  assert.ok(screen.lines().includes('Availability not confirmed'));
+  assert.ok(screen.lines().includes('Price and availability not confirmed'));
   phone.requests[1].answer([home('c')]);
   await settle();
   assert.equal(screen.alert(), undefined);
@@ -147,9 +156,13 @@ test('an account change on the open screen hides the previous account list, and 
   assert.equal(screen.homes().length, 2);
   phone.state.user = null;
   assert.deepEqual(screen.homes(), []);
+  // The open screen asks again for the new account and drops the request of the old one.
+  assert.equal(phone.requests.length, 3);
+  assert.equal(phone.requests[1].signal.aborted, true);
+  screen.blur();
   phone.kept.dropBrowse();
   const guest = phone.open();
-  phone.requests[2].answer([home('a')]);
+  phone.requests[3].answer([home('a')]);
   await settle();
   assert.deepEqual(guest.homes(), ['Home a']);
   guest.blur();
@@ -179,13 +192,12 @@ test('only the list that matches the empty box and newest first is kept', async 
   await settle();
   screen.press('Sort: newest');
   assert.deepEqual(screen.homes(), []);
-  screen.blur(); screen.focus();
   phone.requests[2].answer([home('cheap')]);
   await settle();
   assert.deepEqual(screen.homes(), ['Home cheap']);
   screen.type('Studio in Wuse');
   screen.press('Search apartments');
-  screen.blur(); screen.focus();
+  assert.deepEqual(screen.homes(), []);
   phone.requests[3].answer([home('studio')]);
   await settle();
   assert.deepEqual(screen.homes(), ['Home studio']);
@@ -206,6 +218,17 @@ test('a list older than ten minutes is not shown, in a new or a still open scree
   screen.focus();
   assert.deepEqual(screen.homes(), []);
   assert.equal(screen.waiting(), true);
+  assert.deepEqual(phone.open().firstFrame, []);
+});
+
+test('a list is not shown when the phone clock went back', async t => {
+  const phone = await visited(t);
+  phone.tick(1);
+  const screen = phone.open();
+  phone.requests[1].answer([home('a')]);
+  await settle();
+  screen.blur();
+  t.mock.timers.setTime(0);
   assert.deepEqual(phone.open().firstFrame, []);
 });
 

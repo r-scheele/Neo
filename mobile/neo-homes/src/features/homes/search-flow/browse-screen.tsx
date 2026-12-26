@@ -117,7 +117,7 @@ export default function BrowseScreen() {
       <Text>{listing.areaLabel ?? "Area not provided"}</Text>
       <Text>Rent: {formatNairaMinorUnits(listing.rentMinorUnits)} {listing.rentPeriod === "monthly" ? "a month" : "a year"}</Text>
       <Text>{listing.rentalCosts?.complete ? `Total package: ${formatNairaMinorUnits(listing.rentalCosts.totalPackageMinorUnits)}` : "Total package not confirmed"}</Text>
-      <Text variant="caption" tone="muted">{failed ? "Availability not confirmed" : loading ? "Checking availability…" : `Available: ${listing.availabilityDate}`}</Text>
+      <Text variant="caption" tone="muted">{failed ? "Price and availability not confirmed" : loading ? "Checking price and availability…" : `Available: ${listing.availabilityDate}`}</Text>
       <Button title={openId === listing.id ? "Hide costs" : "View costs"} variant="secondary" size="sm" onPress={() => setOpenId(value => value === listing.id ? undefined : listing.id)} />
       {openId === listing.id ? <View className="gap-2">{listing.rentalCosts?.charges.map((charge, index) => <Text key={`${charge.feeTypeId}:${index}`} variant="caption">{charge.label}: {charge.amountMinorUnits === undefined ? "Not confirmed" : formatNairaMinorUnits(charge.amountMinorUnits)}, {charge.inclusion === "included" ? "included in Total package" : charge.inclusion === "separate" ? "paid separately" : "inclusion not confirmed"}</Text>)}<Text variant="caption" tone="muted">Supplier-reported terms. Confirm all charges before paying. Addresses and contacts stay private.</Text></View> : null}
     </View>)}

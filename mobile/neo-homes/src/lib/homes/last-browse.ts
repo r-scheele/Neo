@@ -4,7 +4,8 @@ const MAX_AGE_MS = 10 * 60_000;
 export type KeptBrowse<T> = { account: string | undefined; data: T; at: number };
 let last: KeptBrowse<unknown> | undefined;
 
-export const recentEnough = (at: number) => Date.now() - at < MAX_AGE_MS;
+// A negative age means the phone clock went back, so the real age is unknown.
+export const recentEnough = (at: number) => { const age = Date.now() - at; return age >= 0 && age < MAX_AGE_MS; };
 
 /** The caller compares `account` before showing the list. */
 export function lastBrowse<T>() {
