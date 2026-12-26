@@ -9,6 +9,7 @@ import { processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/
 import { createProduct, createProductVariant, getProduct, getProductVariant, inventoryLedgerForVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { createCreatorProfile } from "../src/commerce/creators";
+import { boundReplies } from "./bound-replies";
 import { openDatabase, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { ProviderResponseError, type DeliveryMode } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
@@ -1622,7 +1623,7 @@ test("returning to an active checkout shows one refreshed recap with continue an
       assert.match(greeting.outboundMessage?.body ?? "", /reviewing an order from/i);
       assert.match(greeting.outboundMessage?.body ?? "", /Price, stock, and the delivery quote still match/i);
     }
-    assert.deepEqual(firstButtons.map((button) => button.id), ["Continue current task", "Cancel this task"]);
+    assert.deepEqual(boundReplies(first.session, firstButtons.map((button) => button.id)), ["Continue current task", "Cancel this task"]);
     assert.deepEqual(firstButtons.map((button) => button.title), ["Continue", "Cancel this task"]);
     assert.deepEqual(JSON.parse(firstDecision?.required_tools_json ?? "[]"), []);
     assert.deepEqual((JSON.parse(firstDecision?.tool_results_json ?? "{}") as { executed?: string[] }).executed, []);
@@ -1651,12 +1652,24 @@ test("returning to an active checkout shows one refreshed recap with continue an
       payments: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count,
     }, countsBefore);
 
+    // The second greeting's buttons replace the first pair, so an older tap changes nothing.
+    const secondButtons = (second.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    const outdated = await fixture.ingest({
+      eventId: "active-checkout-outdated-cancel",
+      providerMessageId: "active-checkout-outdated-cancel",
+      fromPhoneNumber: fixture.buyerPhone,
+      messageType: "interactive",
+      body: firstButtons[1]!.id,
+    });
+    assert.equal(outdated.session.state, "buyer_order_confirmation_pending");
+    assert.match(outdated.outboundMessage?.body ?? "", /out of date/i);
+
     const continued = await fixture.ingest({
       eventId: "active-checkout-continue",
       providerMessageId: "active-checkout-continue",
       fromPhoneNumber: fixture.buyerPhone,
       messageType: "interactive",
-      body: firstButtons[0]!.id,
+      body: secondButtons[0]!.id,
     });
     const continuedButtons = (continued.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [];
     assert.equal(continued.session.state, "buyer_order_confirmation_pending");
@@ -1668,7 +1681,7 @@ test("returning to an active checkout shows one refreshed recap with continue an
       providerMessageId: "active-checkout-cancel-task",
       fromPhoneNumber: fixture.buyerPhone,
       messageType: "interactive",
-      body: firstButtons[1]!.id,
+      body: secondButtons[1]!.id,
     });
     assert.equal(cancelled.session.state, "buyer_goal_abandoned");
     assert.match(cancelled.outboundMessage?.body ?? "", /Cancelled this unfinished checkout and stopped only this shopping task/i);
@@ -1711,7 +1724,7 @@ test("greetings preserve seller work and keep routine support open in parallel",
 
     assert.equal(draft.session.state, "product_creation_confirm");
     assert.equal(draftGreeting.session.state, "product_creation_confirm");
-    assert.deepEqual(draftButtons.map((button) => button.id), ["publish", "edit details", "keep as draft"]);
+    assert.deepEqual(boundReplies(draftGreeting.session, draftButtons.map((button) => button.id)), ["publish", "edit details", "keep as draft"]);
     assert.match(draftGreeting.outboundMessage?.body ?? "", /^Hello again! Good to see you\.\n\n/);
     assert.match(draftGreeting.outboundMessage?.body ?? "", /Indigo Ankara Dress/i);
 
@@ -3091,7 +3104,7 @@ test("product detail collection uses text while bounded product decisions use bu
     assert.equal(confirming.session.state, "product_creation_confirm");
     assert.equal(confirming.outboundMessage?.messageType, "interactive");
     assert.equal(confirmingPayload?.interactive?.type, "button");
-    assert.deepEqual(confirmingPayload?.interactive?.buttons?.map((button) => button.id), ["publish", "edit details", "keep as draft"]);
+    assert.deepEqual(boundReplies(confirming.session, confirmingPayload?.interactive?.buttons?.map((button) => button.id) ?? []), ["publish", "edit details", "keep as draft"]);
 
     const editing = await ingestMockWhatsApp(db, "wa-event-product-mode-3", "edit details", phoneNumber);
 
@@ -3161,7 +3174,7 @@ test("product photo verification failures hide provider details and offer only r
     assert.equal(failed.outboundMessage?.messageType, "interactive");
     assert.match(failed.outboundMessage?.body ?? "", /couldn’t verify that photo/i);
     assert.doesNotMatch(failed.outboundMessage?.body ?? "", /hash|metadata|provider/i);
-    assert.deepEqual(buttons.map((button) => button.id), ["Add photo", "Continue without photo"]);
+    assert.deepEqual(boundReplies(failed.session, buttons.map((button) => button.id)), ["Add photo", "Continue without photo"]);
   });
 });
 
@@ -6921,7 +6934,8 @@ test("seller can follow up with customers through WhatsApp", async () => {
     assert.equal(selected.session.state, "seller_customers_selected");
     assert.equal(selected.outboundMessage?.messageType, "interactive");
     assert.match(selected.outboundMessage?.body ?? "", /Unpaid: 1/);
-    assert.match(JSON.stringify(selected.outboundMessage?.rawPayload), /payment_reminder/);
+    const selectedButtons = (selected.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string }> } } | undefined)?.interactive?.buttons ?? [];
+    assert.ok(boundReplies(selected.session, selectedButtons.map((button) => button.id)).includes("payment_reminder"));
 
     const buyerEventsBefore = await messageEventsForSession(db, ordered.session.id);
     const buyerSessionsBefore = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1", [ordered.session.userId]))?.count;
@@ -8576,7 +8590,7 @@ test("buyer discovery offers only a current fixture external result when Neo has
     assert.match(search.outboundMessage?.body ?? "", /continue on the provider's checkout/i);
     const options = (search.outboundMessage?.rawPayload as { interactive?: { type?: string; sections?: Array<{ rows?: Array<{ id?: string; description?: string }> }> } }).interactive;
     assert.equal(options?.type, "list");
-    assert.deepEqual(options?.sections?.[0]?.rows?.map((row) => row.id), ["1"]);
+    assert.deepEqual(boundReplies(search.session, options?.sections?.[0]?.rows?.map((row) => row.id) ?? []), ["1"]);
     assert.match(options?.sections?.[0]?.rows?.[0]?.description ?? "", /External supplier/);
     const demand = await db.queryOne<{ id: string; native_supply_available: number; external_supply_available: number; outcome: string }>(
       "SELECT id, native_supply_available, external_supply_available, outcome FROM commerce_demand_ledger_entries",
@@ -8654,7 +8668,7 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
     assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 1);
     assert.match(comparison.outboundMessage?.body ?? "", /Neo checkout applies only to Neo seller options/i);
     assert.deepEqual(options?.sections?.map((section) => section.title), ["Neo sellers", "External checkout"]);
-    assert.deepEqual(options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []), ["1", "2"]);
+    assert.deepEqual(boundReplies(comparison.session, options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []) ?? []), ["1", "2"]);
     assert.match(options?.sections?.[1]?.rows?.[0]?.description ?? "", /External supplier/);
 
     const selected = await ingestMockWhatsApp(db, "supply-comparison-external", "2", phone, {

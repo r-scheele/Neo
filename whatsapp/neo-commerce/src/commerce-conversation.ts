@@ -63,6 +63,7 @@ import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailab
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
+import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice } from "./commerce-bound-choices";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v5" as const;
@@ -534,9 +535,16 @@ export async function ingestWhatsAppWebhook(
   if (categoryResolution.kind === "stale_tap") {
     return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent });
   }
-  // The stored message keeps what the buyer sent; only the parsers see the resolved category.
-  const inboundBody = event.body;
+  const boundChoice = commerceEnabled && categoryResolution.kind === "none"
+    ? await resolveTurnChoice(db, existingSession, event, now)
+    : { kind: "none" as const };
+  if (boundChoice.kind === "stale_tap") {
+    return answerStaleCategoryBrowseTap(db, { event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent, body: STALE_CHOICE_REPLY });
+  }
+  // The stored message keeps what was typed (a bound tap keeps its row's own reply); only the parsers see the resolved value.
+  const inboundBody = boundChoice.kind === "matched" && boundChoice.tapped ? boundChoice.reply : event.body;
   if (categoryResolution.kind === "matched") event = { ...event, body: categoryResolution.reply };
+  if (boundChoice.kind === "matched") event = { ...event, body: boundChoice.reply };
   const existingUserIdentity = event.forwarded || !commerceEnabled || webLookupLive || input.assistantToolsEnabled
     ? await db.queryOne<{ id: string; identity_state: string }>("SELECT id, identity_state FROM users WHERE phone_number = $1", [event.fromPhoneNumber])
     : undefined;
@@ -950,6 +958,11 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
+    if (boundChoice.kind === "matched" && session.stateVersion !== existingSession?.stateVersion) {
+      throw new Error("Conversation state conflict; retry this inbox event.");
+    }
+    const turnChoices: TurnChoices = { sessionId: session.id, eventId: event.eventId, sends: 0 };
+    choicesByTurn.set(transaction, turnChoices);
     const storedMetadata = readChatMetadata(session);
     const activeMetadata: ChatMetadata = !commerceEnabled ? {} : pureGreetingRequested || categoryBrowseRequested
       ? storedMetadata
@@ -3151,6 +3164,13 @@ export async function ingestWhatsAppWebhook(
     // pick a stale category. A list rendered during this turn has a new offer id and is kept.
     if (openCategoryOfferId && nextMetadata.presentation?.categoryBrowseOffer?.offerId === openCategoryOfferId) {
       nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, categoryBrowseOffer: undefined } };
+    }
+    // New bound choices are tied to the records this turn leaves selected; a used consequential one is retired.
+    if (turnChoices.sent) {
+      const { offer, messageId: choiceMessageId } = turnChoices.sent;
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, choiceOffer: { ...offer, version: choiceSubjectVersion(nextMetadata) }, choiceMessageId } };
+    } else if (boundChoice.kind === "matched" && boundChoice.retire) {
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, choiceOffer: undefined, choiceMessageId: undefined } };
     }
 
     const stateUpdate = await transaction.execute(
@@ -8972,9 +8992,14 @@ async function insertOutboundWhatsAppMessage(
   message: WhatsAppOutboundMessageContent,
   now: string,
 ): Promise<MessageEventRecord> {
-  const outboundMessage = normalizeOutboundMessage(session, message);
+  const turn = choicesByTurn.get(db);
+  const bound = turn?.sessionId === session.id
+    ? bindChoices(message, { sessionId: session.id, seed: `${turn.eventId}:${++turn.sends}`, now, ttlMs: ACTIVE_CONVERSATION_TTL_MS })
+    : undefined;
+  const outboundMessage = normalizeOutboundMessage(session, bound?.content ?? message);
   const delivery = await provider.sendMessage(outboundMessage);
   const messageId = createSortableId(new Date(now));
+  if (turn && bound) turn.sent = { offer: bound.offer, messageId };
   const body = outboundMessageBody(outboundMessage);
 
   await db.execute(
@@ -12574,6 +12599,47 @@ function renderCategoryBrowseOffer(session: ChatSessionRecord, overview: Catalog
   return { content, offer: rendered.offer };
 }
 
+/** The bound choices sent in each inbound turn's transaction, stored with the session when the turn commits. */
+type TurnChoices = { sessionId: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string } };
+const choicesByTurn = new WeakMap<AppDatabase, TurnChoices>();
+const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anything. Ask again for a fresh one, or type what you want to do.";
+
+/**
+ * A tap on a bound row or button resolves only while the records it was shown for are still the current ones.
+ * A typed exact label also needs that message to be the latest thing Neo said.
+ */
+async function resolveTurnChoice(
+  db: AppDatabase,
+  session: ChatSessionRecord | undefined,
+  event: WhatsAppInboundWebhookEvent,
+  now: string,
+): Promise<{ kind: "matched"; reply: string; tapped: boolean; retire: boolean } | { kind: "stale_tap" } | { kind: "none" }> {
+  const body = event.body?.trim() ?? "";
+  const tapped = isBoundControlId(body);
+  const metadata = session ? readChatMetadata(session) : undefined;
+  const offer = metadata?.presentation?.choiceOffer;
+  if (!tapped && (!offer || event.messageType !== "text")) return { kind: "none" };
+  // While support holds the conversation, the normal paused path handles the message.
+  if (session && (session.automationStatus === "paused" || (await openSupportCaseForSession(db, session.id))?.automationScope === "conversation")) return { kind: "none" };
+  const current = session && metadata && offer && (tapped || await isLatestReply(db, session.id, metadata.presentation?.choiceMessageId));
+  const choice = current ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
+  return choice ? { kind: "matched", ...choice } : { kind: tapped ? "stale_tap" : "none" };
+}
+
+/** True when nothing was sent after this message. Messages of one turn share a timestamp. */
+async function isLatestReply(db: AppDatabase, chatSessionId: string, messageId: string | undefined): Promise<boolean> {
+  if (!messageId) return false;
+  const row = await db.queryOne<{ id: string }>(
+    `SELECT shown.id FROM message_events shown
+     WHERE shown.id = $1 AND shown.chat_session_id = $2 AND NOT EXISTS (
+       SELECT 1 FROM message_events later
+       WHERE later.chat_session_id = $2 AND later.direction = 'outbound' AND later.created_at > shown.created_at
+     )`,
+    [messageId, chatSessionId],
+  );
+  return Boolean(row);
+}
+
 type CommerceCategoryBrowseResolution =
   | { kind: "matched"; reply: string }
   | { kind: "stale_tap" }
@@ -12643,6 +12709,7 @@ async function answerStaleCategoryBrowseTap(
     now: string;
     routeConversationIdentity?: string;
     inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    body?: string;
   },
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
   const { event, provider, now } = input;
@@ -12674,7 +12741,7 @@ async function answerStaleCategoryBrowseTap(
       transaction,
       session,
       provider,
-      textInputPrompt("That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list."),
+      textInputPrompt(input.body ?? "That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list."),
       now,
     );
     // Outbox delivery drops a reply whose source is not the session's latest processed event.

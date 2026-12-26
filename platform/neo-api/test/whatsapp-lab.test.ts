@@ -170,7 +170,8 @@ test("WhatsApp Lab refuses a Flow mutation without the required current form dat
   await post("/api/messages", { phoneNumber: "+2348090000102", text: "I need black loafers size 42" });
   const state = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const result = state.outbound.at(-1)!;
-  await post("/api/interactions", { outboundId: result.id, actionId: "1" });
+  const resultAction = (result.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]!.rows[0]!.id;
+  await post("/api/interactions", { outboundId: result.id, actionId: resultAction });
   const afterSelection = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const opened = await post("/api/flows/open", { outboundId: afterSelection.outbound.at(-1)!.id });
   const { flowId } = await opened.json() as { flowId: string };

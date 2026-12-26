@@ -192,6 +192,9 @@ type ConversationPresentationMetadata = {
   categoryBrowseOffer?: PresentationOffer;
   /** The outbound message that showed the offer; any newer outbound message retires it. */
   categoryBrowseMessageId?: string;
+  /** The last sent rows or buttons whose ids name no record; see commerce-bound-choices. */
+  choiceOffer?: PresentationOffer;
+  choiceMessageId?: string;
 };
 
 export type ChatMetadata = {

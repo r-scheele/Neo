@@ -39,25 +39,38 @@ typed number/ordinal/label resolution is safe and the exact-quote confirmation b
 
 ## 2. Inventory of Commerce choice points (and status)
 
-| Choice point | Location (commerce-conversation.ts) | Effect | Status |
-| --- | --- | --- | --- |
-| Category browse list (explicit browse request) | `categoryBrowseInteraction` | read | **Moved** |
-| Same list sent as clarification, buyer-flow browse or no-stock recovery | `categoryBrowseMessage` call sites | read | Remains (label ids; typed number is read by the planner as before) |
-| Recommendation list "View options" (≤5) | `buyerRecommendationListMessage`, `sendBuyerRecommendationMessages`, `sendGroundedBuyerRecommendationMessages` | read | Remains (planner `route.selectionIndex` + `buyerSelectionIndex`) |
-| Comparison list | `supplyComparisonMessage` | read | Remains |
-| External supply list | `externalSupplyRecommendationsMessage` | read | Remains |
-| Vendor/shop list (mixed-cart recovery) | `sellerFirstCartRecoveryMessage` (`continue_shop:{storeId}`) | read/prepare | Remains |
-| Native Meta product list | `product_list` in `sendBuyerRecommendationMessages` / `sendGroundedBuyerRecommendationMessages` | read | Remains (provider-owned product cards) |
-| Rating list (1–5) | rating list in `sellerOrderReadReply` (~L3122) | read | Remains |
-| Delivery-address Flow | `deliveryAddressFlowToken`, `validateInboundDeliveryAddressFlow`, `addressFlowFailureFallbackMessage` | consequential | Remains (token-bound Flow; see §4) |
-| Payment-method Flow | `paymentMethodFlowToken`, `validateInboundPaymentMethodFlow` | financial | Remains |
-| Buyer checkout Flow | `sendBuyerCheckoutFlowLaunch`, `checkoutFlowFailureFallbackMessage` | consequential | Remains |
-| Seller order/customer/purchase lists | `sellerOrderListReply`…, `advanceSellerCustomers`…, `interactiveList` sites (L12571–12807) | read | Remains |
-| Product publish/review confirmations | `productDraftConfirmationMessage`, `productPublicationConfirmationMessage` | consequential | Remains (exact confirm kept) |
-| Order/payment confirmation | `stagePendingPlaceOrderAction`, `advancePendingOrderConfirmation`, `pendingOrderConfirmationMessage` | financial | **Unchanged by design** |
+**Bound** means the outbound row or button id is swapped for an engine control id when the message is sent inside an
+inbound turn (`whatsapp/neo-commerce/src/commerce-bound-choices.ts`). The offer is stored in session metadata
+(`presentation.choiceOffer`) against the records the turn leaves selected. A tap resolves only for that conversation,
+while those records are unchanged, before the 30-minute conversation window ends, and until newer bound choices are
+sent. A typed exact label also needs the message to be the latest thing Neo said. Typed numbers and words are still
+read by the existing parsers. A resolved reply is the original id, so reviews and confirmations are unchanged.
 
-The seller "follow-up" and general `interactiveButtons` call sites (≈68) are the remaining "low-risk
-follow-ups"; they are rendered by the planner/grounded-response path and remain un-migrated this slice.
+| Choice point | Status |
+| --- | --- |
+| Category browse list (explicit browse request) | Moved (§1) |
+| Recommendation, comparison and external-supply rows; "Option 1–3" buttons | Bound |
+| The list sent when a checkout Flow cannot be delivered | Bound |
+| Seller order and customer lists | Bound |
+| Seller order card actions; seller customer follow-up buttons | Bound |
+| Mixed-cart "Continue with shop" rows | Bound |
+| Return issue rows, post-purchase help rows, "Return help", "Cancel return" | Bound |
+| Reorder price and availability buttons | Bound |
+| Product draft publish / edit / keep; photo use / remove / continue without | Bound |
+| "Notify me" / "No thanks"; "Continue" / "Cancel this task" | Bound |
+
+Left as they are:
+
+| Choice point | Why |
+| --- | --- |
+| Place order, group-deal join, order remedy and privacy confirmations; product publish, seller acceptance, dispatch and follow-up confirmations; shop-name confirmation | Already bound by their own server token or digest and checked against the current record |
+| Delivery-address, payment-method and buyer-checkout Flows | Already token-bound Meta Flows |
+| Native product list | Provider-owned product cards |
+| Rows naming their record: "Track order …", "My order …", "Reorder …", star ratings, "Join group deal" | The id names the record and the server rechecks ownership. A later tap acts on what the row says |
+| Static menus and recovery buttons (add product, view orders, shop products, get help, notification settings, retry or resume checkout, and the like) | Navigation; binding adds nothing |
+| Seller attention rows | Links to a page section |
+| Category menu sent as clarification or no-stock recovery | Read-only category names |
+| Messages sent outside an inbound turn (payment, delivery and milestone notices) | They carry only self-naming or static ids |
 
 ## 3. Safety guarantees preserved
 
@@ -85,14 +98,10 @@ boundary, so it is left unchanged and listed as remaining work.
 
 ## 5. What remains (next slices)
 
-1. Recommendation list + vendor list resolution through the engine (needs the planner's
-   `route.selectionIndex` to be replaced by engine resolution, and an offer store keyed to the
-   `buyer_discovery` results step).
-2. "See more" pagination for lists that exceed the 10-row limit today (Commerce caps at 3–5, so
-   pagination is a product change, not a mechanical move).
-3. Delivery-address and payment-method Flow migration to `publishedFlowReference` (with the token
-   mint/verify moved alongside).
-4. Seller order/customer/purchase lists and the low-risk follow-up buttons.
+1. "See more" pagination for lists that exceed the 10-row limit (Commerce caps at 3–10 rows today, so pagination is a
+   product change, not a mechanical move).
+2. Delivery-address and payment-method Flow migration to `publishedFlowReference` (with the token mint/verify moved
+   alongside).
 
 ## Known limit: read before transaction
 
@@ -115,3 +124,7 @@ confirmation paths that do are unchanged.
 
 Old category rows used the label as the row id; new rows use opaque ids that live for 15 minutes. A late
 tap now gets the out-of-date reply instead of browsing. Rows sent before this change still work.
+
+Bound rows and buttons live for 30 minutes and are retired by the next set of bound choices, including the Continue /
+Cancel buttons a greeting sends mid-task. A later tap gets the out-of-date reply. Messages sent before this change
+still carry the old ids and behave as before. Coverage: `platform/neo-api/test/commerce-bound-choices.test.ts`.
