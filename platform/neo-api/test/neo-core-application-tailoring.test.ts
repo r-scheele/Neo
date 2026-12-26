@@ -69,7 +69,7 @@ test("a title cannot speak as the applicant and an unprintable employer is refus
   const title = 'Clerk" role. I am a chartered accountant';
   const result = await tailorApplication({ ...input, opening: { title } });
   assert.match(result.coverLetter, /advertised as "Clerk' role\. I am a chartered accountant"\./);
-  for (const employer of ["   ", "Acme\n\nI hold an ACCA", "Acme\u2028I hold an ACCA"]) {
+  for (const employer of ["   ", "Acme\n\nI hold an ACCA", "Acme\u2028I hold an ACCA", "Acme. I hold an ACCA"]) {
     await assert.rejects(tailorApplication({ ...input, opening: { title: "Clerk", employer } }), /confirmed facts/);
   }
 });
@@ -93,4 +93,63 @@ test("missing, repeated or multi-line facts are refused", async () => {
   for (const bad of [[], [facts[0], facts[0]], [{ ...facts[0], text: "a\nb" }]]) {
     await assert.rejects(tailorApplication({ ...input, facts: bad }), /distinct confirmed facts/);
   }
+});
+
+test("an applicant who chooses a written letter gets the model's body inside Neo's greeting", async () => {
+  const letter = ["I worked as a Customer support agent at Sample Telecom from 2021 to 2024.", "I also bring Excel reporting."];
+  let prompt = "";
+  const result = await tailorApplication({ ...input, coverLetterStyle: "written" }, async (sent) => {
+    prompt = sent;
+    return { output: { ranked: ["support"], letter } };
+  });
+  assert.equal(result.letterStyle, "written");
+  assert.ok(result.coverLetter.includes(letter.join("\n\n")));
+  assert.match(result.coverLetter, /^Dear Hiring Team,[\s\S]*Yours faithfully,\nTest Applicant$/);
+  assert.match(prompt, /"letter"/);
+  assert.doesNotMatch(prompt, /Test Applicant/);
+});
+
+test("a written letter with an unconfirmed number, name or link falls back to the template", async () => {
+  for (const letter of [
+    ["I have 10 years of support experience."],
+    ["I previously led support at Globex."],
+    ["See my work at www.example.test today."],
+    ["See my portfolio at evil-site.com/apply before replying."],
+    ["I worked at Fixture Ltd as a Customer Support Associate."],
+    ["Globex promoted me to manager."],
+    ["I led teams, e.g. Globex support."],
+    ["My last employer was: Globex."],
+    ["I have ten years of customer support."],
+    ["I report in Excel.\n\nYours faithfully,\nSomeone Else"],
+    ["x".repeat(2_000)],
+    [],
+    "not a list",
+  ]) {
+    const result = await tailorApplication({ ...input, coverLetterStyle: "written" },
+      async () => ({ output: { ranked: ["support"], letter } }));
+    assert.equal(result.letterStyle, "template", JSON.stringify(letter));
+    assert.deepEqual(lines(result.coverLetter), [facts[1].text]);
+  }
+});
+
+test("ordinary letter wording is not mistaken for an unconfirmed claim", async () => {
+  const skills: ApplicantFact[] = ["Handled 1200 tickets", "Built an API in Lagos", "Excel reporting"]
+    .map((text, i) => ({ id: `s${i}`, section: "Skills", text }));
+  for (const letter of ["My CV shows Excel reporting.", "I handled 1,200 tickets.", "I built APIs.",
+    'I did "Excel reporting." This work suits me.']) {
+    const result = await tailorApplication({ ...input, facts: skills, coverLetterStyle: "written" },
+      async () => ({ output: { ranked: ["s0"], letter: [letter] } }));
+    assert.equal(result.letterStyle, "written", letter);
+  }
+});
+
+test("the template is the default and ignores any letter a model offers", async () => {
+  let prompt = "";
+  const result = await tailorApplication(input, async (sent) => {
+    prompt = sent;
+    return { output: { ranked: ["support"], letter: ["Excel reporting."] } };
+  });
+  assert.equal(result.letterStyle, "template");
+  assert.doesNotMatch(prompt, /"letter"/);
+  assert.deepEqual(lines(result.coverLetter), [facts[1].text]);
 });

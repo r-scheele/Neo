@@ -1,5 +1,6 @@
 // Measures what tailoring one application costs, on synthetic applicants and adverts only.
 // Nothing is sent unless --live is given. With --live and a configured model key it makes SAMPLES billed calls.
+// --written measures the model-written cover letter instead of the template.
 import { rankByKeywords, tailorApplication, tailoringPrompt, type ApplicantFact, type FactRanker } from "../src/neo-core/application-tailoring";
 import { createNeoJsonPlannerTransportFromEnv } from "../src/shared/whatsapp-provider";
 
@@ -28,6 +29,7 @@ function sample(index: number) {
 }
 
 const live = process.argv.includes("--live");
+const coverLetterStyle = process.argv.includes("--written") ? "written" : "template";
 const transport = live ? createNeoJsonPlannerTransportFromEnv(process.env as never, 30_000) : undefined;
 if (live && !transport) throw new Error("--live needs a configured model key.");
 const ranker: FactRanker | undefined = transport && (async (prompt) => {
@@ -40,16 +42,16 @@ const ranker: FactRanker | undefined = transport && (async (prompt) => {
 const rows = [];
 for (let index = 0; index < SAMPLES; index += 1) {
   const input = sample(index);
-  const prompt = tailoringPrompt(input.opening, input.facts);
+  const prompt = tailoringPrompt(input.opening, input.facts, coverLetterStyle);
   const started = performance.now();
-  const result = await tailorApplication(input, ranker);
+  const result = await tailorApplication({ ...input, coverLetterStyle }, ranker);
   const keywords = new Set(rankByKeywords(input.opening, input.facts).slice(0, 4));
   // A fallback row would only compare keyword ranking with itself.
   const letter = result.coverLetter.split("\n").filter((line) => line.startsWith("- ")).map((line) => line.slice(2));
   rows.push({
-    promptChars: prompt.length, rankedBy: result.rankedBy, ms: performance.now() - started,
+    promptChars: prompt.length, rankedBy: result.rankedBy, letterStyle: result.letterStyle, ms: performance.now() - started,
     inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens,
-    sharedWithKeywords: result.rankedBy === "model"
+    sharedWithKeywords: result.rankedBy === "model" && result.letterStyle === "template"
       ? input.facts.filter((fact) => keywords.has(fact.id) && letter.includes(fact.text)).length
       : undefined,
   });
@@ -63,6 +65,8 @@ console.log(JSON.stringify({
   synthetic: true,
   mode: transport ? `live:${transport.model}` : "offline (nothing sent, no tokens measured)",
   samples: SAMPLES,
+  coverLetterStyle,
+  lettersWritten: rows.filter((row) => row.letterStyle === "written").length,
   meanPromptChars: mean(rows.map((row) => row.promptChars)),
   maxPromptChars: Math.max(...rows.map((row) => row.promptChars)),
   rankedByModel: rows.filter((row) => row.rankedBy === "model").length,
