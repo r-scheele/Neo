@@ -11,10 +11,6 @@ import { HOMES_MAX_VIDEO_BYTES } from './homes-listings';
 const run = promisify(execFile);
 const IMAGE_LIMIT = 5_000_000;
 const VIDEO_LIMIT = 16_000_000;
-// Cameras and editors write about ten. A file with thousands would be slow to open on a phone.
-const MAX_SCANS = 100;
-// What a JPEG needs between scans: Huffman tables, the next scan, quantization tables, restart interval, the end.
-const BETWEEN_SCANS = new Set([0xc4, 0xda, 0xdb, 0xdd, 0xd9]);
 const CHAPTER_SECONDS = 60;
 const MAX_CHAPTERS = 20;
 export const chapterCount = (seconds: number) => Math.ceil(seconds / CHAPTER_SECONDS);
@@ -109,6 +105,11 @@ export async function drainHomesMediaCleanup(db: AppDatabase, storage: UploadSto
     return removed;
   });
 }
+
+// Cameras and editors write about ten. A file with thousands would be slow to open on a phone.
+const MAX_SCANS = 100;
+// What a JPEG needs between scans: Huffman tables, the next scan, quantization tables, restart interval, the end.
+const BETWEEN_SCANS = new Set([0xc4, 0xda, 0xdb, 0xdd, 0xd9]);
 
 /**
  * A photo without its metadata. Progressive JPEGs hold several scans, and HDR phones add a second picture
