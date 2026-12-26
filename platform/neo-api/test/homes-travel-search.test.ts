@@ -10,6 +10,7 @@ import test, { after, before, beforeEach } from "node:test";
 import { inspect } from "node:util";
 
 import { createAppServer } from "../src/entry/dev-server";
+import { evaluateHomesListingMatches, homesRepairCutOffAlerts, recordHomesTravelEvidence } from "../src/homes/homes-matching";
 import { createHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { refreshHomesSearchMatches } from "../src/homes/homes-search-refresh";
 import { createOsrmRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
@@ -117,6 +118,10 @@ const fitting = (count: number, prefix = "fit"): Home[] => Array.from({ length: 
 
 async function market(homes: Home[]): Promise<Home[]> {
   await db.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE status = 'published'");
+  return await publish(homes);
+}
+
+async function publish(homes: Home[]): Promise<Home[]> {
   for (const home of homes) {
     home.id = `${people}-${home.id}`;
     await db.execute(`INSERT INTO homes_listings (id, tenant_id, owner_participant_id, conversation_identity, source_route_id, source_event_id, status, apartment_type, rent_minor_units, currency, rent_period, fees_confirmed, availability_date,
@@ -251,11 +256,11 @@ test("a silent service: the person is answered, two failures end the run, and th
   await until(async () => (await matched(person.searchId)).length === homes.length, "all are matched once the service is back");
 });
 
-for (const [status, questions] of [[429, 1], [500, 2]] as const) {
-  test(`a service that answers ${status}: ${questions} question(s), nothing is matched or invented, and the next refresh recovers`, { timeout: 60_000 }, async () => {
+for (const [status, questions, code] of [[429, 1], [401, 1], [403, 1], [500, 2], [404, 2], [200, 2, "InvalidUrl"]] as const) {
+  test(`a service that answers ${status}${code ? ` with the code ${code}` : ""}: ${questions} question(s), nothing is matched or invented, and the next refresh recovers`, { timeout: 60_000 }, async () => {
     const person = await seeker();
     const homes = await market(fitting(8));
-    reply = (res) => send(res, { code: "Error" }, status);
+    reply = (res) => send(res, { code: code ?? "Error" }, status);
     const first = await refresh(person);
     assert.equal(first.status, "unavailable");
     assert.match(first.message ?? "", MESSAGE.unknown);
@@ -346,11 +351,12 @@ test("travel times that expire during a long run: every measured home is matched
   freshFor(3);
   const person = await seeker();
   const homes = await market(fitting(20));
-  reply = async (res, ask) => { await pause(300); await answer(res, ask); };
+  const askedAt: number[] = [];
+  reply = async (res, ask) => { askedAt.push(performance.now()); await pause(300); await answer(res, ask); };
   await refresh(person);
   await quiet();
   assert.deepEqual(await matched(person.searchId), await measured(person.searchId), "nothing that was measured is lost");
-  assert.ok(asked.length < homes.length, "the run ends before its first travel times expire");
+  assert.ok(asked.length < homes.length && askedAt.at(-1)! - askedAt[0]! < 2_500, "the run ends well before its first travel times expire");
   for (let round = 2; round <= 7 && (await matched(person.searchId)).length < homes.length; round += 1) { freshFor(3); await refresh(person); await quiet(); }
   assert.deepEqual(await matched(person.searchId), ids(homes), "a few refreshes reach every home");
 });
@@ -419,6 +425,185 @@ test("a search with nothing left to measure does not say it is still checking wh
     reply = async (res, ask) => { await pause(1_000); await answer(res, ask); };
     assert.match((await refresh(person)).message ?? "", MESSAGE.checking, "one home has to be measured again");
   } finally { await noTrigger("homes_matches"); }
+});
+
+test("two homes that always fail do not block the homes after them", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(20));
+  const failing = pinsOf(homes.slice(3, 5));
+  reply = async (res, ask) => failing.includes(pinsOf(ask.homes as Home[])[0]!) ? send(res, { code: "Error" }, 500) : await answer(res, ask);
+  const rounds: [number, number][] = [];
+  for (let round = 1; round <= 5; round += 1) {
+    asked = [];
+    await refresh(person);
+    await quiet();
+    rounds.push([asked.length, (await matched(person.searchId)).length]);
+  }
+  assert.deepEqual(rounds, [[5, 3], [17, 18], [2, 18], [2, 18], [2, 18]], "questions and matches");
+  reply = answer;
+  await refresh(person);
+  await until(async () => (await matched(person.searchId)).length === homes.length, "they match once the service knows them");
+});
+
+test("homes without a road are asked about again only after the homes that were not tried yet", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(4));
+  const noRoad = pinsOf(homes.slice(0, 3));
+  reply = async (res, ask) => noRoad.includes(pinsOf(ask.homes as Home[])[0]!) ? send(res, { code: "NoRoute" }, 400) : await answer(res, ask);
+  await refresh(person);
+  await quiet();
+  assert.equal(asked.length, 4, "a home without a road does not end the run");
+  const [late] = await publish([{ ...fitting(6)[5]!, id: "z-late" }]);
+  asked = [];
+  await refresh(person);
+  await quiet();
+  assert.deepEqual(asked.flatMap((request) => pinsOf(request.homes as Home[])), [...pinsOf([late!]), ...noRoad]);
+});
+
+test("the time limit of a run also holds when the service never gives a travel time", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  await market(fitting(8));
+  const real = performance.now.bind(performance);
+  reply = (res, ask) => { if (ask.index === 3) performance.now = () => real() + 601_000; send(res, { code: "NoRoute" }, 400); };
+  try {
+    await refresh(person);
+    await quiet();
+  } finally { performance.now = real; }
+  assert.equal(asked.length, 3);
+});
+
+/** Measures and matches like the server, and tells which homes it matched. */
+async function measureDirectly(person: Seeker, waitMs = 20_000): Promise<{ status: string; message?: string; done: string[] }> {
+  const done: string[] = [];
+  const event = `direct-${asked.length}-${Date.now()}`;
+  const result = await refreshHomesSearchMatches({
+    db, search: { id: person.searchId, tenantId: TENANT, participantId: person.participantId, version: 1, desiredTravelMinutes: LIMIT_MINUTES }, answerBy: Date.now() + waitMs,
+    routing: createOsrmRoutingAdapter({ baseUrlByMode: { driving: process.env.HOMES_MAPS_OSRM_DRIVING_URL! }, userAgent: "test", freshnessSeconds: Number(process.env.HOMES_MAPS_ROUTE_FRESHNESS_SECONDS ?? 900) }),
+    matchAll: async () => assert.fail("a search with a travel limit is matched home by home"),
+    matchHome: async (listingId) => {
+      done.push(listingId);
+      await evaluateHomesListingMatches(db, { tenantId: TENANT, listingId, subscriptionId: person.searchId, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: event, traceId: event });
+    },
+  });
+  return { ...result, done };
+}
+const alertsOf = async (person: Seeker) => await db.query<{ id: string; listing_id: string; outbox_command_id: string | null }>("SELECT a.id, m.listing_id, a.outbox_command_id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id WHERE a.recipient_participant_id = $1 ORDER BY m.listing_id", [person.participantId]);
+const queuedFor = async (person: Seeker) => (await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE aggregate_id LIKE $1 ORDER BY id", [`${person.participantId}-%`])).map((row) => row.id);
+
+test("a home that is matched and alerted is not measured again; one whose alert still waits is, after all homes without a match", { timeout: 60_000 }, async () => {
+  freshFor(2);
+  const person = await seeker();
+  const [tooFar, ...homes] = await market([{ id: "too-far", latitude: WORK.latitude + 0.11, longitude: WORK.longitude }, ...fitting(4)]);
+  assert.equal((await measureDirectly(person)).status, "ready");
+  const [, waiting] = await alertsOf(person);
+  await db.execute("UPDATE homes_match_alerts SET status = 'delivered' WHERE recipient_participant_id = $1 AND id <> $2", [person.participantId, waiting!.id]);
+  const [late] = await publish([{ ...fitting(6)[5]!, id: "z-late" }]);
+  await pause(2_100);
+  freshFor(2); asked = [];
+  // The waiting alert needs a fresh time to be sent. That is no reason to say that more matches may appear.
+  reply = async (res, ask) => { if (ask.index === 3) await pause(3_000); await answer(res, ask); };
+  const again = await measureDirectly(person, 2_000);
+  assert.equal(again.status, "ready", again.message ?? "");
+  await quiet();
+  assert.deepEqual(asked.flatMap((request) => pinsOf(request.homes as Home[])), [late!, tooFar!, homes[1]!].flatMap((home) => pinsOf([home])));
+  assert.deepEqual(await matched(person.searchId), ids([...homes, late!]));
+});
+
+test("matches that will never get an alert are not worked through again at every refresh", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(4));
+  await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) VALUES ($1, $2, 'match_alert', FALSE, $3)", [TENANT, person.participantId, LONG_AGO]);
+  assert.deepEqual((await measureDirectly(person)).done, ids(homes));
+  assert.deepEqual((await measureDirectly(person)).done, [], "alerts are off");
+  await db.execute("UPDATE homes_mobile_notification_preferences SET enabled = TRUE WHERE participant_id = $1", [person.participantId]);
+  assert.deepEqual((await measureDirectly(person)).done, ids(homes), "alerts are on again");
+  await oneAlertEach(person, homes);
+  const other = { ...person, searchId: await addSearch(person.participantId, "b", LIMIT_MINUTES) };
+  assert.deepEqual((await measureDirectly(other)).done, ids(homes));
+  assert.deepEqual((await measureDirectly(other)).done, [], "the person's first search has sent the alerts");
+  assert.equal((await alertsOf(person)).length, homes.length);
+});
+
+test("an alert that was cut off half-way is sent once after the next refresh", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(3));
+  await measureDirectly(person);
+  const [noMessage, notLinked, whole] = await alertsOf(person);
+  await db.execute("UPDATE homes_match_alerts SET outbox_command_id = NULL WHERE id = ANY($1)", [[noMessage!.id, notLinked!.id]]);
+  await db.execute("DELETE FROM outbox_commands WHERE id = $1", [noMessage!.outbox_command_id]);
+  assert.equal((await refresh(person)).status, "ready");
+  const after = await alertsOf(person);
+  assert.deepEqual(after.map((alert) => alert.listing_id), ids(homes), "one alert for each home");
+  assert.deepEqual(after.map((alert) => alert.outbox_command_id).sort(), await queuedFor(person), "each alert has its own message and there is no other");
+  assert.deepEqual(after.slice(1), [{ ...notLinked!, outbox_command_id: notLinked!.outbox_command_id }, whole], "a message that was already queued is kept, not written again");
+  for (const { id, outbox_command_id } of after) {
+    const message = await db.queryOne<{ canonical_payload_json: string }>("SELECT canonical_payload_json FROM outbox_commands WHERE id = $1", [outbox_command_id]);
+    assert.equal((JSON.parse(message!.canonical_payload_json) as { alertId: string }).alertId, id);
+  }
+});
+
+test("an alert that is being written at this moment is not taken for a cut-off one", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const [home] = await market(fitting(1));
+  await recordHomesTravelEvidence(db, { tenantId: TENANT, listingId: home!.id, subscriptionId: person.searchId, provider: "osrm", travelMode: "driving", durationMinutes: 5, observedAt: new Date().toISOString(), freshUntil: "2099-01-01T00:00:00.000Z", providerReference: "test" });
+  await trigger("outbox_commands", "PERFORM pg_sleep(0.8);");
+  try {
+    const writing = evaluateHomesListingMatches(db, { tenantId: TENANT, listingId: home!.id, subscriptionId: person.searchId, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: "writing", traceId: "writing" });
+    await pause(400);
+    await homesRepairCutOffAlerts(db, { tenantId: TENANT, subscriptionId: person.searchId, now: new Date().toISOString() });
+    await writing;
+  } finally { await noTrigger("outbox_commands"); }
+  assert.deepEqual((await alertsOf(person)).map((alert) => alert.outbox_command_id), await queuedFor(person));
+  assert.equal((await alertsOf(person)).length, 1);
+});
+
+test("homes that were measured but not matched yet count as open", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(5));
+  await refresh(person);
+  await oneAlertEach(person, homes);
+  await db.execute("DELETE FROM homes_match_alerts WHERE recipient_participant_id = $1", [person.participantId]);
+  await db.execute("DELETE FROM homes_matches WHERE subscription_id = $1", [person.searchId]);
+  await trigger("homes_matches", "PERFORM pg_sleep(0.5);");
+  try {
+    assert.match((await refresh(person)).message ?? "", MESSAGE.checking);
+    await until(async () => (await matched(person.searchId)).length === homes.length, "the rest is matched after the answer");
+  } finally { await noTrigger("homes_matches"); }
+});
+
+test("a search that is edited while it is measured gets a run of its own", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(6));
+  reply = async (res, ask) => { await pause(800); await answer(res, ask); };
+  const before = refresh(person);
+  await until(() => asked.length > 0, "the first home is asked about");
+  await db.execute("UPDATE homes_search_subscriptions SET desired_travel_minutes = 29, version = version + 1, updated_at = $1 WHERE id = $2", [new Date().toISOString(), person.searchId]);
+  reply = answer;
+  assert.notEqual((await refresh(person)).status, "error");
+  await until(async () => (await matched(person.searchId)).length === homes.length, "all are matched for the edited search");
+  await before;
+});
+
+test("a home that has expired is not asked about", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(3));
+  await db.execute("UPDATE homes_listings SET expires_at = $1 WHERE id = $2", [LONG_AGO, homes[1]!.id]);
+  await refresh(person);
+  await until(async () => (await matched(person.searchId)).length === 2, "the two others are matched");
+  assert.deepEqual(askedPins(), pinsOf([homes[0]!, homes[2]!]));
+});
+
+test("a refresh that joins a running one does not say ready before it has seen a home that was published meanwhile", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(2));
+  reply = async (res, ask) => { await pause(250); await answer(res, ask); };
+  const first = refresh(person);
+  await until(() => asked.length > 0, "the first home is asked about");
+  const [late] = await publish([{ ...fitting(6)[5]!, id: "z-late" }]);
+  const second = await refresh(person);
+  if (second.status === "ready") assert.deepEqual(await matched(person.searchId), ids([...homes, late!]));
+  else assert.match(second.message ?? "", MESSAGE.checking, "on a slow computer");
+  await first;
 });
 
 test("measuring steps back in the line for the shared server as soon as nobody waits for it", { timeout: 60_000 }, async () => {

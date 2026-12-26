@@ -24,6 +24,7 @@ const DEFAULT_TIMEOUT_MS = 8_000;
 const PUBLIC_SPACING_MS = 1_100;
 const PRIORITIES: readonly HomesRequestPriority[] = ["page", "refresh", "background"];
 const publicLine: { place: number; go: () => void }[] = [];
+/** By the clock that only runs forward: setting the computer's clock back must not stop the line. */
 let publicNextRequestAt = 0;
 let publicTimer: NodeJS.Timeout | undefined;
 
@@ -36,17 +37,17 @@ function callNextInLine(): void {
   if (publicTimer || !publicLine.length) return;
   publicTimer = setTimeout(() => {
     publicTimer = undefined;
-    publicNextRequestAt = Date.now() + PUBLIC_SPACING_MS;
+    publicNextRequestAt = performance.now() + PUBLIC_SPACING_MS;
     publicLine.shift()!.go();
     callNextInLine();
-  }, Math.max(0, publicNextRequestAt - Date.now()));
+  }, Math.max(0, publicNextRequestAt - performance.now()));
 }
 
 /** Waits for a turn at the shared public servers. False when a page would have to wait too long. */
 async function publicTurn(priority: HomesRequestPriority): Promise<boolean> {
   const place = PRIORITIES.indexOf(priority);
   const pagesAhead = publicLine.filter((request) => request.place === 0).length;
-  if (place === 0 && publicNextRequestAt - Date.now() + pagesAhead * PUBLIC_SPACING_MS > 8000) return false;
+  if (place === 0 && publicNextRequestAt - performance.now() + pagesAhead * PUBLIC_SPACING_MS > 8000) return false;
   await new Promise<void>((go) => {
     publicLine.push({ place, go });
     publicLine.sort((left, right) => left.place - right.place);
@@ -57,11 +58,13 @@ async function publicTurn(priority: HomesRequestPriority): Promise<boolean> {
 
 /**
  * Tells a fault of the service from a fault of the one route that was asked for.
- * "busy" means stop asking; "down" means the service did not give a usable answer.
+ * "busy" means stop asking, because it is too much or not allowed; "down" means the service did not give a usable answer.
+ * A 404 means a wrong address, except at a service that uses it for a home without a road.
  */
-export function homesProviderFailure(outcome: Extract<HomesProviderFetchOutcome, { ok: false }>): { failure?: "busy" | "down" } {
-  if (outcome.status === 429) return { failure: "busy" };
-  return outcome.kind !== "http" || (outcome.status ?? 0) >= 500 ? { failure: "down" } : {};
+export function homesProviderFailure(outcome: Extract<HomesProviderFetchOutcome, { ok: false }>, notFoundMeansNoRoad = false): { failure?: "busy" | "down" } {
+  const status = outcome.status ?? 0;
+  if ([401, 403, 429].includes(status)) return { failure: "busy" };
+  return outcome.kind !== "http" || status >= 500 || (status === 404 && !notFoundMeansNoRoad) ? { failure: "down" } : {};
 }
 
 export async function homesProviderFetchJson(

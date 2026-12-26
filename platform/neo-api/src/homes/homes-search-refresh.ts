@@ -40,7 +40,8 @@ export async function refreshHomesSearchMatches(input: {
   }
 
   const key = JSON.stringify([search.tenantId, search.participantId, search.id, search.version]);
-  const run = running.get(key) ?? start(key, input);
+  const joined = running.get(key);
+  const run = joined ?? start(key, input);
   let timer: NodeJS.Timeout | undefined;
   run.waiting += 1;
   try {
@@ -48,6 +49,8 @@ export async function refreshHomesSearchMatches(input: {
       run.finished,
       new Promise<undefined>((resolve) => { timer = setTimeout(resolve, Math.max(0, input.answerBy - Date.now()), undefined); }),
     ]);
+    // The run that was joined may have started before the newest home was published, so look once more.
+    if (joined && finished && !finished.unavailable) return await refreshHomesSearchMatches(input);
     // Another search may have used up the time. What is left to do here is known after one look at the homes.
     if (!finished) await Promise.race([run.finished, run.planned]);
     if (!finished && run.open > 0) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };

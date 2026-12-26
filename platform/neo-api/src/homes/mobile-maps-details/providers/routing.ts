@@ -57,7 +57,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
       // A table that is short, long or partly estimated cannot be tied to the homes, so none of it is used.
       if (body.code !== "Ok" || body.fallback_speed_cells !== undefined
         || ![durations, distances, body.destinations].every((row) => Array.isArray(row) && row.length === destinations.length)) {
-        return destinations.map(() => unanswered("provider_error", "error", "The routing provider could not return a route."));
+        return destinations.map(() => ({ ...unanswered("provider_error", "error", "The routing provider could not return a route."), failure: "down" as const }));
       }
       return destinations.map((home, index) => {
         const durationSeconds = durations![index];
@@ -117,6 +117,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: body.code === "NoRoute" ? OSRM_UNAVAILABLE : "The routing provider could not return a route.",
+          ...(["Ok", "NoRoute", "NoSegment"].includes(body.code ?? "") ? {} : { failure: "down" as const }),
         };
       }
       const route = body.routes[0]!;
@@ -235,6 +236,7 @@ export function createGoogleRoutingAdapter(options: HomesGoogleRoutingOptions): 
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: "The routing provider could not answer this request.",
+          failure: "down",
         };
       }
       const route = payload.routes?.[0];
@@ -331,7 +333,7 @@ export function createOpenRouteServiceRoutingAdapter(options: HomesOpenRouteServ
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: outcome.message,
-          ...homesProviderFailure(outcome),
+          ...homesProviderFailure(outcome, true),
         };
       }
       const payload = outcome.body as { features?: Array<{ properties?: { summary?: { distance?: number; duration?: number } } }> };

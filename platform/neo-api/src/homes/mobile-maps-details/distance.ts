@@ -1,5 +1,5 @@
 import type { AppDatabase } from "../../shared/db";
-import { homesAwaitingTravelEvidence, homesMeasuredWithoutAlert, recordHomesTravelEvidence } from "../homes-matching";
+import { homesAwaitingTravelEvidence, homesMeasuredWithoutAlert, homesRepairCutOffAlerts, recordHomesTravelEvidence } from "../homes-matching";
 import { homesSafeViewportFor } from "./location";
 import { homesGreatCircleDistanceKm } from "./geo";
 import { homesCachedRoute, homesCoordinateKey, homesStoreRoute } from "./providers/cache";
@@ -246,12 +246,33 @@ const HOMES_PER_BATCH = 100;
 
 /** The part of a travel time's life after which a run asks nothing more. */
 const RUN_SHARE_OF_FRESHNESS = 2 / 3;
+/** The limit of a run until it has a travel time to go by: the same share of the default 15 minutes. */
+const LONGEST_RUN_MS = 900_000 * RUN_SHARE_OF_FRESHNESS;
+
+/**
+ * When a home last got no travel time, by search and home. Such a home goes behind the ones not tried yet;
+ * otherwise two that always fail would end every run before the rest. Kept in this process only: after a
+ * restart they are tried first once more, and the refresh after that goes past them.
+ */
+const failedAt = new Map<string, string>();
+const FAILURES_KEPT = 10_000;
+const FAILURE_KEPT_MS = 7 * 24 * 60 * 60_000;
+
+function rememberFailure(key: string, now: string): void {
+  failedAt.delete(key);
+  failedAt.set(key, now);
+  // The oldest come first in a Map.
+  for (const [oldest, at] of failedAt) {
+    if (failedAt.size <= FAILURES_KEPT && Date.parse(now) - Date.parse(at) <= FAILURE_KEPT_MS) break;
+    failedAt.delete(oldest);
+  }
+}
 
 export type HomesSearchMeasuring = {
   now?: string;
   /** Matches one home. Called as soon as its travel time is stored, so a run that stops loses nothing it measured. */
   matchHome?: (listingId: string) => Promise<unknown>;
-  /** `open` homes have no answer yet, or no match yet. Called when the work is known and after each home. */
+  /** `open` homes have no answer yet, or no match yet. A matched home whose alert waits is not one of them. Called when the work is known and after each home. */
   onProgress?: (progress: { open: number; unavailable: number }) => void;
   /** Place in the line for a shared public server, asked again for each home. */
   priority?: () => HomesRequestPriority;
@@ -262,9 +283,11 @@ export type HomesSearchMeasuring = {
  *
  * Asks only about homes that already pass every other rule, and about all of
  * them. Each home is read again just before it is asked about, so a changed or
- * withdrawn home is never measured on old facts. When the service is busy, or
- * fails twice in a row, the remaining homes stay unknown. A run also stops well
- * before its first travel times expire. The next refresh goes on from there.
+ * withdrawn home is never measured on old facts. Homes that were never tried
+ * come first, then the ones tried longest ago; homes that only have an alert
+ * waiting come last. When the service is busy or refuses, or fails twice in a
+ * row, the remaining homes stay unknown. A run also stops well before its first
+ * travel times expire. The next refresh goes on from there.
  */
 export async function homesRefreshSearchTravelEvidence(
   db: AppDatabase,
@@ -285,11 +308,21 @@ export async function homesRefreshSearchTravelEvidence(
   if (search.reference_latitude === null || search.reference_longitude === null) return { recorded: 0, unavailable: 1 };
   const travelMode = search.travel_mode;
   const origin = { searchLatitude: Number(search.reference_latitude), searchLongitude: Number(search.reference_longitude) };
-  const waiting = (await homesAwaitingTravelEvidence(db, { ...scope, now: clock() }))?.homes.map((home) => home.listingId) ?? [];
+  const startedAt = performance.now();
+  if (options.matchHome) await homesRepairCutOffAlerts(db, { ...scope, now: clock() });
+  const failureKey = (listingId: string) => JSON.stringify([scope.tenantId, scope.subscriptionId, listingId]);
+  const homes = ((await homesAwaitingTravelEvidence(db, { ...scope, now: clock() }))?.homes ?? []).map((home) => {
+    const failed = failedAt.get(failureKey(home.listingId)) ?? "";
+    return { ...home, order: `${home.matched ? 1 : 0}${failed > home.measuredAt ? failed : home.measuredAt}` };
+  }).sort((left, right) => left.order < right.order ? -1 : left.order > right.order ? 1 : 0);
+  const waiting = homes.map((home) => home.listingId);
+  const unmatched = homes.filter((home) => !home.matched).length;
+  /** The homes without a match from this place in the order on. */
+  const unmatchedFrom = (place: number) => Math.max(0, unmatched - place);
   const leftOver = options.matchHome ? await homesMeasuredWithoutAlert(db, { ...scope, now: clock() }) : [];
   let recorded = 0;
   let unavailable = 0;
-  let open = waiting.length + leftOver.filter((home) => !home.matched).length;
+  let open = unmatched + leftOver.filter((home) => !home.matched).length;
   const report = () => options.onProgress?.({ open, unavailable });
   report();
   for (const home of leftOver) {
@@ -297,14 +330,13 @@ export async function homesRefreshSearchTravelEvidence(
     if (!home.matched) { open -= 1; report(); }
   }
   const routing = providers.routing;
-  if (!routing?.supportedTravelModes.includes(travelMode)) return { recorded: 0, unavailable: waiting.length };
+  if (!routing?.supportedTravelModes.includes(travelMode)) return { recorded: 0, unavailable: unmatched };
 
   const batch = routing.computeRoutes && routing.batchTravelModes?.includes(travelMode) ? HOMES_PER_BATCH : 1;
-  const startedAt = Date.now();
-  let stopAt = Infinity;
+  let stopAt = startedAt + LONGEST_RUN_MS;
   let failuresInARow = 0;
   for (let at = 0; at < waiting.length; at += batch) {
-    if (failuresInARow >= 2 || Date.now() >= stopAt) { unavailable += waiting.length - at; break; }
+    if (failuresInARow >= 2 || performance.now() >= stopAt) { unavailable += unmatchedFrom(at); break; }
     // Taken before the homes are read: a home that changes while the service works then has older evidence, which never matches.
     const now = clock();
     const current = await homesAwaitingTravelEvidence(db, { ...scope, now, listingIds: waiting.slice(at, at + batch) });
@@ -326,12 +358,16 @@ export async function homesRefreshSearchTravelEvidence(
       if (evidenceId) {
         recorded += 1;
         stopAt = Math.min(stopAt, startedAt + (Date.parse(estimate.freshUntil!) - Date.parse(estimate.observedAt!)) * RUN_SHARE_OF_FRESHNESS);
+        failedAt.delete(failureKey(home.listingId));
         await options.matchHome?.(home.listingId);
-      } else unavailable += 1;
-      open -= 1;
+      } else {
+        rememberFailure(failureKey(home.listingId), now);
+        if (!home.matched) unavailable += 1;
+      }
+      open = unmatchedFrom(at + index + 1);
       report();
     }
-    open = Math.max(0, waiting.length - at - batch);
+    open = unmatchedFrom(at + batch);
     report();
     failuresInARow = failure === "busy" ? 2 : failure ? failuresInARow + 1 : 0;
   }

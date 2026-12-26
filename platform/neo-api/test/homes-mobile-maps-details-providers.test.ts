@@ -112,6 +112,34 @@ test("in the line for the shared public server a page goes before a refresh, and
   for (let index = 1; index < askedAt.length; index += 1) assert.ok(askedAt[index]! - askedAt[index - 1]! >= 1_080, "a trailing dot in the host name does not get past the spacing");
 });
 
+test("a clock that is set back does not stop the line for the shared public server", async () => {
+  const ask = () => homesProviderFetchJson("https://nominatim.openstreetmap.org/x", undefined, { userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response("{}") });
+  assert.ok((await ask()).ok);
+  const real = Date.now;
+  const started = performance.now();
+  Date.now = () => real() - 6_000;
+  try { assert.ok((await ask()).ok); } finally { Date.now = real; }
+  assert.ok(performance.now() - started < 3_000, "the wait for one turn is 1.1 seconds, not the size of the jump");
+});
+
+test("the services tell a refusal from a fault, and a fault from a home without a road", async () => {
+  const from = { originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" as const };
+  const ask = async (status: number, body: unknown) => {
+    const options = { userAgent: "NeoHomesMobile/1.0 (test)", apiKey: "server-side-test-key", fetchImpl: async () => new Response(JSON.stringify(body), { status }) };
+    const osrm = createOsrmRoutingAdapter({ ...options, baseUrlByMode: { driving: "https://osrm.internal/car" }, tableModes: ["driving"] });
+    const [table] = await osrm.computeRoutes!({ ...from, destinations: [{ latitude: 9.1, longitude: 7.1 }] });
+    return [await osrm.computeRoute(from), table!, await createGoogleRoutingAdapter(options).computeRoute(from), await createOpenRouteServiceRoutingAdapter(options).computeRoute(from)].map((answer) => answer.failure);
+  };
+  for (const status of [401, 403, 429]) assert.deepEqual(await ask(status, {}), ["busy", "busy", "busy", "busy"], String(status));
+  assert.deepEqual(await ask(503, {}), ["down", "down", "down", "down"]);
+  // openrouteservice answers 404 when there is no road near a home. For the others it means a wrong address.
+  assert.deepEqual(await ask(404, {}), ["down", "down", "down", undefined]);
+  assert.deepEqual(await ask(400, { code: "NoRoute" }), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual((await ask(200, { code: "InvalidUrl", error: { message: "no" } })).slice(0, 3), ["down", "down", "down"]);
+  assert.equal((await ask(200, { code: "NoRoute", routes: [] }))[0], undefined);
+  assert.equal((await ask(200, { code: "NoSegment", routes: [] }))[0], undefined);
+});
+
 test("a page still gets an answer at once when the line of pages is too long", async () => {
   const ask = () => homesProviderFetchJson("https://nominatim.openstreetmap.org/x", undefined, { userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response("{}") });
   const pages = Array.from({ length: 10 }, ask);

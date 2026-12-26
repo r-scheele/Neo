@@ -186,21 +186,31 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
   return { eligible, queuedAlerts };
 }
 
-export type HomesTravelQuestion = { searchVersion: number; homes: { listingId: string; latitude: number; longitude: number }[] };
+/** `matched`: only its alert still waits. `measuredAt` is the last travel time, or "" if there was none. */
+export type HomesTravelQuestion = { searchVersion: number; homes: { listingId: string; latitude: number; longitude: number; matched: boolean; measuredAt: string }[] };
+
+/** The match `m` of search `s` and home `l` as both are now. */
+const CURRENT_MATCH = "homes_matches m ON m.tenant_id = l.tenant_id AND m.listing_id = l.id AND m.listing_version = l.version AND m.subscription_id = s.id AND m.subscription_version = s.version";
+/** Match `m` should still get an alert. False when alerts are off or the person was alerted about this home, also by another search. */
+const ALERT_DUE = `(NOT EXISTS (SELECT 1 FROM homes_mobile_notification_preferences p WHERE p.tenant_id = s.tenant_id AND p.participant_id = s.participant_id AND p.kind = 'match_alert' AND p.enabled = FALSE)
+    AND NOT EXISTS (SELECT 1 FROM homes_match_alerts a JOIN homes_matches o ON o.id = a.match_id AND o.tenant_id = a.tenant_id WHERE a.tenant_id = s.tenant_id AND a.recipient_participant_id = s.participant_id
+      AND o.listing_id = l.id AND o.listing_version = l.version AND (a.status IN ('pending','reconciling','delivered') OR (o.id = m.id AND a.outbox_command_id IS NOT NULL))))`;
 
 /**
  * The homes that pass every rule of a travel-limited search except the travel time, and have no usable
- * travel evidence yet. Only these are worth asking the route service about. Homes that were never
- * measured come first, then the ones measured longest ago, so a few refreshes reach every home. The pins
- * are private: they are for that question only. Returns undefined when the search may not be matched at all.
+ * travel evidence yet. Only these are worth asking the route service about. A matched home needs no travel
+ * time any more, except to send its alert: delivery checks it once more. The pins are private: they are for
+ * that question only. Returns undefined when the search may not be matched at all.
  */
 export async function homesAwaitingTravelEvidence(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string; listingIds?: string[] }): Promise<HomesTravelQuestion | undefined> {
   const search = await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3", [input.tenantId, input.now, input.subscriptionId]);
   if (!search) return undefined;
-  const homes: (HomesTravelQuestion["homes"][number] & { measuredAt: string })[] = [];
+  const homes: HomesTravelQuestion["homes"] = [];
   for (let after = ""; ;) {
-    const rows = await db.query<ListingRow & { measured_at: string | null }>(`SELECT l.*, (SELECT max(e.observed_at) FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6) AS measured_at
-      FROM homes_listings l WHERE l.tenant_id = $1 AND l.status = 'published' AND l.published_at IS NOT NULL
+    const rows = await db.query<ListingRow & { measured_at: string | null; matched: boolean }>(`SELECT l.*, m.id IS NOT NULL AS matched, (SELECT max(e.observed_at) FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6) AS measured_at
+      FROM homes_listings l JOIN homes_search_subscriptions s ON s.tenant_id = l.tenant_id AND s.id = $6 LEFT JOIN ${CURRENT_MATCH}
+      WHERE l.tenant_id = $1 AND l.status = 'published' AND l.published_at IS NOT NULL
+      AND (m.id IS NULL OR ${ALERT_DUE} OR EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.status = 'pending'))
       AND (l.expires_at IS NULL OR l.expires_at > $2) AND l.latitude IS NOT NULL AND l.longitude IS NOT NULL AND l.owner_participant_id <> $3
       AND l.id > $4 AND ($5::text[] IS NULL OR l.id = ANY($5::text[]))
       AND NOT EXISTS (SELECT 1 FROM homes_travel_evidence e WHERE e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = $6
@@ -209,16 +219,16 @@ export async function homesAwaitingTravelEvidence(db: AppDatabase, input: { tena
     const fees = rows.length ? await matchCostFeesBatch(db, input.tenantId, rows.map((row) => row.id)) : new Map<string, HomesCostFee[]>();
     for (const listing of rows) {
       const decision = await matchDecision(db, listing, fees.get(listing.id) ?? [], { ...search, desired_travel_minutes: null }, input.now);
-      if (decision.eligible) homes.push({ listingId: listing.id, latitude: Number(listing.latitude), longitude: Number(listing.longitude), measuredAt: listing.measured_at ?? "" });
+      if (decision.eligible) homes.push({ listingId: listing.id, latitude: Number(listing.latitude), longitude: Number(listing.longitude), matched: listing.matched, measuredAt: listing.measured_at ?? "" });
     }
-    if (rows.length < 500) return { searchVersion: search.version, homes: homes.sort((left, right) => left.measuredAt < right.measuredAt ? -1 : left.measuredAt > right.measuredAt ? 1 : 0) };
+    if (rows.length < 500) return { searchVersion: search.version, homes };
     after = rows[rows.length - 1]!.id;
   }
 }
 
 /**
- * Homes whose usable travel time is inside the limit, but whose match or alert was never written, for
- * example because the process stopped in between. Homes without a match come first.
+ * Homes whose usable travel time is inside the limit, but whose match or due alert was never written,
+ * for example because the process stopped in between. Homes without a match come first.
  */
 export async function homesMeasuredWithoutAlert(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string }): Promise<{ listingId: string; matched: boolean }[]> {
   const rows = await db.query<{ id: string; matched: boolean }>(`SELECT DISTINCT l.id, m.id IS NOT NULL AS matched
@@ -226,11 +236,24 @@ export async function homesMeasuredWithoutAlert(db: AppDatabase, input: { tenant
     JOIN homes_listings l ON l.tenant_id = s.tenant_id AND l.status = 'published'
     JOIN homes_travel_evidence e ON e.tenant_id = l.tenant_id AND e.listing_id = l.id AND e.subscription_id = s.id AND e.travel_mode = s.travel_mode
       AND e.fresh_until > $3 AND e.observed_at >= s.updated_at AND e.observed_at >= l.updated_at AND e.duration_minutes <= s.desired_travel_minutes
-    LEFT JOIN homes_matches m ON m.tenant_id = l.tenant_id AND m.listing_id = l.id AND m.listing_version = l.version AND m.subscription_id = s.id AND m.subscription_version = s.version
-    WHERE s.tenant_id = $1 AND s.id = $2
-      AND NOT EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.outbox_command_id IS NOT NULL)
+    LEFT JOIN ${CURRENT_MATCH}
+    WHERE s.tenant_id = $1 AND s.id = $2 AND (m.id IS NULL OR ${ALERT_DUE})
     ORDER BY matched, l.id`, [input.tenantId, input.subscriptionId, input.now]);
   return rows.map((row) => ({ listingId: row.id, matched: row.matched }));
+}
+
+/**
+ * An alert without its message was cut off between the two writes, and no later match gets past it. If the
+ * message exists, the two are joined. If not, nothing was sent, so the alert is removed and matching writes
+ * both again. The lock is the one alerts are written under, so an alert that is being written is not touched.
+ */
+export async function homesRepairCutOffAlerts(db: AppDatabase, input: { tenantId: string; subscriptionId: string; now: string }): Promise<void> {
+  const cutOff = await db.query<{ id: string; recipient_participant_id: string; listing_id: string; listing_version: number }>(`SELECT a.id, a.recipient_participant_id, m.listing_id, m.listing_version
+    FROM homes_matches m JOIN homes_match_alerts a ON a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.status = 'pending' AND a.outbox_command_id IS NULL WHERE m.tenant_id = $1 AND m.subscription_id = $2`, [input.tenantId, input.subscriptionId]);
+  for (const alert of cutOff) await db.withAdvisoryLock(`homes-alert:${input.tenantId}:${alert.recipient_participant_id}:${alert.listing_id}:${alert.listing_version}`, async () => {
+    await db.execute("UPDATE homes_match_alerts a SET outbox_command_id = o.id, updated_at = $2 FROM outbox_commands o WHERE a.id = $1 AND a.outbox_command_id IS NULL AND o.idempotency_key = a.idempotency_key", [alert.id, input.now]);
+    await db.execute("DELETE FROM homes_match_alerts WHERE id = $1 AND status = 'pending' AND outbox_command_id IS NULL", [alert.id]);
+  });
 }
 
 export async function homesRentalCostNotificationAllowed(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>): Promise<boolean> {
