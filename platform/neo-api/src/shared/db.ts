@@ -24,6 +24,17 @@ export interface AppDatabase {
   close(): Promise<void>;
 }
 
+const reservedConnection = new AsyncLocalStorage<boolean>();
+
+/**
+ * Binds work that must commit while its caller still holds a connection. It runs outside the caller's
+ * transaction, on the one connection kept for this, so it never waits for the shared pool. Its waits are
+ * bounded: a busy connection or row fails as a lock timeout (55P03) and the caller can let go and retry.
+ */
+export function bindReservedConnection<T>(action: () => Promise<T>): () => Promise<T> {
+  return AsyncLocalStorage.bind(() => reservedConnection.run(true, action));
+}
+
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 
 export type OpenDatabaseOptions = {
@@ -251,7 +262,7 @@ class PostgresDatabase implements AppDatabase {
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
-      this.#worker.postMessage({ ...request, requestId });
+      this.#worker.postMessage({ ...request, reserved: reservedConnection.getStore(), requestId });
     });
   }
 

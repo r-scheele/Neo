@@ -2,7 +2,6 @@ import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, rec
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
@@ -10,7 +9,7 @@ import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanc
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
-import type { AppDatabase } from "./db";
+import { bindReservedConnection, type AppDatabase } from "./db";
 import { hasNeoSandboxBilling, NeoBillingEntitlementError } from "../neo-core/workspace-billing";
 import { FIRECRAWL_DOMAIN, registerFirecrawlQueue } from "../neo-core/firecrawl-reads";
 import { requireWhatsAppMessageAllowance } from "./whatsapp-message-allowance";
@@ -994,7 +993,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const provider = whatsappProviderForRoute(dependencies, payload.routeId);
         // Commit quota usage or denial outside the delivery transaction, even if it rolls back.
-        const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
+        // Delivery holds rows that requests wait on, so this must not wait for the pool they fill.
+        const requireAllowance = bindReservedConnection(() => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
         try {

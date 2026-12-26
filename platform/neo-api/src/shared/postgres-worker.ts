@@ -15,10 +15,12 @@ type Request = {
   lockId?: string;
   dropSchemaOnClose?: boolean;
   tryLock?: boolean;
+  reserved?: boolean;
   requestId: string;
 };
 
 let pool: Pool | undefined;
+let reservedPool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
 let dropSchemaOnClose = false;
@@ -48,14 +50,19 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       try { await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`); }
       finally { await admin.end(); }
     }
-    pool = new Pool({ connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
+    const config = { connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) };
+    pool = new Pool(config);
+    // Connects on first use. Every wait is bounded, because its caller holds a shared connection meanwhile.
+    reservedPool = new Pool({ ...config, max: 1, connectionTimeoutMillis: 5_000, lock_timeout: 3_000 });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
-    pool.on("connect", (client) => client.on("error", () => {}));
-    pool.on("error", () => {});
+    for (const each of [pool, reservedPool]) {
+      each.on("connect", (client) => client.on("error", () => {}));
+      each.on("error", () => {});
+    }
     await pool.query("SELECT 1");
     return {};
   }
-  const activePool = requiredPool();
+  const activePool = requiredPool(request.reserved);
   if (request.operation === "query") {
     const client = request.transactionId ? transactions.get(request.transactionId)?.client : request.lockId ? locks.get(request.lockId)?.client : undefined;
     if ((request.transactionId || request.lockId) && !client) throw new Error("Postgres query connection is not active.");
@@ -65,7 +72,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   if (request.operation === "begin") {
     const held = request.lockId ? locks.get(request.lockId) : undefined;
     if (request.lockId && !held) throw new Error("Postgres advisory lock is not active.");
-    const client = held?.client ?? await activePool.connect();
+    const client = held?.client ?? await activePool.connect().catch((error: Error & { code?: string }) => {
+      if (request.reserved) error.code ??= "55P03";
+      throw error;
+    });
     const transactionId = randomUUID();
     try { await client.query("BEGIN"); transactions.set(transactionId, { client, owned: !held }); return { transactionId }; }
     catch (error) { if (!held) client.release(); throw error; }
@@ -114,8 +124,9 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     }
     transactions.clear();
     locks.clear();
-    await activePool.end();
+    await Promise.all([pool?.end(), reservedPool?.end()]);
     pool = undefined;
+    reservedPool = undefined;
     if (dropSchemaOnClose && testSchema && databaseUrl) {
       const admin = new Pool({ connectionString: databaseUrl });
       try { await admin.query(`DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`); }
@@ -126,9 +137,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   throw new Error(`Unsupported Postgres worker operation: ${request.operation}.`);
 }
 
-function requiredPool(): Pool {
-  if (!pool) throw new Error("Postgres worker is not initialized.");
-  return pool;
+function requiredPool(reserved = false): Pool {
+  const active = reserved ? reservedPool : pool;
+  if (!active) throw new Error("Postgres worker is not initialized.");
+  return active;
 }
 
 function required(value: string | undefined, label: string): string {

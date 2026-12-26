@@ -1,6 +1,7 @@
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test, { type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 
@@ -434,6 +435,113 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     await db.close();
   }
 }
+
+/**
+ * Delivers one queued Homes notification and runs `meanwhile` once the delivery holds its rows, just before its
+ * allowance check. A delivery that gets stuck fails here: `unblock` then drops the sessions in its way so the database can close.
+ */
+async function deliverWhileRowsAreHeld(context: TestContext, db: AppDatabase, held: RegExp, meanwhile: () => Promise<void>, unblock: () => Promise<unknown>) {
+  let sends = 0;
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, sendMessage: () => ({ providerMessageId: `wamid.held-${++sends}`, rawPayload: {} }) },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true,
+    automatedCommerceWritesEnabled: false,
+  });
+  // Other requests do not run inside the delivery's transaction.
+  const outside = AsyncLocalStorage.bind(meanwhile);
+  const query = db.query.bind(db);
+  let reached = false;
+  const watch = context.mock.method(db, "query", async (sql: string, params?: unknown[]) => {
+    const rows = await query(sql, params);
+    if (!reached && held.test(sql)) { reached = true; await outside(); }
+    return rows;
+  });
+  const delivery = runDurableWorkerOnce(db, handlers);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = await Promise.race([delivery.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(resolve, 10_000, true); })]);
+  clearTimeout(timer);
+  if (stuck) await unblock();
+  const { outbox } = await delivery;
+  watch.mock.restore();
+  assert.equal(reached, true);
+  assert.equal(stuck, false, "the delivery and the requests waiting for its rows are stuck");
+  return { outbox, sends: () => sends };
+}
+
+async function openRowObserver(db: AppDatabase) {
+  const { schema } = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!;
+  const observer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  const waiting = "FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1";
+  return {
+    observer, schema,
+    async untilWaiting(pattern: string, count: number) {
+      while ((await observer.queryOne<{ n: number }>(`SELECT count(*)::int AS n ${waiting}`, [pattern]))!.n < count) await new Promise((resolve) => setTimeout(resolve, 10));
+    },
+    drop: (pattern: string) => observer.query(`SELECT pg_terminate_backend(pid) ${waiting}`, [pattern]),
+  };
+}
+
+test("Homes deliveries cannot lock up with the requests and erasures that wait for their rows", { timeout: 120_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  const alertRows = /FROM homes_match_alerts WHERE id = \$1 AND tenant_id = \$2 FOR UPDATE/;
+  const alertInput = { tenantId: "neo-homes", routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, traceId: "held" };
+  let observer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    const rows = await openRowObserver(db);
+    observer = rows.observer;
+    const pair = await introducePair(db);
+    const listing = await seedListing(db, "+2348000000091", "Wuse 2, Abuja", 9.0765, 7.3986);
+    const searches = [await seedSearch(db, "+2348000000092", "Wuse 2, Abuja", 4_000_000_00, true), await seedSearch(db, "+2348000000093", "Wuse 2, Abuja", 4_000_000_00, true)];
+    /** Leaves only this notification for the worker. */
+    async function only(id: string) {
+      await db.execute("UPDATE outbox_commands SET status = CASE WHEN id = $1 THEN 'pending' ELSE 'cancelled' END, next_attempt_at = $2 WHERE status IN ('pending', 'cancelled')", [id, new Date().toISOString()]);
+    }
+    async function alertFor(index: number) {
+      await evaluateHomesListingMatches(db, { ...alertInput, listingId: listing.id, subscriptionId: searches[index]!.id, sourceEventId: `held-${index}` });
+      return (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE recipient_participant_id = $1", [searches[index]!.participantId]))!.outbox_command_id;
+    }
+
+    for (const [kind, id, table, row, held] of [
+      ["match alert", await alertFor(0), "homes_listings", listing.id, alertRows],
+      ["introduction", pair.ids[0]!, "homes_participants", pair.seeker, /FROM homes_participants[^;]*FOR SHARE/],
+    ] as const) {
+      await context.test(`the ${kind} is delivered while more requests wait than the pool has connections`, async (step) => {
+        await only(id);
+        const waiter = `/* ${kind} waiter ${rows.schema} */`;
+        const requests: Promise<boolean>[] = [];
+        const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, held, async () => {
+          for (let i = 0; i < 20; i++) requests.push(db.transaction((tx) => tx.queryOne(`SELECT id FROM ${table} WHERE id = $1 FOR UPDATE ${waiter}`, [row])).then(() => true, () => false));
+          await rows.untilWaiting(`%${waiter}`, 9);
+        }, async () => { for (let round = 0; round < 5; round++) { await rows.drop(`%${waiter}`); await new Promise((resolve) => setTimeout(resolve, 100)); } });
+        assert.equal(outbox?.status, "completed");
+        assert.equal(sends(), 1);
+        assert.deepEqual(await Promise.all(requests), Array(20).fill(true));
+      });
+    }
+
+    await context.test("an erasure that already cancelled a match alert finishes, and the alert is not sent", async (step) => {
+      await only(await alertFor(1));
+      const participantId = searches[1]!.participantId;
+      const authority = await homesErasureAuthority(db, "neo-homes", participantId);
+      // Erasure cancels the queued alert first, then waits for the search the delivery holds.
+      const mark = `/* erasure ${rows.schema} */`;
+      const query = observer!.query.bind(observer);
+      step.mock.method(observer!, "query", (sql: string, params?: unknown[]) => query(/FROM homes_search_subscriptions .* FOR UPDATE/.test(sql) ? `${sql} ${mark}` : sql, params));
+      let erasure: Promise<unknown> | undefined;
+      const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        erasure = deleteHomesParticipantData(observer!, { tenantId: "neo-homes", participantId, actorId: "privacy-fulfilment", sourceEventId: "erase-held", traceId: "erase-held", authority }).then(() => "erased", (error) => error);
+        await rows.untilWaiting(`%${mark}`, 1);
+      }, () => rows.drop(`%${mark}`));
+      assert.equal(await erasure, "erased");
+      assert.equal(sends(), 0);
+      assert.equal(outbox?.status, "cancelled");
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE recipient_participant_id = $1", [participantId]))?.status, "suppressed");
+    });
+  } finally { await db.close(); await observer?.close(); }
+});
 
 for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
