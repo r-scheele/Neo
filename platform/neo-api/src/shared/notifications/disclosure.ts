@@ -1,6 +1,7 @@
 import type { AppDatabase } from "../db";
 import { guardOutboundDisclosure } from "../platform/outbound-disclosure";
 import type { NotificationIntent } from "./contract";
+import { isJobReportBody, isJobReportValue, type JobReportCopy } from "./job-report";
 
 // Everything a proactive notification may say. Any other string could carry personal data.
 const COPY = {
@@ -10,9 +11,10 @@ const COPY = {
 const BUNDLE = /^You have \d{1,3} Neo updates\. Open Neo to see them\.$/;
 const PARAMETER = /^(?:\d{1,6}|started|completed|no_change|review|provide_input)$/;
 
-export function notificationBody(intents: readonly NotificationIntent[]) {
+export function notificationBody(intents: readonly NotificationIntent[], report?: JobReportCopy) {
   const [first] = intents;
-  return intents.length > 1 ? `You have ${intents.length} Neo updates. Open Neo to see them.`
+  return report && intents.length === 1 ? report.body
+    : intents.length > 1 ? `You have ${intents.length} Neo updates. Open Neo to see them.`
     : first.eventType === "task_action_required" ? COPY.actionRequired
     : first.data.phase === "completed" ? COPY.completed
     : first.data.phase === "no_change" ? COPY.noChange : COPY.started;
@@ -23,8 +25,8 @@ export function guardNotificationContent(db: AppDatabase, input: {
   eventId: string; tenantId: string; participantId: string; body?: string; parameters: readonly string[];
 }) {
   const subjectKey = `user:${input.participantId}` as const;
-  const body = input.body !== undefined && !BUNDLE.test(input.body) && !Object.values(COPY).includes(input.body) ? [input.body] : [];
-  const unclassified = [...body, ...input.parameters.filter((value) => !PARAMETER.test(value))];
+  const body = input.body !== undefined && !BUNDLE.test(input.body) && !isJobReportBody(input.body) && !Object.values(COPY).includes(input.body) ? [input.body] : [];
+  const unclassified = [...body, ...input.parameters.filter((value) => !PARAMETER.test(value) && !isJobReportValue(value))];
   return guardOutboundDisclosure(db, {
     eventId: input.eventId, purpose: "proactive_notification", recipient: { tenantId: input.tenantId, subjectKey },
     fields: unclassified.map(() => ({ tenantId: input.tenantId, subjectKey, kind: "unclassified" as const })),

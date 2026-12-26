@@ -1,4 +1,5 @@
 import type { ChannelRoute } from "../platform/channel-routing";
+import type { JobReportCopy } from "./job-report";
 import { notificationCategory, type NotificationIntent } from "./contract";
 import { isNotificationWindowOpen, notificationDay, quietUntil } from "./time";
 import { selectNotificationTemplate, type NotificationTemplate, type NotificationTemplateSelection } from "./templates";
@@ -52,7 +53,7 @@ export function decideNotificationDelivery(input: {
   route?: ChannelRoute; preferences: NotificationPreferences; consent: boolean; identityValid: boolean;
   taskRelevant: boolean; entitled: boolean; superseded: boolean; duplicate: boolean;
   purposePausedUntil?: string; taskPausedUntil?: string; taskPaused?: boolean; lastInboundAt?: string; sentToday: number;
-  providerEligible: boolean; budgetAvailable: boolean; templates: readonly NotificationTemplate[]; maxTemplateAgeMs: number;
+  providerEligible: boolean; budgetAvailable: boolean; templates: readonly NotificationTemplate[]; maxTemplateAgeMs: number; report?: JobReportCopy;
 }): NotificationDecision {
   const { now, route, preferences, intents } = input;
   const [first] = intents;
@@ -85,7 +86,7 @@ export function decideNotificationDelivery(input: {
   if (intents.some((intent) => intent.sensitivity === "private")) {
     return block({ disposition: "hold_in_history", reasonCode: "private_outside_window" });
   }
-  const template = selectNotificationTemplate(input.templates, route, intents, now, input.maxTemplateAgeMs);
+  const template = selectNotificationTemplate(input.templates, route, intents, now, input.maxTemplateAgeMs, input.report);
   return template ? { eligibility: { mode: "template", template } }
     : block({ disposition: "hold_in_history", reasonCode: "template_unavailable" });
 }
