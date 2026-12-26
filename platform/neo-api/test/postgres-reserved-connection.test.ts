@@ -110,6 +110,15 @@ test("closing during a save never reports a save that was undone", { timeout: 60
   try {
     await observer.execute("CREATE TABLE closing_save (id INTEGER, step INTEGER)");
     const schema = (await observer.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+    // Closing while a lock is being given back releases that connection once.
+    for (let round = 0; round < 5; round++) {
+      const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+      let closing: Promise<void> | undefined;
+      const held = db.withAdvisoryLock(`closing-${randomUUID()}`, async () => { setImmediate(() => { closing = db.close(); }); }).then(() => {}, () => {});
+      await held;
+      await new Promise((resolve) => setImmediate(resolve));
+      await closing;
+    }
     for (const [id, order] of ["close first", "commit first", "close between two writes", "close while holding a lock"].entries()) {
       const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
       let started!: () => void;
