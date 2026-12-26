@@ -324,8 +324,8 @@ function composeGroundedHumanSupportResponseImpl(input: { fact: HumanSupportActi
   const handling = fact.automationScope === "conversation"
     ? "Automated commerce is paused until an assigned support admin reviews the conversation and explicitly resumes it."
     : fact.automationScope === "subject"
-      ? "Only the affected support request is paused. You can keep shopping, working, and tracking orders while support reviews it."
-      : "Support is reviewing this in parallel. You can keep shopping, working, and tracking orders.";
+      ? "Only the affected support request is paused. You can keep using Neo while support reviews it."
+      : "Support is reviewing this in parallel. You can keep using Neo.";
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose,

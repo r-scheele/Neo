@@ -40,7 +40,7 @@ test("support adapter preserves legacy buyer, seller, subject, and conversation-
   });
   assert.equal(opened.version, CHANNEL_OUTCOME_SCHEMA_VERSION);
   assert.doesNotThrow(() => validateSupportChannelOutcome(opened));
-  assert.deepEqual(opened.actions.map((action) => action.title), ["Track order", "Shop products", "Support status"]);
+  assert.deepEqual(opened.actions.map((action) => action.title), ["Support status"]);
 });
 
 test("support route switch preserves the visible state, effects, and recovery surface", async () => {
@@ -52,7 +52,7 @@ test("support route switch preserves the visible state, effects, and recovery su
   );
   assert.equal(current.state, "new");
   assert.equal(current.supportCases, 1);
-  assert.deepEqual(current.buttonTitles, ["Track order", "Shop products", "Support status"]);
+  assert.deepEqual(current.buttonTitles, ["Support status"]);
 });
 
 async function executeSupportRoute(adapter: SupportChannelAdapter): Promise<{

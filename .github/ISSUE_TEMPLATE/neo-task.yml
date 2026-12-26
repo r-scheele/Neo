@@ -6,6 +6,7 @@ body:
     attributes:
       value: |
         Follow `docs/ENGINEERING_WORKFLOW.md` when scoping and executing this issue.
+        Updating the documentation is part of every task. CI fails a pull request that updates no document.
         Separate agent-executable scope from external gates (credentials, provider approvals, deployments).
   - type: dropdown
     id: area
