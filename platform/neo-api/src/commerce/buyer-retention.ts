@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
 import type { Currency, OrderStatus } from "../shared/domain";
-import { orderPaymentPriority } from "../shared/finance/extra-payments";
 import { getOrder, replaceActiveBuyerCart, type CartRecord } from "./orders";
 import { recordRetentionEvent } from "../shared/retention";
 import { openSupportCase, type SupportCaseRecord } from "../shared/support";
@@ -165,7 +164,7 @@ export async function listBuyerOrders(db: AppDatabase, buyerId: string, limit = 
   const rows = await db.query<BuyerOrderRow>(
     `SELECT order_record.id, order_record.order_number, order_record.merchant_id, order_record.store_id,
             merchant.business_name AS merchant_name, order_record.status,
-            (SELECT payment.status FROM payments payment WHERE payment.order_id = order_record.id ORDER BY ${orderPaymentPriority("payment")} LIMIT 1) AS payment_status,
+            (SELECT payment.status FROM payments payment WHERE payment.order_id = order_record.id ORDER BY payment.created_at DESC, payment.id DESC LIMIT 1) AS payment_status,
             (SELECT shipment.status FROM shipments shipment WHERE shipment.order_id = order_record.id ORDER BY shipment.created_at DESC, shipment.id DESC LIMIT 1) AS shipment_status,
             order_record.total, order_record.currency,
             COALESCE((SELECT json_agg(item.title_snapshot ORDER BY item.created_at, item.id)::text FROM order_items item WHERE item.order_id = order_record.id), '[]') AS item_titles_json,
@@ -353,7 +352,7 @@ async function listBuyerOrdersByIds(db: AppDatabase, buyerId: string, ids: strin
   const row = await db.queryOne<BuyerOrderRow>(
     `SELECT order_record.id, order_record.order_number, order_record.merchant_id, order_record.store_id,
             merchant.business_name AS merchant_name, order_record.status,
-            (SELECT payment.status FROM payments payment WHERE payment.order_id = order_record.id ORDER BY ${orderPaymentPriority("payment")} LIMIT 1) AS payment_status,
+            (SELECT payment.status FROM payments payment WHERE payment.order_id = order_record.id ORDER BY payment.created_at DESC, payment.id DESC LIMIT 1) AS payment_status,
             (SELECT shipment.status FROM shipments shipment WHERE shipment.order_id = order_record.id ORDER BY shipment.created_at DESC, shipment.id DESC LIMIT 1) AS shipment_status,
             order_record.total, order_record.currency,
             COALESCE((SELECT json_agg(item.title_snapshot ORDER BY item.created_at, item.id)::text FROM order_items item WHERE item.order_id = order_record.id), '[]') AS item_titles_json,

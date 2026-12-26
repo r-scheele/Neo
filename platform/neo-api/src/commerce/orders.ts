@@ -16,7 +16,6 @@ import {
   isOrderStatus,
   isSourceChannel,
 } from "../shared/domain";
-import { orderPaymentPriority } from "../shared/finance/extra-payments";
 
 type CartRow = {
   id: string;
@@ -898,7 +897,7 @@ async function releaseOrderReservations(db: AppDatabase, order: OrderRecord): Pr
 
 async function latestOrderPaymentSnapshot(db: AppDatabase, orderId: string): Promise<OrderPaymentSnapshot | undefined> {
   return await db.queryOne<OrderPaymentSnapshot>(
-    `SELECT id, status FROM payments WHERE order_id = $1 ORDER BY ${orderPaymentPriority("payments")} LIMIT 1`,
+    "SELECT id, status FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
     [orderId],
   );
 }

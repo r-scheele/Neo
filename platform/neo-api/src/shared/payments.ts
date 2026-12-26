@@ -16,13 +16,14 @@ import {
   isPaymentStatus,
 } from "./domain";
 import type { RuntimeEnv } from "./env";
-import { holdExtraPayment, isExtraPayment, orderPaidByAnotherPayment, orderPaymentPriority, reportSecondCharge } from "./finance/extra-payments";
+import { confirmedOnlyByHand, holdExtraPayment, newestPaymentTime, otherPaymentOfPaidOrder, reportSecondCharge } from "./finance/extra-payments";
 import { postPaymentCaptureAllocation } from "./finance/ledger";
 import {
   assertOperationalEffectClear,
   executeOperationalEffect,
 } from "./operations/convergence-scanner";
 import { type OrderRecord, getOrder, lockOrder, orderDisplayName } from "../commerce/orders";
+import { adjustmentsBeforePayment, applyAdjustmentsBeforePayment, reportPaymentAfterRefund } from "../commerce/payment-adjustments";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
 
 type PaymentRow = {
@@ -614,7 +615,9 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
       if (currency && !isCurrency(currency)) throw new Error(`Unsupported Flutterwave currency: ${currency}.`);
 
       return {
-        eventId: event.id ?? `${eventType}:${event.data?.id ?? providerReference}`,
+        // A transaction can fail and then succeed under one id, so a success has its own event id. A failure keeps the id
+        // that earlier versions stored for both, so a success still counts after a failure they received.
+        eventId: event.id ?? `${eventType}:${event.data?.id ?? providerReference}${status === "confirmed" ? ":confirmed" : ""}`,
         providerReference,
         providerTransactionId: event.data?.id === undefined ? undefined : String(event.data.id),
         status,
@@ -704,8 +707,9 @@ export async function reconcilePaymentManually(
     const nextStatus: Extract<PaymentStatus, "confirmed" | "failed"> = input.decision === "confirm" ? "confirmed" : "failed";
 
     await transaction.execute(
-      "UPDATE payments SET status = $1, confirmed_at = $2, updated_at = $3 WHERE id = $4",
-      [nextStatus, nextStatus === "confirmed" ? now : beforePayment.confirmedAt ?? null, now, beforePayment.id],
+      "UPDATE payments SET status = $1, confirmed_at = $2, updated_at = $3, created_at = $4 WHERE id = $5",
+      [nextStatus, nextStatus === "confirmed" ? now : beforePayment.confirmedAt ?? null, now,
+        nextStatus === "confirmed" ? await newestPaymentTime(transaction, beforePayment) : beforePayment.createdAt, beforePayment.id],
     );
 
     const afterPayment = await getPayment(transaction, beforePayment.id);
@@ -1179,8 +1183,9 @@ async function persistInitiatedPayment(
 
 /** The checkout this order already has. A failed or expired one can be replaced. */
 async function openPaymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
-  const payment = await paymentForOrder(db, orderId);
-  return payment && payment.status !== "expired" && payment.status !== "failed" ? payment : undefined;
+  // Not "the newest payment": servers' clocks differ, so a closed one can have a later time than the open one.
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 AND status NOT IN ('failed', 'expired') ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
+  return row ? mapPayment(row) : undefined;
 }
 
 async function paymentAttemptNumber(db: AppDatabase, orderId: string): Promise<number> {
@@ -1218,7 +1223,7 @@ export async function processPaymentWebhookEvent(
     throw new Error("Payment provider fee must be a non-negative integer in minor units.");
   }
 
-  return await db.transaction(async (transaction) => {
+  const result = await db.transaction(async (transaction) => {
     // Locked before the duplicate check, so a repeated event that arrives together with the first one is seen as a duplicate.
     const lockedPayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference });
     const duplicate = await transaction.queryOne<WebhookEventRow>(
@@ -1251,17 +1256,32 @@ export async function processPaymentWebhookEvent(
       throw new Error(`Payment currency mismatch for ${event.providerReference}.`);
     }
 
+    const isRepeat = event.status === "confirmed" && ["confirmed", "partially_refunded", "refunded"].includes(beforePayment.status)
+      && !["awaiting_payment", "payment_pending"].includes(beforeOrder.status);
+    // Only a transaction id from a confirmed event counts. Earlier versions also stored the id of a failed attempt.
+    const knownTransactionId = isRepeat && !await confirmedOnlyByHand(transaction, beforePayment.id) ? beforePayment.providerTransactionId : undefined;
+
     await transaction.execute(
       `INSERT INTO payment_webhook_events (id, payment_id, provider, provider_event_id, payload_json, processed_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [randomUUID(), beforePayment.id, providerName, event.eventId, JSON.stringify(event.rawPayload), new Date().toISOString()],
     );
 
-    if (event.status === "confirmed" && beforePayment.status === "confirmed" && beforePayment.providerTransactionId
-      && event.providerTransactionId && event.providerTransactionId !== beforePayment.providerTransactionId) {
-      await reportSecondCharge(transaction, { order: beforeOrder, payment: beforePayment, transactionId: event.providerTransactionId });
+    if (isRepeat) {
+      if (!knownTransactionId) {
+        await transaction.execute("UPDATE payments SET provider_transaction_id = $1 WHERE id = $2", [event.providerTransactionId ?? null, beforePayment.id]);
+      } else if (event.providerTransactionId && event.providerTransactionId !== knownTransactionId) {
+        await reportSecondCharge(transaction, { order: beforeOrder, payment: beforePayment, transactionId: event.providerTransactionId });
+      }
+      return { payment: await getPayment(transaction, beforePayment.id), order: beforeOrder, duplicate: false };
+    }
+
+    const earlier = event.status === "confirmed" ? await adjustmentsBeforePayment(transaction, beforePayment.id) : undefined;
+    if (earlier?.applied) {
+      await reportPaymentAfterRefund(transaction, { order: beforeOrder, payment: beforePayment });
       return { payment: beforePayment, order: beforeOrder, duplicate: false };
     }
+    const paidBy = event.status === "confirmed" ? await otherPaymentOfPaidOrder(transaction, beforePayment) : undefined;
 
     let afterPayment = beforePayment;
     let afterOrder = beforeOrder;
@@ -1276,12 +1296,13 @@ export async function processPaymentWebhookEvent(
       await transaction.execute(
         `UPDATE payments
          SET status = $1, payer_name = $2, webhook_payload = $3, confirmed_at = $4, provider_fee = $5,
-             provider_transaction_id = COALESCE($6, provider_transaction_id), updated_at = $7
-         WHERE id = $8`,
+             provider_transaction_id = $6, updated_at = $7, created_at = $8
+         WHERE id = $9`,
         [event.status, event.payerName ?? beforePayment.payerName ?? null, JSON.stringify(event.rawPayload),
           event.status === "confirmed" ? event.confirmedAt ?? new Date().toISOString() : beforePayment.confirmedAt ?? null,
           event.status === "confirmed" ? event.providerFee ?? beforePayment.providerFee ?? null : beforePayment.providerFee ?? null,
-          event.providerTransactionId ?? null, new Date().toISOString(), beforePayment.id],
+          (event.status === "confirmed" ? event.providerTransactionId : beforePayment.providerTransactionId) ?? null, new Date().toISOString(),
+          event.status === "confirmed" && !paidBy ? await newestPaymentTime(transaction, beforePayment) : beforePayment.createdAt, beforePayment.id],
       );
       afterPayment = await getPayment(transaction, beforePayment.id);
       await insertAuditLogAsync(transaction, {
@@ -1294,11 +1315,13 @@ export async function processPaymentWebhookEvent(
       });
     }
 
-    const isExtra = event.status === "confirmed" && (beforePayment.status === "confirmed"
-      ? await isExtraPayment(transaction, beforePayment.id)
-      : await orderPaidByAnotherPayment(transaction, beforePayment));
-    if (isExtra) {
-      await holdExtraPayment(transaction, { order: beforeOrder, payment: afterPayment, sourceEventId: `${providerName}:${event.eventId}`, notificationProvider: input.notificationProvider });
+    if (paidBy) {
+      await holdExtraPayment(transaction, {
+        order: beforeOrder, payment: afterPayment, sourceEventId: `${providerName}:${event.eventId}`,
+        handConfirmedPaymentId: await confirmedOnlyByHand(transaction, paidBy) ? paidBy : undefined,
+        // A refund that came first is applied below. The buyer must not read that Neo holds money that went back.
+        notificationProvider: earlier?.waiting ? undefined : input.notificationProvider,
+      });
       return { payment: afterPayment, order: beforeOrder, duplicate: false };
     }
 
@@ -1329,6 +1352,9 @@ export async function processPaymentWebhookEvent(
 
     return { payment: afterPayment, order: afterOrder, duplicate: false };
   });
+  // After the commit, because an adjustment takes the payout locks before it locks the payment. A repeated event does this again.
+  if (event.status !== "confirmed" || !await applyAdjustmentsBeforePayment(db, result.payment, input.notificationProvider)) return result;
+  return { ...result, payment: await getPayment(db, result.payment.id), order: await getOrder(db, result.order.id) };
 }
 
 export async function getPayment(db: AppDatabase, id: string): Promise<PaymentRecord> {
@@ -1380,8 +1406,8 @@ export async function paymentReceiptsForPayment(db: AppDatabase, paymentId: stri
 }
 
 export async function paymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
-  // The payment that paid the order, or the newest one while the order is unpaid.
-  const row = await db.queryOne<PaymentRow>(`SELECT * FROM payments WHERE order_id = $1 ORDER BY ${orderPaymentPriority("payments")} LIMIT 1`, [orderId]);
+  // The payment that paid an order is stored as its newest one. See newestPaymentTime.
+  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
   return row ? mapPayment(row) : undefined;
 }
 

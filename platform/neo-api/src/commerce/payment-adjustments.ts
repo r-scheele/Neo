@@ -7,7 +7,7 @@ import { latestReturnCaseForOrder } from "./disputes";
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
 import type { Currency, PaymentProviderName } from "../shared/domain";
-import { isExtraPayment, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
+import { alertStaff, amountText, isChargedTwice, isExtraPayment, orderIsClosed, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
 import {
   platformClearingBalance,
   postPaymentAdjustmentLedger,
@@ -275,10 +275,14 @@ export async function processPaymentAdjustmentEvent(
     const payment = await lockPaymentWithOrder(transaction, { id: paymentRow.id }) ?? await getPayment(transaction, paymentRow.id);
     const order = await getOrder(transaction, payment.orderId);
     if (payment.currency !== input.event.currency) return await recordConflict(transaction, input, payment, order, "Adjustment currency does not match the payment.");
+    if (!["confirmed", "partially_refunded", "refunded"].includes(payment.status)) return await recordBeforePayment(transaction, input, payment, order);
     // An extra payment never paid for the order, so nothing below may change the order, its payout or the seller's balance.
     const isExtra = await isExtraPayment(transaction, payment.id);
     const allocation = await adjustmentAllocation(transaction, order, payment, isExtra);
     let attempt = await findAttempt(transaction, payment.id, input.event.providerCaseReference);
+    if (["succeeded", "lost"].includes(input.event.status) && !isRefundNeoSent(attempt, input.event) && await isChargedTwice(transaction, payment.id)) {
+      return await holdForStaff(transaction, input, payment, order);
+    }
     let owners: SettlementAdjustmentOwners;
     if (attempt) {
       if (attempt.amount !== input.event.amount) return await recordConflict(transaction, input, payment, order, "Adjustment amount does not match the queued refund attempt.", attempt);
@@ -458,6 +462,59 @@ async function recordConflict(db: AppDatabase, input: { provider: PaymentProvide
   return { outcome: "conflict" as const, payment, order };
 }
 
+const BEFORE_PAYMENT_NOTE = "Reported before Neo saw the payment arrive; applied when the payment is confirmed.";
+const BEFORE_PAYMENT_ALERT = "payment_adjustment_before_payment";
+
+/** Neo has not seen this payment arrive, so there is no money, order or payout to change yet. */
+async function recordBeforePayment(db: AppDatabase, input: Parameters<typeof insertEvidence>[1], payment: PaymentRecord, order: OrderRecord) {
+  const { event } = input;
+  await insertEvidence(db, input, payment.id, undefined, zeroOwners(), "observed", BEFORE_PAYMENT_NOTE);
+  await alertStaff(db, { type: BEFORE_PAYMENT_ALERT, entityId: `${payment.id}:${event.eventId}`, order, payment, now: new Date().toISOString(),
+    message: `The provider reported a ${event.adjustmentType} (${event.status}) of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}, but Neo has not seen that payment arrive: it is ${payment.status}. Neo changed nothing. If the payment is confirmed later, Neo applies this by itself and closes this alert. Check the payment with the provider and do not refund it again.` });
+  return { outcome: "observed" as const, payment, order };
+}
+
+/** What the provider reported for a payment before its confirmation. Earlier versions applied it at once. */
+export async function adjustmentsBeforePayment(db: AppDatabase, paymentId: string): Promise<{ waiting: boolean; applied: boolean }> {
+  const rows = await db.query<{ note: string; outcome: string; provider_status: string }>("SELECT note, outcome, provider_status FROM payment_adjustment_evidence WHERE payment_id = $1", [paymentId]);
+  return { waiting: rows.some((row) => row.note === BEFORE_PAYMENT_NOTE),
+    applied: rows.some((row) => row.outcome === "applied" && ["succeeded", "lost"].includes(row.provider_status)) };
+}
+
+export async function reportPaymentAfterRefund(db: AppDatabase, { order, payment }: { order: OrderRecord; payment: PaymentRecord }): Promise<void> {
+  await alertStaff(db, { type: "payment_confirmed_after_refund", entityId: payment.id, order, payment, now: new Date().toISOString(),
+    message: `The provider confirmed payment ${payment.id} of ${amountText(payment)} for order ${order.orderNumber} after its refund was already recorded. Neo did not hold the money or tell the buyer. The old refund may have changed the order and the seller's balance by mistake, so a developer must check the records. Do not refund this payment again.` });
+}
+
+/** Applies what was reported before the payment was confirmed. Safe to repeat. Call it without holding the payment's row lock. */
+export async function applyAdjustmentsBeforePayment(db: AppDatabase, payment: PaymentRecord, notificationProvider?: string): Promise<boolean> {
+  const rows = await db.query<{ provider_event_id: string; provider_case_reference: string; adjustment_type: PaymentAdjustmentWebhookEvent["adjustmentType"]; provider_status: PaymentAdjustmentWebhookEvent["status"]; amount: number; currency: Currency; occurred_at: string }>(
+    "SELECT * FROM payment_adjustment_evidence WHERE payment_id = $1 AND note = $2 ORDER BY created_at, id", [payment.id, BEFORE_PAYMENT_NOTE]);
+  for (const row of rows) {
+    await processPaymentAdjustmentEvent(db, { provider: payment.provider, notificationProvider, event: { kind: "adjustment", eventId: `${row.provider_event_id}:after-payment`,
+      providerReference: payment.providerReference, providerCaseReference: row.provider_case_reference, adjustmentType: row.adjustment_type, status: row.provider_status,
+      amount: row.amount, currency: row.currency, occurredAt: row.occurred_at, rawPayload: {} } });
+    await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND entity_id = $3 AND status = 'open'",
+      [new Date().toISOString(), BEFORE_PAYMENT_ALERT, `${payment.id}:${row.provider_event_id}`]);
+  }
+  return rows.length > 0;
+}
+
+/** A queued refund has not reached the provider yet, and one with another reference is not this one. */
+function isRefundNeoSent(attempt: PaymentAdjustmentAttempt | undefined, event: PaymentAdjustmentWebhookEvent): boolean {
+  if (!attempt) return false;
+  return attempt.providerReference ? attempt.providerReference === event.providerCaseReference : attempt.status !== "queued";
+}
+
+/** The provider names only the link, not which of its two charges went back, so a person must look. */
+async function holdForStaff(db: AppDatabase, input: Parameters<typeof insertEvidence>[1], payment: PaymentRecord, order: OrderRecord) {
+  const { event } = input;
+  await insertEvidence(db, input, payment.id, undefined, zeroOwners(), "conflict", "Payment was charged twice and Neo did not start this; not applied.");
+  await alertStaff(db, { type: "payment_adjustment_held", entityId: `${payment.id}:${event.providerCaseReference}`, order, payment, now: new Date().toISOString(),
+    message: `The provider reported a ${event.adjustmentType} of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice and Neo did not start this ${event.adjustmentType}, so Neo did not apply it to the order or the seller's payout. Check with the provider which transaction was returned. If it was the second charge, nothing more is needed. If it was the order's own payment, a developer must correct the records.` });
+  return { outcome: "conflict" as const, payment, order };
+}
+
 const CHARGEBACK_ORDER_STATUSES = ["paid", "delivered", "completed", "refund_requested"];
 
 async function markOrderDisputed(db: AppDatabase, order: OrderRecord, actor: AuditActor, providerCaseReference: string) {
@@ -540,7 +597,7 @@ async function queueAdjustmentNotifications(
   const amount = `${input.event.currency} ${(input.event.amount / 100).toFixed(2)}`;
   const full = input.isFullyRefunded;
   const buyerBody = input.isExtra
-    ? `A ${amount} refund was confirmed for an extra payment on order ${input.order.orderNumber}. Your order has not changed. Your bank or card provider controls when it appears in your account.`
+    ? `A ${amount} refund was confirmed for an extra payment on order ${input.order.orderNumber}.${orderIsClosed(input.order) ? "" : " Your order has not changed."} Your bank or card provider controls when it appears in your account.`
     : full
     ? `A ${amount} refund was confirmed for order ${input.order.orderNumber}; the payment is now fully refunded. Your bank or card provider controls when it appears in your account.`
     : `A partial ${amount} refund for order ${input.order.orderNumber} was confirmed by the payment provider. The remaining payment is still recorded on the order.`;
