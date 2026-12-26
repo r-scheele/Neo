@@ -252,7 +252,7 @@ To roll back, pause staging ingress and workers, reconcile any accepted provider
 
 ## Self-hosted web search (SearXNG)
 
-Staging can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.
+Neo can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.
 
 1. Add a Coolify service from the `searxng/searxng` image, pinned to a digest, with no public domain.
 2. Give it `/etc/searxng/settings.yml` with `use_default_settings: true`, a random `server.secret_key`,
