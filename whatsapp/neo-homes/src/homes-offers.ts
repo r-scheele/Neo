@@ -88,8 +88,19 @@ export async function retireShownHomesOffer(db: AppDatabase, input: { tenantId: 
 }
 
 /** Retires an offer once a later turn answers anything other than the offered choices. */
-export async function retireHomesOffer(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, offerId: string, now: string): Promise<void> {
-  await insertOfferEvent(db, input, target, OFFER_RETIRED_EVENT, `${input.sourceEventId}:retire:${offerId}`, { offerId }, now);
+export async function retireHomesOffer(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, offerId: string, now: string, answer?: { declined: true }): Promise<void> {
+  await insertOfferEvent(db, input, target, OFFER_RETIRED_EVENT, `${input.sourceEventId}:retire:${offerId}`, { offerId, ...answer }, now);
+}
+
+/** True when the latest retirement of this offer was the customer declining it. */
+export async function isHomesOfferDeclined(db: AppDatabase, tenantId: string, subscriptionId: string, offerId: string): Promise<boolean> {
+  const latest = await db.queryOne<{ declined: string | null }>(
+    `SELECT metadata_json::jsonb ->> 'declined' AS declined FROM homes_search_events
+     WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3 AND metadata_json::jsonb ->> 'offerId' = $4
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [tenantId, subscriptionId, OFFER_RETIRED_EVENT, offerId],
+  );
+  return latest?.declined === "true";
 }
 
 async function insertOfferEvent(db: AppDatabase, input: HomesOfferInput, target: HomesOfferTarget, eventType: string, sourceEventId: string, metadata: unknown, now: string): Promise<void> {

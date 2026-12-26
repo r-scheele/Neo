@@ -422,7 +422,7 @@ export async function stageHomesInterest(db: AppDatabase, input: {
   const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "express_interest", actorId: input.actorId, subjectType: "homes_interest", subjectId: interest.id,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, listingId: match.listingId, listingVersion: match.listingVersion, subscriptionId: match.subscriptionId, subscriptionVersion: match.subscriptionVersion, seekerParticipantId: input.seekerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}:${input.sourceEventId}`, now,
   });
   return { interestId: interest.id, summary, token: confirmation.token };
 }
@@ -448,7 +448,7 @@ export async function confirmHomesInterest(db: AppDatabase, input: {
 }
 
 export async function stageHomesListerConsent(db: AppDatabase, input: {
-  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; expiresAt: string; now?: string;
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; sourceEventId?: string; expiresAt: string; now?: string;
 }): Promise<{ summary: string; token: string }> {
   const now = input.now ?? new Date().toISOString();
   const match = await getMatch(db, input.matchId);
@@ -460,7 +460,7 @@ export async function stageHomesListerConsent(db: AppDatabase, input: {
   const confirmation = await createDomainConfirmation(db, CONSENT_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "consent_introduction", actorId: input.actorId, subjectType: "homes_interest", subjectId: input.interestId,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, interestId: input.interestId, listingId: match.listingId, listingVersion: match.listingVersion, listerParticipantId: input.listerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}${input.sourceEventId ? `:${input.sourceEventId}` : ""}`, now,
   });
   return { summary, token: confirmation.token };
 }

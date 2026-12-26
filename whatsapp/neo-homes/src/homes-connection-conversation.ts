@@ -1,5 +1,6 @@
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { declineHomesConfirmation } from "../../../platform/neo-api/src/homes/homes-confirmation-decline";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
@@ -15,7 +16,14 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
   const participant = await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2", [input.tenantId, normalizeNigerianWhatsAppPhone(input.event.fromPhoneNumber)]);
   if (!participant) return undefined;
   const now = input.now ?? new Date().toISOString();
-  if (body === "homes:connection:not-now") return text("homes_connection_review_kept", "No contact details were shared. Your current Homes request remains unchanged.", 0);
+  const notNow = body.match(/^homes:connection:not-now(?::([0-9a-f-]{36}))?$/i);
+  if (notNow) {
+    const declined = notNow[1] ? await declineHomesConfirmation(db, { tenantId: input.tenantId, confirmationId: notNow[1], actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, now }) : undefined;
+    const reply = declined?.status === "already_confirmed" ? "That was already confirmed, so “Not now” did not undo it."
+      : declined?.actionType.startsWith("permit_matched_") ? "No new permission was given. Nothing changed."
+        : "No contact details were shared. Your current Homes request remains unchanged.";
+    return text("homes_connection_review_kept", reply, declined?.status === "cancelled" ? 1 : 0);
+  }
   const interestClick = body.match(/^homes:interest:([0-9a-f-]{36})$/i);
   if (interestClick) {
     try {
@@ -32,7 +40,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
   const consentClick = body.match(/^homes:lister-consent:([0-9a-f-]{36}):([0-9a-f-]{36})$/i);
   if (consentClick) {
     try {
-      const staged = await stageHomesListerConsent(db, { tenantId: input.tenantId, matchId: consentClick[1], interestId: consentClick[2], listerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, expiresAt: new Date(Date.parse(now) + 15 * 60_000).toISOString(), now });
+      const staged = await stageHomesListerConsent(db, { tenantId: input.tenantId, matchId: consentClick[1], interestId: consentClick[2], listerParticipantId: participant.id, actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, sourceEventId: input.sourceEventId, expiresAt: new Date(Date.parse(now) + 15 * 60_000).toISOString(), now });
       return await review(db, input, participant.id, consentClick[1]!, now, "homes_lister_consent_review_ready", HOMES_OFFER_PURPOSE.listerConsent, `${staged.summary}\n\nConfirm contact sharing?`, staged.token, "Confirm sharing", consentClick[2]!);
     } catch { return text("homes_lister_consent_rejected", "That introduction request is no longer current or is not for your listing. Nothing changed.", 0); }
   }
@@ -65,7 +73,7 @@ export async function processHomesConnectionConversation(db: AppDatabase, input:
       }, { routeId: input.routeId, channelAddress: input.event.channelAddress });
       if (!introduced.allowed) return text("homes_introduction_delivery_blocked", introduced.reply, 0);
       return text("homes_introduction_created", "Both people consented. The introduction is complete. Contact details follow each person's privacy settings.", introduced.value.replayed ? 0 : 1, introduced.value.introductionId, [{ id: "my options", title: "Current options" }]);
-    } catch { return text("homes_introduction_confirmation_rejected", "I couldn’t confirm that contact-sharing request.", 0); }
+    } catch { return text("homes_introduction_confirmation_rejected", "I couldn’t confirm that contact-sharing request. Nothing changed.", 0); }
   }
   const withdrawClick = body.match(/^homes:withdraw-interest:([0-9a-f-]{36})$/i);
   if (withdrawClick || /^withdraw interest$/i.test(body)) {
@@ -91,7 +99,7 @@ async function review(db: AppDatabase, input: Parameters<typeof processHomesConn
     expiresAt: new Date(Date.parse(now) + HOMES_OFFER_TTL_MS).toISOString(),
     choices: [
       { key: "confirm", label: title, action: { id: purpose, args: { reply: token } }, effect: "consequential" },
-      { key: "not-now", label: "Not now", action: { id: purpose, args: { reply: "homes:connection:not-now" } }, effect: "read" },
+      { key: "not-now", label: "Not now", action: { id: purpose, args: { reply: `homes:connection:not-now:${token.split(":")[3]}` } }, effect: "read" },
     ],
   }, now);
   if (!message) return text("homes_connection_review_unavailable", "That request could not be shown in full. No contact details were shared.", 0);

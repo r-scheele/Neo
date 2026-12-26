@@ -41,6 +41,11 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
 
   // Staff ownership blocks every tap (confirm, consent or list) as it blocks the typed handlers.
   if (tapped && await homesStaffOwnsConversation(db, scope)) { await spend(); return homesStaffOwnedReply(); }
+  // Typing the confirm label of a review whose confirmation was declined says so instead of falling through.
+  if (!tapped && input.event.messageType === "text" && latest?.retired && await confirmationCancelled(db, input.tenantId, latest, body)) {
+    return { outcome: "homes_confirmation_closed", writes: 0, listingId: latest.target.subscriptionId,
+      message: homesReply("That confirmation is no longer open. Nothing was changed.") };
+  }
   const stored = tapped ? tappedOffer : shown;
   if (!stored || !PURPOSES.includes(stored.offer.purpose) || (!tapped && input.event.messageType !== "text")) {
     await spend();
@@ -95,6 +100,16 @@ export async function resolveHomesJourneyReply(db: AppDatabase, input: JourneyIn
   }
   if (late && named) return rejectedOfferReply(resolution.reason, target.subscriptionId);
   return undefined;
+}
+
+/** Whether `body` is the exact confirm label of an offer whose pending confirmation was cancelled. */
+async function confirmationCancelled(db: AppDatabase, tenantId: string, stored: StoredHomesOffer, body: string): Promise<boolean> {
+  const confirmationId = stored.offer.interaction.choices.find((choice) =>
+    normalizeReplyText(choice.label) === normalizeReplyText(body))?.action.args.confirmationId;
+  return typeof confirmationId === "string" && !!(await db.queryOne<{ id: string }>(
+    "SELECT id FROM platform_pending_confirmations WHERE id = $1 AND tenant_id = $2 AND domain = 'homes' AND status = 'cancelled'",
+    [confirmationId, tenantId],
+  ));
 }
 
 /** The value the owning handler understands; a confirmation token is rebuilt from its record. */

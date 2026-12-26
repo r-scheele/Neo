@@ -1,4 +1,5 @@
 import { requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { declineHomesConfirmation } from "../../../platform/neo-api/src/homes/homes-confirmation-decline";
 import type { CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
@@ -45,6 +46,7 @@ import {
 import {
   HOMES_OFFER_PURPOSE,
   HOMES_OFFER_TTL_MS,
+  isHomesOfferDeclined,
   isHomesOfferRetired,
   renderHomesOffer,
   retireHomesOffer,
@@ -76,6 +78,7 @@ export async function processHomesDemandConversation(
   // else fall through to today's behaviour (a tap is intercepted earlier, in the entry handler).
   if (draft && participant && input.skipOfferResolution !== true) {
     const offered = await resolveHomesSearchOfferReply(db, { tenantId: input.tenantId, sourceEventId: input.sourceEventId, traceId: input.traceId, event: input.event }, participant, draft, now);
+    if (offered.kind === "declined") return rejectedOfferReply("declined", draft.id);
     if (offered.kind === "matched") body = offered.reply;
   }
   const actionFromToken = searchActionToken(body);
@@ -86,12 +89,14 @@ export async function processHomesDemandConversation(
     if (current) return await requestedResults(db, input, current, now);
   }
 
-  if (body === "homes:search:keep") {
+  const keep = body.match(/^homes:search:keep(?::([0-9a-f-]{36}))?$/i);
+  if (keep) {
+    const declined = keep[1] ? await declineHomesConfirmation(db, { tenantId: input.tenantId, confirmationId: keep[1], actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, now }) : undefined;
     const current = draft ?? (participant
       ? (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true })).find((item) => item.status === "active" || item.status === "paused")
       : undefined);
     const state = current?.status === "active" ? "active" : current?.status === "paused" ? "paused" : "private and not active";
-    return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), 0, current?.id);
+    return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), declined?.status === "cancelled" ? 1 : 0, current?.id);
   }
 
   if (actionFromToken && participant) {
@@ -184,6 +189,7 @@ export async function processHomesDemandConversation(
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
     if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
+      await declineConsentOffer(db, input, draft, now);
       return await requestedResults(db, input, draft, now, true);
     }
     try {
@@ -238,6 +244,8 @@ async function requestedResults(db: AppDatabase, input: { tenantId: string; sour
     const rendered = await renderHomesOffer(db, input, offerTarget(search), consentInteraction(scope, String(search.version), expiresAt, body, { accept: "Enable match alerts", decline: "No alerts" }), now);
     if (rendered) return response("homes_search_results", rendered, 0, search.id);
   }
+  // The question goes out as plain text, so an earlier "no" no longer answers it.
+  if (!existing && !declined) await reopenConsentOffer(db, input, search, now);
   return response(declined ? "homes_search_saved_private" : "homes_search_results", homesReply(body, existing ? [] : declined ? [{ id: "resume", title: "Search again" }] : [{ id: "notify me", title: "Enable match alerts" }, { id: "no thanks", title: "No alerts" }]), 0, search.id);
 }
 
@@ -395,18 +403,31 @@ function reviewActionInteraction(scope: InteractionScope, version: string, expir
     footer: "Ordinary relevant matching remains free.",
     choices: [
       { key: "confirm", label, action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: token } }, effect: "consequential" },
-      { key: "keep", label: "Not now", action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: "homes:search:keep" } }, effect: "read" },
+      { key: "keep", label: "Not now", action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: `homes:search:keep:${token.split(":")[3]}` } }, effect: "read" },
     ],
     scope,
     expiresAt,
   };
 }
 
+type OfferTurn = { tenantId: string; sourceEventId: string; traceId: string; event: Pick<WhatsAppInboundWebhookEvent, "fromPhoneNumber"> };
+
+async function declineConsentOffer(db: AppDatabase, input: OfferTurn, draft: HomesSearchSubscription, now: string): Promise<void> {
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  if (current?.offer.purpose === CONSENT_OFFER_PURPOSE) await retireHomesOffer(db, input, offerTarget(draft), current.offer.offerId, now, { declined: true });
+}
+
+async function reopenConsentOffer(db: AppDatabase, input: OfferTurn, search: HomesSearchSubscription, now: string): Promise<void> {
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: search.id });
+  if (current?.declined) await retireHomesOffer(db, input, offerTarget(search), current.offer.offerId, now);
+}
+
 /**
- * Reads the draft's current move-in or consent offer; undefined when none exists, it was retired,
- * it is unparsable, or a newer review offer replaced it (the journey resolver owns those).
+ * Reads the draft's current move-in or consent offer; undefined when none exists, it is unparsable,
+ * or a newer review offer replaced it (the journey resolver owns those). `declined` means the
+ * latest retirement was the customer saying no.
  */
-async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string }): Promise<PresentationOffer | undefined> {
+async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string; retryOf?: string }): Promise<{ offer: PresentationOffer; retired: boolean; declined: boolean } | undefined> {
   const rendered = await db.queryOne<{ metadata_json: string }>(
     `SELECT metadata_json FROM homes_search_events
      WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = 'search_offer_rendered'
@@ -417,7 +438,11 @@ async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; 
   try {
     const offer = JSON.parse(rendered.metadata_json) as PresentationOffer;
     if (offer.purpose !== MOVE_IN_DATE_OFFER_PURPOSE && offer.purpose !== CONSENT_OFFER_PURPOSE) return undefined;
-    return await isHomesOfferRetired(db, input.tenantId, input.subscriptionId, offer.offerId) ? undefined : offer;
+    return {
+      offer,
+      retired: await isHomesOfferRetired(db, input.tenantId, input.subscriptionId, offer.offerId, input.retryOf),
+      declined: await isHomesOfferDeclined(db, input.tenantId, input.subscriptionId, offer.offerId),
+    };
   } catch {
     return undefined;
   }
@@ -425,6 +450,7 @@ async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; 
 
 type HomesSearchOfferResolution =
   | { kind: "matched"; reply: string }
+  | { kind: "declined" }
   | { kind: "none" };
 
 /**
@@ -440,10 +466,17 @@ async function resolveHomesSearchOfferReply(
   draft: HomesSearchSubscription,
   now: string,
 ): Promise<HomesSearchOfferResolution> {
-  const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
-  if (!offer) return { kind: "none" };
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  if (!current) return { kind: "none" };
+  const { offer } = current;
 
   const body = input.event.body?.trim() ?? "";
+  if (current.retired) {
+    // The exact label of an answer they turned down must not be taken as a fresh yes.
+    const turnedDown = current.declined && input.event.messageType === "text" && offer.interaction.choices.some((choice) =>
+      !isDeclineChoice(choice) && normalizeReplyText(choice.label) === normalizeReplyText(body));
+    return turnedDown ? { kind: "declined" } : { kind: "none" };
+  }
   // Ordinals ("1st", "the 2nd", "the third one") keep today's behaviour on this step.
   if (input.event.messageType !== "interactive" && ORDINAL_REPLY.test(normalizeReplyText(body))) return { kind: "none" };
 
@@ -504,8 +537,9 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
   );
   if (replayed) return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "resume" } });
 
-  const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
-  if (!offer || offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id, retryOf: input.sourceEventId });
+  if (!current || current.offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
+  const { offer } = current;
 
   // A decline is always honored, even when the offer expired or demand is off: declining never
   // enables alerts and a customer must always be able to opt out. The accept direction stays gated below.
@@ -516,6 +550,8 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
       return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "no thanks" } });
     }
   }
+
+  if (current.retired) return rejectedOfferReply(current.declined ? "declined" : "unknown_id");
 
   const resolution = resolveOfferReply(offer, { tappedId: body }, {
     participant: participant.id, workspace: input.tenantId, goal: draft.id,
@@ -534,14 +570,15 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
   return rejectedOfferReply(resolution.reason);
 }
 
-export function rejectedOfferReply(reason: RejectionReason, subscriptionId?: string): HomesSupplyConversationResult {
+export function rejectedOfferReply(reason: RejectionReason | "declined", subscriptionId?: string): HomesSupplyConversationResult {
   return response("homes_search_offer_rejected",
     homesReply(`${rejectionNotice(reason)} Nothing was changed.`, [{ id: "resume", title: "Continue search" }]),
     0, subscriptionId);
 }
 
-function rejectionNotice(reason: RejectionReason): string {
+function rejectionNotice(reason: RejectionReason | "declined"): string {
   switch (reason) {
+    case "declined": return "You turned that down.";
     case "expired": return "That option has expired.";
     case "foreign_participant":
     case "foreign_workspace":

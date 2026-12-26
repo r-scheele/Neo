@@ -76,8 +76,11 @@ export async function processHomesConversation(
   if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };
   const body = input.event.body?.trim() ?? "";
+  // A publish review's own buttons belong to the listing even when a newer search draft is open.
+  if (features.supply && /^(?:cancel:)?confirm:homes:publish_listing:/.test(body)) return await processHomesSupplyConversation(db, input);
   if (features.supply && (body.startsWith("homes:listing-relationship:") || (!isHomesDemandIntent(body) && isRentalListingDescription(body)))) return await processHomesSupplyConversation(db, input);
-  if (features.matching) {
+  // Declining is honoured with matching off too: photo permissions use the same button.
+  if (features.matching || body.startsWith("homes:connection:not-now")) {
     const connection = await processHomesConnectionConversation(db, input);
     if (connection) return connection;
   }
