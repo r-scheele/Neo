@@ -106,7 +106,8 @@ export default function MyListings() {
         <View
           className={cn(
             "overflow-hidden border-x border-border bg-surface",
-            index === 0 && "mt-8 rounded-t-lg border-t",
+            // Rows overlap by a pixel, or Android leaves a gap in the side border where some rows meet.
+            index === 0 ? "mt-8 rounded-t-lg border-t" : "android:-mt-px",
             index === rows.length - 1 && "rounded-b-lg border-b",
           )}
         >
