@@ -828,7 +828,7 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
       } finally { rmSync(directory, { recursive: true, force: true }); }
     });
 
-    await t.test("a copy that cannot be made or read falls back to the original, and two first views store one copy", async () => {
+    await t.test("a copy that cannot be made or read falls back to the original, and two first views store one copy", async (part) => {
       const directory = mkdtempSync(join(tmpdir(), "neo-photo-faults-"));
       let tools: ReturnType<typeof watchMediaTools> | undefined;
       try {
@@ -841,20 +841,28 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
           assert.equal((await f.copies()).length, 0);
         };
         tools.set("fail"); await original();
-        tools.set("hang"); const started = Date.now(); await original(); assert.ok(Date.now() - started < 9_000, "a hanging conversion stops after 5 seconds");
-        tools.set("work"); await original({ ...f.mediaStorage, async put() { throw new Error("Storage is full"); } });
-        let removals = 0;
-        await original({ ...f.mediaStorage, async put() { throw new Error("Storage is full"); }, async remove() { removals += 1; await new Promise(() => undefined); } });
+        tools.set("hang"); const started = performance.now(); await original(); assert.ok(performance.now() - started < 9_000, "a hanging conversion stops after 5 seconds");
+        tools.set("work");
+        part.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+        const minutesLater = (minutes: number) => part.mock.timers.setTime(Date.now() + minutes * 60_000 + 1);
+        let removals = 0, tries = 0;
+        const full: UploadStorage = { ...f.mediaStorage, async put() { tries += 1; throw new Error("Storage is full"); }, async remove() { removals += 1; await new Promise(() => undefined); } };
+        await original(full); await original(full); assert.equal(tries, 1, "after storage trouble no copy is tried for a minute");
+        minutesLater(1); await original(full); assert.equal(tries, 2, "and then it is tried again");
         assert.equal(removals, 0, "a viewer never waits for files to be removed");
         const cleanUp = async () => await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0);
-        await cleanUp();
+        const registered = async () => Boolean(await db.queryOne("SELECT storage_key FROM homes_media_cleanup WHERE storage_key = $1", [f.copyKeys()[0]!]));
+        // The answer is lost, but the file is there.
+        minutesLater(1); await original({ ...f.mediaStorage, async put(key, input) { await f.mediaStorage.put(key, input); throw new Error("Connection lost"); } });
+        await cleanUp(); assert.equal(f.copyKeys().length, 1); assert.ok(await registered(), "a failed write may still land, so its file stays registered");
+        minutesLater(61); await cleanUp(); assert.deepEqual(f.copyKeys(), [], "and is removed within the hour");
         let land: () => Promise<void> = async () => undefined, end: () => void = () => undefined;
         await original({ ...f.mediaStorage, put: (key, input) => new Promise<void>((resolve) => { land = () => f.mediaStorage.put(key, input); end = resolve; }) });
         await cleanUp(); await land(); assert.equal(f.copyKeys().length, 1, "the write landed after a cleanup that came too early");
-        const waiting = await db.queryOne<{ created_at: string }>("SELECT created_at FROM homes_media_cleanup WHERE storage_key = $1", [f.copyKeys()[0]!]);
-        assert.ok(waiting && waiting.created_at > new Date(Date.now() + 30 * 60_000).toISOString(), "the file is still registered, also if this process stops now");
+        await cleanUp(); assert.ok(await registered(), "the file is still registered, also if this process stops now");
         end(); for (let round = 0; round < 50 && f.copyKeys().length; round += 1) { await new Promise((resolve) => setTimeout(resolve, 100)); await cleanUp(); }
         assert.deepEqual(f.copyKeys(), [], "and it is removed soon after the write ends");
+        minutesLater(1);
         await Promise.all([f.prepare("large.jpg"), f.prepare("large.jpg")]);
         const [copy, ...others] = await f.copies(); assert.ok(copy); assert.equal(others.length, 0);
         await cleanUp(); assert.deepEqual(f.copyKeys(), [copy.storage_key], "the losing copy is removed by the cleanup job");
