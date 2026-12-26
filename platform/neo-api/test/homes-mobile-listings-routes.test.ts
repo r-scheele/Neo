@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import type { UploadStorage } from "../src/shared/uploads";
+import { HOMES_MAX_PHOTO_BYTES, HOMES_MAX_VIDEO_BYTES } from "../src/homes/homes-listings";
 import {
   createHomesListingsRouteHandler,
   toListingsError,
@@ -129,6 +130,42 @@ test("MV-L8 the listing route creates a draft, reports missing fields and refuse
     );
     assert.equal(publishWithWrongToken.status, 409);
     assert.equal(publishWithWrongToken.body.error, "stale_review");
+  } finally {
+    await db.close();
+  }
+});
+
+test("the listing route takes a photo and a video up to the size limit and refuses broken base64", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const session = sessionFor("+2348000000074");
+    const created = await callRoute({ db, method: "POST", path: "/api/homes/listings/draft", body: {} }, { session });
+    let draft = created.body.draft as { id: string; version: number };
+    const upload = async (clientMediaId: string, contentType: string, dataBase64: string) => await callRoute({
+      db, method: "POST", path: `/api/homes/listings/draft/${draft.id}/media`,
+      body: { expectedVersion: draft.version, classification: contentType.startsWith("video/") ? "walkthrough" : "interior", clientMediaId, contentType, fileName: clientMediaId, dataBase64 },
+    }, { session });
+    const file = (head: Buffer, size: number) => Buffer.concat([head, Buffer.alloc(size - head.length, 7)]).toString("base64");
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom")]);
+
+    for (const [id, contentType, data] of [
+      ["largest-photo", "image/jpeg", file(jpeg, HOMES_MAX_PHOTO_BYTES)],
+      ["largest-video", "video/mp4", file(mp4, HOMES_MAX_VIDEO_BYTES)],
+    ] as const) {
+      const added = await upload(id, contentType, data);
+      assert.equal(added.status, 201, `${id}: ${JSON.stringify(added.body).slice(0, 200)}`);
+      draft = added.body.draft;
+    }
+
+    const small = file(jpeg, 68);
+    for (const broken of [small.slice(0, -1), `${small.slice(0, -4)}A-_A`, `${small.slice(0, -4)}A=AA`, `${small.slice(0, -4)}A===`, `${small.slice(0, 40)}\n${small.slice(41)}`]) {
+      const refused = await upload("broken", "image/jpeg", broken);
+      assert.deepEqual([refused.status, refused.body.error], [413, "upload_denied"]);
+    }
+    const tooLarge = await upload("too-large", "video/mp4", file(mp4, HOMES_MAX_VIDEO_BYTES + 3));
+    assert.deepEqual([tooLarge.status, tooLarge.body.error], [413, "upload_denied"]);
   } finally {
     await db.close();
   }

@@ -359,7 +359,9 @@ async function readMediaUpload(
   if (contentType === "application/json") {
     const body = await ctx.readJsonBody<Record<string, unknown>>();
     const base64 = requireText(body.dataBase64, "dataBase64");
-    if (base64.length > Math.ceil(HOMES_MOBILE_MAX_UPLOAD_BYTES / 3) * 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+    // Looks for a bad character: matching the whole text in groups overflows the stack above about 3.4 MB.
+    if (base64.length > Math.ceil(HOMES_MOBILE_MAX_UPLOAD_BYTES / 3) * 4 || base64.length % 4 !== 0
+      || /[^A-Za-z0-9+/]/.test(base64.replace(/={1,2}$/, ""))) {
       throw new HomesListingsError("upload_denied", "That file is too large or could not be read.", 413);
     }
     const data = Buffer.from(base64, "base64");
