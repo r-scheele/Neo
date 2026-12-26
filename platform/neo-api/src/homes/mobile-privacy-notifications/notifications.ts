@@ -85,6 +85,13 @@ export async function updateHomesNotificationPreference(
   });
 }
 
+export type HomesSearchAlertState = { notification_consent: boolean; status: string; expires_at: string | null };
+
+/** The canonical search consent a match alert needs. */
+export function homesSearchAlertsLive(search: HomesSearchAlertState | undefined, now: string): boolean {
+  return !!search && search.notification_consent && search.status === "active" && (!search.expires_at || search.expires_at > now);
+}
+
 /**
  * Adds one device notification to the outbox.
  *
@@ -114,15 +121,11 @@ export async function enqueueHomesDeviceNotification(
   if (!preferences.find((preference) => preference.kind === kind)?.enabled) return { id: null, created: false, suppressed: true };
   if (kind === "match_alert") {
     if (!input.searchId) return { id: null, created: false, suppressed: true };
-    const consented = await db.queryOne<{ notification_consent: boolean; status: string; expires_at: string | null }>(
+    const consented = await db.queryOne<HomesSearchAlertState>(
       "SELECT notification_consent, status, expires_at FROM homes_search_subscriptions WHERE id = $1 AND tenant_id = $2 AND participant_id = $3",
       [input.searchId, input.tenantId, input.participantId],
     );
-    const live = !!consented
-      && consented.notification_consent
-      && consented.status === "active"
-      && (!consented.expires_at || consented.expires_at > now);
-    if (!live) return { id: null, created: false, suppressed: true };
+    if (!homesSearchAlertsLive(consented, now)) return { id: null, created: false, suppressed: true };
   }
   const existing = await db.queryOne<{ id: string }>(
     "SELECT id FROM homes_mobile_notifications WHERE tenant_id = $1 AND idempotency_key = $2",

@@ -37,6 +37,7 @@ import {
 import { listHomesListingReports, listHomesReportReasons, submitHomesListingReport } from "../src/homes/mobile-privacy-notifications/reports";
 import { authorizeHomesNotificationTarget } from "../src/homes/mobile-privacy-notifications/targets";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
+import { syncHomesMobileNotifications } from "../src/homes/mobile-privacy-notifications/events";
 import type { HomesMobilePrivacyRouteContext, HomesMobilePrivacySession } from "../src/homes/mobile-privacy-notifications/types";
 
 import { withHomesCapabilityDispatchGate } from "../src/shared/platform/homes-capability-dispatch";
@@ -790,6 +791,75 @@ test("canonical match, interest and mutual-consent events populate only their pa
     assert.equal((await inbox(lister)).filter(n=>n.kind==="connection_update").length,1);
     assert.equal((await inbox(stranger)).length,0);
     assert.equal((await inbox(lister)).length,2);
+  } finally {await db.close();}
+});
+
+test("a notification backlog is saved in one write with the same rules, order and duplicate guard", async () => {
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const seeker=await seedParticipant(db,"+2348000000980"),lister=await seedParticipant(db,"+2348000000981");
+    const listing=await seedListing(db,lister,9,7);
+    const live=await seedSearch(db,seeker,"+2348000000980",true,"backlog-live"),withdrawn=await seedSearch(db,seeker,"+2348000000980",true,"backlog-withdrawn");
+    await setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:withdrawn.id,consent:false,sourceEventId:"backlog-withdraw",now:NOW});
+    const liveMatch=await seedMatch(db,listing,live,seeker,lister),withdrawnMatch=await seedMatch(db,listing,withdrawn,seeker,lister);
+    const addEvents=async(type:"declined"|"alert",matchId:string,count:number)=>{
+      const alertId=randomUUID();
+      if(type==="alert")await db.execute(`INSERT INTO homes_match_alerts (id,tenant_id,match_id,recipient_participant_id,route_id,conversation_identity,eligibility_digest,status,idempotency_key,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'homes-primary','backlog',$1,'delivered',$1,$5,$5)`,[alertId,TENANT,matchId,seeker,NOW]);
+      await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+        SELECT gen_random_uuid()::text,$1,$2,$3,'fixture',$4,gen_random_uuid()::text,'test','{}',$5 FROM generate_series(1,$6::int)`,
+        [TENANT,type==="alert"?"alert":"match",type==="alert"?alertId:matchId,type==="alert"?"match_alert_queued":"introduction_declined",NOW,count]);
+    };
+    let statements=0;
+    const counted:AppDatabase={dialect:db.dialect,query:(sql,params)=>{statements++;return db.query(sql,params);},queryOne:(sql,params)=>{statements++;return db.queryOne(sql,params);},
+      execute:(sql,params)=>{statements++;return db.execute(sql,params);},transaction:action=>{statements+=2;return db.transaction(()=>action(counted));},
+      withAdvisoryLock:db.withAdvisoryLock.bind(db),close:async()=>{}};
+    const sync=async(participantId=seeker,on=counted)=>{statements=0;return syncHomesMobileNotifications(on,{tenantId:TENANT,participantId,now:NOW});};
+    const saved=()=>db.query<{status:string;kind:string;title:string;count:number}>("SELECT kind,status,title,COUNT(*)::int AS count FROM homes_mobile_notifications WHERE participant_id=$1 GROUP BY 1,2,3 ORDER BY 1,2,3",[seeker]);
+
+    assert.equal(await sync(),0);
+    assert.equal(statements,1,"an open with nothing new stays one read");
+    await addEvents("alert",liveMatch.id,20);await addEvents("alert",withdrawnMatch.id,20);await addEvents("declined",liveMatch.id,20);
+    assert.equal(await sync(),40);
+    assert.ok(statements<=7,`60 events took ${statements} statements`);
+    assert.deepEqual(await saved(),[
+      {kind:"connection_update",status:"queued",title:"Introduction update",count:20},
+      {kind:"match_alert",status:"queued",title:"New apartment match",count:20},
+      {kind:"match_alert",status:"suppressed",title:"Notification paused",count:20},
+    ]);
+    const inbox=await listHomesDeviceNotifications(db,{tenantId:TENANT,participantId:seeker,limit:200});
+    assert.ok(inbox.every(item=>item.deepLink===`/homes/privacy-notifications/notification/${item.id}`));
+    const inEventOrder=await db.query<{id:string}>("SELECT id FROM homes_mobile_notifications WHERE participant_id=$1 AND status='queued' ORDER BY idempotency_key DESC",[seeker]);
+    assert.deepEqual(inbox.map(item=>item.id),inEventOrder.map(row=>row.id));
+
+    // Two opens at once: every event is saved and counted exactly once.
+    await addEvents("declined",liveMatch.id,150);
+    const both=await Promise.all([sync(seeker,db),sync(seeker,db)]);
+    assert.equal(both[0]!+both[1]!,150);
+    assert.equal((await saved())[0]!.count,170);
+    assert.equal(await sync(),0);
+
+    // Consent withdrawn while alerts are being saved waits for the save, then suppresses every one of them.
+    await addEvents("alert",liveMatch.id,20);
+    let withdraw!:()=>void;
+    const withdrawal=new Promise<void>(resolve=>{withdraw=resolve;}).then(()=>setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:live.id,consent:false,sourceEventId:"backlog-race",now:NOW}));
+    const racing:AppDatabase={...counted,transaction:action=>db.transaction(()=>action({...counted,query:async(sql,params)=>{
+      if(sql.includes("INSERT INTO homes_mobile_notifications")){withdraw();await Promise.race([withdrawal,new Promise(resolve=>setTimeout(resolve,300))]);}
+      return db.query(sql,params);
+    }}))};
+    assert.equal(await sync(seeker,racing),20);
+    await withdrawal;
+    assert.equal((await saved()).filter(row=>row.kind==="match_alert"&&row.status==="queued").length,0);
+
+    // An unusable event reports the same error and leaves the events before it saved.
+    const blank={id:" "};
+    await db.execute(`INSERT INTO homes_matches (id,tenant_id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,lister_participant_id,status,eligibility_digest,reason_json,annual_total_minor_units,created_at,updated_at)
+      SELECT $1,tenant_id,listing_id,listing_version+1,subscription_id,subscription_version,seeker_participant_id,lister_participant_id,status,eligibility_digest,reason_json,annual_total_minor_units,created_at,updated_at FROM homes_matches WHERE id=$2`,[blank.id,liveMatch.id]);
+    for(const [id,matchId] of [["00000000-first",liveMatch.id],["00000001-unusable",blank.id],["00000002-after",liveMatch.id]])
+      await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+        VALUES ($1,$2,'match',$3,'fixture','introduction_declined',$1,'test','{}',$4)`,[id,TENANT,matchId,NOW]);
+    await assert.rejects(()=>sync(),/Homes notification needs a target\./);
+    assert.deepEqual((await db.query<{idempotency_key:string}>("SELECT idempotency_key FROM homes_mobile_notifications WHERE participant_id=$1 AND idempotency_key LIKE 'canonical:0000000_-%'",[seeker])).map(row=>row.idempotency_key),[`canonical:00000000-first:${seeker}`]);
   } finally {await db.close();}
 });
 

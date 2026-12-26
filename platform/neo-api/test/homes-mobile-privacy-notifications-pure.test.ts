@@ -7,21 +7,16 @@ test("pure projection advances past a full page of suppressed canonical events",
   const recorded=new Map<string,string>();
   const candidates=Array.from({length:201},(_,i)=>({id:String(i).padStart(3,"0"),kind:i<200?"match_alert":"interest_request",target_type:"match",target_id:`match-${i}`,search_id:`search-${i}`}));
   const db={
-    async query(sql:string){
+    async query(sql:string,params:unknown[]=[]){
       if(sql.includes("candidates WHERE"))return candidates.filter(e=>!recorded.has(`canonical:${e.id}:participant`)).slice(0,200);
       if(sql.includes("pg_constraint"))return[{clause:"CHECK (kind = ANY (ARRAY['match_alert','interest_request','connection_update']))"}];
       if(sql.includes("notification_preferences"))return[{kind:"match_alert",enabled:false},{kind:"interest_request",enabled:true}];
+      if(sql.includes("INSERT INTO homes_mobile_notifications")){
+        const rows=(JSON.parse(params[0] as string) as Array<{idempotency_key:string;status:string}>).filter(row=>!recorded.has(row.idempotency_key));
+        for(const row of rows)recorded.set(row.idempotency_key,row.status);
+        return rows;
+      }
       throw new Error(`Unexpected query: ${sql}`);
-    },
-    async queryOne(sql:string,params:unknown[]){
-      assert.ok(sql.includes("idempotency_key"));
-      return recorded.has(params[1] as string)?{id:params[1]}:undefined;
-    },
-    async execute(sql:string,params:unknown[]){
-      assert.ok(sql.includes("INSERT INTO homes_mobile_notifications"));
-      const suppressed=sql.includes("'suppressed'");
-      recorded.set(params[suppressed?6:9] as string,suppressed?"suppressed":"queued");
-      return {changes:1};
     },
   } as unknown as AppDatabase;
   assert.equal(await syncHomesMobileNotifications(db,{tenantId:"tenant",participantId:"participant"}),0);
