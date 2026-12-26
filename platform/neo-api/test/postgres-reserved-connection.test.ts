@@ -104,3 +104,36 @@ test("work on the reserved connection always ends, and never leaves its transact
     });
   } finally { await db.close(); await observer.close(); }
 });
+
+test("closing during a save never reports a save that was undone", { timeout: 60_000 }, async () => {
+  const observer = openTestDatabase();
+  try {
+    await observer.execute("CREATE TABLE closing_save (id INTEGER, step INTEGER)");
+    const schema = (await observer.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+    for (const [id, order] of ["close first", "commit first", "close between two writes", "close while holding a lock"].entries()) {
+      const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => { started = resolve; });
+      let closing: Promise<void> | undefined;
+      const work = () => db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO closing_save VALUES ($1, 1)", [id]);
+        started();
+        if (order === "commit first") return;
+        const slow = tx.query("SELECT pg_sleep(0.05)");
+        closing = db.close();
+        await slow;
+        if (order === "close between two writes") await tx.execute("INSERT INTO closing_save VALUES ($1, 2)", [id]);
+      });
+      const save = (order === "close while holding a lock" ? db.withAdvisoryLock(`closing-${randomUUID()}`, work) : work()).then(() => true, () => false);
+      await running;
+      if (order === "commit first") closing = Promise.resolve().then(() => db.close());
+      const saved = await save;
+      await closing;
+      const rows = await observer.query("SELECT step FROM closing_save WHERE id = $1", [id]);
+      assert.equal(rows.length, saved ? 1 : 0, `${order}: reported ${saved ? "saved" : "failed"}`);
+      if (order !== "commit first") assert.equal(saved, false, order);
+    }
+  } finally {
+    await observer.close();
+  }
+});

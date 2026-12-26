@@ -123,17 +123,19 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
     try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); }
-    finally { locks.delete(lockId); if (lock.owned) lock.client.release(); }
+    finally { if (locks.delete(lockId) && lock.owned) lock.client.release(); }
     return {};
   }
   if (request.operation === "close") {
     const clients = new Set([...transactions.values(), ...locks.values()].map((entry) => entry.client));
-    for (const client of clients) {
-      try { await client.query("ROLLBACK"); await client.query("SELECT pg_advisory_unlock_all()"); }
-      finally { client.release(); }
-    }
+    // Forget the work before undoing it: a commit that arrives later must fail, not report a save that was rolled back.
+    for (const { timer } of transactions.values()) clearTimeout(timer);
     transactions.clear();
     locks.clear();
+    await Promise.all([...clients].map(async (client) => {
+      try { await client.query("ROLLBACK"); await client.query("SELECT pg_advisory_unlock_all()"); client.release(); }
+      catch { client.release(true); }
+    }));
     await Promise.all([pool?.end(), reservedPool?.end()]);
     pool = undefined;
     reservedPool = undefined;
