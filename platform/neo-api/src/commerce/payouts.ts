@@ -20,6 +20,7 @@ import {
   calculateCreatorCommission,
   ensurePaymentSettlement,
   recipientSettlementBalance,
+  chargebackLosses,
   recipientSettlementBeforePayouts,
   settlementRecoveryAllocatedForPayment,
 } from "../shared/finance/ledger";
@@ -94,7 +95,7 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
     const payment = await paymentForOrder(db, order.id);
 
     if (!payment) continue;
-    const payout = payment.status === "confirmed"
+    const payout = await chargebackLosses(db, payment)
       ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
       : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
     if (payout) items.push({ order, payment, payout });
@@ -166,7 +167,7 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
 
   if (!payment) return undefined;
   const link = await getAffiliateLink(db, order.attributionId);
-  if (payment.status !== "confirmed") {
+  if (!await chargebackLosses(db, payment)) {
     return await paidPayoutForOrder(db, "creator", link.creatorId, order.id, payment.id);
   }
   const campaign = await getAffiliateCampaign(db, link.campaignId);

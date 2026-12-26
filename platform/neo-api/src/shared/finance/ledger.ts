@@ -132,7 +132,7 @@ type EntryRow = {
   account_created_at: string;
 };
 
-type SettlementPayment = Pick<PaymentRecord, "id" | "amount" | "currency" | "confirmedAt" | "providerFee">;
+type SettlementPayment = Pick<PaymentRecord, "id" | "amount" | "currency" | "confirmedAt" | "providerFee"> & { status?: PaymentRecord["status"] };
 
 export async function postJournalTransaction(
   db: AppDatabase,
@@ -315,8 +315,7 @@ export async function ensurePaymentSettlement(
   if (input.releaseState !== "releasable") return { allocation: captured.allocation, creatorId: captured.creatorId, capture: captured.transaction };
 
   const releasedSettlement = await settlementForOrder(db, input.order, input.payment, "releasable");
-  const releaseEntries = payableReleaseEntries(input.order, captured.allocation, captured.creatorId);
-  const release = await postJournalTransaction(db, {
+  const posting = {
     transactionType: "payable_release",
     sourceType: "payment",
     sourceId: input.payment.id,
@@ -326,9 +325,54 @@ export async function ensurePaymentSettlement(
     currency: input.payment.currency,
     description: `Released completed-order payables for ${input.order.orderNumber}.`,
     occurredAt: input.order.updatedAt,
-    entries: releaseEntries,
-  });
+  };
+  const release = input.payment.status === "partially_refunded"
+    ? await releaseWhatIsLeft(db, input, captured, posting)
+    : await postJournalTransaction(db, { ...posting, entries: payableReleaseEntries(input.order, captured.allocation, captured.creatorId) });
   return { allocation: releasedSettlement.allocation, creatorId: captured.creatorId, capture: captured.transaction, release };
+}
+
+/** After a chargeback lost in part, only the money still held is released. A release from before the loss stays as it is. */
+async function releaseWhatIsLeft(
+  db: AppDatabase,
+  { order, payment }: { order: OrderRecord; payment: SettlementPayment },
+  { allocation, creatorId }: { allocation: SettlementAllocation; creatorId?: string },
+  posting: Omit<Parameters<typeof postJournalTransaction>[1], "entries">,
+): Promise<FinancialJournalTransaction> {
+  const posted = (session: AppDatabase) => journalTransactionByIdentity(session, posting.idempotencyKey, posting.sourceType, posting.sourceEventId, posting.transactionType);
+  return await posted(db) ?? await db.transaction(async (transaction) => {
+    // Another refund or chargeback waits for this lock, so it cannot take the same money meanwhile.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR SHARE", [payment.id]);
+    const held = async (recipientType: PayoutRecipientType, recipientId: string) =>
+      (await recipientSettlementBalance(transaction, { paymentId: payment.id, recipientType, recipientId, currency: payment.currency })).held;
+    const netOwners = { ...allocation.netOwners, merchant: await held("merchant", order.merchantId), creator: creatorId ? await held("creator", creatorId) : 0 };
+    // Read after the balances: if another view released the money in between, that release is the one to use.
+    return await posted(transaction) ?? await postJournalTransaction(transaction, { ...posting, entries: payableReleaseEntries(order, { ...allocation, netOwners }, creatorId) });
+  });
+}
+
+/**
+ * What lost chargebacks took from each owner of a payment that may still pay out, or nothing when it may not. A payment that
+ * partly went back pays out the rest only when lost chargebacks are the whole reason. A refund keeps all of it on hold, and so
+ * does an amount that Neo could not count or a balance below zero, because then it is not sure what is left.
+ */
+export async function chargebackLosses(db: AppDatabase, payment: Pick<PaymentRecord, "id" | "status">): Promise<SettlementAdjustmentOwners | undefined> {
+  const losses: SettlementAdjustmentOwners = { merchant: 0, creator: 0, courier: 0, neo: 0 };
+  if (payment.status === "confirmed") return losses;
+  if (payment.status !== "partially_refunded") return undefined;
+  const counted = await db.query<{ provider_status: string; owner_allocation_json: string }>(
+    "SELECT provider_status, owner_allocation_json FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('succeeded', 'lost')", [payment.id]);
+  if (!counted.length || counted.some((row) => row.provider_status !== "lost")) return undefined;
+  if (await db.queryOne(
+    `SELECT 1 AS unsure WHERE EXISTS (SELECT 1 FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND entity_type = 'payment' AND entity_id = $1 AND status = 'open')
+       OR EXISTS (SELECT 1 FROM financial_journal_entries e JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id JOIN financial_accounts a ON a.id = e.account_id
+         WHERE t.source_type = 'payment' AND t.source_id = $1 AND a.account_code IN ('merchant_payable_held', 'creator_payable_held')
+         GROUP BY a.id HAVING SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) < 0)`, [payment.id])) return undefined;
+  for (const row of counted) {
+    const owners = JSON.parse(row.owner_allocation_json) as SettlementAdjustmentOwners;
+    for (const owner of Object.keys(losses) as Array<keyof SettlementAdjustmentOwners>) losses[owner] += owners[owner];
+  }
+  return losses;
 }
 
 export async function recipientSettlementBalance(
@@ -371,7 +415,7 @@ export async function settlementRecoveryAllocatedForPayment(
   return row?.amount ?? 0;
 }
 
-/** What one payment owes its owner, ignoring what confirmed payouts already took out. */
+/** What one payment owes its owner, ignoring what confirmed payouts and lost chargebacks already took out. */
 export async function recipientSettlementBeforePayouts(
   db: AppDatabase,
   input: { paymentId: string; recipientType: PayoutRecipientType; recipientId: string; currency: Currency },
@@ -381,7 +425,7 @@ export async function recipientSettlementBeforePayouts(
      FROM financial_journal_entries e
      INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
      INNER JOIN financial_accounts a ON a.id = e.account_id
-     WHERE t.transaction_type <> 'payout_transfer' AND t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2
+     WHERE t.transaction_type <> 'payout_transfer' AND t.transaction_type <> 'payment_chargeback' AND t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2
        AND a.owner_type = $3 AND a.owner_id = $4 AND a.account_code IN ($5, $6)`,
     [input.paymentId, input.currency, input.recipientType, input.recipientId, `${input.recipientType}_payable_available`, `${input.recipientType}_payable_held`],
   );

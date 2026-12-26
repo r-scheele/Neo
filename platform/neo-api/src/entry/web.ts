@@ -3882,7 +3882,7 @@ export function renderOrderTrackingPage(page: OrderTrackingPage, error?: string,
         <section class="info-grid">
           <article>
             <h2>Payment</h2>
-            <p>${escapeHtml(paymentStatusCopy(page.payment))}</p>
+            <p>${escapeHtml(paymentStatusCopy(page))}</p>
           </article>
           <article>
             <h2>Delivery</h2>
@@ -6784,6 +6784,12 @@ function returnCaseReference(returnCase: Pick<ReturnCaseRecord, "id">): string {
   return `DP-${returnCase.id.replaceAll("-", "").slice(0, 8).toUpperCase()}`;
 }
 
+/** A partly refunded payment still pays for its order, unless the order is stopped. */
+function isOrderPaid(page: OrderTrackingPage): boolean {
+  return page.payment?.status === "confirmed"
+    || (page.payment?.status === "partially_refunded" && !["disputed", "refund_requested", "refunded", "cancelled"].includes(page.order.status));
+}
+
 function trackingLead(page: OrderTrackingPage): string {
   if (page.shipment?.status === "delivered") {
     return `Delivered from ${page.store.name}. If anything is wrong, message support while the return window is open.`;
@@ -6793,14 +6799,16 @@ function trackingLead(page: OrderTrackingPage): string {
     return `Your order from ${page.store.name} is with ${titleCase(page.shipment.provider)} delivery. We will update each step here.`;
   }
 
-  if (page.payment?.status === "confirmed") {
+  if (isOrderPaid(page)) {
     return `Payment is confirmed. ${page.store.name} is preparing dispatch.`;
   }
 
   return `We are waiting for payment confirmation before ${page.store.name} dispatches this order.`;
 }
 
-function paymentStatusCopy(payment: PaymentRecord | undefined): string {
+function paymentStatusCopy(page: OrderTrackingPage): string {
+  const payment = page.payment;
+
   if (!payment) {
     return "Payment has not started yet.";
   }
@@ -6811,6 +6819,10 @@ function paymentStatusCopy(payment: PaymentRecord | undefined): string {
 
   if (payment.status === "pending") {
     return "Waiting for transfer confirmation. Pay the exact amount and use the order reference.";
+  }
+
+  if (isOrderPaid(page)) {
+    return "Partly refunded. The rest of the payment is still on this order.";
   }
 
   return `${titleCase(payment.status)}. Message support if you already paid.`;
@@ -6842,7 +6854,7 @@ function paymentProofPanel(page: OrderTrackingPage, csrfToken?: string): string 
 
   const receipt = page.paymentReceipt;
 
-  if (payment.status === "confirmed") {
+  if (isOrderPaid(page)) {
     return `
       <section class="seller-panel">
         <div class="section-head">
@@ -6932,7 +6944,7 @@ function orderReviewPanel(page: OrderTrackingPage, csrfToken?: string): string {
 
 function deliveryStatusCopy(page: OrderTrackingPage): string {
   if (!page.shipment) {
-    return page.payment?.status === "confirmed" ? "Courier not assigned yet. The seller is preparing dispatch." : "Courier is assigned after payment confirmation.";
+    return isOrderPaid(page) ? "Courier not assigned yet. The seller is preparing dispatch." : "Courier is assigned after payment confirmation.";
   }
 
   return `${titleCase(page.shipment.status)}. Tracking ${page.shipment.trackingNumber}. Estimated ${page.shipment.promisedDeliveryWindow}.`;
@@ -6941,7 +6953,7 @@ function deliveryStatusCopy(page: OrderTrackingPage): string {
 function trackingTimeline(page: OrderTrackingPage): string {
   const items = [
     timelineItem("Order created", formatDateTime(page.order.createdAt), "done"),
-    timelineItem(paymentTimelineTitle(page.payment), paymentTimelineText(page.payment), page.payment?.status === "confirmed" ? "done" : "current"),
+    timelineItem(paymentTimelineTitle(page), paymentTimelineText(page), isOrderPaid(page) ? "done" : "current"),
   ];
 
   if (page.shipment) {
@@ -6958,24 +6970,26 @@ function trackingTimeline(page: OrderTrackingPage): string {
   return `<ol class="timeline">${items.join("")}</ol>`;
 }
 
-function paymentTimelineTitle(payment: PaymentRecord | undefined): string {
-  if (payment?.status === "confirmed") {
+function paymentTimelineTitle(page: OrderTrackingPage): string {
+  if (isOrderPaid(page)) {
     return "Payment confirmed";
   }
 
-  if (payment) {
+  if (page.payment) {
     return "Payment pending";
   }
 
   return "Payment not started";
 }
 
-function paymentTimelineText(payment: PaymentRecord | undefined): string {
+function paymentTimelineText(page: OrderTrackingPage): string {
+  const payment = page.payment;
+
   if (!payment) {
     return "No payment record yet.";
   }
 
-  if (payment.status === "confirmed") {
+  if (isOrderPaid(page)) {
     return payment.confirmedAt ? formatDateTime(payment.confirmedAt) : "Confirmed by Neo.";
   }
 
