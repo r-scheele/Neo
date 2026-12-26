@@ -9,12 +9,12 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 | Brand | Product boundary | Canonical web address | WhatsApp identity | Availability |
 | --- | --- | --- | --- | --- |
 | Neo | Parent, shared legal, documentation, and navigation | `https://withneo.app` | None | Public information only |
-| Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Open conversation testing when explicitly enabled; provider effects remain gated |
-| Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Open testing on the dedicated Homes route; not a certified public launch |
+| Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo` | Open conversation testing when explicitly enabled; provider effects remain gated |
+| Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo` | Open testing on the dedicated Homes route; not a certified public launch |
 
 ## Approved provider assets
 
-Use the canonical parent Neo artwork exactly as provided for Meta profiles, provider audits, and other channel-specific identity boundaries. Do not redraw or recolour it. Product identity stays explicit in the approved display name, product copy, route, and accent colour.
+Use the canonical parent Neo artwork exactly as provided for Meta profiles, provider audits, and other channel-specific identity boundaries. Do not redraw or recolour it. Product identity stays explicit in product copy, route, and accent colour.
 
 | Identity | Horizontal logo | Mark / square use |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ Use the canonical parent Neo artwork exactly as provided for Meta profiles, prov
 
 `src/brand.ts` is the executable source of truth for names, routes, provider asset URLs, theme colours, and expected WhatsApp display names. Provider-route health and the Meta audit consume that map instead of maintaining separate labels.
 
-All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent product name (`Neo Commerce` or `Neo Homes`), product accent colour, route, and WhatsApp display name distinguish the product; the logo artwork does not change. Legacy Commerce and Homes image files remain served only so older cached clients do not break, and are not selected by the executable brand map.
+All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent product name (`Neo Commerce` or `Neo Homes`), product accent colour, and route distinguish the product; the logo artwork does not change, and the WhatsApp display name is `Neo` for both; `Neo Test` on the staging number. Legacy Commerce and Homes image files remain served only so older cached clients do not break, and are not selected by the executable brand map.
 
 ## Web design language
 
@@ -54,11 +54,11 @@ The parent and Homes landing pages expose a direct `Test Neo Homes` WhatsApp act
 
 ## WhatsApp and Meta boundary
 
-The code can state that a Commerce route expects `Neo Commerce` and a Homes route expects `Neo Homes`. It cannot approve a Meta name or prove that a profile renders on a real device. The separately approved, exact-route image command below can submit a profile-picture update, but its read-back is not device-rendering proof.
+The code can state which display name a route expects: `Neo` on every route; `Neo Test` on the staging number. It cannot approve a Meta name or prove that a profile renders on a real device. The separately approved, exact-route image command below can submit a profile-picture update, but its read-back is not device-rendering proof.
 
 The sender routes are exact and non-interchangeable: Commerce uses `+2347041074812`; Homes uses `+2349165853918`. The closed-beta tester `+2349074721412` is a recipient/allowlist identity only. A WhatsApp client may show a locally saved contact name above Meta's business identity; server-side profile settings cannot rename that personal address-book entry.
 
-The two conversations have one self-reference: **Neo**. A person sees `Neo Commerce` or `Neo Homes` where the product/display identity is relevant, while the assistant says “I’m Neo” or “Neo can help.” This keeps one conversational identity without merging the two routes, credentials, data, availability, or Meta display names.
+The two conversations have one self-reference: **Neo**. A person sees `Neo` as the WhatsApp name (`Neo Test` on staging), and the assistant says “I’m Neo” or “Neo can help.” This keeps one conversational identity without merging the two routes, credentials, data, or availability.
 
 Run this protected, read-only audit before a Meta profile change or identity-affecting release:
 

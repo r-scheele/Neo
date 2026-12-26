@@ -1,7 +1,7 @@
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../../whatsapp/neo-registration/src/registration";
 import { createHash } from "node:crypto";
 
-import { neoBrandForDomain, type NeoBrandId } from "./brand";
+import { expectedWhatsAppDisplayName, neoBrandForDomain, type NeoBrandId } from "./brand";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { ProviderCertificationTarget } from "./provider-certification";
 import {
@@ -146,13 +146,14 @@ export function whatsappNumberRouteHealth(
   return [...directory.values()].map((route) => {
     const certification = certificationByRouteId.get(route.routeId);
     const brand = neoBrandForDomain(route.domain);
+    const displayName = expectedWhatsAppDisplayName(route.domain, route.environment);
     return {
       routeId: route.routeId,
       tenantId: route.tenantId,
       domain: route.domain,
       brandId: brand.id,
       brandName: brand.name,
-      ...(brand.whatsappDisplayName ? { expectedWhatsAppDisplayName: brand.whatsappDisplayName } : {}),
+      ...(displayName ? { expectedWhatsAppDisplayName: displayName } : {}),
       environment: route.environment,
       enabled: route.enabled,
       providerBound: providersByRouteId.has(route.routeId),
@@ -227,13 +228,14 @@ export function whatsappNumberRouteReleaseTarget(
     || !/^https:\/\//.test(deployment.callbackUrl)) {
     throw new Error("WhatsApp route qualification requires an immutable release, image digest, and HTTPS callback URL.");
   }
+  const displayName = expectedWhatsAppDisplayName(route.domain, route.environment);
   return {
     schemaVersion: "neo-whatsapp-number-release-target-v1",
     routeId: route.routeId,
     tenantId: route.tenantId,
     domain: route.domain,
     brandId: neoBrandForDomain(route.domain).id,
-    ...(neoBrandForDomain(route.domain).whatsappDisplayName ? { expectedWhatsAppDisplayName: neoBrandForDomain(route.domain).whatsappDisplayName } : {}),
+    ...(displayName ? { expectedWhatsAppDisplayName: displayName } : {}),
     environment: route.environment,
     provider: route.provider,
     accountIdSha256: sha256(route.accountId),
