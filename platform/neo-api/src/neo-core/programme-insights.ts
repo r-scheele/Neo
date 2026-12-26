@@ -7,7 +7,7 @@ import { createNeoJsonPlannerTransportFromEnv, OpenAiJsonPlannerError } from "..
 import { loadNeoApplicationDefinitionVersion } from "./application-lifecycle";
 import { parseNeoModelBudget, runNeoModelBudget } from "./model-budget";
 import { NeoTenantIsolationError } from "./tenant-isolation";
-import { PROGRAMME_OPEN_PAYMENT_CASES_SQL, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
+import { programmeOpenReceiptSql, PROGRAMME_PAYABLE_STATES, PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL } from "./programme-payment-balances";
 import { programmeCheckoutNeedsReviewSql, programmePaymentSlots } from "./programme-payment-intents";
 import {
   aggregateNeoProgrammeReport, authorizeNeoReport, neoProgrammeReportMonths, parseNeoReportSelection,
@@ -247,57 +247,46 @@ async function balanceFacts(db: AppDatabase, scope: string[], asOf: string, add:
     ({ rule_key: ruleKey, instalment_key: instalmentKey, amount: amountMinorUnits }));
   if (!slots.length) return;
 
+  // Each ledger is read once and grouped, not joined to the others: PostgreSQL expects a few rows per programme, and
+  // joins planned for a few rows compare every payment with every other. Foreign keys keep ledger rows in their
+  // intent's scope. The due amount is the full price less what each slot received, up to that slot's price.
   const balance = await db.queryOne<{ eligible: number; excluded: number; outstanding: number; amount: string }>(
-    `WITH eligible AS (
-       SELECT id FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2 AND kind = 'application'
-         AND status = ANY($6::text[])
-     ), scoped_intents AS (
-       SELECT i.id, i.submission_id, i.rule_key, i.instalment_key, i.currency,
-         i.status, i.expires_at, i.checkout_issued_at, i.provider_state
-       FROM neo_programme_payment_intents i
-       JOIN eligible a ON a.id = i.submission_id WHERE i.workspace_id = $1 AND i.instance_id = $2
-     ), receipts AS (
-       SELECT r.intent_id, r.submission_id, r.disposition, r.amount_minor_units, r.currency
-       FROM neo_programme_payment_receipts r JOIN scoped_intents i ON i.id = r.intent_id
-       WHERE r.workspace_id = $1 AND r.instance_id = $2
-     ), refunds AS (
-       SELECT r.intent_id, r.submission_id, r.amount_minor_units, r.currency, r.allocation_event_id
-       FROM neo_programme_payment_refund_evidence r JOIN scoped_intents i ON i.id = r.intent_id
-       WHERE r.workspace_id = $1 AND r.instance_id = $2
-     ), open_cases AS (
-       ${PROGRAMME_OPEN_PAYMENT_CASES_SQL}
-     ), uncertain AS (
-       SELECT submission_id FROM open_cases
-       UNION
-       SELECT event.submission_id FROM neo_programme_payment_events event JOIN eligible a ON a.id = event.submission_id
-       WHERE event.workspace_id = $1 AND event.instance_id = $2 AND ${PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL}
-       UNION
-       SELECT i.submission_id FROM scoped_intents i WHERE ${programmeCheckoutNeedsReviewSql("$5")}
-       UNION
-       SELECT submission_id FROM scoped_intents WHERE currency <> $4
-       UNION
-       SELECT submission_id FROM receipts WHERE currency <> $4
-       UNION
-       SELECT submission_id FROM refunds WHERE currency <> $4
-     ), movements AS (
-       SELECT i.submission_id, i.rule_key, i.instalment_key, r.amount_minor_units AS amount
-       FROM receipts r JOIN scoped_intents i ON i.id = r.intent_id WHERE r.disposition = 'allocated' AND r.currency = $4
+    `WITH slots AS (
+       SELECT * FROM jsonb_to_recordset($3::jsonb) AS slot(rule_key text, instalment_key text, amount bigint)
+     ), ledger AS (
+       SELECT i.submission_id, i.id AS intent_id, i.rule_key, i.instalment_key, 0 AS amount,
+         i.currency <> $4 OR ${programmeCheckoutNeedsReviewSql("$5")} AS uncertain
+       FROM neo_programme_payment_intents i WHERE i.workspace_id = $1 AND i.instance_id = $2
        UNION ALL
-       SELECT i.submission_id, i.rule_key, i.instalment_key, -r.amount_minor_units
-       FROM refunds r JOIN scoped_intents i ON i.id = r.intent_id WHERE r.allocation_event_id IS NOT NULL AND r.currency = $4
+       SELECT r.submission_id, r.intent_id, NULL, NULL, CASE WHEN r.disposition = 'allocated' THEN r.amount_minor_units ELSE 0 END,
+         r.currency <> $4 OR (${programmeOpenReceiptSql("r.intent_id")})
+       FROM neo_programme_payment_receipts r WHERE r.workspace_id = $1 AND r.instance_id = $2
+       UNION ALL
+       SELECT r.submission_id, r.intent_id, NULL, NULL, CASE WHEN r.allocation_event_id IS NOT NULL THEN -r.amount_minor_units ELSE 0 END,
+         r.currency <> $4 OR NOT r.resolved
+       FROM neo_programme_payment_refund_evidence r WHERE r.workspace_id = $1 AND r.instance_id = $2
+     ), intents AS (
+       SELECT submission_id, MAX(rule_key) AS rule_key, MAX(instalment_key) AS instalment_key, SUM(amount) AS net, BOOL_OR(uncertain) AS uncertain
+       FROM ledger GROUP BY submission_id, intent_id
      ), nets AS (
-       SELECT submission_id, rule_key, instalment_key, SUM(amount) AS net
-       FROM movements GROUP BY submission_id, rule_key, instalment_key
+       SELECT submission_id, rule_key, instalment_key, SUM(net) AS net, BOOL_OR(uncertain) AS uncertain
+       FROM intents GROUP BY submission_id, rule_key, instalment_key
+     ), evidence AS (
+       SELECT id AS submission_id, TRUE AS payable, FALSE AS uncertain, 0 AS received FROM neo_programme_submissions
+       WHERE workspace_id = $1 AND instance_id = $2 AND kind = 'application' AND status = ANY($6::text[])
+       UNION ALL
+       SELECT n.submission_id, FALSE, n.uncertain, CASE WHEN slot.rule_key IS NULL THEN 0 ELSE LEAST(slot.amount, n.net) END
+       FROM nets n LEFT JOIN slots slot ON slot.rule_key = n.rule_key AND slot.instalment_key IS NOT DISTINCT FROM n.instalment_key
+       UNION ALL
+       SELECT event.submission_id, FALSE, TRUE, 0 FROM neo_programme_payment_events event
+       WHERE event.workspace_id = $1 AND event.instance_id = $2 AND ${PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL}
      ), balances AS (
-       SELECT a.id, SUM(GREATEST(0, slot.amount - COALESCE(n.net, 0))) AS due
-       FROM eligible a CROSS JOIN jsonb_to_recordset($3::jsonb) AS slot(rule_key text, instalment_key text, amount bigint)
-       LEFT JOIN nets n ON n.submission_id = a.id AND n.rule_key = slot.rule_key
-         AND n.instalment_key IS NOT DISTINCT FROM slot.instalment_key
-       WHERE NOT EXISTS (SELECT 1 FROM uncertain u WHERE u.submission_id = a.id)
-       GROUP BY a.id
+       SELECT BOOL_OR(uncertain) AS uncertain, (SELECT SUM(amount) FROM slots) - SUM(received) AS due
+       FROM evidence GROUP BY submission_id HAVING BOOL_OR(payable)
      )
-     SELECT (SELECT COUNT(*)::int FROM eligible) AS eligible, (SELECT COUNT(*)::int FROM uncertain) AS excluded,
-       COUNT(*) FILTER (WHERE due > 0)::int AS outstanding, COALESCE(SUM(due), 0)::text AS amount FROM balances`,
+     SELECT COUNT(*)::int AS eligible, COUNT(*) FILTER (WHERE uncertain)::int AS excluded,
+       COUNT(*) FILTER (WHERE NOT uncertain AND due > 0)::int AS outstanding,
+       COALESCE(SUM(due) FILTER (WHERE NOT uncertain), 0)::text AS amount FROM balances`,
     [...scope, JSON.stringify(slots), definition.payments.currency, asOf, PROGRAMME_PAYABLE_STATES],
   );
   if (!balance) return;

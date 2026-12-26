@@ -33,14 +33,18 @@ export const PROGRAMME_UNLINKED_PAYMENT_EVENT_SQL = `event.status IN ('verified'
   AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_receipts receipt WHERE receipt.allocated_event_id = event.id)
   AND NOT EXISTS (SELECT 1 FROM neo_programme_payment_refund_allocations refund WHERE refund.allocation_event_id = event.id)`;
 
-// Both reporting queries supply scoped_intents. Keep every case for the export count.
+export function programmeOpenReceiptSql(intentId: "i.id" | "r.intent_id") {
+  return `r.disposition <> 'allocated' AND r.amount_minor_units > (
+    SELECT COALESCE(SUM(refund.amount_minor_units), 0) FROM neo_programme_payment_refund_evidence refund
+    WHERE refund.intent_id = ${intentId} AND refund.provider_transaction_id = r.provider_transaction_id AND refund.resolved
+  )`;
+}
+
+// The export supplies scoped_intents. Keep every case for its count.
 export const PROGRAMME_OPEN_PAYMENT_CASES_SQL = `
   SELECT i.submission_id FROM scoped_intents i
   JOIN neo_programme_payment_receipts r ON r.intent_id = i.id
-  WHERE r.disposition <> 'allocated' AND r.amount_minor_units > (
-    SELECT COALESCE(SUM(refund.amount_minor_units), 0) FROM neo_programme_payment_refund_evidence refund
-    WHERE refund.intent_id = i.id AND refund.provider_transaction_id = r.provider_transaction_id AND refund.resolved
-  )
+  WHERE ${programmeOpenReceiptSql("i.id")}
   UNION ALL
   SELECT i.submission_id FROM scoped_intents i
   JOIN neo_programme_payment_refund_evidence r ON r.intent_id = i.id
