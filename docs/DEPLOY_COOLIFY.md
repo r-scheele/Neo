@@ -239,3 +239,16 @@ When the existing Meta account is shared, `STAGING_ACKNOWLEDGED_SHARED_WABA_ID` 
 Use test Paystack or Flutterwave credentials. Sendbox uses its [documented staging origin](https://docs.sendbox.co/api/basics), and Dojah uses its [sandbox origin](https://dojah.io/blog/testing-kyc-integration-fintech). Kwik stays on mock or manual delivery until its sandbox can be verified. Verify scoped provider credentials and callback URLs in #91 before opening ingress.
 
 To roll back, pause staging ingress and workers, reconcile any accepted provider work, then restore the previous isolated image and its matching environment configuration as a pair. Verify the release, staging destinations and queue state before resuming.
+
+## Self-hosted web search (SearXNG)
+
+Staging can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.
+
+1. Add a Coolify service from the `searxng/searxng` image, pinned to a digest, with no public domain.
+2. Give it `/etc/searxng/settings.yml` with `use_default_settings: true`, a random `server.secret_key`,
+   `server.limiter: false` and `search.formats: [html, json]`. The limiter can stay off only while the service is private.
+3. Set `SEARXNG_URL` on the application to the service's internal address, and `WEB_LOOKUP_ENABLED=true`.
+4. `WEB_SEARCH_DAILY_LIMIT_PER_PERSON` caps each person's searches in 24 hours (default 20).
+
+Search engines often block server addresses. SearXNG then answers with no results and lists the engines under
+`unresponsive_engines`, and Neo logs them. Check real queries from the server before relying on it.

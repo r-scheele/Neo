@@ -4,6 +4,7 @@ import { after, before, beforeEach, test } from "node:test";
 import {
   composeWebLookupReply,
   createFirecrawlSearchProvider,
+  createSearxngSearchProvider,
   detectWebLookupRequest,
   formatWebLookupUnavailableReply,
 } from "../src/shared/conversation-web-lookup";
@@ -111,4 +112,30 @@ test("unconfigured chats, links and unknown senders never call the search servic
   const link = await composeWebLookupReply({ provider, webLookupEnabled: true, request: { ...request("read this"), url: "https://public.example/a" } });
   assert.equal(link.body, formatWebLookupUnavailableReply("link"));
   assert.deepEqual(await provider.lookup({ ...request("fares"), participantUserId: undefined }), { status: "unavailable", reason: "denied" });
+});
+
+test("each person has their own daily search limit, whichever service is used", async () => {
+  let calls = 0;
+  const answer = (async () => { calls += 1; return new Response(JSON.stringify({ results: [{ url: "https://public.example/a" }] }), { status: 200 }); }) as unknown as typeof fetch;
+  const provider = createSearxngSearchProvider(db, { baseUrl: "http://searxng:8080", dailySearchesPerPerson: 2, fetch: answer });
+  const results = await Promise.all(["a", "b", "c"].map((id) => provider.lookup(request("fares", id))));
+  assert.equal(calls, 2);
+  assert.equal(results.filter((result) => result.status === "unavailable" && result.reason === "limit").length, 1);
+  assert.equal((await provider.lookup({ ...request("fares", "d"), participantUserId: "someone-else" })).status, "ok");
+  // A search older than a day no longer counts.
+  await db.execute("UPDATE audit_logs SET created_at = $1 WHERE action = 'web_lookup.search'", [new Date(Date.now() - 25 * 60 * 60 * 1_000).toISOString()]);
+  assert.equal((await provider.lookup(request("fares", "e"))).status, "ok");
+});
+
+test("SearXNG results become https links, and blocked engines are a failure rather than no results", async () => {
+  const sent: string[] = [];
+  const reply = (payload: unknown) => createSearxngSearchProvider(db, { baseUrl: "http://searxng:8080/", fetch: (async (url: URL) => {
+    sent.push(String(url));
+    return new Response(JSON.stringify(payload), { status: 200 });
+  }) as unknown as typeof fetch }).lookup(request("train fare call 0803 123 4567"));
+  assert.deepEqual(await reply({ results: [{ url: "http://plain.example/a" }, { url: "https://public.example/a", title: "Fares", content: "N3,600" }] }),
+    { status: "ok", query: "train fare call", sources: [{ sourceUrl: "https://public.example/a", title: "Fares", snippet: "N3,600" }] });
+  assert.equal(sent[0], "http://searxng:8080/search?q=train+fare+call&format=json");
+  assert.deepEqual(await reply({ results: [], unresponsive_engines: [["duckduckgo", "CAPTCHA"]] }), { status: "unavailable", reason: "provider_error" });
+  assert.deepEqual(await reply({ results: [] }), { status: "unavailable", reason: "empty" });
 });
