@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { type AuditActor, insertAuditLogAsync } from "../shared/audit";
-import { getProductVariant, releaseReservedInventory, reserveInventory } from "./catalog";
+import { getProductVariant, lockVariantStock, releaseReservedInventory, reserveInventory } from "./catalog";
 import type { AppDatabase } from "../shared/db";
 import {
   type CartStatus,
@@ -256,8 +256,7 @@ export async function replaceActiveBuyerCart(
   }
   if (new Set(sales.map((sale) => sale.currency)).size !== 1) throw new Error("Every cart item must use the same currency.");
 
-  const lockKey = `cart:${input.buyerId}:${input.merchantId}:${sourceChannel}`;
-  return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
+  return await db.withAdvisoryLock(cartLockKey({ buyerId: input.buyerId, merchantId: input.merchantId, sourceChannel }), async () => await db.transaction(async (transaction) => {
     const existingRow = await transaction.queryOne<CartRow>(
       "SELECT * FROM carts WHERE buyer_id = $1 AND merchant_id = $2 AND source_channel = $3 AND status = 'active' ORDER BY created_at DESC, id DESC LIMIT 1",
       [input.buyerId, input.merchantId, sourceChannel],
@@ -399,6 +398,11 @@ export async function createOrderFromVariant(
   });
 }
 
+/** Taken before the stock rows wherever both are locked. */
+export function cartLockKey(cart: Pick<CartRecord, "buyerId" | "merchantId" | "sourceChannel">): string {
+  return `cart:${cart.buyerId}:${cart.merchantId}:${cart.sourceChannel}`;
+}
+
 export async function createOrderFromCart(
   db: AppDatabase,
   input: {
@@ -414,9 +418,8 @@ export async function createOrderFromCart(
 ): Promise<OrderRecord> {
   const initial = await getBuyerCart(db, input.cartId, input.buyerId);
   if (!initial || initial.status !== "active") throw new Error("The buyer-owned cart is no longer active.");
-  const lockKey = `cart:${initial.buyerId}:${initial.merchantId}:${initial.sourceChannel}`;
 
-  return await db.withAdvisoryLock(lockKey, async () => await db.transaction(async (transaction) => {
+  return await db.withAdvisoryLock(cartLockKey(initial), async () => await db.transaction(async (transaction) => {
     const cart = await getBuyerCart(transaction, input.cartId, input.buyerId);
     if (!cart || cart.status !== "active" || cart.version !== input.expectedCartVersion) {
       throw new Error("The buyer-owned cart changed before order creation.");
@@ -457,6 +460,7 @@ export async function createOrderFromCart(
         totals.serviceFee, totals.discount, totals.total, currency, input.deliveryAddressId ?? null, now, now],
     );
 
+    await lockVariantStock(transaction, sales.map((sale) => sale.variant_id), false);
     for (const sale of sales) {
       await transaction.execute(
         `INSERT INTO order_items (
@@ -506,6 +510,16 @@ export async function getOrder(db: AppDatabase, id: string): Promise<OrderRecord
     throw new Error(`Order not found: ${id}`);
   }
 
+  return mapOrder(row, await orderItems(db, id));
+}
+
+/**
+ * Reads an order and locks it until the transaction ends, so the status that was checked is the status that changes.
+ * Lock order everywhere: payment, order, products and variants.
+ */
+export async function lockOrder(db: AppDatabase, id: string): Promise<OrderRecord> {
+  const row = await db.queryOne<OrderRow>("SELECT * FROM orders WHERE id = $1 FOR NO KEY UPDATE", [id]);
+  if (!row) throw new Error(`Order not found: ${id}`);
   return mapOrder(row, await orderItems(db, id));
 }
 
@@ -599,7 +613,7 @@ export async function cancelUnpaidOrderByBuyer(
 ): Promise<{ order: OrderRecord; payment?: OrderPaymentSnapshot; alreadyApplied: boolean; inventoryCompensated: boolean }> {
   const reason = requiredReason(input.reason);
   return await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
-    const before = await getOrder(transaction, input.orderId);
+    const before = await lockOrder(transaction, input.orderId);
     assertBuyerOwnsOrder(before, input.buyerId);
     const payment = await latestOrderPaymentSnapshot(transaction, before.id);
     if (before.status === "cancelled") {
@@ -647,7 +661,7 @@ export async function requestOrderRefundByBuyer(
   return await db.withAdvisoryLock(`payment-adjustment:${input.expectedPaymentId}`, async () => {
     const payoutIds = (await db.query<{ id: string }>("SELECT id FROM payouts WHERE order_id = $1 ORDER BY id", [input.orderId])).map((row) => row.id);
     return await withAdvisoryLocks(db, payoutIds.map((id) => `payout-transfer:${id}`), async () => await db.withAdvisoryLock(`buyer-order-remedy:${input.orderId}`, async () => await db.transaction(async (transaction) => {
-    const before = await getOrder(transaction, input.orderId);
+    const before = await lockOrder(transaction, input.orderId);
     assertBuyerOwnsOrder(before, input.buyerId);
     const payment = await latestOrderPaymentSnapshot(transaction, before.id);
     if (!payment) throw new BuyerOrderRemedyError("not_eligible", "A captured payment is required before a refund can be requested.");
@@ -786,14 +800,14 @@ export async function withAdvisoryLocks<T>(db: AppDatabase, keys: string[], acti
 export async function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {
   assertOrderStatus(nextStatus);
 
-  const before = await getOrder(db, orderId);
-  const allowed = ORDER_STATUS_TRANSITIONS[before.status] ?? [];
-
-  if (!allowed.includes(nextStatus)) {
-    throw new Error(`Cannot move order from ${before.status} to ${nextStatus}.`);
-  }
-
   return await db.transaction(async (transaction) => {
+    const before = await lockOrder(transaction, orderId);
+    const allowed = ORDER_STATUS_TRANSITIONS[before.status] ?? [];
+
+    if (!allowed.includes(nextStatus)) {
+      throw new Error(`Cannot move order from ${before.status} to ${nextStatus}.`);
+    }
+
     if (nextStatus === "cancelled") {
       await releaseOrderReservations(transaction, before);
     }
@@ -870,6 +884,7 @@ const ORDER_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 };
 
 async function releaseOrderReservations(db: AppDatabase, order: OrderRecord): Promise<void> {
+  await lockVariantStock(db, order.items.map((item) => item.productVariantId));
   for (const item of order.items) {
     const variant = await getProductVariant(db, item.productVariantId);
     const quantityToRelease = Math.min(item.quantity, variant.reservedQuantity);

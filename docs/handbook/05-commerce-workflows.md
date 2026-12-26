@@ -22,6 +22,10 @@ Inventory uses an append-only ledger. Reservations, releases, dispatches, return
 
 If a quantity is simply overwritten, Neo cannot explain why stock changed or compensate safely after cancellation. A ledger preserves cause and actor.
 
+### Changes that arrive together
+
+A seller edit, a checkout, a cancellation and a payment can reach the same stock or order at the same moment. Each one locks the row before it reads the value it will change, and always in this order: payment, order, product, then its variants. Orders with several items lock their stock in one fixed order. A writer that skips the lock can undo another writer's change; one that locks in another order makes deadlocks likely. The fixed order makes them rare, not impossible: Postgres then rolls one writer back completely and nothing is half saved.
+
 ### Publication boundary
 
 A seller draft is private work. Publication is a separate action.

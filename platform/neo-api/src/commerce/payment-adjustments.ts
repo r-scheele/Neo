@@ -20,6 +20,7 @@ import { executeOperationalEffect } from "../shared/operations/convergence-scann
 import { cancelQueuedPayoutTransfers, withOrderPayoutLocks } from "../shared/payout-execution";
 import {
   getPayment,
+  lockPaymentWithOrder,
   type PaymentAdjustmentWebhookEvent,
   type PaymentProvider,
   type PaymentRecord,
@@ -268,7 +269,7 @@ export async function processPaymentAdjustmentEvent(
       const duplicatePayment = await getPayment(transaction, lockedDuplicate.payment_id);
       return { outcome: "duplicate" as const, payment: duplicatePayment, order: await getOrder(transaction, duplicatePayment.orderId) };
     }
-    const payment = await getPayment(transaction, paymentRow.id);
+    const payment = await lockPaymentWithOrder(transaction, { id: paymentRow.id }) ?? await getPayment(transaction, paymentRow.id);
     const order = await getOrder(transaction, payment.orderId);
     if (payment.currency !== input.event.currency) return await recordConflict(transaction, input, payment, order, "Adjustment currency does not match the payment.");
     const allocation = await adjustmentAllocation(transaction, order, payment);
