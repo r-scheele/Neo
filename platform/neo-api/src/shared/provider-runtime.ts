@@ -1,10 +1,11 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
+import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
-import { NEO_REGISTRATION_DOMAIN, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
 
 import type { AuditActor } from "./audit";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
@@ -95,6 +96,7 @@ export type RuntimeWorkerDependencies = {
   automatedCommerceWritesEnabled: boolean;
   commerceEnabled?: boolean;
   webLookupEnabled?: boolean;
+  assistantToolsEnabled?: boolean;
   webLookupProvider?: WebLookupProvider;
   stagingCommerceEnv?: RuntimeEnv;
   assistantDialoguePolicyEnabled?: boolean;
@@ -459,6 +461,7 @@ type WhatsAppCallbackInput = {
   prepareSensitiveEvent?: (event: WhatsAppInboundWebhookEvent) => Promise<WhatsAppInboundWebhookEvent>;
   channelRoutes?: ChannelRouteDirectory;
   environment?: AppEnv;
+  whatsappAccountTimeZone?: string;
 };
 type WhatsAppStatusReceiver = (verifiedReceipts: readonly MetaWhatsAppStatusReceipt[]) => Promise<boolean>;
 type WhatsAppInboxReceipt = Awaited<ReturnType<typeof receiveInboxEvent>>;
@@ -489,6 +492,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     });
     const notificationStatus = await receiveVerifiedNotificationStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
+      input.whatsappAccountTimeZone,
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
       if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;
@@ -535,6 +539,7 @@ async function receiveIgnoredWhatsAppDelivery(
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
+    completed: ignoredDeliveryCompletion(route),
     provider: input.provider.name,
     eventType: "whatsapp_status",
     providerEventId: `status:${sha256(input.rawBody)}`,
@@ -544,6 +549,23 @@ async function receiveIgnoredWhatsAppDelivery(
     traceId: input.traceId,
     now: input.now,
   });
+}
+
+/**
+ * What the domain's whatsapp_status handler records for a receipt that matched nothing. An unknown domain
+ * or event contract stays pending, so the worker still dead-letters it.
+ */
+function ignoredDeliveryCompletion(route: ChannelRoute | undefined) {
+  const domain = route?.domain ?? "commerce";
+  const contract = route?.eventContractVersion ?? "neo-commerce-provider-events-v1";
+  if (domain === NEO_REGISTRATION_DOMAIN && contract === NEO_REGISTRATION_EVENTS) {
+    const outcome = "registration_status_ignored";
+    return { outcome, result: { outcome, accepted: 0 } };
+  }
+  if ((domain === "commerce" && contract === "neo-commerce-provider-events-v1")
+    || (domain === "homes" && contract === "neo-homes-provider-events-v1")) {
+    return { outcome: "processed", result: { ignored: true } };
+  }
 }
 
 async function receiveVerifiedWhatsAppMessage(
@@ -796,6 +818,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         automatedCommerceWritesEnabled: dependencies.automatedCommerceWritesEnabled,
         commerceEnabled: dependencies.commerceEnabled,
         webLookupEnabled: dependencies.webLookupEnabled,
+        assistantToolsEnabled: dependencies.assistantToolsEnabled,
         webLookupProvider: dependencies.webLookupProvider,
         stagingCommerceEnv: dependencies.stagingCommerceEnv,
         assistantDialoguePolicyEnabled: dependencies.assistantDialoguePolicyEnabled,
@@ -1004,7 +1027,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
       try {
-        const result = await dispatchDomainInbox(db, queueDirectory, event);
+        const result = await answerNotificationTap(db, dependencies, event) ?? await dispatchDomainInbox(db, queueDirectory, event);
         if (db.dialect === "postgres") await applyNotificationIngressForEvent(db, event.id).catch(() => undefined);
         return result;
       } catch (error) {
@@ -1024,6 +1047,42 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       }
     },
   };
+}
+
+/** The one routing hook for notification quick replies; every other message returns undefined. */
+async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorkerDependencies, inboxEvent: InboxEvent) {
+  const event = inboxEvent as InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">;
+  const { domain } = event;
+  if (db.dialect !== "postgres" || event.eventType !== "whatsapp_message" || (domain !== "commerce" && domain !== "homes")
+    || !isNotificationTap(event.payload)) return;
+  const route = event.payload.channelRoute;
+  if (route?.domain !== domain) return;
+  const betaPolicy = domain === "homes" ? dependencies.homesClosedBeta : dependencies.closedBeta;
+  const gated = (domain === "homes" && !dependencies.homesEnabled)
+    || !(await authorizeClosedBetaInbound(db, betaPolicy, event.payload, event.id, event.createdAt)).authorized;
+  const staffOwned = await isStaffOwnedConversation(db, {
+    domain, tenantId: event.tenantId, conversationKey: event.conversationKey, phone: event.payload.fromPhoneNumber,
+  });
+  const resolution = await resolveNotificationTap(db, route, event.payload, event.createdAt, { stopOnly: gated || staffOwned });
+  // A stop is honoured either way; the domain handler owns whatever a gated or staff-held message gets back.
+  if (!resolution || gated || staffOwned) return;
+
+  const routeProvider = whatsappProviderForRoute(dependencies, route.routeId);
+  const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
+    || (route.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
+  const deliveryProvider = useOutbox
+    ? createOutboxWhatsAppProvider(db, routeProvider, {
+      sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId,
+      ...(domain === "homes" && { domain, commandContractVersion: "neo-homes-provider-commands-v1" }),
+    })
+    : routeProvider;
+  const provider = event.payload.channelAddress
+    ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, route.routeId)
+    : deliveryProvider;
+  await whileInboundMessageLive(db, event, async () => await provider.sendMessage({
+    toPhoneNumber: event.payload.fromPhoneNumber, messageType: "text", body: resolution.reply,
+  }));
+  return { outcome: "notification_tap", status: resolution.status };
 }
 
 function whatsappProviderForRoute(dependencies: RuntimeWorkerDependencies, routeId: string | undefined): WhatsAppProvider {

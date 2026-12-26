@@ -22,9 +22,9 @@ const DEFAULT_META_GRAPH_API_BASE_URL = "https://graph.facebook.com";
 
 const DEFAULT_META_REQUEST_TIMEOUT_MS = 10_000;
 
-const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
-const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
+export const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -36,34 +36,23 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
     return verifyHmacSha256Signature(MOCK_WEBHOOK_SECRET, rawBody, signature);
   },
   parseInboundWebhook(rawBody) {
-    const event = JSON.parse(rawBody) as Partial<WhatsAppInboundWebhookEvent>;
-
-    if (!event.eventId || !event.providerMessageId || !event.fromPhoneNumber || !event.messageType) {
-      throw new Error("Mock WhatsApp webhook requires eventId, providerMessageId, fromPhoneNumber, and messageType.");
+    return normalizeMockInboundEvent(JSON.parse(rawBody) as unknown);
+  },
+  parseInboundWebhookBatch(rawBody) {
+    const parsed = JSON.parse(rawBody) as unknown;
+    const values = Array.isArray(parsed) ? parsed : [parsed];
+    const events: WhatsAppInboundWebhookEvent[] = [];
+    let skipped = 0;
+    for (const value of values) {
+      try {
+        events.push(normalizeMockInboundEvent(value));
+      } catch {
+        skipped += 1;
+      }
     }
-
-    assertMessageType(event.messageType);
-
-    return {
-      eventId: event.eventId,
-      providerMessageId: event.providerMessageId,
-      fromPhoneNumber: required(event.fromPhoneNumber, "Sender phone number"),
-      messageType: event.messageType,
-      body: optional(event.body),
-      mediaUrl: optional(event.mediaUrl),
-      forwarded: event.forwarded,
-      referredProduct: event.referredProduct,
-      catalogOrder: event.catalogOrder,
-      flowResponse: event.flowResponse,
-      location: event.location,
-      media: event.media,
-      identityVerificationRequestId: event.identityVerificationRequestId,
-      identityVerification: event.identityVerification,
-      occurredAt: event.occurredAt,
-      providerSequence: event.providerSequence,
-      channelAddress: whatsappChannelAddress(event.channelAddress),
-      rawPayload: event.rawPayload ?? event,
-    };
+    if (!events.length) return [normalizeMockInboundEvent(values[0])];
+    reportSkippedInboundMessages("Mock WhatsApp inbound webhook", skipped);
+    return events;
   },
   sendMessage(message) {
     assertMessageType(message.messageType);
@@ -91,6 +80,39 @@ export const mockWhatsAppProvider: WhatsAppProvider = {
     };
   },
 };
+
+function normalizeMockInboundEvent(value: unknown): WhatsAppInboundWebhookEvent {
+  const event = value as Partial<WhatsAppInboundWebhookEvent>;
+
+  if (!event.eventId || !event.providerMessageId || !event.fromPhoneNumber || !event.messageType) {
+    throw new Error("Mock WhatsApp webhook requires eventId, providerMessageId, fromPhoneNumber, and messageType.");
+  }
+
+  assertMessageType(event.messageType);
+
+  return {
+    eventId: event.eventId,
+    providerMessageId: event.providerMessageId,
+    fromPhoneNumber: required(event.fromPhoneNumber, "Sender phone number"),
+    messageType: event.messageType,
+    body: optional(event.body),
+    mediaUrl: optional(event.mediaUrl),
+    forwarded: event.forwarded,
+    referredProduct: event.referredProduct,
+    catalogOrder: event.catalogOrder,
+    flowResponse: event.flowResponse,
+    location: event.location,
+    media: event.media,
+    identityVerificationRequestId: event.identityVerificationRequestId,
+    identityVerification: event.identityVerification,
+    occurredAt: event.occurredAt,
+    providerSequence: event.providerSequence,
+    channelAddress: whatsappChannelAddress(event.channelAddress),
+    quotedMessageId: event.quotedMessageId,
+    buttonText: event.buttonText,
+    rawPayload: event.rawPayload ?? event,
+  };
+}
 
 export function createMetaWhatsAppProviderFromEnv(env: RuntimeEnv): WhatsAppProvider {
   const phoneNumberId = required(env.META_WHATSAPP_PHONE_NUMBER_ID, "META_WHATSAPP_PHONE_NUMBER_ID");
@@ -173,6 +195,9 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
     },
     parseInboundWebhook(rawBody) {
       return parseMetaInboundWebhook(rawBody);
+    },
+    parseInboundWebhookBatch(rawBody) {
+      return parseMetaInboundWebhookBatch(rawBody);
     },
     prepareMessageSend,
     async sendMessage(message) {
@@ -420,13 +445,28 @@ function parseJsonObject(text: string, label: string): Record<string, unknown> {
 function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
   const payload = JSON.parse(rawBody) as unknown;
   const context = firstMetaMessageContext(payload);
-  const message = context?.message;
 
-  if (!message) {
+  if (!context) {
     throw new Error("Meta WhatsApp webhook does not contain a message event.");
   }
 
-  const messageType = stringValue(message.type) ?? "text";
+  return normalizeMetaMessageContext(context);
+}
+
+type MetaMessageContext = {
+  message: Record<string, unknown>;
+  channelAddress: WhatsAppInboundWebhookEvent["channelAddress"];
+  rawPayload: unknown;
+};
+
+/** Template quick replies arrive as a top-level "button"; normalise them to "interactive". */
+function normalizeInboundMessageType(type: string): MessageType {
+  return type === "button" ? "interactive" : type as MessageType;
+}
+
+function normalizeMetaMessageContext(context: MetaMessageContext): WhatsAppInboundWebhookEvent {
+  const message = context.message;
+  const messageType = normalizeInboundMessageType(stringValue(message.type) ?? "text");
   assertMessageType(messageType);
 
   const providerMessageId = required(stringValue(message.id), "Meta WhatsApp message id");
@@ -447,8 +487,34 @@ function parseMetaInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent {
     rawPayload: context.rawPayload,
     occurredAt: metaOccurredAt(message),
     providerSequence: stringValue(message.timestamp),
-    channelAddress: context?.channelAddress,
+    channelAddress: context.channelAddress,
+    quotedMessageId: optional(stringValue(recordValue(message.context)?.id)),
+    buttonText: optional(metaButtonText(message)),
   };
+}
+
+function parseMetaInboundWebhookBatch(rawBody: string): WhatsAppInboundWebhookEvent[] {
+  const payload = JSON.parse(rawBody) as unknown;
+  const events: WhatsAppInboundWebhookEvent[] = [];
+  let skipped = 0;
+  const contexts = [...metaMessageContexts(payload)];
+  // A payload carrying no message at all is malformed, exactly as the single parser treats it.
+  if (!contexts.length) return [parseMetaInboundWebhook(rawBody)];
+  for (const context of contexts) {
+    try {
+      events.push(normalizeMetaMessageContext(context));
+    } catch {
+      skipped += 1;
+    }
+  }
+  reportSkippedInboundMessages("WhatsApp inbound webhook", skipped);
+  return events;
+}
+
+function reportSkippedInboundMessages(label: string, skipped: number): void {
+  if (skipped === 0) return;
+  // Report only the count: never log message content, phone numbers, ids, or any private payload.
+  console.warn(`${label} skipped ${skipped} unsupported or malformed message(s).`);
 }
 
 export function metaWhatsAppChannelAddress(rawBody: string): WhatsAppInboundWebhookEvent["channelAddress"] {
@@ -554,6 +620,38 @@ function firstMetaMessageContext(payload: unknown): {
   return undefined;
 }
 
+function metaMessageContexts(payload: unknown): MetaMessageContext[] {
+  const root = recordValue(payload);
+  const contexts: MetaMessageContext[] = [];
+
+  for (const entry of arrayValue(root?.entry)) {
+    const entryRecord = recordValue(entry);
+
+    for (const change of arrayValue(entryRecord?.changes)) {
+      const changeRecord = recordValue(change);
+      const valueRecord = recordValue(changeRecord?.value);
+
+      for (const message of arrayValue(valueRecord?.messages)) {
+        const messageRecord = recordValue(message);
+        if (!messageRecord) continue;
+
+        contexts.push({
+          message: messageRecord,
+          channelAddress: metaChannelAddress(entryRecord, valueRecord),
+          rawPayload: {
+            object: root?.object,
+            entry: [{ id: entryRecord?.id, changes: [{ field: changeRecord?.field, value: {
+              messaging_product: valueRecord?.messaging_product, metadata: valueRecord?.metadata, messages: [messageRecord],
+            } }] }],
+          },
+        });
+      }
+    }
+  }
+
+  return contexts;
+}
+
 function firstMetaChannelAddress(payload: unknown): WhatsAppInboundWebhookEvent["channelAddress"] {
   const root = recordValue(payload);
   for (const entry of arrayValue(root?.entry)) {
@@ -612,8 +710,30 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
     return stringValue(buttonReply?.id) ?? stringValue(listReply?.id) ?? stringValue(buttonReply?.title) ?? stringValue(listReply?.title) ?? (flow ? "flow completed" : undefined);
   }
 
+  if (messageType === "button") {
+    // Template quick reply: the control id arrives in button.payload; text is a display-only fallback.
+    const button = recordValue(message.button);
+    return stringValue(button?.payload) ?? stringValue(button?.text);
+  }
+
   if (messageType === "order") {
     return "catalog order";
+  }
+
+  return undefined;
+}
+
+/** The visible label of a tapped template quick reply or interactive reply title. */
+function metaButtonText(message: Record<string, unknown>): string | undefined {
+  const messageType = stringValue(message.type);
+
+  if (messageType === "button") {
+    return stringValue(recordValue(message.button)?.text);
+  }
+
+  if (messageType === "interactive") {
+    const interactive = recordValue(message.interactive);
+    return stringValue(recordValue(interactive?.button_reply)?.title) ?? stringValue(recordValue(interactive?.list_reply)?.title);
   }
 
   return undefined;

@@ -211,7 +211,7 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
   const turn = async (body: string) => {
     const id = `budget-${++sequence}`;
     return await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: "homes-primary:+2348000000066", routeId: "homes-primary", sourceEventId: id, traceId: id,
-      event: { eventId: id, providerMessageId: id, fromPhoneNumber: "+2348000000066", messageType: "text", body, rawPayload: {} }, provider: mockWhatsAppProvider, now: "2026-08-03T12:00:00.000Z" });
+      event: { eventId: id, providerMessageId: id, fromPhoneNumber: "+2348000000066", messageType: /^[0-9a-f]{32}\./.test(body) ? "interactive" : "text", body, rawPayload: {} }, provider: mockWhatsAppProvider, now: "2026-08-03T12:00:00.000Z" });
   };
   try {
     await turn("I need a two-bedroom flat in Gwarinpa, this month");
@@ -253,10 +253,12 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
     const token = reviewed.message.interactive?.type === "button" ? reviewed.message.interactive.buttons[0]!.id : "";
     const correction = await turn("My entire budget is ₦2.8m");
     assert.equal(correction.outcome, "homes_search_review_ready");
-    assert.equal((await turn(token)).outcome, "homes_search_confirmation_rejected");
+    const staleTap = await turn(token);
+    assert.deepEqual([staleTap.outcome, staleTap.writes], ["homes_search_offer_rejected", 0]);
     const currentToken = correction.message.interactive?.type === "button" ? correction.message.interactive.buttons[0]!.id : "";
     assert.equal((await turn(currentToken)).outcome, "homes_search_active");
-    assert.equal((await turn(currentToken)).outcome, "homes_search_confirmation_rejected");
+    const repeatTap = await turn(currentToken);
+    assert.deepEqual([repeatTap.outcome, repeatTap.writes], ["homes_search_offer_rejected", 0]);
   } finally { await db.close(); }
 });
 

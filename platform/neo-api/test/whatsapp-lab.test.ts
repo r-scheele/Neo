@@ -470,7 +470,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
     await choose(supplier, "Confirm permission");
   }
   for (const value of ["I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m", "Annual rent", "This month", "Notify me"]) await text(renter, value);
-  await choose(renter, "Confirm");
+  await choose(renter, "Activate search");
   await text(renter, "my options");
   const choices = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
   const row = choices.interactive?.sections?.flatMap(section => section.rows)[0];
@@ -555,4 +555,98 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   assert.equal((await fetch(`${lab.url}/api/captured-media/00000000-0000-4000-8000-000000000000`)).status, 404);
   await lab.reset();
   for (const message of delivered) assert.equal((await fetch(`${lab.url}${message.mediaPreviewUrl}`)).status, 404, "reset purges retained private bytes");
+});
+
+test("WhatsApp Lab replays the engine-rendered Homes move-in offer: buttons, typed equivalent, stale tap, and free text", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_offer"), appPort: 4322, port: 4323 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+
+  // Reach the move-in date step: buttons rendered by the shared presentation engine.
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  const moveIn = await lastOutbound(renter);
+  assert.equal(moveIn.interactive?.type, "button", JSON.stringify(moveIn));
+  assert.deepEqual(moveIn.interactive.buttons!.map((button) => button.title), ["Immediately", "This month", "Just looking"]);
+
+  // A tapped choice resolves and advances with no model work.
+  const thisMonth = moveIn.interactive.buttons!.find((button) => button.title === "This month")!;
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+
+  // A stale tap on the same (now superseded) control id recovers accurately and performs nothing.
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // A typed equivalent (bare number "2") resolves on a fresh seeker draft.
+  const renterB = "+2348090000113";
+  await text(renterB, "I need a studio flat around Wuse, nothing pass ₦2m");
+  await text(renterB, "Monthly rent");
+  const moveInB = await lastOutbound(renterB);
+  assert.equal(moveInB.interactive?.type, "button", JSON.stringify(moveInB));
+  await text(renterB, "2");
+  assert.match((await lastOutbound(renterB)).body ?? "", /match|available|notify/i);
+
+  // Free text falls through to today's behaviour unchanged (no offer-rejection reply).
+  await text(renterB, "forget that");
+  const afterFreeText = await lastOutbound(renterB);
+  assert.doesNotMatch(afterFreeText.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // Transcript captured for the report (synthetic data only).
+  const transcript = await snapshot();
+  console.log("HOMES_OFFER_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
+});
+
+test("WhatsApp Lab renders the engine consent offer and a tap consents, with a stale tap safe", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_consent"), appPort: 4324, port: 4325 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  await text(renter, "This month");
+
+  const consent = await lastOutbound(renter);
+  assert.deepEqual(consent.interactive?.buttons?.map((button) => button.title), ["Enable match alerts", "No alerts"], JSON.stringify(consent));
+  assert.ok(consent.interactive!.buttons!.every((button) => /^[0-9a-f]{32}\.\d{1,}\.[0-9a-f]{12}$/.test(button.id)), "consent buttons are engine-rendered control ids");
+
+  const accept = consent.interactive!.buttons!.find((button) => button.title === "Enable match alerts")!;
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const review = await lastOutbound(renter);
+  assert.match(review.body ?? "", /Confirm this action|Confirm/i, "consent opens the existing activation review");
+
+  // A stale accept tap on the now-superseded control id must not change anything.
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  const transcript = await snapshot();
+  console.log("HOMES_CONSENT_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
 });

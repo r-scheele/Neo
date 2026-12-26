@@ -1,3 +1,4 @@
+import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
 import { type MerchantRecord, type StoreRecord } from "../commerce/commerce";
@@ -7,6 +8,7 @@ import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
 import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
 
@@ -186,6 +188,10 @@ type BuyerRetentionMetadata = {
 
 type ConversationPresentationMetadata = {
   greetingSequence?: number;
+  /** The current category-browse offer rendered through the shared presentation engine, stored in existing session metadata. */
+  categoryBrowseOffer?: PresentationOffer;
+  /** The outbound message that showed the offer; any newer outbound message retires it. */
+  categoryBrowseMessageId?: string;
 };
 
 export type ChatMetadata = {
@@ -348,6 +354,8 @@ export type ConversationPlanner = {
   converse?: ConversationalReplyWriter;
   /** Checks a model-written reply about Neo or small talk against Neo's facts and live capabilities before it is sent. */
   checkReply?: ConversationalReplyChecker;
+  /** Answers a turn with read-only tools. Used only while the assistant-tools switch is on. */
+  assist?: AssistantTurnRunner;
 };
 
 export type OpenAiConversationPlannerConfig = {

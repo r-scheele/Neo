@@ -332,7 +332,8 @@ function applyCommerceBuyerDiscoveryDialoguePolicy(input: {
     trace,
     needsClarification: delta.clarification !== "proceed",
     clarificationQuestion: delta.clarification === "proceed" ? "" : undefined,
-    notice: policyNotice(delta),
+    // A switch only replaces something when a search came before it.
+    notice: policyNotice(delta, input.previousOutcome !== undefined || input.currentState.buyer.productQuery !== undefined),
     rejections: [],
   };
 }
@@ -440,14 +441,18 @@ function dedupeStateChanges(changes: ConversationStateChange[]): ConversationSta
   return [...byPath.values()];
 }
 
-function policyNotice(delta: SemanticTurnDelta): string | undefined {
+function policyNotice(delta: SemanticTurnDelta, searchedBefore: boolean): string | undefined {
   if (delta.dialogueActs.includes("relax")) {
     const priceRelaxed = delta.constraints.some((constraint) => (constraint.operation === "relax" || constraint.operation === "remove") && (constraint.kind === "minimum_price_naira" || constraint.kind === "maximum_price_naira"));
     return priceRelaxed ? "I widened the search without the previous price limit." : "I widened the search without the previous limit.";
   }
-  if (delta.dialogueActs.includes("switch_goal")) return "I started a fresh search for the new product.";
+  if (delta.dialogueActs.includes("switch_goal")) return searchedBefore ? "I started a fresh search for the new product." : undefined;
   if (delta.dialogueActs.includes("correct")) return "I corrected the product and searched again.";
-  if (delta.dialogueActs.includes("replace")) return "I updated the search and checked again.";
+  // Changing the product is a new search, and the result already names it; only a changed detail updates the earlier one.
+  if (delta.dialogueActs.includes("replace")) {
+    const detailChanged = delta.constraints.some((constraint) => constraint.operation === "replace" && constraint.kind !== "product");
+    return searchedBefore && detailChanged ? "I updated the search and checked again." : undefined;
+  }
   if (delta.dialogueActs.includes("refine")) return "I refined the search with the new detail.";
   if (delta.goal.type === "buyer_product_discovery" && delta.goal.operation === "start") return "I’ll help you find that.";
   return undefined;

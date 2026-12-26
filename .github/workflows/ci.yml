@@ -18,6 +18,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      docs-only: ${{ steps.changes.outputs.docs-only }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Detect documentation-only pull requests
+        id: changes
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        # Pushes to main always run everything, because the release gate requires every job.
+        run: |
+          docs_only=false
+          if [ -n "$PULL_REQUEST" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+            # The API lists at most 3,000 files, so a longer list may hide code.
+            if [ "$(wc -l < "$RUNNER_TEMP/changed")" -lt 3000 ] && bash .github/scripts/docs-only.sh < "$RUNNER_TEMP/changed"; then docs_only=true; fi
+          fi
+          echo "docs-only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
   verify:
     name: Verify
     runs-on: ubuntu-latest
@@ -56,11 +85,17 @@ jobs:
       - name: Check documentation
         run: npm run docs:check
 
+      - name: Test documentation content
+        run: node --test --import tsx test/documentation.test.ts test/neo-core-programme.test.ts
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
   postgres-tests:
     name: PostgreSQL tests
+    needs: scope
+    # A failed Scope job must run the tests, not skip them.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -89,7 +124,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Validate canonical WhatsApp Flow assets
-        run: npm run test:flows:local
+        # The full suite below runs the Flow tests, so this step only validates the assets.
+        run: node --import tsx scripts/validate-whatsapp-flow-assets.ts
       - name: Run migrations and the full test suite
         env:
           NEO_TEST_POSTGRES_WORKERS: "4"
@@ -110,6 +146,9 @@ jobs:
 
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
+    needs: scope
+    # A failed Scope job must run the tests, not skip them.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
