@@ -159,6 +159,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
+        + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -174,6 +175,7 @@ const identityHandler = defineHandler({
       [subject.phoneNumber],
     );
     await eraseParticipantNotifications(db, subject.userId, now);
+    await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -237,6 +239,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
+        + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );

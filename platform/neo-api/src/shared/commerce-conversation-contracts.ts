@@ -1,3 +1,4 @@
+import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
 import { type MerchantRecord, type StoreRecord } from "../commerce/commerce";
@@ -353,6 +354,8 @@ export type ConversationPlanner = {
   converse?: ConversationalReplyWriter;
   /** Checks a model-written reply about Neo or small talk against Neo's facts and live capabilities before it is sent. */
   checkReply?: ConversationalReplyChecker;
+  /** Answers a turn with read-only tools. Used only while the assistant-tools switch is on. */
+  assist?: AssistantTurnRunner;
 };
 
 export type OpenAiConversationPlannerConfig = {

@@ -9329,6 +9329,52 @@ test("an answer beside a search never joins a selection, an action or a waiting 
   });
 });
 
+test("with assistant tools on, the model sees the conversation and answers chat and empty-catalogue searches, leaving workflows alone", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299931";
+    const turns: Array<{ message: string; tools: string[]; history: string[] }> = [];
+    let next: { intent: "unknown" | "buyer_discovery"; extra?: Record<string, unknown> } = { intent: "unknown" };
+    const planner: ConversationPlanner = {
+      name: "assistant",
+      plan: () => ({ ...testPlan({ intent: next.intent, roleContext: next.intent === "unknown" ? "unknown" : "buyer" }), conversationalAct: next.intent === "unknown" ? "chat" : "none", ...next.extra }),
+      checkReply: approveReply,
+      converse: async () => "Here is a chat answer.",
+      assist: async (turn) => {
+        turns.push({ message: turn.message, tools: turn.tools.map((tool) => tool.name), history: turn.history?.recent.map((entry) => entry.text) ?? [] });
+        return turn.message === "fail" ? undefined : { reply: `Assistant: ${turn.message}`, toolsUsed: ["web_search"], sourceUrls: [], latencyMs: 1 };
+      },
+    };
+    const webLookupProvider: WebLookupProvider = { name: "firecrawl", lookup: async () => ({ status: "unavailable", reason: "empty" }) };
+    const send = async (index: number, body: string, assistantToolsEnabled = true) => (await ingestMockWhatsApp(db, `assistant-${index}`, body, phone, {
+      conversationPlanner: planner, assistantToolsEnabled, webLookupEnabled: true, webLookupProvider,
+    })).outboundMessage?.body;
+
+    assert.equal(await send(1, "I'm asking you to check what Chowdeck does"), "Assistant: I'm asking you to check what Chowdeck does");
+    next = { intent: "buyer_discovery", extra: { extractedEntities: { productQuery: "luxury bag" } } };
+    assert.equal(await send(2, "Can you help me find a luxury bag online? How much should I budget for it!"), "Assistant: Can you help me find a luxury bag online? How much should I budget for it!");
+    next = { intent: "unknown" };
+    assert.equal(await send(3, "No, check online instead"), "Assistant: No, check online instead");
+    assert.deepEqual(turns[2]!.tools, ["web_search", "search_neo_catalogue", "list_my_orders"]);
+    assert.ok(turns[2]!.history.some((text) => text.includes("luxury bag")));
+
+    // Off, a numbered choice, a question about Neo or a failed turn: the existing handling answers.
+    assert.equal(await send(4, "Tell me a joke", false), "Here is a chat answer.");
+    assert.equal(await send(5, "fail"), "Here is a chat answer.");
+    const before = turns.length;
+    next = { intent: "unknown", extra: { selectionIndex: 1 } };
+    await send(6, "the first one");
+    next = { intent: "unknown", extra: { conversationalAct: "about_neo" } };
+    await send(7, "Who built you?");
+    // A command for earlier work, or a suspended account, never reaches the assistant.
+    next = { intent: "unknown" };
+    for (const [index, body] of ["resume my cart", "show my cart", "add product: bag"].entries()) await send(8 + index, body);
+    assert.equal(turns.length, before);
+    await db.execute("UPDATE users SET identity_state = 'suspended' WHERE phone_number = $1", [phone]);
+    await send(11, "what does Chowdeck do").catch(() => undefined);
+    assert.equal(turns.length, before);
+  });
+});
+
 test("a fresh search is only announced when an earlier search is replaced", async () => {
   await withWhatsAppDb(async (db) => {
     const phone = "+2348022299920";
@@ -9458,6 +9504,9 @@ async function ingestMockWhatsApp(
     supplyOrchestrator?: CommerceSupplyOrchestrator;
     supplyComparisonEnabled?: boolean;
     commerceEnabled?: boolean;
+    assistantToolsEnabled?: boolean;
+    webLookupEnabled?: boolean;
+    webLookupProvider?: WebLookupProvider;
   } = {},
 ) {
   const rawBody = mockInboundBody({
@@ -9474,6 +9523,9 @@ async function ingestMockWhatsApp(
 
   return ingestWhatsAppWebhook(db, {
     commerceEnabled: options.commerceEnabled,
+    assistantToolsEnabled: options.assistantToolsEnabled,
+    webLookupEnabled: options.webLookupEnabled,
+    webLookupProvider: options.webLookupProvider,
     aiProvider: options.aiProvider,
     provider: options.provider,
     uploadStorage: options.uploadStorage,

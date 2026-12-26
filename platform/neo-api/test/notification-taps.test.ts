@@ -241,7 +241,7 @@ test("a scheduled send cannot lift a pause made after the notification was publi
 }));
 
 test("a button labelled as a stop command never resumes and confirms that opt-out", () => withDb(async (f) => {
-  for (const [label, reply] of [["Stop job updates", "Job updates are off."], ["STOP", "Proactive notifications are off."]]) {
+  for (const [label, reply] of [["Stop job updates", "Job updates are off."], ["STOP", "Proactive notifications are off. To allow them again, reply START NOTIFICATIONS."]]) {
     const task = await f.createTask();
     const button = await f.notify(task);
     await f.receive([{ id: `wamid.label-${label}`, payload: button(RESUME), label }]);

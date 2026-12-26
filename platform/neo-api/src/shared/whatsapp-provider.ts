@@ -22,9 +22,9 @@ const DEFAULT_META_GRAPH_API_BASE_URL = "https://graph.facebook.com";
 
 const DEFAULT_META_REQUEST_TIMEOUT_MS = 10_000;
 
-const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
-const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
+export const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
 

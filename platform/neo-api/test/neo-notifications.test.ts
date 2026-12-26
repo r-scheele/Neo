@@ -961,7 +961,7 @@ test("repair: signed global STOP cancels queued legacy notifications and blocks 
   const command = await getOutboxCommand(f.db, queued.delivery.outboxCommandId!);
   assert.equal(command.status, "cancelled");
   assert.deepEqual((await scheduleRetentionAlert(f.db, { ...input, fact: { ...input.fact, quoteId: "later-quote" } })).blockedReasons,
-    ["neo_notification_opt_out"]);
+    ["purpose_specific_consent_missing"]);
   assert.equal((await f.tick()).outbox, undefined);
   assert.equal(f.sends.length, 0);
 }));
@@ -1513,4 +1513,37 @@ test("repair4: only an immediate action-required task message can be marked as a
     { ...review }, { ...review, taskId: task.id, delivery: { mode: "daily_digest" } as const },
     { taskId: task.id, aboutPause: true } as const,
   ]) await assert.rejects(f.publish(patch), /Invalid notification intent/);
+}));
+
+test("opt-in: a later signed message lifts a STOP without restoring any purpose grant", () => withDb(async (f) => {
+  await f.allow();
+  await setBuyerNotificationConsent(f.db, {
+    buyerId: f.participantId, purpose: "price_alert", granted: true, templateName: "fixture", templateVersion: "1",
+  });
+  await f.inbound(start, { body: "STOP" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "start" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  await f.inbound(shift(start, minute), { body: "Start notifications." });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+  assert.deepEqual(await f.db.queryOne("SELECT status FROM buyer_notification_consents WHERE buyer_id = $1", [f.participantId]), { status: "withdrawn" });
+  const ungranted = await f.publish();
+  await f.tick();
+  await state(f, ungranted.id, "suppressed", "consent_required");
+  await f.allow();
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+}));
+
+test("opt-in: an opt-in dated before the latest STOP does not override it", () => withDb(async (f) => {
+  await f.inbound(shift(start, -day), { body: "hello" });
+  await f.inbound(start, { body: "STOP" });
+  await f.inbound(shift(start, -minute), { body: "START NOTIFICATIONS" });
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("subscribe")!, start);
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "subscribe" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
 }));
