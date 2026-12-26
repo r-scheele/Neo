@@ -673,6 +673,8 @@ test("R4 a second release leaves earlier report cutoffs unchanged", async () => 
   await reserveOperatingCost(db, input);
   await settleOperatingCost(db, { ...input, outcome: "unknown", quantity: null, evidence: "pending" });
   await release(input);
+  // JavaScript drops the microseconds, so without this pause a row saved in the same millisecond counts as later than the cutoff.
+  await new Promise((resolve) => setTimeout(resolve, 5));
   const between = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
   await new Promise((resolve) => setTimeout(resolve, 5));
   await settleOperatingCost(db, { ...input, outcome: "success", quantity: "3", evidence: "actual" });

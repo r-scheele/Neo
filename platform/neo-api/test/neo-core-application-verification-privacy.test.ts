@@ -59,7 +59,9 @@ test("application verification keeps evidence out of server logs, telemetry and 
   const leaks = (value: unknown) => {
     const serialized = JSON.stringify(value, (_key, field) => field instanceof Error
       ? { ...field, message: field.message, stack: field.stack, cause: field.cause }
-      : field).toLowerCase();
+      : field).toLowerCase()
+      // Random IDs and hashes can contain six of these digits by chance.
+      .replace(/\b(?:[0-9a-f]{64}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\b/g, "");
     const found = Object.entries(canaries)
       .filter(([, markers]) => markers.some((marker) => serialized.includes(marker.toLowerCase())))
       .map(([label]) => label);
