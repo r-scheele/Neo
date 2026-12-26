@@ -1,8 +1,7 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
-import { isNotificationTap, isStaffOwnedConversation, notificationTapHandlers, resolveNotificationTap } from "./notifications/taps";
-import { jobReportTapReply } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
+import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -52,6 +51,8 @@ import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
+import { notificationTapHandlers } from "./notifications/taps";
+import { jobReportTapReply } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
