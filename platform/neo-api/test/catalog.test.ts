@@ -14,6 +14,7 @@ import {
   dispatchReservedInventory,
   getProduct,
   getProductVariant,
+  getPublicProductPage,
   hideProduct,
   inventoryLedgerForVariant,
   publishProductForStore,
@@ -260,6 +261,31 @@ test("the catalogue overview counts only sellable products per category and show
     assert.equal(overview.highlights[1]?.variant.name, "Small");
     assert.equal((await catalogueOverview(db, { highlightLimit: 2 })).highlights.length, 2);
     assert.equal((await catalogueOverview(db)).highlights.length, 3);
+  });
+});
+
+test("search and the overview offer the same option as the web page when prices tie", async () => {
+  await withCatalogue(async (db, storeId) => {
+    const gown = await createProduct(db, { storeId, title: "Ankara Gown", category: "fashion", basePrice: 10_000_00 });
+    const options = [];
+    for (const size of ["small", "medium"]) options.push(await createProductVariant(db, { productId: gown.id, sku: `GOWN-${size}`, name: size, attributes: { size }, price: 10_000_00, initialStock: 9 }));
+    // The option added first has the higher id and the lower stock, so neither can be what picks it.
+    const [later, first] = options.sort((a, b) => a.id.localeCompare(b.id));
+    await db.execute("UPDATE product_variants SET created_at = '2026-07-01T10:00:00.000Z', quantity_available = 2 WHERE id = $1", [first!.id]);
+    await publishProduct(db, gown.id);
+    await createAndPublish(db, storeId, "Ankara Skirt", "fashion", 10_000_00, 5);
+    const slug = (await db.queryOne<{ slug: string }>("SELECT slug FROM stores WHERE id = $1", [storeId]))!.slug;
+    const found = async (query: string) => (await searchPublishedProducts(db, query)).map((result) => [result.product.title, result.variant.name]);
+
+    assert.equal((await getPublicProductPage(db, slug, gown.id))?.selected.variant.id, first!.id);
+    // The product keeps its place in the results, which its best-stocked option still decides.
+    assert.deepEqual(await found("ankara"), [["Ankara Gown", first!.name], ["Ankara Skirt", "Default"]]);
+    assert.equal((await catalogueOverview(db)).highlights.find((item) => item.product.id === gown.id)?.variant.id, first!.id);
+    // A size the buyer names, or a lower price, still wins over the option added first.
+    assert.deepEqual(await found(`ankara gown size ${later!.name}`), [["Ankara Gown", later!.name]]);
+    await db.execute("UPDATE product_variants SET price = 900000 WHERE id = $1", [later!.id]);
+    assert.equal((await found("ankara gown"))[0]?.[1], later!.name);
+    assert.equal((await catalogueOverview(db)).highlights.find((item) => item.product.id === gown.id)?.variant.id, later!.id);
   });
 });
 

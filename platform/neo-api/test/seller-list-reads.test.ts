@@ -78,17 +78,27 @@ test("public product page reads the requested product and not the rest of the sh
   }
 });
 
-test("public product page sells the same variant as the storefront when prices tie", async () => {
+test("the storefront and product page both sell the first-added variant when prices tie", async () => {
   const shop = await createShop();
-  // Mixed prices make Postgres reorder the shop's rows, which changes the order of the tied ones.
-  for (let index = 0; index < 12; index += 1) await addProduct(shop, [300, 100, 100, 100, 100, 200]);
+  const untied = await addProduct(shop, [100, 200]);
+  const tied: { id: string; variants: string[] }[] = [];
+  for (let index = 0; index < 12; index += 1) tied.push(await addProduct(shop, [300, 100, 100, 100, 100, 200]));
+  // "Size 3" is the oldest of the tied variants. "Size 0" is older still but costs more.
+  await db.execute("UPDATE product_variants SET created_at = '2026-07-01T10:00:0' || CASE name WHEN 'Size 0' THEN '0' WHEN 'Size 3' THEN '1' ELSE '2' END || '.000Z' WHERE product_id = ANY($1::text[])", [tied.map((product) => product.id)]);
 
   const storefront = await getPublicStorefront(db, shop.store.slug);
+  const untiedPage = await traced(() => getPublicProductPage(db, shop.store.slug, untied.id));
 
-  assert.equal(storefront?.products.length, 12);
-  for (const listed of storefront!.products) {
-    const page = await getPublicProductPage(db, shop.store.slug, listed.product.id);
-    assert.equal(page?.selected.variant.id, listed.variant.id);
+  for (const product of tied) {
+    const page = await traced(() => getPublicProductPage(db, shop.store.slug, product.id));
+    assert.equal(page.value?.selected.variant.id, product.variants[3]);
+    assert.equal(storefront?.products.find((listed) => listed.product.id === product.id)?.variant.id, product.variants[3]);
+    assert.equal(page.queries.length, untiedPage.queries.length);
+  }
+  // Variants added in the same moment still have one fixed winner.
+  await db.execute("UPDATE product_variants SET created_at = '2026-07-01T10:00:00.000Z' WHERE product_id = ANY($1::text[])", [tied.map((product) => product.id)]);
+  for (const product of tied) {
+    assert.equal((await getPublicProductPage(db, shop.store.slug, product.id))?.selected.variant.id, product.variants.slice(1, 5).sort()[0]);
   }
 });
 
