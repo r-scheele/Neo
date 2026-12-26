@@ -23,7 +23,7 @@ import {
   type HomesInitialDemandCriteria,
 } from "../homes-language";
 import {
-  homesPropertyDetail,
+  homesPropertyDetails,
   type HomesPropertyDetail,
 } from "../homes-renter-journey";
 import {
@@ -499,8 +499,9 @@ export function buildMatchExplanationCard(projection: HomesMatchProjection, prop
 export async function buildMatchesScreen(db: AppDatabase, session: HomesMobileSession): Promise<HomesGenerativeScreen> {
   const projections = await listMatchProjections(db, session);
   const cards: HomesGenerativeCard[] = [];
-  for (const projection of projections) {
-    const property = await homesPropertyDetail(db, { tenantId: session.tenantId, participantId: session.participantId }, projection.id);
+  const properties = await homesPropertyDetails(db, { tenantId: session.tenantId, participantId: session.participantId }, projections.map((projection) => projection.id));
+  for (const [index, projection] of projections.entries()) {
+    const property = properties[index]!;
     if (property.current) cards.push(buildMatchExplanationCard(projection, property));
   }
   if (cards.length === 0) {

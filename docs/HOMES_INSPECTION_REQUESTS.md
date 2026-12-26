@@ -29,6 +29,8 @@ A viewing fee does not hire an independent inspector. Included viewing charges a
 
 The inspection-owned projection identifies eligible viewing charges using the disclosed charge's exact rental-policy ID/version and the database-owned inspection-access flag. Other rental charges cannot be relabelled as viewing fees.
 
+A lister's arrangements list reads their live listings, the saved arrangements and the current viewing-fee policies once each, however many listings they have. Every entry uses the same projection as a single apartment.
+
 ## Bank and payment boundaries
 
 Existing provider agreements and payout policy support their own approved recipient classes. They do not establish inspector or property-agent recipient approval. This flow never reclassifies these people as merchants, creators or outgoing occupants. Live collection and payouts remain disabled.

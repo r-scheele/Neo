@@ -1,3 +1,4 @@
+import type { AppDatabase } from "../shared/db";
 import type { RentalCostBreakdown } from "./homes-rental-costs";
 
 export function rentalBudgetLimits(input: { maxRentMinorUnits?: number; maxUpfrontMinorUnits?: number; feeTreatment?: "rent_only" | "rent_plus_disclosed_fees" }) {
@@ -16,6 +17,22 @@ export type HomesCostFee = {
   periodsDueUpfront?: number;
   sourceEventId: string;
 };
+
+/** Fees of several listings in one read, each list in the order the lister added them. */
+export async function readHomesCostFees(db: AppDatabase, tenantId: string, listingIds: string[]): Promise<Map<string, HomesCostFee[]>> {
+  const result = new Map<string, HomesCostFee[]>();
+  if (!listingIds.length) return result;
+  const rows = await db.query<{ listing_id: string; label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"]; refundable: boolean | null; upfront_periods: number | null; source_event_id: string }>(
+    "SELECT listing_id, label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE listing_id = ANY($1::text[]) AND tenant_id = $2 ORDER BY created_at, id",
+    [[...new Set(listingIds)], tenantId]);
+  for (const fee of rows) {
+    const fees = result.get(fee.listing_id) ?? [];
+    fees.push({ label: fee.label, amountMinorUnits: Number(fee.amount_minor_units), cadence: fee.cadence, dueTiming: fee.due_timing,
+      refundable: fee.refundable ?? undefined, periodsDueUpfront: fee.upfront_periods ?? undefined, sourceEventId: fee.source_event_id });
+    result.set(fee.listing_id, fees);
+  }
+  return result;
+}
 
 export function homesCostBreakdown(
   listing: { rentMinorUnits?: number; rentPeriod?: "monthly" | "annual"; rentPeriodsDueUpfront?: number; feesConfirmed: boolean; rentalCosts?: RentalCostBreakdown },

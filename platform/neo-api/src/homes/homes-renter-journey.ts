@@ -4,25 +4,43 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { cutHeldNumbersFromStaffText } from "./homes-privacy";
 import { isAdminUser, type AdminSessionContext } from "../commerce/admin-auth";
-import { homesCostBreakdown, type HomesCostFee } from "./homes-costs";
+import { homesCostBreakdown, readHomesCostFees, type HomesCostFee } from "./homes-costs";
 
 export type HomesRenterScope = { tenantId: string; participantId: string };
 export type HomesPropertyDetail = { id: string; listingId: string; area: string; apartmentType: string; source: string; observedAt: string; availableFrom: string | null; reasons: string[]; current: boolean; saved: boolean; note: string; costs: ReturnType<typeof homesCostBreakdown>; media: { id: string; media_type: string; classification: string }[] };
 export type HomesOperationTask = { id: string; tenant_id: string; participant_id: string; match_id: string | null; kind: string; status: string; owner_user_id: string | null; owner_name?: string | null; context_json: string; question: string; reply: string; version: number; created_at: string; updated_at: string };
 export type HomesSelfVisit = { id: string; tenant_id: string; participant_id: string; match_id: string; status: string; version: number; slot_at: string | null; charges_text:string;meeting_details:string;meeting_authorized:boolean; access_evidence: string; outcome: string; updated_at: string };
+type PropertyRow = { id: string; listing_id: string; status: string; listing_version: number; subscription_version: number; live_listing_version: number; live_search_version: number; listing_status: string; search_status: string; listing_expiry: string|null; search_expiry: string|null; area_label: string|null; apartment_type: string|null; published_at: string; availability_date: string|null; rent_minor_units: number|null; rent_period: "monthly"|"annual"|null; rent_periods_due_upfront: number|null; fees_confirmed: boolean; rental_costs_json: string | null; reason_json: string; source_route_id: string; saved: boolean|null; note: string|null };
+const PROPERTY_SELECT = `SELECT m.id,m.listing_id,m.status,m.listing_version,m.subscription_version,l.version AS live_listing_version,s.version AS live_search_version,l.status AS listing_status,s.status AS search_status,l.expires_at AS listing_expiry,s.expires_at AS search_expiry,l.area_label,l.apartment_type,l.published_at,l.availability_date,l.rent_minor_units,l.rent_period,l.rent_periods_due_upfront,l.fees_confirmed,l.rental_costs_json,m.reason_json,l.source_route_id,q.saved,q.note
+    FROM homes_matches m JOIN homes_listings l ON l.id=m.listing_id AND l.tenant_id=m.tenant_id JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id AND s.participant_id=m.seeker_participant_id
+    LEFT JOIN homes_shortlist q ON q.match_id=m.id AND q.tenant_id=m.tenant_id AND q.participant_id=m.seeker_participant_id`;
 export async function homesPropertyDetail(db: AppDatabase, scope: HomesRenterScope, matchId: string, requireCurrent = false): Promise<HomesPropertyDetail> {
   const now = new Date().toISOString();
   if(requireCurrent) await db.query("SELECT l.id,s.id FROM homes_matches m JOIN homes_listings l ON l.id=m.listing_id AND l.tenant_id=m.tenant_id JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id WHERE m.id=$1 AND m.tenant_id=$2 AND m.seeker_participant_id=$3 FOR UPDATE OF l,s",[matchId,scope.tenantId,scope.participantId]);
-  const row = await db.queryOne<{ id: string; listing_id: string; status: string; listing_version: number; subscription_version: number; live_listing_version: number; live_search_version: number; listing_status: string; search_status: string; listing_expiry: string|null; search_expiry: string|null; area_label: string|null; apartment_type: string|null; published_at: string; availability_date: string|null; rent_minor_units: number|null; rent_period: "monthly"|"annual"|null; rent_periods_due_upfront: number|null; fees_confirmed: boolean; rental_costs_json: string | null; reason_json: string; source_route_id: string; saved: boolean|null; note: string|null }>(`SELECT m.id,m.listing_id,m.status,m.listing_version,m.subscription_version,l.version AS live_listing_version,s.version AS live_search_version,l.status AS listing_status,s.status AS search_status,l.expires_at AS listing_expiry,s.expires_at AS search_expiry,l.area_label,l.apartment_type,l.published_at,l.availability_date,l.rent_minor_units,l.rent_period,l.rent_periods_due_upfront,l.fees_confirmed,l.rental_costs_json,m.reason_json,l.source_route_id,q.saved,q.note
-    FROM homes_matches m JOIN homes_listings l ON l.id=m.listing_id AND l.tenant_id=m.tenant_id JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id AND s.participant_id=m.seeker_participant_id
-    LEFT JOIN homes_shortlist q ON q.match_id=m.id AND q.tenant_id=m.tenant_id AND q.participant_id=m.seeker_participant_id WHERE m.id=$1 AND m.tenant_id=$2 AND m.seeker_participant_id=$3 AND s.status<>'deleted'`,[matchId,scope.tenantId,scope.participantId]);
+  const row = await db.queryOne<PropertyRow>(`${PROPERTY_SELECT} WHERE m.id=$1 AND m.tenant_id=$2 AND m.seeker_participant_id=$3 AND s.status<>'deleted'`,[matchId,scope.tenantId,scope.participantId]);
   if (!row) throw new Error("Property unavailable for this Homes search.");
-  const current = ['eligible','interested','introduced'].includes(row.status) && row.listing_status==='published' && row.search_status==='active' && row.listing_version===row.live_listing_version && row.subscription_version===row.live_search_version && (!row.listing_expiry || row.listing_expiry>now) && (!row.search_expiry || row.search_expiry>now);
-  if (requireCurrent && !current) throw new Error("This property or search changed. Review current matches first.");
-  const fees = await db.query<{ label: string; amount_minor_units: number; cadence: HomesCostFee['cadence']; due_timing: HomesCostFee['dueTiming']; refundable: boolean|null; upfront_periods: number|null; source_event_id: string }>("SELECT label,amount_minor_units,cadence,due_timing,refundable,upfront_periods,source_event_id FROM homes_listing_fees WHERE listing_id=$1 AND tenant_id=$2 ORDER BY created_at,id",[row.listing_id,scope.tenantId]);
-  const costs = homesCostBreakdown({ rentMinorUnits: row.rent_minor_units===null ? undefined : Number(row.rent_minor_units),rentPeriod: row.rent_period??undefined,rentPeriodsDueUpfront: row.rent_periods_due_upfront??undefined,feesConfirmed:row.fees_confirmed,...(row.rental_costs_json ? {rentalCosts:JSON.parse(row.rental_costs_json)} : {})},fees.map(f=>({label:f.label,amountMinorUnits:Number(f.amount_minor_units),cadence:f.cadence,dueTiming:f.due_timing,refundable:f.refundable??undefined,periodsDueUpfront:f.upfront_periods??undefined,sourceEventId:f.source_event_id})));
+  if (requireCurrent && !isCurrentProperty(row,now)) throw new Error("This property or search changed. Review current matches first.");
+  return propertyDetail(row,await readHomesCostFees(db,scope.tenantId,[row.listing_id]),now);
+}
+/** The same details for several matches, in the order asked. Any match the renter cannot open fails the whole read. */
+export async function homesPropertyDetails(db: AppDatabase, scope: HomesRenterScope, matchIds: string[]): Promise<HomesPropertyDetail[]> {
+  if (!matchIds.length) return [];
+  const now = new Date().toISOString();
+  const rows = new Map((await db.query<PropertyRow>(`${PROPERTY_SELECT} WHERE m.id=ANY($1::text[]) AND m.tenant_id=$2 AND m.seeker_participant_id=$3 AND s.status<>'deleted'`,[matchIds,scope.tenantId,scope.participantId])).map(row=>[row.id,row]));
+  const fees = await readHomesCostFees(db,scope.tenantId,[...rows.values()].map(row=>row.listing_id));
+  return matchIds.map(id=>{
+    const row = rows.get(id);
+    if (!row) throw new Error("Property unavailable for this Homes search.");
+    return propertyDetail(row,fees,now);
+  });
+}
+function isCurrentProperty(row: PropertyRow, now: string): boolean {
+  return ['eligible','interested','introduced'].includes(row.status) && row.listing_status==='published' && row.search_status==='active' && row.listing_version===row.live_listing_version && row.subscription_version===row.live_search_version && (!row.listing_expiry || row.listing_expiry>now) && (!row.search_expiry || row.search_expiry>now);
+}
+function propertyDetail(row: PropertyRow, fees: Map<string, HomesCostFee[]>, now: string): HomesPropertyDetail {
+  const costs = homesCostBreakdown({ rentMinorUnits: row.rent_minor_units===null ? undefined : Number(row.rent_minor_units),rentPeriod: row.rent_period??undefined,rentPeriodsDueUpfront: row.rent_periods_due_upfront??undefined,feesConfirmed:row.fees_confirmed,...(row.rental_costs_json ? {rentalCosts:JSON.parse(row.rental_costs_json)} : {})},fees.get(row.listing_id)??[]);
   const media: HomesPropertyDetail["media"] = [];
-  return { id:row.id,listingId:row.listing_id,area:publicHomesAreaLabel(row.area_label)??'Area unknown',apartmentType:row.apartment_type??'Type unknown',source:`Supplier submitted`,observedAt:row.published_at,availableFrom:row.availability_date,reasons:JSON.parse(row.reason_json),current,saved:row.saved??false,note:row.note??'',costs,media };
+  return { id:row.id,listingId:row.listing_id,area:publicHomesAreaLabel(row.area_label)??'Area unknown',apartmentType:row.apartment_type??'Type unknown',source:`Supplier submitted`,observedAt:row.published_at,availableFrom:row.availability_date,reasons:JSON.parse(row.reason_json),current:isCurrentProperty(row,now),saved:row.saved??false,note:row.note??'',costs,media };
 }
 export async function listHomesProperties(db: AppDatabase, scope: HomesRenterScope, savedOnly = false): Promise<HomesPropertyDetail[]> {
   const ids = await db.query<{ id: string }>(`SELECT m.id FROM homes_matches m JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id LEFT JOIN homes_shortlist q ON q.match_id=m.id AND q.tenant_id=m.tenant_id AND q.participant_id=m.seeker_participant_id WHERE m.tenant_id=$1 AND m.seeker_participant_id=$2 AND s.status<>'deleted' ${savedOnly ? 'AND q.saved=TRUE' : "AND m.status IN ('eligible','interested','introduced')"} ORDER BY m.created_at DESC,m.id LIMIT 30`,[scope.tenantId,scope.participantId]);
