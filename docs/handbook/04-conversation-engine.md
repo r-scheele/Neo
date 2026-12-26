@@ -189,6 +189,12 @@ The confirmation control carries the action identity and digest. Execution reche
 
 “Publish this product” first displays the exact product, price, and stock. Only `Confirm publish` for that checkpoint can publish. Saving a form, adding a photo, sending free text, replaying an old button, or changing the draft invalidates that authority.
 
+### Declining
+
+On Homes WhatsApp, “Not now” on a confirmation offer cancels that pending confirmation for the same person and chat. The older confirm button, or its typed label, then changes nothing and says so. This covers the search action review, interest review, contact-sharing consent and photo or video permission, and it applies even when matching is off. Saying no to match alerts retires that offer in the same way, though a fresh typed opt-in still works.
+
+A button sent before this behaviour was added carries no confirmation id, so declining it cancels nothing and the confirmation lapses with its own window. While staff own a conversation, taps are ignored, including “Not now”. `whatsapp/neo-homes/test/homes-decline-confirmation.test.ts` checks these cases.
+
 ## Conversation state machines
 
 Neo has two related kinds of state machine:
