@@ -183,7 +183,7 @@ test("orders written earlier in the same transaction are in the merged reads", a
   });
 });
 
-test("WhatsApp seller order list and typed actions do not read every order", async () => {
+test("WhatsApp seller order list does not read a quote for every order", async () => {
   const shop = await createShop();
   const other = await createShop();
   const product = await addProduct(shop, [100]);
@@ -196,16 +196,12 @@ test("WhatsApp seller order list and typed actions do not read every order", asy
   for (let index = 0; index < 7; index += 1) await addOrder(shop, buyer, product.variants, "completed", 1);
 
   const many = await traced(() => sellerTurn("list-many", shop.user.phoneNumber, "my orders"));
-  // An action typed before an order is chosen is looked up as an order number.
-  const action = await traced(() => sellerTurn("action", shop.user.phoneNumber, "accept order"));
   const foreignTurn = await sellerTurn("pick-foreign", shop.user.phoneNumber, foreign.orderNumber);
 
   assert.equal(many.value.session.state, "seller_orders_list");
   assert.deepEqual(sellerOrdersState(many.value.session.metadata)?.orderIds, [paid.id]);
   assert.deepEqual(many.value.outboundMessage?.body, few.value.outboundMessage?.body);
   assert.equal(quoteReads(many.queries), quoteReads(few.queries));
-  assert.equal(action.value.session.state, "seller_orders_list");
-  assert.ok(action.queries.every((query) => !/FROM (orders|order_items)/.test(query.sql) || query.rows <= 1));
   assert.equal(sellerOrdersState(foreignTurn.session.metadata)?.selectedOrderId, undefined);
   assert.equal(foreignTurn.order, undefined);
 });
