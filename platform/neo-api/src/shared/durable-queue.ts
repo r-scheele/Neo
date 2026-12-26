@@ -187,7 +187,7 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
   });
 }
 
-export async function claimNextInboxEvent(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number } = {}): Promise<InboxEvent | undefined> {
+export async function claimNextInboxEvent(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number; busyConversations?: string[] } = {}): Promise<InboxEvent | undefined> {
   const now = options.now ?? new Date().toISOString();
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
@@ -198,6 +198,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
            WHERE ((event.status IN ('pending', 'retry') AND event.next_attempt_at <= $1)
              OR (event.status = 'processing' AND event.lease_expires_at <= $2))
            AND event.privacy_erased_at IS NULL
+           AND event.conversation_key <> ALL($7::text[])
            AND NOT EXISTS (
              SELECT 1 FROM inbox_events active
              WHERE active.conversation_key = event.conversation_key AND active.id <> event.id
@@ -217,7 +218,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
          UPDATE inbox_events event SET status = 'processing', attempts = event.attempts + 1,
            lease_owner = $4, lease_expires_at = $5, error_type = NULL, error_message = NULL, updated_at = $6
          FROM candidate WHERE event.id = candidate.id RETURNING event.*`,
-        [now, now, now, workerId, leaseExpiresAt, now],
+        [now, now, now, workerId, leaseExpiresAt, now, options.busyConversations ?? []],
       );
       if (!claimed) return undefined;
       const event = mapInbox(claimed);
@@ -245,7 +246,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
 }
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean; busyAggregates?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
@@ -264,6 +265,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND ($6 OR command.command_type <> 'neo_scheduled_action')
            AND ($10 OR command.command_type <> 'neo_notification')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
+           AND command.aggregate_type || ':' || command.aggregate_id <> ALL($11::text[])
            AND NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -292,7 +294,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
          RETURNING command.*, candidate.lease_exhausted`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true],
+        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true,
+          options.busyAggregates ?? []],
       );
       if (!claimed) return undefined;
       const command = mapOutbox(claimed);
@@ -403,7 +406,9 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
 }
 
 export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: unknown, now: string = new Date().toISOString()): Promise<InboxEvent> {
-  const terminal = event.attempts >= event.maxAttempts || !isTransientProviderFailure(error);
+  // A handler whose connection dropped before it saved anything can run again. After a save it may repeat an answer, so it stays visible.
+  const nothingSaved = (error as { nothingSaved?: boolean } | null)?.nothingSaved === true;
+  const terminal = event.attempts >= event.maxAttempts || !(nothingSaved || isTransientProviderFailure(error));
   const status: InboxStatus = terminal ? "dead_letter" : "retry";
   const next = terminal ? now : retryAt(event.attempts, now, event.id);
   return await db.transaction(async (transaction) => {
@@ -546,6 +551,45 @@ export type ScheduledOutboxHandler = {
   recordFailure: (db: AppDatabase, command: OutboxCommand, now: string) => Promise<void>;
 };
 
+export type WorkerLane = {
+  claim<T>(kind: "inbox" | "outbox", next: (busy: string[]) => Promise<T | undefined>, key: (work: T) => string): Promise<T | undefined>;
+  close(): void;
+};
+
+/**
+ * Lanes run worker passes side by side in one process. Each lane holds one piece of work at a time. No lane claims a
+ * conversation or aggregate another lane still holds, even after its lease lapses. With two or more lanes, neither
+ * inbox handlers nor outbox sends can fill them all.
+ */
+export function createWorkerLanes(count: number): () => WorkerLane {
+  const limit = Math.max(1, count - 1);
+  const held = { inbox: new Set<string>(), outbox: new Set<string>() };
+  let claims: Promise<unknown> = Promise.resolve();
+  return () => {
+    let release = () => {};
+    return {
+      claim(kind, next, key) {
+        release();
+        release = () => {};
+        // One claim at a time, so the held keys are complete when the query reads them.
+        const claimed = claims.then(async () => {
+          if (held[kind].size >= limit) return undefined;
+          const work = await next([...held[kind]]);
+          if (work) {
+            const name = key(work);
+            held[kind].add(name);
+            release = () => { held[kind].delete(name); };
+          }
+          return work;
+        });
+        claims = claimed.catch(() => undefined);
+        return claimed;
+      },
+      close() { release(); },
+    };
+  };
+}
+
 export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   inbox: (event: InboxEvent) => Promise<unknown> | unknown;
   outbox: (command: OutboxCommand) => Promise<OutboxHandlerResult | void> | OutboxHandlerResult | void;
@@ -554,10 +598,12 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
   notificationsEnabled?: boolean;
 }, options: {
-  workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void;
+  workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void; lane?: WorkerLane;
 } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
-  const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
+  const lane = options.lane ?? createWorkerLanes(1)();
+  const inbox = await lane.claim("inbox", (busyConversations) => claimNextInboxEvent(db, workerId, { now: options.now, busyConversations }),
+    (event) => event.conversationKey);
   if (inbox) {
     try {
       // Erasure may have emptied the event after the claim. Under the conversation lock the
@@ -571,10 +617,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       await failInboxEvent(db, await getInboxEvent(db, inbox.id), error, options.now);
     }
   }
-  const outbox = await claimNextOutboxCommand(db, workerId, {
+  const outbox = await lane.claim("outbox", (busyAggregates) => claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
-    includeNotifications: handlers.notificationsEnabled,
-  });
+    includeNotifications: handlers.notificationsEnabled, busyAggregates,
+  }), (command) => `${command.aggregateType}:${command.aggregateId}`);
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
     await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
   } else if (outbox?.status === "processing") {
@@ -1265,7 +1311,8 @@ export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
+  // "Conversation state conflict;": another lane changed the chat first, and the handler rolled back.
+  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network|^Conversation state conflict;/i.test(message);
 }
 export function isAmbiguousProviderFailure(error: unknown): boolean {
   if (error instanceof AmbiguousProviderError) return true;

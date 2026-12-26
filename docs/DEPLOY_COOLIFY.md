@@ -68,6 +68,7 @@ DATABASE_URL=postgresql://neo:change-me@postgres.internal:5432/neo
 AUTH_SESSION_SECRET=
 TRUSTED_PROXY_HOPS=
 PROCESS_ROLE=all
+WORKER_LANES=1
 WHATSAPP_DELIVERY_MODE=outbox
 PAYMENT_DELIVERY_MODE=outbox
 LOGISTICS_DELIVERY_MODE=outbox
@@ -115,6 +116,8 @@ PAYOUT_PROVIDER=paystack
 When the Dojah agreement, credentials, seller consent notice, published verification Flow, or exact certification evidence is incomplete, deploy with `NIN_PROVIDER=disabled`, omit `DOJAH_APP_ID`, `DOJAH_PRIVATE_KEY`, `IDENTITY_CREDENTIAL_VERSION`, and `META_WHATSAPP_VERIFICATION_FLOW_ID`, and leave seller identity verification unavailable. This is the production fail-closed boundary; never use placeholder credentials or the mock NIN provider in production.
 
 Keep one `PROCESS_ROLE=all` instance. After the Postgres parity plus live callback drills pass in the deployed environment, web and worker replicas may be separated. Outside the explicit invite-only beta below, set the commerce-write kill switch to `true` only after live callback, provider-idempotency, and reconciliation drills pass. Keep `PAYOUT_TRANSFERS_ENABLED=false` until the Paystack payout target is certified and the funded real-money lane is explicitly enabled. Live refunds still require exact environment/provider/adapter/credential/callback certification.
+
+`WORKER_LANES` sets how many queued items one process works on at once (1 to 4, default 1). Each lane can hold up to two of the ten database connections that HTTP requests also use. Lanes in one process never share a conversation or an outbox aggregate, and periodic sweeps run in one lane at a time. Try 3 in staging before production; 2 gives no gain for two slow conversations. Conversations that change the same product or order run together from 3 lanes up, and the row locks described in `handbook/05-commerce-workflows.md` keep their stock and status right. When the database connection drops while an incoming message is being handled, a message that had saved nothing yet is tried again. One that had already saved something becomes a dead letter, because a second run could repeat it; its reply may still have been sent. A drop while the finished message is being marked as done also leaves a dead letter, although nothing was lost. An incoming message that loses a database deadlock is also dead-lettered. The server logs its lane count when it starts. Watch dead letters after raising it. Set it back to 1 and restart to return to one item at a time.
 
 `WHATSAPP_NUMBER_ROUTES` is an optional JSON array that binds each exact Meta WABA and `phone_number_id` to one tenant, vertical, environment, display number, credential version, versioned event/turn contracts, and feature/template/Flow/evidence profiles. The route domain also derives its approved public identity: Commerce is `Neo Commerce`; Homes is `Neo Homes`. Commerce and Homes must declare different display numbers and different `phone_number_id` values; duplicates fail startup even when the WABAs differ. When the array is absent, the configured `META_WHATSAPP_BUSINESS_ACCOUNT_ID`, `META_WHATSAPP_PHONE_NUMBER_ID`, and optional `META_WHATSAPP_DISPLAY_PHONE_NUMBER` become the single backward-compatible Commerce route. That fallback can never activate Homes.
 

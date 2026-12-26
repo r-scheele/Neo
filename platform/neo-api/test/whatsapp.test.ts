@@ -10,7 +10,7 @@ import { createProduct, createProductVariant, getProduct, getProductVariant, inv
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { createCreatorProfile } from "../src/commerce/creators";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { ProviderResponseError, type DeliveryMode } from "../src/shared/durable-queue";
+import { getInboxEvent, ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, type DeliveryMode } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createGroupDeal } from "../src/commerce/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/shared/whatsapp-flow-contracts";
@@ -6433,6 +6433,70 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.outboundMessage, undefined);
     assert.equal((await messageEventsForSession(db, ordered.session.id)).length, afterEvents.length);
+  });
+});
+
+test("a payment notice keeps what the buyer's message saved at the same moment", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-notice-race-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-notice-race-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-notice-race-3", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const { order, session } = await createDownstreamOrderFixture(db, search.session);
+    const payment = await paymentForOrder(db, order!.id);
+    const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+    try {
+      let notice!: ReturnType<typeof processWhatsAppPaymentWebhook>;
+      let waited = false;
+      await other.transaction(async (turn) => {
+        await turn.execute("UPDATE chat_sessions SET metadata_json = jsonb_set(metadata_json::jsonb, '{buyerDiscovery,query}', '\"beans\"')::text WHERE id = $1", [session.id]);
+        let ended = false;
+        notice = processWhatsAppPaymentWebhook(db, { payload: { eventId: "notice-race", providerReference: payment!.providerReference, status: "confirmed", confirmedAt: "2026-07-04T12:00:00.000Z" } });
+        notice.catch(() => undefined).finally(() => { ended = true; });
+        while (!ended && !waited) {
+          waited = Boolean(await turn.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1"));
+          if (!waited) await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      });
+      assert.equal((await notice).order.status, "paid");
+      assert.ok(waited, "the notice must have waited for the message");
+      const { buyerDiscovery } = (await getChatSession(db, session.id)).metadata as { buyerDiscovery?: { query?: string; step?: string } };
+      assert.deepEqual([buyerDiscovery?.query, buyerDiscovery?.step], ["beans", "paid"]);
+    } finally {
+      await other.close();
+    }
+  });
+});
+
+test("a message that read the chat before a payment notice starts again and keeps the order paid", async () => {
+  await withWhatsAppDb(async (db) => {
+    await registerSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-overtaken-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-overtaken-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-overtaken-3", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const { order, session } = await createDownstreamOrderFixture(db, search.session);
+    const payment = await paymentForOrder(db, order!.id);
+    const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+    try {
+      let paid = false;
+      const provider = { ...mockWhatsAppProvider, async sendMessage(message: Parameters<typeof mockWhatsAppProvider.sendMessage>[0]) {
+        if (!paid) await processWhatsAppPaymentWebhook(other, { payload: { eventId: "overtaken", providerReference: payment!.providerReference, status: "confirmed", confirmedAt: "2026-07-04T12:00:00.000Z" } });
+        paid = true;
+        return await mockWhatsAppProvider.sendMessage(message);
+      } };
+      const rawBody = JSON.stringify({ eventId: "wa-event-overtaken-4", providerMessageId: "wa-event-overtaken-4", fromPhoneNumber: "+2348022222222", messageType: "text", body: "Hello" });
+      const { event } = await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: "wa-event-overtaken-4", conversationKey: "+2348022222222", payload: {} });
+      const handle = (now?: string) => runDurableWorkerOnce(db, { inbox: () => ingestWhatsAppWebhook(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: testConversationPlanner({}) }), outbox: () => {} }, { now });
+      await handle();
+      assert.ok(paid);
+      assert.equal((await getInboxEvent(db, event.id)).status, "retry");
+      await handle(new Date(Date.now() + 60_000).toISOString());
+      assert.equal((await getInboxEvent(db, event.id)).status, "completed");
+      const { buyerDiscovery } = (await getChatSession(db, session.id)).metadata as { buyerDiscovery?: { step?: string } };
+      assert.equal(buyerDiscovery?.step, "paid");
+    } finally {
+      await other.close();
+    }
   });
 });
 

@@ -13,7 +13,7 @@ import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, com
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
-import { NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
+import { createWorkerLanes, NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
 import { buildNeoBookingOutboxHandler, handoffNeoBookingNotice, NEO_BOOKING_COMMAND_CONTRACT } from "../neo-core/bookings";
 import { drainHomesMediaCleanup } from "../homes/homes-media-variants";
@@ -427,7 +427,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     recordFailure: (db, command, now) => scheduledHandler(command).recordFailure(db, command, now),
   };
   const workerId = randomUUID();
-  let workerRunning = false;
+  const workerLanes = env.WORKER_LANES ?? 1;
+  const openLane = createWorkerLanes(workerLanes);
+  let activeLanes = 0;
+  let sweeping = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
   let lastNeoDocumentCleanup = 0;
@@ -441,68 +444,78 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   checkpoint();
   const checkpointInterval = telemetryWriter ? setInterval(checkpoint, 5_000) : undefined;
   checkpointInterval?.unref();
+  // One lane at a time runs the periodic sweeps, so none overlaps itself.
+  const runSweeps = async () => {
+    sweeping = true;
+    try {
+      if (Date.now() - lastHomesMediaCleanup >= 30_000) {
+        lastHomesMediaCleanup = Date.now();
+        await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
+        lastNeoDocumentCleanup = Date.now();
+        await purgeExpiredProfileMemory(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", durableWorkerFailureCode(error));
+        });
+        const logCleanupFailure = (error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", durableWorkerFailureCode(error));
+        };
+        await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
+        await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
+        lastIdentityProofPurge = Date.now();
+        telemetryWriter?.prune(new Date(lastIdentityProofPurge).toISOString());
+        await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Identity proof purge failed", durableWorkerFailureCode(error));
+        });
+        // Each hold is released on its own; a failing one is named by its opaque ID only.
+        await releaseExpiredHomesErasureHolds(db).then((sweep) => {
+          if (env.APP_ENV === "test") return;
+          if (sweep.failed.length) console.error("Homes erasure hold releases failed", sweep.failed.length,
+            sweep.failed.map(({ holdId }) => holdId).filter(isOpaqueHoldId));
+          // A hold past its expiry by more than a sweep interval breaks the 90-day promise: count and IDs only.
+          if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.filter(isOpaqueHoldId));
+        }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
+        lastWorkflowDeadlineSweep = Date.now();
+        await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
+        lastNeoCampaignSweep = Date.now();
+        await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
+        lastNotificationSweep = Date.now();
+        await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo notification digest sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+    } finally {
+      sweeping = false;
+    }
+  };
   const runWorker = async () => {
-    if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
-    workerRunning = true;
-    input.onWorkerStateChange?.(true);
+    if (activeLanes >= workerLanes || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
+    activeLanes += 1;
+    if (activeLanes === 1) input.onWorkerStateChange?.(true);
+    const lane = openLane();
     try {
       await guardDurableWorkerPass(async () => {
-        if (Date.now() - lastHomesMediaCleanup >= 30_000) {
-          lastHomesMediaCleanup = Date.now();
-          await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
-        }
-        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
-          lastNeoDocumentCleanup = Date.now();
-          await purgeExpiredProfileMemory(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", durableWorkerFailureCode(error));
-          });
-          const logCleanupFailure = (error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", durableWorkerFailureCode(error));
-          };
-          await purgeExpiredNeoDocuments(db, uploadStorage, { limit: 5, onRetry: logCleanupFailure }).catch(logCleanupFailure);
-          await sweepNeoDocumentMessages(db, { now: new Date().toISOString(), limit: 5 }).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo document reminder sweep failed", durableWorkerFailureCode(error));
-          });
-        }
-        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastIdentityProofPurge >= 60 * 60_000) {
-          lastIdentityProofPurge = Date.now();
-          telemetryWriter?.prune(new Date(lastIdentityProofPurge).toISOString());
-          await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Identity proof purge failed", durableWorkerFailureCode(error));
-          });
-          // Each hold is released on its own; a failing one is named by its opaque ID only.
-          await releaseExpiredHomesErasureHolds(db).then((sweep) => {
-            if (env.APP_ENV === "test") return;
-            if (sweep.failed.length) console.error("Homes erasure hold releases failed", sweep.failed.length,
-              sweep.failed.map(({ holdId }) => holdId).filter(isOpaqueHoldId));
-            // A hold past its expiry by more than a sweep interval breaks the 90-day promise: count and IDs only.
-            if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.filter(isOpaqueHoldId));
-          }).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", durableWorkerFailureCode(error));
-          });
-        }
-        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
-          lastWorkflowDeadlineSweep = Date.now();
-          await sweepNeoWorkflowDeadlines(db).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo workflow deadline sweep failed", durableWorkerFailureCode(error));
-          });
-        }
-        if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoCampaignSweep >= 1_000) {
-          lastNeoCampaignSweep = Date.now();
-          await sweepNeoCommunicationCampaigns(db, { now: new Date().toISOString() }, campaignAdapters).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
-          });
-        }
-        if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
-          lastNotificationSweep = Date.now();
-          await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
-            if (env.APP_ENV !== "test") console.error("Neo notification digest sweep failed", durableWorkerFailureCode(error));
-          });
-        }
+        if (!sweeping) await runSweeps();
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, notificationsEnabled }, { workerId });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, notificationsEnabled }, { workerId, lane });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
@@ -523,8 +536,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         }
       }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
-      workerRunning = false;
-      input.onWorkerStateChange?.(false);
+      lane.close();
+      activeLanes -= 1;
+      if (activeLanes === 0) input.onWorkerStateChange?.(false);
     }
   };
   const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
@@ -1124,7 +1138,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     if (workerInterval) clearInterval(workerInterval);
     if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
-      if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
+      if (activeLanes > 0) { setTimeout(closeWhenIdle, 5); return; }
       void stopTelemetry().then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }
@@ -1185,6 +1199,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const server = createAppServer({ db, env });
   server.once("close", () => { void db.close(); });
 
+  if (env.PROCESS_ROLE !== "web") console.log(`Neo worker lanes: ${env.WORKER_LANES ?? 1}`);
   if (env.PROCESS_ROLE === "worker") {
     console.log("Neo durable worker running without an HTTP listener.");
   } else {
