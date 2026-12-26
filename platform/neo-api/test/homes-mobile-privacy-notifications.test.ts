@@ -37,6 +37,7 @@ import {
 import { listHomesListingReports, listHomesReportReasons, submitHomesListingReport } from "../src/homes/mobile-privacy-notifications/reports";
 import { authorizeHomesNotificationTarget } from "../src/homes/mobile-privacy-notifications/targets";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../src/homes/mobile-privacy-notifications/routes";
+import { syncHomesMobileNotifications } from "../src/homes/mobile-privacy-notifications/events";
 import type { HomesMobilePrivacyRouteContext, HomesMobilePrivacySession } from "../src/homes/mobile-privacy-notifications/types";
 
 import { withHomesCapabilityDispatchGate } from "../src/shared/platform/homes-capability-dispatch";
@@ -790,6 +791,174 @@ test("canonical match, interest and mutual-consent events populate only their pa
     assert.equal((await inbox(lister)).filter(n=>n.kind==="connection_update").length,1);
     assert.equal((await inbox(stranger)).length,0);
     assert.equal((await inbox(lister)).length,2);
+  } finally {await db.close();}
+});
+
+test("a notification backlog is saved in one write with the same rules, order and duplicate guard", async () => {
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const seeker=await seedParticipant(db,"+2348000000980"),lister=await seedParticipant(db,"+2348000000981");
+    const listing=await seedListing(db,lister,9,7);
+    const live=await seedSearch(db,seeker,"+2348000000980",true,"backlog-live"),withdrawn=await seedSearch(db,seeker,"+2348000000980",true,"backlog-withdrawn");
+    await setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:withdrawn.id,consent:false,sourceEventId:"backlog-withdraw",now:NOW});
+    const liveMatch=await seedMatch(db,listing,live,seeker,lister),withdrawnMatch=await seedMatch(db,listing,withdrawn,seeker,lister);
+    const addEvents=async(type:"declined"|"alert",matchId:string,count:number)=>{
+      const alertId=randomUUID();
+      if(type==="alert")await db.execute(`INSERT INTO homes_match_alerts (id,tenant_id,match_id,recipient_participant_id,route_id,conversation_identity,eligibility_digest,status,idempotency_key,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'homes-primary','backlog',$1,'delivered',$1,$5,$5)`,[alertId,TENANT,matchId,seeker,NOW]);
+      await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+        SELECT gen_random_uuid()::text,$1,$2,$3,'fixture',$4,gen_random_uuid()::text,'test','{}',$5 FROM generate_series(1,$6::int)`,
+        [TENANT,type==="alert"?"alert":"match",type==="alert"?alertId:matchId,type==="alert"?"match_alert_queued":"introduction_declined",NOW,count]);
+    };
+    let statements=0;
+    const counted:AppDatabase={dialect:db.dialect,query:(sql,params)=>{statements++;return db.query(sql,params);},queryOne:(sql,params)=>{statements++;return db.queryOne(sql,params);},
+      execute:(sql,params)=>{statements++;return db.execute(sql,params);},transaction:db.transaction.bind(db),
+      withAdvisoryLock:db.withAdvisoryLock.bind(db),close:async()=>{}};
+    const sync=async(participantId=seeker,on=counted)=>{statements=0;return syncHomesMobileNotifications(on,{tenantId:TENANT,participantId,now:NOW});};
+    const saved=()=>db.query<{status:string;kind:string;title:string;count:number}>("SELECT kind,status,title,COUNT(*)::int AS count FROM homes_mobile_notifications WHERE participant_id=$1 GROUP BY 1,2,3 ORDER BY 1,2,3",[seeker]);
+
+    assert.equal(await sync(),0);
+    assert.equal(statements,1,"an open with nothing new stays one read");
+    await addEvents("alert",liveMatch.id,20);await addEvents("alert",withdrawnMatch.id,20);await addEvents("declined",liveMatch.id,20);
+    assert.equal(await sync(),40);
+    assert.ok(statements<=4,`60 events took ${statements} statements`);
+    assert.deepEqual(await saved(),[
+      {kind:"connection_update",status:"queued",title:"Introduction update",count:20},
+      {kind:"match_alert",status:"queued",title:"New apartment match",count:20},
+      {kind:"match_alert",status:"suppressed",title:"Notification paused",count:20},
+    ]);
+    const inbox=await listHomesDeviceNotifications(db,{tenantId:TENANT,participantId:seeker,limit:200});
+    assert.ok(inbox.every(item=>item.deepLink===`/homes/privacy-notifications/notification/${item.id}`));
+    const inEventOrder=await db.query<{id:string}>("SELECT id FROM homes_mobile_notifications WHERE participant_id=$1 AND status='queued' ORDER BY idempotency_key DESC",[seeker]);
+    assert.deepEqual(inbox.map(item=>item.id),inEventOrder.map(row=>row.id));
+
+    // Two opens at once: every event is saved and counted exactly once.
+    await addEvents("declined",liveMatch.id,150);
+    const both=await Promise.all([sync(seeker,db),sync(seeker,db)]);
+    assert.equal(both[0]!+both[1]!,150);
+    assert.equal((await saved())[0]!.count,170);
+    assert.equal(await sync(),0);
+
+    // Expiry compares as plain text, the same in the batch and in the single path: a lower-case t sorts after T, so this counts as later than NOW.
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at='2026-10-21t09:00:00.000Z' WHERE id=$1",[live.id]);
+    await addEvents("alert",liveMatch.id,1);
+    assert.equal(await sync(),1);
+    assert.equal((await enqueueHomesDeviceNotification(db,{tenantId:TENANT,participantId:seeker,kind:"match_alert",targetType:"match",targetId:liveMatch.id,searchId:live.id,idempotencyKey:"backlog-expiry",now:NOW})).created,true);
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at=$2 WHERE id=$1",[live.id,NOW]);
+    await addEvents("alert",liveMatch.id,1);
+    assert.equal(await sync(),0,"a search that expires now is no longer live");
+    await db.execute("UPDATE homes_search_subscriptions SET expires_at=NULL WHERE id=$1",[live.id]);
+
+    // Consent is read by the write itself, so a withdrawal after the events were found still counts.
+    await addEvents("alert",liveMatch.id,20);
+    const withdrawing:AppDatabase={...counted,query:async(sql,params)=>{
+      if(sql.includes("INSERT INTO homes_mobile_notifications"))await setHomesSearchAlertConsent(db,{tenantId:TENANT,participantId:seeker,searchId:live.id,consent:false,sourceEventId:"backlog-race",now:NOW});
+      return db.query(sql,params);
+    }};
+    assert.equal(await sync(seeker,withdrawing),0);
+    assert.equal((await saved()).filter(row=>row.kind==="match_alert"&&row.status==="queued").length,0);
+
+    // An unusable event reports the same error and leaves the events before it saved.
+    const blank={id:" "};
+    await db.execute(`INSERT INTO homes_matches (id,tenant_id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,lister_participant_id,status,eligibility_digest,reason_json,annual_total_minor_units,created_at,updated_at)
+      SELECT $1,tenant_id,listing_id,listing_version+1,subscription_id,subscription_version,seeker_participant_id,lister_participant_id,status,eligibility_digest,reason_json,annual_total_minor_units,created_at,updated_at FROM homes_matches WHERE id=$2`,[blank.id,liveMatch.id]);
+    for(const [id,matchId] of [["00000000-first",liveMatch.id],["00000001-unusable",blank.id],["00000002-after",liveMatch.id]])
+      await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+        VALUES ($1,$2,'match',$3,'fixture','introduction_declined',$1,'test','{}',$4)`,[id,TENANT,matchId,NOW]);
+    await assert.rejects(()=>sync(),/Homes notification needs a target\./);
+    assert.deepEqual((await db.query<{idempotency_key:string}>("SELECT idempotency_key FROM homes_mobile_notifications WHERE participant_id=$1 AND idempotency_key LIKE 'canonical:0000000_-%'",[seeker])).map(row=>row.idempotency_key),[`canonical:00000000-first:${seeker}`]);
+  } finally {await db.close();}
+});
+
+test("a notification backlog keeps every rule about who is told what", async () => {
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const seeker=await seedParticipant(db,"+2348000000995"),lister=await seedParticipant(db,"+2348000000996"),other=await seedParticipant(db,"+2348000000997");
+    const live=await seedSearch(db,seeker,"+2348000000995",true,"rules-live"),paused=await seedSearch(db,seeker,"+2348000000995",true,"rules-paused"),foreign=await seedSearch(db,other,"+2348000000997",true,"rules-foreign");
+    await db.execute("UPDATE homes_search_subscriptions SET status='paused' WHERE id=$1",[paused.id]);
+    const listing=await seedListing(db,lister,9,7);
+    const [liveMatch,pausedMatch,foreignMatch]=[await seedMatch(db,listing,live,seeker,lister),await seedMatch(db,listing,paused,seeker,lister),await seedMatch(db,listing,foreign,seeker,lister)];
+    const event=(id:string,subjectType:string,subjectId:string,type:string)=>db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at)
+      VALUES ($1,$2,$3,$4,'fixture',$5,$1,'test','{}',$6)`,[id,TENANT,subjectType,subjectId,type,NOW]);
+    for(const [id,matchId,status] of [["alert-live",liveMatch.id,"delivered"],["alert-already-suppressed",liveMatch.id,"suppressed"],["alert-paused-search",pausedMatch.id,"delivered"],["alert-foreign-search",foreignMatch.id,"delivered"]] as const) {
+      await db.execute(`INSERT INTO homes_match_alerts (id,tenant_id,match_id,recipient_participant_id,route_id,conversation_identity,eligibility_digest,status,idempotency_key,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'homes-primary','rules',$1,$5,$1,$6,$6)`,[id,TENANT,matchId,seeker,status,NOW]);
+      await event(id,"alert",id,"match_alert_queued");
+    }
+    await db.execute(`INSERT INTO homes_interests (id,tenant_id,match_id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,status,review_digest,created_at,updated_at)
+      SELECT 'interest',tenant_id,id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,'expressed','fixture',$2,$2 FROM homes_matches WHERE id=$1`,[liveMatch.id,NOW]);
+    await event("interest","interest","interest","interest_expressed");
+    await event("declined","match",liveMatch.id,"introduction_declined");
+    await updateHomesNotificationPreference(db,{tenantId:TENANT,participantId:seeker,kind:"connection_update",enabled:false,now:NOW});
+    const opened=async(participantId:string)=>{
+      const queued=await syncHomesMobileNotifications(db,{tenantId:TENANT,participantId,now:NOW});
+      const rows=await db.query<{event:string;status:string}>("SELECT split_part(idempotency_key,':',2) AS event,status FROM homes_mobile_notifications WHERE participant_id=$1",[participantId]);
+      return {queued,...Object.fromEntries(rows.map(row=>[row.event,row.status]))};
+    };
+    // Muted, paused and someone else's search are saved as suppressed. Suppressed alerts and the lister's request are not saved.
+    assert.deepEqual(await opened(seeker),{queued:1,"alert-live":"queued","alert-paused-search":"suppressed","alert-foreign-search":"suppressed",declined:"suppressed"});
+    // Alerts belong to their recipient only.
+    assert.deepEqual(await opened(lister),{queued:2,interest:"queued",declined:"queued"});
+  } finally {await db.close();}
+});
+
+test("opening notifications never deadlocks with a pause, deletion or erasure, and never waits for an alert being sent", { timeout: 180_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const { dispatchHomesMatchAlert, evaluateHomesListingMatches } = await import("../src/homes/homes-matching");
+    const { deleteHomesParticipantData } = await import("../src/homes/homes-privacy");
+    const { homesErasureAuthority } = await import("./homes-erasure-fixture");
+    const lister=await seedParticipant(db,"+2348000000989");
+    const personWithAlert=async(phone:string,tag:string)=>{
+      const participantId=await seedParticipant(db,phone),search=await seedSearch(db,participantId,phone,true,tag),listing=await seedListing(db,lister,9,7);
+      const evaluated=await evaluateHomesListingMatches(db,{tenantId:TENANT,listingId:listing.id,subscriptionId:search.id,routeId:"homes-primary",channelAddress:{businessAccountId:"fixture-waba",phoneNumberId:"fixture-phone"},sourceEventId:`listing-${tag}`,traceId:"test",now:NOW});
+      assert.equal(evaluated.queuedAlerts,1);
+      const {version}=(await db.queryOne<{version:number}>("SELECT version FROM homes_search_subscriptions WHERE id=$1",[search.id]))!;
+      return {participantId,version,scope:{tenantId:TENANT,actorId:phone,participantId,subscriptionId:search.id,conversationIdentity:`homes-primary:${phone}:${tag}`}};
+    };
+    const open=(on:AppDatabase,participantId:string)=>syncHomesMobileNotifications(on,{tenantId:TENANT,participantId,now:NOW});
+
+    // The same database, with one kind of read passed through a hook, inside transactions too.
+    const hooked=(on:AppDatabase,method:"query"|"queryOne",hook:(sql:string,run:()=>Promise<unknown>)=>Promise<unknown>):AppDatabase=>new Proxy(on,{get(target,key){
+      const value=Reflect.get(target,key) as unknown;
+      if(key===method)return (sql:string,params?:unknown[])=>hook(sql,()=>target[method](sql,params));
+      if(key==="transaction")return (action:(tx:AppDatabase)=>Promise<unknown>)=>target.transaction(tx=>action(hooked(tx,method,hook)));
+      return typeof value==="function"?value.bind(target):value;
+    }});
+    for(const [index,kind] of (["pause_search","delete_search","erasure"] as const).entries()) {
+      const person=await personWithAlert(`+234800000099${index}`,`race-${kind}`);
+      // The other side stops once it holds the person's row and goes on to the search only after the save has started.
+      let start!:()=>void,holds!:()=>void,proceed!:()=>void;
+      const started=new Promise<void>(resolve=>{start=resolve;}),holding=new Promise<void>(resolve=>{holds=resolve;}),saving=new Promise<void>(resolve=>{proceed=resolve;});
+      const paused=(on:AppDatabase):AppDatabase=>hooked(on,"queryOne",async(sql,run)=>{const row=await run();if(/FROM homes_participants .*FOR UPDATE/s.test(sql)){holds();await saving;}return row;});
+      let change:(on:AppDatabase)=>Promise<unknown>;
+      if(kind==="erasure") {
+        const authority=await homesErasureAuthority(db,TENANT,person.participantId);
+        change=on=>deleteHomesParticipantData(on,{tenantId:TENANT,participantId:person.participantId,actorId:"fixture",sourceEventId:"race-erasure",traceId:"test",authority,now:NOW});
+      } else {
+        const review=await stageHomesSearchAction(db,{...person.scope,action:kind,expectedVersion:person.version,sourceEventId:`review-${kind}`,traceId:"test",expiresAt:"2026-10-21T11:00:00.000Z",now:NOW});
+        change=on=>confirmHomesSearchAction(on,{...person.scope,action:kind,token:review.token,confirmationEventId:`confirm-${kind}`,traceId:"test",now:NOW});
+      }
+      const changed=started.then(()=>change(paused(db))).finally(()=>holds());
+      const racing=(on:AppDatabase):AppDatabase=>hooked(on,"query",async(sql,run)=>{if(sql.includes("INSERT INTO homes_mobile_notifications")){start();await holding;setTimeout(proceed,200);}return run();});
+      const [opened,other]=await Promise.allSettled([open(racing(db),person.participantId).finally(()=>{start();proceed();}),changed]);
+      assert.equal(other.status==="rejected"?String(other.reason):"done","done",kind);
+      assert.equal(opened.status==="rejected"?String(opened.reason):opened.value,kind==="erasure"?0:1,kind);
+      assert.equal((await db.query("SELECT id FROM homes_mobile_notifications WHERE participant_id=$1",[person.participantId])).length,kind==="erasure"?0:1,`${kind}: rows kept`);
+      assert.equal((await db.queryOne<{status:string}>("SELECT status FROM homes_search_subscriptions WHERE id=$1",[person.scope.subscriptionId]))?.status,kind==="pause_search"?"paused":"deleted");
+    }
+
+    const person=await personWithAlert("+2348000000993","race-send");
+    const row=(await db.queryOne<{id:string;trace_id:string;canonical_payload_json:string}>("SELECT o.* FROM homes_match_alerts a JOIN outbox_commands o ON o.id=a.outbox_command_id WHERE a.recipient_participant_id=$1",[person.participantId]))!;
+    let sending!:()=>void,finish!:()=>void;
+    const inSend=new Promise<void>(resolve=>{sending=resolve;}),sent=new Promise<void>(resolve=>{finish=resolve;});
+    const dispatch=dispatchHomesMatchAlert(db,{id:row.id,tenantId:TENANT,traceId:row.trace_id,createdAt:NOW,payload:JSON.parse(row.canonical_payload_json)} as Parameters<typeof dispatchHomesMatchAlert>[1],
+      async()=>{sending();await sent;return {providerMessageId:"mock",rawPayload:{}} as never;});
+    await Promise.race([inSend,dispatch]);
+    const opening=open(db,person.participantId);
+    try { assert.equal(await Promise.race([opening,new Promise(resolve=>setTimeout(()=>resolve("waited for the send"),10_000))]),1); }
+    finally { finish();await Promise.all([dispatch,opening]); }
   } finally {await db.close();}
 });
 
