@@ -130,6 +130,8 @@ Before creating the pending checkout, Neo re-reads:
 
 A changed fact invalidates the old review and produces a fresh one.
 
+The public web checkout page sells one item and has no saved review. Its form carries the option and the price the buyer was shown. The server never charges that price; it only compares. If the real price is now higher, or that option can no longer be bought, no order, stock hold or payment is kept, and the same page comes back with the typed details, the old and new amounts, and one button to go on. A lower price is sold without asking. A page without these fields works as before.
+
 ## Order state
 
 The order lifecycle is explicit because payment, seller fulfilment, delivery, cancellation, and refunds have different legal transitions.

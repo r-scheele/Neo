@@ -777,6 +777,203 @@ test("web checkout names the option it shows and sells that one or none", async 
   });
 });
 
+/** A checkout form as a browser holds it: what the buyer types, plus the hidden fields of the page it was served on. */
+async function openCheckoutForm(db: AppDatabase, options: { env?: Partial<RuntimeEnv>; paymentProvider?: PaymentProvider } = {}) {
+  const fixture = await createStoreFixture(db);
+  const variantId = (await getPublicProductPage(db, fixture.storeSlug, fixture.productId))!.selected.variant.id;
+  const server = createAppServer({ db, env: { ...testEnv, ...options.env }, paymentProvider: options.paymentProvider });
+  const url = `${await listen(server)}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout?ref=ADA10`;
+  const typed = { buyerName: 'Ada "Bee" <Buyer>', phoneNumber: "+2348090001111", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", quantity: "2" };
+  const hidden = (html: string) => Object.fromEntries([...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((match) => [match[1]!, match[2]!]));
+  return {
+    fixture, server, hidden, variantId,
+    open: async () => hidden(await (await fetch(url)).text()),
+    send: async (fields: Record<string, string>, query = "") => {
+      const { affiliateCode: _unregistered, ...rest } = fields;
+      const response = await fetch(url.replace("?ref=ADA10", query), { method: "POST", body: new URLSearchParams({ ...typed, paymentMethod: "bank_transfer", ...rest }) });
+      const html = await response.text();
+      if (response.status === 400) assert.equal(response.headers.get("cache-control"), "private, no-store");
+      return { status: response.status, html };
+    },
+    setPrice: async (price: number, id = variantId) => { await db.execute("UPDATE product_variants SET price = $1 WHERE id = $2", [price, id]); },
+    written: async () => await db.queryOne(
+      `SELECT (SELECT COUNT(*)::int FROM orders) orders, (SELECT COUNT(*)::int FROM payments) payments,
+              (SELECT COUNT(*)::int FROM inventory_ledger WHERE type = 'order_reserved') reservations, (SELECT SUM(reserved_quantity)::int FROM product_variants) held,
+              (SELECT COUNT(*)::int FROM outbox_commands) queued, (SELECT COUNT(*)::int FROM users) users, (SELECT COUNT(*)::int FROM addresses) addresses`,
+    ),
+  };
+}
+
+function assertTypedValuesKept(html: string): void {
+  for (const [name, value] of [["buyerName", "Ada &quot;Bee&quot; &lt;Buyer&gt;"], ["phoneNumber", "+2348090001111"], ["line1", "4 Buyer Street"], ["city", "Yaba"], ["state", "Lagos"], ["quantity", "2"]] as const) {
+    assert.ok(new RegExp(`<input name="${name}"[^>]* value="([^"]*)"`).exec(html)?.[1] === value, `${name} was lost`);
+  }
+}
+
+test("web checkout asks again when the price rose while the form was open", async () => {
+  await withWebDbAsync(async (db) => {
+    const form = await openCheckoutForm(db);
+    try {
+      const shown = await form.open();
+      assert.equal(shown.shownPrice, String(18_500_00));
+      const before = await form.written();
+      await form.setPrice(20_000_00);
+
+      const question = await form.send(shown);
+      assert.equal(question.status, 400);
+      assert.deepEqual(await form.written(), before);
+      assert.match(question.html, /The price went up while you were filling in this form\./);
+      assert.match(question.html, /Price for one: was NGN 18,500\.00, now NGN 20,000\.00/);
+      assert.match(question.html, /Total for 2: was NGN 37,000\.00, now NGN 40,000\.00/);
+      assert.match(question.html, /This order has not been placed, and you have not paid for it\./);
+      assert.equal(question.html.match(/type="submit"/g)?.length, 1);
+      assert.match(question.html, /type="submit">Order at NGN 20,000\.00 each</);
+      assertTypedValuesKept(question.html);
+      const fromCreator = await form.send(shown, "?ref=ADA10");
+      assert.equal(form.hidden(fromCreator.html).affiliateCode, "ADA10");
+      assert.match(fromCreator.html, /<form [^>]*action="[^"]*\/checkout\?ref=ADA10"/);
+      // More than the shop has: no total for a number that cannot be sold.
+      const tooMany = await form.send({ ...shown, quantity: "999" });
+      assert.equal(tooMany.status, 400);
+      assert.doesNotMatch(tooMany.html, /Total for/);
+
+      // It rose again before the buyer agreed, so the answer no longer covers it.
+      await form.setPrice(21_000_00);
+      const again = await form.send(form.hidden(question.html));
+      assert.match(again.html, /was NGN 20,000\.00, now NGN 21,000\.00/);
+      assert.deepEqual(await form.written(), before);
+
+      const agreed = await form.send(form.hidden(again.html));
+      assert.equal(agreed.status, 201);
+      const order = await latestOrder(db);
+      assert.deepEqual([order.total, order.items[0]?.priceSnapshot, order.items[0]?.quantity], [42_000_00, 21_000_00, 2]);
+    } finally {
+      await close(form.server);
+    }
+  });
+});
+
+test("web checkout price field is only compared and never sets a price", async () => {
+  await withWebDbAsync(async (db) => {
+    const form = await openCheckoutForm(db);
+    try {
+      const shown = await form.open();
+      const { shownPrice: _absent, ...openedBeforeDeploy } = shown;
+      const sold = async (fields: Record<string, string>) => {
+        const response = await form.send({ ...fields, quantity: "1" });
+        assert.equal(response.status, 201, response.html.match(/role="alert"[^>]*>([^<]+)/)?.[1] ?? "Not sold");
+        return (await latestOrder(db)).total;
+      };
+
+      // A form changed by hand gets the question or the seller's price.
+      const lowered = await form.send({ ...shown, shownPrice: "1" });
+      assert.match(lowered.html, /was NGN 0\.01, now NGN 18,500\.00/);
+      assert.equal(await sold({ ...shown, shownPrice: "999999999999999" }), 18_500_00);
+      // A lower price needs no question, and an old or unreadable page works as it did.
+      await form.setPrice(15_000_00);
+      assert.equal(await sold(shown), 15_000_00);
+      await form.setPrice(30_000_00);
+      assert.equal(await sold(openedBeforeDeploy), 30_000_00);
+      for (const unreadable of ["-5 <b>", "1e3", "18500.00", " 1", "1\n", "0x10", "9".repeat(16)]) {
+        const response = await form.send({ ...shown, shownPrice: unreadable, quantity: "0" });
+        assert.match(response.html, /Quantity must be/);
+        assert.equal(form.hidden(response.html).shownPrice, String(30_000_00), unreadable);
+      }
+      assert.equal(await sold({ ...shown, shownPrice: "-5 <b>" }), 30_000_00);
+
+      // A page shown again for another mistake keeps the typed values and the lowest price seen.
+      await form.setPrice(18_500_00);
+      const variants = await db.queryOne<{ free: number }>("SELECT quantity_available - reserved_quantity AS free FROM product_variants WHERE id = $1", [form.variantId]);
+      assert.equal(variants?.free, 1);
+      const mistake = async (fields: Record<string, string>) => {
+        const response = await form.send(fields);
+        assert.match(response.html, /role="alert">Only 1 currently available\./);
+        assertTypedValuesKept(response.html);
+        return form.hidden(response.html);
+      };
+      await form.setPrice(20_000_00);
+      assert.equal((await mistake(shown)).shownPrice, String(18_500_00));
+      await form.setPrice(17_000_00);
+      assert.equal((await mistake(shown)).shownPrice, String(17_000_00));
+    } finally {
+      await close(form.server);
+    }
+  });
+});
+
+test("web checkout asks about another option with the old and new amounts and keeps the form", async () => {
+  await withWebDbAsync(async (db) => {
+    const form = await openCheckoutForm(db);
+    try {
+      const shown = await form.open();
+      const large = (await createProductVariant(db, { productId: form.fixture.productId, sku: "WIG-L", name: "Large", attributes: { size: "Large" }, price: 25_000_00, initialStock: 5 })).id;
+      await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity WHERE id = $1", [form.variantId]);
+      const before = await form.written();
+
+      const question = await form.send(shown);
+      assert.equal(question.status, 400);
+      assert.deepEqual(await form.written(), before);
+      const alert = /<div class="error" role="alert">([\s\S]*?)<\/div>/.exec(question.html)?.[1] ?? "";
+      assert.match(alert, /The option you were ordering is no longer available\./);
+      assert.match(alert, /Size: Large/);
+      assert.match(alert, /Price for one: was NGN 18,500\.00, now NGN 25,000\.00/);
+      assert.match(alert, /Total for 2: was NGN 37,000\.00, now NGN 50,000\.00/);
+      assertTypedValuesKept(question.html);
+
+      await form.setPrice(18_500_00, large);
+      assert.match((await form.send(shown)).html, /Price for one: NGN 18,500\.00, the same as before/);
+      const { shownPrice: _absent, ...openedBeforeDeploy } = shown;
+      assert.match((await form.send(openedBeforeDeploy)).html, /Price for one: NGN 18,500\.00</);
+
+      assert.equal((await form.send(form.hidden((await form.send(shown)).html))).status, 201);
+      const order = await latestOrder(db);
+      assert.deepEqual([order.items[0]?.productVariantId, order.total], [large, 37_000_00]);
+    } finally {
+      await close(form.server);
+    }
+  });
+});
+
+test("web checkout catches a price saved while the order is being made, before the payment provider is called", async () => {
+  await withWebDbAsync(async (db) => {
+    let onOrder: (() => Promise<void>) | undefined;
+    let paymentCalls = 0;
+    const racing = new Proxy(db, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown;
+        if (typeof value !== "function") return value;
+        if (key !== "transaction") return value.bind(target);
+        return async (...args: Parameters<AppDatabase["transaction"]>) => {
+          const change = onOrder;
+          onOrder = undefined;
+          await change?.();
+          return await target.transaction(...args);
+        };
+      },
+    });
+    const paymentProvider: PaymentProvider = {
+      ...mockPaymentProvider, name: "paystack",
+      async initiatePayment(input) { paymentCalls += 1; return await mockPaymentProvider.initiatePayment(input); },
+    };
+    const form = await openCheckoutForm(racing, { env: { MOCK_PAYMENT_PROVIDER: false, PAYSTACK_SECRET_KEY: "sk_test_paystack" }, paymentProvider });
+    try {
+      const shown = await form.open();
+      const before = await form.written();
+      onOrder = async () => await form.setPrice(20_000_00);
+      const question = await form.send(shown);
+      assert.equal(onOrder, undefined);
+      assert.match(question.html, /was NGN 18,500\.00, now NGN 20,000\.00/);
+      assert.deepEqual(await form.written(), before);
+      assert.equal(paymentCalls, 0);
+      assert.equal((await form.send(form.hidden(question.html))).status, 201);
+      assert.equal(paymentCalls, 1);
+      assert.equal((await latestOrder(db)).total, 40_000_00);
+    } finally {
+      await close(form.server);
+    }
+  });
+});
+
 test("creator referral link redirects to checkout and attributes the buyer order", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);
