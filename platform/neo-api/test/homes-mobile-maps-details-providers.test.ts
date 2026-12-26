@@ -345,3 +345,36 @@ test("S2 public maps labels suppress legacy street values in ids, catalogues and
   const catalogue = await homesAreaCatalog(db as unknown as Parameters<typeof homesAreaCatalog>[0], { tenantId: "qa", participantId: "qa" });
   assert.deepEqual(catalogue.map(area => area.label), ["Lekki Phase 1", "Wuse 2"]);
 });
+
+test("MDP-REL-07 the same route or area asked for at the same time makes one outside request, and a failure is not kept", async () => {
+  const asked: string[] = []; const release: Array<() => void> = []; let ok = false;
+  const answer = async <T,>(what: string, value: () => T) => { asked.push(what); await new Promise<void>((resolve) => release.push(resolve)); return value(); };
+  const settle = async () => { await new Promise((resolve) => setImmediate(resolve)); for (const go of release.splice(0)) go(); };
+  const routing = { provider: "shared-route", attribution: "Local test", supportedTravelModes: ["driving" as const, "walking" as const], computeRoute: (input: { travelMode: "driving" | "walking" | "transit"; destinationLatitude: number }) => answer(`${input.travelMode} ${input.destinationLatitude}`, () => {
+    const observedAt = new Date().toISOString();
+    return ok
+      ? { status: "ok" as const, provider: "shared-route", attribution: "Local test", travelMode: input.travelMode, distanceMeters: 1000, durationSeconds: 300, observedAt, freshUntil: new Date(Date.now() + 900_000).toISOString(), providerReference: "test" }
+      : { status: "unavailable" as const, provider: "shared-route", attribution: "Local test", travelMode: input.travelMode, observedAt, freshUntil: observedAt, providerReference: "test" };
+  }) };
+  const places = { provider: "shared-places", attribution: "Local test", searchNearby: () => answer("places", () => ({ status: ok ? "ok" as const : "unavailable" as const, provider: "shared-places", attribution: "Local test", observedAt: new Date().toISOString(), candidates: [] })) };
+  const context = { tenantId: "shared", listingId: "a", subscriptionId: "a", listingLatitude: 9.1, listingLongitude: 7.4, searchLatitude: 9.2, searchLongitude: 7.5 };
+  const area = { tenantId: "shared", matchId: "a", listingId: "a", areaLabel: "Public area", listingLatitude: 9.1, listingLongitude: 7.4 };
+
+  for (const expected of ["unavailable", "ok"]) {
+    ok = expected === "ok"; asked.length = 0;
+    const answers = Promise.all([
+      homesRouteEstimate(context, "driving", routing), homesRouteEstimate({ ...context, subscriptionId: "b" }, "driving", routing),
+      homesRouteEstimate(context, "walking", routing), homesRouteEstimate({ ...context, listingLatitude: 9.3 }, "driving", routing),
+      homesNearbyAmenities(area, places), homesNearbyAmenities({ ...area, matchId: "b" }, places),
+    ]);
+    await settle();
+    const [first, second, , , here, there] = await answers;
+    assert.deepEqual(asked.sort(), ["driving 9.1", "driving 9.3", "places", "walking 9.1"]);
+    assert.equal(first.status, expected); assert.deepEqual(second, first);
+    assert.equal(here.status, ok ? "empty" : "unavailable");
+    assert.deepEqual([here.matchId, there.matchId], ["a", "b"]);
+  }
+  asked.length = 0;
+  assert.equal((await homesRouteEstimate(context, "driving", routing)).status, "ok");
+  assert.deepEqual(asked, []);
+});

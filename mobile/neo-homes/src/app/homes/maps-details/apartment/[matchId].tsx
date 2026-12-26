@@ -4,7 +4,9 @@ import { useState } from "react";
 import { RefreshControl, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { EmptyBlock } from "@/components/homes/handoff";
 import { Button, Icon, Skeleton, Text } from "@/components/ui";
+import { needsSignIn } from "@/features/homes/connections";
 import {
   homesRefreshTravelEvidence,
   useHomesApartmentDetail,
@@ -44,7 +46,8 @@ export default function HomesApartmentDetailScreen() {
   const [notice, setNotice] = useState<string>();
   const [saved, setSaved] = useState<boolean | undefined>(undefined);
 
-  const projection = detail.data;
+  const signedOut = [detail.error, detail.routes.error, detail.places.error].some(needsSignIn);
+  const projection = signedOut ? undefined : detail.data;
   const isSaved = saved ?? projection?.saved ?? false;
   const isInterested = projection?.matchStatus === "interested" || projection?.matchStatus === "introduced";
   const stale = !!projection && (!projection.current || projection.matchStatus === "stale" || projection.matchStatus === "expired" || projection.matchStatus === "declined");
@@ -53,12 +56,15 @@ export default function HomesApartmentDetailScreen() {
     if (!matchId) return;
     setRefreshingTravel(true);
     setFailure(undefined);
+    setNotice(undefined);
     try {
-      await homesRefreshTravelEvidence(matchId);
-      await detail.refresh();
-      setNotice("Fresh travel evidence was recorded for this home and search.");
+      const { evidenceId } = await homesRefreshTravelEvidence(matchId);
+      const loaded = await detail.refresh();
+      if (!evidenceId) setFailure("Neo could not record fresh travel evidence just now. Please try again.");
+      else if (loaded) setNotice("Fresh travel evidence was recorded for this home and search.");
     } catch (error) {
-      setFailure(messageOf(error));
+      if (error instanceof Error && needsSignIn(error)) await detail.refresh();
+      else setFailure(messageOf(error));
     } finally {
       setRefreshingTravel(false);
     }
@@ -85,7 +91,7 @@ export default function HomesApartmentDetailScreen() {
         contentContainerClassName="pb-10"
         refreshControl={<RefreshControl refreshing={detail.loading && !!projection} onRefresh={() => void detail.refresh()} />}
       >
-        {failure || (detail.error && projection) ? (
+        {!signedOut && (failure || (detail.error && projection)) ? (
           <View className="px-5 pt-2">
             <Notice
               tone="danger"
@@ -95,7 +101,7 @@ export default function HomesApartmentDetailScreen() {
             />
           </View>
         ) : null}
-        {notice ? <View className="px-5 pt-2"><Notice tone="success" message={notice} onDismiss={() => setNotice(undefined)} /></View> : null}
+        {notice && !signedOut ? <View className="px-5 pt-2"><Notice tone="success" message={notice} onDismiss={() => setNotice(undefined)} /></View> : null}
         {projection && stale ? (
           <View className="px-5 pt-2">
             <Notice tone="neutral" message="This apartment is not available." />
@@ -106,6 +112,8 @@ export default function HomesApartmentDetailScreen() {
           <>
           <ApartmentBody
             detail={projection}
+            routes={detail.routes}
+            places={detail.places}
             mode={travelMode}
             onChangeMode={setTravelMode}
             tileAttribution={config.data?.tileAttribution}
@@ -117,6 +125,14 @@ export default function HomesApartmentDetailScreen() {
             <HomesMoverThankYouEntry matchId={projection.matchId} />
           </View>
           </>
+        ) : signedOut ? (
+          <EmptyBlock
+            className="mt-32"
+            icon="lock"
+            title="Sign in to use Homes"
+            message="Homes uses the WhatsApp number you signed in with. Sign in to see this apartment."
+            action={{ title: "Go to the home screen", onPress: () => router.replace("/home") }}
+          />
         ) : detail.error ? (
           <View className="gap-4 px-5 pt-16">
             <View className="gap-2">
