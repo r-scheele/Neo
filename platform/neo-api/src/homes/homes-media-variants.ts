@@ -106,8 +106,8 @@ export async function drainHomesMediaCleanup(db: AppDatabase, storage: UploadSto
   });
 }
 
-// Cameras and editors write about ten. A file with thousands would be slow to open on a phone.
-const MAX_SCANS = 100;
+// Cameras and editors write about ten. A small file with many more can take seconds to open on a phone.
+const MAX_SCANS = 30;
 // What a JPEG needs between scans: Huffman tables, the next scan, quantization tables, restart interval, the end.
 const BETWEEN_SCANS = new Set([0xc4, 0xda, 0xdb, 0xdd, 0xd9]);
 

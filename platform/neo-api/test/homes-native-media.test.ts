@@ -79,9 +79,10 @@ test('Photos with metadata between scans, too many scans or no end are still ref
   const lastScan = progressive.lastIndexOf(Buffer.from([255, 218]));
   const hidden = (segment: Buffer) => Buffer.concat([progressive.subarray(0, lastScan), segment, progressive.subarray(lastScan)]);
   assert.deepEqual(safePhoto(hidden(Buffer.alloc(0)), 'image/jpeg'), progressive);
-  for (const segment of [jpegExif(exifDate('2026:10:06 12:00:00')), Buffer.from([255, 254, 0, 6, 71, 80, 83, 0]), Buffer.from([255, 192, 0, 4, 0, 0])]) assert.throws(() => safePhoto(hidden(segment), 'image/jpeg'), /late metadata/);
+  const applicationTags = Array.from({ length: 16 }, (_, n) => Buffer.from([255, 0xe0 + n, 0, 6, 71, 80, 83, 0]));
+  for (const segment of [jpegExif(exifDate('2026:10:06 12:00:00')), ...applicationTags, Buffer.from([255, 254, 0, 6, 71, 80, 83, 0]), Buffer.from([255, 192, 0, 4, 0, 0])]) assert.throws(() => safePhoto(hidden(segment), 'image/jpeg'), /late metadata/);
   const scan = progressive.subarray(lastScan, -2);
-  assert.throws(() => safePhoto(hidden(Buffer.concat(Array.from({ length: 200 }, () => scan))), 'image/jpeg'), /Too many scans/);
+  assert.throws(() => safePhoto(hidden(Buffer.concat(Array.from({ length: 31 }, () => scan))), 'image/jpeg'), /Too many scans/);
   for (let length = 0; length < progressive.length; length++) assert.throws(() => safePhoto(progressive.subarray(0, length), 'image/jpeg'));
 });
 
