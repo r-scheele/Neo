@@ -175,16 +175,32 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
   tenantId: string; subscriptionId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean;
 }): Promise<{ eligible: HomesMatch[]; queuedAlerts: number }> {
   const now = input.now ?? new Date().toISOString();
-  const listings = await db.query<{ id: string }>(
-    "SELECT id FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) ORDER BY id",
-    [input.tenantId, now],
-  );
   const eligible: HomesMatch[] = [];
   let queuedAlerts = 0;
-  for (const listing of listings) {
-    const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId: listing.id, now });
-    eligible.push(...evaluated.eligible);
-    queuedAlerts += evaluated.queuedAlerts;
+  const pageSize = 500;
+  let afterId = "";
+  while (true) {
+    const search = await db.queryOne<SearchRow>(
+      "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3",
+      [input.tenantId, now, input.subscriptionId],
+    );
+    if (!search) break;
+    const listings = await db.query<ListingRow>(
+      "SELECT * FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) AND id > $3 ORDER BY id LIMIT $4",
+      [input.tenantId, now, afterId, pageSize],
+    );
+    if (!listings.length) break;
+    const fees = await matchCostFeesBatch(db, input.tenantId, listings.map((listing) => listing.id));
+    for (const listing of listings) {
+      if (search.participant_id === listing.owner_participant_id) continue;
+      if (!(await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now)).eligible) continue;
+      // The page may be stale by now, so the per-listing path reads the listing again before writing.
+      const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId: listing.id, now });
+      eligible.push(...evaluated.eligible);
+      queuedAlerts += evaluated.queuedAlerts;
+    }
+    if (listings.length < pageSize) break;
+    afterId = listings[listings.length - 1]!.id;
   }
   return { eligible, queuedAlerts };
 }
