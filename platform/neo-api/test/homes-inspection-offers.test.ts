@@ -6,7 +6,7 @@ import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { registerInspectionAgent, publishInspectionAgentSlots } from "../src/homes/mobile-inspection-trust/agents";
 import { resolveInspectionActor } from "../src/homes/mobile-inspection-trust/authorization";
 import { applyToInspect, inspectionProviderProfile, saveProviderPreferences, reviewInspectionApplication } from "../src/homes/mobile-inspection-trust/providers";
-import { nearbyInspectionRequests, submitInspectionOffer, selectInspectionOffer, listInspectionOffers, withdrawInspectionOffer } from "../src/homes/mobile-inspection-trust/offers";
+import { inspectionAlertRecipients, nearbyInspectionRequests, requireInspectionOpportunity, submitInspectionOffer, selectInspectionOffer, listInspectionOffers, withdrawInspectionOffer } from "../src/homes/mobile-inspection-trust/offers";
 import { getInspectionRequest, requestInspection, cancelInspectionBooking, inspectionAssignmentDetails, rescheduleInspectionBooking } from "../src/homes/mobile-inspection-trust/requests";
 import { inspectionListingContext, saveInspectionArrangement } from "../src/homes/mobile-inspection-trust/arrangements";
 import { confirmInspectionBank, resolveInspectionBank, inspectionBankDetails } from "../src/homes/mobile-inspection-trust/banking";
@@ -264,5 +264,96 @@ test("opportunity alerts reuse one private inbox and recheck approval, opt out a
     await deliverHomesDeviceNotifications(f.db, { tenantId: TENANT, participantId: f.providerB.participantId!, provider: push });
     assert.equal(push.sent.length, 0);
     assert.deepEqual(await nearbyInspectionRequests(f.db, f.providerB), []);
+  } finally { await f.db.close(); }
+});
+
+test("each refusal reason closes the list, the single check and the alert together", async () => {
+  const f = await fixture();
+  try {
+    const me = f.providerA.participantId!;
+    const agent = (sql: string, ...values: unknown[]) => f.db.execute(`UPDATE homes_inspection_agents SET ${sql} WHERE participant_id=$1`, [me, ...values]);
+    const request = (sql: string, ...values: unknown[]) => f.db.execute(`UPDATE homes_inspection_requests SET ${sql} WHERE id=$1`, [f.request.id, ...values]);
+    const listing = (sql: string, ...values: unknown[]) => f.db.execute(`UPDATE homes_listings SET ${sql} WHERE id=$1`, [f.listing.id, ...values]);
+    const settings = (sql: string, ...values: unknown[]) => f.db.execute(`UPDATE homes_inspection_provider_preferences SET ${sql} WHERE participant_id=$1`, [me, ...values]);
+    const arrangement = (available: boolean, ahead: number) => f.db.execute(`INSERT INTO homes_inspection_arrangements(tenant_id,listing_id,available,access_note,listing_version,updated_at)
+      SELECT tenant_id,id,$2,'Private access instruction',version+$3,updated_at FROM homes_listings WHERE id=$1`, [f.listing.id, available, ahead]);
+    const declaration = (status: string, participantId = me) => f.db.execute(`INSERT INTO homes_mover_declarations(tenant_id,listing_id,participant_id,relationship_code,declaration_accepted,listing_version,status,updated_at)
+      SELECT tenant_id,id,$2,(SELECT MIN(code) FROM homes_listing_relationships),TRUE,version,$3,updated_at FROM homes_listings WHERE id=$1`, [f.listing.id, participantId, status]);
+    const past = "2026-01-01T00:00:00.000Z";
+    type Seen = { list: boolean; single: boolean; alert: boolean };
+    const closed: Seen = { list: false, single: false, alert: false }, open: Seen = { list: true, single: true, alert: true };
+    const cases: [string, () => Promise<unknown>, Seen][] = [
+      ["nothing changed", async () => {}, open],
+      ["not an approved inspector", () => f.db.execute("UPDATE homes_inspection_agents SET participant_id=$2 WHERE participant_id=$1", [me, f.renter.participantId]), closed],
+      ["approval not started", () => agent("approved_at=$2", future(1)), closed],
+      ["approval expired", () => agent("approval_expires_at=$2", past), closed],
+      ["suspended", () => agent("status='paused'"), closed],
+      ["retired", () => agent("status='retired'"), closed],
+      ["other service only", () => agent("services=$2", JSON.stringify(["fraud_screening"])), closed],
+      ["unavailable", () => settings("available=FALSE"), closed],
+      ["alerts off", () => settings("alerts=FALSE"), { list: true, single: true, alert: false }],
+      ["wrong area", () => settings("areas_json=$2", JSON.stringify(["Yaba, Lagos"])), closed],
+      ["no areas", () => settings("areas_json='[]'"), closed],
+      ["whole city", () => settings("areas_json=$2", JSON.stringify(["Abuja"])), open],
+      ["listing without an area", () => listing("area_label=NULL"), closed],
+      ["own listing", () => listing("owner_participant_id=$2", me), closed],
+      ["own request", () => request("requester_participant_id=$2", me), closed],
+      ["declared as this listing's mover", () => declaration("declared"), closed],
+      ["verified as this listing's mover", () => declaration("rejected").then(() => f.db.execute("UPDATE homes_mover_declarations SET status='verified',verification_reference='r',property_identity='p',verified_by='staff'")), closed],
+      ["declaration rejected", () => declaration("rejected"), open],
+      ["somebody else declared", () => declaration("declared", f.providerB.participantId!), open],
+      ["access declined", () => arrangement(false, 0), closed],
+      ["access agreed for an older listing", () => arrangement(true, 1), closed],
+      ["access agreed", () => arrangement(true, 0), open],
+      ["already arranged", () => request("status='confirmed'"), closed],
+      ["request withdrawn", () => request("status='cancelled'"), closed],
+      ["preferred time passed", () => request("preferred_end=$2", past), closed],
+      ["listing version changed", () => listing("version=version+1"), closed],
+      ["listing withdrawn", () => listing("status='withdrawn'"), closed],
+      ["listing expired", () => listing("expires_at=$2", past), closed],
+    ];
+    for (const [name, change, expected] of cases) {
+      await assert.rejects(f.db.transaction(async () => {
+        await change();
+        const listed = await nearbyInspectionRequests(f.db, f.providerA);
+        const check = (alerts: boolean) => requireInspectionOpportunity(f.db, f.providerA, f.request.id, alerts).then(() => true, (error: { status?: number }) => { assert.equal(error.status, 403, name); return false; });
+        const single = await check(false);
+        const alerted = await inspectionAlertRecipients(f.db, TENANT, f.request.id);
+        assert.deepEqual({ list: listed.length === 1, single, alert: alerted.includes(me) }, expected, name);
+        assert.equal(await check(true), expected.alert, `${name}: opening the alert`);
+        throw new Error("undo");
+      }), /^Error: undo$/, name);
+    }
+    assert.deepEqual(await nearbyInspectionRequests(f.db, { tenantId: TENANT, staffRole: "operations", roles: ["staff_operations"] }), [], "staff without a Homes account see an empty list");
+    assert.deepEqual(await nearbyInspectionRequests(f.db, { ...f.providerA, tenantId: "unrelated" }), []);
+    assert.deepEqual(await inspectionAlertRecipients(f.db, "unrelated", f.request.id), []);
+    assert.deepEqual(await inspectionAlertRecipients(f.db, TENANT, "missing"), []);
+  } finally { await f.db.close(); }
+});
+
+test("open requests and alerts read each table a fixed number of times and never load private details", async () => {
+  const f = await fixture();
+  try {
+    await f.db.execute(`INSERT INTO homes_inspection_requests(id,tenant_id,listing_id,listing_version,requester_participant_id,status,scope,note,source_event_id,created_at,updated_at)
+      SELECT 'more-'||n,tenant_id,listing_id,listing_version,requester_participant_id,'pending_assignment',scope,note,'more-'||n,created_at,updated_at
+      FROM homes_inspection_requests CROSS JOIN generate_series(1,40) n WHERE id=$1`, [f.request.id]);
+    let reads = 0;
+    const counted = new Proxy(f.db, { get(target, name) {
+      const member = Reflect.get(target, name, target) as unknown;
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => { if (name === "query" || name === "queryOne") reads += 1; return member.apply(target, args); };
+    } });
+    const reading = async <T>(action: () => Promise<T>) => { reads = 0; const value = await action(); return { value, reads }; };
+    const inspector = await reading(() => nearbyInspectionRequests(counted, f.providerA));
+    assert.equal(inspector.value.length, 41);
+    assert.ok(inspector.reads <= 4, `inspector list took ${inspector.reads} reads`);
+    const visitor = await reading(() => nearbyInspectionRequests(counted, f.renter));
+    assert.deepEqual(visitor.value, []);
+    assert.ok(visitor.reads <= 3, `empty list took ${visitor.reads} reads`);
+    const alerted = await reading(() => inspectionAlertRecipients(counted, TENANT, f.request.id));
+    assert.deepEqual(alerted.value.sort(), [f.providerA.participantId, f.providerB.participantId].sort());
+    assert.ok(alerted.reads <= 3, `alert recipients took ${alerted.reads} reads`);
+    const { row } = await requireInspectionOpportunity(f.db, f.providerA, f.request.id);
+    assert.ok(!/Private access|latitude|longitude|address|phone/i.test(JSON.stringify([row, inspector.value])));
   } finally { await f.db.close(); }
 });

@@ -11,6 +11,8 @@ import { boundedText, normalizeArea, parseJsonArray } from "./support";
 import type { ResolvedInspectionActor } from "./types";
 
 export type ProviderPreferences = { available: boolean; alerts: boolean; areas: string[]; version: number };
+type PreferenceRow = { participant_id: string; available: boolean; alerts: boolean; areas_json: string; version: number };
+const mapPreferences = (row: PreferenceRow): ProviderPreferences => ({ available: row.available, alerts: row.alerts, areas: parseJsonArray(row.areas_json), version: row.version });
 export type InspectionApplication = { id: string; participant_id: string; display_name: string; experience: string; status: string; created_at: string };
 
 export async function inspectionProviderProfile(db: AppDatabase, actor: ResolvedInspectionActor) {
@@ -31,8 +33,13 @@ export async function inspectionProviderProfile(db: AppDatabase, actor: Resolved
 }
 
 export async function providerPreferences(db: AppDatabase, tenantId: string, participantId: string): Promise<ProviderPreferences> {
-  const row = await db.queryOne<{ available: boolean; alerts: boolean; areas_json: string; version: number }>("SELECT * FROM homes_inspection_provider_preferences WHERE tenant_id=$1 AND participant_id=$2", [tenantId, participantId]);
-  return row ? { available: row.available, alerts: row.alerts, areas: parseJsonArray(row.areas_json), version: row.version } : { available: false, alerts: false, areas: [], version: 0 };
+  const row = await db.queryOne<PreferenceRow>("SELECT * FROM homes_inspection_provider_preferences WHERE tenant_id=$1 AND participant_id=$2", [tenantId, participantId]);
+  return row ? mapPreferences(row) : { available: false, alerts: false, areas: [], version: 0 };
+}
+
+export async function alertedProviderPreferences(db: AppDatabase, tenantId: string): Promise<Map<string, ProviderPreferences>> {
+  const rows = await db.query<PreferenceRow>("SELECT * FROM homes_inspection_provider_preferences WHERE tenant_id=$1 AND available=TRUE AND alerts=TRUE", [tenantId]);
+  return new Map(rows.map(row => [row.participant_id, mapPreferences(row)]));
 }
 
 export async function applyToInspect(db: AppDatabase, actor: ResolvedInspectionActor, input: { displayName: string; experience: string; sourceEventId: string }) {
