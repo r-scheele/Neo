@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -16,6 +17,10 @@ const COPY_STEP_MS = 5_000;
 // Each copy may hold a database connection while it is stored, so a rush must not take the whole pool.
 const MAX_COPIES_AT_ONCE = 3;
 let copiesInProgress = 0;
+const LATE_WRITE_MS = 60 * 60_000;
+const MAX_REMEMBERED_ORIGINALS = 5_000;
+// Photos whose copy is not better, by content hash, so they are not converted again on every view.
+const bestAsStored = new Set<string>();
 // Turns the pixels the way the EXIF orientation tag asks, because copies carry no metadata.
 const UPRIGHT: Record<number, string> = { 2: 'hflip', 3: 'hflip,vflip', 4: 'vflip', 5: 'transpose=0', 6: 'transpose=1', 7: 'transpose=3', 8: 'transpose=2' };
 const CHAPTER_SECONDS = 60;
@@ -257,20 +262,26 @@ async function smallerCopy(sanitized: Buffer, type: StillType, orientation: numb
 }
 
 /**
- * The write happens while a database connection is held, so a silent object store must not keep it. After a timeout the
- * write may still land, so its key stays registered for the cleanup worker instead of being removed now.
+ * The write happens while a database connection is held, so a silent object store must not keep it. A write that is given
+ * up may still land. Its cleanup row then gets a later date: a cleanup that ran before the file existed would drop the row
+ * and lose track of the file. Call it while holding the lock of this key; `afterLock` runs work outside that lock's session.
  */
-function withPutLimit(storage: UploadStorage): UploadStorage {
-  let silent = false;
-  return {
-    get: key => storage.get(key),
-    remove: async key => { if (silent) throw new Error('Object storage is not answering'); await storage.remove(key); },
-    put: async (key, file) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try { await Promise.race([storage.put(key, file), new Promise<never>((_, reject) => { timer = setTimeout(() => { silent = true; reject(new Error('Photo copy storage timed out')); }, COPY_STEP_MS); })]); }
-      finally { if (timer) clearTimeout(timer); }
-    },
-  };
+async function putWithin(db: AppDatabase, storage: UploadStorage, key: string, image: Buffer, limitMs: number, afterLock: <T>(action: () => T) => T): Promise<void> {
+  const cleanUpFrom = (time: number) => db.execute('UPDATE homes_media_cleanup SET created_at=$1 WHERE storage_key=$2', [new Date(time).toISOString(), key]);
+  const write = storage.put(key, { contentType: 'image/jpeg', data: image });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const landed = await Promise.race([write.then(() => true), new Promise<false>(resolve => { timer = setTimeout(resolve, limitMs, false); })]).finally(() => clearTimeout(timer));
+  if (landed) return;
+  await cleanUpFrom(Date.now() + LATE_WRITE_MS);
+  // When the write ends after all, the file need not wait that long.
+  void write.catch(() => undefined).then(() => afterLock(() => cleanUpFrom(Date.now()))).catch(() => undefined);
+  throw new Error('Photo copy storage timed out');
+}
+
+function rememberBestAsStored(contentHash: string): void {
+  const [oldest] = bestAsStored;
+  if (bestAsStored.size >= MAX_REMEMBERED_ORIGINALS && oldest) bestAsStored.delete(oldest);
+  bestAsStored.add(contentHash);
 }
 
 /**
@@ -285,15 +296,16 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
   if (media.content_type !== 'image/webp') {
     const type = media.content_type as StillType, sanitized = safePhoto(original, type);
     const unchanged = { captureDate, storageKey: media.storage_key, contentType: type };
-    if (renterCopy) {
+    if (renterCopy && !bestAsStored.has(media.content_sha256)) {
       let started = false;
       try {
-        const copy = await storedCopy(db, withPutLimit(storage), media, async () => {
+        const copy = await storedCopy(db, storage, media, async () => {
           if (copiesInProgress >= MAX_COPIES_AT_ONCE) throw new Error('Enough photo copies are in progress');
           started = true;
           copiesInProgress++;
           return await smallerCopy(sanitized, type, photoOrientation(original, type));
-        });
+        }, COPY_STEP_MS);
+        if (!copy) rememberBestAsStored(media.content_sha256);
         return copy ? { captureDate, ...copy } : unchanged;
       } catch { /* Without a copy, the original is checked and shown. */
       } finally { if (started) copiesInProgress--; }
@@ -306,7 +318,12 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
   return { captureDate, ...copy! };
 }
 
-async function storedCopy(db: AppDatabase, storage: UploadStorage, media: SourceMedia, make: () => Promise<Buffer | undefined>): Promise<{ storageKey: string; contentType: string } | undefined> {
+/** With `putLimitMs` the caller has the original to fall back on, so nothing may keep it waiting. */
+async function storedCopy(db: AppDatabase, storage: UploadStorage, media: SourceMedia, make: () => Promise<Buffer | undefined>, putLimitMs?: number): Promise<{ storageKey: string; contentType: string } | undefined> {
+  const removeLeftovers = async () => {
+    // Removing files can take seconds each, so this caller leaves them to the cleanup worker.
+    if (putLimitMs === undefined) await drainHomesMediaCleanup(db, storage, 20, 0);
+  };
   const existing = await db.queryOne<{ storage_key: string; content_sha256: string }>('SELECT storage_key,content_sha256 FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
   if (existing) {
     try {
@@ -319,16 +336,18 @@ async function storedCopy(db: AppDatabase, storage: UploadStorage, media: Source
         await registerDerivedKey(tx, media, existing.storage_key);
         await tx.execute('DELETE FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
       });
-      await drainHomesMediaCleanup(db, storage, 20, 0).catch(() => undefined);
+      await removeLeftovers().catch(() => undefined);
     }
   }
   const image = await make();
   if (!image) return undefined;
+  const afterLock = AsyncLocalStorage.snapshot();
   const key = `homes/${media.tenant_id}/native/${media.id}/${randomUUID()}.jpg`;
   try {
     const inserted = await db.withAdvisoryLock(`homes-derived:${key}`, async () => {
       await registerDerivedKey(db, media, key);
-      await storage.put(key, { contentType: 'image/jpeg', data: image });
+      if (putLimitMs === undefined) await storage.put(key, { contentType: 'image/jpeg', data: image });
+      else await putWithin(db, storage, key, image, putLimitMs, afterLock);
       return await db.transaction(async tx => {
         const current = await tx.queryOne<{ status: string }>('SELECT status FROM homes_listing_media WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [media.tenant_id, media.id]);
         if (current?.status !== 'approved') throw new Error('Photo permission was revoked');
@@ -336,14 +355,14 @@ async function storedCopy(db: AppDatabase, storage: UploadStorage, media: Source
       });
     });
     if (inserted.changes !== 1) {
-      await drainHomesMediaCleanup(db, storage, 20, 0);
+      await removeLeftovers();
       const winner = await db.queryOne<{ storage_key: string }>('SELECT storage_key FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
       if (!winner) throw new Error('Photo preparation changed');
       return { storageKey: winner.storage_key, contentType: 'image/jpeg' };
     }
     await retireDerivedKey(db, media, key);
   } catch (error) {
-    await drainHomesMediaCleanup(db, storage, 20, 0).catch(() => undefined);
+    await removeLeftovers().catch(() => undefined);
     throw error;
   }
   return { storageKey: key, contentType: 'image/jpeg' };

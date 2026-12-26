@@ -707,6 +707,14 @@ function withOrientation(photo: Buffer, orientation: number): Buffer {
   return Buffer.concat([photo.subarray(0, 2), header, exif, photo.subarray(2)]);
 }
 
+/** A PNG keeps the same tag in its own chunk, before the pixels. The checksum is not read. */
+function pngWithOrientation(photo: Buffer, orientation: number): Buffer {
+  const tiff = Buffer.alloc(26); tiff.write("MM"); tiff.writeUInt16BE(42, 2); tiff.writeUInt32BE(8, 4); tiff.writeUInt16BE(1, 8);
+  tiff.writeUInt16BE(0x0112, 10); tiff.writeUInt16BE(3, 12); tiff.writeUInt32BE(1, 14); tiff.writeUInt16BE(orientation, 18);
+  const start = Buffer.alloc(8); start.writeUInt32BE(tiff.length, 0); start.write("eXIf", 4);
+  return Buffer.concat([photo.subarray(0, 33), start, tiff, Buffer.alloc(4), photo.subarray(33)]);
+}
+
 /** Counts media processes and can break only the step that makes a copy. */
 function watchMediaTools(directory: string) {
   const log = join(directory, "calls.log"), mode = join(directory, "mode"), previous = process.env.PATH;
@@ -761,7 +769,10 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
       let tools: ReturnType<typeof watchMediaTools> | undefined;
       try {
         const large = cornerPhoto(directory, "large.jpg", 2400, 1800, "yuvj420p"), small = cornerPhoto(directory, "small.jpg", 1600, 1200, "yuvj420p");
+        execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-i", join(directory, "large.jpg"), "-vf", "scale=1700:1275", "-q:v", "31", "-y", join(directory, "squeezed.jpg")]);
+        const squeezed = readFileSync(join(directory, "squeezed.jpg"));
         const files = [
+          { name: "squeezed.jpg", type: "image/jpeg" as const, data: squeezed },
           { name: "large.jpg", type: "image/jpeg" as const, data: withOrientation(large, 1) },
           { name: "large.png", type: "image/png" as const, data: cornerPhoto(directory, "large.png", 1800, 1000, "rgb24") },
           { name: "small.jpg", type: "image/jpeg" as const, data: withOrientation(small, 1) },
@@ -791,6 +802,11 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
           assert.ok(served.body.equals(safePhoto(files.find((file) => file.name === name)!.data, served.contentType)), "the same bytes, not encoded again");
           assert.deepEqual(look(directory, served.body).corners, "RGBW"); tools.calls();
         }
+        for (const processes of [4, 2, 2]) {
+          const served = await f.open(await f.prepare("squeezed.jpg"));
+          assert.equal(tools.calls(), processes, "a photo whose copy is not smaller is converted once, then only checked");
+          assert.ok(served.body.equals(safePhoto(squeezed, "image/jpeg")));
+        }
         assert.equal((await f.copies()).length, 2);
       } finally { tools?.restore(); rmSync(directory, { recursive: true, force: true }); }
     });
@@ -807,6 +823,8 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
           const turned = Number(tag) >= 5;
           assert.deepEqual(look(directory, served.body), { width: turned ? 900 : 1200, height: turned ? 1200 : 900, corners }, `orientation ${tag}`);
         }
+        const png = await photoFixture(db, "21", [{ name: "turn.png", type: "image/png", data: pngWithOrientation(cornerPhoto(directory, "turn.png", 1200, 900, "rgb24"), 6) }]);
+        assert.deepEqual(look(directory, (await png.open(await png.prepare("turn.png"))).body), { width: 900, height: 1200, corners: upright[6] }, "a PNG is turned too");
       } finally { rmSync(directory, { recursive: true, force: true }); }
     });
 
@@ -825,15 +843,25 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
         tools.set("fail"); await original();
         tools.set("hang"); const started = Date.now(); await original(); assert.ok(Date.now() - started < 9_000, "a hanging conversion stops after 5 seconds");
         tools.set("work"); await original({ ...f.mediaStorage, async put() { throw new Error("Storage is full"); } });
-        let late: () => Promise<void> = async () => undefined;
-        await original({ ...f.mediaStorage, put: (key, input) => new Promise<void>((resolve) => { late = async () => { await f.mediaStorage.put(key, input); resolve(); }; }) });
-        await late(); assert.equal(f.copyKeys().length, 1, "the late write landed");
-        await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0); assert.deepEqual(f.copyKeys(), [], "and is still cleaned up");
+        let removals = 0;
+        await original({ ...f.mediaStorage, async put() { throw new Error("Storage is full"); }, async remove() { removals += 1; await new Promise(() => undefined); } });
+        assert.equal(removals, 0, "a viewer never waits for files to be removed");
+        const cleanUp = async () => await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0);
+        await cleanUp();
+        let land: () => Promise<void> = async () => undefined, end: () => void = () => undefined;
+        await original({ ...f.mediaStorage, put: (key, input) => new Promise<void>((resolve) => { land = () => f.mediaStorage.put(key, input); end = resolve; }) });
+        await cleanUp(); await land(); assert.equal(f.copyKeys().length, 1, "the write landed after a cleanup that came too early");
+        const waiting = await db.queryOne<{ created_at: string }>("SELECT created_at FROM homes_media_cleanup WHERE storage_key = $1", [f.copyKeys()[0]!]);
+        assert.ok(waiting && waiting.created_at > new Date(Date.now() + 30 * 60_000).toISOString(), "the file is still registered, also if this process stops now");
+        end(); for (let round = 0; round < 50 && f.copyKeys().length; round += 1) { await new Promise((resolve) => setTimeout(resolve, 100)); await cleanUp(); }
+        assert.deepEqual(f.copyKeys(), [], "and it is removed soon after the write ends");
         await Promise.all([f.prepare("large.jpg"), f.prepare("large.jpg")]);
         const [copy, ...others] = await f.copies(); assert.ok(copy); assert.equal(others.length, 0);
-        assert.deepEqual(f.copyKeys(), [copy.storage_key], "the losing copy is removed");
+        await cleanUp(); assert.deepEqual(f.copyKeys(), [copy.storage_key], "the losing copy is removed by the cleanup job");
         const url = await f.prepare("large.jpg");
         assert.equal(look(directory, (await f.open(url)).body).width, 1600);
+        f.blobs.set(copy.storage_key, cornerPhoto(directory, "other.jpg", 1600, 1200, "yuvj420p"));
+        assert.equal(look(directory, (await f.open(url)).body).width, 2400, "another valid photo in its place is not served");
         await db.execute("DELETE FROM homes_media_images WHERE media_id = $1", [f.ids["large.jpg"]!]); f.blobs.delete(copy.storage_key);
         let writes = 0;
         const rush = await Promise.all(Array.from({ length: 8 }, () => f.prepare("large.jpg", { ...f.mediaStorage, async put(key, input) { writes += 1; await new Promise((resolve) => setTimeout(resolve, 1_500)); await f.mediaStorage.put(key, input); } })));
@@ -846,7 +874,7 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
         f.blobs.set(kept, Buffer.from("damaged"));
         assert.equal(look(directory, (await f.open(url)).body).width, 2400, "an open link shows the original meanwhile");
         assert.equal(look(directory, (await f.open(await f.prepare("large.jpg"))).body).width, 1600);
-        assert.equal(f.copyKeys().length, 1); assert.notEqual(f.copyKeys()[0], kept);
+        await cleanUp(); assert.equal(f.copyKeys().length, 1); assert.notEqual(f.copyKeys()[0], kept);
         const damaged = large.subarray(0, large.length / 2);
         f.blobs.set((await f.media("large.jpg")).storage_key, damaged);
         await assert.rejects(() => f.prepare("large.jpg"), /bytes changed/, "a changed original is refused even when a copy exists");
