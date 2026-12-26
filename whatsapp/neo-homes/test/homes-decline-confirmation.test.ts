@@ -36,7 +36,8 @@ const button = (result: Result, title: string) => {
 /** A clock that advances one second per turn, and one chat per phone. */
 function chats(db: AppDatabase, clock: { set(value: number): void; skipped: number }) {
   let sequence = 0;
-  return async (phone: string, body: string, features?: Features): Promise<Result> => {
+  const delivered: (() => Promise<Result>)[] = [];
+  const send = async (phone: string, body: string, features?: Features): Promise<Result> => {
     sequence += 1;
     const id = `decline-${sequence}`;
     const at = Date.parse(NOW) + sequence * 1_000 + clock.skipped;
@@ -46,11 +47,15 @@ function chats(db: AppDatabase, clock: { set(value: number): void; skipped: numb
       messageType: /^(?:[0-9a-f]{32}\.|confirm:|cancel:|homes:)/.test(body) ? "interactive" : "text",
       channelAddress: { businessAccountId: "waba", phoneNumberId: "homes" },
     };
-    return await processHomesConversation(db, {
+    const deliver = async () => await processHomesConversation(db, {
       tenantId: "neo-homes", conversationIdentity: phone === LISTER ? "homes:supplier" : "homes:renter", routeId: "homes-primary",
       sourceEventId: id, traceId: id, event, provider: mockWhatsAppProvider, now: new Date(at).toISOString(), ...(features ? { features } : {}),
     });
+    delivered.push(deliver);
+    return await deliver();
   };
+  /** The worker delivering an earlier event again: same id, same receipt time. */
+  return Object.assign(send, { last: () => delivered.at(-1)! });
 }
 
 async function completeListing(db: AppDatabase, phone: string, conversationIdentity: string) {
@@ -293,7 +298,7 @@ const consented = async (db: AppDatabase) => (await db.queryOne<{ notification_c
 test("a typed refusal declines the review on screen", async (context) => {
   await world(context, async (db, turn) => {
     const x = await setup(db);
-    for (const refusal of ["no", "No thanks", "cancel", "don’t share"]) {
+    for (const refusal of ["no", "No thanks", "cancel"]) {
       const confirm = button(await turn(RENTER, "pause search"), "Confirm pause");
       assert.equal((await turn(RENTER, refusal)).outcome, "homes_search_review_kept", refusal);
       assert.equal(await open(db, "pause_search"), 0, refusal);
@@ -313,30 +318,30 @@ test("a typed refusal declines the review on screen", async (context) => {
   });
 });
 
-test("a typed refusal declines a review that stores no offer: permission, publication and visit", async (context) => {
+test("a typed refusal leaves publication, permission and visit reviews to their buttons, and cancels nothing older", async (context) => {
   await world(context, async (db, turn) => {
     const x = await setup(db);
-    const permission = button(await turn(LISTER, "share listing photos with matched renters"), "Confirm permission");
-    const declined = await turn(LISTER, "no");
-    assert.equal(declined.outcome, "homes_connection_review_kept");
-    assert.match(declined.message.body ?? "", /No new permission was given/);
-    assert.equal(await open(db, "permit_matched_media"), 0);
-    assert.match((await turn(LISTER, permission)).message.body ?? "", /No permission changed/);
+    await turn(LISTER, "share listing photos with matched renters");
+    await turn(LISTER, "no");
+    await turn(LISTER, "cancel");
+    assert.equal(await open(db, "permit_matched_media"), 1);
 
+    // An interest review replaced on screen by a visit review is no longer what "no" answers.
+    await turn(RENTER, `homes:interest:${x.match.id}`);
     const scope = { tenantId: "neo-homes", participantId: x.participantId };
     const staff = await staffMember(db);
     const visit = await requestHomesSelfVisit(db, scope, x.match.id, "visit");
     const task = (await homesOperationsQueue(db, scope.tenantId, staff)).find((item) => item.kind === "visit")!;
     await updateHomesOperation(db, scope.tenantId, staff, { id: task.id, version: task.version, action: "claim", sourceEventId: "claim" });
     await proposeHomesSelfVisit(db, scope.tenantId, staff, { id: visit.id, version: visit.version, slotAt: "2026-10-09T12:00:00Z", accessEvidence: "Supplier confirmed access by phone", sourceEventId: "proposal" });
-    const accept = button(await turn(RENTER, `homes:visitstatus:${visit.id}`), "Accept exact slot");
-    const kept = await turn(RENTER, "cancel");
-    assert.match(kept.message.body ?? "", /visit is unchanged/);
-    assert.equal((await turn(RENTER, accept)).outcome, "homes_visit_confirmation_rejected");
+    await turn(RENTER, `homes:visitstatus:${visit.id}`);
+    await turn(RENTER, "cancel");
+    assert.equal(await open(db, "accept_self_visit"), 1);
+    assert.equal(await open(db, "express_interest"), 1);
 
-    const supplier = await completeListing(db, "+2348000000934", "homes:renter");
-    assert.equal((await turn("+2348000000934", "no")).outcome, "homes_listing_review_cancelled");
-    assert.equal((await turn("+2348000000934", supplier.review.token)).outcome, "homes_listing_confirmation_rejected");
+    await completeListing(db, "+2348000000934", "homes:renter");
+    await turn("+2348000000934", "no");
+    assert.equal(await open(db, "publish_listing"), 1);
   });
 });
 
@@ -411,8 +416,7 @@ test("declines are honoured while staff own the conversation", async (context) =
     const video = await turn(LISTER, "share listing videos with matched renters");
     await staffOwns(db, staff, LISTER);
     assert.equal((await turn(LISTER, button(permission, "Not now"))).outcome, "homes_connection_review_kept");
-    assert.equal((await turn(LISTER, "no")).outcome, "homes_connection_review_kept");
-    assert.ok(button(video, "Confirm permission"));
+    assert.equal((await turn(LISTER, button(video, "Not now"))).outcome, "homes_connection_review_kept");
     assert.equal(await open(db, "permit_matched_media"), 0);
     assert.equal(await open(db, "permit_matched_videos"), 0);
     assert.equal((await turn(RENTER, `homes:decline:${x.match.id}`)).outcome, "homes_match_declined");
@@ -455,5 +459,84 @@ test("an expired interest or contact-sharing review is replaced by a live one", 
     await turn(LISTER, consent);
     skip(16 * 60_000);
     assert.equal((await turn(LISTER, button(await turn(LISTER, consent), "Confirm sharing"))).outcome, "homes_introduction_created");
+  });
+});
+
+const declines = async (db: AppDatabase) => Number((await db.queryOne<{ count: number }>(
+  "SELECT COUNT(*) AS count FROM homes_search_events WHERE event_type = 'search_alerts_declined'"))?.count);
+
+test("a staff hold: 'no' declines alerts only while that question is on screen, and gets no results", async (context) => {
+  await world(context, async (db, turn) => {
+    await alertsQuestion(turn);
+    await turn(RENTER, "support status");
+    await staffOwns(db, await staffMember(db), RENTER);
+    for (const reply of ["no", "cancel", "not now", "no thanks"]) {
+      assert.equal((await turn(RENTER, reply)).outcome, "homes_staff_owned", reply);
+    }
+    assert.equal(await declines(db), 0);
+  });
+});
+
+for (const [name, typed] of [["typed", "no"], ["tapped", undefined]] as const) {
+  test(`a ${name} alerts decline under a staff hold is only acknowledged`, async (context) => {
+    await world(context, async (db, turn) => {
+      const question = await alertsQuestion(turn);
+      await staffOwns(db, await staffMember(db), RENTER);
+      const reply = await turn(RENTER, typed ?? button(question, "No alerts"));
+      assert.match(reply.message.body ?? "", /^Match alerts stay off\. A staff member owns your support request\.$/);
+      assert.equal(await declines(db), 1);
+      assert.equal(await consented(db), false);
+    });
+  });
+}
+
+test("a refusal stops answering a question once a later turn has moved on", async (context) => {
+  await world(context, async (db, turn) => {
+    await alertsQuestion(turn);
+    await turn(RENTER, "support status");
+    await turn(RENTER, "cancel");
+    assert.equal(await declines(db), 0);
+  });
+});
+
+test("alerts wording declines only the alerts question, and 'don't share' only a contact review", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    for (const reply of ["No alerts", "don't notify me", "don't share"]) {
+      await turn(RENTER, "pause search");
+      await turn(RENTER, reply);
+      assert.equal(await open(db, "pause_search"), 1, reply);
+    }
+    for (const reply of ["No alerts", "do not notify me"]) {
+      await turn(RENTER, `homes:interest:${x.match.id}`);
+      await turn(RENTER, reply);
+      assert.equal(await open(db, "express_interest"), 1, reply);
+    }
+  });
+});
+
+test("a redelivered 'no' cancels nothing that was sent after it", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    await turn(RENTER, "pause search");
+    await turn(RENTER, "no");
+    const redeliver = turn.last();
+    await turn(RENTER, `homes:interest:${x.match.id}`);
+    await redeliver();
+    assert.equal(await open(db, "express_interest"), 1);
+    assert.equal(await open(db, "pause_search"), 0);
+  });
+});
+
+test("an expired publication review is replaced by a live one", async (context) => {
+  await world(context, async (db, turn, skip) => {
+    await turn(LISTER, "hi");
+    const supplier = await completeListing(db, LISTER, "homes:supplier");
+    skip(16 * 60_000);
+    const review = await turn(LISTER, "resume");
+    const publish = buttons(review).find((item) => item.id.startsWith("confirm:homes:publish_listing:"));
+    assert.ok(publish, `no publish button in ${review.outcome}: ${review.message.body}`);
+    assert.notEqual(publish.id, supplier.review.token);
+    assert.equal((await turn(LISTER, publish.id)).outcome, "homes_listing_published");
   });
 });

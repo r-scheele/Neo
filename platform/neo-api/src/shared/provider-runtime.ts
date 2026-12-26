@@ -24,6 +24,7 @@ import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/ho
 import { homesReply } from "../../../../whatsapp/neo-homes/src/homes-replies";
 import { deliverHomesMobileAuthCommand, type HomesMobileAuthDeliveryPayload } from "../homes/homes-mobile-auth-delivery";
 import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/src/homes-notifications";
+import { retireShownHomesOffer } from "../../../../whatsapp/neo-homes/src/homes-offers";
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
@@ -1079,6 +1080,8 @@ async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorke
   const provider = event.payload.channelAddress
     ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, route.routeId)
     : deliveryProvider;
+  // This reply replaces whatever Homes was asking, as a notification does.
+  if (domain === "homes") await retireShownHomesOffer(db, { tenantId: event.tenantId, phoneNumber: event.payload.fromPhoneNumber, sourceEventId: event.id, traceId: inboxTraceId(event) });
   await whileInboundMessageLive(db, event, async () => await provider.sendMessage({
     toPhoneNumber: event.payload.fromPhoneNumber, messageType: "text", body: resolution.reply,
   }));

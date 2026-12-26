@@ -1,4 +1,4 @@
-import { requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { homesStaffOwnsConversation, requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import { declineHomesConfirmation } from "../../../platform/neo-api/src/homes/homes-confirmation-decline";
 import type { CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -49,7 +49,7 @@ import {
   hasDeclinedHomesAlerts,
   isHomesOfferDeclined,
   isHomesOfferRetired,
-  isHomesRefusal,
+  HOMES_ALERTS_PURPOSE,
   recordHomesAlertsDeclined,
   renderHomesOffer,
   retireHomesOffer,
@@ -57,7 +57,9 @@ import {
 
 /** The draft-search steps wired through the shared presentation engine. */
 const MOVE_IN_DATE_OFFER_PURPOSE = "homes:search:set-move-in";
-const CONSENT_OFFER_PURPOSE = "homes:search:set-notification-consent";
+const CONSENT_OFFER_PURPOSE = HOMES_ALERTS_PURPOSE;
+/** Typed words that decline the alerts question whenever it is the next thing missing. */
+const ALERTS_DECLINE = /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i;
 /** Ordinal replies ("1st", "the 2nd", "the third one") resolve to a position and must not on this step. */
 const ORDINAL_REPLY = /^(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)(?:\s+(?:one|option|choice|item))?$/;
 
@@ -194,8 +196,12 @@ export async function processHomesDemandConversation(
     return response("homes_search_input_unsupported", await renderDemandPrompt(db, input, participant!, draft, (await homesSearchMissingFields(db, scope))[0], now), 0, draft.id);
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
-    if (missing === "notification consent" && isHomesRefusal(body)) {
+    if (missing === "notification consent" && ALERTS_DECLINE.test(body)) {
       await declineConsentOffer(db, input, draft, now);
+      // Someone talking to staff gets an acknowledgement, not search results.
+      if (await homesStaffOwnsConversation(db, { tenantId: input.tenantId, participantId: participant!.id })) {
+        return response("homes_search_saved_private", homesReply("Match alerts stay off. A staff member owns your support request.", [{ id: "support status", title: "Support status" }]), 0, draft.id);
+      }
       return await requestedResults(db, input, draft, now, true);
     }
     try {
@@ -501,7 +507,7 @@ async function resolveHomesSearchOfferReply(
   if (resolution.status === "resolved") return { kind: "matched", reply: resolvedBody(resolution.choice) };
   // A reply that asks anything else retires the offer so a later "1"/"the first" cannot pick today.
   // A typed "no" is recorded as one here: the first retirement of a turn is the one that is kept.
-  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now, offer.purpose === CONSENT_OFFER_PURPOSE && isHomesRefusal(body) ? { declined: true } : undefined);
+  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now, offer.purpose === CONSENT_OFFER_PURPOSE && ALERTS_DECLINE.test(body) ? { declined: true } : undefined);
   return { kind: "none" };
 }
 

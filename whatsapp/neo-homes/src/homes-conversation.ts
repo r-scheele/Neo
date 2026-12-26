@@ -11,6 +11,7 @@ import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-de
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
 import { resolveHomesJourneyReply } from "./homes-offer-replies";
 import { routeHomesDecline } from "./homes-refusals";
+import { HOMES_ALERTS_PURPOSE, passHomesScreen, readHomesScreen } from "./homes-offers";
 import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
@@ -64,12 +65,16 @@ export async function processHomesConversation(
   input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
 ): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
-  const declined = await routeHomesDecline(db, input);
+  const now = input.now ?? new Date().toISOString();
+  const screen = await readHomesScreen(db, input, now);
+  // The journey resolver retires its own offers on every turn; the alerts question is moved on here.
+  if (screen?.offer.purpose === HOMES_ALERTS_PURPOSE) await passHomesScreen(db, input, screen, now);
+  const declined = await routeHomesDecline(db, input, screen, now);
   if (declined) {
     const next = { ...input, event: { ...input.event, body: declined.body } };
     const answered = declined.owner === "supply" ? await processHomesSupplyConversation(db, next)
       : declined.owner === "connection" ? await processHomesConnectionConversation(db, next)
-        : await processHomesDemandConversation(db, { ...next, skipOfferResolution: declined.body.startsWith("homes:") });
+        : await processHomesDemandConversation(db, { ...next, skipOfferResolution: true });
     if (answered) return answered;
   }
   // Consume an engine-rendered offer tap before any vertical routing so a stale/foreign tap is

@@ -30,9 +30,18 @@ const OFFER_RETIRED_EVENT = "search_offer_retired";
 export type HomesOfferInput = { tenantId: string; sourceEventId: string; traceId: string; event: Pick<WhatsAppInboundWebhookEvent, "fromPhoneNumber"> };
 export type HomesOfferTarget = { subscriptionId: string; participantId: string; version: number };
 
-/** A whole message that turns down what was just asked. */
-export function isHomesRefusal(body: string): boolean {
-  return /^(?:no|nope|nah|no,? thanks|no,? thank you|no alerts|not now|cancel|never ?mind|(?:don['’]?t|do not) (?:share|confirm|notify me)(?: (?:it|this|my (?:contact|number|details)))?)[.!]*$/.test(normalizeReplyText(body));
+/** The draft search's match alerts question. */
+export const HOMES_ALERTS_PURPOSE = "homes:search:set-notification-consent";
+
+/** What a refusal can answer: a search action, sharing contacts, or match alerts. */
+export type HomesAsked = "action" | "contact" | "alerts";
+
+/** A whole message that says no to that question. Words about one question never answer another. */
+export function isHomesRefusal(body: string, asked: HomesAsked): boolean {
+  const text = normalizeReplyText(body).replace(/[.!]+$/, "");
+  if (/^(?:no|nope|nah|no,? thanks|no,? thank you|not now|cancel|never ?mind|(?:don['’]?t|do not) confirm(?: it)?)$/.test(text)) return true;
+  if (asked === "contact") return /^(?:don['’]?t|do not) share(?: (?:it|this|my (?:contact|number|details)))?$/.test(text);
+  return asked === "alerts" && /^(?:no alerts|(?:don['’]?t|do not) notify(?: me)?)$/.test(text);
 }
 
 /** A worker retry with the same sourceEventId renders the same offer, so either delivered copy's buttons work. */
@@ -91,6 +100,33 @@ export async function retireShownHomesOffer(db: AppDatabase, input: { tenantId: 
   const shown = await readParticipantOffer(db, { tenantId: input.tenantId, participantId: participant.id });
   if (!shown || shown.retired) return;
   await retireHomesOffer(db, { ...input, event: { fromPhoneNumber: participant.canonical_phone } }, shown.target, shown.offer.offerId, new Date().toISOString());
+}
+
+const OFFER_PASSED_EVENT = "search_offer_passed";
+
+/**
+ * The prompt on screen when a message arrived: the last offer sent to this person, unless it was
+ * retired or a later turn moved on from it. A typed refusal answers this and nothing else.
+ */
+export async function readHomesScreen(db: AppDatabase, input: HomesOfferInput, now: string): Promise<StoredHomesOffer | undefined> {
+  const participant = await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE tenant_id = $1 AND canonical_phone = $2",
+    [input.tenantId, normalizeNigerianWhatsAppPhone(input.event.fromPhoneNumber)]);
+  if (!participant) return undefined;
+  const latest = await readParticipantOffer(db, { tenantId: input.tenantId, participantId: participant.id, retryOf: input.sourceEventId });
+  // A redelivered message cannot be answering a prompt that was sent after it arrived.
+  if (!latest || latest.retired || latest.createdAt > now || latest.offer.offerId === homesOfferId(input.sourceEventId)) return undefined;
+  const passed = await db.queryOne<{ id: string }>(
+    `SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
+       AND metadata_json::jsonb ->> 'offerId' = $4 AND source_event_id <> $5 LIMIT 1`,
+    [input.tenantId, latest.target.subscriptionId, OFFER_PASSED_EVENT, latest.offer.offerId, `${input.sourceEventId}:passed:${latest.offer.offerId}`],
+  );
+  return passed ? undefined : latest;
+}
+
+/** A later turn moved on: the offer's buttons still work, but a typed refusal no longer answers it. */
+export async function passHomesScreen(db: AppDatabase, input: HomesOfferInput, screen: StoredHomesOffer, now: string): Promise<void> {
+  const offerId = screen.offer.offerId;
+  await insertOfferEvent(db, input, screen.target, OFFER_PASSED_EVENT, `${input.sourceEventId}:passed:${offerId}`, { offerId }, now);
 }
 
 /** Retires an offer once a later turn answers anything other than the offered choices. */
