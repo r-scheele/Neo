@@ -282,6 +282,7 @@ export async function creatorPayoutsForCreator(db: AppDatabase, creatorId: strin
   return payouts;
 }
 
+// currentLedgerItems skips this for settled orders. A new rule here must be added there too, with a test on an order that was already settled.
 async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment: PaymentRecord, riskHoldReason: string | undefined): Promise<PayoutRecord> {
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
   const inferred = inferPayout(order, hasReturnCase, riskHoldReason);

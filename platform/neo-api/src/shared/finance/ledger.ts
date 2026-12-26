@@ -280,6 +280,7 @@ export async function settlementAllocationForPayment(
   return await settlementForOrder(db, input.order, input.payment, "held");
 }
 
+// merchantSettlementCheck repeats these rules to find orders that need no sync, so change both together.
 export async function ensurePaymentSettlement(
   db: AppDatabase,
   input: { order: OrderRecord; payment: SettlementPayment; releaseState: SettlementReleaseState },
