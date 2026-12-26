@@ -234,21 +234,31 @@ export async function listInterestedPeople(db: AppDatabase, scope: HomesConnecti
 
 /** Applies the contact owner's privacy switch to a canonical participant relationship. */
 export async function readHomesConnectionContact(db: AppDatabase, scope: HomesConnectionsScope, ownerParticipantId: string): Promise<HomesConnectionContactProjection> {
+  return (await readContacts(db, scope, [ownerParticipantId])).get(ownerParticipantId)!;
+}
+
+/** One contact decision per requested person, from a single read. */
+async function readContacts(db: AppDatabase, scope: HomesConnectionsScope, ownerParticipantIds: string[]): Promise<Map<string, HomesConnectionContactProjection>> {
+  if (!ownerParticipantIds.length) return new Map();
   // An erased owner has no contact to show, and a revoked introduction discloses nothing.
-  const owner = await db.queryOne<{ canonical_phone: string; contact_visible: boolean; introduced: boolean }>(`
-    SELECT p.canonical_phone, COALESCE(privacy.contact_visible_after_introduction, TRUE) AS contact_visible,
+  const rows = await db.query<{ id: string; canonical_phone: string; contact_visible: boolean; introduced: boolean }>(`
+    SELECT p.id, p.canonical_phone, COALESCE(privacy.contact_visible_after_introduction, TRUE) AS contact_visible,
       EXISTS(SELECT 1 FROM homes_introductions intro WHERE intro.tenant_id = p.tenant_id AND intro.status = 'introduced'
         AND intro.disclosure_revoked_at IS NULL
         AND ((intro.seeker_participant_id = $3 AND intro.lister_participant_id = p.id)
           OR (intro.lister_participant_id = $3 AND intro.seeker_participant_id = p.id))) AS introduced
     FROM homes_participants p LEFT JOIN homes_mobile_privacy_settings privacy ON privacy.tenant_id = p.tenant_id AND privacy.participant_id = p.id
-    WHERE p.tenant_id = $1 AND p.id = $2 AND p.erased_at IS NULL`, [scope.tenantId, ownerParticipantId, scope.participantId]);
-  const isOwner = scope.participantId === ownerParticipantId;
-  const visible = !!owner && homesContactVisible({
-    owner: isOwner, staff: scope.authorizedStaff, introduced: owner.introduced, contactVisibleAfterIntroduction: owner.contact_visible,
-  });
-  return { visible, canonicalPhone: visible ? owner!.canonical_phone : null,
-    basis: !visible ? "not_authorized" : isOwner ? "owner" : scope.authorizedStaff ? "staff" : "completed_introduction" };
+    WHERE p.tenant_id = $1 AND p.id = ANY($2::text[]) AND p.erased_at IS NULL`, [scope.tenantId, [...new Set(ownerParticipantIds)], scope.participantId]);
+  const owners = new Map(rows.map((row) => [row.id, row]));
+  return new Map(ownerParticipantIds.map((ownerParticipantId) => {
+    const owner = owners.get(ownerParticipantId);
+    const isOwner = scope.participantId === ownerParticipantId;
+    const visible = !!owner && homesContactVisible({
+      owner: isOwner, staff: scope.authorizedStaff, introduced: owner.introduced, contactVisibleAfterIntroduction: owner.contact_visible,
+    });
+    return [ownerParticipantId, { visible, canonicalPhone: visible ? owner!.canonical_phone : null,
+      basis: !visible ? "not_authorized" : isOwner ? "owner" : scope.authorizedStaff ? "staff" : "completed_introduction" }];
+  }));
 }
 
 /** A completed introduction with the contact details both sides agreed to share. Feature 31. */
@@ -262,10 +272,11 @@ export async function listIntroducedConnections(
     [scope.tenantId, scope.participantId],
   );
   const connections: Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
+  const otherParty = (row: HomesConnectionMatchRow) => row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
   const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
+  const contacts = await readContacts(db, scope, rows.map(otherParty));
   for (const row of rows) {
-    const otherPartyId = row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
-    const contact = await readHomesConnectionContact(db, scope, otherPartyId);
+    const contact = contacts.get(otherParty(row))!;
     connections.push({
       introductionId: row.introduction_id!,
       matchId: row.match_id,

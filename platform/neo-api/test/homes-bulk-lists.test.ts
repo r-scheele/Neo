@@ -64,6 +64,7 @@ test("Homes lists read a fixed number of statements and show what one-row reads 
       matches: () => buildMatchesScreen(counted, session),
       sent: () => listSeekerInterestRequests(counted, scopeOf(seeker)),
       people: () => listInterestedPeople(counted, scopeOf(lister)),
+      connections: () => listIntroducedConnections(counted, scopeOf(lister)),
     };
     const count = async () => {
       const result: Record<string, number> = {};
@@ -74,7 +75,7 @@ test("Homes lists read a fixed number of statements and show what one-row reads 
     const small = await count();
     await grow(db, listing.id, seeker, 3, 12);
     assert.deepEqual(await count(), small, "more rows must not mean more statements");
-    assert.deepEqual(small, { arrangements: 4, matches: 3, sent: 2, people: 2 });
+    assert.deepEqual(small, { arrangements: 4, matches: 3, sent: 2, people: 2, connections: 3 });
 
     const arrangements = await lists.arrangements();
     assert.equal(arrangements.listings.length, 13);
@@ -87,7 +88,7 @@ test("Homes lists read a fixed number of statements and show what one-row reads 
     for (const projection of projections) cards.push(buildMatchExplanationCard(projection, await homesPropertyDetail(db, session, projection.id)));
     assert.deepEqual((await lists.matches()).cards, cards);
 
-    const [sent, people, connections] = [await lists.sent(), await lists.people(), await listIntroducedConnections(db, scopeOf(lister))];
+    const [sent, people, connections] = [await lists.sent(), await lists.people(), await lists.connections()];
     assert.deepEqual([sent.length, people.length, connections.length], [12, 24, 12]);
     for (const [viewer, rows] of [[seeker, sent], [lister, people], [lister, connections]] as const) for (const row of rows) {
       assert.deepEqual(row.listing, await connectionListingSummary(db, scopeOf(viewer), (await loadConnectionRequest(db, TENANT, row.interestId))!));
