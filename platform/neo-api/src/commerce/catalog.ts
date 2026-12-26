@@ -754,10 +754,13 @@ export async function updateProductStatus(db: AppDatabase, productId: string, st
 
 /**
  * Locks these variants, and by default their products, until the transaction ends, and returns the current variants.
- * Rows are locked in one fixed order (product, then its variants), which keeps deadlocks between orders that share items rare,
- * not impossible. Postgres then rolls one of the writers back completely.
+ * Rows are locked in one fixed order: products, then variants. Several items get their products locked first, in a statement that
+ * visits each product once: a join visits a product again for its next variant, and could then wait for someone who waits for us.
  */
 export async function lockVariantStock(db: AppDatabase, variantIds: string[], withProducts = true): Promise<ProductVariantRecord[]> {
+  if (withProducts && variantIds.length > 1) {
+    await db.query("SELECT id FROM products WHERE id IN (SELECT product_id FROM product_variants WHERE id = ANY($1::text[])) ORDER BY id FOR NO KEY UPDATE", [variantIds]);
+  }
   const rows = await db.query<VariantRow>(
     `SELECT variant.* FROM product_variants variant JOIN products product ON product.id = variant.product_id
      WHERE variant.id = ANY($1::text[]) ORDER BY product.id, variant.id

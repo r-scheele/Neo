@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { adjustInventory, createProduct, createProductVariant, dispatchReservedInventory, getProduct, getProductVariant, hideProduct, publishProduct, releaseReservedInventory, reserveInventory, setVariantStockForStore } from "../src/commerce/catalog";
+import { adjustInventory, createProduct, createProductVariant, dispatchReservedInventory, getProduct, getProductVariant, hideProduct, lockVariantStock, publishProduct, releaseReservedInventory, reserveInventory, setVariantStockForStore } from "../src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getOrder, replaceActiveBuyerCart, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
@@ -400,4 +400,24 @@ test("a connection lost between the stock write and its ledger row changes nothi
     await db.execute("DROP FUNCTION lose_connection()");
   }
   assert.deepEqual(await stock(variant.id), { available: 10, reserved: 3, status: "active" });
+});
+
+test("orders with two sizes of one product are cancelled at once without a deadlock", async () => {
+  const first = await listVariant();
+  const sizes = [first.id, (await listVariant(10, first.productId)).id];
+  const until = Date.now() + 4_000;
+  const errors: string[] = [];
+  // Cancellations lock both sizes, the seller edits the product, and new orders refer to it. The deadlock needs all three and some luck.
+  const work: Array<(session: AppDatabase) => Promise<unknown>> = [
+    ...Array(8).fill((session: AppDatabase) => session.transaction(async (transaction) => {
+      await lockVariantStock(transaction, sizes);
+      for (const id of sizes) await transaction.execute("UPDATE product_variants SET updated_at = updated_at WHERE id = $1", [id]);
+    })),
+    ...Array(3).fill((session: AppDatabase) => session.execute("UPDATE products SET updated_at = updated_at WHERE id = $1", [first.productId])),
+    ...Array(5).fill((session: AppDatabase) => session.queryOne("SELECT id FROM products WHERE id = $1 FOR KEY SHARE", [first.productId])),
+  ];
+  await Promise.all(work.map(async (act, index) => {
+    while (Date.now() < until) await act(index % 2 ? db : peer).catch((error: Error) => errors.push(error.message));
+  }));
+  assert.deepEqual(errors, []);
 });
