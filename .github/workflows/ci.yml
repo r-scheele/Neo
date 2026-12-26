@@ -144,6 +144,21 @@ jobs:
           path: platform/neo-api/artifacts/neo-core-eval-v1.json
           if-no-files-found: error
 
+  server-image:
+    name: Production image
+    needs: scope
+    # A failed Scope job must run the check, not skip it.
+    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Start PostgreSQL
+        run: bash ../../.github/scripts/start-ci-postgres.sh
+      - name: Build, start, use and stop the production image
+        run: bash ../../.github/scripts/check-server-image.sh
+
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
     needs: scope

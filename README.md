@@ -60,4 +60,6 @@ Run from the repository root:
 docker build -f platform/neo-api/Dockerfile -t neo-api .
 ```
 
+The build compiles the server and its database worker once, with `platform/neo-api/scripts/build-server.mjs`, and the container runs that output with plain Node. A compile error fails the image build; types are checked in CI, not here. `npm run dev` and `npm start` still run the TypeScript source.
+
 The root context includes the channel source, landing pages and documentation. The image keeps one backend runtime and the existing `/app/data` and `/app/artifacts` mount locations. Follow [deployment instructions](docs/DEPLOY_COOLIFY.md) and the protected release workflow before deployment. Moving paths does not establish provider, MinIO or release certification.
