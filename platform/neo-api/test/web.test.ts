@@ -3871,7 +3871,7 @@ test("ops admins settle a refund without a result on the page", async () => {
     await createUser(db, { phoneNumber: "+2348077770307", roles: ["support_admin"], name: "Support" });
     const provider: PaymentProvider = { ...mockPaymentProvider,
       createRefund: () => { throw Object.assign(new Error("Paystack refund failed: Bad Gateway"), { status: 502 }); },
-      getRefundStatus: ({ providerReference }) => ({ providerReference, status: "pending", amount: payment.amount, currency: "NGN", observedAt: new Date().toISOString(), rawPayload: {}, details: { paymentReference: payment.providerReference } }) };
+      getRefundStatus: ({ providerReference, idempotencyKey }) => ({ providerReference, status: "pending", amount: payment.amount, currency: "NGN", observedAt: new Date().toISOString(), rawPayload: {}, details: { paymentReference: payment.providerReference, note: idempotencyKey } }) };
     const { attempt, command } = await queuePaymentRefund(db, { actor: { actorType: "admin", actorId: admin.id }, paymentId: payment.id, provider, reason: "The buyer <b>asked</b>", refundsEnabled: true });
     await assert.rejects(deliverPaymentRefundCommand(db, command, provider, true), /Bad Gateway/);
     const cookieFor = async (phoneNumber: string) => adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phoneNumber)).token), testEnv.AUTH_SESSION_SECRET!);
@@ -3884,7 +3884,7 @@ test("ops admins settle a refund without a result on the page", async () => {
       const total = `NGN ${(payment.amount / 100).toFixed(2)}`.replace(".", "\\."), seller = `NGN ${(attempt.owners.merchant / 100).toFixed(2)}`.replace(".", "\\.");
       const early = await read();
       assert.match(early, new RegExp(`got no result\\. Look for it there first, because Neo cannot search there itself\\. Its note is ${attempt.idempotencyKey}\\.`));
-      assert.match(early, new RegExp(`Neo asks the provider about this reference and sends no money: if the refund succeeded, ${total} counts as paid back to the buyer and the seller loses their share of ${seller}; if it failed, ${total} is free again\\.</p><button[^>]*value="found">The refund is at the provider</button>`));
+      assert.match(early, new RegExp(`<p><strong>Press this if you found the refund there\\.</strong> Neo asks the provider about this reference and sends no money: if the refund succeeded, ${total} counts as paid back to the buyer and the seller loses their share of ${seller}; if it failed, ${total} is free again\\.</p><button[^>]*value="found">The refund is at the provider</button>`));
       assert.match(early, /<input name="reference" required>/);
       assert.match(early, /If the provider has no such refund, you can say so here from [^<]+, one day after Neo asked\./);
       assert.doesNotMatch(early, /value="absent"/);
@@ -3897,7 +3897,7 @@ test("ops admins settle a refund without a result on the page", async () => {
         assert.match(await refused.text(), /It is too early to say that the provider has no such refund/);
       }
       await db.execute("UPDATE payment_adjustment_attempts SET started_at = $1 WHERE id = $2", [new Date(Date.now() - 25 * 3_600_000).toISOString(), attempt.id]);
-      assert.match(await read(), new RegExp(`Neo ends this refund as failed and frees its ${total}, the normal checks decide if the seller can get their share of ${seller}, and you can queue a new refund; if this one was made after all, the buyer can get ${total} twice\\.</p><button[^>]*value="absent">The provider has no such refund</button>`));
+      assert.match(await read(), new RegExp(`<p><strong>Press this if you searched and it is not there\\.</strong> Neo ends this refund as failed and frees its ${total}, the normal checks decide if the seller can get their share of ${seller}, and you can queue a new refund; if this one was made after all, the buyer can get ${total} twice\\.</p><button[^>]*value="absent">The provider has no such refund</button>`));
       assert.equal((await send({})).status, 403, "a form without the page's token is refused");
       assert.equal((await send({ csrfToken }, "")).status, 403);
       assert.equal((await send({ csrfToken }, await cookieFor("+2348077770307"))).status, 403);
@@ -3905,6 +3905,19 @@ test("ops admins settle a refund without a result on the page", async () => {
       assert.equal((await send({ csrfToken, answer: "both" })).status, 400);
       if (answer === "found") assert.equal((await send({ csrfToken, reference: " " })).status, 400);
       assert.equal(await status(), "reconciling");
+      // The provider reports another amount. The page has no button for it until this refund has its result, and says why.
+      const other = { kind: "adjustment", eventId: "other-amount", providerReference: payment.providerReference, providerCaseReference: "R-other", adjustmentType: "refund", status: "succeeded", amount: 100_00, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } as const;
+      assert.equal((await processPaymentAdjustmentEvent(db, { provider: attempt.provider, event: other })).outcome, "conflict");
+      const conflict = (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict'"))!.id;
+      const decide = (decision: string) => send({ csrfToken, action: "decide", alertId: conflict, decision, left: String(payment.amount) });
+      const waiting = await read();
+      assert.match(waiting, /You cannot answer this alert yet\. Neo&#39;s own refund of this payment is still waiting for an answer\. Poll it first, or if it has no reference, answer the form of that refund on this page\./);
+      assert.doesNotMatch(waiting, /name="decision"/);
+      for (const decision of ["close", "count"]) {
+        const refused = await decide(decision);
+        assert.equal(refused.status, 400);
+        assert.match(await refused.text(), /still waiting for an answer/);
+      }
       // The form is also there when no alert is open, as for a refund from an earlier version.
       await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE alert_type = 'refund_outcome_unknown'");
       const bare = await read();
@@ -3931,6 +3944,15 @@ test("ops admins settle a refund without a result on the page", async () => {
       const after = await read();
       assert.doesNotMatch(after, /value="settle_refund"|refund_stuck|refund_outcome_unknown/);
       assert.equal(/value="poll"/.test(after), answer === "found", "Neo can now ask for the result");
+      if (answer === "found") {
+        assert.doesNotMatch(after, /name="decision"/, "it still has no result");
+        await processPaymentAdjustmentEvent(db, { provider: attempt.provider, attemptId: attempt.id, event: { ...other, eventId: "own-result", providerCaseReference: "R-1", status: "failed", amount: payment.amount } });
+      }
+      const free = await read();
+      assert.match(free, /name="decision" value="count">The buyer got it: count it<\/button>/);
+      assert.match(free, /name="decision" value="close">The provider took nothing more<\/button>/);
+      assert.equal((await decide("count")).status, 303);
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [payment.id]))!.status, "partially_refunded");
     } finally {
       await close(server);
     }

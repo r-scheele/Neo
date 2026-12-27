@@ -4701,6 +4701,7 @@ function renderAdminPayoutExecutionPage(
 /** Staff end these alerts: the notice about a second charge, a question which charge it is about, and an amount that Neo could not count. */
 function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): string {
   const facts = alert.facts as AlertFacts | undefined;
+  if (alert.waitsFor) return `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. You cannot answer this alert yet. ${escapeHtml(String(alert.waitsFor))}</p>`;
   if (facts && (facts.isQuestion || facts.left)) return alertChoicesForm(alert, facts, csrfToken);
   const label = alert.alert_type === "payment_charged_twice" ? "Close this alert" : alert.alert_type === "payment_adjustment_conflict" ? "I checked it with the provider, close this alert" : undefined;
   if (!label) return "";
@@ -4717,7 +4718,7 @@ function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csr
   const money = (amount: number) => `${event.currency} ${(amount / 100).toFixed(2)}`;
   const isRefund = event.adjustmentType === "refund", isResult = ["lost", "succeeded"].includes(event.status);
   const what = isRefund ? "refund" : "loss", taken = `${isRefund ? "the buyer got" : "the bank took"} money that Neo has not counted yet`;
-  const count = !isResult ? "Neo counts nothing yet. It holds the seller's payout until the chargeback ends."
+  const count = !isResult ? `Neo counts nothing yet. ${isRefund ? "The refund that staff had recorded as not made is open again: the seller's payout and new refunds wait for its result." : "It holds the seller's payout until the chargeback ends."}`
     : isRepeated ? "Neo counts nothing more, because it already counted this loss in the same case."
     : !left ? "Nothing is left of this payment, so Neo counts nothing. You then get a new alert to close."
     : `Neo counts a ${what} of ${money(isTooMuch ? left : event.amount)}${isTooMuch ? ", which is all that is left" : ""}. ${isExtra ? "The seller's order and payout do not change."
@@ -4726,12 +4727,13 @@ function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csr
   const choices: Array<[value: string, label: string, when: string, effect: string]> = [];
   if (event.status !== "failed") choices.push(["count", !isTooMuch || !left ? isQuestion ? "Count it against the order" : "The buyer got it: count it" : isRefund ? COUNT_REST : "The bank took it: count what is left",
     isQuestion ? `It is about the order's own charge${isResult ? `, and ${taken}` : ""}.` : `${taken[0]!.toUpperCase()}${taken.slice(1)}.`, count]);
-  choices.push(["close", "The provider took nothing more", isRefund ? "The buyer got nothing, or Neo already counted this refund." : "The bank took nothing, the chargeback was won, or Neo already counted it.",
+  if (!alert.isOwnRefund) choices.push(["close", "The provider took nothing more", isRefund ? "The buyer got nothing, or Neo already counted this refund." : "The bank took nothing, the chargeback was won, or Neo already counted it.",
     `Neo counts nothing${isRefund ? "" : ", and this chargeback ends"}. ${rest}`]);
   if (isQuestion) choices.push(["leave", "Leave the order as it is", "It is about the second charge.",
     `Neo counts nothing against the order, also when more news about this ${isRefund ? "refund" : "chargeback"} comes. ${rest} Never choose this for another reason: Neo could then pay out money that is gone.`]);
   const intro = [`Payment ${String(alert.entity_id).split(":")[0]!}.`, isQuestion && facts.ownTransaction && `The order's own charge is transaction ${facts.ownTransaction}.`,
-    `The provider reported ${isResult ? `a ${what}` : event.status === "failed" ? "a failed refund" : "an open chargeback"} of ${money(event.amount)}. ${isTooMuch ? "Only " : ""}${money(left)} of the payment is left.`,
+    `The provider reported ${isResult ? `a ${what}` : isRefund ? `a ${event.status} refund` : "an open chargeback"} of ${money(event.amount)}. ${isTooMuch ? "Only " : ""}${money(left)} of the payment is left.`,
+    alert.isOwnRefund && "This is Neo's own refund, but with another amount. If the buyer got nothing or another amount, do not press the button: poll the refund under \"Adjustment attempts\" first.",
     !String(alert.message).includes(facts.sameAmount ?? "") && facts.sameAmount].filter(Boolean).join(" ");
   return `<p class="muted">${escapeHtml(intro)}</p><p>Look this up at the provider and write what you saw. Then press the button under the one line that is true.</p>
     <form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}"><input type="hidden" name="left" value="${left}">
@@ -4743,17 +4745,17 @@ function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csr
 /** Neo asked for this refund and got no result. Staff look at the provider and say if it is there. */
 function maybeSentRefundForm({ attempt, isExtra, absentFrom, noReference }: MaybeSentRefund, csrfToken?: string): string {
   const money = (amount: number) => escapeHtml(`${attempt.currency} ${(amount / 100).toFixed(2)}`), total = money(attempt.amount), seller = money(attempt.owners.merchant);
-  const form = (answer: string, label: string, effect: string, fields = "") => `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="settle_refund"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}">
+  const form = (answer: string, label: string, when: string, effect: string, fields = "") => `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="settle_refund"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}">
     ${fields}<label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
-    <p>${effect}</p><button class="secondary" type="submit" name="answer" value="${answer}">${label}</button></form>`;
+    <p><strong>${when}</strong> ${effect}</p><button class="secondary" type="submit" name="answer" value="${answer}">${label}</button></form>`;
   const found = `Neo asks the provider about this reference and sends no money: if the refund succeeded, ${total} counts as paid back to the buyer ${isExtra
     ? "and the seller's order and payout do not change" : `and the seller loses their share of ${seller}`}; if it failed, ${total} is free again.`;
   const absent = `Neo ends this refund as failed and frees its ${total}, ${isExtra ? "which stays held for the buyer" : `the normal checks decide if the seller can get their share of ${seller}`}, and you can queue a new refund; if this one was made after all, the buyer can get ${total} twice.`;
   return `<p class="muted">Payment ${escapeHtml(attempt.paymentId)}. Neo asked ${escapeHtml(titleCase(attempt.provider))} for this refund of ${total} on ${escapeHtml(formatDateTime(attempt.startedAt ?? attempt.createdAt))} and got no result. Look for it there first${attempt.provider === "paystack" ? "" : ", because Neo cannot search there itself"}. Its note is ${escapeHtml(attempt.idempotencyKey)}.</p>
     ${noReference ? `<p>${escapeHtml(noReference)}. If you find the refund there, do not say that it is not there: the buyer could get the money twice. Leave it as it is. The money stays on hold until Neo gets the result from the provider.</p>`
-      : form("found", "The refund is at the provider", found, `<label>The provider's reference of the refund <input name="reference" required></label>`)}
+      : form("found", "The refund is at the provider", "Press this if you found the refund there.", found, `<label>The provider's reference of the refund <input name="reference" required></label>`)}
     ${Date.now() < Date.parse(absentFrom) ? `<p class="muted">If the provider has no such refund, you can say so here from ${escapeHtml(formatDateTime(absentFrom))}, one day after Neo asked. Until then it can still show up there.</p>`
-      : form("absent", "The provider has no such refund", absent)}`;
+      : form("absent", "The provider has no such refund", "Press this if you searched and it is not there.", absent)}`;
 }
 
 function renderAdminPaymentAdjustmentsPage(

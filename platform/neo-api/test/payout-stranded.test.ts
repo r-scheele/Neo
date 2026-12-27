@@ -1629,7 +1629,7 @@ test("a refund from outside Neo while Neo's own is only queued can be counted, a
   }
 });
 
-test("an amount of Neo's own refund that does not fit can only be closed", async () => {
+test("an amount that was reported as Neo's own refund can be counted after that refund failed", async () => {
   const payout = await executablePayout();
   await loseHalf(payout);
   assert.equal((await report(payout, "succeeded", FULL)).outcome, "conflict");
@@ -1640,8 +1640,10 @@ test("an amount of Neo's own refund that does not fit can only be closed", async
   await db.execute(`INSERT INTO payment_adjustment_evidence SELECT (jsonb_populate_record(evidence, jsonb_build_object('id', $2::text, 'provider_event_id', 'own-' || provider_event_id, 'payment_adjustment_attempt_id', $3::text))).*
     FROM payment_adjustment_evidence evidence WHERE payment_id = $1 AND outcome = 'conflict'`, [payout.paymentId, crypto.randomUUID(), attempt]);
   await db.execute("UPDATE financial_operations_alerts SET entity_id = replace(entity_id, ':', ':own-') WHERE id = $1", [id]);
-  assert.equal(await factsOnPage(id), undefined);
-  await assert.rejects(closeAlert(payout, id, { decision: "count" }), /There is nothing to count here/);
+  assert.equal((await factsOnPage(id))!.isTooMuch, true);
+  await closeAlert(payout, id, { decision: "count" });
+  assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
+  assert.deepEqual(await books(payout), CLOSED_BOOKS);
 });
 
 test("charged twice: the provider took nothing more", async (t) => {

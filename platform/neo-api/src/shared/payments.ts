@@ -174,8 +174,8 @@ export type PaymentRefundStatusResult = {
   currency?: Currency;
   observedAt: string;
   rawPayload: unknown;
-  /** What else the provider says about this refund, to check a reference that a person typed. `note` is the key that Neo sent with it. */
-  details?: { amount?: number; transactionId?: string; paymentReference?: string; note?: string };
+  /** What else the provider says about this refund, to check a reference that a person typed. `note` is the key that Neo sent with it, and `currency` can be one that Neo does not know. */
+  details?: { amount?: number; currency?: string; transactionId?: string; paymentReference?: string; note?: string };
 };
 
 export type PaymentProvider = {
@@ -420,7 +420,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       const { transaction } = body.data, transactionId = typeof transaction === "object" ? transaction?.id : transaction;
       return { providerReference: reference, status, amount: body.data.amount,
         currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body,
-        details: { amount: body.data.amount, transactionId: transactionId === undefined ? undefined : String(transactionId),
+        details: { amount: body.data.amount, currency, transactionId: transactionId === undefined ? undefined : String(transactionId),
           paymentReference: (typeof transaction === "object" ? transaction?.reference : undefined) ?? body.data.transaction_reference, note: body.data.merchant_note || undefined } };
     },
     async findRefund(request) {
