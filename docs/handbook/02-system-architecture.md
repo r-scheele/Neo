@@ -42,7 +42,7 @@ Channels translate a person or provider interaction into Neo’s internal contra
 - `platform/neo-api/src/entry/web.ts` renders public and protected pages.
 - `platform/neo-api/src/entry/dev-server.ts` owns HTTP parsing, host routing, limits, health, and process composition.
 
-Channels may format input and output. They do not own business truth. Both WhatsApp directories are source in the same backend TypeScript project, with no separate server or workspace. Existing static pages and their images live in `landing/`; the backend serves their unchanged public routes. Repository documentation lives in `docs/`. See [the directory map](../SEPARATION.md).
+Channels may format input and output. They do not own business truth. Both WhatsApp directories are source in the same backend TypeScript project, with no separate server or workspace. The Neo homepage, the not-found page and their images live in `landing/`, and the backend serves them. Repository documentation lives in `docs/`. See [the directory map](../SEPARATION.md).
 
 ### 2. Platform Core
 
@@ -70,7 +70,7 @@ They register:
 
 `platform/neo-api/src/commerce/commerce-conversation-domain.ts` is the composition point. Its registration binds exact versioned contracts for planner, goals, context, workflow, policy, responses, replay, persistence, telemetry, and evaluation.
 
-The WhatsApp boundary resolves the signed receiving Meta business account and `phone_number_id` through `platform/neo-api/src/shared/whatsapp-routing.ts` before durable receipt. The route fixes the tenant, vertical, derived Neo Commerce/Neo Homes identity, event contract, turn contract, display number, credential version, feature/template/Flow/evidence profiles, conversation identity, queue identity, and reply sender. Duplicate display numbers or `phone_number_id` values are invalid even across WABAs. Unknown, disabled, conflicting, or missing-credential routes fail closed. When no explicit route registry is configured, the existing configured Commerce WABA and phone become the one backward-compatible Commerce route; that fallback is never available to Homes.
+The WhatsApp boundary resolves the signed receiving Meta business account and `phone_number_id` through `platform/neo-api/src/shared/whatsapp-routing.ts` before durable receipt. The route fixes the tenant, vertical, derived Neo Commerce/Neo Homes identity, event contract, turn contract, display number, credential version, feature/template/Flow/evidence profiles, conversation identity, queue identity, and reply sender. Duplicate display numbers or `phone_number_id` values are invalid even across WABAs. Unknown, disabled, conflicting, or missing-credential routes fail closed. When no explicit route registry is configured, the existing configured Commerce WABA and phone become the one backward-compatible Commerce route; that fallback is never available to Homes. A Commerce conversation is given the configured Meta Flow ids only when its route is on the account that publishes them (`platform/neo-api/src/shared/published-commerce-flows.ts`).
 
 ### 4. Domain authorities
 
@@ -135,13 +135,13 @@ The parent, Commerce, app, API, and documentation hostnames may route to one con
 | Host | Purpose |
 | --- | --- |
 | `withneo.app` | Neo parent, shared navigation, and legal pages |
-| `shop.withneo.app` | Neo Commerce marketing and commerce legal pages |
+| `shop.withneo.app` | Shop, product and checkout pages, and the legal pages; the root redirects to `withneo.app` |
 | `app.withneo.app` | Protected buyer, seller, creator, and operations pages |
 | `api.withneo.app` | Provider callbacks, health, and readiness |
 | `docs.withneo.app` | Public-safe engineering and integration documentation |
-| `homes.withneo.app` | Neo Homes public-information page only; no public WhatsApp activation |
+| `homes.withneo.app` | Home photos and videos; there is no public Homes page, so the root redirects to `withneo.app` |
 
-`shopwithneo.com` remains a legacy redirect target only after the replacement path is healthy. Local development uses one origin and exposes documentation beneath `/docs`.
+`shopwithneo.com` and `www.shopwithneo.com` are older addresses that permanently redirect to `shop.withneo.app`. Local development uses one origin and exposes documentation beneath `/docs`.
 
 ## Persistence
 

@@ -2,6 +2,8 @@ import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, rec
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
+import type { DeclaredFlow } from "./presentation/flow-selection";
+import { publishedCommerceFlowIds } from "./published-commerce-flows";
 import { createHash, randomUUID } from "node:crypto";
 
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
@@ -23,6 +25,7 @@ import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/ho
 import { homesReply } from "../../../../whatsapp/neo-homes/src/homes-replies";
 import { deliverHomesMobileAuthCommand, type HomesMobileAuthDeliveryPayload } from "../homes/homes-mobile-auth-delivery";
 import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/src/homes-notifications";
+import { retireShownHomesOffer } from "../../../../whatsapp/neo-homes/src/homes-offers";
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
@@ -51,6 +54,8 @@ import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
+import { notificationTapHandlers } from "./notifications/taps";
+import { jobReportTapReply } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
@@ -86,6 +91,8 @@ export type RuntimeWorkerDependencies = {
   buyerCheckoutFlowEnabled?: boolean;
   sellerCatalogImportEnabled?: boolean;
   verificationFlowId?: string;
+  /** Where each configured Flow is published. Omit to send the configured ids on every route. */
+  publishedFlows?: readonly DeclaredFlow[];
   identityHashSecret?: string;
   ninVerificationProvider?: NinVerificationProvider;
   uploadStorage?: UploadStorage;
@@ -795,6 +802,8 @@ export async function receivePayoutCallback(db: AppDatabase, input: { provider: 
 }
 
 export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: RuntimeWorkerDependencies) {
+  // Notification kinds with a reply of their own to a tapped button.
+  notificationTapHandlers.job_updates = jobReportTapReply;
   const homesBlockedUntil = new Map<string, number>();
   const commerceTurnModule = defineDomainModule<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>({
     schemaVersion: "neo-domain-module-registration-v1",
@@ -841,12 +850,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         logisticsDeliveryMode: dependencies.logisticsDeliveryMode,
         appUrl: dependencies.appUrl,
         metaCatalogId: dependencies.metaCatalogId,
-        addressFlowId: dependencies.addressFlowId,
-        paymentFlowId: dependencies.paymentFlowId,
-        buyerCheckoutFlowId: dependencies.buyerCheckoutFlowId,
+        ...publishedCommerceFlowIds(dependencies, dependencies.publishedFlows, inbound.channelRoute),
         buyerCheckoutFlowEnabled: dependencies.buyerCheckoutFlowEnabled,
         sellerCatalogImportEnabled: dependencies.sellerCatalogImportEnabled,
-        verificationFlowId: dependencies.verificationFlowId,
         identityHashSecret: dependencies.identityHashSecret,
         uploadStorage: dependencies.uploadStorage,
         payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
@@ -1119,6 +1125,8 @@ async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorke
   const provider = event.payload.channelAddress
     ? createRoutedWhatsAppProvider(deliveryProvider, event.payload.channelAddress, route.routeId)
     : deliveryProvider;
+  // This reply replaces whatever Homes was asking, as a notification does.
+  if (domain === "homes") await retireShownHomesOffer(db, { tenantId: event.tenantId, phoneNumber: event.payload.fromPhoneNumber, sourceEventId: event.id, traceId: inboxTraceId(event) });
   await whileInboundMessageLive(db, event, async () => await provider.sendMessage({
     toPhoneNumber: event.payload.fromPhoneNumber, messageType: "text", body: resolution.reply,
   }));

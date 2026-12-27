@@ -8,7 +8,7 @@ import {
 import { insertAuditLogAsync } from "../shared/audit";
 import { DURABLE_DISPATCH_COMMAND_TYPES } from "../shared/durable-queue";
 import type { AppDatabase } from "../shared/db";
-import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "../shared/identity";
 import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
@@ -81,7 +81,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     // The number pattern and the subject IDs select rows below; neither ever edits text.
     const selectors = phoneKey ? (await transaction.queryOne<{ pattern: string; subjects: string[] }>(
       "SELECT homes_privacy_phone_pattern($3) AS pattern, homes_privacy_subject_ids($1, $2, $3) AS subjects",
-      [input.tenantId, participant.id, phoneKey.slice(-10)],
+      [input.tenantId, participant.id, homesErasurePhoneKey(phoneKey)],
     ))! : undefined;
     // Safety reports still open when the request was made keep their evidence for staff. Held
     // first, so every step below can leave the held rows alone.
@@ -331,7 +331,7 @@ export async function releaseHomesErasureHold(
     const phoneKey = hold.retained_phone ? canonicalParticipantPhoneKeyOf(hold.retained_phone) : undefined;
     // Without a canonical number erasure replaced no registry text, and neither does release.
     const pattern = phoneKey
-      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [phoneKey.slice(-10)]))!.pattern
+      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [homesErasurePhoneKey(phoneKey)]))!.pattern
       : "$^";
     const textRedacted = phoneKey
       ? await replaceClassifiedParticipantText(transaction, { tenantId: hold.tenant_id, participantId: hold.participant_id, pattern, held: released })
@@ -374,13 +374,13 @@ const HELD_NUMBER_DIGITS = /[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]/g;
  * whatever the text is about. Staff can read a held number in the held report, and what they write
  * goes to append-only history, staged confirmations and idempotency caches that no later erasure
  * scope reaches, so it is cut once at each such write boundary, before it is stored. Any match
- * holds 10 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
- * the tenant's active holds, and the pattern runs only for holds whose 10 digits the text contains.
+ * holds at least 8 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
+ * the tenant's active holds, and the pattern runs only for holds whose digits the text contains.
  * Once a hold has ended its number is gone and text written after that is kept as written
  * (ENG-PLAN-0088 2.9).
  */
 export async function cutHeldNumbersFromStaffText<T extends string | null | undefined>(db: AppDatabase, tenantId: string, text: T): Promise<T> {
-  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 10) return text;
+  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 8) return text;
   return (await db.queryOne<{ text: string }>("SELECT homes_privacy_cut_held_numbers($1, $2) AS text", [tenantId, text]))!.text as T;
 }
 
@@ -515,7 +515,7 @@ async function revokeHomesAccess(
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
-  const digits = key.slice(-10);
+  const digits = homesErasurePhoneKey(key).replace(/^\+/, "");
   // Queue work first, while the challenge rows that bind auth sends still exist. Homes
   // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
   // from payloads, which another fulfilment step may already have blanked.

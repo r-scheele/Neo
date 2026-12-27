@@ -133,6 +133,11 @@ export function canonicalParticipantPhoneKeyOf(value: string): string | undefine
   return /^(\+?234|0)?[789][0-9]{9}$/.test(compact) ? `+234${compact.slice(-10)}` : undefined;
 }
 
+/** How Homes erasure names a canonical number; the TypeScript twin of SQL homes_privacy_phone_key. */
+export function homesErasurePhoneKey(canonicalPhone: string): string {
+  return canonicalPhone.startsWith("+234") ? canonicalPhone.slice(-10) : canonicalPhone;
+}
+
 export function isCanonicalHomesPhone(phone: string): boolean {
   return /^\+234[789][0-9]{9}$/.test(phone);
 }
@@ -165,7 +170,8 @@ export async function resolveCanonicalParticipant(
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
-  if (!phone || (input.domain === "homes" && !isCanonicalHomesPhone(phone))) return undefined;
+  // Homes takes other countries' numbers; a +234 number must still be a Nigerian mobile.
+  if (!phone || (input.domain === "homes" && phone.startsWith("+234") && !isCanonicalHomesPhone(phone))) return undefined;
 
   return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
     // Erasure holds this lock while it empties the number's inbox events: a turn whose message
