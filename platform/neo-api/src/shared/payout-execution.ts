@@ -7,7 +7,7 @@ import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "../commerce/disputes";
-import { chargebackLosses, ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
+import { chargebackLosses, ensurePaymentSettlement, payoutWaitReason, postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder, withAdvisoryLocks } from "../commerce/orders";
@@ -155,7 +155,7 @@ export async function queuePayoutTransfer(
     const order = await getOrder(db, payout.orderId);
     const losses = await chargebackLosses(db, payment);
     if (!losses) throw new Error("Payout execution requires a confirmed payment.");
-    await assertNoOpenQuestion(db, payment.id);
+    await assertNothingOpen(db, payment.id);
     if (order.status !== "completed") throw new Error("Payout execution requires a completed order.");
     if (await latestReturnCaseForOrder(db, order.id)) throw new Error("An open or historical return case blocks payout execution until operations review.");
     if (payout.recipientType === "merchant") {
@@ -470,11 +470,9 @@ async function persistPayoutTransferSuccess(
   }));
 }
 
-/** A link was charged twice, and staff have not said yet which charge a refund or chargeback is about. It can be the seller's money. */
-async function assertNoOpenQuestion(db: AppDatabase, paymentId: string): Promise<void> {
-  if (await db.queryOne("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_type = 'payment' AND status = 'open' AND starts_with(entity_id, $1 || ':') LIMIT 1", [paymentId])) {
-    throw new Error("Neo is checking a refund or chargeback on this payment. The payout can be sent after that.");
-  }
+async function assertNothingOpen(db: AppDatabase, paymentId: string): Promise<void> {
+  const reason = await payoutWaitReason(db, paymentId);
+  if (reason) throw new Error(reason);
 }
 
 async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
@@ -492,7 +490,7 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
   const payment = await getPayment(db, payload.paymentId);
   const order = await getOrder(db, payout.orderId!);
   if (!await chargebackLosses(db, payment) || order.status !== "completed") throw new Error("Payment or order became ineligible before payout delivery.");
-  await assertNoOpenQuestion(db, payment.id);
+  await assertNothingOpen(db, payment.id);
   if (await latestReturnCaseForOrder(db, order.id)) throw new Error("A return or dispute case blocks payout delivery.");
   if (await db.queryOne("SELECT id FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payload.paymentId])) {
     throw new Error("A payment adjustment is active for this payout.");

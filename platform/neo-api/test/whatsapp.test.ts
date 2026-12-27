@@ -6989,6 +6989,12 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.match(payoutRecap.outboundMessage?.body ?? "", /https:\/\/app\.example\.test\/seller\/payouts/);
     assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Continue/);
     assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Close this task/);
+    await db.execute("INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, message, details_json, status, created_at) VALUES ('payout-question', 'payment_adjustment_held', 'payment', $1, 'critical', 'A question.', '{}', 'open', $2)", [`${confirmed.payment.id}:event`, new Date().toISOString()]);
+    const waiting = await ingestMockWhatsApp(db, "wa-event-seller-payout-waiting", "Hello", "+2348011111111", { appUrl: "https://app.example.test" });
+    assert.match(waiting.outboundMessage?.body ?? "", /on hold\. Neo is checking a refund or chargeback on one of your payments\. That payout can be sent after that\./);
+    const asked = await ingestMockWhatsApp(db, "wa-event-seller-payout-2", "Abeg how much una dey owe me for today?", "+2348011111111", { conversationPlanner: naturalPlanner, appUrl: "https://app.example.test", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    assert.match(asked.outboundMessage?.body ?? "", /on hold\. Neo is checking a refund or chargeback on one of your payments\. That payout can be sent after that\. Payout verification/);
+    await db.execute("DELETE FROM financial_operations_alerts WHERE id = 'payout-question'");
     const closedPayoutTask = await ingestMockWhatsApp(db, "wa-event-seller-payout-close", "Close this task", "+2348011111111", { intent: "unknown", roleContext: "unknown" });
     assert.equal(closedPayoutTask.session.state, "seller_payouts_abandoned");
     assert.match(closedPayoutTask.outboundMessage?.body ?? "", /Closed only this seller payouts/);

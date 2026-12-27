@@ -17,6 +17,7 @@ import {
   type SettlementAllocation,
 } from "../shared/finance/settlement-policy";
 import {
+  payoutWaitReason,
   calculateCreatorCommission,
   ensurePaymentSettlement,
   recipientSettlementBalance,
@@ -82,6 +83,8 @@ export type MerchantPayoutReadSnapshot = {
   totals: Partial<Record<PayoutStatus, number>>;
   heldBalance: number;
   availableBalance: number;
+  /** Why money that was released before is on hold now. */
+  waitingReason?: string;
 };
 
 export { calculateCreatorCommission } from "../shared/finance/ledger";
@@ -147,13 +150,31 @@ export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: st
     if (!Number.isSafeInteger(amount) || amount < 0) throw new Error("Persisted merchant settlement balance is invalid.");
     return amount;
   };
+  const waiting = await waitingPayments(db, merchantId);
+  const available = balance("merchant_payable_available");
+  const onHold = Math.min(available, waiting.reduce((sum, row) => sum + Math.max(0, Number(row.available)), 0));
   return {
     currency: "NGN",
     itemCount,
     totals,
-    heldBalance: balance("merchant_payable_held"),
-    availableBalance: balance("merchant_payable_available"),
+    heldBalance: balance("merchant_payable_held") + onHold,
+    availableBalance: available - onHold,
+    ...(waiting.length ? { waitingReason: "Neo is checking a refund or chargeback on one of your payments. That payout can be sent after that." } : {}),
   };
+}
+
+/** The merchant's payments that payoutWaitReason holds, with the released money that is still on each. */
+async function waitingPayments(db: AppDatabase, merchantId: string): Promise<Array<{ id: string; available: number }>> {
+  return await db.query<{ id: string; available: number }>(
+    `SELECT payments.id, COALESCE((SELECT SUM(CASE WHEN entry.direction = 'credit' THEN entry.amount ELSE -entry.amount END) FROM financial_journal_entries entry
+         JOIN financial_accounts account ON account.id = entry.account_id JOIN financial_journal_transactions journal ON journal.id = entry.journal_transaction_id
+         WHERE journal.source_type = 'payment' AND journal.source_id = payments.id AND account.owner_type = 'merchant' AND account.owner_id = $1 AND account.account_code = 'merchant_payable_available'), 0) AS available
+     FROM payments JOIN orders ON orders.id = payments.order_id
+     WHERE orders.merchant_id = $1 AND payments.currency = 'NGN' AND payments.id IN (
+       SELECT split_part(entity_id, ':', 1) FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_type = 'payment' AND status = 'open'
+       UNION SELECT payment_id FROM settlement_reserve_lots WHERE status = 'active')`,
+    [merchantId],
+  );
 }
 
 export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): Promise<PayoutRecord | undefined> {
@@ -172,7 +193,7 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
   }
   const campaign = await getAffiliateCampaign(db, link.campaignId);
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
-  const inferred = inferCreatorPayout(order, hasReturnCase);
+  const inferred = await heldWhileOpen(db, payment.id, inferCreatorPayout(order, hasReturnCase));
   const settlementResult = await ensurePaymentSettlement(db, {
     order,
     payment,
@@ -223,7 +244,7 @@ export async function creatorPayoutsForCreator(db: AppDatabase, creatorId: strin
 
 async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment: PaymentRecord, riskHoldReason: string | undefined): Promise<PayoutRecord> {
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
-  const inferred = inferPayout(order, hasReturnCase, riskHoldReason);
+  const inferred = await heldWhileOpen(db, payment.id, inferPayout(order, hasReturnCase, riskHoldReason));
   const settlementResult = await ensurePaymentSettlement(db, {
     order,
     payment,
@@ -410,6 +431,12 @@ async function latestPayoutSettlementPolicy(
   } catch {
     return undefined;
   }
+}
+
+/** The page must not offer a payout that would be refused, so it shows it as held and says why. */
+async function heldWhileOpen(db: AppDatabase, paymentId: string, inferred: ReturnType<typeof inferPayout>): Promise<ReturnType<typeof inferPayout>> {
+  const reason = inferred.status === "eligible" ? await payoutWaitReason(db, paymentId) : undefined;
+  return reason ? { status: "held", reason } : inferred;
 }
 
 function inferPayout(

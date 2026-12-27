@@ -385,6 +385,18 @@ export async function isPartlyLost(db: AppDatabase, payment: Pick<PaymentRecord,
     "SELECT id FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status = 'lost' LIMIT 1", [payment.id]));
 }
 
+/** Staff have not said yet which charge of a link that was charged twice a refund or chargeback is about. It can be the seller's money. */
+export async function hasOpenQuestion(db: AppDatabase, paymentId: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    "SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_type = 'payment' AND status = 'open' AND starts_with(entity_id, $1 || ':') LIMIT 1", [paymentId]));
+}
+
+/** Why nothing of this payment may be paid out now: such a question, or a refund or chargeback that is still open. */
+export async function payoutWaitReason(db: AppDatabase, paymentId: string): Promise<string | undefined> {
+  return await hasOpenQuestion(db, paymentId) || await isPaymentReserved(db, paymentId)
+    ? "Neo is checking a refund or chargeback on this payment. The payout can be sent after that." : undefined;
+}
+
 export async function recipientSettlementBalance(
   db: AppDatabase,
   input: { paymentId: string; recipientType: PayoutRecipientType; recipientId: string; currency: Currency },
@@ -619,9 +631,11 @@ export async function postPaymentAdjustmentLedger(
     providerCaseReference: string;
     occurredAt: string;
     creatorId?: string;
+    /** What the buyer got back beyond what was left of the payment. No owner has it, so the buyer owes it to Neo. */
+    excess?: number;
   },
 ): Promise<{ transaction: FinancialJournalTransaction; negativeBalances: SettlementNegativeBalance[] }> {
-  const amount = Object.values(input.owners).reduce((sum, value) => sum + value, 0);
+  const amount = Object.values(input.owners).reduce((sum, value) => sum + value, input.excess ?? 0);
   assertPositiveMinorUnits(amount, "Payment adjustment amount");
   // The part of the case's reserve that was not lost goes back to the available money it came from.
   for (const lot of await activeReserveLots(db, input.paymentId, input.providerCaseReference)) {
@@ -640,6 +654,7 @@ export async function postPaymentAdjustmentLedger(
   }
   entries.push(entry(platformAccount("courier_payable", "liability", "credit", input.currency), "debit", input.owners.courier, "Reverse original courier allocation."));
   entries.push(entry(platformAccount("neo_service_revenue", "revenue", "credit", input.currency), "debit", input.owners.neo, "Reverse original Neo allocation."));
+  entries.push(entry(platformAccount("buyer_refund_payable", "liability", "credit", input.currency), "debit", input.excess ?? 0, "Sent to the buyer beyond what was left of the payment."));
   entries.push(entry(platformAccount("psp_clearing", "asset", "debit", input.currency), "credit", amount, "Record provider refund, reversal, or chargeback."));
   const transaction = await postJournalTransaction(db, {
     transactionType: `payment_${input.adjustmentType}`,
