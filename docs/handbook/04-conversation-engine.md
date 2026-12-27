@@ -251,7 +251,7 @@ A tap changes nothing and gets an out-of-date reply when it comes from another c
 **A second tap** on the same button, with no other turn from that chat in between and within 30 minutes, never acts again.
 
 1. If the first reply is still queued for delivery (`pending`, `processing` or `retry`), Neo leaves it to arrive.
-2. Otherwise Neo sends it again, but only while it is still the latest message to that chat and any order it was about still has the same status.
+2. Otherwise Neo sends it again, but only while it is still the latest message to that chat and the card of any order it was about would still read the same (status, payment, shipment, delivery quote and next action).
 3. If not, Neo shows that order as it is now, or says the option is out of date.
 
 Only message ids are kept for this. A reply is rebuilt from its outbox command, which erasure empties, or in local direct delivery from what the mock provider echoed. A direct delivery through another provider keeps no content to resend, so it falls to step 3.

@@ -516,3 +516,33 @@ test("the seller's stored tap state never holds a buyer's phone number", async (
     assert.doesNotMatch(stored!.metadata_json, /2348070000009/);
   });
 });
+
+test("a second tap shows the order as it is now when only a line on its card changed", async () => {
+  for (const { change, shown } of [
+    { change: "shipment", shown: /Shipment: NEO-TRACK-9\./ },
+    { change: "payment", shown: /Payment: Refunded\./ },
+  ]) {
+    await withDb(async (db) => {
+      const { orderId, button } = await cardToPrepare(db);
+      const done = await tap(db, button.id, SELLER);
+      assert.doesNotMatch(bodyOf(done), shown);
+      const status = (await getOrder(db, orderId)).status;
+      if (change === "shipment") {
+        await db.execute(
+          `INSERT INTO shipments (id, order_id, provider, status, pickup_address_id, delivery_address_id, tracking_number, tracking_url, quoted_fee, promised_delivery_window, provider_reference, provider_payload, created_at, updated_at)
+           SELECT $1, orders.id, 'mock', 'pending', merchants.pickup_address_id, orders.delivery_address_id, 'NEO-TRACK-9', NULL, 250000, '2-4 business days', 'mock-shipment-9', '{}', $2, $2
+           FROM orders JOIN merchants ON merchants.id = orders.merchant_id WHERE orders.id = $3`,
+          [randomUUID(), new Date().toISOString(), orderId],
+        );
+      } else {
+        await db.execute("UPDATE payments SET status = 'refunded' WHERE order_id = $1", [orderId]);
+      }
+
+      const again = await tap(db, button.id, SELLER);
+      assert.equal((await getOrder(db, orderId)).status, status, change);
+      assert.match(bodyOf(again), /here is the order as it is now/, change);
+      assert.match(bodyOf(again), shown, change);
+      assert.equal(bodyOf(await tap(db, button.id, SELLER)), bodyOf(again), change);
+    });
+  }
+});

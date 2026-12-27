@@ -209,9 +209,9 @@ type ConversationPresentationMetadata = {
     stateVersion: number;
     at: string;
     messageIds: string[];
-    /** The order the tap was about, and its status once the tap was handled. */
+    /** The order the tap was about, and a digest of its card once the tap was handled. */
     orderId?: string;
-    orderStatus?: string;
+    orderCard?: string;
   };
 };
 

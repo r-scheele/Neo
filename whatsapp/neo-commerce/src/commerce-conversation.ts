@@ -3207,7 +3207,7 @@ export async function ingestWhatsAppWebhook(
       const orderAfter = nextMetadata.sellerOrders?.selectedOrderId;
       const orderId = used?.orderCard ? orderBefore : orderAfter !== orderBefore ? orderAfter : undefined;
       const lastChoiceTap = used?.tapped
-        ? { controlId: used.controlId, label: used.label, stateVersion: session.stateVersion + 1, at: now, messageIds: turnChoices.messageIds, ...(orderId ? { orderId, orderStatus: (await getOrder(transaction, orderId)).status } : {}) }
+        ? { controlId: used.controlId, label: used.label, stateVersion: session.stateVersion + 1, at: now, messageIds: turnChoices.messageIds, ...(orderId ? { orderId, orderCard: await orderCardDigest(transaction, orderId) } : {}) }
         : undefined;
       nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, lastChoiceTap } };
     }
@@ -12721,9 +12721,16 @@ async function readSentReply(db: AppDatabase, messageId: string): Promise<{ pend
   return { pending: false, content: { messageType, body, mediaUrl, fileName, location, interactive } };
 }
 
+/** What the order's card shows now: status, payment, shipment, quote and next action. */
+async function orderCardDigest(db: AppDatabase, orderId: string): Promise<string> {
+  const order = await getOrder(db, orderId);
+  const card = await sellerOrderDetailMessage(db, await getMerchant(db, order.merchantId), order);
+  return createHash("sha256").update(JSON.stringify(card)).digest("hex");
+}
+
 /**
  * A second tap runs nothing. A reply still queued is left to arrive. A delivered one is sent again only while it is
- * the latest thing Neo said and its order has not moved; otherwise the order is shown as it is now.
+ * the latest thing Neo said and its order's card would read the same; otherwise the order is shown as it is now.
  */
 async function repeatLastChoiceReplies(
   db: AppDatabase,
@@ -12738,7 +12745,7 @@ async function repeatLastChoiceReplies(
   if (replies.some((reply) => reply.pending)) return { supersedes: false };
 
   const current = await isLatestReply(db, session.id, last.messageIds.at(-1))
-    && (!last.orderId || (await getOrder(db, last.orderId)).status === last.orderStatus)
+    && (!last.orderId || (await orderCardDigest(db, last.orderId)) === last.orderCard)
     && replies.every((reply) => reply.content);
   if (!current) {
     return last.orderId
@@ -12782,7 +12789,7 @@ async function sendFreshOrderCard(
     choiceFromGreeting: undefined,
     heldChoiceOffer: undefined,
     // The same button again repeats this card rather than calling it out of date.
-    lastChoiceTap: { controlId: input.tap.controlId, label: input.tap.label, stateVersion: session.stateVersion + 1, at: input.now, messageIds: turn.messageIds, orderId: order.id, orderStatus: order.status },
+    lastChoiceTap: { controlId: input.tap.controlId, label: input.tap.label, stateVersion: session.stateVersion + 1, at: input.now, messageIds: turn.messageIds, orderId: order.id, orderCard: await orderCardDigest(db, order.id) },
   };
   const updated = await db.execute(
     `UPDATE chat_sessions SET role_context = 'seller', current_intent = 'seller_orders', state = 'seller_orders_selected',
