@@ -680,6 +680,27 @@ test("a refresh that joins a running one does not say ready before it has seen a
   await first;
 });
 
+test("a refresh that joins a run which only measures matched homes again does not say ready before it looked for new homes", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const homes = await market(fitting(2));
+  assert.equal((await measureDirectly(person)).status, "ready");
+  await expireTimes(person.searchId);
+  let answered!: () => void;
+  const held = new Promise<void>((resolve) => { answered = resolve; });
+  asked = [];
+  reply = async (res, ask) => { await held; await answer(res, ask); };
+  const first = measureDirectly(person, 5_000);
+  await until(() => asked.length > 0, "a home whose alert waits is measured again");
+  const [late] = await publish([{ ...fitting(6)[5]!, id: "z-late" }]);
+  const second = await measureDirectly(person, 300);
+  answered();
+  await first;
+  await quiet();
+  assert.match(second.message ?? "", MESSAGE.checking);
+  assert.equal((await measureDirectly(person, 5_000)).status, "ready");
+  assert.deepEqual(await matched(person.searchId), ids([...homes, late!]));
+});
+
 test("measuring steps back in the line for the shared server as soon as nobody waits for it", { timeout: 60_000 }, async () => {
   const person = await seeker();
   const homes = await market(fitting(6));
@@ -792,6 +813,22 @@ for (const [status, code] of [[500, "Error"], [400, "NoSegment"], [200, "TooBig"
     assert.deepEqual(shape().sort(), [4, "one"], "the next refresh asks about the bad home by itself");
   });
 }
+
+test("a bad home that comes first ends one refresh without a match, and the next refresh gets past it", { timeout: 60_000 }, async () => {
+  ownServerTable(true);
+  const person = await seeker();
+  const homes = await market(fitting(6));
+  const bad = pinsOf([homes[0]!])[0]!;
+  reply = async (res, ask) => pinsOf(ask.homes as Home[]).includes(bad) ? send(res, { code: "Error" }, 500) : await answer(res, ask);
+  const shape = () => asked.map((request) => (request.table ? request.homes.length : "one"));
+  await refresh(person);
+  await quiet();
+  assert.deepEqual([shape(), await matched(person.searchId)], [[6, "one"], []]);
+  asked = [];
+  await refresh(person);
+  await quiet();
+  assert.deepEqual([shape(), await matched(person.searchId)], [[5, "one"], ids(homes.slice(1))]);
+});
 
 test("a service that is down or refuses is not asked one by one after a failed batch, and the time limit holds there too", { timeout: 60_000 }, async () => {
   const real = performance.now.bind(performance);

@@ -57,7 +57,8 @@ export async function refreshHomesSearchMatches(input: {
     if (run.newest < number && finished && !finished.unavailable) return await refreshHomesSearchMatches(input, number);
     // Another search may have used up the time. What is left to do here is known after one look at the homes.
     if (!finished) await Promise.race([run.finished, run.planned]);
-    if (!finished && run.open > 0) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };
+    // A run that started earlier may only be measuring matched homes again, and says nothing about a home published since.
+    if (!finished && (run.open > 0 || run.newest < number)) return { status: "unavailable", message: "Neo is still checking travel times. More matches may appear, so refresh again in a moment." };
     return (finished ?? run).unavailable ? { status: "unavailable", message: "Some travel estimates are unavailable. Your search is saved." } : { status: "ready" };
   } finally {
     clearTimeout(timer);
