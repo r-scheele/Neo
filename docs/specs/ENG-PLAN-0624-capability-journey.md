@@ -92,7 +92,8 @@ Commands: `cd platform/neo-api && npm run typecheck`, `NEO_TEST_POSTGRES_URL=pos
 
 ## 3. Environments, flags, and release gates
 
-None. Pure modules with no flags, no provider calls, no environment branching.
+No new flags or environment variables. The modules are pure; the wiring in section 9 reads the
+existing Flow ids, business account id and `APP_ENV`.
 
 ## 4. Risky areas
 
@@ -126,20 +127,29 @@ This plan. No handbook, OpenAPI, or capability-registry change is required for a
 
 `git revert`; no external effects, no migration, no runtime wiring.
 
+## 9. Runtime wiring
+
+| Part | Consumer | Rule | When it cannot be used |
+|---|---|---|---|
+| Flow selection (`shared/published-commerce-flows.ts`) | The four Commerce Flow ids passed to the WhatsApp conversation by `provider-runtime.ts` | Declared for Commerce routes on `META_WHATSAPP_BUSINESS_ACCOUNT_ID` in this `APP_ENV`, one purpose per id. Without that account id, or without a route, the configured ids apply as before. | The conversation gets no id and sends its existing reply for a missing Flow. |
+| Scoped web handoff (`commerce/seller-handoff-link.ts`) | The courier handoff link sent when a seller tries to accept a paid order with no handoff point | Signed-in shop owner; bound to the order, its update time and the current handoff address; page valid 30 minutes; one save, with the order row locked, then a 303 to the handoff page; a newer link replaces the open one. The WhatsApp sign-in link stays single-use for 15 minutes; a spent one forwards only a browser already signed in to that shop. | A 410 page: "already used" after a save, otherwise nothing changed and how to get a new link. A spent sign-in link without a session shows the sign-in recovery page. |
+
+Handoff claims are rows in `platform_pending_confirmations` (domain `web-handoff`) through
+`shared/platform/web-handoff-store.ts`; only the token's digest is stored. No migration. Saving the
+address never accepts the order: the seller chooses Accept order again and gets the existing review.
+Account erasure deletes the account's handoff rows.
+
+Typed or tapped "Update handoff" is routed to general handoff setup before the order review can see
+it, so that link is not order-bound.
+
 ---
 
 ## Practical limitations
 
-- **Not wired into a runtime.** These are pure, deterministic modules with tests only. The design
-  spec's `[deferred → #624]` wiring into Commerce/Homes/Neo Core conversation runtimes and outbox is
-  intentionally out of scope for this slice.
-- **Handoff storage is caller-supplied.** A real deployment must supply a persistent
-  `ScopedWebHandoffStore` with an atomic `consume`, a signed-in viewer identity and an `isCurrent`
-  ownership check. No migration
-  is authored. A handoff consumed before a failed prepare step must be reissued.
-- **A real web handoff page would need new routes and persistence.** Beyond the contract and tests,
-  hosting a page, rendering the form, and re-validating ownership against a session at load/submit
-  are caller work; the contract defines the boundary and the remainder is documented, not built.
+- **The journey driver has no runtime consumer.** `journey.ts` needs a registered
+  `ProviderCapabilityContract` with collected inputs, and no runtime code defines or binds one
+  (`bindProviderCapability` is used by tests only). It stays a library until a provider exists.
+- **One handoff consumer is wired** (see Runtime wiring). Other web pages keep their own links.
 - **Flow publication is external.** The engine never publishes or generates a Flow or Flow token; it
   only checks the caller's declaration and renders an already-minted token. Declared flow ids and
   routes are illustrative, not Meta-published assets.

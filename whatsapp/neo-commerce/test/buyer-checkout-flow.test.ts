@@ -14,6 +14,7 @@ import {
 import { createProduct, createProductVariant, publishProduct, updateProductVariantForStore } from "../../../platform/neo-api/src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser, getUser } from "../../../platform/neo-api/src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { boundReplies } from "../../../platform/neo-api/test/bound-replies";
 import { reviewForOrder } from "../../../platform/neo-api/src/commerce/reviews";
 import { applySellerOrderAction } from "../../../platform/neo-api/src/commerce/seller-orders";
 import { mockLogisticsProvider, processTrackingWebhook } from "../../../platform/neo-api/src/shared/shipments";
@@ -752,7 +753,7 @@ test("WhatsApp recommendations show the product list first and open buyer_checko
     const failureFallback = deliveredMessages[1]?.deliveryFailureFallback;
     assert.equal(failureFallback?.interactive?.type, "list");
     assert.deepEqual(
-      failureFallback?.interactive?.type === "list" ? failureFallback.interactive.sections[0]?.rows.map((row) => row.id) : [],
+      boundReplies(compare.session, failureFallback?.interactive?.type === "list" ? failureFallback.interactive.sections[0]?.rows.map((row) => row.id) ?? [] : []),
       ["1", "2", "3"],
     );
     const flowState = await db.queryOne<{ state_redacted_json: string }>(
