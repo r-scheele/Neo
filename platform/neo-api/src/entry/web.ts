@@ -113,7 +113,7 @@ import {
 } from "../shared/identity";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { createOutboxWhatsAppProvider } from "../shared/provider-runtime";
-import { decideChargedTwice, type ChargedTwiceDecision } from "../commerce/payment-adjustments";
+import { decideChargedTwice, type ChargedTwiceDecision, type LossOverRest } from "../commerce/payment-adjustments";
 import { parseWhatsAppNumberRoutes } from "../shared/whatsapp-routing";
 import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "../shared/privacy";
 import {
@@ -1100,7 +1100,7 @@ async function adminWebResponse(
         const decision = form.get("decision") ?? "";
         if (!["count", "leave", "close"].includes(decision)) throw new Error("Choose what to do with this alert.");
         await decideChargedTwice(db, { actor: { actorType: "admin", actorId: session.user.id }, alertId: required(form.get("alertId") ?? undefined, "Alert"), decision: decision as ChargedTwiceDecision,
-          note: form.get("note") ?? "", notificationProvider });
+          note: form.get("note") ?? "", left: form.has("left") ? Number(form.get("left")) : undefined, notificationProvider });
         return redirectResponse("/admin/payment-adjustments");
       }
       const provider = request?.paymentProvider ?? createPaymentProviderFromEnv(env);
@@ -4693,15 +4693,34 @@ function renderAdminPayoutExecutionPage(
 
 /** The two alerts about a link that was charged twice, and the one about an amount that Neo could not count, end with a choice by staff. */
 function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): string {
+  const loss = alert.loss as LossOverRest | undefined;
+  if (loss?.left) return lossOverRestForm(alert, loss, csrfToken);
   const choices = alert.alert_type === "payment_adjustment_held" ? [["count", "Count it against the order"], ["leave", "Leave the order as it is"]]
     : alert.alert_type === "payment_charged_twice" ? [["close", "Close this alert"]]
     : alert.alert_type === "payment_adjustment_conflict" ? [["close", "I checked it with the provider, close this alert"]] : [];
   if (!choices.length) return "";
   // Alerts from earlier versions do not name the payment in their text.
   const about = alert.alert_type !== "payment_adjustment_conflict" ? "" : `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. Closing says only that a person checked this with the provider. It counts no money, changes no balance and sends no payout. Neo's normal checks then decide again if the payout can be asked for, so something else can still hold it. If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>`;
-  return `${about}<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">
+  return `${about}<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">${loss ? `<input type="hidden" name="left" value="${loss.left}">` : ""}
     <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
     <div class="actions">${choices.map(([value, label]) => `<button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</div></form>`;
+}
+
+/** The bank reported a larger loss than what is left, so staff say if it took the rest or nothing. The form sends back the amount that it showed. */
+function lossOverRestForm(alert: Record<string, unknown>, { event, left, seller, isExtra }: LossOverRest, csrfToken?: string): string {
+  const money = (amount: number) => escapeHtml(`${event.currency} ${(amount / 100).toFixed(2)}`);
+  const choices = [
+    ["count", "The bank took it: count what is left", isExtra
+      ? `Neo counts a loss of ${money(left)}, which is all that is left of this extra payment, and the seller's order and payout do not change.`
+      : `Neo counts a loss of ${money(left)}, which is all that is left, and the seller gets nothing of it (their share is ${money(seller)}).`],
+    ["close", "The provider took nothing: close", isExtra
+      ? `Neo counts no loss: ${money(left)} stays held for the buyer, and this chargeback ends.`
+      : `Neo counts no loss: ${money(left)} stays on the payment, this chargeback ends, and the normal checks decide if the seller can get their share of ${money(seller)}.`],
+  ] as const;
+  return `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. The bank reported a loss of ${money(event.amount)}, and ${money(left)} is left. Check with the provider what it really took. A refund that waits is sent only if there is still money for it. If the seller was already paid, a counted loss becomes their debt to Neo. If another alert about the same chargeback is open, the chargeback ends when that one is answered too. If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>
+    <form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}"><input type="hidden" name="left" value="${left}">
+    <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
+    ${choices.map(([value, label, effect]) => `<p>${effect}</p><button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</form>`;
 }
 
 function renderAdminPaymentAdjustmentsPage(

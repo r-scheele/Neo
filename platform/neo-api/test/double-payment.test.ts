@@ -8,7 +8,7 @@ import { listBuyerOrders } from "../src/commerce/buyer-retention";
 import { createProduct, createProductVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { buyerOrderRefundEligibility, createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/commerce/orders";
-import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
+import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, type LossOverRest } from "../src/commerce/payment-adjustments";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { OrderStatus } from "../src/shared/domain";
@@ -354,8 +354,30 @@ test("closing an amount that did not fit an extra payment leaves an order that i
   assert.equal((await adjust(extra, "lost", { type: "chargeback" })).outcome, "conflict");
   await adjust(paying, "opened", { type: "chargeback" });
   const alert = await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND entity_id LIKE $1 || ':%' AND status = 'open'", [extra.id]);
-  await decideChargedTwice(db, { actor: admin, alertId: alert!.id, decision: "close", note: "Checked." });
+  await decideChargedTwice(db, { actor: admin, alertId: alert!.id, decision: "close", note: "Checked.", left: extra.amount - 1_000_00 });
   assert.equal((await getOrder(db, before.id)).status, "disputed");
+});
+
+test("staff say if the bank took all of an extra payment or nothing, and the order and the seller do not change", async (t) => {
+  for (const decision of ["count", "close"] as const) await t.test(decision, async () => {
+    await openShop();
+    const { before, extra } = await paidTwice("failed", "completed");
+    const state = async () => { const entry = await payoutFor(before.id); return [(await getOrder(db, before.id)).status, entry!.payout.status, entry!.payout.amount]; };
+    const orderBefore = await state(), ref = randomUUID();
+    await adjust(extra, "opened", { ref, type: "chargeback" });
+    const refund = await queuePaymentRefund(db, { actor: admin, paymentId: extra.id, provider: mockPaymentProvider, reason: "Buyer paid twice", refundsEnabled: true });
+    assert.equal((await adjust(extra, "lost", { ref, type: "chargeback", amount: extra.amount + 1_00 })).outcome, "conflict");
+    const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => row.alert_type === "payment_adjustment_conflict" && row.entity_id.startsWith(extra.id))!;
+    const loss = (alert as unknown as { loss: LossOverRest }).loss;
+    assert.deepEqual([loss.left, loss.seller, loss.isExtra], [extra.amount, 0, true]);
+    await decideChargedTwice(db, { actor: admin, alertId: alert.id, decision, note: "Checked.", left: extra.amount });
+    assert.equal((await getPayment(db, extra.id)).status, decision === "count" ? "refunded" : "confirmed");
+    assert.equal(await owed(extra.id, "platform", "buyer_refund_payable"), decision === "count" ? 0 : extra.amount);
+    const send = deliverPaymentRefundCommand(db, refund.command, mockPaymentProvider, true);
+    if (decision === "count") await assert.rejects(send, /only NGN 0\.00 of the payment is left/);
+    else await send;
+    assert.deepEqual(await state(), orderBefore);
+  });
 });
 
 test("a chargeback on an extra payment leaves the order and the seller alone", async () => {
