@@ -3811,6 +3811,13 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.equal(replay.order, undefined);
     assert.equal(replay.payment, undefined);
     assert.match(replay.outboundMessage?.body ?? "", /already been used|no longer available/i);
+    // The chat still waits for the payment, also after the Cancel button of the card that was paid from.
+    const dismissed = await ingest({ eventId: "native-dismiss-after-confirm", providerMessageId: "native-dismiss-after-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: `dismiss_checkout:${action.id}` });
+    assert.doesNotMatch(dismissed.outboundMessage?.body ?? "", /fresh checkout/i);
+    for (const later of [replay, dismissed]) {
+      assert.equal(later.session.state, completed.session.state);
+      assert.deepEqual((later.session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery, (completed.session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery);
+    }
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>(
@@ -5875,6 +5882,12 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     const confirmedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [confirmed.message.id]);
     assert.match(confirmedDecision?.tool_results_json ?? "", /\"tool\":\"join_group_deal\"/);
     assert.equal((JSON.parse(confirmedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "group_deal_participation_result");
+
+    const again = await ingestGroupAction({ eventId: "wa-event-group-confirm-again", body: `confirm_group_deal:${action.id}:${action.payload_digest}` });
+    assert.match(again.outboundMessage?.body ?? "", /already been used/i);
+    assert.doesNotMatch(again.outboundMessage?.body ?? "", /start again/i);
+    assert.equal(again.session.state, "buyer_group_deal_joined");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 1);
   });
 });
 

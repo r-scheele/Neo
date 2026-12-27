@@ -317,6 +317,52 @@ test("under outbox delivery a second tap does not supersede the reply that is st
   });
 });
 
+test("under outbox delivery a second Confirm publish leaves the first answer to arrive", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    await ingest(db, "Add product: Rose Serum, ₦7,000, 4 available", SELLER, { intent: "product_creation", roleContext: "seller" });
+    const confirm = choice(await ingest(db, "publish", SELLER), "Confirm publish").id;
+    const { delivered, receive, drain, hold } = outboxPipeline(db, confirm);
+    await receive("outbox-publish-once");
+    await receive("outbox-publish-twice");
+    hold(false);
+    await drain();
+    assert.equal(delivered.filter((body) => /is now published/.test(body)).length, 1, JSON.stringify(delivered));
+    assert.equal(delivered.length, 1, JSON.stringify(delivered));
+
+    // Once that answer has gone out, another tap is told what is true now.
+    await receive("outbox-publish-thrice");
+    await drain();
+    assert.match(delivered[1] ?? "", /is already published/);
+    assert.equal((await db.query("SELECT id FROM products WHERE title = 'Rose Serum'")).length, 1);
+  });
+});
+
+test("an old Confirm publish leaves the newer draft reply queued for delivery", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    await ingest(db, "Add product: Rose Serum, ₦7,000, 4 available", SELLER, { intent: "product_creation", roleContext: "seller" });
+    const confirm = choice(await ingest(db, "publish", SELLER), "Confirm publish").id;
+    const { delivered, receive, drain, hold } = outboxPipeline(db, confirm);
+    hold(false);
+    await receive("publish-serum");
+    await drain();
+    assert.match(delivered[0] ?? "", /is now published/);
+
+    hold(true);
+    await receive("start-scarf", "Add product: Red scarf, ₦7,000, 4 available");
+    await receive("repeat-serum");
+    hold(false);
+    await drain();
+    assert.match(delivered[1] ?? "", /Red Scarf/i, JSON.stringify(delivered));
+    assert.equal(delivered.length, 2);
+
+    await receive("repeat-serum-after-delivery");
+    await drain();
+    assert.match(delivered[2] ?? "", /Rose Serum is already published/);
+  });
+});
+
 test("an order card's button still works after 30 minutes, in an active chat and after a quiet one", async () => {
   for (const idle of [false, true]) {
     await withDb(async (db) => {
@@ -441,8 +487,8 @@ function outboxPipeline(db: AppDatabase, controlId: string) {
   return {
     delivered,
     hold: (value: boolean) => { holding = value; },
-    receive: async (eventId: string) => {
-      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: "interactive", body: controlId, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
+    receive: async (eventId: string, text?: string) => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: text ? "text" : "interactive", body: text ?? controlId, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
       await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
       await runDurableWorkerOnce(db, handlers);
     },
