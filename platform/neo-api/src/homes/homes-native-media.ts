@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { Readable } from "node:stream";
 import type { AppDatabase } from "../shared/db";
 import { applicationUrl, readEnv, type RuntimeEnv } from "../shared/env";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
@@ -19,6 +20,28 @@ type Proof = HomesRenterScope & { matchId: string; listingId: string; mediaId: s
 export const uuid = '[0-9a-f-]{36}';
 
 const noMedia: WebResponse = { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Media unavailable.', headers: { 'Cache-Control': 'private, no-store' } };
+
+export type MediaRequest = { head?: boolean; range?: string; ifRange?: string };
+
+const PIECE_BYTES = 1_000_000;
+
+/** One byte range, both ends included. Undefined means answer with the whole file, as HTTP asks for a range it cannot use. */
+export function requestedRange(request: MediaRequest, size: number, etag: string): { start: number; end: number } | 'unsatisfiable' | undefined {
+  const [, first, last] = /^bytes=(\d*)-(\d*)$/i.exec(request.range?.trim() ?? '') ?? [];
+  if ((!first && !last) || (request.ifRange !== undefined && request.ifRange !== etag) || (first && last && Number(last) < Number(first))) return undefined;
+  const start = first ? Number(first) : Math.max(0, size - Number(last));
+  return start >= size ? 'unsatisfiable' : { start, end: first && last ? Math.min(Number(last), size - 1) : size - 1 };
+}
+
+/** Reads a piece at a time, so a slow viewer holds neither the whole file nor a storage connection. */
+async function* storedPieces(read: NonNullable<UploadStorage['getRange']>, key: string, size: number, start: number, end: number): AsyncGenerator<Buffer> {
+  for (let at = start; at <= end; at += PIECE_BYTES) {
+    const last = Math.min(end, at + PIECE_BYTES - 1);
+    const piece = await read(key, at, last);
+    if (piece.size !== size || piece.data.length !== last - at + 1) throw new Error('Homes media changed');
+    yield piece.data;
+  }
+}
 
 export function settings(input: Pick<MediaInput, 'uploadStorage' | 'mediaConfig'>): { baseUrl: string; secret: string; storage: UploadStorage } {
   if (input.mediaConfig) {
@@ -102,7 +125,7 @@ export async function refreshHomesNativeMediaUrl(db: AppDatabase, url: URL, secr
   return await homesNativeMediaAllowed(db, new URL(refreshed), secret, recipientPhone, routeId) ? refreshed : undefined;
 }
 
-export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv, url: URL, storage?: UploadStorage): Promise<WebResponse> {
+export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv, url: URL, storage?: UploadStorage, request: MediaRequest = {}): Promise<WebResponse> {
   if (!env.HOMES_ENABLED || !env.AUTH_SESSION_SECRET) return noMedia;
   const allowed = await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET);
   if (!allowed) return noMedia;
@@ -111,10 +134,24 @@ export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv,
     if (allowed.proof.chapterId) {
       const chapter = await db.queryOne<{ storage_key: string; byte_size: number; content_sha256: string }>('SELECT storage_key,byte_size,content_sha256 FROM homes_media_chapters WHERE id=$1 AND tenant_id=$2 AND media_id=$3', [allowed.proof.chapterId, allowed.proof.tenantId, allowed.proof.mediaId]);
       if (!chapter) return noMedia;
+      const headers: Record<string, string> = { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
+      const size = Number(chapter.byte_size), etag = `"${chapter.content_sha256}"`;
+      if (source.getRange) Object.assign(headers, { 'Accept-Ranges': 'bytes', ETag: etag });
+      const range = request.head ? { start: 0, end: 0 } : requestedRange(request, size, etag);
+      if (source.getRange && range) {
+        if (range === 'unsatisfiable') return { status: 416, contentType: 'text/plain; charset=utf-8', body: 'Range not satisfiable.', headers: { ...headers, 'Content-Range': `bytes */${size}` } };
+        // The whole file was checked against its hash when this link was prepared. A part can only be checked for size.
+        const pieces = storedPieces((key, start, end) => source.getRange!(key, start, end), chapter.storage_key, size, range.start, range.end);
+        const first = await pieces.next();
+        if (first.done || !await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
+        if (request.head) return { status: 200, contentType: 'video/mp4', body: '', headers: { ...headers, 'Content-Length': String(size) } };
+        const stream = Readable.from((async function* () { yield first.value; yield* pieces; })());
+        return { status: 206, contentType: 'video/mp4', body: '', stream, headers: { ...headers, 'Content-Length': String(range.end - range.start + 1), 'Content-Range': `bytes ${range.start}-${range.end}/${size}` } };
+      }
       const bytes = await source.get(chapter.storage_key);
       if (!bytes.length || bytes.length !== Number(chapter.byte_size) || bytes.length > 16_000_000 || createHash('sha256').update(bytes).digest('hex') !== chapter.content_sha256) return noMedia;
       if (!await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
-      return { status: 200, contentType: 'video/mp4', body: bytes, headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' } };
+      return { status: 200, contentType: 'video/mp4', body: bytes, headers };
     }
     const image = allowed.media.content_type === 'image/webp'
       ? await db.queryOne<{ storage_key: string; byte_size: number; content_sha256: string }>('SELECT storage_key,byte_size,content_sha256 FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [allowed.proof.tenantId, allowed.proof.mediaId])

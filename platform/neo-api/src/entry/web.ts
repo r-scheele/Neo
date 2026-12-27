@@ -213,6 +213,8 @@ type WebRequestContext = {
   authorization?: string;
   contentType?: string;
   cookie?: string;
+  range?: string;
+  ifRange?: string;
   uploadStorage?: UploadStorage;
   inspectNeoDocument?: NeoDocumentInspection;
   identityProvider?: IdentityProvider;
@@ -232,6 +234,8 @@ export type WebResponse = {
   status: number;
   contentType: string;
   body: string | Buffer;
+  /** Sent instead of the body, for files that are read while they are sent. */
+  stream?: import("node:stream").Readable;
   compress?: boolean;
   headers?: Record<string, string>;
   operationError?: Error;
@@ -475,6 +479,7 @@ export async function webResponseForRequest(
   }
   const registration = isNeoPublicRegistrationPath(url.pathname);
   if (method !== "GET" && method !== "POST") {
+    if (method === "HEAD" && url.pathname.startsWith("/homes/videos/")) return await homesPhotoResponse(db, env, url, request?.uploadStorage, { head: true });
     return registration
       ? { status: 405, contentType: "text/plain; charset=utf-8", body: "Method not allowed.", headers: { Allow: "GET, POST" } }
       : undefined;
@@ -555,7 +560,9 @@ export async function webResponseForRequest(
     if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage(escapeAttr(documentationPath(env))));
   }
 
-  if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
+  if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) {
+    return await homesPhotoResponse(db, env, url, request?.uploadStorage, { range: request?.range, ifRange: request?.ifRange });
+  }
 
 
   if (parts[0] === "admin" && parts[1] === "provider-registry") {

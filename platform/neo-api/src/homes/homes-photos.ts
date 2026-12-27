@@ -5,7 +5,7 @@ import type { UploadStorage } from '../shared/uploads';
 import type { WebResponse } from '../entry/web';
 import type { WhatsAppInboundWebhookEvent } from '../shared/whatsapp-contracts';
 import type { HomesRenterScope } from './homes-renter-journey';
-import { homesNativeMediaResponse } from './homes-native-media';
+import { homesNativeMediaResponse, type MediaRequest } from './homes-native-media';
 import { createDomainConfirmation,findOpenDomainConfirmation,getDomainConfirmation,domainConfirmationToken,claimDomainConfirmation,completeDomainConfirmation,defineDomainConfirmationRegistration } from '../shared/platform/domain-confirmation';
 
 export { safePhoto } from './homes-media-variants';
@@ -22,7 +22,7 @@ const registration = defineDomainConfirmationRegistration<'homes', 'permit_match
  codecs: { permit_matched_media: permissionCodec, permit_matched_videos: permissionCodec },
 });
 
-export async function homesPhotoResponse(db:AppDatabase,env:RuntimeEnv,url:URL,storage?:UploadStorage):Promise<WebResponse>{return await homesNativeMediaResponse(db,env,url,storage);}
+export async function homesPhotoResponse(db:AppDatabase,env:RuntimeEnv,url:URL,storage?:UploadStorage,request?:MediaRequest):Promise<WebResponse>{return await homesNativeMediaResponse(db,env,url,storage,request);}
 
 export async function reviewHomesMatchedMediaPermission(db:AppDatabase, input:{tenantId:string;conversationIdentity:string;sourceEventId:string;routeId?:string;event:WhatsAppInboundWebhookEvent;uploadStorage?:UploadStorage;mediaConfig?:{baseUrl:string;secret:string}}, scope:HomesRenterScope, actionType: 'permit_matched_media' | 'permit_matched_videos', body: string) {
  const listing=await db.queryOne<{id:string;version:number;apartment_type:string;area_label:string}>("SELECT id,version,apartment_type,area_label FROM homes_listings WHERE tenant_id=$1 AND owner_participant_id=$2 AND conversation_identity=$3 AND status='published' ORDER BY updated_at DESC LIMIT 1",[scope.tenantId,scope.participantId,input.conversationIdentity]);

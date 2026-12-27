@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client, type BucketLocationConstraint } from "@aws-sdk/client-s3";
@@ -41,6 +42,8 @@ export type IncomingUploadFile = {
 
 export type UploadStorage = {
   get(key: string): Promise<Buffer>;
+  /** Reads only the bytes from start to end, both included, and the size of the whole file. */
+  getRange?(key: string, start: number, end: number): Promise<{ data: Buffer; size: number }>;
   put(key: string, file: { contentType: string; data: Buffer }): Promise<void>;
   remove(key: string): Promise<void>;
 };
@@ -238,6 +241,16 @@ function createLocalUploadStorage(env: RuntimeEnv): UploadStorage {
     async get(key) {
       return readFileSync(localUploadPath(root, key));
     },
+    async getRange(key, start, end) {
+      const file = await open(localUploadPath(root, key));
+      try {
+        const { size } = await file.stat();
+        const { buffer, bytesRead } = await file.read(Buffer.alloc(end - start + 1), 0, end - start + 1, start);
+        return { data: buffer.subarray(0, bytesRead), size };
+      } finally {
+        await file.close();
+      }
+    },
     async put(key, file) {
       const path = localUploadPath(root, key);
       mkdirSync(dirname(path), { recursive: true });
@@ -270,6 +283,13 @@ function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
     async get(key) {
       await ensureBucket();
       return readMinioObject(client, bucket, key);
+    },
+    async getRange(key, start, end) {
+      await ensureBucket();
+      const { Body, ContentRange } = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=${start}-${end}` }));
+      if (!Body) throw new Error("Object storage returned no body.");
+      const data = Buffer.from(await Body.transformToByteArray());
+      return { data, size: Number(ContentRange?.split("/")[1]) };
     },
     async put(key, file) {
       await ensureBucket();

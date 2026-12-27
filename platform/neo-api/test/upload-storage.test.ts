@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import test from "node:test";
 
+import type { AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
+import { createCertifiedUploadStorage, type ProviderCertificationGate } from "../src/shared/provider-certification";
 import { createMinioCanaryStorageFromEnv, createUploadStorageFromEnv } from "../src/shared/uploads";
 
 async function withStorageServer(
@@ -111,4 +113,19 @@ test("private upload initialization never treats denied bucket access as a missi
     await assert.rejects(storage.put("private.png", { contentType: "image/png", data: Buffer.from("private") }));
   });
   assert.deepEqual(methods, ["HEAD"]);
+});
+
+test("reading a part of a private file asks storage for that part only, also through the certified storage", async () => {
+  const bytes = Buffer.from("0123456789");
+  const asked: (string | undefined)[] = [];
+  await withStorageServer(async (req, res) => {
+    if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+    asked.push(req.headers.range);
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "")!;
+    res.writeHead(206, { "content-range": `bytes ${start}-${end}/${bytes.length}` }).end(bytes.subarray(Number(start), Number(end) + 1));
+  }, async env => {
+    const storage = createCertifiedUploadStorage({} as AppDatabase, createUploadStorageFromEnv(env), {} as ProviderCertificationGate);
+    assert.deepEqual(await storage.getRange!("walk.mp4", 2, 4), { data: Buffer.from("234"), size: 10 });
+  });
+  assert.deepEqual(asked, ["bytes=2-4"]);
 });

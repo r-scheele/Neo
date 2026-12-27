@@ -4,6 +4,7 @@ import { createNotificationWhatsAppAdapter } from "../shared/notifications/whats
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
+import { pipeline, Readable } from "node:stream";
 import { promisify } from "node:util";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
@@ -560,7 +561,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       neoSessions.set(seller, session);
       return session;
     };
-    const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
+    const send = (status: number, contentType: string, body: string | Buffer | Readable, headers: Record<string, string> = {}) => {
       if (neoRequest) neoRequest.finish(status);
       else observability.recordHttpRequest({
         durationMs: Date.now() - startedAt,
@@ -572,7 +573,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       const nonIndexableOrigin = matchesDistinctOrigin(hostname, applicationUrl(env), publicSiteUrl(env))
         || matchesDistinctOrigin(hostname, apiUrl(env), publicSiteUrl(env));
       response.writeHead(status, { "content-type": contentType, [REQUEST_ID_HEADER]: requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
-      response.end(body);
+      if (!(body instanceof Readable)) response.end(body);
+      // pipeline throws when the viewer has already gone. Later it closes both sides after a drop or a failed read.
+      else if (response.destroyed) body.destroy();
+      else pipeline(body, response, () => undefined);
     };
 
     if (malformedPath) {
@@ -1073,6 +1077,8 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         hostname,
         authorization,
         cookie,
+        range: headerValue(request.headers.range),
+        ifRange: headerValue(request.headers["if-range"]),
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
@@ -1105,7 +1111,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           }
           send(status, contentType, body, { ...headers, Vary: vary });
         } else {
-          send(status, contentType, body, headers);
+          send(status, contentType, webResponse.stream ?? body, headers);
         }
         return;
       }

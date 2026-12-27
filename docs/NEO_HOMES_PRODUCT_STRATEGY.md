@@ -162,6 +162,8 @@ This is intentionally deferred rather than half-implemented. If real route-time 
 
 ## Native M1 search and coordination candidate
 
+A walkthrough link answers byte ranges (`206`, `416`, `If-Range` and `HEAD`), because iPhone players refuse a video without them and Chrome cannot skip ahead. Every range request repeats all the access checks, and the server reads one part of at most 1 MB from storage at a time. A request without a range still gets the whole file after its hash check.
+
 The 7 October clarification keeps every participant task inside WhatsApp. `my options` opens a native list; a selected home offers costs, approved native photos, save/remove, private notes/questions and own-visit requests. `compare saved`, `support status` and `my visits` retrieve durable state without a link. Staff task records exist, but staff claim/reply/resolve actions through WhatsApp are pending.
 
 Own visits retain preferred slots, proposed revisions, supplier access evidence, charges/unknowns and authorized meeting arrangements. Only exact current renter acceptance confirms a slot. Rescheduling/cancellation invalidate prior confirmations/reminders; post-visit notes do not terminate the search. Search edits pause/version before renewed review, and explicit completion stops discovery. Extra must-haves stay unconfirmed and block automatic matching while staff source options; preferences remain optional. This does not implement structured amenity scoring or claim verified ownership.
