@@ -184,6 +184,16 @@ One-origin local environments keep using `APP_URL`. In production, if Coolify le
 
 The docs host serves a complete public engineering portal from the same container. Its deep routes (for example `/system-architecture`, `/whatsapp`, `/financial-ledger`, and `/deployment-operations`) must be forwarded to the application rather than rewritten to `/`. Local one-origin development exposes equivalent paths beneath `/docs`. Deployment verification must check the docs homepage, a direct deep link, a documentation 404, Mermaid rendering, and mobile navigation.
 
+### Compression and returning visitors
+
+The app sends gzip itself for public text (the Neo homepage, legal pages, docs, shop and product pages, CSS and JavaScript). Server files are compressed once per process, pages off the main thread. The Coolify proxy may also compress; it should pass on an answer that already has `Content-Encoding`.
+
+Public pages and files carry an `ETag`. When a browser asks again, for example after the one-day limit on files, an unchanged file is answered with 304 and no body. `HEAD` on these paths returns the headers of the same `GET`.
+
+An answer that holds a secret or private data next to text someone else can choose stays uncompressed, because its compressed size can give the secret away (BREACH). That covers sign-in answers, seller, admin, creator, order, checkout and deal pages, all Homes app answers, health and every provider callback, including WhatsApp Flow answers. Workspace pages keep their own rule: gzip only for requests from the same site. The public list is `PUBLIC_PATH` in `platform/neo-api/src/shared/http-compression.ts`; add a path only when it holds no secret for any visitor.
+
+A proxy in front that compresses everything does not know this rule. Check which answers it compresses before relying on the rule for a secret.
+
 ### The older address
 
 `shopwithneo.com` and `www.shopwithneo.com` answer with a permanent redirect (308) to `shop.withneo.app` that keeps the path and query; their root continues to `withneo.app`. Three things must stay in place, set up in this order on 24 December 2026:
