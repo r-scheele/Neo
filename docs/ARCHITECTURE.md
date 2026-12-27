@@ -54,6 +54,7 @@ The physical [directory map](SEPARATION.md) separates the existing Homes mobile 
 - Domain services own catalogue, inventory, order, payment, shipment, support, privacy, and finance state.
 - PostgreSQL owns durable truth, ordering, locks, constraints, inbox, outbox, and audit evidence.
 - Channels render and collect interactions; they do not own commerce truth.
+- While a Homes alert holds its listing, its message allowance is recorded on a database connection of its own, within 10 seconds. It never waits for one of the shared connections, because the requests that hold those may be waiting for the listing.
 - External capability claims require exact deployed evidence in addition to code and tests.
 
 ## Current open system work
