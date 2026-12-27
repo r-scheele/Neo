@@ -4706,18 +4706,21 @@ function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): s
     <div class="actions">${choices.map(([value, label]) => `<button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</div></form>`;
 }
 
-/** The bank reported a larger loss than what is left, so staff say if it took the rest or nothing. The form sends back the amount that it showed. */
+/** The bank reported a larger loss than what is left, so staff say if it took the rest. The form sends back the amount that it showed. */
 function lossOverRestForm(alert: Record<string, unknown>, { event, left, seller, isExtra }: LossOverRest, csrfToken?: string): string {
   const money = (amount: number) => escapeHtml(`${event.currency} ${(amount / 100).toFixed(2)}`);
+  const isQuestion = alert.alert_type === "payment_adjustment_held";
   const choices = [
     ["count", "The bank took it: count what is left", isExtra
       ? `Neo counts a loss of ${money(left)}, which is all that is left of this extra payment, and the seller's order and payout do not change.`
       : `Neo counts a loss of ${money(left)}, which is all that is left, and the seller gets nothing of it (their share is ${money(seller)}).`],
-    ["close", "The provider took nothing: close", isExtra
+    isQuestion ? ["leave", "Leave the order as it is", `Only if the provider shows that this chargeback is about the second charge. Neo counts no loss: ${money(left)} ${isExtra ? "stays held for the buyer."
+      : `stays on the payment, and the normal checks decide if the seller can get their share of ${money(seller)}. If it is about the order's own charge, this can pay out money that the bank took.`}`]
+      : ["close", "The provider took nothing: close", isExtra
       ? `Neo counts no loss: ${money(left)} stays held for the buyer, and this chargeback ends.`
       : `Neo counts no loss: ${money(left)} stays on the payment, this chargeback ends, and the normal checks decide if the seller can get their share of ${money(seller)}.`],
   ] as const;
-  return `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. The bank reported a loss of ${money(event.amount)}, and ${money(left)} is left. Check with the provider what it really took. A refund that waits is sent only if there is still money for it. If the seller was already paid, a counted loss becomes their debt to Neo. If another alert about the same chargeback is open, the chargeback ends when that one is answered too. If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>
+  return `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. The bank reported a loss of ${money(event.amount)}, and ${money(left)} is left. Check with the provider what it really took. A refund that waits is sent only if there is still money for it. If the seller was already paid, a counted loss becomes their debt to Neo. ${isQuestion ? "" : "If another alert about the same chargeback is open, the chargeback ends when that one is answered too. "}If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>
     <form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}"><input type="hidden" name="left" value="${left}">
     <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
     ${choices.map(([value, label, effect]) => `<p>${effect}</p><button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</form>`;

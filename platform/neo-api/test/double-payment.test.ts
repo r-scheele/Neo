@@ -108,7 +108,8 @@ const noticesFor = async (paymentId: string) => (await db.query<{ payload: strin
   .map((notice) => JSON.parse(notice.payload).message as { toPhoneNumber: string; body: string });
 const payoutFor = async (orderId: string) => (await payoutLedgerForMerchant(db, shop.merchantId)).items.find((entry) => entry.order.id === orderId);
 
-const CHOOSE = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. "Leave the order as it is": it is about the second charge, or it is already counted.`;
+const CHOOSE_REFUND = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. "Leave the order as it is": it is about the second charge, or it is already counted.`;
+const CHOOSE = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. If it is a loss of more than what is left, that button says "The bank took it: count what is left". "Leave the order as it is": it is about the second charge, and for no other reason.`;
 const UNTOUCHED = "Neo did not change the order. The seller's payout waits until you choose, unless it was already sent.";
 const heldFor = (paymentId: string) => db.query<{ id: string; message: string }>("SELECT id, message FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_id LIKE $1 || '%' AND status = 'open'", [paymentId]);
 async function decide(paymentId: string, decision: "count" | "leave") {
@@ -532,7 +533,7 @@ test("a refund of a second charge that Neo did not start is given to staff, and 
   const waiting = (await payoutFor(order.id))!.payout;
   assert.deepEqual([waiting.status, waiting.amount, waiting.reason], ["held", 0, "Neo is checking a refund or chargeback on this payment. The payout can be sent after that."]);
   assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.message), [
-    `The provider reported a refund of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED} ${CHOOSE}`]);
+    `The provider reported a refund of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED} ${CHOOSE_REFUND}`]);
   await decide(payment.id, "leave");
   assert.deepEqual(((after) => [after.status, after.amount])((await payoutFor(order.id))!.payout), ["eligible", payout.amount]);
   await untouched();
@@ -898,16 +899,19 @@ test("a chargeback that ended and opened again counts from its first loss, and a
     await decide(payment.id, "count");
     assert.deepEqual(await stateOf(order.id, payment.id), ["completed", REST, REST]);
   });
-  await t.test("a second loss that is more than what is left cannot be counted, and the question stays open", async () => {
+  await t.test("a second loss that is more than what is left is counted only as what is left", async () => {
     const { order, payment } = await chargedTwice(false);
     const chargeback = { ref: randomUUID(), type: "chargeback", amount: 7_000_00 } as const;
     for (const status of ["opened", "lost"] as const) await adjust(payment, status, chargeback);
     await send(db, payment, "confirmed", randomUUID(), "tx-2");
     for (const status of ["opened", "lost"] as const) await adjust(payment, status, chargeback);
     const before = await owed(payment.id, "merchant");
-    await assert.rejects(decide(payment.id, "count"), /it does not fit what is left of the payment/);
-    assert.equal((await heldFor(payment.id)).length, 1);
+    await assert.rejects(decide(payment.id, "count"), /NGN 4500\.00 of this payment is left now\. Nothing was changed/);
+    const [question] = await heldFor(payment.id);
     assert.deepEqual(await stateOf(order.id, payment.id), ["completed", 0, before]);
+    await decideChargedTwice(db, { actor: admin, alertId: question!.id, decision: "count", left: 4_500_00, note: "The bank took it." });
+    assert.deepEqual(await stateOf(order.id, payment.id), ["refunded", 0, 0]);
+    assert.deepEqual(await heldFor(payment.id), []);
   });
   await t.test("the seller is still preparing the order: the loss counts and the order goes on", async () => {
     await openShop();
