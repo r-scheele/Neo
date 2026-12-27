@@ -5,10 +5,12 @@
  */
 export function endOnFatalError(hasStarted: () => boolean): void {
   process.on("uncaughtException", (error) => {
-    console.error(error);
     process.exitCode = 1;
-    if (hasStarted()) end();
-    else setTimeout(end, 5_000).unref();
+    try { console.error(error); }
+    finally {
+      if (hasStarted()) end();
+      else setTimeout(end, 5_000).unref();
+    }
   });
 }
 

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { testPostgresDatabaseUrl } from "../src/shared/db";
 
 // The conditions of Node's own regression test for the exit hang (nodejs/node#66171): V8 background threads that keep
 // allocating, a used-up memory budget and a busy thread pool. An ordinary uncaught error then hangs every time on 24.24.0.
@@ -33,4 +36,16 @@ test("a fatal error kills a started server, and a failed start that still holds 
     assert.equal(result.signal, "SIGKILL", result.stderr);
     assert.match(result.stderr, /synthetic fatal error/);
   }
+});
+
+test("a start that fails after the database opened closes it and ends with status 1, instead of being killed later", () => {
+  const { NODE_OPTIONS: _options, ...parent } = process.env;
+  const result = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], {
+    env: { ...parent, APP_ENV: "test", DATABASE_URL: testPostgresDatabaseUrl(), NEO_TEST_POSTGRES_SCHEMA: `neo_test_${randomUUID().replaceAll("-", "")}`,
+      PORT: "0", WHATSAPP_NUMBER_ROUTES: "not a list of routes" },
+    encoding: "utf8", timeout: 120_000,
+  });
+  assert.equal(result.error, undefined, "the process did not end");
+  assert.match(result.stderr, /WHATSAPP_NUMBER_ROUTES/);
+  assert.deepEqual([result.status, result.signal], [1, null], result.stderr);
 });

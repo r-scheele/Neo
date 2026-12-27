@@ -1178,6 +1178,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
   const host = process.env.HOST?.trim() || "0.0.0.0";
   const db = openDatabase(env.DATABASE_URL);
+  let server: ReturnType<typeof createAppServer>;
   try {
     await runMigrations(db);
     if (isRemoteDeployedEnv(env)) {
@@ -1189,9 +1190,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }));
       console.log(JSON.stringify({ event: "runtime.started", ...deployment }));
     }
+    if (process.exitCode) throw new Error("The start stopped after a fatal error.");
+    server = createAppServer({ db, env });
   }
   catch (error) { await db.close(); throw error; }
-  const server = createAppServer({ db, env });
   server.once("close", () => { void db.close(); });
   started = true;
 
