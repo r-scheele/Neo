@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { createAppServer } from "../src/entry/dev-server";
 import { signedUrl } from "../src/homes/homes-native-media";
 import type { RuntimeEnv } from "../src/shared/env";
+import { createObservability } from "../src/shared/observability";
 import { createUploadStorageFromEnv, type UploadStorage } from "../src/shared/uploads";
 import { distanceMoverFixture } from "./homes-distance-mover-fixture";
 
@@ -38,7 +39,8 @@ async function videoServer(context: TestContext) {
     VALUES ($1,$2,$3,$4,'walkthrough','video','approved','mock',$1,$1,$1,'video.mp4','video/mp4',$5,$6,'original.mp4',$7,$7)`, [mediaId, f.tenantId, f.listingId, f.mover.participantId, video.length, etag.slice(1, -1), now]);
   await f.db.execute(`INSERT INTO homes_media_chapters (id,tenant_id,media_id,chapter_index,start_seconds,duration_seconds,total_duration_seconds,storage_key,byte_size,content_sha256,created_at)
     VALUES ($1,$2,$3,0,0,60,60,$4,$5,$6,$7)`, [chapterId, f.tenantId, mediaId, key, video.length, etag.slice(1, -1), now]);
-  const server = createAppServer({ db: f.db, env, uploadStorage: storage, workerEnabled: () => false });
+  const logs: string[] = [];
+  const server = createAppServer({ db: f.db, env, uploadStorage: storage, workerEnabled: () => false, observability: createObservability({ write: line => logs.push(line) }) });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const port = (server.address() as AddressInfo).port;
   const path = (expiry = Date.now() + 60_000) => { const link = new URL(signedUrl({ baseUrl: env.APP_URL!, secret }, { ...f.seeker, matchId: f.matchId, listingId: f.listingId, mediaId, chapterId, routeId: "fixture-homes", expiry })); return link.pathname + link.search; };
@@ -50,7 +52,7 @@ async function videoServer(context: TestContext) {
   context.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await f.db.close(); await rm(directory, { recursive: true, force: true }); });
   /** Sends a range request by hand, so that the test decides when the viewer leaves. */
   const viewer = (range: string) => { const socket = connect(port, "127.0.0.1", () => socket.write(`GET ${path()} HTTP/1.1\r\nHost: x\r\nRange: ${range}\r\n\r\n`)); socket.on("error", () => undefined); return socket; };
-  return { ...f, files, key, seen, path, read, viewer };
+  return { ...f, files, key, seen, path, read, viewer, server, logs };
 }
 
 test("a video player gets only the part it asks for, and only that part is read from storage", { timeout: 60_000 }, async context => {
@@ -110,7 +112,7 @@ test("every video range request is checked for access again, before and after th
 });
 
 test("dropped viewers, missing files and many viewers at once do not hurt the server", { timeout: 60_000 }, async context => {
-  const { read, seen, viewer, files, key } = await videoServer(context);
+  const { read, seen, viewer, files, key, logs } = await videoServer(context);
   // The viewer leaves while storage is still working on the first part.
   let entered = deferred(), release = deferred();
   seen.beforeRead = async () => { entered.resolve(); await release.promise; };
@@ -122,14 +124,28 @@ test("dropped viewers, missing files and many viewers at once do not hurt the se
   seen.beforeRead = async start => { if (start === 1_000_000) { entered.resolve(); await release.promise; } };
   const middle = viewer("bytes=0-"); middle.resume(); await entered.promise; middle.destroy(); await delay(50); release.resolve(); await delay(200);
   assert.equal(seen.reads, 2, "nothing is read after the viewer has gone");
+  const failures = () => logs.filter(line => line.includes("http.stream_failed")).length;
+  assert.equal(failures(), 0, "a viewer who leaves is not a failure");
   seen.beforeRead = async () => undefined;
   const parts = await Promise.all(Array.from({ length: 35 }, (_, i) => read({ range: `bytes=${i * 100_000}-${i * 100_000 + 99_999}` })));
   assert.ok(Buffer.concat(parts.map(part => part.body)).equals(video), "35 parallel parts make the whole file");
   // The file goes away during playback: the answer breaks off instead of ending as if it were complete.
   seen.beforeRead = async start => { if (start === 1_000_000) await files.remove(key); };
   await assert.rejects(read({ range: "bytes=0-" }));
+  assert.equal(failures(), 1, "a storage failure in the middle is logged");
   seen.beforeRead = async () => undefined;
   assert.equal((await read({ range: "bytes=0-1" })).status, 404);
   await files.put(key, { contentType: "video/mp4", data: video.subarray(1) });
   assert.equal((await read({ range: "bytes=0-1" })).status, 404, "a file of another size is not this video");
+});
+
+test("a viewer who paused a video does not keep the server from closing", { timeout: 60_000 }, async context => {
+  const { seen, viewer, server } = await videoServer(context);
+  const entered = deferred(), release = deferred();
+  seen.beforeRead = async start => { if (start === 1_000_000) { entered.resolve(); await release.promise; } };
+  const paused = viewer("bytes=0-"); await entered.promise;
+  try {
+    const closed = new Promise<string>(resolve => server.close(() => resolve("closed")));
+    assert.equal(await Promise.race([closed, delay(5_000, "still open", { ref: false })]), "closed");
+  } finally { release.resolve(); paused.destroy(); }
 });
