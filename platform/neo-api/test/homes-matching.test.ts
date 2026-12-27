@@ -570,7 +570,7 @@ async function copyListings(db: AppDatabase, listingId: string, prefix: string, 
     FROM homes_listings l, generate_series(1, $3::int) g WHERE l.id = $1`, [listingId, prefix, count, ...params]);
 }
 
-function interceptDatabase(db: AppDatabase, handlers: Partial<Pick<AppDatabase, "query" | "queryOne" | "execute" | "withAdvisoryLock">>): AppDatabase {
+function interceptDatabase(db: AppDatabase, handlers: Partial<Pick<AppDatabase, "query" | "queryOne" | "execute" | "transaction" | "withAdvisoryLock">>): AppDatabase {
   return new Proxy(db, { get(target, key) {
     const value = handlers[key as keyof typeof handlers] ?? Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;
@@ -757,20 +757,30 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
     assert.equal(both[0].queuedAlerts + both[1].queuedAlerts, 12);
     assert.deepEqual(await counts(shared.id), once);
 
-    const dropped = await seedSearch(db, "+2348000000633", "Gwarinpa", 4_000_000_00, true);
-    let alerts = 0;
-    const failing = interceptDatabase(db, { withAdvisoryLock: (key, action) => db.withAdvisoryLock(key, async () => {
-      alerts += 1;
-      if (alerts === 6) {
-        const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    // The connection drops at the sixth home: before its first write, then just after it.
+    for (const [cut, phone] of [["before", "+2348000000633"], ["after", "+2348000000634"]] as const) {
+      const dropped = await seedSearch(db, phone, "Gwarinpa", 4_000_000_00, true);
+      let homes = 0;
+      const drop = async (transaction: AppDatabase) => {
+        const { pid, matches } = (await transaction.queryOne<{ pid: number; matches: number }>("SELECT pg_backend_pid() AS pid, COUNT(*)::int AS matches FROM homes_matches WHERE subscription_id = $1", [dropped.id]))!;
+        assert.equal(matches, cut === "before" ? 5 : 6, `${cut}: matches the lost connection could see`);
         assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
-      }
-      return await action();
-    }) });
-    await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, "dropped")));
-    assert.deepEqual(await counts(dropped.id), { matches: 6, homes: 6, alerts: 5, commands: 5, events: 5 });
-    assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, "retried"))).queuedAlerts, 7);
-    assert.deepEqual(await counts(dropped.id), once);
+      };
+      const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
+        homes += 1;
+        if (homes !== 6) return await action(transaction);
+        if (cut === "before") await drop(transaction);
+        return await action(interceptDatabase(transaction, { execute: async (sql, params) => {
+          const result = await transaction.execute(sql, params);
+          if (sql.includes("INSERT INTO homes_matches")) await drop(transaction);
+          return result;
+        } }));
+      }) });
+      await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${cut}`)), (error: Error) => error.name !== "AssertionError");
+      assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 }, cut);
+      assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${cut}`))).queuedAlerts, 7);
+      assert.deepEqual(await counts(dropped.id), once);
+    }
   } finally { await other.close(); await db.close(); }
 });
 
@@ -1603,7 +1613,8 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     assert.match(replay.message.body ?? "", /introduction is complete/);
     assert.equal(replay.listingId, doubleTap[0]?.listingId);
     assert.equal((await db.query("SELECT id FROM homes_connection_events WHERE event_type = 'mutual_consent_introduction_created'")).length, 1);
-    assert.equal((await turn("+2348000000096", consentToken, 10)).outcome, "homes_introduction_confirmation_rejected");
+    const foreignTap = await turn("+2348000000096", consentToken, 10);
+    assert.deepEqual([foreignTap.outcome, foreignTap.writes], ["homes_search_offer_rejected", 0]);
     const introCommands = await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-introduction:%' ORDER BY id");
     assert.equal(introCommands.length, 2);
     for (const command of introCommands) await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, command.id), provider);

@@ -107,17 +107,17 @@ async function fixture(db: AppDatabase) {
     const raw = JSON.stringify({
       object: "whatsapp_business_account", entry: [{ id: target.accountId, changes: [{ field: "messages", value: {
         metadata: { phone_number_id: target.addressId }, messages: [{
-          from: (options.sender ?? phone).slice(1), id: options.eventId ?? `wamid.${randomUUID()}`, type: "text",
-          timestamp: String(Date.parse(at) / 1000), text: { body: options.body ?? "Hello" },
+          from: (options.sender ?? phone).slice(1), id: options.eventId ?? `wamid.${randomUUID()}`,
+          timestamp: String(Date.parse(at) / 1000),
+          // A tapped template quick reply carries the payload and the visible label.
+          ...(options.buttonText
+            ? { type: "button", button: { payload: options.body ?? "Hello", text: options.buttonText } }
+            : { type: "text", text: { body: options.body ?? "Hello" } }),
         }],
       } }] }],
     });
-    // The base provider does not yet surface the optional #819 label.
-    const provider = options.buttonText ? {
-      ...meta, parseInboundWebhook: (rawBody: string) => ({ ...meta.parseInboundWebhook(rawBody), messageType: "interactive" as const, buttonText: options.buttonText }),
-    } : meta;
     return await receiveWhatsAppCallback(db, {
-      provider, rawBody: raw, signature: options.noSignature ? undefined : signature(raw), channelRoutes: routes,
+      provider: meta, rawBody: raw, signature: options.noSignature ? undefined : signature(raw), channelRoutes: routes,
       environment: "test", now, closedBeta: options.closedBeta, receiveApplicationStatuses: async () => false,
     });
   }

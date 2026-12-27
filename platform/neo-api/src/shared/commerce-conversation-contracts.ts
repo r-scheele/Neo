@@ -7,6 +7,7 @@ import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
 import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
 import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
 
@@ -186,6 +187,10 @@ type BuyerRetentionMetadata = {
 
 type ConversationPresentationMetadata = {
   greetingSequence?: number;
+  /** The current category-browse offer rendered through the shared presentation engine, stored in existing session metadata. */
+  categoryBrowseOffer?: PresentationOffer;
+  /** The outbound message that showed the offer; any newer outbound message retires it. */
+  categoryBrowseMessageId?: string;
 };
 
 export type ChatMetadata = {

@@ -7,8 +7,10 @@ import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/sh
 import { canonicalEntryFromVerifiedRoute, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
-import { processHomesDemandConversation } from "./homes-demand-conversation";
+import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-demand-conversation";
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
+import { resolveHomesJourneyReply } from "./homes-offer-replies";
+import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
   addHomesListingMedia,
@@ -61,6 +63,15 @@ export async function processHomesConversation(
   input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
 ): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
+  // Consume an engine-rendered offer tap before any vertical routing so a stale/foreign tap is
+  // never read as free text by the supply, connection, or renter handlers.
+  const journey = await resolveHomesJourneyReply(db, input);
+  if (journey) return journey;
+  const offerBody = input.event.body?.trim() ?? "";
+  if (input.event.messageType === "interactive" && offerIdFromControlId(offerBody) !== undefined) {
+    const tapped = await resolveHomesOfferTap(db, input);
+    if (tapped) return tapped;
+  }
   const renter = await processHomesRenterConversation(db, input);
   if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };

@@ -15,6 +15,7 @@ const nonMessageCommands = new Set([
 const sendMethods = new Set(["sendMessage", "prepareMessageSend"]);
 const boundaries: Record<string, string> = {
   enqueueOutboxCommand: "/platform/neo-api/src/shared/durable-queue.ts",
+  enqueueOutboxCommands: "/platform/neo-api/src/shared/durable-queue.ts",
   enqueueTenantScopedOutboxCommand: "/platform/neo-api/src/neo-core/tenant-isolation.ts",
   sendWhatsAppMessage: "/whatsapp/neo-commerce/src/commerce-conversation.ts",
   notificationWhatsAppProvider: "/platform/neo-api/src/entry/web.ts",
@@ -204,15 +205,21 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     expected[path] = calls;
   }
   for (const [path, call] of [
-    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
+    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand enqueueOutboxCommands"],
+    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommands outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
     // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
     // template parameters in dispatch before the adapter's send.
     ["platform/neo-api/src/shared/notifications/store.ts", "queueNotificationDelivery enqueueOutboxCommand"],
     ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.send sendMessage"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
+    // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
+    // that includes personal data must pass the disclosure guard itself.
+    ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
+    // The opportunity queue accepts only its source refresh command and sends no message.
+    ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.
     ["platform/neo-api/src/shared/platform/domain-capability-provider.ts", "bindProviderCapability.execute enqueueOutboxCommand"],
     // The certification-wrapped telemetry adapter forwards the prepared send.

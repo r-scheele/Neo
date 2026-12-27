@@ -95,3 +95,5 @@ the job-report journey, and migration of existing retention alerts are separate 
 Add the intent, consent, window, template and history storage. Connect signed inbound and the
 fenced outbox. Verify policy boundaries, concurrent sweeps, recovery and isolation on PostgreSQL
 with a fake clock and adapters.
+
+Quick-reply taps on these notifications (#624) are answered by `platform/neo-api/src/shared/notifications/taps.ts`; a tap never approves a consequential action.
