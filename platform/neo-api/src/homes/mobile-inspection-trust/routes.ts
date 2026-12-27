@@ -409,7 +409,7 @@ async function runRoute(
     if (error instanceof InspectionTrustError) {
       return Response.json({ error: error.code, message: error.message }, { status: error.status });
     }
-    if (error instanceof UploadStorageTimeoutError) return Response.json({ error: error.code, message: error.message }, { status: 503 });
+    if (error instanceof UploadStorageTimeoutError) return Response.json({ error: "upload_storage_timeout", message: error.message }, { status: 503 });
     return Response.json({ error: "unexpected_error", message: "Homes could not complete this request." }, { status: 500 });
   }
 }

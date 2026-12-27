@@ -196,8 +196,12 @@ export async function drainInspectionPhotoCleanup(db: AppDatabase, storage: Uplo
     try {
       if (await reconcileInspectionPhoto(db, storage, row.tenant_id, row.storage_key)) resolved++;
     } catch (error) {
-      // The record remains available for the next cleanup attempt. Storage that is not answering would hold up every row.
-      if (error instanceof UploadStorageTimeoutError) break;
+      // The record remains available for the next cleanup attempt. Storage that is not answering would hold up every row,
+      // so stop, and let the other rows go first next time.
+      if (error instanceof UploadStorageTimeoutError) {
+        await db.execute("UPDATE homes_inspection_photo_cleanup SET created_at=$1 WHERE tenant_id=$2 AND storage_key=$3", [new Date().toISOString(), row.tenant_id, row.storage_key]);
+        break;
+      }
     }
   }
   return resolved;
@@ -212,14 +216,11 @@ export async function submitInspectionEvidence(db: AppDatabase, actor: ResolvedI
   const id = randomUUID();
   const key = `homes-inspections/${actor.tenantId}/${id}`;
   await db.execute("INSERT INTO homes_inspection_photo_cleanup (storage_key,tenant_id,created_at) VALUES ($1,$2,$3)", [key, actor.tenantId, new Date().toISOString()]);
-  // A store that fails may still arrive, so its record waits for a later cleanup.
-  let stored = true;
-  const watched: UploadStorage = {
-    get: (name) => storage.get(name), remove: (name) => storage.remove(name),
-    put: async (name, file) => { stored = false; await storage.put(name, file); stored = true; },
-  };
-  try { return await storeInspectionEvidence(db, actor, input, watched, { id, key }); }
-  finally { if (stored) await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
+  // A file that storage did not confirm may still arrive, so its record waits for a later cleanup.
+  let waiting = false;
+  try { return await storeInspectionEvidence(db, actor, input, storage, { id, key }); }
+  catch (error) { waiting = error instanceof UploadStorageTimeoutError; throw error; }
+  finally { if (!waiting) await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
 }
 
 /**

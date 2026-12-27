@@ -95,9 +95,10 @@ test("new inspection photos persist privately with assigned inspector authority 
     objects.set(late, safe);
     assert.deepEqual((await db.query("SELECT storage_key FROM homes_inspection_photo_cleanup")).map(record => record.storage_key), [late]);
     await db.execute("INSERT INTO homes_inspection_photo_cleanup (storage_key,tenant_id,created_at) VALUES ('1',$1,$2),('2',$1,$2)", [TENANT, NOW]);
-    let removals = 0;
-    await drainInspectionPhotoCleanup(db, { ...storage, async remove() { removals++; throw new UploadStorageTimeoutError(); } }, 5, 0);
+    let removals = 0, tried = "";
+    await drainInspectionPhotoCleanup(db, { ...storage, async remove(key) { removals++; tried = key; throw new UploadStorageTimeoutError(); } }, 5, 0);
     assert.equal(removals, 1, "one unanswered removal ends the round");
+    assert.notEqual((await db.queryOne<{ storage_key: string }>("SELECT storage_key FROM homes_inspection_photo_cleanup ORDER BY created_at LIMIT 1"))!.storage_key, tried, "the next round starts with another file");
     await drainInspectionPhotoCleanup(db, storage, 5, 0);
     assert.equal(objects.has(late), false);
     const beforeClosed = puts;

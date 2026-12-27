@@ -51,22 +51,27 @@ export type MinioCanaryStorage = UploadStorage & {
 };
 
 /**
- * Object storage did not answer in time, or stopped halfway. A file that was being stored may still arrive later, so
- * keep the record that lets a later cleanup or erasure remove it.
+ * Object storage gave no usable answer: too late, refused, cut off or a server error. This says nothing about a file: it
+ * may be there, and one that was being stored may still arrive. So never treat it as missing, and keep its record.
+ * The name and code stay those of the original error, because the queue and the logs decide on them.
  */
 export class UploadStorageTimeoutError extends Error {
-  readonly code = "upload_storage_timeout";
-  constructor(cause?: unknown) {
+  readonly code?: string;
+  /** The record of a private file that may still arrive. */
+  record?: unknown[];
+  constructor(cause: unknown = new DOMException("Storage took too long.", "TimeoutError")) {
     super("File storage is not answering. Try again in a few minutes.", { cause });
-    this.name = "UploadStorageTimeoutError";
+    const original = cause as { name?: string; code?: unknown };
+    this.name = original.name ?? "Error";
+    if (typeof original.code === "string") this.code = original.code;
   }
 }
 
-export type StorageLimits = { connectMs: number; totalMs: number; bytesPerSecond: number };
+export type StorageLimits = { totalMs: number; bytesPerSecond: number };
 // `totalMs`, plus the time a file needs at the slowest accepted speed, ends all attempts of one operation together: 15 s
 // without a file, 20 s for 5 MB and 35 s for the largest video (20 MB). No idle limit on the socket: over TLS it does not
 // see that a large upload still moves, and cuts it.
-const STORAGE_LIMITS: StorageLimits = { connectMs: 3_000, totalMs: 15_000, bytesPerSecond: 1_000_000 };
+const STORAGE_LIMITS: StorageLimits = { totalMs: 15_000, bytesPerSecond: 1_000_000 };
 
 const MAX_UPLOAD_BYTES = 5_000_000;
 const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
@@ -163,13 +168,13 @@ export async function createPrivateUpload(
   const storageKey = `${input.purpose}/${id}${extension}`;
 
   // Recorded before it is stored. A store that fails may still arrive, and erasure finds files by this record.
-  await db.execute(
-    `INSERT INTO private_uploads (
-      id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now],
-  );
-  await storage.put(storageKey, { contentType, data: input.file.data });
+  const record = [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now];
+  await recordPrivateUpload(db, record);
+  try { await storage.put(storageKey, { contentType, data: input.file.data }); }
+  catch (error) {
+    if (error instanceof UploadStorageTimeoutError) error.record = record;
+    throw error;
+  }
   const upload = await findPrivateUpload(db, id);
   if (!upload) {
     // The owner was erased while the file was on its way.
@@ -178,6 +183,20 @@ export async function createPrivateUpload(
   }
 
   return upload;
+}
+
+/** Call this after a transaction was rolled back: the record of a file that may still arrive went with it. */
+export async function keepUnfinishedUpload(db: AppDatabase, error: unknown): Promise<void> {
+  if (error instanceof UploadStorageTimeoutError && error.record) await recordPrivateUpload(db, error.record);
+}
+
+async function recordPrivateUpload(db: AppDatabase, record: unknown[]): Promise<void> {
+  await db.execute(
+    `INSERT INTO private_uploads (
+      id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
+    record,
+  );
 }
 
 export async function removePrivateUpload(db: AppDatabase, storage: UploadStorage, uploadId: string): Promise<void> {
@@ -318,13 +337,19 @@ function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid", 
     endpoint: endpoint.origin,
     region: env.MINIO_REGION ?? "us-east-1",
     forcePathStyle: true,
-    requestHandler: { connectionTimeout: limits.connectMs },
+    // The default of 50 lets requests wait for a socket, and their time would run out while they wait.
+    requestHandler: { httpAgent: { maxSockets: 500 }, httpsAgent: { maxSockets: 500 } },
   });
   return { bucket, client: { within: (bytes, run) => withinLimits(limits, bytes, (signal, allow) => run(s3, signal, allow)) } };
 }
 
 type StorageWork<T> = (s3: S3Client, abortSignal: AbortSignal, allow: (bytes: number) => void) => Promise<T>;
 type StorageClient = { within<T>(bytes: number, run: StorageWork<T>): Promise<T> };
+
+function gaveNoAnswer(error: unknown): boolean {
+  const { name, code, $metadata } = (error ?? {}) as { name?: string; code?: unknown; $metadata?: { httpStatusCode?: number } };
+  return name === "TimeoutError" || (typeof code === "string" && /^E(?!RR_)/.test(code)) || ($metadata?.httpStatusCode ?? 0) >= 500;
+}
 
 /** Covers every attempt of the S3 client and the reading of the answer. The abort closes the socket. */
 async function withinLimits<T>(
@@ -333,16 +358,17 @@ async function withinLimits<T>(
   const started = performance.now();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let expire!: (error: Error) => void;
-  const expired = new Promise<never>((_resolve, reject) => { expire = reject; });
   const allow = (size: number) => {
     clearTimeout(timer);
     const limit = limits.totalMs + size / limits.bytesPerSecond * 1_000;
-    timer = setTimeout(() => { expire(new UploadStorageTimeoutError()); controller.abort(); }, limit - (performance.now() - started));
+    timer = setTimeout(() => controller.abort(), limit - (performance.now() - started));
   };
   allow(bytes);
-  try { return await Promise.race([run(controller.signal, allow), expired]); }
-  catch (error) { throw (error as Error | null)?.name === "TimeoutError" ? new UploadStorageTimeoutError(error) : error; }
+  try { return await run(controller.signal, allow); }
+  catch (error) {
+    if (controller.signal.aborted) throw new UploadStorageTimeoutError();
+    throw gaveNoAnswer(error) ? new UploadStorageTimeoutError(error) : error;
+  }
   finally { clearTimeout(timer); }
 }
 

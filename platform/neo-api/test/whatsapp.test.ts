@@ -24,7 +24,7 @@ import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProv
 import { privacyDeletionRequestForPhone } from "../src/shared/privacy";
 import { reviewForOrder } from "../src/commerce/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shared/shipments";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 import { assignSupportCase, isHumanSupportRequest, openSupportCase, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/shared/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/shared/conversation-state";
 import { SEMANTIC_TURN_DELTA_VERSION, type SemanticTurnDelta } from "../src/shared/conversation-policy";
@@ -3212,6 +3212,10 @@ test("seller product photos are privately stored, explicitly chosen, removable, 
     const chosen = await ingestMockWhatsApp(db, "wa-event-product-private-photo-6", "Use this photo", "+2348011111111", { messageType: "interactive", provider, uploadStorage });
     assert.equal(chosen.session.state, "product_creation_confirm");
     assert.match(chosen.outboundMessage?.body ?? "", /Primary photo: Added/);
+    // Storage that does not answer is not a missing photo: the message fails and the queue tries it again.
+    const silent: UploadStorage = { ...uploadStorage, async get() { throw new UploadStorageTimeoutError(); } };
+    await assert.rejects(confirmDraftPublication(db, "wa-event-product-private-photo-silent", "+2348011111111", { provider, uploadStorage: silent }), UploadStorageTimeoutError);
+    assert.equal(await productCount(db), 0);
     const published = await confirmDraftPublication(db, "wa-event-product-private-photo-7", "+2348011111111", { provider, uploadStorage });
     const product = await getProduct(db, published.product?.id ?? "");
     assert.equal(product.status, "published");

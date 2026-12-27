@@ -54,7 +54,7 @@ import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type
 import { supportChannelAdapter, type SupportChannelAdapter, type SupportChannelOutcome } from "../../../platform/neo-api/src/shared/support-channel-adapter";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../platform/neo-api/src/commerce/meta-commerce";
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
-import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
+import { createPrivateUpload, findPrivateUpload, keepUnfinishedUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, UploadStorageTimeoutError, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
@@ -3217,6 +3217,7 @@ export async function ingestWhatsAppWebhook(
     return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
     });
   } catch (error) {
+    await keepUnfinishedUpload(db, error).catch(() => undefined);
     await recordConversationProcessingFailure(db, {
       provider: provider.name,
       providerEventId: event.eventId,
@@ -8130,7 +8131,8 @@ async function sellerProductMediaAvailable(db: AppDatabase, storage: UploadStora
   try {
     await storage.get(upload.storageKey);
     return true;
-  } catch {
+  } catch (error) {
+    if (error instanceof UploadStorageTimeoutError) throw error;
     return false;
   }
 }

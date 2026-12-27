@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { UploadStorageTimeoutError } from "./uploads";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
@@ -1262,12 +1263,14 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
 }
 
 export function isTransientProviderFailure(error: unknown): boolean {
+  if (error instanceof UploadStorageTimeoutError) error = error.cause;
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
   return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
 }
 export function isAmbiguousProviderFailure(error: unknown): boolean {
+  if (error instanceof UploadStorageTimeoutError) error = error.cause;
   if (error instanceof AmbiguousProviderError) return true;
   if (error instanceof ProviderResponseError || error instanceof TransientProviderError) return false;
   return error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)

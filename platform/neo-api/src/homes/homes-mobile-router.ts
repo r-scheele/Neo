@@ -235,7 +235,7 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
         return true;
       }
       if (error instanceof UploadStorageTimeoutError) {
-        sendJson(503, { ok: false, error: error.code, message: error.message });
+        sendJson(503, { ok: false, error: "upload_storage_timeout", message: error.message });
         return true;
       }
       console.error("homes.mobile.request_failed", error instanceof Error ? error.message : String(error));

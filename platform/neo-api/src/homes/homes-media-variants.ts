@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AppDatabase } from '../shared/db';
-import type { UploadStorage } from '../shared/uploads';
+import { UploadStorageTimeoutError, type UploadStorage } from '../shared/uploads';
 import { HOMES_MAX_VIDEO_BYTES } from './homes-listings';
 
 const run = promisify(execFile);
@@ -221,7 +221,8 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
       if (createHash('sha256').update(bytes).digest('hex') !== existing.content_sha256) throw new Error('Converted photo changed');
       await validatePhoto(bytes, 'image/jpeg');
       return { captureDate, storageKey: existing.storage_key, contentType: 'image/jpeg' };
-    } catch {
+    } catch (error) {
+      if (error instanceof UploadStorageTimeoutError) throw error;
       await db.transaction(async tx => {
         await registerDerivedKey(tx, media, existing.storage_key);
         await tx.execute('DELETE FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
@@ -271,7 +272,10 @@ export async function preparedChapters(db: AppDatabase, storage: UploadStorage, 
       try {
         const bytes = await storage.get(part.storage_key);
         return bytes.length === Number(part.byte_size) && createHash('sha256').update(bytes).digest('hex') === part.content_sha256;
-      } catch { return false; }
+      } catch (error) {
+        if (error instanceof UploadStorageTimeoutError) throw error;
+        return false;
+      }
     }))).every(Boolean)) return existing;
     await db.transaction(async tx => {
       for (const part of existing) await registerDerivedKey(tx, media, part.storage_key);
@@ -285,7 +289,10 @@ export async function preparedChapters(db: AppDatabase, storage: UploadStorage, 
       try {
         const bytes = await storage.get(part.storage_key);
         if (bytes.length === Number(part.byte_size) && createHash('sha256').update(bytes).digest('hex') === part.content_sha256) return [part];
-      } catch { /* Rebuild the missing chapter. */ }
+      } catch (error) {
+        if (error instanceof UploadStorageTimeoutError) throw error;
+        /* Rebuild the missing chapter. */
+      }
       await db.transaction(async tx => {
         await registerDerivedKey(tx, media, part.storage_key);
         await tx.execute('DELETE FROM homes_media_chapters WHERE tenant_id=$1 AND media_id=$2 AND chapter_index=$3', [media.tenant_id, media.id, requestedIndex]);

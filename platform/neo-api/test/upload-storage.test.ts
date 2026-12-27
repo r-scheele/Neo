@@ -117,7 +117,7 @@ test("private upload initialization never treats denied bucket access as a missi
   assert.deepEqual(methods, ["HEAD"]);
 });
 
-const FAST_LIMITS = { connectMs: 300, totalMs: 1_500, bytesPerSecond: 1_000_000 };
+const FAST_LIMITS = { totalMs: 1_500, bytesPerSecond: 1_000_000 };
 const PNG = { contentType: "image/png", data: Buffer.alloc(100_000, 1) };
 
 /** Fails with `does not answer` instead of waiting for ever. */
@@ -183,6 +183,19 @@ test("a file that stops halfway or only drips ends in time, and slow but working
     // The connection that carried the finished upload may stay open for the next request.
     for (let turn = 0; open.size > 1 && turn < 100; turn++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.ok(open.size <= 1, `${open.size} sockets left`);
+  });
+});
+
+test("sixty operations at once do not lose their time waiting for a connection", { timeout: 30_000 }, async () => {
+  const waiting: ServerResponse[] = [];
+  await withStorageServer(async (req, res) => {
+    if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+    waiting.push(res);
+    if (waiting.length === 60) for (const answer of waiting) answer.writeHead(200).end("file");
+  }, async env => {
+    const storage = createUploadStorageFromEnv(env, FAST_LIMITS);
+    const results = await Promise.all(Array.from({ length: 60 }, (_, index) => outcome(storage.get(`${index}.png`))));
+    assert.deepEqual(new Set(results), new Set(["ok"]));
   });
 });
 

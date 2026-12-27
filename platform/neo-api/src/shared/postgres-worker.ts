@@ -19,9 +19,6 @@ type Request = {
 };
 
 let pool: Pool | undefined;
-// A lock taken outside a transaction keeps its connection until its work ends, also while that work waits for storage or
-// a provider. The database work inside runs on that same connection. Its own pool keeps such work from stopping the rest.
-let lockPool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
 let dropSchemaOnClose = false;
@@ -51,14 +48,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       try { await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`); }
       finally { await admin.end(); }
     }
-    const config = { connectionString: databaseUrl, max: 10, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) };
-    pool = new Pool(config);
-    lockPool = new Pool(config);
+    pool = new Pool({ connectionString: databaseUrl, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) });
     // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
-    for (const each of [pool, lockPool]) {
-      each.on("connect", (client) => client.on("error", () => {}));
-      each.on("error", () => {});
-    }
+    pool.on("connect", (client) => client.on("error", () => {}));
+    pool.on("error", () => {});
     await pool.query("SELECT 1");
     return {};
   }
@@ -88,7 +81,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   if (request.operation === "lock") {
     const held = request.transactionId ? transactions.get(request.transactionId) : request.lockId ? locks.get(request.lockId) : undefined;
     if ((request.transactionId || request.lockId) && !held) throw new Error("Postgres lock connection is not active.");
-    const client = held?.client ?? await lockPool!.connect();
+    const client = held?.client ?? await activePool.connect();
     const lockId = randomUUID();
     const key = required(request.key, "Advisory lock key");
     try {
@@ -121,8 +114,8 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     }
     transactions.clear();
     locks.clear();
-    await Promise.all([activePool.end(), lockPool?.end()]);
-    pool = lockPool = undefined;
+    await activePool.end();
+    pool = undefined;
     if (dropSchemaOnClose && testSchema && databaseUrl) {
       const admin = new Pool({ connectionString: databaseUrl });
       try { await admin.query(`DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`); }
