@@ -797,6 +797,213 @@ test("MV-05 resuming a search on WhatsApp matches homes that are already publish
   } finally { await db.close(); }
 });
 
+/** Rows as a finished refresh leaves them: every published home matched to the search, and its alert sent. */
+async function seedKnownMatches(db: AppDatabase, subscriptionId: string, alerts = true) {
+  await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, created_at, updated_at)
+    SELECT 'known:' || l.id || ':' || s.id, l.tenant_id, l.id, l.version, s.id, s.version, s.participant_id, l.owner_participant_id, 'eligible', 'digest', '["area"]', l.rent_minor_units, '2026-08-03T11:30:00.000Z', '2026-08-03T11:30:00.000Z'
+    FROM homes_listings l JOIN homes_search_subscriptions s ON s.id = $1 WHERE l.tenant_id = s.tenant_id AND l.status = 'published'`, [subscriptionId]);
+  if (alerts) await db.execute(`INSERT INTO homes_match_alerts (id, tenant_id, match_id, recipient_participant_id, route_id, conversation_identity, eligibility_digest, status, idempotency_key, outbox_command_id, created_at, updated_at)
+    SELECT 'alert:' || id, tenant_id, id, seeker_participant_id, 'homes-primary', 'conversation', eligibility_digest, 'delivered', 'homes-match-alert:' || id || ':digest', 'command:' || id, created_at, updated_at FROM homes_matches WHERE subscription_id = $1`, [subscriptionId]);
+}
+
+/** Counts database calls, notes the homes that go through the per-listing path, and can change rows after a page was read. */
+function watchRefresh(db: AppDatabase, during?: () => Promise<unknown>) {
+  const seen = { calls: 0, checked: [] as string[] };
+  let waiting = during;
+  return { seen, db: interceptDatabase(db, {
+    query: async (sql, params) => {
+      seen.calls += 1;
+      const rows = await db.query(sql, params);
+      if (waiting && sql.includes("FROM homes_listing_fees")) { const change = waiting; waiting = undefined; await change(); }
+      return rows as never;
+    },
+    queryOne: (sql, params) => { seen.calls += 1; if (sql.startsWith("SELECT * FROM homes_listings WHERE id = $1")) seen.checked.push(String(params![0])); return db.queryOne(sql, params) as never; },
+    execute: (sql, params) => { seen.calls += 1; return db.execute(sql, params); },
+    withAdvisoryLock: (key, action) => { seen.calls += 2; return db.withAdvisoryLock(key, action); },
+  }) };
+}
+
+/** Every row a refresh can write, plus its answer. Ids made during the run differ each time, so they all read "new". */
+async function refreshOutcome(tx: AppDatabase, run: () => Promise<{ eligible: unknown[]; queuedAlerts: number }>) {
+  const rows = async () => (await tx.query<{ row: string }>(["homes_matches", "homes_match_alerts", "outbox_commands", "homes_connection_events"]
+    .map((table) => `SELECT '${table}' || to_jsonb(t)::text AS row FROM ${table} t`).join(" UNION ALL "))).map(({ row }) => row);
+  const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+  const before = new Set([...(await rows()), ...(await tx.query<{ id: string }>("SELECT id FROM homes_participants UNION SELECT id FROM homes_search_subscriptions UNION SELECT id FROM homes_listings")).map(({ id }) => id)].join(" ").match(uuid));
+  const steady = (text: string) => text.replace(uuid, (id) => before.has(id) ? id : "new");
+  const result = await run();
+  return { eligible: result.eligible.map((match) => steady(JSON.stringify(match))), queuedAlerts: result.queuedAlerts, rows: (await rows()).map(steady).sort() };
+}
+
+async function eachHomeOnItsOwn(tx: AppDatabase, input: ReturnType<typeof refreshInput>) {
+  const result = { eligible: [] as Awaited<ReturnType<typeof evaluateHomesListingMatches>>["eligible"], queuedAlerts: 0 };
+  for (const { id } of await tx.query<{ id: string }>("SELECT id FROM homes_listings WHERE tenant_id = 'neo-homes' ORDER BY id")) {
+    const one = await evaluateHomesListingMatches(tx, { ...input, listingId: id });
+    result.eligible.push(...one.eligible); result.queuedAlerts += one.queuedAlerts;
+  }
+  return result;
+}
+
+async function rolledBack<T>(db: AppDatabase, run: (tx: AppDatabase) => Promise<T>): Promise<T> {
+  const undo = new Error("roll back");
+  let seen: { value: T } | undefined;
+  await db.transaction(async (tx) => { seen = { value: await run(tx) }; throw undo; }).catch((error) => { if (error !== undo) throw error; });
+  return seen!.value;
+}
+
+test("MV-05 a repeated search refresh reads known matches by page and only checks new homes one by one", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    const listing = await seedListing(db, "+2348000000661", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000662", "Gwarinpa", 4_000_000_00, true);
+    await copyListings(db, listing.id, "home-", 599);
+    await seedKnownMatches(db, search.id);
+    const ids = async () => (await db.query<{ id: string }>("SELECT id FROM homes_listings ORDER BY id")).map((row) => row.id);
+    const rows = async () => [await db.query("SELECT * FROM homes_matches ORDER BY id"), await db.query("SELECT * FROM homes_match_alerts ORDER BY id"), await db.query("SELECT * FROM outbox_commands"), await db.query("SELECT * FROM homes_connection_events")];
+
+    const before = await rows();
+    const again = watchRefresh(db);
+    const result = await evaluateHomesSearchMatches(again.db, refreshInput(search.id));
+    assert.deepEqual(result.eligible.map((match) => match.listingId), await ids());
+    assert.equal(result.queuedAlerts, 0);
+    assert.equal(again.seen.calls, 8, "two pages of four reads, however many homes are matched");
+    assert.deepEqual(await rows(), before);
+
+    // New homes are found between known ones, once, also when two refreshes run together.
+    await copyListings(db, listing.id, "home-00300-", 3);
+    const fresh = ["home-00300-00001", "home-00300-00002", "home-00300-00003"];
+    const watched = [watchRefresh(db), watchRefresh(other)];
+    const both = await Promise.all(watched.map((one, index) => evaluateHomesSearchMatches(one.db, refreshInput(search.id, `together-${index}`))));
+    for (const one of both) assert.deepEqual(one.eligible.map((match) => match.listingId), await ids());
+    for (const one of watched) assert.ok(one.seen.checked.every((id) => fresh.includes(id)), String(one.seen.checked));
+    assert.equal(both[0]!.queuedAlerts + both[1]!.queuedAlerts, 3);
+    assert.deepEqual((await db.query("SELECT m.listing_id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id WHERE a.status = 'pending' ORDER BY 1")).map((row) => row.listing_id), fresh);
+  } finally { await other.close(); await db.close(); }
+});
+
+test("MV-05 a search refresh takes a known match as it is only when checking its home would write nothing", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000671", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000672", "Gwarinpa", 4_000_000_00, true);
+    await copyListings(db, listing.id, "home-", 3);
+    await seedKnownMatches(db, search.id);
+    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","source_event_id":"second-search"}')).* FROM homes_search_subscriptions s WHERE id = $1`, [search.id]);
+    await seedKnownMatches(db, "second-search", false);
+    const home = "home-00002", match = `known:${home}:${search.id}`;
+    const setMatch = (change: string) => `UPDATE homes_matches SET ${change} WHERE id = '${match}'`;
+    const setAlert = (change: string) => `UPDATE homes_match_alerts SET ${change} WHERE match_id = '${match}'`;
+    const setHome = (change: string) => `UPDATE homes_listings SET ${change} WHERE id = '${home}'`;
+    const setSearch = (change: string) => `UPDATE homes_search_subscriptions SET ${change} WHERE id = '${search.id}'`;
+    const noConsent = "notification_consent = FALSE, notification_consent_at = NULL, notification_consent_event_id = NULL";
+    // An alert for an earlier version of the home says nothing about the present one.
+    const earlierVersion = `WITH earlier AS (INSERT INTO homes_matches SELECT (jsonb_populate_record(m, '{"id":"earlier","listing_version":1}')).* FROM homes_matches m WHERE id = '${match}' RETURNING id)
+      UPDATE homes_match_alerts SET match_id = 'earlier', idempotency_key = 'earlier' FROM earlier WHERE match_id = '${match}'`;
+    const cases: [label: string, change: string | undefined, when: "before" | "during", checked: boolean, alerts: number, matched: number][] = [
+      ["nothing changed", undefined, "before", false, 0, 4],
+      ["alert waits to be sent", setAlert("status = 'pending'"), "before", false, 0, 4],
+      ["alert result is unclear", setAlert("status = 'reconciling'"), "before", false, 0, 4],
+      ["interested", setMatch("status = 'interested'"), "before", false, 0, 4],
+      ["introduced", setMatch("status = 'introduced'"), "before", false, 0, 4],
+      ["alerted by another search", setAlert(`match_id = 'known:${home}:second-search', idempotency_key = 'second'`), "before", false, 0, 4],
+      ["match missing", `WITH gone AS (DELETE FROM homes_match_alerts WHERE match_id = '${match}') DELETE FROM homes_matches WHERE id = '${match}'`, "before", true, 1, 4],
+      ["declined", setMatch("status = 'declined'"), "before", true, 0, 4],
+      ["stale", setMatch("status = 'stale'"), "before", true, 0, 4],
+      ["expired", setMatch("status = 'expired'"), "before", true, 0, 4],
+      ["alert missing", `DELETE FROM homes_match_alerts WHERE match_id = '${match}'`, "before", true, 1, 4],
+      ["alert cut off before its message", setAlert("status = 'pending', outbox_command_id = NULL"), "before", true, 0, 4],
+      ["alert failed", setAlert("status = 'failed'"), "before", true, 0, 4],
+      ["alert suppressed for earlier facts", setAlert("status = 'suppressed', idempotency_key = 'earlier', eligibility_digest = 'earlier'"), "before", true, 1, 4],
+      ["alert of another person", setAlert(`recipient_participant_id = '${listing.ownerParticipantId}', idempotency_key = 'other'`), "before", true, 1, 4],
+      ["alert for an earlier version of the home", earlierVersion, "before", true, 1, 4],
+      ["home edited", setHome("version = version + 1"), "before", true, 1, 4],
+      ["search edited", setSearch("version = version + 1"), "before", true, 0, 4],
+      ["home edited meanwhile", setHome("version = version + 1"), "during", true, 1, 4],
+      ["home withdrawn meanwhile", setHome("status = 'withdrawn'"), "during", true, 0, 3],
+      ["search edited meanwhile", setSearch("version = version + 1"), "during", true, 0, 4],
+      ["search paused meanwhile", setSearch("status = 'paused'"), "during", true, 0, 0],
+      ["alerts stopped for the search meanwhile", setSearch(noConsent), "during", true, 0, 0],
+      ["alert suppressed meanwhile", setAlert("status = 'suppressed'"), "during", true, 0, 4],
+      ["alert sent meanwhile", setAlert("status = 'delivered', updated_at = '2026-08-03T13:00:00.000Z'"), "during", false, 0, 4],
+    ];
+    for (const [label, change, when, checked, alerts, matched] of cases) {
+      const apply = async (tx: AppDatabase) => { if (change) assert.ok((await tx.execute(change)).changes > 0, label); };
+      const input = refreshInput(search.id);
+      const reference = await rolledBack(db, async (tx) => { await apply(tx); return refreshOutcome(tx, () => eachHomeOnItsOwn(tx, input)); });
+      const refreshed = await rolledBack(db, async (tx) => {
+        if (when === "before") await apply(tx);
+        const watched = watchRefresh(tx, when === "during" ? () => apply(tx) : undefined);
+        const outcome = await refreshOutcome(tx, () => evaluateHomesSearchMatches(watched.db, input));
+        assert.equal(watched.seen.checked.includes(home), checked, `${label}: checked on its own`);
+        return outcome;
+      });
+      assert.deepEqual(refreshed, reference, label);
+      assert.deepEqual([refreshed.queuedAlerts, refreshed.eligible.length], [alerts, matched], label);
+    }
+  } finally { await db.close(); }
+});
+
+test("MV-05 a search refresh writes and answers the same as checking every home, for mixed matches and alerts", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000681", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000682", "Gwarinpa", 4_000_000_00, true);
+    const stranger = await seedSearch(db, "+2348000000683", "Gwarinpa", 4_000_000_00, true);
+    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","source_event_id":"second-search"}')).* FROM homes_search_subscriptions s WHERE id = $1`, [search.id]);
+    const product = await createHomesAccessProduct(db, { tenantId: "neo-homes", code: "mixed", version: 1, durationHours: 24, benefits: ["instant_alerts", "priority_processing"], status: "active", now: "2026-08-03T12:00:00.000Z" });
+    await copyListings(db, listing.id, "home-", 40);
+    let state = 20261227;
+    const random = () => { state = Math.imul(state ^ state >>> 15, 1 | state) + 0x6D2B79F5 | 0; return ((state ^ state >>> 14) >>> 0) / 4294967296; };
+    const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
+    const rounds = 12;
+    let skipped = 0, queued = 0;
+    for (let round = 0; round < rounds; round += 1) {
+      const homes = Array.from({ length: 40 }, (_, index) => ({ id: `home-${String(index + 1).padStart(5, "0")}`, version: pick([1, 2, 3]), status: pick(["published", "published", "published", "withdrawn"]), rent_minor_units: pick([350_000_000, 350_000_000, 450_000_000]) }));
+      const searches = [search, stranger, { id: "second-search", participantId: search.participantId }].map((one) => ({ id: one.id, version: pick([1, 2]), participant: one.participantId }));
+      const matches: Record<string, unknown>[] = [], alerts: Record<string, unknown>[] = [];
+      for (const home of homes) for (const one of searches) for (const listing_version of [home.version, home.version + 1]) for (const subscription_version of [1, 2]) {
+        if (random() < (listing_version === home.version && subscription_version === one.version ? 0.2 : 0.8)) continue;
+        const id = `${home.id}/${listing_version}/${one.id}/${subscription_version}`;
+        const at = "2026-08-03T11:30:00.000Z", base = { tenant_id: "neo-homes", eligibility_digest: "digest", created_at: at, updated_at: at };
+        matches.push({ ...base, id, listing_id: home.id, listing_version, subscription_id: one.id, subscription_version, seeker_participant_id: one.participant, lister_participant_id: listing.ownerParticipantId,
+          status: pick(["eligible", "eligible", "eligible", "interested", "introduced", "declined", "stale", "expired"]), reason_json: "[]", annual_total_minor_units: 350_000_000 });
+        if (random() < 0.3) continue;
+        const digest = pick(["digest", "digest", "earlier"]);
+        alerts.push({ ...base, id: `alert/${id}`, match_id: id, recipient_participant_id: one.participant, route_id: "homes-primary", conversation_identity: "conversation", eligibility_digest: digest,
+          status: pick(["pending", "delivered", "delivered", "reconciling", "failed", "suppressed"]), idempotency_key: `homes-match-alert:${id}:${digest}`, outbox_command_id: random() < 0.15 ? null : `command/${id}` });
+      }
+      const alertsOn = pick([undefined, true, true, false]), pass = random() < 0.5;
+      const input = { ...refreshInput(search.id), urgencyAccessEnabled: round % 2 === 0 };
+      const seeded = <T>(run: (tx: AppDatabase) => Promise<T>) => rolledBack(db, async (tx) => {
+        await tx.execute("UPDATE homes_listings l SET version = h.version, status = h.status, rent_minor_units = h.rent_minor_units, rental_costs_json = NULL FROM jsonb_to_recordset($1::jsonb) AS h(id text, version int, status text, rent_minor_units bigint) WHERE l.id = h.id", [JSON.stringify(homes)]);
+        await tx.execute("UPDATE homes_search_subscriptions s SET version = h.version FROM jsonb_to_recordset($1::jsonb) AS h(id text, version int) WHERE s.id = h.id", [JSON.stringify(searches)]);
+        await tx.execute("INSERT INTO homes_matches SELECT * FROM jsonb_populate_recordset(NULL::homes_matches, $1::jsonb)", [JSON.stringify(matches)]);
+        await tx.execute("INSERT INTO homes_match_alerts SELECT * FROM jsonb_populate_recordset(NULL::homes_match_alerts, $1::jsonb)", [JSON.stringify(alerts)]);
+        if (alertsOn !== undefined) await tx.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) VALUES ('neo-homes', $1, 'match_alert', $2, '2026-08-03T11:30:00.000Z')", [search.participantId, alertsOn]);
+        if (pass) await tx.execute(`INSERT INTO homes_access_grants (id, tenant_id, participant_id, product_id, product_version, benefits_json, source, status, review_digest, starts_at, expires_at, created_at, updated_at)
+          VALUES ('pass', 'neo-homes', $1, $2, 1, '["instant_alerts","priority_processing"]', 'promotion', 'active', 'pass', '2026-08-03T12:00:00.000Z', '2026-08-04T12:00:00.000Z', '2026-08-03T12:00:00.000Z', '2026-08-03T12:00:00.000Z')`, [search.participantId, product.id]);
+        return run(tx);
+      });
+      const reference = await seeded((tx) => refreshOutcome(tx, () => eachHomeOnItsOwn(tx, input)));
+      const refreshed = await seeded(async (tx) => {
+        const watched = watchRefresh(tx);
+        const outcome = await refreshOutcome(tx, () => evaluateHomesSearchMatches(watched.db, input));
+        skipped += outcome.eligible.length - watched.seen.checked.length; queued += outcome.queuedAlerts;
+        return outcome;
+      });
+      assert.deepEqual(refreshed, reference, `round ${round}`);
+    }
+    assert.ok(skipped > rounds * 5 && queued > rounds, `the data must exercise both paths: ${skipped} taken as they are, ${queued} alerts queued`);
+  } finally { await db.close(); }
+});
+
 test("MV-03 a published listing can be withdrawn through its Homes conversation and is excluded from later searches", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
