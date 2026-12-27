@@ -49,6 +49,7 @@ import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from ".
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { endOnFatalError } from "../shared/fatal-exit";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -1170,6 +1171,8 @@ function validatedWhatsAppRouteDirectory(env: RuntimeEnv): ChannelRouteDirectory
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  let started = false;
+  endOnFatalError(() => started);
   const env = readEnv();
   if (env.APP_ENV === "staging") validatedWhatsAppRouteDirectory(env);
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
@@ -1190,6 +1193,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   catch (error) { await db.close(); throw error; }
   const server = createAppServer({ db, env });
   server.once("close", () => { void db.close(); });
+  started = true;
 
   if (env.PROCESS_ROLE === "worker") {
     console.log("Neo durable worker running without an HTTP listener.");

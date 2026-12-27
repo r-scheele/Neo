@@ -217,6 +217,10 @@ Use the existing `META_WHATSAPP_WEBHOOK_VERIFY_TOKEN` when Meta verifies the cal
 
 The deletion page instructs a user to send `Delete my Neo data` from their verified WhatsApp number. The OpenAI planner routes that phrase to a deterministic backend action which creates one audited, idempotent `privacy_requests` record and returns a confirmation reference; it does not automatically erase transaction or legally retained records.
 
+## After a fatal error
+
+The server prints the error and ends, so the restart policy can start it again. A failed start ends with status `1`, or is killed after 5 seconds (`137`) if something is still open; a server that was already running is killed at once (`137`). `platform/neo-api/src/shared/fatal-exit.ts` does this because Node 24.24.0 can hang when it ends itself after an error. With `npm start`, npm and tsx can still hang that way. Remove the file when the Node image contains [nodejs/node#66171](https://github.com/nodejs/node/pull/66171), and do not run the server as the container's first process, because it cannot kill itself there.
+
 ## Deployment checks
 
 ```sh
