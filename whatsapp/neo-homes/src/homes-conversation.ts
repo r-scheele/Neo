@@ -1,5 +1,5 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
-import { amountUncertainty, localMoneyTokens, localPeriod, negation, replacePeriods, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
+import { amountUncertainty, localMoneyTokens, maskPeriods, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, neoIntroduction } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
@@ -557,14 +557,6 @@ const trailing = String.raw`(?:[\s:=–—-]|\b(?:is|na|of|at|to|for|price|costs
 // The last part starts only at the first word of a run. The first part takes a text that is nothing but such words.
 const connector = new RegExp(String.raw`^(?=(${leading}))\1(?:${trailing}+$)?|(?<!${trailing})${trailing}+$`, "gi");
 
-function maskPeriods(value: string): string {
-  value = replacePeriods(value, period => " ".repeat(period.length));
-  // A period that is now blank can bring "per" and a later "month" together.
-  for (let period = localPeriod(value); period; period = localPeriod(value)) {
-    value = value.slice(0, period.start) + " ".repeat(period.end - period.start) + value.slice(period.end);
-  }
-  return value;
-}
 
 function feeLabel(value: string): string {
   value = maskFeeCounts(value);
@@ -577,28 +569,24 @@ function feeLabel(value: string): string {
 }
 
 const everyUncertainty = new RegExp(amountUncertainty.source, "gi");
-const countJustBefore = new RegExp(String.raw`(?<=((?:\b(?:with|for)\s+)?(?<![\w₦#.,-])\d+\s*(?:${feePeriodUnit})))`, "iy");
 
 /**
- * Says for each position whether the text before it names a fee. A label needs no more than the text up to its second amount
- * or first uncertain word, so it is read again only after one of those, not for every amount in the message.
+ * Says for each position whether the text before it names a fee. A label needs no more than the text up to its second amount,
+ * so only the first amounts can change the answer, and the text is not read again for every amount in the message.
  */
 function namedBefore(piece: string): (position: number) => boolean {
-  const value = maskFeeCounts(piece), tokens = localMoneyTokens(value), uncertain = [...value.matchAll(everyUncertainty)].map(match => match.index);
-  const numbers = [...value.matchAll(/[₦#\d]/g)].map(match => match.index).slice(0, 2);
-  const after = (position?: number) => position === undefined ? undefined : uncertain.find(index => index >= position);
-  const steps = [...tokens.slice(0, 3).flatMap(({ index }) => [index - 1, index]), ...numbers, uncertain[0], after(numbers[0]), after(tokens[0]?.index)]
-    .filter(step => step !== undefined);
-  const known = new Map<number, boolean>();
+  const value = maskFeeCounts(piece);
+  const steps = [...localMoneyTokens(value).slice(0, 3), ...[...value.matchAll(/[₦#\d]/g)].slice(0, 2)].map(({ index }) => index);
+  const known = new Map<number, { named: boolean; reads: number }>();
   return (position) => {
-    countJustBefore.lastIndex = position;
-    position -= countJustBefore.exec(piece)?.[1]!.length ?? 0;
-    const passed = steps.filter(step => step < position).length;
-    if (!known.has(passed)) known.set(passed, !!feeLabel(piece.slice(0, position)));
-    return known.get(passed)!;
+    const passed = steps.filter(step => step < position).length, last = known.get(passed);
+    // Between two steps, a name can still come from other words, such as "one yearly million". Three reads are enough to see it.
+    if (last?.reads === 3) return last.named;
+    const named = !!feeLabel(piece.slice(0, position));
+    known.set(passed, { named, reads: (last?.reads ?? 0) + 1 });
+    return named;
   };
 }
-
 /** Reads every fee in a message. A fee whose amount is not exact is returned as unread, never dropped. `undefined` means the message names no fee. */
 export function readListingFees(body: string, feeNames: string[], unanswered: string[] = []): { fees: ListingFee[]; unread: { label: string; question?: string }[] } | undefined {
   const aliases = new Set(feeNames.map(name => name.toLowerCase().replace(/\s+(?:fees?|charge|deposit)$/, "").replace(/[^\w /&-]/g, "")).filter(Boolean));
@@ -633,8 +621,8 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
     const masked = maskPeriods(maskFeeCounts(piece));
     const amounts = localMoneyTokens(masked);
     const ends = [...amounts, ...masked.matchAll(everyUncertainty)].sort((a, b) => a.index - b.index);
-    const breaks = new Set<number>(), named = namedBefore(piece);
-    let runEnd = 0, next: number | undefined;
+    const breaks = new Set<number>();
+    let runEnd = 0, next: number | undefined, named: ReturnType<typeof namedBefore> | undefined;
     for (const match of ends) {
       const end = match.index + match[0].length;
       // Every term in a run of terms is followed by the same fee.
@@ -645,16 +633,16 @@ export function readListingFees(body: string, feeNames: string[], unanswered: st
         termRun.lastIndex = end;
         runEnd = end + termRun.exec(masked)![0].length;
       }
-      if (next !== undefined && named(match.index)) breaks.add(next);
+      if (next !== undefined && (named ??= namedBefore(piece))(match.index)) breaks.add(next);
     }
     const cuts = [0, ...[...breaks].sort((a, b) => a - b), piece.length];
     for (const part of cuts.slice(1).flatMap((cut, index) => piece.slice(cuts[index], cut).split("\n")).map(value => value.replace(politeStart, "").trim())) {
       const last = parts.at(-1), label = feeLabel(part);
       // A label has about 100 characters at most, so a longer part is not a name that another name can join.
-      const previous = last && last.length < 200 ? whole(last) : undefined;
+      const previous = last && last.length < 200 && /^(?:and|&)$/i.test(separator) ? whole(last) : undefined;
       const compound = `${previous} ${separator} ${label}`.toLowerCase();
       const reverse = `${label} ${separator} ${previous}`.toLowerCase();
-      const joinsName = !!previous && /^(?:and|&)$/i.test(separator) && !localMoneyTokens(previous).length && feeLabel(previous).length === previous.length
+      const joinsName = !!previous && !localMoneyTokens(previous).length && feeLabel(previous).length === previous.length
         && (aliases.has(compound) || aliases.has(reverse) || (!known.test(previous) && !known.test(label)));
       if (last && (joinsName || !label)) {
         if (last.texts.length === 1) last.length = (last.texts[0] = oneSpace(last.texts[0]!)).length;

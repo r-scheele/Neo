@@ -115,9 +115,9 @@ export function extractHomesBrowseBudget(text: string, now: string, { budgetConf
 }
 
 const pay = String.raw`(?:pay|spend|afford|do|offer|manage|go)`;
-const payHelpers = String.raw`(?:\s+(?:only|even|fit|go))*`;
+const payHelper = String.raw`(?:\s+(?:only|even|fit|go))`;
 /** Group 1 is a phrase such as "can only pay". Without "pay", the helper words are taken together, so they are not read again from each "fit". */
-const payPhrase = new RegExp(String.raw`(?:\b(?:can|could|will|would|fit|ready to|willing to|able to|want to|wan)|(?<=\b(?:i|we))['’]ll)(?:(${payHelpers}\s+${pay}\b)|${payHelpers})`, "gi");
+const payPhrase = new RegExp(String.raw`(?:\b(?:can|could|will|would|fit|ready to|willing to|able to|want to|wan)|(?<=\b(?:i|we))['’]ll)(?:(${payHelper}*\s+${pay}\b)|${payHelper}+)`, "gi");
 const canPay = {
   find: (text: string) => [...text.matchAll(payPhrase)].find(phrase => phrase[1]),
   test: (text: string) => canPay.find(text) !== undefined,
