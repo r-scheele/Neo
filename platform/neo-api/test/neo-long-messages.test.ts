@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockCatalogueAiProvider } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createProduct, createProductVariant, publishProduct, searchPublishedProducts } from "../src/commerce/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { extractHomesFollowUpDemandCriteria, isHomesSupplyIntent, type HomesDemandContext } from "../src/homes/homes-language";
-import { asksAboutWebAccess } from "../src/shared/conversation-about-neo";
+import { asksAboutWebAccess, redactedConversationHistory } from "../src/shared/conversation-about-neo";
 import { redactConversationText } from "../src/shared/conversation-shadow";
 import { buyerSearchQuery, emptyCommerceSessionState } from "../src/shared/conversation-state";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { createMockWhatsAppSignature, redactSensitiveIdentityEvent } from "../src/shared/whatsapp-provider";
 import { inOrder, inOrderOnOneLine } from "../src/shared/words-in-order";
 
 const now = "2026-12-26T10:00:00.000Z";
@@ -32,8 +37,72 @@ test("long runs of the same character do not change what a message means", () =>
   const unnamed = `I asked for${gap}but you're showing shoes\nasked for bags.`;
   assert.equal(product(unnamed), unnamed);
 
+  assert.equal(homes("flat in Yaba after landlord’s agent approved").areaLabel, "Yaba");
+  const { maxRentMinorUnits, maxRentPeriod } = homes("flat 300k, monthly 200k");
+  assert.deepEqual([maxRentMinorUnits, maxRentPeriod], [20_000_000, "monthly"]);
+  const blank = "I asked for a  , ok\nasked for bags.";
+  assert.equal(product(blank), blank);
+
+  const event = { eventId: "1", providerMessageId: "1", fromPhoneNumber: "+2348011111111", messageType: "text", rawPayload: {}, body: "provider token is ab12xy" } as const;
+  assert.equal(redactSensitiveIdentityEvent(event).body, "provider token is [REDACTED SECRET]");
+  assert.equal(redactedConversationHistory({ recent: [{ from: "person", text: "see a..b.co/x" }] }).recent[0]?.text, "see a..[link]");
+
   assert.equal(asksAboutWebAccess("Neo, can you search the web?!.."), true);
   assert.equal(asksAboutWebAccess("Neo, I like the web..."), false);
+});
+
+test("shop messages go to the same place as before", async (t) => {
+  let intent = "order_tracking";
+  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({
+    intent, roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+    needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
+  }) }));
+  const planner = createOpenAiConversationPlanner({ apiKey: "test-key", model: "test-model", baseUrl: "https://api.openai.test/v1" });
+  const planned = async (body: string) => (await planner.plan({
+    body, messageType: "text", session: { roleContext: "buyer", currentIntent: "unknown", state: "identified" }, capabilities: [],
+  })).intent;
+  // "confirm" and "payment" stand in different sentences, so this is no request to change a payment.
+  assert.equal(await planned("Please confirm. My payment is late, I want a refund"), "order_tracking");
+  assert.equal(await planned("Please confirm my payment, I want a refund"), "unknown");
+  assert.equal(await planned("my shop needs verification"), "seller_registration");
+
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const owner = await createUser(db, { phoneNumber: "+2348044444499", roles: ["merchant_owner"] });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Bag Shop", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active" });
+    const store = await createStore(db, { merchantId: merchant.id, name: "Bag Shop", slug: "bag-shop", status: "active" });
+    const bag = await createProduct(db, { storeId: store.id, title: "Leather Bag", category: "fashion", basePrice: 1_000_000 });
+    await createProductVariant(db, { productId: bag.id, sku: "BAG", name: "Default", price: 1_000_000, initialStock: 5 });
+    await publishProduct(db, bag.id);
+    // The bag names no place, so it is found only when both words are read as a place.
+    assert.deepEqual((await searchPublishedProducts(db, "bags in Yaba, Lagos")).map((found) => found.product.title), ["Leather Bag"]);
+
+    const send = async (fromPhoneNumber: string, plan: string, body: string) => {
+      intent = plan;
+      const rawBody = JSON.stringify({ eventId: body, providerMessageId: `${body}-message`, fromPhoneNumber, messageType: "text", body });
+      const { session } = await ingestWhatsAppWebhook(db, {
+        rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, identityHashSecret: "test-key",
+      });
+      return { state: session.state, results: (session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery };
+    };
+    assert.equal((await send(owner.phoneNumber, "unknown", "is my shop verified")).state, "seller_workspace_status_unverified");
+    const buyer = "+2348022222222";
+    assert.ok((await send(buyer, "buyer_discovery", "show me a leather bag")).results);
+    // Leaving the shopping chat for privacy also puts the search results away.
+    const asked = await send(buyer, "privacy_request", "delete all my data");
+    assert.equal(asked.state, "privacy_request_confirmation_pending");
+    assert.equal(asked.results, undefined);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a labelled product name ends before its price", async () => {
+  const draft = await mockCatalogueAiProvider.generateProductDraft({
+    body: "name: red shoe price 5k stock 3", messageType: "text", merchant: { category: "fashion" },
+  } as Parameters<typeof mockCatalogueAiProvider.generateProductDraft>[0]);
+  assert.equal(draft.title, "Red Shoe");
 });
 
 test("words in order are found across lines, or only within one line", () => {
@@ -54,13 +123,15 @@ test("the work to read a message grows in step with its length", () => {
     ["one unbroken run of letters", redactConversationText, repeat("a")],
     ["spaces after a code word", redactConversationText, spaces("code", "ab")],
     ["spaces in a budget answer", (message) => homes(message, answering), spaces("yes", "x")],
+    ["spaces inside a budget answer", (message) => homes(message, answering), spaces("x", "x")],
     ["spaces in a new budget", (message) => homes(message, { allowBareBudget: true, replacingBudget: true }), spaces("yes", "x")],
     ["spaces after an area", homes, spaces("flat in Yaba", "x")],
     ["conditions that are never approved", homes, repeat("in after ")],
     ["spaces between amounts", homes, spaces("under 5k, ", "x 6k")],
     // Shorter, because a mistake here costs the cube of the length: minutes instead of seconds.
     ["no product named", product, (length) => spaces("I asked for", "x")(length / 8)],
-    ["products named again and again", product, repeat("I asked for shoes ")],
+    // Longer, because a mistake here costs little for each character.
+    ["products named again and again", product, (length) => repeat("I asked for shoes ")(length * 4)],
     ["dots inside a question", asksAboutWebAccess, (length) => `a${".".repeat(length)}b`],
     ["words that start a request", isHomesSupplyIntent, repeat("list ")],
   ];
@@ -75,6 +146,6 @@ test("the work to read a message grows in step with its length", () => {
   for (const [name, read, message] of readings) {
     const short = cost(read, message(1_024), 16), long = cost(read, message(16_384), 1);
     // The same work when it grows in step with the length. Starting again from every character makes the long one sixteen times as much.
-    assert.ok(long < Math.max(short, 3_000) * 3, `${name}: ${short} µs for sixteen messages of 1,024 characters, ${long} µs for one of 16,384`);
+    assert.ok(long < Math.max(short, 3_000) * 3, `${name}: ${short} µs for sixteen short messages, ${long} µs for one that is sixteen times as long`);
   }
 });
