@@ -76,6 +76,18 @@ async function registerDerivedKey(db: AppDatabase, media: SourceMedia, key: stri
   await db.execute('INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [key, media.tenant_id, media.id, new Date().toISOString()]);
 }
 
+/**
+ * Stores a file that already has a cleanup record. A store that fails may still arrive, so its removal waits a minute
+ * more, also for the cleanups that take records of any age.
+ */
+export async function storeRecordedFile(db: AppDatabase, storage: UploadStorage, key: string, file: { contentType: string; data: Buffer }): Promise<void> {
+  try { await storage.put(key, file); }
+  catch (error) {
+    await db.execute("UPDATE homes_media_cleanup SET created_at=$1 WHERE storage_key=$2", [new Date(Date.now() + 60_000).toISOString(), key]).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function retireDerivedKey(db: AppDatabase, media: SourceMedia, key: string): Promise<void> {
   await db.transaction(async tx => {
     const current = await tx.queryOne<{ status: string }>('SELECT status FROM homes_listing_media WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [media.tenant_id, media.id]);
@@ -227,7 +239,7 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
   try {
     const inserted = await db.withAdvisoryLock(`homes-derived:${key}`, async () => {
       await registerDerivedKey(db, media, key);
-      await storage.put(key, { contentType: 'image/jpeg', data: image });
+      await storeRecordedFile(db, storage, key, { contentType: 'image/jpeg', data: image });
       return await db.transaction(async tx => {
         const current = await tx.queryOne<{ status: string }>('SELECT status FROM homes_listing_media WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [media.tenant_id, media.id]);
         if (current?.status !== 'approved') throw new Error('Photo permission was revoked');
@@ -302,7 +314,7 @@ export async function preparedChapters(db: AppDatabase, storage: UploadStorage, 
       chapters.push(chapter);
       const inserted = await db.withAdvisoryLock(`homes-derived:${chapter.storage_key}`, async () => {
         await registerDerivedKey(db, media, chapter.storage_key);
-        await storage.put(chapter.storage_key, { contentType: 'video/mp4', data });
+        await storeRecordedFile(db, storage, chapter.storage_key, { contentType: 'video/mp4', data });
         return await db.transaction(async tx => {
           const current = await tx.queryOne<{ status: string }>('SELECT status FROM homes_listing_media WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [media.tenant_id, media.id]);
           if (current?.status !== 'approved') throw new Error('Walkthrough permission was revoked');

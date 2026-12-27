@@ -2,7 +2,7 @@ import { homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/cl
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../shared/db";
-import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
+import { createUploadStorageFromEnv, UploadStorageTimeoutError, type UploadStorage } from "../shared/uploads";
 import { HomesProfilePhotoError, prepareProfilePhoto, profilePhotoPath, readProfilePhoto, saveProfilePhoto } from "./homes-profile-photo";
 import { applicationUrl, apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "../shared/env";
 import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
@@ -232,6 +232,10 @@ export function createHomesMobileRouter(input: HomesMobileRouterInput): HomesMob
       }
       if (error instanceof HomesMobileAuthError) {
         sendJson(homesMobileAuthStatus(error.code), { ok: false, error: error.code, message: error.message });
+        return true;
+      }
+      if (error instanceof UploadStorageTimeoutError) {
+        sendJson(503, { ok: false, error: error.code, message: error.message });
         return true;
       }
       console.error("homes.mobile.request_failed", error instanceof Error ? error.message : String(error));

@@ -34,7 +34,7 @@ import { issueNeoPublicAccessToken, revokeNeoPublicAccessToken } from "../src/ne
 import { createNeoWorkflowEngine } from "../src/neo-core/workflow-engine";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 import { seedPublicDocumentRegistration, syntheticPdf } from "./neo-core-public-document-fixture";
 
 test("football applicants see configured document states and receive one replacement reminder per enabled channel", async (t) => {
@@ -715,9 +715,11 @@ test("a version-sealed checklist and missing reminder stay within the bound docu
     } finally {
       t.mock.timers.reset();
     }
-    deleteBlocked = true;
     const purge = { workspaceId: workspace.id, now: new Date(Date.parse(secondDocument.validUntil) + 31 * 86_400_000).toISOString() };
-    assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, purge), { removed: 0, retry: 2 });
+    const silent: UploadStorage = { ...storage, async remove() { throw new UploadStorageTimeoutError(); } };
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, silent, purge), { removed: 0, retry: 1 }, "storage that does not answer ends the round");
+    deleteBlocked = true;
+    assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, purge), { removed: 0, retry: 1 });
     await assert.rejects(readNeoDocumentForReviewer(db, storage, owner.id, { ...request, documentId: secondDocument.documentId }), { code: "not_found" });
     deleteBlocked = false;
     assert.deepEqual(await purgeExpiredNeoDocuments(db, storage, purge), { removed: 0, retry: 0 });

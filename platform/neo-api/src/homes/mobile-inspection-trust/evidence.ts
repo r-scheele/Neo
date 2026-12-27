@@ -2,7 +2,7 @@ import { inspectionMutation } from "./mutation";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
-import type { UploadStorage } from "../../shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../../shared/uploads";
 import { preparedPhoto, safePhoto } from "../homes-media-variants";
 import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, requireRole, requireActiveInspector } from "./authorization";
 import { boundedInteger, boundedText, optionalText } from "./support";
@@ -156,7 +156,10 @@ async function storeInspectionEvidence(
       await storage.put(uploadedKey, { contentType: input.photo.contentType, data: photo });
       try {
         await preparedPhoto(db, storage, { id, tenant_id: actor.tenantId, storage_key: uploadedKey, content_type: input.photo.contentType, byte_size: photo.length, content_sha256: createHash("sha256").update(photo).digest("hex") });
-      } catch { throw inspectionBadRequest("That photo could not be decoded. Choose a JPEG or PNG up to 5 MB."); }
+      } catch (error) {
+        if (error instanceof UploadStorageTimeoutError) throw error;
+        throw inspectionBadRequest("That photo could not be decoded. Choose a JPEG or PNG up to 5 MB.");
+      }
     }
     await db.execute(
       `INSERT INTO homes_inspection_evidence (id, tenant_id, request_id, booking_id, listing_id, kind, listing_media_id,
@@ -192,7 +195,10 @@ export async function drainInspectionPhotoCleanup(db: AppDatabase, storage: Uplo
   for (const row of rows) {
     try {
       if (await reconcileInspectionPhoto(db, storage, row.tenant_id, row.storage_key)) resolved++;
-    } catch { /* The record remains available for the next cleanup attempt. */ }
+    } catch (error) {
+      // The record remains available for the next cleanup attempt. Storage that is not answering would hold up every row.
+      if (error instanceof UploadStorageTimeoutError) break;
+    }
   }
   return resolved;
 }
@@ -206,8 +212,14 @@ export async function submitInspectionEvidence(db: AppDatabase, actor: ResolvedI
   const id = randomUUID();
   const key = `homes-inspections/${actor.tenantId}/${id}`;
   await db.execute("INSERT INTO homes_inspection_photo_cleanup (storage_key,tenant_id,created_at) VALUES ($1,$2,$3)", [key, actor.tenantId, new Date().toISOString()]);
-  try { return await storeInspectionEvidence(db, actor, input, storage, { id, key }); }
-  finally { await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
+  // A store that fails may still arrive, so its record waits for a later cleanup.
+  let stored = true;
+  const watched: UploadStorage = {
+    get: (name) => storage.get(name), remove: (name) => storage.remove(name),
+    put: async (name, file) => { stored = false; await storage.put(name, file); stored = true; },
+  };
+  try { return await storeInspectionEvidence(db, actor, input, watched, { id, key }); }
+  finally { if (stored) await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
 }
 
 /**

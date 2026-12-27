@@ -50,6 +50,24 @@ export type MinioCanaryStorage = UploadStorage & {
   objectExists(key: string): Promise<boolean>;
 };
 
+/**
+ * Object storage did not answer in time, or stopped halfway. A file that was being stored may still arrive later, so
+ * keep the record that lets a later cleanup or erasure remove it.
+ */
+export class UploadStorageTimeoutError extends Error {
+  readonly code = "upload_storage_timeout";
+  constructor(cause?: unknown) {
+    super("File storage is not answering. Try again in a few minutes.", { cause });
+    this.name = "UploadStorageTimeoutError";
+  }
+}
+
+export type StorageLimits = { connectMs: number; totalMs: number; bytesPerSecond: number };
+// `totalMs`, plus the time a file needs at the slowest accepted speed, ends all attempts of one operation together: 15 s
+// without a file, 20 s for 5 MB and 35 s for the largest video (20 MB). No idle limit on the socket: over TLS it does not
+// see that a large upload still moves, and cuts it.
+const STORAGE_LIMITS: StorageLimits = { connectMs: 3_000, totalMs: 15_000, bytesPerSecond: 1_000_000 };
+
 const MAX_UPLOAD_BYTES = 5_000_000;
 const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
   payment_receipt: {
@@ -74,8 +92,8 @@ const UPLOAD_TYPES: Record<PrivateUploadPurpose, Record<string, string[]>> = {
   },
 };
 
-export function createUploadStorageFromEnv(env: RuntimeEnv): UploadStorage {
-  return env.MOCK_UPLOAD_PROVIDER || env.UPLOAD_PROVIDER === "local" ? createLocalUploadStorage(env) : createMinioUploadStorage(env);
+export function createUploadStorageFromEnv(env: RuntimeEnv, limits = STORAGE_LIMITS): UploadStorage {
+  return env.MOCK_UPLOAD_PROVIDER || env.UPLOAD_PROVIDER === "local" ? createLocalUploadStorage(env) : createMinioUploadStorage(env, limits);
 }
 
 export function createReadOnlyUploadStorageFromEnv(env: RuntimeEnv): Pick<UploadStorage, "get"> {
@@ -94,7 +112,7 @@ export function createMinioCanaryStorageFromEnv(
     bucketExists: () => minioBucketExists(client, bucket),
     async objectExists(key) {
       try {
-        await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+        await client.within(0, (s3, abortSignal) => s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), { abortSignal }));
         return true;
       } catch (error) {
         if (isMissingMinioObject(error)) return false;
@@ -105,10 +123,10 @@ export function createMinioCanaryStorageFromEnv(
       return readMinioObject(client, bucket, key);
     },
     async put(key, file) {
-      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }));
+      await putMinioObject(client, bucket, key, file);
     },
     async remove(key) {
-      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      await client.within(0, (s3, abortSignal) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal }));
     },
   };
 }
@@ -144,21 +162,22 @@ export async function createPrivateUpload(
   const now = new Date().toISOString();
   const storageKey = `${input.purpose}/${id}${extension}`;
 
+  // Recorded before it is stored. A store that fails may still arrive, and erasure finds files by this record.
+  await db.execute(
+    `INSERT INTO private_uploads (
+      id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now],
+  );
   await storage.put(storageKey, { contentType, data: input.file.data });
-
-  try {
-    await db.execute(
-      `INSERT INTO private_uploads (
-        id, owner_user_id, order_id, purpose, original_name, content_type, byte_size, storage_key, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now],
-    );
-  } catch (error) {
-    await storage.remove(storageKey).catch(() => undefined);
-    throw error;
+  const upload = await findPrivateUpload(db, id);
+  if (!upload) {
+    // The owner was erased while the file was on its way.
+    await storage.remove(storageKey);
+    throw new Error("The upload was removed before it finished.");
   }
 
-  return await getPrivateUpload(db, id);
+  return upload;
 }
 
 export async function removePrivateUpload(db: AppDatabase, storage: UploadStorage, uploadId: string): Promise<void> {
@@ -168,8 +187,10 @@ export async function removePrivateUpload(db: AppDatabase, storage: UploadStorag
     return;
   }
 
+  // The record goes last: while it exists, erasure still removes a file that could not be removed now.
+  try { await storage.remove(upload.storageKey); }
+  catch { return; }
   await db.execute("DELETE FROM private_uploads WHERE id = $1", [upload.id]);
-  await storage.remove(upload.storageKey).catch(() => undefined);
 }
 
 export function privateUploadPath(upload: Pick<PrivateUploadRecord, "id"> | string): string {
@@ -249,19 +270,23 @@ function createLocalUploadStorage(env: RuntimeEnv): UploadStorage {
   };
 }
 
-function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
-  const { bucket, client } = minioClientFromEnv(env, "current");
+function createMinioUploadStorage(env: RuntimeEnv, limits: StorageLimits): UploadStorage {
+  const { bucket, client } = minioClientFromEnv(env, "current", limits);
   const region = env.MINIO_REGION ?? "us-east-1";
   let ready: Promise<void> | undefined;
 
   async function ensureBucket(): Promise<void> {
     ready ??= minioBucketExists(client, bucket).then(async (exists) => {
       if (!exists) {
-        await client.send(new CreateBucketCommand({
+        await client.within(0, (s3, abortSignal) => s3.send(new CreateBucketCommand({
           Bucket: bucket,
           ...(region === "us-east-1" ? {} : { CreateBucketConfiguration: { LocationConstraint: region as BucketLocationConstraint } }),
-        }));
+        }), { abortSignal }));
       }
+    }).catch((error: unknown) => {
+      // Ask again next time, or one failure would switch storage off until a restart.
+      ready = undefined;
+      throw error;
     });
     await ready;
   }
@@ -273,30 +298,52 @@ function createMinioUploadStorage(env: RuntimeEnv): UploadStorage {
     },
     async put(key, file) {
       await ensureBucket();
-      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }));
+      await putMinioObject(client, bucket, key, file);
     },
     async remove(key) {
       await ensureBucket();
-      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      await client.within(0, (s3, abortSignal) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal }));
     },
   };
 }
 
-function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid"): { bucket: string; client: S3Client } {
+function minioClientFromEnv(env: RuntimeEnv, credential: "current" | "invalid", limits = STORAGE_LIMITS): { bucket: string; client: StorageClient } {
   const endpoint = new URL(required(env.MINIO_ENDPOINT, "MINIO_ENDPOINT"));
   const bucket = required(env.MINIO_BUCKET, "MINIO_BUCKET");
-  return {
-    bucket,
-    client: new S3Client({
-      credentials: {
-        accessKeyId: credential === "current" ? required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY") : "invalid-provider-canary-access",
-        secretAccessKey: credential === "current" ? required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY") : "invalid-provider-canary-secret",
-      },
-      endpoint: endpoint.origin,
-      region: env.MINIO_REGION ?? "us-east-1",
-      forcePathStyle: true,
-    }),
+  const s3 = new S3Client({
+    credentials: {
+      accessKeyId: credential === "current" ? required(env.MINIO_ACCESS_KEY, "MINIO_ACCESS_KEY") : "invalid-provider-canary-access",
+      secretAccessKey: credential === "current" ? required(env.MINIO_SECRET_KEY, "MINIO_SECRET_KEY") : "invalid-provider-canary-secret",
+    },
+    endpoint: endpoint.origin,
+    region: env.MINIO_REGION ?? "us-east-1",
+    forcePathStyle: true,
+    requestHandler: { connectionTimeout: limits.connectMs },
+  });
+  return { bucket, client: { within: (bytes, run) => withinLimits(limits, bytes, (signal, allow) => run(s3, signal, allow)) } };
+}
+
+type StorageWork<T> = (s3: S3Client, abortSignal: AbortSignal, allow: (bytes: number) => void) => Promise<T>;
+type StorageClient = { within<T>(bytes: number, run: StorageWork<T>): Promise<T> };
+
+/** Covers every attempt of the S3 client and the reading of the answer. The abort closes the socket. */
+async function withinLimits<T>(
+  limits: StorageLimits, bytes: number, run: (signal: AbortSignal, allow: (bytes: number) => void) => Promise<T>,
+): Promise<T> {
+  const started = performance.now();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expire!: (error: Error) => void;
+  const expired = new Promise<never>((_resolve, reject) => { expire = reject; });
+  const allow = (size: number) => {
+    clearTimeout(timer);
+    const limit = limits.totalMs + size / limits.bytesPerSecond * 1_000;
+    timer = setTimeout(() => { expire(new UploadStorageTimeoutError()); controller.abort(); }, limit - (performance.now() - started));
   };
+  allow(bytes);
+  try { return await Promise.race([run(controller.signal, allow), expired]); }
+  catch (error) { throw (error as Error | null)?.name === "TimeoutError" ? new UploadStorageTimeoutError(error) : error; }
+  finally { clearTimeout(timer); }
 }
 
 function isMissingMinioObject(error: unknown): boolean {
@@ -304,9 +351,9 @@ function isMissingMinioObject(error: unknown): boolean {
   return code === "NoSuchKey" || code === "NotFound";
 }
 
-async function minioBucketExists(client: S3Client, bucket: string): Promise<boolean> {
+async function minioBucketExists(client: StorageClient, bucket: string): Promise<boolean> {
   try {
-    await client.send(new HeadBucketCommand({ Bucket: bucket }));
+    await client.within(0, (s3, abortSignal) => s3.send(new HeadBucketCommand({ Bucket: bucket }), { abortSignal }));
     return true;
   } catch (error) {
     if (isMissingMinioObject(error)) return false;
@@ -314,10 +361,18 @@ async function minioBucketExists(client: S3Client, bucket: string): Promise<bool
   }
 }
 
-async function readMinioObject(client: S3Client, bucket: string, key: string): Promise<Buffer> {
-  const { Body } = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-  if (!Body) throw new Error("Object storage returned no body.");
-  return Buffer.from(await Body.transformToByteArray());
+async function putMinioObject(client: StorageClient, bucket: string, key: string, file: { contentType: string; data: Buffer }): Promise<void> {
+  await client.within(file.data.byteLength, (s3, abortSignal) =>
+    s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }), { abortSignal }));
+}
+
+async function readMinioObject(client: StorageClient, bucket: string, key: string): Promise<Buffer> {
+  return await client.within(0, async (s3, abortSignal, allow) => {
+    const { Body, ContentLength } = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal });
+    if (!Body) throw new Error("Object storage returned no body.");
+    allow(ContentLength ?? 0);
+    return Buffer.from(await Body.transformToByteArray());
+  });
 }
 
 function localUploadPath(root: string, key: string): string {

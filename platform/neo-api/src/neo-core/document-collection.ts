@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { meterNeoSandboxOperation, NeoBillingEntitlementError } from "./workspace-billing";
 
 import type { AppDatabase } from "../shared/db";
-import { looksLikeContentType, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
+import { looksLikeContentType, UploadStorageTimeoutError, type IncomingUploadFile, type UploadStorage } from "../shared/uploads";
 import type { NeoApplicationDefinition } from "./application-definition";
 import { loadNeoApplicationDefinitionVersion, type NeoApplicationDefinitionVersionRecord } from "./application-lifecycle";
 import { authorizeDocumentReviewer, lockDocumentStaff } from "./document-authority";
@@ -1011,7 +1011,10 @@ export async function purgeExpiredNeoDocuments(
   );
   let removed = 0;
   let retry = 0;
+  let stalled = false;
   for (const { id, workspace_id: workspaceId } of pending) {
+    // Storage that is not answering would hold up the worker once for every file.
+    if (stalled) break;
     const cleaned = await db.withAdvisoryLock(`neo-document-blob:${id}`, async () => {
       const work = await db.queryOne<{ storage_key: string; request_id: string; size_bytes: number; capacity_reserved: boolean }>(
         `UPDATE neo_document_revisions SET status = 'purge_pending'
@@ -1054,6 +1057,7 @@ export async function purgeExpiredNeoDocuments(
           input.onRetry?.(deferError);
         }
         retry += 1;
+        stalled = error instanceof UploadStorageTimeoutError;
         return false;
       }
       return true;
