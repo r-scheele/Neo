@@ -757,29 +757,33 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
     assert.equal(both[0].queuedAlerts + both[1].queuedAlerts, 12);
     assert.deepEqual(await counts(shared.id), once);
 
-    // The connection drops at the sixth home: before its first write, then just after it.
-    for (const [cut, phone] of [["before", "+2348000000633"], ["after", "+2348000000634"]] as const) {
-      const dropped = await seedSearch(db, phone, "Gwarinpa", 4_000_000_00, true);
-      let homes = 0;
-      const drop = async (transaction: AppDatabase) => {
-        const { pid, matches } = (await transaction.queryOne<{ pid: number; matches: number }>("SELECT pg_backend_pid() AS pid, COUNT(*)::int AS matches FROM homes_matches WHERE subscription_id = $1", [dropped.id]))!;
-        assert.equal(matches, cut === "before" ? 5 : 6, `${cut}: matches the lost connection could see`);
-        assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
+    // The connection drops before the first write of the group, just after it, and just before the group is complete.
+    // In the app the refresh goes on with another connection. A WhatsApp turn owns its connection, so there it fails and leaves nothing half saved.
+    let phone = 633;
+    for (const cut of ["FOR KEY SHARE OF p, s", "INSERT INTO homes_matches", "INSERT INTO homes_connection_events"]) for (const turn of [false, true]) {
+      const dropped = await seedSearch(db, `+2348000000${phone++}`, "Gwarinpa", 4_000_000_00, true);
+      let written: number | undefined;
+      const watched = (transaction: AppDatabase): AppDatabase => {
+        const run = (method: "query" | "queryOne" | "execute") => async (sql: string, params?: unknown[]) => {
+          const result = await transaction[method](sql, params);
+          if (written === undefined && sql.includes(cut)) {
+            const { pid, matches } = (await transaction.queryOne<{ pid: number; matches: number }>("SELECT pg_backend_pid() AS pid, COUNT(*)::int AS matches FROM homes_matches WHERE subscription_id = $1", [dropped.id]))!;
+            written = matches;
+            assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
+          }
+          return result as never;
+        };
+        return interceptDatabase(transaction, { query: run("query"), queryOne: run("queryOne"), execute: run("execute") });
       };
-      const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
-        homes += 1;
-        if (homes !== 6) return await action(transaction);
-        if (cut === "before") await drop(transaction);
-        return await action(interceptDatabase(transaction, { execute: async (sql, params) => {
-          const result = await transaction.execute(sql, params);
-          if (sql.includes("INSERT INTO homes_matches")) await drop(transaction);
-          return result;
-        } }));
-      }) });
-      await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${cut}`)), (error: Error) => error.name !== "AssertionError");
-      assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 }, cut);
-      assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${cut}`))).queuedAlerts, 7);
-      assert.deepEqual(await counts(dropped.id), once);
+      const failing = interceptDatabase(db, { transaction: (action) => db.transaction((transaction) => action(watched(transaction))) });
+      const refresh = () => evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${phone}`));
+      if (turn) {
+        await assert.rejects(db.withAdvisoryLock(`conversation:${phone}`, refresh), (error: Error) => error.name !== "AssertionError");
+        assert.deepEqual(await counts(dropped.id), { matches: 0, homes: 0, alerts: 0, commands: 0, events: 0 }, cut);
+        assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${phone}`))).queuedAlerts, 12);
+      } else assert.equal((await refresh()).queuedAlerts, 12, cut);
+      assert.equal(written, cut.startsWith("FOR") ? 0 : 12, `${cut}: matches the lost connection could see`);
+      assert.deepEqual(await counts(dropped.id), once, cut);
     }
   } finally { await other.close(); await db.close(); }
 });
@@ -816,13 +820,14 @@ async function seedKnownMatches(db: AppDatabase, subscriptionId: string, alerts 
     SELECT 'alert:' || id, tenant_id, id, seeker_participant_id, 'homes-primary', 'conversation', eligibility_digest, 'delivered', 'homes-match-alert:' || id || ':digest', 'command:' || id, created_at, updated_at FROM homes_matches WHERE subscription_id = $1`, [subscriptionId]);
 }
 
-/** Counts database calls, notes the homes that go through the per-listing path, and can change rows after a page was read. */
+/** Counts database calls, notes the homes that are read again to be checked, alone or in a group, and can change rows after a page was read. */
 function watchRefresh(db: AppDatabase, during?: () => Promise<unknown>) {
-  const seen = { calls: 0, checked: [] as string[] };
+  const seen = { calls: 0, checked: [] as string[], groups: 0 };
   let waiting = during;
   return { seen, db: interceptDatabase(db, {
     query: async (sql, params) => {
       seen.calls += 1;
+      if (/^SELECT \* FROM homes_listings .* id = ANY/.test(sql)) { seen.groups += 1; seen.checked.push(...params![2] as string[]); }
       const rows = await db.query(sql, params);
       if (waiting && sql.includes("FROM homes_listing_fees")) { const change = waiting; waiting = undefined; await change(); }
       return rows as never;
@@ -860,7 +865,27 @@ async function rolledBack<T>(db: AppDatabase, run: (tx: AppDatabase) => Promise<
   return seen!.value;
 }
 
-test("MV-05 a repeated search refresh reads known matches by page and only checks new homes one by one", async (context) => {
+test("MV-05 a search with a travel limit checks its homes one by one", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000656", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000657", "Gwarinpa", 4_000_000_00, true);
+    await copyListings(db, listing.id, "home-", 2);
+    const together = watchRefresh(db);
+    assert.equal((await rolledBack(db, () => evaluateHomesSearchMatches(together.db, refreshInput(search.id)))).queuedAlerts, 3);
+    assert.equal(together.seen.groups, 1);
+    await db.execute("UPDATE homes_search_subscriptions SET desired_travel_minutes = 30, travel_mode = 'driving' WHERE id = $1", [search.id]);
+    await db.execute(`INSERT INTO homes_travel_evidence (id, tenant_id, listing_id, subscription_id, evidence_type, provider, travel_mode, duration_minutes, observed_at, fresh_until, provider_reference_hash, created_at)
+      SELECT 'travel-' || id, tenant_id, id, $1, 'provider_route_time', 'stub', 'driving', 20, '2026-08-03T12:50:00.000Z', '2026-08-03T14:00:00.000Z', id, '2026-08-03T12:50:00.000Z' FROM homes_listings`, [search.id]);
+    const limited = watchRefresh(db);
+    assert.equal((await evaluateHomesSearchMatches(limited.db, refreshInput(search.id))).queuedAlerts, 3);
+    assert.deepEqual([limited.seen.groups, limited.seen.checked.length], [0, 3]);
+  } finally { await db.close(); }
+});
+
+test("MV-05 a repeated search refresh reads known matches by page and only checks new homes", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
@@ -936,8 +961,9 @@ test("MV-05 a search refresh takes a known match as it is only when checking its
       ["home edited meanwhile", setHome("version = version + 1"), "during", true, 1, 4],
       ["home withdrawn meanwhile", setHome("status = 'withdrawn'"), "during", true, 0, 3],
       ["search edited meanwhile", setSearch("version = version + 1"), "during", true, 0, 4],
-      ["search paused meanwhile", setSearch("status = 'paused'"), "during", true, 0, 0],
-      ["alerts stopped for the search meanwhile", setSearch(noConsent), "during", true, 0, 0],
+      // The search is read again first, so its homes need no check any more.
+      ["search paused meanwhile", setSearch("status = 'paused'"), "during", false, 0, 0],
+      ["alerts stopped for the search meanwhile", setSearch(noConsent), "during", false, 0, 0],
       ["alert suppressed meanwhile", setAlert("status = 'suppressed'"), "during", true, 0, 4],
       ["alert sent meanwhile", setAlert("status = 'delivered', updated_at = '2026-08-03T13:00:00.000Z'"), "during", false, 0, 4],
     ];
