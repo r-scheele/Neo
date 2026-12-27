@@ -195,27 +195,44 @@ const REFUND_WAIT_MS = 15 * 60_000;
 const REFUND_RETRY_MS = 2 * 60 * 60_000;
 /** How long Neo looks for a refund at the provider when the answer never arrived. After that only the provider's event or staff can end it. */
 const REFUND_SEARCH_MS = 24 * 60 * 60_000;
+/** How soon Neo tries again when even the error could not be saved, for example because the database restarts. */
+const REFUND_ERROR_MS = 60_000;
+
+/** The refund ended, so its command has nothing left to do. */
+class RefundEndedError extends Error {}
+/** The errors that say what becomes of the command. Any other error only interrupted the work. */
+const isDecided = (error: unknown) => error instanceof RefundEndedError || error instanceof DeferredCommandError || error instanceof AmbiguousProviderError;
+/** False only for a refund that Neo certainly never asked the provider for: it is marked before the call. */
+const mayBeSent = (attempt: PaymentAdjustmentAttempt) => attempt.status !== "queued" || attempt.startedAt !== undefined;
+const isOpenRefund = (attempt: PaymentAdjustmentAttempt) => ["queued", "processing", "reconciling"].includes(attempt.status);
+const retryingSince = (command: OutboxCommand) => (command.response as { retryingSince?: string } | undefined)?.retryingSince ?? new Date().toISOString();
+const errorCause = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, "");
+
+async function stopRefund(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord } & RefundProblem): Promise<never> {
+  await endUnsentRefund(db, input);
+  throw new RefundEndedError(input.reason);
+}
 
 /** Ends a refund that was never sent. It gives back what it held, so the order and the payout go on. */
-async function stopRefund(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord } & RefundProblem): Promise<never> {
+async function endUnsentRefund(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord } & RefundProblem): Promise<void> {
   const { attempt, order, reason } = input;
   await withOrderPayoutLocks(db, attempt.paymentId, order.id, async () => await db.transaction(async (transaction) => {
     await lockPaymentWithOrder(transaction, { id: attempt.paymentId });
     await failAttempt(transaction, attempt.id, reason);
+    await closeUnknownRefund(transaction, attempt.id);
     await giveBackAfterRefund(transaction, attempt, { actorType: "system", actorId: "refund-worker" }, new Date().toISOString());
     await createOperationsAlert(transaction, { type: input.alert?.type ?? "refund_not_sent", entityType: "payment_adjustment_attempt", entityId: attempt.id, severity: "critical",
       message: `Neo did not send the refund of ${amountText(attempt)} on payment ${attempt.paymentId} for order ${order.orderNumber}: ${reason.replace(/[.\s]+$/, "")}. ${input.advice
         ?? "Nothing went back to the buyer. If the buyer should still get money back, queue a new refund."}`,
       details: input.alert?.details ?? { requested: attempt.amount, currency: attempt.currency } });
   }));
-  throw new Error(reason);
 }
 
 /** Nothing reached the provider, so this refund can be sent later. */
 async function sendRefundLater(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord; command: OutboxCommand; error: unknown }): Promise<never> {
   const { attempt, order, command } = input;
-  const cause = (input.error instanceof Error ? input.error.message : String(input.error)).replace(/[.\s]+$/, "");
-  const since = (command.response as { retryingSince?: string } | undefined)?.retryingSince ?? new Date().toISOString();
+  const cause = errorCause(input.error);
+  const since = retryingSince(command);
   if (Date.now() - Date.parse(since) >= REFUND_RETRY_MS) return await stopRefund(db, { attempt, order, reason: `${cause}. Neo tried again for two hours` });
   const reason = `Not sent yet: ${cause}. Neo tries again every 15 minutes.`;
   await db.execute("UPDATE payment_adjustment_attempts SET status = 'queued', started_at = NULL, failure_reason = $1, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'processing')", [reason, new Date().toISOString(), attempt.id]);
@@ -223,6 +240,7 @@ async function sendRefundLater(db: AppDatabase, input: { attempt: PaymentAdjustm
 }
 
 const REFUND_UNKNOWN_ALERT = "refund_outcome_unknown";
+const REFUND_STUCK_ALERT = "refund_stuck";
 
 /**
  * The provider may have made this refund, and asking again could pay the buyer twice. So Neo never asks again: it keeps the
@@ -231,40 +249,43 @@ const REFUND_UNKNOWN_ALERT = "refund_outcome_unknown";
 async function waitForRefundOutcome(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord; provider: PaymentProvider; reason: string; providerReference?: string }): Promise<never> {
   const { attempt, order, providerReference } = input;
   const reason = input.reason.replace(/[.\s]+$/, "");
-  const startedAt = attempt.startedAt ?? new Date().toISOString();
-  const canSearch = !providerReference && input.provider.findRefund !== undefined;
-  // A later search changes nothing here, so the check for refunds without a result still sees how long this one waits.
-  if (attempt.status !== "reconciling") await db.transaction(async (transaction) => {
+  const canSearch = !providerReference && input.provider.findRefund !== undefined && input.provider.name === attempt.provider;
+  // A later search changes nothing here, so the time of the last change says how long this one waits, here and in the check for refunds without a result.
+  const isNew = attempt.status !== "reconciling" || (providerReference !== undefined && !attempt.providerReference);
+  if (isNew) await db.transaction(async (transaction) => {
     await markAttemptReconciling(transaction, attempt.id, reason, providerReference);
     await createOperationsAlert(transaction, { type: REFUND_UNKNOWN_ALERT, entityType: "payment_adjustment_attempt", entityId: attempt.id, severity: "critical",
       message: `Neo asked the provider for the refund of ${amountText(attempt)} on payment ${attempt.paymentId} for order ${order.orderNumber}, and does not know if it was made: ${reason}. Neo does not ask again, because the buyer could get the money twice. ${canSearch
         ? "Neo looks for it at the provider for one day. " : ""}Check there if this refund exists${providerReference ? ` (${providerReference})` : `. Its note is ${attempt.idempotencyKey}`}. The seller's payout stays on hold until the result is known.`,
       details: { requested: attempt.amount, currency: attempt.currency, idempotencyKey: attempt.idempotencyKey, providerReference } });
   });
-  if (canSearch && Date.now() - Date.parse(startedAt) < REFUND_SEARCH_MS) throw new DeferredCommandError(new Date(Date.now() + REFUND_WAIT_MS).toISOString(), reason);
+  if (canSearch && (isNew || Date.now() - Date.parse(attempt.updatedAt) < REFUND_SEARCH_MS)) throw new DeferredCommandError(new Date(Date.now() + REFUND_WAIT_MS).toISOString(), reason, {});
   throw new AmbiguousProviderError(reason, providerReference);
 }
 
-/** Looks for a refund whose answer never arrived, and takes over the provider's reference and result. */
+/** Looks for a refund whose answer never arrived, and takes over the provider's reference and result. Call it without a lock: events and staff go on meanwhile. */
 async function findSentRefund(db: AppDatabase, attempt: PaymentAdjustmentAttempt, payment: PaymentRecord, provider: PaymentProvider): Promise<PaymentRefundStatusResult | undefined> {
   // A search that fails says nothing. The next one can still find it.
   const found = await provider.findRefund?.({ idempotencyKey: attempt.idempotencyKey, amount: attempt.amount, currency: attempt.currency, startedAt: attempt.startedAt ?? attempt.createdAt }).catch(() => undefined);
   if (!found) return undefined;
-  await db.transaction(async (transaction) => {
+  // The reference and the result are saved together, so after an error the next search does both.
+  return await withOrderPayoutLocks(db, attempt.paymentId, attempt.orderId, async () => await db.transaction(async (transaction) => {
+    const now = await getPaymentAdjustmentAttempt(transaction, attempt.id);
+    if (now.providerReference || !isOpenRefund(now)) return undefined;
     await markAttemptReconciling(transaction, attempt.id, "Neo found this refund at the provider and waits for its result.", found.providerReference);
     await closeUnknownRefund(transaction, attempt.id);
-  });
-  if (found.status === "succeeded" || found.status === "failed") await processPaymentAdjustmentEvent(db, {
-    provider: provider.name, attemptId: attempt.id,
-    event: { kind: "adjustment", eventId: `refund-poll:${attempt.id}:${found.observedAt}:${found.status}`, providerReference: payment.providerReference, providerCaseReference: found.providerReference,
-      adjustmentType: "refund", status: found.status, amount: attempt.amount, currency: attempt.currency, occurredAt: found.observedAt, rawPayload: found.rawPayload },
-  });
-  return found;
+    if (found.status === "succeeded" || found.status === "failed") await processPaymentAdjustmentEvent(transaction, {
+      provider: provider.name, attemptId: attempt.id,
+      event: { kind: "adjustment", eventId: `refund-poll:${attempt.id}:${found.observedAt}:${found.status}`, providerReference: payment.providerReference, providerCaseReference: found.providerReference,
+        adjustmentType: "refund", status: found.status, amount: attempt.amount, currency: attempt.currency, occurredAt: found.observedAt, rawPayload: found.rawPayload },
+    });
+    return found;
+  }));
 }
 
 async function closeUnknownRefund(db: AppDatabase, attemptId: string): Promise<void> {
-  await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment_adjustment_attempt' AND entity_id = $3 AND status = 'open'",
-    [new Date().toISOString(), REFUND_UNKNOWN_ALERT, attemptId]);
+  await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type IN ($2, $3) AND entity_type = 'payment_adjustment_attempt' AND entity_id = $4 AND status = 'open'",
+    [new Date().toISOString(), REFUND_UNKNOWN_ALERT, REFUND_STUCK_ALERT, attemptId]);
 }
 
 /** A refund that failed holds nothing any more. A chargeback that ended meanwhile could not return the order, so that happens now. */
@@ -307,29 +328,123 @@ async function refundNoLongerFits(db: AppDatabase, attempt: PaymentAdjustmentAtt
   return isExtra || await orderAllowsRefund(db, order, payment) ? undefined : "Payment or order became ineligible before refund delivery";
 }
 
+type RefundDelivery = { providerReference: string; response: unknown };
+/** What this run knows and the database may not: the mark it set while nothing was sent yet, or what the provider answered. */
+type RefundRun = { unsentMark?: string; result?: PaymentRefundResult; providerReference?: string };
+
+/**
+ * Sends a refund once. An error at any point, also of the database, never ends it silently: before the call it is sent later, and
+ * from the call on Neo only looks for it. If the error cannot be saved either, the next run decides from what is stored.
+ */
 export async function deliverPaymentRefundCommand(
   db: AppDatabase,
   command: OutboxCommand<PaymentRefundCommandPayload>,
   provider: PaymentProvider,
   refundsEnabled = false,
-): Promise<{ providerReference: string; response: unknown }> {
-  if (!provider.createRefund || !provider.getRefundBalance) throw new Error("Configured payment provider does not support refunds.");
-  const createRefund = provider.createRefund.bind(provider);
+): Promise<RefundDelivery> {
+  const run: RefundRun = {};
+  try {
+    const next = await sendRefund(db, command, provider, refundsEnabled, run);
+    if (!("lookFor" in next)) return next;
+    const found = await findSentRefund(db, next.lookFor, next.payment, provider);
+    if (found) return { providerReference: found.providerReference, response: found.rawPayload };
+    return await settleRefundRun(db, command, provider, run, next.lookFor.failureReason ?? "The worker stopped before the provider's answer was saved");
+  } catch (error) {
+    if (isDecided(error)) throw error;
+    try { return await settleRefundRun(db, command, provider, run, error); }
+    catch (again) {
+      if (isDecided(again)) throw again;
+      const since = retryingSince(command);
+      if (Date.now() - Date.parse(since) >= REFUND_RETRY_MS) await alertStuckRefund(db, command.payload.attemptId, again).catch(() => undefined);
+      throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), errorCause(again), { retryingSince: since });
+    }
+  }
+}
+
+/** The refund of this command, or its answer when there is nothing left to do. */
+async function refundOfCommand(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>): Promise<{ attempt: PaymentAdjustmentAttempt; done?: RefundDelivery }> {
+  const attempt = await getPaymentAdjustmentAttempt(db, command.payload.attemptId);
+  if (attempt.outboxCommandId !== command.id || attempt.paymentId !== command.payload.paymentId) throw new Error("Refund command does not match its attempt.");
+  if (["failed", "cancelled"].includes(attempt.status)) throw new RefundEndedError("Terminal refund attempts cannot be delivered.");
+  // The provider already knows this refund, so at most its result is missing.
+  const isKnown = ["succeeded", "reconciling"].includes(attempt.status) && attempt.providerReference;
+  return { attempt, done: isKnown ? { providerReference: attempt.providerReference!, response: { recovered: true } } : undefined };
+}
+
+/** After an error or a search: what is stored now, and what this run knows, say if the refund can be sent later or may exist already. */
+async function settleRefundRun(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, provider: PaymentProvider, run: RefundRun, error: unknown): Promise<RefundDelivery> {
   return await db.withAdvisoryLock(`payment-adjustment:${command.payload.paymentId}`, async () => {
-    const attempt = await getPaymentAdjustmentAttempt(db, command.payload.attemptId);
-    if (attempt.outboxCommandId !== command.id || attempt.paymentId !== command.payload.paymentId) throw new Error("Refund command does not match its attempt.");
+    const { attempt, done } = await refundOfCommand(db, command);
+    if (done) {
+      if (run.result && attempt.status === "reconciling") await recordRefundAnswer(db, attempt, run.result);
+      return done;
+    }
+    const order = await getOrder(db, attempt.orderId);
+    // Another worker can have sent it meanwhile. Only this run's own mark proves that it did not.
+    if (!mayBeSent(attempt) || (run.unsentMark && attempt.startedAt === run.unsentMark)) return await sendRefundLater(db, { attempt, order, command, error });
+    return await waitForRefundOutcome(db, { attempt, order, provider, reason: errorCause(error), providerReference: run.providerReference });
+  });
+}
+
+async function alertStuckRefund(db: AppDatabase, attemptId: string, error: unknown): Promise<void> {
+  await createOperationsAlert(db, { type: REFUND_STUCK_ALERT, entityType: "payment_adjustment_attempt", entityId: attemptId, severity: "critical",
+    message: `Neo cannot go on with refund ${attemptId}: ${errorCause(error)}. Do not send the money again before a developer has looked at it: the provider may have made this refund. The seller's payout stays on hold.`, details: {} });
+}
+
+/**
+ * Takes up old refunds whose command ended without a result and without telling anybody. It never sends one: a refund that was
+ * certainly never sent ends, so that staff can repeat it, and any other goes back to the worker, which looks for it and tells staff.
+ * Only a few at a time, so that many old ones do not reach staff at once.
+ */
+export async function recoverStuckRefunds(db: AppDatabase, limit = 5): Promise<number> {
+  const stuck = await db.query<{ id: string; payment_id: string; order_id: string }>(
+    `SELECT attempt.id, attempt.payment_id, attempt.order_id FROM payment_adjustment_attempts attempt JOIN outbox_commands command ON command.id = attempt.outbox_command_id
+     WHERE attempt.status IN ('queued', 'processing', 'reconciling') AND attempt.provider_reference IS NULL AND command.status IN ('dead_letter', 'reconciling')
+       AND NOT EXISTS (SELECT 1 FROM financial_operations_alerts alert WHERE alert.alert_type IN ($1, $2) AND alert.entity_type = 'payment_adjustment_attempt' AND alert.entity_id = attempt.id)
+     ORDER BY attempt.created_at, attempt.id LIMIT $3`, [REFUND_UNKNOWN_ALERT, REFUND_STUCK_ALERT, limit]);
+  for (const { id, payment_id: paymentId, order_id: orderId } of stuck) {
+    try {
+      await withOrderPayoutLocks(db, paymentId, orderId, async () => await db.transaction(async (transaction) => {
+        const attempt = await getPaymentAdjustmentAttempt(transaction, id);
+        if (!attempt.outboxCommandId || attempt.providerReference || !isOpenRefund(attempt)) return;
+        const command = await getOutboxCommand(transaction, attempt.outboxCommandId);
+        if (!["dead_letter", "reconciling"].includes(command.status)) return;
+        if (!mayBeSent(attempt)) return await endUnsentRefund(transaction, { attempt, order: await getOrder(transaction, orderId),
+          reason: `an error had stopped it before it was sent${command.errorMessage ? ` (${errorCause(command.errorMessage)})` : ""}` });
+        const now = new Date().toISOString();
+        await transaction.execute("UPDATE payment_adjustment_attempts SET status = 'processing', started_at = COALESCE(started_at, created_at), updated_at = $1 WHERE id = $2", [now, id]);
+        await transaction.execute("UPDATE outbox_commands SET status = 'pending', next_attempt_at = $1, updated_at = $1 WHERE id = $2 AND status IN ('dead_letter', 'reconciling')", [now, command.id]);
+      }));
+    } catch (error) { await alertStuckRefund(db, id, error); }
+  }
+  return stuck.length;
+}
+
+/** Counts a refund that the provider made at once. */
+async function recordRefundAnswer(db: AppDatabase, attempt: PaymentAdjustmentAttempt, result: PaymentRefundResult): Promise<void> {
+  if (result.status !== "succeeded") return;
+  const { providerReference } = await getPayment(db, attempt.paymentId);
+  await processPaymentAdjustmentEvent(db, {
+    provider: attempt.provider, attemptId: attempt.id,
+    event: { kind: "adjustment", eventId: `refund-response:${result.providerReference}`, providerReference,
+      providerCaseReference: result.providerReference, adjustmentType: "refund", status: "succeeded", amount: attempt.amount,
+      currency: attempt.currency, occurredAt: new Date().toISOString(), rawPayload: result.rawPayload },
+  });
+}
+
+/** Sends the refund if it is certain that nobody did. If it may be at the provider, it says what to look for there. */
+async function sendRefund(
+  db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, provider: PaymentProvider, refundsEnabled: boolean, run: RefundRun,
+): Promise<RefundDelivery | { lookFor: PaymentAdjustmentAttempt; payment: PaymentRecord }> {
+  return await db.withAdvisoryLock(`payment-adjustment:${command.payload.paymentId}`, async () => {
+    const { attempt, done } = await refundOfCommand(db, command);
+    if (done) return done;
     if (attempt.provider !== provider.name || command.provider !== provider.name) throw new Error("Refund command provider mismatch.");
-    if (attempt.status === "succeeded" && attempt.providerReference) return { providerReference: attempt.providerReference, response: { recovered: true } };
-    if (["failed", "cancelled"].includes(attempt.status)) throw new Error("Terminal refund attempts cannot be delivered.");
-    // The provider already knows this refund, so only its result is missing.
-    if (attempt.status === "reconciling" && attempt.providerReference) return { providerReference: attempt.providerReference, response: { recovered: true } };
+    if (!provider.createRefund || !provider.getRefundBalance) throw new Error("Configured payment provider does not support refunds.");
+    const createRefund = provider.createRefund.bind(provider);
     const payment = await getPayment(db, attempt.paymentId);
     const order = await getOrder(db, attempt.orderId);
-    if (attempt.status !== "queued") {
-      const found = await findSentRefund(db, attempt, payment, provider);
-      if (found) return { providerReference: found.providerReference, response: found.rawPayload };
-      return await waitForRefundOutcome(db, { attempt, order, provider, reason: attempt.failureReason ?? "The worker stopped before the provider's answer was saved" });
-    }
+    if (mayBeSent(attempt)) return { lookFor: attempt, payment };
     let problem: RefundProblem | undefined;
     try { problem = await refundProblem(db, { attempt, order, payment, provider, refundsEnabled }); }
     catch (error) { return await sendRefundLater(db, { attempt, order, command, error }); }
@@ -339,7 +454,8 @@ export async function deliverPaymentRefundCommand(
     }
     if (problem) return await stopRefund(db, { attempt, order, ...problem });
     let result: PaymentRefundResult | undefined;
-    let isCalled = false;
+    const mark = new Date().toISOString();
+    run.unsentMark = mark;
     try {
       result = await executeOperationalEffect(db, {
         effectType: "payment_refund",
@@ -348,8 +464,8 @@ export async function deliverPaymentRefundCommand(
           { scopeType: "order", scopeId: order.id },
         ],
       }, async () => {
-        await moveAttemptToProcessing(db, attempt.id);
-        isCalled = true;
+        await moveAttemptToProcessing(db, attempt.id, mark);
+        run.unsentMark = undefined;
         return await createRefund({
           providerTransactionId: payment.providerTransactionId ?? payment.providerReference,
           providerReference: payment.providerReference,
@@ -362,25 +478,20 @@ export async function deliverPaymentRefundCommand(
           traceId: command.traceId,
         });
       });
+      run.result = result;
+      run.providerReference = result.providerReference;
       await db.execute("UPDATE payment_adjustment_attempts SET status = 'reconciling', provider_reference = $1, provider_case_reference = $1, started_at = COALESCE(started_at, $2), updated_at = $3 WHERE id = $4 AND status = 'processing'", [result.providerReference, new Date().toISOString(), new Date().toISOString(), attempt.id]);
     } catch (error) {
-      if (!isCalled) return await sendRefundLater(db, { attempt, order, command, error });
+      if (run.unsentMark) throw error;
+      if (error instanceof AmbiguousProviderError) run.providerReference = error.providerReference;
       const reason = error instanceof Error ? error.message : String(error);
       // Only a clear refusal by the provider proves that there is no refund. The words of a message prove nothing.
       const status = error instanceof AmbiguousProviderError || result ? 0 : (error as { status?: number } | undefined)?.status ?? 0;
       if (status === 429) return await sendRefundLater(db, { attempt, order, command, error });
       if (status >= 400 && status < 500 && ![408, 409].includes(status)) return await stopRefund(db, { attempt, order, reason });
-      return await waitForRefundOutcome(db, { attempt: await getPaymentAdjustmentAttempt(db, attempt.id), order, provider, reason,
-        providerReference: result?.providerReference ?? (error instanceof AmbiguousProviderError ? error.providerReference : undefined) });
+      return await waitForRefundOutcome(db, { attempt: await getPaymentAdjustmentAttempt(db, attempt.id), order, provider, reason, providerReference: run.providerReference });
     }
-    if (result.status === "succeeded") {
-      await processPaymentAdjustmentEvent(db, {
-        provider: provider.name, attemptId: attempt.id,
-        event: { kind: "adjustment", eventId: `refund-response:${result.providerReference}`, providerReference: payment.providerReference,
-          providerCaseReference: result.providerReference, adjustmentType: "refund", status: "succeeded", amount: attempt.amount,
-          currency: attempt.currency, occurredAt: new Date().toISOString(), rawPayload: result.rawPayload },
-      });
-    }
+    await recordRefundAnswer(db, attempt, result);
     return { providerReference: result.providerReference, response: result.rawPayload };
   });
 }
@@ -482,6 +593,8 @@ export async function processPaymentAdjustmentEvent(
       // These take no money, and a provider can name the whole payment although a part of it is already gone.
       const amount = ["opened", "won", "failed"].includes(input.event.status) ? Math.min(input.event.amount, ownerTotal(remaining)) : input.event.amount;
       // A chargeback that was won and a refund that failed can also end when nothing is left.
+      // A loss when nothing is left ends the chargeback too. Its reserve holds no money any more, and staff still get the alert.
+      if (input.event.status === "lost" && !ownerTotal(remaining)) await releaseSettlementReserve(transaction, { paymentId: payment.id, providerCaseReference: input.event.providerCaseReference, occurredAt: input.event.occurredAt });
       if ((!amount && !["won", "failed"].includes(input.event.status)) || amount > ownerTotal(remaining)) return await recordConflict(transaction, input, payment, order, "Adjustment exceeds the remaining captured allocation.");
       owners = proportionalOwners(remaining, amount);
     }
@@ -554,6 +667,7 @@ export async function processPaymentAdjustmentEvent(
           : "The courier may already have the goods, so Neo left the order as it is for tracking. Stop the delivery if you can. The seller cannot complete the order."} Nothing is paid out for it.`, "critical");
       }
     }
+    if (cumulative === payment.amount) await releaseUncountedReserves(transaction, payment.id, input.event.occurredAt);
     if (!isExtra) await freezeOrderPayouts(transaction, order.id, actor, `Payment ${input.event.adjustmentType} reduced the funded settlement.`, input.event.occurredAt);
     if (attempt) {
       await transaction.execute("UPDATE payment_adjustment_attempts SET status = 'succeeded', failure_reason = NULL, completed_at = $1, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'processing', 'reconciling', 'failed')", [input.event.occurredAt, new Date().toISOString(), attempt.id]);
@@ -938,6 +1052,15 @@ async function markOrderDisputed(db: AppDatabase, order: OrderRecord, actor: Aud
   await insertAuditLogAsync(db, { actor, action: "order.provider_chargeback_opened", entityType: "order", entityId: order.id, before: order, after: { order: await getOrder(db, order.id), providerCaseReference } });
 }
 
+/** The reserve of a loss that Neo could not count stays while a part of the payment is left. When all of it went back another way, that reserve holds nothing any more. */
+async function releaseUncountedReserves(db: AppDatabase, paymentId: string, occurredAt: string): Promise<void> {
+  const ended = await db.query<{ reference: string }>(
+    `SELECT DISTINCT lost.provider_case_reference AS reference FROM payment_adjustment_evidence lost WHERE lost.payment_id = $1 AND lost.provider_status = 'lost' AND lost.outcome = 'conflict'
+       AND NOT EXISTS (SELECT 1 FROM payment_adjustment_evidence later WHERE later.payment_id = $1 AND later.provider_case_reference = lost.provider_case_reference
+         AND later.provider_status = 'opened' AND later.created_at > lost.created_at)`, [paymentId]);
+  for (const { reference } of ended) await releaseSettlementReserve(db, { paymentId, providerCaseReference: reference, occurredAt });
+}
+
 /**
  * Returns a disputed order to the status it had before the chargeback, once every chargeback has ended and part of the payment
  * is left. This pays nothing out. The payout's normal eligibility checks read the order again. Call it under the payment lock.
@@ -984,9 +1107,10 @@ async function freezeOrderPayouts(db: AppDatabase, orderId: string, actor: Audit
   await cancelQueuedPayoutTransfers(db, { orderId, actor, reason, now });
 }
 
-async function moveAttemptToProcessing(db: AppDatabase, id: string) {
-  const now = new Date().toISOString();
-  await db.execute("UPDATE payment_adjustment_attempts SET status = 'processing', started_at = COALESCE(started_at, $1), failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status IN ('queued', 'reconciling')", [now, now, id]);
+/** From here on the refund counts as sent. Without this mark it is not sent at all. */
+async function moveAttemptToProcessing(db: AppDatabase, id: string, now: string) {
+  const { changes } = await db.execute("UPDATE payment_adjustment_attempts SET status = 'processing', started_at = $1, failure_reason = NULL, updated_at = $1 WHERE id = $2 AND status = 'queued'", [now, id]);
+  if (Number(changes) !== 1) throw new Error("This refund changed just before it was sent");
 }
 
 async function markAttemptReconciling(db: AppDatabase, id: string, reason: string, providerReference?: string) {
