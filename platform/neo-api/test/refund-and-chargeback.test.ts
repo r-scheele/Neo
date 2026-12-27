@@ -44,8 +44,11 @@ afterEach(async () => { await db.execute("UPDATE outbox_commands SET status = 'c
 
 type Sale = Awaited<ReturnType<typeof sell>>;
 
+// Counted, not random: a run makes so many shops that two random numbers would sometimes be the same.
+let lastShopNumber = 1_000_000;
+
 async function sell(status: OrderStatus = "completed") {
-  const number = randomInt(1e6, 9e6);
+  const number = ++lastShopNumber;
   const buyer = await createUser(db, { phoneNumber: `+234801${number}`, roles: ["buyer"] });
   const owner = await createUser(db, { phoneNumber: `+234802${number}`, roles: ["merchant_owner"] });
   const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Refund Store", category: "home", whatsappNumber: owner.phoneNumber, status: "active", verificationStatus: "verified" });
