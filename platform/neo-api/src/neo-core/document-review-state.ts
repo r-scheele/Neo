@@ -68,7 +68,7 @@ export async function readNeoDocumentCorrections(db: AppDatabase, input: {
   return (await readNeoDocumentCorrectionsBySubmission(db, input, [input.submissionId], formGrantId)).get(input.submissionId);
 }
 
-// Only applications with recorded corrections have an entry.
+// Only applications with recorded corrections have an entry. The query names the ids twice, so that it stays fast on a table without planner statistics.
 export async function readNeoDocumentCorrectionsBySubmission(db: AppDatabase, input: {
   workspaceId: string; instanceId: string;
 }, submissionIds: string[], formGrantId?: string): Promise<Map<string, NeoDocumentCorrections>> {

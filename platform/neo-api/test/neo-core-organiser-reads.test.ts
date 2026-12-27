@@ -51,12 +51,12 @@ async function openIntake(key: string) {
 }
 
 // Runs onCall after each database call and counts them.
-function tapped(inner: AppDatabase, onCall: (calls: number) => Promise<void> | void = () => {}) {
+function tapped(inner: AppDatabase, onCall: (calls: number, sql: string, params?: unknown[]) => Promise<void> | void = () => {}) {
   const seen = { calls: 0 };
   const wrap = (target: AppDatabase): AppDatabase => new Proxy(target, { get(object, key) {
     if (key === "query" || key === "queryOne" || key === "execute") return async (sql: string, params?: unknown[]) => {
       const result = await object[key](sql, params);
-      await onCall(++seen.calls);
+      await onCall(++seen.calls, sql, params);
       return result;
     };
     if (key === "transaction") return (action: (tx: AppDatabase) => unknown) => object.transaction((tx) => action(wrap(tx)));
@@ -119,6 +119,15 @@ test("a table page reads the answers of its own rows, and a search reads them al
   assert.equal(first.hasNext, true);
   await assert.rejects(read({ offset: 25 }), { code: "22P02" });
   await assert.rejects(read({ search: "Student 4" }), { code: "22P02" });
+
+  // Answers are parsed once for a row, not again for every cell. Long answers make the difference large.
+  let plan = "";
+  const { db: watched } = tapped(db, async (_calls, sql, params) => {
+    if (!sql.startsWith("WITH entries AS")) return;
+    plan += (await db.query<{ "QUERY PLAN": string }>(`EXPLAIN (VERBOSE) ${sql}`, params)).map((line) => line["QUERY PLAN"]).join("\n");
+  });
+  await loadNeoGeneratedPage(watched, { ...owner, instanceId: tableId, pageKey: "students" });
+  assert.equal(plan.match(/(?:data|_json)\)::jsonb/g)?.length, 1, plan);
 });
 
 test("a report checks each definition once and needs every permission from one version of the role", async () => {

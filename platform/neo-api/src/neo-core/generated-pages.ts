@@ -78,7 +78,8 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
        UNION ALL
        SELECT id, created_at, NULL AS status, data_json${data} FROM neo_records
        WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND archived_at IS NULL`;
-  // A search must format every record to match it. Without one, choose the page first and parse only its rows.
+  // A search must format every record to match it. Without one, choose the page first and parse only its rows,
+  // once each: MATERIALIZED keeps PostgreSQL from repeating the parse for every cell.
   const source = search ? entries("::jsonb AS data") : `
        SELECT id, created_at, status, data::jsonb AS data FROM (
          SELECT * FROM (${entries(" AS data")}
@@ -86,7 +87,7 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
          ORDER BY created_at DESC, id LIMIT $6 OFFSET $7
        ) chosen`;
   return await db.query<TableRow>(
-    `WITH entries AS (${source}
+    `WITH entries AS ${search ? "" : "MATERIALIZED "}(${source}
      ), fields AS (
        SELECT item->>'key' AS key, item->>'type' AS kind, item->'labels' AS labels, position
        FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS column_field(item, position)
