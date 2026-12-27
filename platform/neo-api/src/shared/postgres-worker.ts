@@ -68,14 +68,16 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const client = held?.client ?? await activePool.connect();
     const transactionId = randomUUID();
     try { await client.query("BEGIN"); transactions.set(transactionId, { client, owned: !held }); return { transactionId }; }
-    catch (error) { if (!held) client.release(); throw error; }
+    catch (error) { if (!held) client.release(true); throw error; }
   }
   if (request.operation === "commit" || request.operation === "rollback") {
     const id = required(request.transactionId, "Transaction id");
     const transaction = transactions.get(id);
     if (!transaction) throw new Error("Postgres transaction is not active.");
-    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); }
-    finally { transactions.delete(id); if (transaction.owned) transaction.client.release(); }
+    // A connection that could not begin, end, lock or unlock is closed: PostgreSQL may have ended it before the pool can see that, and the next caller would get it.
+    let ended = false;
+    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); ended = true; }
+    finally { transactions.delete(id); if (transaction.owned) transaction.client.release(!ended); }
     return {};
   }
   if (request.operation === "lock") {
@@ -96,14 +98,15 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       locks.set(lockId, { client, key, owned: !held, transactional: Boolean(request.transactionId) });
       return { lockId };
     }
-    catch (error) { if (!held) client.release(); throw error; }
+    catch (error) { if (!held) client.release(true); throw error; }
   }
   if (request.operation === "unlock") {
     const lockId = required(request.lockId, "Lock id");
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
-    try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); }
-    finally { locks.delete(lockId); if (lock.owned) lock.client.release(); }
+    let unlocked = false;
+    try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); unlocked = true; }
+    finally { locks.delete(lockId); if (lock.owned) lock.client.release(!unlocked); }
     return {};
   }
   if (request.operation === "close") {
