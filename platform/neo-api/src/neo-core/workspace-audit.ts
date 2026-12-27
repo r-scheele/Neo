@@ -65,7 +65,9 @@ export async function recordNeoWorkspaceAuditEvent(db: AppDatabase, input: {
   const batch = auditBatch.getStore();
   if (batch?.open && batch.workspaceId === workspaceId) {
     batch.head ??= lockAuditChain(batch.db, workspaceId);
-    const row = nextAuditRow(await batch.head, event);
+    const head = await batch.head;
+    if (!batch.open) throw new NeoWorkspaceAuditError("invalid_input", "The audit batch has already been saved.");
+    const row = nextAuditRow(head, event);
     batch.rows.push(row);
     return mapAuditRow(row);
   }
@@ -84,22 +86,32 @@ const auditBatch = new AsyncLocalStorage<AuditBatch>();
  * Saves every audit event this workspace records during the action with one insert at the end of the action.
  * The first event locks the chain until the transaction ends, and each event takes its place in the chain when it is recorded.
  * So order, digests and lock order are those of separate inserts. The action must not read the events it records.
+ * Every event recorded inside the action joins its transaction. Do not nest batches of two workspaces.
  */
 export async function withNeoWorkspaceAuditBatch<T>(db: AppDatabase, workspaceId: string, action: (transaction: AppDatabase) => Promise<T>): Promise<T> {
   return await db.transaction(async (transaction) => {
     const outer = auditBatch.getStore();
     if (outer?.open && outer.workspaceId === workspaceId) return await action(transaction);
     const batch: AuditBatch = { db: transaction, workspaceId, open: true, rows: [] };
-    const result = await auditBatch.run(batch, () => action(transaction));
-    batch.open = false;
-    if (batch.rows.length) await insertAuditRows(transaction, batch.rows);
+    const save = async () => {
+      batch.open = false;
+      if (batch.rows.length) await insertAuditRows(transaction, batch.rows);
+    };
+    const result = await auditBatch.run(batch, async () => await action(transaction)).catch(async (error: unknown) => {
+      // The caller may catch this error and still commit its own transaction, so the events must stay with the data they describe.
+      // After a database error this insert fails too, and that transaction can only roll back.
+      await save().catch(() => undefined);
+      throw error;
+    });
+    await save();
     return result;
   });
 }
 
 async function lockAuditChain(transaction: AppDatabase, workspaceId: string): Promise<AuditChainHead> {
+  // The workspace row first, as in workspace-billing.ts: archiving takes both locks in this order too.
   const workspace = await transaction.queryOne<{ id: string }>(
-    "SELECT id, pg_advisory_xact_lock(hashtext($2)) FROM neo_workspaces WHERE id = $1", [workspaceId, `neo-workspace-audit:${workspaceId}`],
+    "SELECT w.id, pg_advisory_xact_lock(hashtext($2)) FROM (SELECT id FROM neo_workspaces WHERE id = $1 FOR KEY SHARE) w", [workspaceId, `neo-workspace-audit:${workspaceId}`],
   );
   if (!workspace) throw new NeoWorkspaceAuditError("not_found", "Workspace not found.");
   // A separate statement: only a snapshot taken after the lock is granted includes the previous writer's last event.

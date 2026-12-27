@@ -264,3 +264,27 @@ test("an audit batch keeps the order of nested writers and leaves other workspac
     (error: unknown) => error instanceof NeoWorkspaceAuditError && error.code === "not_found");
   assert.equal((await verified()).count, before.count + 4);
 });
+
+test("an audit batch never reports an event it did not save, and a caught failure keeps the events of the rows that stay", async () => {
+  const record = (subjectId: string) => recordNeoWorkspaceAuditEvent(db, {
+    workspaceId: actor.workspaceId, actor: { type: "system" }, action: "test.guard", subjectType: "test", subjectId,
+  });
+  const before = await verified();
+  let late: Promise<unknown> | undefined;
+  await withNeoWorkspaceAuditBatch(db, actor.workspaceId, async () => {
+    late = record("late");
+    late.catch(() => undefined);
+  });
+  await assert.rejects(late!);
+  assert.deepEqual(await verified(), before);
+
+  await db.transaction(async (tx) => {
+    await assert.rejects(withNeoWorkspaceAuditBatch(tx, actor.workspaceId, async () => {
+      await record("kept");
+      throw new Error("stop");
+    }), /stop/);
+  });
+  const { valid, count } = await verified();
+  assert.deepEqual([valid, count], [true, before.count + 1]);
+  assert.equal((await events()).at(-1)!.subject_id, "kept");
+});
