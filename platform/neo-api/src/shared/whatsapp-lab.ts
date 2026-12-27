@@ -441,6 +441,7 @@ function createCapture(env: RuntimeEnv, db: AppDatabase) {
     name: "meta",
     verifyWebhookSignature: meta.verifyWebhookSignature,
     parseInboundWebhook: meta.parseInboundWebhook,
+    parseInboundWebhookBatch: meta.parseInboundWebhookBatch,
     async sendMessage(message) {
       if (consumeFailure("provider_timeout")) throw new TransientProviderError("Lab injected provider timeout.");
       if (consumeFailure("queue_retry")) throw new TransientProviderError("Lab injected queue retry.");

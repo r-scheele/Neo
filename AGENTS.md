@@ -9,7 +9,7 @@ One workspace, two products that share one identity and one database.
 | Commerce WhatsApp source | `whatsapp/neo-commerce` | Commerce conversations, buyer/seller replies and checkout Flow bindings. |
 | `@neo/api` | `platform/neo-api` | One HTTP API and worker, canonical domains, identity, database, migrations, providers and shared infrastructure. |
 | Repository documentation | `docs` | Durable architecture, product and operations guidance. |
-| Existing static landing | `landing` | Existing pages and landing images served by the backend. |
+| Static landing | `landing` | The Neo homepage, the not-found page and their images, served by the backend. |
 
 WhatsApp is source in the backend TypeScript project, not separate runnable packages. Channel code uses platform domain services; canonical domain rules do not import channel rendering or state. Mobile uses authenticated HTTP. `mobile/neo-commerce` is a README-only placeholder excluded from workspaces and builds. Shared infrastructure and compositions remain under `platform/neo-api/src/shared` and `src/entry`. See `docs/SEPARATION.md`.
 
@@ -33,6 +33,7 @@ cd platform/neo-api
 npm run dev
 npm run typecheck
 npm run docs:check
+npm run docs:updated   # fails when your change updated no document
 
 # Default test run starts Docker neo-postgres-test on 127.0.0.1:5432/neo_test
 npm test
@@ -70,6 +71,11 @@ Workspace shortcuts: `npm run dev:api`, `npm run dev:mobile`, `npm run typecheck
   dispatch a real inspector without explicit human authorization covering the action. Record any
   applicable standing programme grant and preserve its limits.
   Never include assistant attribution lines or AI co-author trailers in commits, PRs, or issues.
+- **Documentation is mandatory.** Every agent updates the documentation for everything it did, in the
+  same change: what changed, how it works now, and how to use or check it. No change is too small, and
+  removing something means removing it from the docs too. Run `npm run docs:updated` from
+  `platform/neo-api` before handing over; CI fails a pull request that updates no document. Work is
+  not done until this passes.
 - Report with **Done / Verified / You need to / Test it yourself / Notes** (plus **Not Verified**,
   **Independent Review**, **Model Routing**, and **Git State** per `docs/ENGINEERING_WORKFLOW.md`);
   never mark a check ✅ without having run it.

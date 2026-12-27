@@ -58,6 +58,12 @@ The Platform composition root dispatches the turn to the module named by the dur
 
 This boundary prevents a channel branch from silently choosing a different runtime contract.
 
+### Tapped notification buttons
+
+A tap on a notification template's button is answered by `platform/neo-api/src/shared/notifications/taps.ts` instead of being planned. It is honoured only from the phone the notification went to, while that notification is current, and it never approves a consequential action.
+
+A notification kind can register its own reply where the runtime worker is composed. `job_updates` does: the tap replies with that daily job report, looked up for its owner only and passed through the outbound disclosure guard. A tap with no matching report keeps the default behaviour. `platform/neo-api/test/neo-job-report-tap.test.ts` checks this with mock providers.
+
 ## 4. Restore current context
 
 Neo loads the durable chat session and relevant Commerce state:

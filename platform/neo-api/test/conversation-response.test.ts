@@ -96,7 +96,7 @@ test("human support composer uses exact case, SLA, pause, and admin-resume facts
   });
   assert.equal(parallel.nextStep, "continue_or_wait_for_human_support");
   assert.match(parallel.body, /reviewing this in parallel/i);
-  assert.match(parallel.body, /keep shopping, working, and tracking orders/i);
+  assert.match(parallel.body, /keep using Neo/i);
 
   const subject = composeGroundedHumanSupportResponse({
     fact: {

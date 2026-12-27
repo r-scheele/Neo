@@ -24,18 +24,21 @@ A metering gap is unknown spend and pauses the limits it can affect. A gap that 
 
 `readOperatingCostReport(db, { actorUserId, workspaceId, period, asOf?, capability?, correlationId?, from?, until? })` requires `workspace.view_audit`. Use `today`, `month` or `custom`; custom requires both dates and uses a half-open UTC range. `asOf` controls late revisions, reversals and report cutoffs. The workspace and environment are resolved server-side.
 
+The internal page at `/admin/operating-costs` requires an ops or super admin who holds both `workspace.view_audit` and `workspace.manage_billing` in the workspace. Today, month and custom dates are all Africa/Lagos calendar days. It shows contribution and margin together, in HTML and CSV, except that margin is not available when revenue is zero or negative. Both are withheld when the report cannot compute contribution, under capability or correlation filters, and when any task's cost has no customer or several. Each customer keeps their recorded revenue, and revenue that no single customer owns is listed separately.
+
 The response includes:
 
 - Known NGN spend and actual, estimated, adjusted, allocated, direct, overhead, failure, retry and avoided amounts. Counts and native quantities show missing prices, pending usage, missing FX and unresolved observation gaps. Separate reservation totals show still-held cost, including older reservations that still affect capacity.
 - Group totals by customer, capability, provider, model and configured budget category. Customer references are opaque and scoped to the workspace. The response also lists active budget targets. Use both filters to read an individual journey. Include its canonical task ID on the relevant events so completed task evidence can supply the denominator.
+- `customers` attributes recognised revenue to the single customer on a task's direct and allocated cost lines, and totals the rest as `unattributedNgnMinor`.
 - Recognised revenue from platform revenue journal entries with a verified `neo_task` source. An entry or reversal counts in the window where it was recognised. The current journal links to tasks, so capability- or correlation-filtered reports show revenue as missing. Gross checkout and vendor liabilities are excluded. Missing evidence returns null. Recognised revenue is currently available only where the existing ledger has that explicit attribution. The query does not infer task links from payments or subscriptions.
-- Contribution, margin, cost per completion, median and nearest-rank p95. Successful outcomes are completed root tasks from #496. Overall cost per completion includes failed and retry spend in the report window. Median and p95 use completed tasks with priced evidence in that window. Zero completions or zero revenue produce null for the corresponding division.
+- Contribution, margin, cost per completion, median and nearest-rank p95. Contribution and margin are null when a task with revenue has no direct or allocated cost line at all up to `asOf`; `revenueTasksWithoutCost` counts them. Successful outcomes are completed root tasks from #496. Overall cost per completion includes failed and retry spend in the report window. Median and p95 use completed tasks with priced evidence in that window. Zero completions or zero revenue produce null for the corresponding division.
 
 ## Unmetered seams
 
 | Runtime path under `platform/neo-api/src` | Calls without automatic cost events |
 | --- | --- |
-| `shared/whatsapp-provider.ts` | Standard WhatsApp model planner, about/reply generation, model-provided web lookup, direct and existing outbox sends, Meta media upload/download, catalogue, and Flow/Graph calls. The separate notification dispatcher can use the exported recorder. |
+| `shared/whatsapp-provider.ts` | Standard WhatsApp model planner, about/reply generation, model-provided web lookup, direct and existing outbox sends, Meta media upload/download, catalogue, and Flow/Graph calls. The separate notification dispatcher records its own sends; see #515. |
 | `shared/conversation-review.ts` | Model grading, review and retry attempts. |
 | `shared/payments.ts`, `neo-core/programme-payment-intents.ts` | Paystack and Flutterwave checkout initialisation, charge/verification, refunds, status lookups, and programme sandbox checkout. |
 | `shared/payout-provider.ts`, `shared/identity.ts`, `shared/nin-verification.ts` | Paystack recipients, transfers, transfer reconciliation, balance, bank account resolution and Dojah NIN checks. |

@@ -1158,7 +1158,8 @@ test("MV-05 the interest and mutual-consent introduction loop completes through 
     assert.match(replay.message.body ?? "", /introduction is complete/);
     assert.equal(replay.listingId, doubleTap[0]?.listingId);
     assert.equal((await db.query("SELECT id FROM homes_connection_events WHERE event_type = 'mutual_consent_introduction_created'")).length, 1);
-    assert.equal((await turn("+2348000000096", consentToken, 10)).outcome, "homes_introduction_confirmation_rejected");
+    const foreignTap = await turn("+2348000000096", consentToken, 10);
+    assert.deepEqual([foreignTap.outcome, foreignTap.writes], ["homes_search_offer_rejected", 0]);
     const introCommands = await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-introduction:%' ORDER BY id");
     assert.equal(introCommands.length, 2);
     for (const command of introCommands) await deliverHomesDomainNotification(db, await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, command.id), provider);
