@@ -1417,6 +1417,33 @@ test("a payout waits until staff say which charge a chargeback is about, and goe
   });
 });
 
+test("an amount that Neo could not count holds the payout of a payment that lost nothing yet", async (t) => {
+  for (const owner of ["merchant", "creator"] as const) for (const isOldId of [false, true]) for (const when of ["before it is asked for", "after it was queued"] as const)
+    await t.test(`${owner}, ${when}, alert id ${isOldId ? "of earlier versions" : "with its event"}`, async () => {
+      const payout = await executablePayout(owner);
+      const isQueued = when === "after it was queued";
+      if (isQueued) await queue(payout);
+      // The first news of this chargeback is a loss of more than the whole payment.
+      assert.equal((await report(payout, "lost", (await getPayment(db, payout.paymentId)).amount + 500_00)).outcome, "conflict");
+      await db.execute("UPDATE financial_operations_alerts SET entity_id = $1 WHERE alert_type = 'payment_adjustment_conflict' AND split_part(entity_id, ':', 1) = $2", [isOldId ? payout.paymentId : `${payout.paymentId}:event`, payout.paymentId]);
+      if (isQueued) await deliver(payout);
+      else {
+        // A page that was opened before the alert still offers the money.
+        await db.execute("UPDATE payouts SET status = 'eligible', amount = $1 WHERE id = $2", [payout.amount, payout.id]);
+        await assert.rejects(queue(payout), /Neo is checking a refund or chargeback on this payment/);
+      }
+      assert.deepEqual(payout.calls, []);
+      assert.equal(await readStatus(payout), "held");
+      assert.equal((await getPayout(db, payout.id)).amount, 0);
+      await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE alert_type = 'payment_adjustment_conflict' AND split_part(entity_id, ':', 1) = $1", [payout.paymentId]);
+      assert.equal(await readStatus(payout), "eligible", "it goes on through the normal checks, without a new attempt by staff");
+      await queue(payout);
+      await deliver(payout);
+      assert.equal(payout.calls.length, 1);
+      assert.equal(await readStatus(payout), "paid");
+    });
+});
+
 test("orders that something else holds do not hide a stuck order from operations", async () => {
   const payout = await executablePayout();
   await loseHalf(payout);
