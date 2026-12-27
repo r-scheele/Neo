@@ -1936,6 +1936,19 @@ test("a refund that staff ended is open again from the moment the provider repor
     });
     assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], ["failed", PART - FULL, 0]);
   });
+  await t.test("the first one was counted for the repeat under one of its two references: staff cannot count it again with the other one", async () => {
+    const { sale, at, queued } = await ended(), first = String(randomInt(1e6, 1e12)), other = `TRF_${first}`;
+    at.answer = http(503, "Service Unavailable");
+    await ask(sale, at, PART);
+    await work(at);
+    assert.equal((await say(sale, "succeeded", { ref: other })).outcome, "applied");
+    await say(sale, "pending", { ref: `no-reference:${sale.payment.providerReference}` });
+    await answer(sale, WHICH, "count");
+    knows(at, sale, PART, { status: "succeeded", caseReference: other });
+    await refuses(sale, () => settle(queued, at, "found", { reference: first }), new RegExp(`did not take the reference ${other}: Neo already has it for another refund`));
+    await inHours(25, () => settle(queued, at, "absent"));
+    assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], ["failed", PART - FULL, 0]);
+  });
   for (const result of ["succeeded", "failed"] as const) await t.test(`a success without a known reference comes while the repeat runs, and Neo can poll the repeat, which ${result}: staff poll it and then answer`, async () => {
     const { sale, at, queued } = await ended(), repeat = await ask(sale, at, PART);
     await work(at);
@@ -1960,6 +1973,19 @@ test("a refund that staff ended is open again from the moment the provider repor
     await settle(next, at, "absent");
     await answer(sale, WHICH, "close");
     assert.deepEqual([await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], [amount - FULL, 0]);
+  });
+  for (const learnt of ["the answer", "an event"] as const) await t.test(`everything went back, which Neo learnt from ${learnt}: a late pending event is only written down, and other news still reaches staff`, async () => {
+    const sale = await sell(), at = bank(learnt === "the answer" ? "succeeded" : "pending"), ref = `no-reference:${sale.payment.providerReference}`;
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await work(at);
+    if (learnt === "an event") await say(sale, "succeeded", { ref: `refund-${queued.attempt.idempotencyKey}`, amount: FULL });
+    const before = await stateOf(sale);
+    for (const late of [ref, ref, "TRF_unknown"]) assert.equal((await say(sale, "pending", { ref: late, amount: FULL })).outcome, "observed");
+    assert.deepEqual([await alertOf(sale, WHICH), await stateOf(sale), (await attemptOf(queued)).status, await owed(sale, "psp_clearing")], [undefined, before, "succeeded", 0]);
+    assert.equal((await say(sale, "pending", { amount: 1_000_00 })).outcome, "conflict", "Neo counted no refund of this amount");
+    if (learnt === "the answer") assert.equal((await say(sale, "succeeded", { amount: FULL })).outcome, "observed", "its own event");
+    assert.equal((await say(sale, "succeeded", { amount: FULL })).outcome, "conflict", "a second refund");
   });
   await t.test("a late pending event of a counted refund does not go to the next one, which was not sent yet", async () => {
     const sale = await sell(), at = bank("succeeded");

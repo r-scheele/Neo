@@ -3966,7 +3966,10 @@ test("ops admins settle a refund without a result on the page", async () => {
       assert.match(pending, /<strong>It is the refund that staff recorded as not made\.<\/strong> Neo counts nothing yet\. The refund that staff had recorded as not made is open again: [^<]+<\/p><button[^>]+value="count">Staff were wrong: the refund is there<\/button>/);
       assert.match(pending, /<strong>It is another refund that Neo sent, or there is no such refund\.<\/strong> Neo counts nothing more\. [^<]+<\/p><button[^>]+value="close">It is the other refund, close this alert<\/button>/);
       await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE status = 'open'");
-      assert.match(await which("late-success", "succeeded"), new RegExp(`<strong>It is the refund that staff recorded as not made, so the buyer got this money as well\\.</strong> Neo counts a refund of ${total}, which is NGN 100\\.00 more than is left\\. The seller does not pay for the part that is too much\\. No button can undo this\\.</p><button[^>]+value="count">The buyer got both: count it</button>`));
+      assert.match(await which("late-success", "succeeded"), new RegExp(`<strong>The buyer got more than that, and this refund is what is missing\\.</strong> Neo counts a refund of ${total}, which is NGN 100\\.00 more than is left\\. The seller does not pay for the part that is too much\\. No button can undo this\\.</p><button[^>]+value="count">The buyer got more: count this refund</button>`));
+      const both = await read();
+      assert.match(both, /Add up all refunds of this payment that the provider shows as paid\. Neo has counted NGN 100\.00 of refunds\./);
+      assert.match(both, /<strong>The buyer got exactly that\.<\/strong> Neo counts nothing more\. [^<]+<\/p><button[^>]+value="close">The buyer got no more, close this alert<\/button>/);
     } finally {
       await close(server);
     }

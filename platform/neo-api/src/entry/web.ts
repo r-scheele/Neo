@@ -4714,7 +4714,7 @@ function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): s
 
 /** Each button stands under the line that must be true for it. The form sends back the amount that it showed. */
 function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csrfToken?: string): string {
-  const { event, left, seller, isExtra, isQuestion, isTooMuch, isRepeated, isEndedRefund } = facts;
+  const { event, left, seller, isExtra, isQuestion, isTooMuch, isRepeated, isEndedRefund, refunded } = facts;
   const money = (amount: number) => `${event.currency} ${(amount / 100).toFixed(2)}`;
   const isRefund = event.adjustmentType === "refund", isResult = ["lost", "succeeded"].includes(event.status);
   const what = isRefund ? "refund" : "loss", taken = `${isRefund ? "the buyer got" : "the bank took"} money that Neo has not counted yet`;
@@ -4726,16 +4726,20 @@ function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csr
       : isTooMuch ? `The seller gets nothing of it (their share is ${money(seller)}).` : "The seller's part gets smaller."} No button can undo this.`;
   const rest = isExtra ? `${money(left)} stays held for the buyer.` : `Neo's normal checks decide if the seller can get what is left for them (${money(seller)}).`;
   const choices: Array<[value: string, label: string, when: string, effect: string]> = [];
-  if (isEndedRefund) choices.push(["count", isResult ? "The buyer got both: count it" : "Staff were wrong: the refund is there", `It is the refund that staff recorded as not made${isResult ? ", so the buyer got this money as well" : ""}.`, count]);
+  // Which refund it was does not matter for a result. Only the sum tells if this money is counted, also when the other refund failed.
+  if (isEndedRefund) choices.push(isResult ? ["count", "The buyer got more: count this refund", "The buyer got more than that, and this refund is what is missing.", count]
+    : ["count", "Staff were wrong: the refund is there", "It is the refund that staff recorded as not made.", count]);
   else if (event.status !== "failed") choices.push(["count", !isTooMuch || !left ? isQuestion ? "Count it against the order" : "The buyer got it: count it" : isRefund ? COUNT_REST : "The bank took it: count what is left",
     isQuestion ? `It is about the order's own charge${isResult ? `, and ${taken}` : ""}.` : `${taken[0]!.toUpperCase()}${taken.slice(1)}.`, count]);
-  if (isEndedRefund) choices.push(["close", "It is the other refund, close this alert", "It is another refund that Neo sent, or there is no such refund.", `Neo counts nothing more. ${rest}`]);
+  if (isEndedRefund) choices.push(isResult ? ["close", "The buyer got no more, close this alert", "The buyer got exactly that.", `Neo counts nothing more. ${rest}`]
+    : ["close", "It is the other refund, close this alert", "It is another refund that Neo sent, or there is no such refund.", `Neo counts nothing more. ${rest}`]);
   else if (!alert.isOwnRefund) choices.push(["close", "The provider took nothing more", isRefund ? "The buyer got nothing, or Neo already counted this refund." : "The bank took nothing, the chargeback was won, or Neo already counted it.",
     `Neo counts nothing${isRefund ? "" : ", and this chargeback ends"}. ${rest}`]);
   if (isQuestion) choices.push(["leave", "Leave the order as it is", "It is about the second charge.",
     `Neo counts nothing against the order, also when more news about this ${isRefund ? "refund" : "chargeback"} comes. ${rest} Never choose this for another reason: Neo could then pay out money that is gone.`]);
   const intro = [`Payment ${String(alert.entity_id).split(":")[0]!}.`, isQuestion && facts.ownTransaction && `The order's own charge is transaction ${facts.ownTransaction}.`,
     `The provider reported ${isResult ? `a ${what}` : isRefund ? `a ${event.status} refund` : "an open chargeback"} of ${money(event.amount)}. ${isTooMuch ? "Only " : ""}${money(left)} of the payment is left.`,
+    isEndedRefund && isResult && `Add up all refunds of this payment that the provider shows as paid. Neo has counted ${money(refunded)} of refunds.`,
     alert.isOwnRefund && "This is Neo's own refund, but with another amount. If the buyer got nothing or another amount, do not press the button: poll the refund under \"Adjustment attempts\" first.",
     !String(alert.message).includes(facts.sameAmount ?? "") && facts.sameAmount].filter(Boolean).join(" ");
   return `<p class="muted">${escapeHtml(intro)}</p>${alert.stillOpen ? `<p>${escapeHtml(String(alert.stillOpen))}</p>` : ""}<p>Look this up at the provider and write what you saw. Then press the button under the one line that is true.</p>
