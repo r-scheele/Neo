@@ -40,6 +40,9 @@ test("a fee message with repeated numbers, periods, uncertain words and names re
     ["diesel 5k month caution fee", [fee("Diesel", 5_000, monthly)]],
     // Where one fee ends and the next one starts.
     ["one yearly million roughly agency fee 5k", [fee("Agency fee", 5_000)]],
+    ["maybe ₦ one yearly million legal fee one yearly million caution fee one yearly million service charge one naira5k agency fee 6k",
+      [fee("Service charge one naira", 6_000)], [{ label: "One million legal fee one million" }, { label: "Caution fee one million" }]],
+    ["p.a a month month legal fee ₦5k", [fee("P. legal fee", 5_000)]],
     ["maybe pending roughly unsure legal fee 5k caution fee 6k agency fee 7k", [fee("Agency fee", 7_000)], [{ label: "Caution fee" }]],
     ["maybe pending roughly unsure legal fee five naira caution fee 6k agency fee 7k", [fee("Agency fee", 7_000)], [{ label: "Caution fee 6k" }]],
     ["maybe pending roughly unsure agency fee 5x pending caution fee 6k", [fee("Caution fee", 6_000)], [{ label: "X" }]],

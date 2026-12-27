@@ -579,14 +579,16 @@ function namedBefore(piece: string): (position: number) => boolean {
   const steps = [...localMoneyTokens(value).slice(0, 3), ...[...value.matchAll(/[₦#\d]/g)].slice(0, 2)].map(({ index }) => index);
   const known = new Map<number, { named: boolean; reads: number }>();
   return (position) => {
-    const passed = steps.filter(step => step < position).length, last = known.get(passed);
-    // Between two steps, a name can still come from other words, such as "one yearly million". Three reads are enough to see it.
+    // A text that is cut before a digit inside a word, as in "naira5k", holds an amount that the whole text does not. It is kept apart.
+    const passed = steps.filter(step => step < position).length + (/\w/.test(piece[position - 1] ?? "") ? 0.5 : 0), last = known.get(passed);
+    // Between two steps, a name can still come from other words, such as "one yearly million", but not later than at the third read.
     if (last?.reads === 3) return last.named;
     const named = !!feeLabel(piece.slice(0, position));
     known.set(passed, { named, reads: (last?.reads ?? 0) + 1 });
     return named;
   };
 }
+
 /** Reads every fee in a message. A fee whose amount is not exact is returned as unread, never dropped. `undefined` means the message names no fee. */
 export function readListingFees(body: string, feeNames: string[], unanswered: string[] = []): { fees: ListingFee[]; unread: { label: string; question?: string }[] } | undefined {
   const aliases = new Set(feeNames.map(name => name.toLowerCase().replace(/\s+(?:fees?|charge|deposit)$/, "").replace(/[^\w /&-]/g, "")).filter(Boolean));
