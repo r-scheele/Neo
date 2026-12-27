@@ -53,6 +53,8 @@ import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
 import { assertInboundEventNotErased, canonicalParticipantPhoneKeyOf, InboundMessageErasedError, withCanonicalParticipantLock } from "./identity";
 import { resolveWhatsAppNumberRoute } from "./whatsapp-routing";
+import { notificationTapHandlers } from "./notifications/taps";
+import { jobReportTapReply } from "../../../../whatsapp/neo-commerce/src/job-report-presentation";
 
 export type WhatsAppSendCommandPayload = {
   chatSessionId?: string;
@@ -765,6 +767,8 @@ export async function receivePayoutCallback(db: AppDatabase, input: { provider: 
 }
 
 export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: RuntimeWorkerDependencies) {
+  // Notification kinds with a reply of their own to a tapped button.
+  notificationTapHandlers.job_updates = jobReportTapReply;
   const commerceTurnModule = defineDomainModule<InboxEvent<WhatsAppInboundWebhookEvent, "whatsapp_message">, unknown>({
     schemaVersion: "neo-domain-module-registration-v1",
     domain: "commerce",
