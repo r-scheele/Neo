@@ -55,7 +55,7 @@ The physical [directory map](SEPARATION.md) separates the existing Homes mobile 
 - PostgreSQL owns durable truth, ordering, locks, constraints, inbox, outbox, and audit evidence.
 - Channels render and collect interactions; they do not own commerce truth.
 - External capability claims require exact deployed evidence in addition to code and tests.
-- WhatsApp timestamps count whole seconds. Messages from one chat with the same second are handled in the order Neo received them, and each gets its answer. Only a message with an older second than the last handled one is late and changes nothing.
+- WhatsApp timestamps count whole seconds. Messages from one chat with the same second are handled in the order Neo received them. A message is late, and changes nothing, when the last handled one has a newer second, or the same second and was received after it. That happens when staff restart a message Neo had given up on.
 
 ## Current open system work
 
