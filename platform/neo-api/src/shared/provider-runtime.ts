@@ -20,6 +20,7 @@ import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
 import { processHomesRewardPaymentInbox } from "../homes/homes-mover-payments";
 import { homesRewardEvidenceFromRecords } from "../homes/homes-mover-evidence";
 import { processHomesConversation } from "../../../../whatsapp/neo-homes/src/homes-conversation";
+import { findRecordedDelivery, messageHasProviderId } from "./message-delivery-lookup";
 import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/homes-native-media";
 import { homesReply } from "../../../../whatsapp/neo-homes/src/homes-replies";
 import { deliverHomesMobileAuthCommand, type HomesMobileAuthDeliveryPayload } from "../homes/homes-mobile-auth-delivery";
@@ -191,10 +192,7 @@ export async function deliverWhatsAppOutboxCommand(
 ): Promise<{ providerReference: string; response?: unknown }> {
   if (command.provider !== provider.name) throw new Error(`WhatsApp command provider ${command.provider} is not configured.`);
   const queuedReference = `outbox:${command.id}`;
-  const alreadyDelivered = await db.queryOne<{ provider_message_id: string; raw_payload: string | null }>(
-    "SELECT provider_message_id, raw_payload FROM message_events WHERE direction = 'outbound' AND provider_message_id <> $1 AND raw_payload LIKE $2 LIMIT 1",
-    [queuedReference, `%\"commandId\":\"${command.id}\"%`],
-  );
+  const alreadyDelivered = await findRecordedDelivery(db, command.id);
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
 
   let homesMediaUrl: string | undefined;
@@ -206,7 +204,7 @@ export async function deliverWhatsAppOutboxCommand(
       await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [command.tenantId, command.payload.sourceEventId]);
       const providerReference = `superseded:${command.id}`;
       const response = { superseded: true, reason: "homes_media_no_longer_permitted", sourceEventId: command.payload.sourceEventId };
-      await db.execute("UPDATE message_events SET provider_message_id=$1,raw_payload=$2 WHERE direction='outbound' AND provider_message_id=$3", [providerReference, JSON.stringify({ ...response, commandId: command.id, idempotencyKey: command.idempotencyKey }), queuedReference]);
+      await db.execute(`UPDATE message_events SET provider_message_id=$1,raw_payload=$2 WHERE direction='outbound' AND ${messageHasProviderId("$3")}`, [providerReference, JSON.stringify({ ...response, commandId: command.id, idempotencyKey: command.idempotencyKey }), queuedReference]);
       return { providerReference, response };
     }
   }
@@ -216,7 +214,7 @@ export async function deliverWhatsAppOutboxCommand(
     const response = { superseded: true, sourceEventId: command.payload.sourceEventId };
     await db.execute(
       `UPDATE message_events SET provider_message_id = $1, raw_payload = $2
-       WHERE direction = 'outbound' AND provider_message_id = $3`,
+       WHERE direction = 'outbound' AND ${messageHasProviderId("$3")}`,
       [providerReference, JSON.stringify({ ...response, commandId: command.id, idempotencyKey: command.idempotencyKey }), queuedReference],
     );
     return { providerReference, response };
@@ -338,7 +336,7 @@ async function enqueueWhatsAppFlowFailureFallback(
   const queuedMessage = command.payload.chatSessionId
     ? { chat_session_id: command.payload.chatSessionId }
     : await db.queryOne<{ chat_session_id: string }>(
-        "SELECT chat_session_id FROM message_events WHERE direction = 'outbound' AND provider_message_id = $1",
+        `SELECT chat_session_id FROM message_events WHERE direction = 'outbound' AND ${messageHasProviderId("$1")}`,
         [`outbox:${command.id}`],
       );
   await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
@@ -372,7 +370,7 @@ async function isSupersededConversationReply(
     `SELECT session.latest_processed_event_id, session.phone_number, session.conversation_identity
      FROM message_events message
      JOIN chat_sessions session ON session.id = message.chat_session_id
-     WHERE message.direction = 'outbound' AND message.provider_message_id = $1`,
+     WHERE message.direction = 'outbound' AND ${messageHasProviderId("$1", "message")}`,
     [queuedReference],
   );
   const row = queuedMessageSession ?? (command.payload.chatSessionId
@@ -396,11 +394,11 @@ async function persistWhatsAppOutboxDelivery(
     const rawPayload = JSON.stringify({ ...(objectValue(delivery.rawPayload)), commandId: command.id, idempotencyKey: command.idempotencyKey });
     const updated = await transaction.execute(
       `UPDATE message_events SET provider_message_id = $1, raw_payload = $2
-       WHERE direction = 'outbound' AND provider_message_id = $3`,
+       WHERE direction = 'outbound' AND ${messageHasProviderId("$3")}`,
       [delivery.providerMessageId, rawPayload, queuedReference],
     );
     if (Number(updated.changes) === 0 && command.payload.chatSessionId) {
-      const exists = await transaction.queryOne("SELECT id FROM message_events WHERE provider_message_id = $1", [delivery.providerMessageId]);
+      const exists = await transaction.queryOne(`SELECT id FROM message_events WHERE ${messageHasProviderId("$1")}`, [delivery.providerMessageId]);
       if (exists) return;
       const body = command.payload.message.body ?? command.payload.message.interactive?.body ?? null;
       await transaction.execute(
