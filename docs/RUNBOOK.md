@@ -93,7 +93,8 @@ Then refresh the checkout screen in the app and tap Activate.
   The first attempt skips that look, because only an earlier attempt can have recorded one. A command that was claimed
   twice, retried, deferred or replayed still searches every outbound row of `message_events`, which is slow on a large
   table (`platform/neo-api/src/shared/message-delivery-lookup.ts`). Code that lowers `attempts` must
-  therefore also move `next_attempt_at` or write the `outbox.replayed` audit record, or a message can go out twice.
+  therefore also move `next_attempt_at` or write the `outbox.replayed` audit record, or a message can go out twice. For the
+  same reason a worker may send a command only once for each claim, and those audit records must be kept.
 - For the sharded CI command locally, start the test database first and run
   `npm run test:postgres:sharded` in `platform/neo-api`. Set `NEO_TEST_POSTGRES_WORKERS`
   to 1–4 (local default 2). Each worker creates and drops its own test database.

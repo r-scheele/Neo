@@ -24,6 +24,8 @@ export type RecordedDelivery = { provider_message_id: string; raw_payload: strin
  * put back in the queue, there was no earlier attempt, so there is nothing to search for. A second claim raises
  * `attempts`, a retry or a deferral moves `next_attempt_at`, and a replay leaves an audit record. In all those
  * cases, and for a command that is not stored as expected, every outbound message is searched.
+ *
+ * This does not stop a second send inside one claim: the worker must send a command only once for each claim.
  */
 export async function findRecordedDelivery(db: AppDatabase, commandId: string): Promise<RecordedDelivery | undefined> {
   const firstAttempt = await db.queryOne(
