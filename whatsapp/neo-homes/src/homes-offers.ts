@@ -134,25 +134,31 @@ export async function retireShownHomesOffer(db: AppDatabase, input: { tenantId: 
 const OFFER_PASSED_EVENT = "search_offer_passed";
 
 /**
- * The prompt on screen when a message arrived: the last offer or review sent to this person, unless
- * it was retired or a later turn moved on from it. A typed refusal answers this and nothing else.
+ * The prompt still showing when a turn starts: the latest offer or review sent to this person that
+ * no other turn retired or moved on from. Receipt time plays no part here, because the queue runs
+ * turns in the order they were sent and a turn can be received earlier than the prompt on screen.
+ * Whether this message is recent enough to answer it is for the caller.
  */
-export async function readHomesScreen(db: AppDatabase, input: HomesOfferInput, now: string): Promise<HomesScreen | undefined> {
+export async function readHomesScreen(db: AppDatabase, input: HomesOfferInput): Promise<HomesScreen | undefined> {
   const participantId = await findHomesParticipantId(db, input);
   if (!participantId) return undefined;
-  const offer = await readParticipantOffer(db, { tenantId: input.tenantId, participantId, retryOf: input.sourceEventId });
-  const review = await readLatestReview(db, input.tenantId, participantId, input.sourceEventId);
-  // A redelivered message cannot be answering a prompt that was sent after it arrived.
-  if (review && (!offer || review.createdAt > offer.createdAt)) {
-    return review.retired || review.createdAt > now || review.sourceEventId === input.sourceEventId ? undefined : { kind: "review", review };
-  }
-  if (!offer || offer.retired || offer.createdAt > now || offer.offer.offerId === homesOfferId(input.sourceEventId)) return undefined;
-  const passed = await db.queryOne<{ id: string }>(
+  const latestOffer = await readParticipantOffer(db, { tenantId: input.tenantId, participantId, retryOf: input.sourceEventId });
+  const latestReview = await readLatestReview(db, input.tenantId, participantId, input.sourceEventId);
+  const offer = latestOffer && !latestOffer.retired && latestOffer.offer.offerId !== homesOfferId(input.sourceEventId)
+    && !(await isHomesOfferPassed(db, input, latestOffer)) ? latestOffer : undefined;
+  const review = latestReview && !latestReview.retired && latestReview.sourceEventId !== input.sourceEventId ? latestReview : undefined;
+  if (review && (!offer || review.createdAt > offer.createdAt)) return { kind: "review", review };
+  return offer ? { kind: "offer", offer } : undefined;
+}
+
+/** A pass written by this same event is ignored, so a redelivery resolves as before. */
+async function isHomesOfferPassed(db: AppDatabase, input: HomesOfferInput, stored: StoredHomesOffer): Promise<boolean> {
+  const offerId = stored.offer.offerId;
+  return !!(await db.queryOne<{ id: string }>(
     `SELECT id FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = $3
        AND metadata_json::jsonb ->> 'offerId' = $4 AND source_event_id <> $5 LIMIT 1`,
-    [input.tenantId, offer.target.subscriptionId, OFFER_PASSED_EVENT, offer.offer.offerId, `${input.sourceEventId}:passed:${offer.offer.offerId}`],
-  );
-  return passed ? undefined : { kind: "offer", offer };
+    [input.tenantId, stored.target.subscriptionId, OFFER_PASSED_EVENT, offerId, `${input.sourceEventId}:passed:${offerId}`],
+  ));
 }
 
 async function findHomesParticipantId(db: AppDatabase, input: HomesOfferInput): Promise<string | undefined> {

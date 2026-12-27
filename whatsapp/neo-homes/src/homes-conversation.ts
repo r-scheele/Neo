@@ -72,7 +72,7 @@ export async function processHomesConversation(db: AppDatabase, input: HomesConv
 async function routeHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
   const now = input.now ?? new Date().toISOString();
-  const screen = await readHomesScreen(db, input, now);
+  const screen = await readHomesScreen(db, input);
   // The journey resolver retires its own offers on every turn; the alerts question is moved on here.
   if (screen?.kind === "offer" && screen.offer.offer.purpose === HOMES_ALERTS_PURPOSE) await passHomesScreen(db, input, screen.offer, now);
   // A review's buttons do not depend on this note, so any later turn retires it.

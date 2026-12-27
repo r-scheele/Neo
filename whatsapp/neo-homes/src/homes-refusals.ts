@@ -31,6 +31,8 @@ export async function routeHomesDecline(db: AppDatabase, input: {
   if (button) { await spend(); return button; }
 
   if (!screen || input.event.messageType !== "text") return undefined;
+  // A message received before the prompt was sent cannot be answering it.
+  if ((screen.kind === "review" ? screen.review.createdAt : screen.offer.createdAt) > now) return undefined;
   if (screen.kind === "review") return isHomesRefusal(body, "action") ? await declineShownReview(db, input.tenantId, screen.review) : undefined;
   const asked = ASKED[screen.offer.offer.purpose];
   if (!asked || !isHomesRefusal(body, asked)) return undefined;

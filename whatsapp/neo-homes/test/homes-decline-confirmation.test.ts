@@ -423,6 +423,49 @@ test("a redelivered 'no' cancels no review sent after it", async (context) => {
   });
 });
 
+// The queue runs turns in the order they were sent, so a turn can carry an earlier receipt time
+// than the prompt already on screen (late webhook, requeued dead letter).
+test("a late-received turn cannot answer a newer review, but still moves on from it", async (context) => {
+  await world(context, async (db, turn, skip) => {
+    await setup(db);
+    for (const late of ["support status", "no"]) {
+      await turn(LISTER, PHOTOS);
+      skip(-60_000);
+      await turn(LISTER, late);
+      skip(60_000);
+      await turn(LISTER, "no");
+      assert.equal(await open(db, "permit_matched_media"), 1, late);
+    }
+  });
+});
+
+test("a late-received contact-sharing review is the one a 'no' answers", async (context) => {
+  await world(context, async (db, turn, skip) => {
+    const x = await setup(db);
+    await turn(RENTER, button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest"));
+    const interest = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests");
+    await turn(LISTER, PHOTOS);
+    skip(-60_000);
+    await turn(LISTER, `homes:lister-consent:${x.match.id}:${interest!.id}`);
+    skip(60_000);
+    await turn(LISTER, "no");
+    assert.equal(await open(db, "permit_matched_media"), 1, "the older review is left alone");
+    assert.equal(await open(db, "consent_introduction"), 0);
+  });
+});
+
+test("a late-received turn also moves on from the alerts question", async (context) => {
+  await world(context, async (db, turn, skip) => {
+    await alertsQuestion(turn);
+    skip(-60_000);
+    await turn(RENTER, "support status");
+    skip(60_000);
+    // "no" itself still reaches the search flow, which records it while alerts are the next question.
+    await turn(RENTER, "nope");
+    assert.equal(await declines(db), 0);
+  });
+});
+
 test("after declining alerts, a bare 'yes' is told what to reply instead", async (context) => {
   await world(context, async (db, turn) => {
     await alertsQuestion(turn);
