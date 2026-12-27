@@ -772,7 +772,7 @@ async function closeConflict(db: AppDatabase, alert: AlertRow, payment: PaymentR
     for (const row of unseen) await alertConflict(db, { provider: row.provider, event: reportedEvent(row, payment, row.provider_event_id) }, payment, order, row.note);
   }
   if (loss?.left) await endAsStaffSay(db, payment, loss, input);
-  // Only a partly lost payment waits for this alert, as in chargebackLosses.
+  // Every payment waits for this alert, but only a partly lost one can have an order that was left disputed because of it.
   if (payment.status === "partially_refunded" && !await isExtraPayment(db, payment.id)) await restoreOrderAfterChargeback(db, payment.id, input.actor);
 }
 
