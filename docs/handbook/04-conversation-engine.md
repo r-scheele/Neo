@@ -246,6 +246,34 @@ Surface follows purpose:
 - `cta_url` for persistent or protected work;
 - `text` for focused questions, notices, and arbitrary input.
 
+### Which Commerce taps still count
+
+Some Commerce rows and buttons have ids that name no record, such as a list position or `mark_ready`. When one is sent in answer to a message, its id is replaced by a control id that is bound to that chat, the records on screen and an expiry ([`commerce-bound-choices.ts`](../../whatsapp/neo-commerce/src/commerce-bound-choices.ts)). This covers product, seller order and customer lists, order card actions, return and reorder options, product draft buttons, and Continue / Cancel this task.
+
+| Choice | Stays usable for | Tied to |
+| --- | --- | --- |
+| Buttons on a seller's order card (accept, preparing, ready, dispatch, complete) | 24 hours, including after a quiet spell | That one order |
+| Every other bound choice | 30 minutes | The records on screen |
+
+A tap changes nothing and gets an out-of-date reply when it comes from another chat, when the records have changed, when it has expired, or when a newer set of bound choices has been sent. Two exceptions:
+
+- **A greeting.** Its Continue / Cancel buttons do not replace the list or card sent before them. Both stay usable, each under its own record check and expiry.
+- **An expired order card** whose order is still the selected one. Neo sends the order as it stands now, with working buttons, and does not run the old action.
+
+**A second tap** on the same button, with no other turn from that chat in between and within 30 minutes, never acts again.
+
+1. If the first reply is still queued for delivery (`pending`, `processing` or `retry`), Neo leaves it to arrive.
+2. Otherwise Neo sends it again, but only while it is still the latest message to that chat and the card of any order it was about would still read the same (status, payment, shipment, delivery quote and next action).
+3. If not, Neo shows that order as it is now, or says the option is out of date.
+
+Only message ids are kept for this. A reply is rebuilt from its outbox command, which erasure empties, or in local direct delivery from what the mock provider echoed. A direct delivery through another provider keeps no content to resend, so it falls to step 3.
+
+A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before. While support holds a chat, a tap runs nothing and the history records the label that was tapped.
+
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers and last tap are left out of the planner's context and of a support case's resume point.
+
+To check: `test/commerce-bound-choices.test.ts` in `platform/neo-api`.
+
 ## Workflow management
 
 Workflows derive progress from requested tools and actual outcomes.
