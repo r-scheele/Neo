@@ -425,11 +425,13 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
     },
     async findRefund(request) {
       // Paystack documents no filter by transaction. It does return our merchant note, which is different for every refund by Neo.
-      const from = new Date(Date.parse(request.startedAt) - 24 * 60 * 60_000).toISOString();
+      // One day on each side is enough for other clocks and time zones, and keeps the list short. The whole search takes at most ten seconds.
+      const [from, to] = [-1, 1].map((days) => new Date(Date.parse(request.startedAt) + days * 24 * 60 * 60_000).toISOString()) as [string, string];
+      const signal = AbortSignal.timeout(10_000);
       const found = new Map<string, PaymentRefundStatusResult>();
       let isComplete = false;
       for (let page = 1; page <= 20 && !isComplete; page++) {
-        const response = await fetch(`${baseUrl}/refund?${new URLSearchParams({ from, perPage: "100", page: String(page) })}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(10_000) });
+        const response = await fetch(`${baseUrl}/refund?${new URLSearchParams({ from, to, perPage: "100", page: String(page) })}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal });
         const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ id?: number | string; status?: string; amount?: number | string; currency?: string; merchant_note?: string }> } | undefined;
         if (!response.ok || !body?.status || !Array.isArray(body.data)) throw new Error(`Paystack refund list failed: ${body?.message ?? response.statusText}`);
         for (const item of body.data) {
@@ -441,7 +443,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       }
       // An earlier version of Neo could send one refund twice. Then a person must look.
       if (found.size > 1) throw new Error(`Paystack has more than one refund with Neo's note: ${[...found.keys()].join(", ")}`);
-      if (!found.size && !isComplete) throw new Error("Paystack has more than 2000 refunds since then, and Neo did not read them all");
+      if (!found.size && !isComplete) throw new Error("Paystack has more than 2000 refunds from around that day, and Neo did not read them all");
       return found.values().next().value;
     },
     parseWebhook(payload) {

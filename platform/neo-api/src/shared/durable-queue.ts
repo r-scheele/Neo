@@ -594,6 +594,8 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         if (usesDurableOutboxDispatch(outbox)) {
           throw new AmbiguousProviderError("Provider outcome requires verification.", result?.providerReference);
         }
+        // The refund itself is saved by now. The next run finds it there and ends the command.
+        if (outbox.commandType === "payment_refund") throw new DeferredCommandError(new Date(Date.now() + 60_000).toISOString(), errorMessage(error));
         if (isRegistrationDelivery(outbox) && result?.providerReference
           && typeof result.response === "object" && result.response !== null
           && "accepted" in result.response && result.response.accepted === true) {
@@ -635,7 +637,7 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
 function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string }): boolean {
   return command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
-    || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
+    || command.commandType === NEO_PROCEDURE_STEP || command.commandType === "payment_refund" || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
 
 export function usesDurableOutboxDispatch(command: { commandType: string }): boolean {
