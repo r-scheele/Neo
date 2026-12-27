@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
-import { HOMES_ALERTS_PURPOSE, HOMES_OFFER_PURPOSE, isHomesRefusal, retireHomesOffer, type HomesAsked, type StoredHomesOffer } from "./homes-offers";
+import { HOMES_ALERTS_PURPOSE, HOMES_OFFER_PURPOSE, isHomesRefusal, retireHomesOffer, type HomesAsked, type HomesReviewPrompt, type HomesScreen } from "./homes-offers";
 
 export type HomesDecline = { owner: "connection" | "demand" | "supply"; body: string };
 
@@ -19,22 +19,33 @@ const SCREEN_PURPOSES: readonly string[] = Object.values(HOMES_OFFER_PURPOSE);
  */
 export async function routeHomesDecline(db: AppDatabase, input: {
   tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent;
-}, screen: StoredHomesOffer | undefined, now: string): Promise<HomesDecline | undefined> {
+}, screen: HomesScreen | undefined, now: string): Promise<HomesDecline | undefined> {
+  const offer = screen?.kind === "offer" ? screen.offer : undefined;
   const body = input.event.body?.trim() ?? "";
   const button: HomesDecline | undefined = /^cancel:confirm:homes:publish_listing:/.test(body) ? { owner: "supply", body }
     : /^homes:search:keep(?::[0-9a-f-]{36})?$/i.test(body) ? { owner: "demand", body }
       : /^homes:(?:connection:not-now(?::[0-9a-f-]{36})?|(?:lister-)?decline:[0-9a-f-]{36})$/i.test(body) ? { owner: "connection", body }
         : undefined;
   // Like any other turn, a decline spends the offer that was on screen.
-  const spend = async () => { if (screen && SCREEN_PURPOSES.includes(screen.offer.purpose)) await retireHomesOffer(db, input, screen.target, screen.offer.offerId, now); };
+  const spend = async () => { if (offer && SCREEN_PURPOSES.includes(offer.offer.purpose)) await retireHomesOffer(db, input, offer.target, offer.offer.offerId, now); };
   if (button) { await spend(); return button; }
 
-  const asked = screen ? ASKED[screen.offer.purpose] : undefined;
-  if (!screen || !asked || input.event.messageType !== "text" || !isHomesRefusal(body, asked)) return undefined;
+  if (!screen || input.event.messageType !== "text") return undefined;
+  if (screen.kind === "review") return isHomesRefusal(body, "action") ? await declineShownReview(db, input.tenantId, screen.review) : undefined;
+  const asked = ASKED[screen.offer.offer.purpose];
+  if (!asked || !isHomesRefusal(body, asked)) return undefined;
   // The alerts question has no confirmation behind it; its own "No thanks" answers it.
   if (asked === "alerts") return { owner: "demand", body: "no thanks" };
-  const reply = screen.offer.interaction.choices.find((choice) => choice.effect === "read")?.action.args.reply;
+  const reply = screen.offer.offer.interaction.choices.find((choice) => choice.effect === "read")?.action.args.reply;
   if (typeof reply !== "string") return undefined;
   await spend();
   return { owner: asked === "action" ? "demand" : "connection", body: reply };
+}
+
+/** The decline each review already takes. The visit review has no decline button, only this. */
+async function declineShownReview(db: AppDatabase, tenantId: string, review: HomesReviewPrompt): Promise<HomesDecline | undefined> {
+  if (review.actionType !== "publish_listing") return { owner: "connection", body: `homes:connection:not-now:${review.confirmationId}` };
+  const row = await db.queryOne<{ payload_digest: string }>("SELECT payload_digest FROM platform_pending_confirmations WHERE tenant_id = $1 AND domain = 'homes' AND id = $2",
+    [tenantId, review.confirmationId]);
+  return row ? { owner: "supply", body: `cancel:confirm:homes:publish_listing:${review.confirmationId}:${row.payload_digest}` } : undefined;
 }

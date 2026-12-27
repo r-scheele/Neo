@@ -193,11 +193,11 @@ The confirmation control carries the action identity and digest. Execution reche
 
 On Homes WhatsApp, saying no cancels the pending confirmation for the same person and chat. The older confirm button, or its typed label, then changes nothing and says so.
 
-A decline button names what it declines and covers the search action review, interest review, contact-sharing consent, photo or video permission and listing publication. It is honoured even while staff own the conversation or matching is off, and a late “Not now” after a confirmation says it was already confirmed.
+A decline button names what it declines and covers the search action review, interest review, contact-sharing consent, photo or video permission and listing publication. The visit time review has no decline button. It is honoured even while staff own the conversation or matching is off, and a late “Not now” after a confirmation says it was already confirmed.
 
-A typed refusal such as “no”, “no thanks”, “not now” or “cancel” answers only the prompt that is on screen: a search action review, interest review, contact-sharing consent or the match alerts question. “Don't share” answers only a contact review, and “No alerts” or “don't notify me” only the alerts question. Any later turn or notification moves on from the prompt, and the message then takes its usual route. Permission, publication and visit reviews have no stored prompt, so typed refusals do not cancel them.
+A typed refusal such as “no”, “no thanks”, “not now” or “cancel” answers only the prompt that is on screen: a search action, interest, contact-sharing, photo or video permission, listing publication or visit time review, or the match alerts question. “Don't share” answers only a contact review, and “No alerts” or “don't notify me” only the alerts question. Any later turn or notification moves on from the prompt, and the message then takes its usual route. Permission, publication and visit reviews have no stored offer, so showing one is noted in the participant’s journey journal. Refusing a visit time leaves the visit itself unchanged.
 
-Saying no to match alerts is kept on that search. From then on a bare “yes” does not turn alerts on; the customer has to say “notify me” or tap an accept button on a newly asked question. While staff own the conversation the decline is only acknowledged, with no search results.
+Saying no to match alerts is kept on that search. From then on a bare “yes” does not turn alerts on; the customer has to say “notify me” or tap an accept button on a newly asked question; the repeated question says so. While staff own the conversation the decline is only acknowledged, with no search results.
 
 A button sent before this behaviour was added carries no confirmation id, so declining it cancels nothing and the confirmation lapses with its own window. `whatsapp/neo-homes/test/homes-decline-confirmation.test.ts` checks these cases.
 

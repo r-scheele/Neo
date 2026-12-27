@@ -15,7 +15,9 @@ import { confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSea
 import { evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import { homesOperationsQueue, proposeHomesSelfVisit, requestHomesOperation, requestHomesSelfVisit, updateHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import { confirmFixtureRentalCosts } from "../../../platform/neo-api/test/homes-rental-cost-fixture";
+import { listActivityHistory } from "../../../platform/neo-api/src/homes/mobile-staff-operations/activity";
 import { processHomesConversation } from "../src/homes-conversation";
+import { retireShownHomesOffer } from "../src/homes-offers";
 
 const RENTER = "+2348000000931";
 const LISTER = "+2348000000930";
@@ -318,30 +320,134 @@ test("a typed refusal declines the review on screen", async (context) => {
   });
 });
 
-test("a typed refusal leaves publication, permission and visit reviews to their buttons, and cancels nothing older", async (context) => {
+const PHOTOS = "share listing photos with matched renters";
+const VIDEOS = "share listing videos with matched renters";
+
+test("a typed refusal cancels the photo or video permission on screen", async (context) => {
+  await world(context, async (db, turn) => {
+    await setup(db);
+    for (const [command, action, refusal] of [[PHOTOS, "permit_matched_media", "no"], [VIDEOS, "permit_matched_videos", "cancel"]] as const) {
+      const confirm = button(await turn(LISTER, command), "Confirm permission");
+      await turn(RENTER, refusal);
+      assert.equal(await open(db, action), 1, "another chat cannot answer it");
+      const kept = await turn(LISTER, refusal);
+      assert.match(kept.message.body ?? "", /No new permission was given/);
+      assert.equal(await open(db, action), 0, action);
+      assert.match((await turn(LISTER, confirm)).message.body ?? "", /No permission changed/);
+    }
+  });
+});
+
+test("a typed refusal cancels the publication review on screen", async (context) => {
+  await world(context, async (db, turn) => {
+    await turn(LISTER, "hi");
+    const supplier = await completeListing(db, LISTER, "homes:supplier");
+    const review = await turn(LISTER, "resume");
+    assert.equal(review.outcome, "homes_listing_review_ready");
+    assert.equal((await turn(LISTER, "no")).outcome, "homes_listing_review_cancelled");
+    assert.equal(await open(db, "publish_listing"), 0);
+    assert.equal((await turn(LISTER, supplier.review.token)).outcome, "homes_listing_confirmation_rejected");
+  });
+});
+
+async function proposedVisit(db: AppDatabase, x: Awaited<ReturnType<typeof setup>>) {
+  const scope = { tenantId: "neo-homes", participantId: x.participantId };
+  const staff = await staffMember(db);
+  const visit = await requestHomesSelfVisit(db, scope, x.match.id, "visit");
+  const task = (await homesOperationsQueue(db, scope.tenantId, staff)).find((item) => item.kind === "visit")!;
+  await updateHomesOperation(db, scope.tenantId, staff, { id: task.id, version: task.version, action: "claim", sourceEventId: "claim" });
+  await proposeHomesSelfVisit(db, scope.tenantId, staff, { id: visit.id, version: visit.version, slotAt: "2026-10-09T12:00:00Z", accessEvidence: "Supplier confirmed access by phone", sourceEventId: "proposal" });
+  return visit;
+}
+
+test("a typed refusal declines the visit time on screen, and nothing older", async (context) => {
   await world(context, async (db, turn) => {
     const x = await setup(db);
-    await turn(LISTER, "share listing photos with matched renters");
+    await turn(RENTER, `homes:interest:${x.match.id}`);
+    const visit = await proposedVisit(db, x);
+    const accept = button(await turn(RENTER, `homes:visitstatus:${visit.id}`), "Accept exact slot");
+    const kept = await turn(RENTER, "cancel");
+    assert.match(kept.message.body ?? "", /not accepted that visit time\. Your visit is unchanged/);
+    assert.equal(await open(db, "accept_self_visit"), 0);
+    assert.equal(await open(db, "express_interest"), 1);
+    assert.equal((await turn(RENTER, accept)).outcome, "homes_visit_confirmation_rejected");
+    assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_self_visits WHERE id = $1", [visit.id]))?.status, "proposed");
+    await turn(RENTER, "no");
+    assert.equal(await open(db, "express_interest"), 1, "the older review never comes back on screen");
+  });
+});
+
+test("a later turn or notification retires a review prompt; asking again shows it again", async (context) => {
+  await world(context, async (db, turn) => {
+    await setup(db);
+    await turn(LISTER, PHOTOS);
+    await turn(LISTER, "support status");
     await turn(LISTER, "no");
-    await turn(LISTER, "cancel");
     assert.equal(await open(db, "permit_matched_media"), 1);
 
-    // An interest review replaced on screen by a visit review is no longer what "no" answers.
-    await turn(RENTER, `homes:interest:${x.match.id}`);
-    const scope = { tenantId: "neo-homes", participantId: x.participantId };
-    const staff = await staffMember(db);
-    const visit = await requestHomesSelfVisit(db, scope, x.match.id, "visit");
-    const task = (await homesOperationsQueue(db, scope.tenantId, staff)).find((item) => item.kind === "visit")!;
-    await updateHomesOperation(db, scope.tenantId, staff, { id: task.id, version: task.version, action: "claim", sourceEventId: "claim" });
-    await proposeHomesSelfVisit(db, scope.tenantId, staff, { id: visit.id, version: visit.version, slotAt: "2026-10-09T12:00:00Z", accessEvidence: "Supplier confirmed access by phone", sourceEventId: "proposal" });
-    await turn(RENTER, `homes:visitstatus:${visit.id}`);
-    await turn(RENTER, "cancel");
-    assert.equal(await open(db, "accept_self_visit"), 1);
-    assert.equal(await open(db, "express_interest"), 1);
+    await turn(LISTER, PHOTOS);
+    await turn(LISTER, "no");
+    assert.equal(await open(db, "permit_matched_media"), 0, "the repeated question is on screen again");
 
-    await completeListing(db, "+2348000000934", "homes:renter");
-    await turn("+2348000000934", "no");
-    assert.equal(await open(db, "publish_listing"), 1);
+    await turn(LISTER, VIDEOS);
+    await retireShownHomesOffer(db, { tenantId: "neo-homes", phoneNumber: LISTER, sourceEventId: "notice", traceId: "notice" });
+    await turn(LISTER, "no");
+    assert.equal(await open(db, "permit_matched_videos"), 1);
+  });
+});
+
+test("a newer contact review wins over an older permission review", async (context) => {
+  await world(context, async (db, turn) => {
+    const x = await setup(db);
+    await turn(RENTER, button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest"));
+    const interest = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests");
+    await turn(LISTER, PHOTOS);
+    await turn(LISTER, `homes:lister-consent:${x.match.id}:${interest!.id}`);
+    await turn(LISTER, "no");
+    assert.equal(await open(db, "consent_introduction"), 0);
+    await turn(LISTER, "no");
+    assert.equal(await open(db, "permit_matched_media"), 1);
+  });
+});
+
+test("a redelivered 'no' cancels no review sent after it", async (context) => {
+  await world(context, async (db, turn) => {
+    await setup(db);
+    await turn(LISTER, PHOTOS);
+    await turn(LISTER, "no");
+    const redeliver = turn.last();
+    await turn(LISTER, VIDEOS);
+    await redeliver();
+    assert.equal(await open(db, "permit_matched_videos"), 1);
+    assert.equal(await open(db, "permit_matched_media"), 0);
+  });
+});
+
+test("after declining alerts, a bare 'yes' is told what to reply instead", async (context) => {
+  await world(context, async (db, turn) => {
+    await alertsQuestion(turn);
+    assert.doesNotMatch((await turn(RENTER, "maybe")).message.body ?? "", /notify me/);
+    await turn(RENTER, "no");
+    const reply = await turn(RENTER, "yes");
+    assert.match(reply.message.body ?? "", /To turn alerts on, reply "notify me"\./);
+    assert.equal(await consented(db), false);
+    await turn(RENTER, "notify me");
+    assert.equal(await consented(db), true);
+  });
+});
+
+test("prompt bookkeeping stays out of staff activity history", async (context) => {
+  await world(context, async (db, turn) => {
+    await turn(LISTER, "hi");
+    await completeListing(db, LISTER, "homes:supplier");
+    await turn(LISTER, "resume");
+    await turn(LISTER, "support status");
+    await alertsQuestion(turn);
+    await turn(RENTER, "support status");
+    assert.ok(await db.queryOne("SELECT id FROM homes_search_events WHERE event_type = 'search_offer_passed'"), "a passed marker was written");
+    const entries = await listActivityHistory(db, { userId: "staff-1", role: "ops_admin", tenantId: "neo-homes", phoneNumber: "+2348000000001", sessionId: "staff-session" }, { limit: 200 });
+    assert.ok(entries.length > 0);
+    assert.deepEqual(entries.map((entry) => entry.eventType).filter((type) => /^(?:search_offer_|review_prompt_)/.test(type)), []);
   });
 });
 

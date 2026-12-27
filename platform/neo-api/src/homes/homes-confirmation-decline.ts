@@ -3,8 +3,9 @@ import { cancelDomainConfirmation, PlatformDomainConfirmationError, type DomainC
 import { CONSENT_CONFIRMATION, INTEREST_CONFIRMATION } from "./homes-matching";
 import { MEDIA_PERMISSION_CONFIRMATION } from "./homes-photos";
 import { SEARCH_ACTIONS } from "./homes-searches";
+import { VISIT_ACCEPTANCE_CONFIRMATION } from "./homes-visit-confirmation";
 
-const DECLINABLE: DomainConfirmationRegistration<"homes", string, unknown>[] = [SEARCH_ACTIONS, INTEREST_CONFIRMATION, CONSENT_CONFIRMATION, MEDIA_PERMISSION_CONFIRMATION];
+const DECLINABLE: DomainConfirmationRegistration<"homes", string, unknown>[] = [SEARCH_ACTIONS, INTEREST_CONFIRMATION, CONSENT_CONFIRMATION, MEDIA_PERMISSION_CONFIRMATION, VISIT_ACCEPTANCE_CONFIRMATION];
 
 export type HomesConfirmationDecline = { actionType: string; subjectId: string; status: "cancelled" | "already_confirmed" | "closed" };
 type Row = { action_type: string; subject_id: string; payload_digest: string; status: string };

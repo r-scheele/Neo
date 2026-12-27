@@ -222,7 +222,12 @@ export async function processHomesDemandConversation(
       if (clarification) return response("homes_search_clarification_needed", clarification, captured ? 1 : 0, draft.id);
       if (!captured) {
         const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now, sourceTime);
-        if (!applied) return response("homes_search_answer_invalid", await renderDemandPrompt(db, input, participant!, draft, missing, now, "I did not find a budget in that message. "), 0, draft.id);
+        if (!applied) {
+          // After a "no", a bare "yes" is not consent: say what is.
+          const unread = missing !== "notification consent" ? "I did not find a budget in that message. "
+            : await hasDeclinedHomesAlerts(db, scope.tenantId, draft.id) ? "To turn alerts on, reply \"notify me\"." : "";
+          return response("homes_search_answer_invalid", await renderDemandPrompt(db, input, participant!, draft, missing, now, unread), 0, draft.id);
+        }
         draft = await getHomesSearchOwned(db, scope);
       }
     } catch (error) {
@@ -399,7 +404,7 @@ async function renderDemandPrompt(
   const expiresAt = new Date(Date.parse(now) + HOMES_OFFER_TTL_MS).toISOString();
   let interaction: Interaction | undefined;
   if (field === "move-in date") interaction = moveInDateInteraction(scope, version, expiresAt);
-  else if (field === "notification consent") interaction = consentInteraction(scope, version, expiresAt, "Should Neo notify you only when a relevant apartment appears?", { accept: "Notify me", decline: "No thanks" });
+  else if (field === "notification consent") interaction = consentInteraction(scope, version, expiresAt, ["Should Neo notify you only when a relevant apartment appears?", unread].filter(Boolean).join("\n\n"), { accept: "Notify me", decline: "No thanks" });
   if (!interaction) return demandPrompt(field, unread);
   return (await renderHomesOffer(db, input, offerTarget(draft), interaction, now)) ?? demandPrompt(field, unread);
 }

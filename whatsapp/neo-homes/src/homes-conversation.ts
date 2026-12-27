@@ -11,7 +11,7 @@ import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-de
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
 import { resolveHomesJourneyReply } from "./homes-offer-replies";
 import { routeHomesDecline } from "./homes-refusals";
-import { HOMES_ALERTS_PURPOSE, passHomesScreen, readHomesScreen } from "./homes-offers";
+import { HOMES_ALERTS_PURPOSE, passHomesScreen, readHomesScreen, recordHomesReviewShown, retireHomesReview } from "./homes-offers";
 import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
@@ -60,15 +60,23 @@ export type HomesConversationFeatures = {
   urgencyAccess?: boolean;
 };
 
-export async function processHomesConversation(
-  db: AppDatabase,
-  input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
-): Promise<HomesSupplyConversationResult> {
+type HomesConversationInput = Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures };
+
+export async function processHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
+  const result = await routeHomesConversation(db, input);
+  // Whichever handler sent a review, a typed refusal can now answer it.
+  await recordHomesReviewShown(db, input, result.message, input.now ?? new Date().toISOString());
+  return result;
+}
+
+async function routeHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
   const now = input.now ?? new Date().toISOString();
   const screen = await readHomesScreen(db, input, now);
   // The journey resolver retires its own offers on every turn; the alerts question is moved on here.
-  if (screen?.offer.purpose === HOMES_ALERTS_PURPOSE) await passHomesScreen(db, input, screen, now);
+  if (screen?.kind === "offer" && screen.offer.offer.purpose === HOMES_ALERTS_PURPOSE) await passHomesScreen(db, input, screen.offer, now);
+  // A review's buttons do not depend on this note, so any later turn retires it.
+  if (screen?.kind === "review") await retireHomesReview(db, input, screen.review, now);
   const declined = await routeHomesDecline(db, input, screen, now);
   if (declined) {
     const next = { ...input, event: { ...input.event, body: declined.body } };
