@@ -99,6 +99,8 @@ export class DeferredCommandError extends Error {
 export async function receiveInboxEvent<T, TEventType extends string = InboxEventType>(db: AppDatabase, input: {
   tenantId?: string; domain?: string; eventContractVersion?: string; provider: string; eventType: TEventType; providerEventId: string; conversationKey: string; occurredAt?: string;
   providerSequence?: string; payload: T; payloadHashSource?: string; traceId?: string; now?: string; maxAttempts?: number;
+  /** Stores a receipt that needs no work as already completed, so no worker claims it. */
+  completed?: { outcome: string; result: unknown };
 }): Promise<{ event: InboxEvent<T, TEventType>; duplicate: boolean }> {
   const now = input.now ?? new Date().toISOString();
   const existing = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
@@ -118,11 +120,14 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
       await transaction.execute(
         `INSERT INTO inbox_events (
           id, tenant_id, domain, event_contract_version, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
-          payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, trace_id, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, $16, $17, $18)`,
+          payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, trace_id, created_at, updated_at,
+          completed_at, outcome, result_json
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $19, 0, $14, $15, $16, $17, $18, $20, $21, $22)`,
         [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.eventContractVersion ?? "neo-commerce-provider-events-v1",
           input.provider, input.eventType, input.providerEventId, input.conversationKey, input.occurredAt ?? now,
-          input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, traceId, now, now],
+          input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, traceId, now, now,
+          input.completed ? "completed" : "pending", input.completed ? now : null, input.completed?.outcome ?? null,
+          input.completed ? canonicalJson(input.completed.result) : null],
       );
       const event = await getInboxEvent<T, TEventType>(transaction, id);
       return { event, duplicate: false };

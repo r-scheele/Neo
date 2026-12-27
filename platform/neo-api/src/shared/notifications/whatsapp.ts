@@ -4,6 +4,7 @@ import { withCanonicalParticipantLock } from "../identity";
 import type { ChannelRouteDirectory } from "../platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
+import { recordNotificationCost } from "./cost";
 import { notificationBody } from "./disclosure";
 import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
 import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
@@ -12,9 +13,9 @@ const callbackPrefix = "neo-notification:";
 
 export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
   return {
-    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility }) {
+    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility, report }) {
       const [first] = intents;
-      const body = notificationBody(intents);
+      const body = notificationBody(intents, report);
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
       const choices = template?.quickReplies.map((reply) => ({ ...reply, id: `${callbackPrefix}${attemptId}:${reply.index}` })) ?? [];
       const components: Array<Record<string, unknown>> = [];
@@ -65,7 +66,7 @@ const receiptOrder = { started: 0, unknown: 0, rejected: 5, accepted: 1, failed:
 
 export async function receiveVerifiedNotificationStatuses(
   db: AppDatabase, receipts: readonly MetaWhatsAppStatusReceipt[], routes: ChannelRouteDirectory | undefined,
-  environment: string | undefined, now: string, rawBody?: string,
+  environment: string | undefined, now: string, rawBody?: string, accountTimeZone?: string,
 ) {
   let found = false;
   for (const receipt of receipts) {
@@ -120,6 +121,7 @@ export async function receiveVerifiedNotificationStatuses(
           actor: { actorType: "system", actorId: "neo-notifications" }, note: "Verified WhatsApp notification receipt", now,
         });
       }
+      await recordNotificationCost(tx, id, accountTimeZone);
       return true;
     });
     found ||= recognized;

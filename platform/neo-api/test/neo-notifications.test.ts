@@ -107,17 +107,17 @@ async function fixture(db: AppDatabase) {
     const raw = JSON.stringify({
       object: "whatsapp_business_account", entry: [{ id: target.accountId, changes: [{ field: "messages", value: {
         metadata: { phone_number_id: target.addressId }, messages: [{
-          from: (options.sender ?? phone).slice(1), id: options.eventId ?? `wamid.${randomUUID()}`, type: "text",
-          timestamp: String(Date.parse(at) / 1000), text: { body: options.body ?? "Hello" },
+          from: (options.sender ?? phone).slice(1), id: options.eventId ?? `wamid.${randomUUID()}`,
+          timestamp: String(Date.parse(at) / 1000),
+          // A tapped template quick reply carries the payload and the visible label.
+          ...(options.buttonText
+            ? { type: "button", button: { payload: options.body ?? "Hello", text: options.buttonText } }
+            : { type: "text", text: { body: options.body ?? "Hello" } }),
         }],
       } }] }],
     });
-    // The base provider does not yet surface the optional #819 label.
-    const provider = options.buttonText ? {
-      ...meta, parseInboundWebhook: (rawBody: string) => ({ ...meta.parseInboundWebhook(rawBody), messageType: "interactive" as const, buttonText: options.buttonText }),
-    } : meta;
     return await receiveWhatsAppCallback(db, {
-      provider, rawBody: raw, signature: options.noSignature ? undefined : signature(raw), channelRoutes: routes,
+      provider: meta, rawBody: raw, signature: options.noSignature ? undefined : signature(raw), channelRoutes: routes,
       environment: "test", now, closedBeta: options.closedBeta, receiveApplicationStatuses: async () => false,
     });
   }
@@ -961,7 +961,7 @@ test("repair: signed global STOP cancels queued legacy notifications and blocks 
   const command = await getOutboxCommand(f.db, queued.delivery.outboxCommandId!);
   assert.equal(command.status, "cancelled");
   assert.deepEqual((await scheduleRetentionAlert(f.db, { ...input, fact: { ...input.fact, quoteId: "later-quote" } })).blockedReasons,
-    ["neo_notification_opt_out"]);
+    ["purpose_specific_consent_missing"]);
   assert.equal((await f.tick()).outbox, undefined);
   assert.equal(f.sends.length, 0);
 }));
@@ -1513,4 +1513,37 @@ test("repair4: only an immediate action-required task message can be marked as a
     { ...review }, { ...review, taskId: task.id, delivery: { mode: "daily_digest" } as const },
     { taskId: task.id, aboutPause: true } as const,
   ]) await assert.rejects(f.publish(patch), /Invalid notification intent/);
+}));
+
+test("opt-in: a later signed message lifts a STOP without restoring any purpose grant", () => withDb(async (f) => {
+  await f.allow();
+  await setBuyerNotificationConsent(f.db, {
+    buyerId: f.participantId, purpose: "price_alert", granted: true, templateName: "fixture", templateVersion: "1",
+  });
+  await f.inbound(start, { body: "STOP" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "start" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  await f.inbound(shift(start, minute), { body: "Start notifications." });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+  assert.deepEqual(await f.db.queryOne("SELECT status FROM buyer_notification_consents WHERE buyer_id = $1", [f.participantId]), { status: "withdrawn" });
+  const ungranted = await f.publish();
+  await f.tick();
+  await state(f, ungranted.id, "suppressed", "consent_required");
+  await f.allow();
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+}));
+
+test("opt-in: an opt-in dated before the latest STOP does not override it", () => withDb(async (f) => {
+  await f.inbound(shift(start, -day), { body: "hello" });
+  await f.inbound(start, { body: "STOP" });
+  await f.inbound(shift(start, -minute), { body: "START NOTIFICATIONS" });
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("subscribe")!, start);
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "subscribe" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
 }));

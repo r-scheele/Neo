@@ -10,7 +10,7 @@ function code(caught: unknown): string | undefined {
 export function signInFailure(caught: unknown): { field?: string; notice?: AuthNotice } {
   switch (code(caught)) {
     case "invalid_phone_number":
-      return { field: "Enter a valid Nigerian WhatsApp number." };
+      return { field: "Enter a valid WhatsApp number. Outside Nigeria, start with +." };
     case "challenge_rate_limited":
       return { notice: { tone: "info", message: "Wait a moment before requesting another code." } };
     case "backend_unavailable":
