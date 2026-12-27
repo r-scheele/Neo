@@ -24,6 +24,7 @@ import {
   chargebackLosses,
   recipientSettlementBeforePayouts,
   settlementRecoveryAllocatedForPayment,
+  UNSURE_MONEY_SQL,
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
 import { type PaymentRecord, paymentForOrder } from "../shared/payments";
@@ -163,15 +164,16 @@ export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: st
   };
 }
 
-/** The merchant's payments that payoutWaitReason holds, with the released money that is still on each. */
+/** The merchant's payments that payoutWaitReason holds, with the released money that is still on each. An extra payment is not one: only an order's newest payment pays out. */
 async function waitingPayments(db: AppDatabase, merchantId: string): Promise<Array<{ id: string; available: number }>> {
   return await db.query<{ id: string; available: number }>(
     `SELECT payments.id, COALESCE((SELECT SUM(CASE WHEN entry.direction = 'credit' THEN entry.amount ELSE -entry.amount END) FROM financial_journal_entries entry
          JOIN financial_accounts account ON account.id = entry.account_id JOIN financial_journal_transactions journal ON journal.id = entry.journal_transaction_id
          WHERE journal.source_type = 'payment' AND journal.source_id = payments.id AND account.owner_type = 'merchant' AND account.owner_id = $1 AND account.account_code = 'merchant_payable_available'), 0) AS available
      FROM payments JOIN orders ON orders.id = payments.order_id
-     WHERE orders.merchant_id = $1 AND payments.currency = 'NGN' AND payments.id IN (
-       SELECT split_part(entity_id, ':', 1) FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_type = 'payment' AND status = 'open'
+     WHERE orders.merchant_id = $1 AND payments.currency = 'NGN' AND payments.status <> 'refunded'
+       AND payments.id = (SELECT id FROM payments newest WHERE newest.order_id = orders.id ORDER BY created_at DESC, id DESC LIMIT 1) AND payments.id IN (
+       SELECT payment_id FROM (${UNSURE_MONEY_SQL}) unsure
        UNION SELECT payment_id FROM settlement_reserve_lots WHERE status = 'active')`,
     [merchantId],
   );

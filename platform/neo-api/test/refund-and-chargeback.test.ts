@@ -6,11 +6,13 @@ import { createProduct, createProductVariant, publishProduct } from "../src/comm
 import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/commerce/orders";
 import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, type PaymentRefundCommandPayload } from "../src/commerce/payment-adjustments";
-import { payoutLedgerForMerchant } from "../src/commerce/payouts";
+import { merchantPayoutReadSnapshot, payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { OrderStatus } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
-import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
+import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
+import { queuePayoutTransfer } from "../src/shared/payout-execution";
+import { createMockPayoutProvider } from "../src/shared/payout-provider";
 
 // A refund by Neo and a chargeback can both take the same money back. The order is paid with 11,500.00, of which the seller gets 10,000.00.
 const system = { actorType: "system", actorId: "refund-and-chargeback-test" } as const;
@@ -62,21 +64,26 @@ const report = (sale: Pick<Sale, "payment">, status: "pending" | "failed" | "suc
   processPaymentAdjustmentEvent(on, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: sale.payment.providerReference, providerCaseReference: ref,
     adjustmentType: ["opened", "won", "lost"].includes(status) ? "chargeback" : "refund", status, amount, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } });
 
-type Answer = "pending" | "succeeded" | "refused" | "timeout" | "too many requests";
+const http = (status: number, message: string) => () => Object.assign(new Error(`Paystack refund failed: ${message}`), { status });
+type Answer = "pending" | "succeeded" | "refused" | "timeout" | "too many requests" | (() => Error);
 /** A payment provider that writes down what it was asked to send. */
 function bank(answer: Answer = "pending", available = Number.MAX_SAFE_INTEGER) {
   const sent = new Array<{ amount: number; key: string }>();
   const provider: PaymentProvider = { ...mockPaymentProvider,
-    getRefundBalance: (currency) => ({ currency, available: bankOf.available, observedAt: new Date().toISOString() }),
+    getRefundBalance: (currency) => {
+      if (bankOf.balanceError) throw bankOf.balanceError;
+      return { currency, available: bankOf.available, observedAt: new Date().toISOString() };
+    },
     getRefundStatus: (request) => ({ providerReference: request.providerReference, status: "succeeded", observedAt: new Date().toISOString(), rawPayload: {} }),
     createRefund: (request) => {
       sent.push({ amount: request.amount, key: request.idempotencyKey });
       if (bankOf.answer === "refused") throw Object.assign(new Error("Paystack refund failed: Refunds are not allowed for this transaction"), { status: 400 });
       if (bankOf.answer === "too many requests") throw Object.assign(new Error("Paystack refund failed: rate limit"), { status: 429 });
       if (bankOf.answer === "timeout") throw new AmbiguousProviderError("The provider did not answer in time.", `refund-${request.idempotencyKey}`);
+      if (typeof bankOf.answer === "function") throw bankOf.answer();
       return { providerReference: `refund-${request.idempotencyKey}`, status: bankOf.answer, rawPayload: {} };
     } };
-  const bankOf = { sent, provider, answer, available };
+  const bankOf = { sent, provider, answer, available, balanceError: undefined as Error | undefined };
   return bankOf;
 }
 type Bank = ReturnType<typeof bank>;
@@ -188,20 +195,210 @@ test("a refund that was sent before the loss is recorded as it is, with an alert
   });
 });
 
-test("a refund that may have been sent is not sent again when it no longer fits", async () => {
-  const sale = await sell(), at = bank("too many requests");
+// ---- One refund is asked for once ----
+
+/** What staff and the seller see of a refund that may have been sent: one alert, the hold stays, and nothing is asked again. */
+async function assertMaybeSent(sale: Sale, queued: Awaited<ReturnType<typeof ask>>) {
+  assert.equal((await attemptOf(queued)).status, "reconciling", "it is not called failed, because nobody knows");
+  assert.equal((await getOutboxCommand(db, queued.command.id)).status, "reconciling");
+  const alerts = await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id);
+  assert.deepEqual(alerts.map((alert) => alert.severity), ["critical"]);
+  assert.match(alerts[0]!.message, new RegExp(`does not know if it was made: .*Neo does not ask again.*Its note is ${queued.attempt.idempotencyKey}\\.`));
+  assert.deepEqual(await alertsFor(sale, "refund_not_sent", queued.attempt.id), []);
+  assert.deepEqual([(await stateOf(sale)).reserves, (await stateOf(sale)).payout], [1, 0]);
+}
+
+test("a refund that may have reached the provider is never asked for again, whatever the message says", async (t) => {
+  for (const [name, error] of [
+    ["500", http(500, "Internal Server Error")], ["502", http(502, "Bad Gateway")], ["503", http(503, "Service Temporarily Unavailable")], ["504", http(504, "Gateway Timeout")],
+    ["500 that speaks of a rate limit", http(500, "rate limit, try again later")], ["408", http(408, "Request Timeout")], ["409", http(409, "Conflict")], ["200 without a refund", http(200, "OK")],
+    ["lost connection", () => new TypeError("fetch failed")], ["time-out", () => new DOMException("The operation was aborted due to timeout", "TimeoutError")], ["an unknown error", () => new Error("something else")],
+  ] as Array<[string, () => Error]>) await t.test(name, async () => {
+    const sale = await sell(), at = bank(error);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at, PART);
+    for (let hour = 0; hour < 6; hour++) await work(at, { later: hour * HOUR });
+    assert.equal(at.sent.length, 1);
+    await assertMaybeSent(sale, queued);
+    assert.equal((await ask(sale, at, PART)).duplicate, true, "staff cannot start a second one either");
+    // The provider's event ends it, and the alert with it.
+    await report(sale, "succeeded", { amount: PART, ref: `TRF_${queued.attempt.id}` });
+    assert.equal((await attemptOf(queued)).status, "succeeded");
+    assert.deepEqual(await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id), []);
+  });
+});
+
+test("a clear refusal ends the refund, also when its words sound like a lost connection", async (t) => {
+  for (const [name, error] of [
+    ["400", http(400, "Refunds need a connection to your bank account")], ["401", http(401, "Invalid key")], ["404", http(404, "Transaction not found, network")], ["422", http(422, "Amount timeout")],
+  ] as Array<[string, () => Error]>) await t.test(name, async () => {
+    const sale = await sell(), at = bank(error);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at, PART);
+    await work(at);
+    await work(at, { later: HOUR });
+    assert.equal(at.sent.length, 1);
+    assert.equal((await attemptOf(queued)).status, "failed");
+    assert.equal((await stateOf(sale)).reserves, 0);
+  });
+});
+
+test("after too many requests Neo asks later, and checks the payment again first", async (t) => {
+  const refusedOnce = async () => {
+    const sale = await sell(), at = bank("too many requests");
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await work(at);
+    const attempt = await attemptOf(queued);
+    assert.deepEqual([at.sent.length, attempt.status, attempt.startedAt], [1, "queued", undefined], "nothing was made, so it is not called sent");
+    assert.match(attempt.failureReason!, /^Not sent yet: Paystack refund failed: rate limit\. Neo tries again every 15 minutes\.$/);
+    at.answer = "pending";
+    return { sale, at, queued };
+  };
+  await t.test("it is sent", async () => {
+    const { at, queued } = await refusedOnce();
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status], [2, "reconciling"]);
+  });
+  await t.test("a loss came between", async () => {
+    const { sale, at, queued } = await refusedOnce();
+    await report(sale, "lost", { amount: PART });
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await stateOf(sale)).reserves], [1, "failed", 0]);
+  });
+  await t.test("refunds were switched off", async () => {
+    const { sale, at, queued } = await refusedOnce();
+    await work(at, { later: HOUR, enabled: false });
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await stateOf(sale)).reserves], [1, "failed", 0]);
+  });
+});
+
+/** The worker died after it marked the refund as started. The queue gives the command to the next worker. */
+async function workerDied(queued: Awaited<ReturnType<typeof ask>>) {
+  await db.execute("UPDATE payment_adjustment_attempts SET status = 'processing', failure_reason = NULL, provider_reference = NULL WHERE id = $1", [queued.attempt.id]);
+  await db.execute("UPDATE outbox_commands SET status = 'processing', completed_at = NULL, lease_owner = 'dead', lease_expires_at = $1 WHERE id = $2", [new Date(Date.now() - 1000).toISOString(), queued.command.id]);
+}
+
+test("a refund is not asked for again after the worker stopped during the call", async () => {
+  const sale = await sell(), at = bank();
   await wantsRefund(sale);
   const queued = await ask(sale, at);
   await work(at);
+  await workerDied(queued);
+  await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE entity_id = $1", [queued.attempt.id]);
+  await work(at);
   assert.equal(at.sent.length, 1);
-  await report(sale, "lost", { amount: PART });
-  at.answer = "pending";
-  await work(at, { later: HOUR });
-  assert.equal(at.sent.length, 1);
-  assert.equal((await attemptOf(queued)).status, "reconciling", "it is not called failed, because nobody knows");
-  assert.equal((await getOutboxCommand(db, queued.command.id)).status, "reconciling", "and the queue does not try it again");
-  assert.equal((await alertsFor(sale, "refund_not_sent", queued.attempt.id)).length, 1);
-  assert.equal((await stateOf(sale)).reserves, 1);
+  await assertMaybeSent(sale, queued);
+});
+
+test("the provider's reference is kept when its answer could not be saved", async () => {
+  const sale = await sell(), at = bank();
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  let isBroken = true;
+  const failing = new Proxy(db, { get: (target, key) => {
+    const value = target[key as keyof AppDatabase] as unknown;
+    if (key !== "execute") return typeof value === "function" ? value.bind(target) : value;
+    return async (sql: string, values: never) => {
+      if (isBroken && sql.includes("SET status = 'reconciling', provider_reference = $1, provider_case_reference = $1")) { isBroken = false; throw new Error("the connection was lost"); }
+      return await target.execute(sql, values);
+    };
+  } });
+  await assert.rejects(deliverPaymentRefundCommand(failing, queued.command, at.provider, true), AmbiguousProviderError);
+  const attempt = await attemptOf(queued);
+  assert.deepEqual([attempt.status, attempt.providerReference], ["reconciling", `refund-${queued.attempt.idempotencyKey}`]);
+  assert.match((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id))[0]!.message, /Check there if this refund exists \(refund-/);
+});
+
+type Listed = { id?: number; status?: string; amount?: number | string; currency?: string; merchant_note?: string };
+/** Neo's real adapters in front of a stand-in for the provider's API. `made` is what the provider has. */
+async function realProvider(name: "paystack" | "flutterwave", { post, list }: { post: () => Response | Promise<Response>; list: (page: number) => Listed[] | Response }) {
+  const sale = await sell();
+  await db.execute("UPDATE payments SET provider = $1 WHERE id = $2", [name, sale.payment.id]);
+  await wantsRefund(sale);
+  const calls = { posts: 0, lists: new Array<URL>() };
+  const provider = name === "paystack" ? createPaystackPaymentProvider({ secretKey: "test-key" }) : createFlutterwavePaymentProvider({ secretKey: "test-key", webhookSecret: "test-hash" });
+  const at = { ...bank(), provider };
+  const during = async <T>(action: () => Promise<T>): Promise<T> => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/balance")) return Response.json(name === "paystack" ? { status: true, data: [{ currency: "NGN", balance: 1e12 }] } : { status: "success", data: { available_balance: 1e10, currency: "NGN" } });
+      if (init?.method === "POST") { calls.posts++; return await post(); }
+      calls.lists.push(url);
+      const answer = list(Number(url.searchParams.get("page")));
+      return answer instanceof Response ? answer : Response.json({ status: true, data: answer });
+    }) as typeof fetch;
+    try { return await action(); } finally { globalThis.fetch = realFetch; }
+  };
+  const queued = await during(() => ask(sale, at, PART));
+  const run = (later = 0) => during(() => work(at, { later }));
+  return { sale, calls, queued, run, key: queued.attempt.idempotencyKey };
+}
+const unavailable = () => new Response("<h1>503 Service Temporarily Unavailable</h1>", { status: 503, statusText: "Service Temporarily Unavailable" });
+
+test("Neo finds a Paystack refund whose answer never arrived by its own note, and takes over the reference", async (t) => {
+  for (const [status, expected, reserves] of [["pending", "reconciling", 1], ["processed", "succeeded", 0], ["failed", "failed", 0]] as const) await t.test(status, async () => {
+    let made: Listed[] = [];
+    const id = randomInt(1e6, 9e8);
+    const real = await realProvider("paystack", { post: unavailable, list: () => made });
+    await real.run();
+    assert.equal(real.calls.posts, 1);
+    assert.equal((await alertsFor(real.sale, "refund_outcome_unknown", real.queued.attempt.id)).length, 1);
+    await real.run(HOUR);
+    const waiting = await attemptOf(real.queued);
+    assert.deepEqual([real.calls.posts, real.calls.lists.length, waiting.status], [1, 1, "reconciling"], "an empty list proves nothing");
+    made = [{ id: 70, status: "processed", amount: PART, currency: "NGN", merchant_note: "Refund by hand" }, { id, status, amount: PART, currency: "NGN", merchant_note: real.key }];
+    await real.run(2 * HOUR);
+    const attempt = await attemptOf(real.queued);
+    assert.deepEqual([real.calls.posts, attempt.status, attempt.providerReference], [1, expected, String(id)]);
+    assert.equal((await getOutboxCommand(db, real.queued.command.id)).status, "completed");
+    assert.deepEqual(await alertsFor(real.sale, "refund_outcome_unknown", real.queued.attempt.id), [], "staff need not look any more");
+    assert.equal((await stateOf(real.sale)).reserves, reserves);
+    assert.deepEqual([...real.calls.lists[0]!.searchParams.keys()], ["from", "perPage", "page"], "only what Paystack documents");
+  });
+  await t.test("after the worker stopped during the call", async () => {
+    const real = await realProvider("paystack", { post: () => Response.json({ status: true, data: { id: 72, status: "pending" } }), list: () => [{ id: 72, status: "pending", amount: PART, currency: "NGN", merchant_note: real.key }] });
+    await real.run();
+    await workerDied(real.queued);
+    await real.run();
+    assert.deepEqual([real.calls.posts, (await attemptOf(real.queued)).providerReference], [1, "72"]);
+  });
+  await t.test("on the second page", async () => {
+    const other = { id: 1, status: "processed", amount: PART, currency: "NGN", merchant_note: "another" };
+    const real = await realProvider("paystack", { post: unavailable, list: (page) => page === 1 ? Array.from({ length: 100 }, () => other) : [{ ...other, id: 73, merchant_note: real.key }] });
+    await real.run();
+    await real.run(HOUR);
+    assert.deepEqual([real.calls.lists.length, (await attemptOf(real.queued)).providerReference], [2, "73"]);
+  });
+});
+
+test("Neo does not take over a Paystack refund when it is not sure, and stops looking after a day", async (t) => {
+  for (const [name, list] of [
+    ["another amount", (key: string) => [{ id: 1, status: "processed", amount: PART + 1, currency: "NGN", merchant_note: key }]],
+    ["another currency", (key: string) => [{ id: 1, status: "processed", amount: PART, currency: "GHS", merchant_note: key }]],
+    ["the same note twice", (key: string) => [1, 2].map((id) => ({ id, status: "processed", amount: PART, currency: "NGN", merchant_note: key }))],
+    ["the list fails", () => unavailable()],
+  ] as Array<[string, (key: string) => Listed[] | Response]>) await t.test(name, async () => {
+    const real = await realProvider("paystack", { post: unavailable, list: () => list(real.key) });
+    await real.run();
+    await real.run(HOUR);
+    assert.deepEqual([real.calls.posts, real.calls.lists.length], [1, 1]);
+    assert.equal((await attemptOf(real.queued)).providerReference, undefined);
+    assert.equal((await getOutboxCommand(db, real.queued.command.id)).status, "pending", "it looks again later");
+    await db.execute("UPDATE payment_adjustment_attempts SET started_at = $1 WHERE id = $2", [new Date(Date.now() - 25 * HOUR).toISOString(), real.queued.attempt.id]);
+    await real.run(2 * HOUR);
+    await real.run(3 * HOUR);
+    assert.deepEqual([real.calls.posts, real.calls.lists.length], [1, 2]);
+    await assertMaybeSent(real.sale, real.queued);
+  });
+});
+
+test("Flutterwave's documentation promises no protection against a second refund, so Neo asks once and does not search", async () => {
+  const real = await realProvider("flutterwave", { post: unavailable, list: () => [] });
+  for (let hour = 0; hour < 3; hour++) await real.run(hour * HOUR);
+  assert.deepEqual([real.calls.posts, real.calls.lists.length], [1, 0]);
+  await assertMaybeSent(real.sale, real.queued);
 });
 
 test("a refund that the provider knows is not asked for again when the worker stopped before it wrote that down", async () => {
@@ -352,16 +549,98 @@ test("a refund that is stopped before it is sent gives everything back, and can 
   });
 });
 
-test("a refusal of a second call says nothing about the first one", async () => {
-  const sale = await sell(), at = bank("too many requests");
-  await wantsRefund(sale);
-  const queued = await ask(sale, at);
-  await work(at);
-  at.answer = "refused";
-  await work(at, { later: HOUR });
-  assert.equal(at.sent.length, 2);
-  assert.equal((await attemptOf(queued)).status, "processing");
-  assert.equal((await stateOf(sale)).reserves, 1);
+test("a refund that Neo cannot send for a while is tried again, and ends as failed after two hours", async (t) => {
+  for (const [name, fail, repair, reason] of [
+    ["one failed look at the balance", (_sale, at) => { at.balanceError = new Error("Paystack balance lookup failed: Internal Server Error"); }, (_sale, at) => { at.balanceError = undefined; }, /balance lookup failed: Internal Server Error/],
+    ["the provider says too many requests", (_sale, at) => { at.answer = "too many requests"; }, (_sale, at) => { at.answer = "pending"; }, /rate limit/],
+    ["operations blocked refunds of this order", async (sale) => await block(sale), async (sale) => { await db.execute("UPDATE operations_effect_blocks SET status = 'released', released_at = activated_at WHERE scope_id = $1", [sale.order.id]); }, /temporarily blocked/],
+  ] as Array<[string, (sale: Sale, at: Bank) => unknown, (sale: Sale, at: Bank) => unknown, RegExp]>) for (const isRepaired of [true, false]) await t.test(`${name}, repaired in time: ${isRepaired}`, async () => {
+    const sale = await sell(), at = bank();
+    await report(sale, "opened", { amount: PART });
+    await report(sale, "lost", { amount: PART });
+    const queued = await ask(sale, at);
+    await fail(sale, at);
+    await work(at);
+    await work(at, { later: HOUR });
+    const waiting = await attemptOf(queued), command = await getOutboxCommand(db, queued.command.id);
+    assert.deepEqual([waiting.status, waiting.startedAt, command.status], ["queued", undefined, "pending"]);
+    assert.match(waiting.failureReason!, reason);
+    assert.match(waiting.failureReason!, /^Not sent yet: .*Neo tries again every 15 minutes\.$/);
+    const before = at.sent.length;
+    if (isRepaired) {
+      await repair(sale, at);
+      await work(at, { later: 2 * HOUR });
+      assert.deepEqual([at.sent.length, (await attemptOf(queued)).status], [before + 1, "reconciling"]);
+      return;
+    }
+    const { retryingSince } = command.response as { retryingSince: string };
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.parse(retryingSince) - 2 * HOUR).toISOString() }), command.id]);
+    await work(at, { later: 2 * HOUR });
+    assert.equal((await attemptOf(queued)).status, "failed");
+    const [alert] = await alertsFor(sale, "refund_not_sent", queued.attempt.id);
+    assert.match(alert!.message, /Neo tried again for two hours\. Nothing went back to the buyer/);
+    assert.deepEqual(await stateOf(sale), { order: "completed", payout: LEFT, seller: LEFT, reserves: 0 });
+    await repair(sale, at);
+    const sent = at.sent.length, repeat = await ask(sale, at);
+    assert.equal(repeat.duplicate, false);
+    await work(at, { later: 3 * HOUR });
+    assert.equal(at.sent.length, sent + 1);
+  });
+  await t.test("the two hours begin again after a refund waited for a chargeback", async () => {
+    const sale = await sell(), at = bank();
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.now() - 9 * HOUR).toISOString() }), queued.command.id]);
+    await report(sale, "opened", { amount: PART });
+    await work(at);
+    await report(sale, "won", { amount: PART });
+    at.balanceError = new Error("Paystack balance lookup failed: Bad Gateway");
+    await work(at, { later: HOUR });
+    assert.equal((await attemptOf(queued)).status, "queued");
+  });
+});
+
+async function block(sale: Sale) {
+  const id = randomUUID(), now = new Date().toISOString();
+  await db.execute(`INSERT INTO operations_convergence_cases (id, detector, source_type, source_id, severity, status, owner_admin_id, occurrence_count, summary, evidence_json, first_seen_at, last_seen_at, created_at, updated_at)
+    VALUES ($1, 'missing_callback', 'test', $1, 'critical', 'open', $2, 1, 'A test', '{}', $3, $3, $3, $3)`, [id, admin.actorId, now]);
+  await db.execute("INSERT INTO operations_effect_blocks (case_id, effect_type, scope_type, scope_id, status, activated_at, updated_at) VALUES ($1, 'payment_refund', 'order', $2, 'active', $3, $3)", [id, sale.order.id, now]);
+}
+
+test("a repeat is not sent when the refund that it repeats succeeded after all", async (t) => {
+  const failedFirst = async () => {
+    const sale = await sell(), at = bank();
+    await wantsRefund(sale);
+    const first = await ask(sale, at, PART);
+    await work(at);
+    await report(sale, "failed", { amount: PART, ref: `refund-${first.attempt.idempotencyKey}` });
+    return { sale, at, first };
+  };
+  const succeed = (sale: Sale, first: Awaited<ReturnType<typeof ask>>) => report(sale, "succeeded", { amount: PART, ref: `refund-${first.attempt.idempotencyKey}` });
+  for (const [name, amount] of [["for the same amount", PART], ["for another amount", 1_000_00]] as const) await t.test(name, async () => {
+    const { sale, at, first } = await failedFirst();
+    const repeat = await ask(sale, at, amount);
+    assert.equal((await succeed(sale, first)).outcome, "applied");
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(first)).status, (await attemptOf(repeat)).status, (await stateOf(sale)).reserves], [1, "succeeded", "failed", 0]);
+    const [alert] = await alertsFor(sale, "refund_not_sent", repeat.attempt.id);
+    assert.equal(alert?.severity, "critical");
+    assert.match(alert!.message, /an earlier refund of NGN 5000\.00 on this payment, which the provider had reported as failed, succeeded after all\. The buyer has the money of that earlier refund\. Queue a new refund only if the buyer should get more\./);
+    // Staff now know it, so what they ask for next is really meant.
+    await ask(sale, at, amount);
+    await work(at);
+    assert.deepEqual(at.sent.map((refund) => refund.amount), [PART, amount]);
+  });
+  await t.test("a refund of the rest after a refund that simply succeeded is sent", async () => {
+    const sale = await sell(), at = bank();
+    await wantsRefund(sale);
+    const first = await ask(sale, at, PART);
+    await work(at);
+    await succeed(sale, first);
+    await ask(sale, at);
+    await work(at);
+    assert.deepEqual(at.sent.map((refund) => refund.amount), [PART, FULL - PART]);
+  });
 });
 
 test("a chargeback that ended while a refund ran does not hold the order after the refund failed", async (t) => {
@@ -434,6 +713,100 @@ test("staff can count another refund while Neo's own one waits for that answer, 
   await ask(sale, at);
   await work(at, { later: 2 * HOUR });
   assert.deepEqual(at.sent.map((refund) => refund.amount), [FULL - PART]);
+});
+
+// ---- An amount that Neo could not count ----
+
+const heldReason = "Neo is checking a refund or chargeback on this payment. The payout can be sent after that.";
+for (const isOldId of [false, true]) test(`while an amount that Neo could not count is open, no refund and no payout goes out, alert id ${isOldId ? "of earlier versions" : "with its event"}`, async (t) => {
+  for (const isPartlyLost of [true, false]) await t.test(`a part was lost: ${isPartlyLost}`, async () => {
+    const sale = await sell(), at = bank();
+    if (isPartlyLost) await report(sale, "lost", { amount: PART, ref: "first" });
+    const left = isPartlyLost ? LEFT : SELLER;
+    assert.equal((await merchantPayoutReadSnapshot(db, sale.merchantId)).availableBalance, left);
+    if (!isPartlyLost) await wantsRefund(sale);
+    const queued = await ask(sale, at, 1_000_00);
+    assert.equal((await report(sale, "lost", { amount: FULL + 1, ref: "second" })).outcome, "conflict");
+    await db.execute("UPDATE financial_operations_alerts SET entity_id = $1 WHERE alert_type = 'payment_adjustment_conflict' AND entity_id LIKE $2 || '%'", [isOldId ? sale.payment.id : `${sale.payment.id}:event-9`, sale.payment.id]);
+    await work(at);
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status], [0, "queued"]);
+    assert.match((await attemptOf(queued)).failureReason!, /^Waiting: first check the amount on this payment that Neo could not count, and close its alert "payment_adjustment_conflict" under Open operations alerts\./);
+    // Without the refund, the alert alone still holds the payout, on the web, in WhatsApp and before a transfer.
+    await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE id = $1", [queued.command.id]);
+    await db.execute("UPDATE payment_adjustment_attempts SET status = 'cancelled' WHERE id = $1", [queued.attempt.id]);
+    const { releaseSettlementReserve } = await import("../src/shared/finance/ledger");
+    await releaseSettlementReserve(db, { paymentId: sale.payment.id, providerCaseReference: `refund-attempt:${queued.attempt.id}`, occurredAt: new Date().toISOString() });
+    await db.execute("UPDATE orders SET status = 'completed' WHERE id = $1", [sale.order.id]);
+    // The page does not list a partly lost payment that is unsure.
+    const shown = (await payoutLedgerForMerchant(db, sale.merchantId)).items.map(({ payout }) => [payout.status, payout.amount, payout.reason]);
+    assert.deepEqual(shown, isPartlyLost ? [] : [["held", 0, heldReason]]);
+    const snapshot = await merchantPayoutReadSnapshot(db, sale.merchantId);
+    assert.deepEqual([snapshot.availableBalance, snapshot.heldBalance], [0, left]);
+    assert.match(snapshot.waitingReason!, /^Neo is checking a refund or chargeback on one of your payments\./);
+    await db.execute("UPDATE payouts SET status = 'eligible', amount = $1 WHERE order_id = $2", [left, sale.order.id]);
+    const row = await db.queryOne<{ owner: string; payout: string }>("SELECT merchants.owner_user_id AS owner, payouts.id AS payout FROM merchants JOIN payouts ON payouts.recipient_id = merchants.id WHERE merchants.id = $1", [sale.merchantId]);
+    await assert.rejects(queuePayoutTransfer(db, { actor: { actorType: "user", actorId: row!.owner }, payoutId: row!.payout, provider: createMockPayoutProvider(), transfersEnabled: true }), isPartlyLost ? /requires a confirmed payment/ : /checking a refund or chargeback/);
+    // Closed by staff: the money moves again.
+    await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE alert_type = 'payment_adjustment_conflict' AND entity_id LIKE $1 || '%'", [sale.payment.id]);
+    assert.deepEqual((await stateOf(sale)).payout, left);
+    const after = await merchantPayoutReadSnapshot(db, sale.merchantId);
+    assert.deepEqual([after.availableBalance, after.waitingReason], [left, undefined]);
+    if (!isPartlyLost) await wantsRefund(sale);
+    await ask(sale, at, 1_000_00);
+    await work(at, { later: 2 * HOUR });
+    assert.equal(at.sent.length, 1);
+  });
+});
+
+test("an amount that Neo could not count on an extra payment does not hold the seller's payout", async (t) => {
+  for (const status of ["lost", "succeeded"] as const) for (const isOldId of [false, true]) await t.test(`${status}, alert id ${isOldId ? "of earlier versions" : "with its event"}`, async () => {
+    const sale = await sell(), extra = await payAgain(sale);
+    assert.equal((await report(extra, status, { amount: FULL + 1 })).outcome, "conflict");
+    assert.deepEqual(await db.query("SELECT status, amount FROM payouts WHERE order_id = $1", [sale.order.id]), [{ status: "eligible", amount: SELLER }], "a transfer that is queued stays queued");
+    await db.execute("UPDATE financial_operations_alerts SET entity_id = $1 WHERE alert_type = 'payment_adjustment_conflict' AND entity_id LIKE $2 || '%'", [isOldId ? extra.payment.id : `${extra.payment.id}:event`, extra.payment.id]);
+    assert.deepEqual(await stateOf(sale), { order: "completed", payout: SELLER, seller: SELLER, reserves: 0 });
+    const { availableBalance, waitingReason } = await merchantPayoutReadSnapshot(db, sale.merchantId);
+    assert.deepEqual([availableBalance, waitingReason], [SELLER, undefined]);
+  });
+  await t.test("nor does an open chargeback on it", async () => {
+    const sale = await sell(), extra = await payAgain(sale);
+    await report(extra, "opened");
+    assert.equal((await stateOf(sale)).payout, SELLER);
+    assert.equal((await merchantPayoutReadSnapshot(db, sale.merchantId)).waitingReason, undefined);
+  });
+});
+
+test("a refund that failed took no money, so it holds nothing, however large it was", async (t) => {
+  for (const lost of [0, PART, FULL]) await t.test(`lost before: ${lost}`, async () => {
+    const sale = await sell(), left = lost === FULL ? 0 : lost ? LEFT : SELLER;
+    if (lost) await report(sale, "lost", { amount: lost, ref: "first" });
+    assert.equal((await report(sale, "failed", { amount: FULL + 1, ref: "by-hand" })).outcome, "applied");
+    assert.deepEqual(await alertsFor(sale, "payment_adjustment_conflict"), []);
+    assert.deepEqual(await stateOf(sale), { order: left ? "completed" : "refunded", payout: left, seller: left, reserves: 0 });
+    assert.equal((await merchantPayoutReadSnapshot(db, sale.merchantId)).waitingReason, undefined);
+  });
+});
+
+test("a chargeback that is won after everything already went back ends, and nobody waits for it", async (t) => {
+  for (const how of ["a refund by Neo", "another chargeback"] as const) await t.test(how, async () => {
+    const sale = await sell(), at = bank();
+    await wantsRefund(sale);
+    if (how === "a refund by Neo") {
+      const queued = await ask(sale, at);
+      await work(at);
+      await report(sale, "opened");
+      await report(sale, "succeeded", { ref: `refund-${queued.attempt.idempotencyKey}` });
+    } else {
+      await report(sale, "opened");
+      await report(sale, "lost", { ref: "another" });
+    }
+    assert.equal((await stateOf(sale)).reserves, 1);
+    assert.equal((await merchantPayoutReadSnapshot(db, sale.merchantId)).waitingReason, undefined, "a refunded payment pays nothing out, so there is nothing to wait for");
+    assert.equal((await report(sale, "won")).outcome, "applied");
+    assert.deepEqual(await stateOf(sale), refunded);
+    assert.deepEqual(await alertsFor(sale, "payment_adjustment_conflict"), []);
+  });
 });
 
 /** Another link of the same order is paid as well, so its money belongs to the buyer. */

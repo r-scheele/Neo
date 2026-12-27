@@ -366,7 +366,7 @@ export async function chargebackLosses(db: AppDatabase, payment: Pick<PaymentRec
   if (!counted.length || counted.some((row) => row.provider_status !== "lost")) return undefined;
   if (await db.queryOne(
     `SELECT 1 AS unsure WHERE EXISTS (SELECT 1 FROM financial_operations_alerts WHERE entity_type = 'payment' AND status = 'open'
-         AND ((alert_type = 'payment_adjustment_conflict' AND entity_id = $1) OR (alert_type = 'payment_adjustment_held' AND entity_id LIKE $1 || ':%')))
+         AND alert_type IN ('payment_adjustment_conflict', 'payment_adjustment_held') AND (entity_id = $1 OR entity_id LIKE $1 || ':%'))
        OR EXISTS (SELECT 1 FROM settlement_reserve_lots WHERE payment_id = $1 AND status = 'active')
        OR EXISTS (SELECT 1 FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling'))
        OR EXISTS (SELECT 1 FROM financial_journal_entries e JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id JOIN financial_accounts a ON a.id = e.account_id
@@ -385,15 +385,21 @@ export async function isPartlyLost(db: AppDatabase, payment: Pick<PaymentRecord,
     "SELECT id FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status = 'lost' LIMIT 1", [payment.id]));
 }
 
-/** Staff have not said yet which charge of a link that was charged twice a refund or chargeback is about. It can be the seller's money. */
-export async function hasOpenQuestion(db: AppDatabase, paymentId: string): Promise<boolean> {
-  return Boolean(await db.queryOne(
-    "SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_type = 'payment' AND status = 'open' AND starts_with(entity_id, $1 || ':') LIMIT 1", [paymentId]));
+/**
+ * The open alerts that keep the money of a payment where it is, for its payout and its refunds alike: a question which charge
+ * a refund or chargeback is about, and an amount that Neo could not count. Their id is the payment's, alone or before the event's.
+ */
+export const UNSURE_MONEY_SQL = `SELECT alert_type, split_part(entity_id, ':', 1) AS payment_id FROM financial_operations_alerts
+  WHERE alert_type IN ('payment_adjustment_held', 'payment_adjustment_conflict') AND entity_type = 'payment' AND status = 'open'`;
+
+export async function whyMoneyIsUnsure(db: AppDatabase, paymentId: string): Promise<"question" | "conflict" | undefined> {
+  const alert = await db.queryOne<{ alert_type: string }>(`SELECT alert_type FROM (${UNSURE_MONEY_SQL}) unsure WHERE payment_id = $1 ORDER BY alert_type DESC LIMIT 1`, [paymentId]);
+  return alert && (alert.alert_type === "payment_adjustment_held" ? "question" : "conflict");
 }
 
-/** Why nothing of this payment may be paid out now: such a question, or a refund or chargeback that is still open. */
+/** Why nothing of this payment may be paid out now: such an alert, or a refund or chargeback that is still open. */
 export async function payoutWaitReason(db: AppDatabase, paymentId: string): Promise<string | undefined> {
-  return await hasOpenQuestion(db, paymentId) || await isPaymentReserved(db, paymentId)
+  return await whyMoneyIsUnsure(db, paymentId) || await isPaymentReserved(db, paymentId)
     ? "Neo is checking a refund or chargeback on this payment. The payout can be sent after that." : undefined;
 }
 
