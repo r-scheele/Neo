@@ -3742,7 +3742,8 @@ test("ops admins answer the questions about a payment link that was charged twic
       const read = async () => await (await fetch(`${baseUrl}/admin/payment-adjustments`, { headers: { cookie } })).text();
       const alertId = async (type: string) => (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND status = 'open'", [type]))!.id;
       const body = await read();
-      for (const label of ["Count it against the order", "Leave the order as it is", "Close this alert"]) assert.ok(body.includes(`>${label}</button>`), label);
+      for (const label of ["Count it against the order", "The provider took nothing more", "Leave the order as it is", "Close this alert"]) assert.ok(body.includes(`>${label}</button>`), label);
+      assert.ok(body.includes("The order&#39;s own charge is transaction tx-1."));
       const csrfToken = extractCsrfToken(body);
       const answer = (values: Record<string, string>, as = cookie) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: as }, body: new URLSearchParams({ action: "decide", ...values }), redirect: "manual" });
       const held = await alertId("payment_adjustment_held");
@@ -3764,7 +3765,7 @@ test("ops admins answer the questions about a payment link that was charged twic
 test("ops admins close an amount that Neo could not count, once and with a note", async () => {
   await withWebDbAsync(async (db) => {
     const { payment } = (await createPaidCheckoutFixture(db)).checkout;
-    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: "case-1", adjustmentType: "refund", amount: payment.amount + 1, currency: "NGN", status: "succeeded", occurredAt: new Date().toISOString(), rawPayload: {} } });
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: "case-1", adjustmentType: "chargeback", amount: payment.amount, currency: "USD" as "NGN", status: "lost", occurredAt: new Date().toISOString(), rawPayload: {} } });
     await createUser(db, { phoneNumber: "+2348077770303", roles: ["ops_admin"], name: "Refund Operator" });
     await createUser(db, { phoneNumber: "+2348077770304", roles: ["support_admin"], name: "Support" });
     const cookieFor = async (phoneNumber: string) => adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phoneNumber)).token), testEnv.AUTH_SESSION_SECRET!);
@@ -3812,9 +3813,10 @@ test("ops admins read on the page of a link charged twice what a loss of more th
       const baseUrl = await listen(server);
       const page = await (await fetch(`${baseUrl}/admin/payment-adjustments`, { headers: { cookie } })).text();
       const money = `NGN ${(payment.amount / 100).toFixed(2)}`.replace(".", "\\.");
-      assert.match(page, new RegExp(`Neo counts a loss of ${money}, which is all that is left, [^<]*</p><button[^>]*value="count">The bank took it: count what is left</button>`));
-      assert.match(page, new RegExp(`<p>Only if the provider shows that this chargeback is about the second charge\\. Neo counts no loss: ${money} stays on the payment, [^<]* If it is about the order's own charge, this can pay out money that the bank took\\.</p><button[^>]*value="leave">Leave the order as it is</button>`));
-      assert.doesNotMatch(page, /value="close"|Count it against the order<\/button>/);
+      assert.match(page, new RegExp(`<strong>It is about the order&#39;s own charge, and the bank took money that Neo has not counted yet\\.</strong> Neo counts a loss of ${money}, which is all that is left\\. The seller gets nothing of it \\(their share is NGN [\\d.]+\\)\\. No button can undo this\\.</p><button[^>]*value="count">The bank took it: count what is left</button>`));
+      assert.match(page, /<strong>The bank took nothing, the chargeback was won, or Neo already counted it\.<\/strong> Neo counts nothing, and this chargeback ends\. [^<]*<\/p><button[^>]*value="close">The provider took nothing more<\/button>/);
+      assert.match(page, /<strong>It is about the second charge\.<\/strong> Neo counts nothing against the order, [^<]* Never choose this for another reason: Neo could then pay out money that is gone\.<\/p><button[^>]*value="leave">Leave the order as it is<\/button>/);
+      assert.doesNotMatch(page, /Count it against the order<\/button>/);
       const field = (name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(page)![1]!;
       const answer = await fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie },
         body: new URLSearchParams({ action: "decide", decision: "count", note: "Checked.", csrfToken: extractCsrfToken(page), alertId: field("alertId"), left: field("left") }), redirect: "manual" });
@@ -3841,9 +3843,10 @@ test("ops admins say on the page if the bank took what is left or nothing", asyn
       const field = (body: string, name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(body)![1]!;
       const money = (amount: number) => `NGN ${(amount / 100).toFixed(2)}`.replace(".", "\\.");
       const old = await read();
-      assert.match(old, new RegExp(`The bank reported a loss of ${money(payment.amount + 100_00)}, and ${money(payment.amount)} is left\\.`));
-      assert.match(old, new RegExp(`Neo counts a loss of ${money(payment.amount)}, which is all that is left, and the seller gets nothing of it \\(their share is NGN [\\d.]+\\)\\.</p><button[^>]*value="count">The bank took it: count what is left</button>`));
-      assert.match(old, new RegExp(`Neo counts no loss: ${money(payment.amount)} stays on the payment, this chargeback ends, and the normal checks decide if the seller can get their share of NGN [\\d.]+\\.</p><button[^>]*value="close">The provider took nothing: close</button>`));
+      assert.match(old, new RegExp(`The provider reported a loss of ${money(payment.amount + 100_00)}\\. Only ${money(payment.amount)} of the payment is left\\.`));
+      assert.match(old, new RegExp(`<strong>The bank took money that Neo has not counted yet\\.</strong> Neo counts a loss of ${money(payment.amount)}, which is all that is left\\. The seller gets nothing of it \\(their share is NGN [\\d.]+\\)\\. No button can undo this\\.</p><button[^>]*value="count">The bank took it: count what is left</button>`));
+      assert.match(old, /Neo counts nothing, and this chargeback ends\. Neo&#39;s normal checks decide if the seller can get what is left for them \(NGN [\d.]+\)\.<\/p><button[^>]*value="close">The provider took nothing more<\/button>/);
+      assert.doesNotMatch(old, /value="leave"/);
       const send = (page: string) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie },
         body: new URLSearchParams({ action: "decide", decision, note: "Checked.", csrfToken: extractCsrfToken(page), alertId: field(page, "alertId"), left: field(page, "left") }), redirect: "manual" });
       await report("lost", 1_000_00, "meanwhile");

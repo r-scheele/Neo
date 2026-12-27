@@ -31,7 +31,7 @@ import { createRuntimeWorkerHandlers, receivePayoutCallback } from "../src/share
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { chargebackLosses, postJournalTransaction, postSettlementReserve } from "../src/shared/finance/ledger";
-import { decideChargedTwice, deliverPaymentRefundCommand, paymentAdjustmentOperationsPage, type LossOverRest } from "../src/commerce/payment-adjustments";
+import { decideChargedTwice, deliverPaymentRefundCommand, paymentAdjustmentOperationsPage, type AlertFacts } from "../src/commerce/payment-adjustments";
 import { processPaymentWebhookEvent } from "../src/shared/payments";
 import { applySellerOrderAction } from "../src/commerce/seller-orders";
 import { buyerOrderRefundEligibility } from "../src/commerce/orders";
@@ -767,7 +767,7 @@ test("staff can read which order an amount that does not fit keeps on hold, and 
   assert.deepEqual(await stateOf(payout), { order: "disputed", payout: "held", amount: 0, held: 0, available: LEFT });
   const { orderNumber } = await getOrder(db, payout.orderId);
   const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => String(row.entity_id).startsWith(`${payout.paymentId}:`) && row.alert_type === "payment_adjustment_conflict");
-  assert.equal(alert?.message, `Adjustment exceeds the remaining captured allocation. The provider reported a chargeback (lost) of NGN 10100.00 on payment ${payout.paymentId} for order ${orderNumber}, and Neo did not count it. If a part of this payment was lost to a chargeback, the seller's payout stays on hold while this alert is open.`);
+  assert.equal(alert?.message, `It does not fit what is left of the payment. The provider reported a chargeback (lost) of NGN 10100.00 on payment ${payout.paymentId} for order ${orderNumber}, and Neo did not count it. The seller's payout and refunds of this payment wait while this alert is open.`);
 });
 
 /** Half of the payment is lost, and then a loss arrives that does not fit the rest. */
@@ -781,7 +781,8 @@ async function unsurePayout(owner: "merchant" | "creator" = "merchant"): Promise
 const conflictsOf = (payout: Payout) => db.query<{ id: string; entity_id: string; message: string }>(
   "SELECT id, entity_id, message FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND status = 'open' AND split_part(entity_id, ':', 1) = $1 ORDER BY created_at, id", [payout.paymentId]);
 /** What the staff page says about a loss of more than what is left. */
-const lossOnPage = async (alertId: string) => (await paymentAdjustmentOperationsPage(db)).alerts.find((alert) => alert.id === alertId)?.loss as LossOverRest | undefined;
+const factsOnPage = async (alertId: string) => (await paymentAdjustmentOperationsPage(db)).alerts.find((alert) => alert.id === alertId)?.facts as AlertFacts | undefined;
+const lossOnPage = async (alertId: string) => { const facts = await factsOnPage(alertId); return facts?.isTooMuch ? facts : undefined; };
 const closeAlert = async (payout: Payout, alertId: string, { on = db, note = "The provider took this from another payment.", actor = admin(payout) as Parameters<typeof decideChargedTwice>[1]["actor"], decision = "close" as "close" | "count" | "leave", ...page }: {
   on?: AppDatabase; note?: string; actor?: Parameters<typeof decideChargedTwice>[1]["actor"]; decision?: "close" | "count" | "leave"; left?: number } = {}) =>
   await decideChargedTwice(on, { actor, alertId, decision, note, left: "left" in page ? page.left : (await lossOnPage(alertId))?.left });
@@ -1081,7 +1082,7 @@ for (const owner of ["merchant", "creator"] as const) for (const isOpened of [fa
       await report(payout, status, amount, "b");
       for (const later of await conflictsOf(payout)) {
         assert.equal((await lossOnPage(later.id))?.left ?? 0, 0);
-        await assert.rejects(closeAlert(payout, later.id, { decision: "count" }), /There is no loss to count here/);
+        await assert.rejects(closeAlert(payout, later.id, { decision: "count" }), /There is nothing to count here/);
         await closeAlert(payout, later.id);
       }
       assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
@@ -1279,7 +1280,6 @@ test("the answer about a loss of more than what is left fits what else is going 
 
 test("other amounts that Neo could not count can only be closed", async (t) => {
   const kinds: Array<[string, (payout: Payout) => Promise<{ outcome: string }>]> = [
-    ["a refund of more than what is left", (payout) => report(payout, "succeeded", FULL)],
     ["a win after a loss that Neo counted", (payout) => report(payout, "won", FULL)],
     ["a loss in another currency", async (payout) => await processPaymentAdjustmentEvent(db, { provider: "mock", event: { ...adjustmentEvent(await getPayment(db, payout.paymentId), "lost", FULL, caseReference(payout, "usd")), currency: "USD" as "NGN" } })],
   ];
@@ -1290,7 +1290,7 @@ test("other amounts that Neo could not count can only be closed", async (t) => {
     const [alert] = await conflictsOf(payout);
     assert.equal(await lossOnPage(alert!.id), undefined);
     const rows = await ledgerRows(payout);
-    await assert.rejects(closeAlert(payout, alert!.id, { decision: "count" }), /There is no loss to count here/);
+    await assert.rejects(closeAlert(payout, alert!.id, { decision: "count" }), /There is nothing to count here/);
     await closeAlert(payout, alert!.id);
     assert.equal(await ledgerRows(payout), rows);
     assert.deepEqual(await stateOf(payout), { order: "completed", payout: "eligible", amount: LEFT, held: 0, available: LEFT });
@@ -1322,7 +1322,7 @@ for (const opened of ["never", "before the second charge", "after the second cha
     await assert.rejects(queue(payout));
     const questions = await questionsOf(payout);
     assert.equal(questions.length, 1);
-    assert.match(questions[0]!.message, /If it is a loss of more than what is left, that button says "The bank took it: count what is left"\. "Leave the order as it is": it is about the second charge, and for no other reason\.$/);
+    assert.match(questions[0]!.message, /This payment was charged twice/ );
     const { event: shown, left, isExtra } = (await lossOnPage(questions[0]!.id))!;
     assert.deepEqual([shown.amount, left, isExtra], [FULL, LEFT, false]);
     return { payout, id: questions[0]!.id, send };
@@ -1499,6 +1499,309 @@ test("charged twice: which loss in a question is more than what is left", async 
     await closeAlert(payout, await only(payout), { decision: "count" });
     assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
   });
+});
+
+// ---- A refund from outside Neo of more than what is left, and "The provider took nothing more" ----
+
+const freeWith = (left: number, share = left) => ({ order: "completed", payout: "eligible", amount: share, held: 0, available: share });
+/** The only open alert of these kinds. */
+async function onlyAlert(payout: Payout, isQuestion: boolean): Promise<{ id: string; message: string }> {
+  const [open, others] = isQuestion ? [await questionsOf(payout), await conflictsOf(payout)] : [await conflictsOf(payout), await questionsOf(payout)];
+  assert.deepEqual([open.length, others.length], [1, 0]);
+  return open[0]!;
+}
+
+for (const isTwice of [false, true]) test(`a refund from outside Neo of more than what is left, ${isTwice ? "on a link charged twice" : "on a link charged once"}`, async (t) => {
+  /** Half is lost to a chargeback. Then the provider reports a refund of the whole amount that Neo did not send. */
+  const tooMuch = async (owner: "merchant" | "creator" = "merchant", beforeRefund?: (payout: Payout) => Promise<unknown>) => {
+    const payout = await executablePayout(owner);
+    await loseHalf(payout);
+    if (isTwice) await chargeAgain(payout);
+    await beforeRefund?.(payout);
+    const event = adjustmentEvent(await getPayment(db, payout.paymentId), "succeeded", FULL, caseReference(payout, "dashboard"));
+    const send = async () => (await processPaymentAdjustmentEvent(db, { provider: "mock", event })).outcome;
+    assert.equal(await send(), "conflict");
+    assert.equal((await stateOf(payout)).payout, "held");
+    const { id } = await onlyAlert(payout, isTwice), facts = (await factsOnPage(id))!;
+    assert.deepEqual([facts.event.amount, facts.left, facts.isTooMuch, facts.isQuestion], [FULL, LEFT, true, isTwice]);
+    return { payout, id, send };
+  };
+  const again = async (payout: Payout, send: () => Promise<string>) => {
+    const before = [await stateOf(payout), await ledgerRows(payout)];
+    assert.equal(await send(), "duplicate");
+    assert.deepEqual([await stateOf(payout), await ledgerRows(payout), (await questionsOf(payout)).length, (await conflictsOf(payout)).length], [...before, 0, 0]);
+  };
+  for (const owner of ["merchant", "creator"] as const) await t.test(`${owner}: the buyer got it, so what is left is counted once and nothing is paid`, async () => {
+    const { payout, id, send } = await tooMuch(owner);
+    await closeAlert(payout, id, { decision: "count" });
+    assert.equal((await getPayment(db, payout.paymentId)).status, "refunded");
+    assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+    assert.equal(await owedBack(payout), 0);
+    assert.deepEqual((await db.query<{ adjustment_type: string; amount: number }>("SELECT adjustment_type, amount FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('lost', 'succeeded') ORDER BY created_at", [payout.paymentId])).map((row) => [row.adjustment_type, row.amount]), [["chargeback", HALF], ["refund", LEFT]]);
+    await assert.rejects(queue(payout));
+    await again(payout, send);
+    for (const [status, caseId] of [["succeeded", "dashboard"], ["lost", "later"], ["won", "case"]] as const) {
+      await report(payout, status, 1_000_00, caseId);
+      for (const later of await questionsOf(payout)) await closeAlert(payout, later.id, { decision: "close" });
+      for (const later of await conflictsOf(payout)) await closeAlert(payout, later.id, { left: (await factsOnPage(later.id))?.left });
+      assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
+    }
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+  });
+  await t.test("the provider took nothing more: what is left is paid, and a later refund is not lost", async () => {
+    const { payout, id, send } = await tooMuch();
+    await closeAlert(payout, id, { decision: "close" });
+    assert.deepEqual(await stateOf(payout), freeWith(LEFT));
+    await again(payout, send);
+    await queue(payout);
+    await deliver(payout);
+    assert.equal(payout.calls.length, 1);
+    const later = adjustmentEvent(await getPayment(db, payout.paymentId), "succeeded", 1_000_00, caseReference(payout, "dashboard"));
+    assert.equal((await processPaymentAdjustmentEvent(db, { provider: "mock", event: later })).outcome, isTwice ? "conflict" : "applied");
+    if (isTwice) await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: "count" });
+    assert.equal(await owedBack(payout), 1_000_00);
+    assert.equal((await books(payout)).unbalanced, 0);
+  });
+  for (const decision of ["count", "close"] as const) await t.test(`${decision}: a refund by Neo that waits`, async () => {
+    const sent = new Array<number>();
+    let send = async (): Promise<unknown> => undefined;
+    const { payout, id } = await tooMuch("merchant", async (ready) => {
+      await executablePayout(); // Its money keeps Neo's own cash above the refund.
+      const provider = { ...mockPaymentProvider, createRefund: (request: { amount: number }) => { sent.push(request.amount); return { providerReference: `refund-${ready.id}`, status: "pending" as const, rawPayload: {} }; } };
+      const refund = await queuePaymentRefund(db, { actor: admin(ready), paymentId: ready.paymentId, provider, reason: "The buyer gets the rest.", refundsEnabled: true });
+      send = async () => await deliverPaymentRefundCommand(db, refund.command, provider, true);
+    });
+    await assert.rejects(send(), /Waiting/);
+    await closeAlert(payout, id, { decision });
+    if (decision === "close") await send();
+    else await assert.rejects(send(), /only NGN 0\.00 of the payment is left/);
+    assert.deepEqual(sent, decision === "close" ? [LEFT] : []);
+    assert.equal((await stateOf(payout)).payout, "held");
+    assert.equal((await books(payout)).unbalanced, 0);
+  });
+  await t.test("a refund by Neo that is at the provider must be polled before anything is counted", async () => {
+    const { payout, id } = await tooMuch();
+    await db.execute(`INSERT INTO payment_adjustment_attempts (id, payment_id, order_id, adjustment_type, status, provider, idempotency_key, amount, currency, owner_allocation_json, reason, requested_by_type, requested_by_id, created_at, updated_at)
+      VALUES ($1::text, $2, $3, 'refund', 'reconciling', 'mock', $1::text, 100, 'NGN', '{"merchant":100,"creator":0,"courier":0,"neo":0}', 'Test', 'admin', $4, $5, $5)`, [crypto.randomUUID(), payout.paymentId, payout.orderId, payout.adminId, now()]);
+    const before = await ledgerRows(payout);
+    await assert.rejects(closeAlert(payout, id, { decision: "count" }), /Poll it first/);
+    assert.equal((await onlyAlert(payout, isTwice)).id, id);
+    assert.equal(await ledgerRows(payout), before);
+  });
+  await t.test("an old page is refused, and the new amount is shown", async () => {
+    const { payout, id } = await tooMuch();
+    const own = { ...adjustmentEvent(await getPayment(db, payout.paymentId), "lost", 1_000_00, caseReference(payout, "meanwhile")), providerTransactionId: "tx-1" };
+    assert.equal((await processPaymentAdjustmentEvent(db, { provider: "mock", event: own })).outcome, "applied");
+    const before = [await stateOf(payout), await ledgerRows(payout)];
+    for (const decision of ["count", "close"] as const) for (const left of [LEFT, undefined]) await assert.rejects(closeAlert(payout, id, { decision, left }), /NGN 4000\.00 of this payment is left now\. Nothing was changed/);
+    assert.deepEqual([await stateOf(payout), await ledgerRows(payout)], before);
+    await closeAlert(payout, id, { decision: "count" });
+    assert.deepEqual(await stateOf(payout), NOTHING_LEFT);
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+  });
+  for (const decision of ["count", "close"] as const) await t.test(`${decision} wins when two people choose differently at once`, async () => {
+    const { payout, id } = await tooMuch();
+    let second: Promise<unknown> | undefined;
+    await closeAlert(payout, id, { decision, on: beforeExecute(other, /UPDATE financial_operations_alerts/, async () => {
+      second = closeAlert(payout, id, { decision: decision === "count" ? "close" : "count", left: LEFT });
+      second.catch(() => undefined);
+      assert.equal(await isWaitingForPayment(payout), true);
+    }) });
+    await assert.rejects(second!, /This alert is already closed\./);
+    assert.deepEqual(await stateOf(payout), decision === "count" ? NOTHING_LEFT : freeWith(LEFT));
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+  });
+});
+
+test("a refund from outside Neo while Neo's own is only queued can be counted, also when it fits", async () => {
+  for (const [amount, left] of [[1_000_00, LEFT - 1_000_00], [FULL, 0]] as const) {
+    const payout = await executablePayout();
+    await loseHalf(payout);
+    await queuePaymentRefund(db, { actor: admin(payout), paymentId: payout.paymentId, provider: mockPaymentProvider, reason: "The buyer gets the rest.", refundsEnabled: true });
+    assert.equal((await report(payout, "succeeded", amount)).outcome, "conflict");
+    const { id } = await onlyAlert(payout, false);
+    assert.equal((await factsOnPage(id))!.isTooMuch, amount === FULL);
+    await closeAlert(payout, id, { decision: "count" });
+    const { held, available, payout: status } = await stateOf(payout);
+    assert.deepEqual([held + available, status], [left, "held"]);
+    assert.equal((await books(payout)).unbalanced, 0);
+  }
+});
+
+test("an amount of Neo's own refund that does not fit can only be closed", async () => {
+  const payout = await executablePayout();
+  await loseHalf(payout);
+  assert.equal((await report(payout, "succeeded", FULL)).outcome, "conflict");
+  const { id } = await onlyAlert(payout, false), attempt = crypto.randomUUID();
+  await db.execute(`INSERT INTO payment_adjustment_attempts (id, payment_id, order_id, adjustment_type, status, provider, idempotency_key, amount, currency, owner_allocation_json, reason, requested_by_type, requested_by_id, started_at, created_at, updated_at)
+    VALUES ($1::text, $2, $3, 'refund', 'failed', 'mock', $1::text, 100, 'NGN', '{"merchant":100,"creator":0,"courier":0,"neo":0}', 'Test', 'admin', $4, $5, $5, $5)`, [attempt, payout.paymentId, payout.orderId, payout.adminId, now()]);
+  // Evidence cannot be changed, so the same news is written again as news about Neo's own refund.
+  await db.execute(`INSERT INTO payment_adjustment_evidence SELECT (jsonb_populate_record(evidence, jsonb_build_object('id', $2::text, 'provider_event_id', 'own-' || provider_event_id, 'payment_adjustment_attempt_id', $3::text))).*
+    FROM payment_adjustment_evidence evidence WHERE payment_id = $1 AND outcome = 'conflict'`, [payout.paymentId, crypto.randomUUID(), attempt]);
+  await db.execute("UPDATE financial_operations_alerts SET entity_id = replace(entity_id, ':', ':own-') WHERE id = $1", [id]);
+  assert.equal(await factsOnPage(id), undefined);
+  await assert.rejects(closeAlert(payout, id, { decision: "count" }), /There is nothing to count here/);
+});
+
+test("charged twice: the provider took nothing more", async (t) => {
+  type Step = "second charge" | "opened" | "lost" | "too much" | "refund" | "won";
+  /** The case "b" goes through these steps, and then staff have one question. */
+  const after = async (steps: readonly Step[], payout?: Payout) => {
+    const ready = payout ?? await executablePayout();
+    for (const step of steps) {
+      if (step === "second charge") await chargeAgain(ready);
+      else if (step === "refund") await processPaymentAdjustmentEvent(db, { provider: "mock", event: adjustmentEvent(await getPayment(db, ready.paymentId), "succeeded", HALF, caseReference(ready, "b")) });
+      else await report(ready, step === "too much" ? "lost" : step, step === "too much" ? FULL + 100_00 : HALF, "b");
+    }
+    return ready;
+  };
+  for (const steps of [
+    ["opened", "second charge"], ["opened", "second charge", "lost"], ["opened", "second charge", "too much"],
+    ["second charge", "opened"], ["second charge", "lost"], ["second charge", "opened", "lost"], ["second charge", "too much"], ["second charge", "refund"], ["second charge", "lost", "opened"],
+  ] as const) await t.test(`${steps.join(", ")}: nothing is counted, the payout goes on, and only later news counts`, async () => {
+    const payout = await after(steps), { id } = await onlyAlert(payout, true), rows = await count("SELECT COUNT(*) AS count FROM payment_adjustment_evidence WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('lost', 'succeeded')", payout.paymentId);
+    assert.equal((await stateOf(payout)).payout, "held");
+    await closeAlert(payout, id, { decision: "close" });
+    assert.deepEqual(await stateOf(payout), freeWith(FULL));
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+    assert.equal(rows, 0);
+    assert.deepEqual([(await questionsOf(payout)).length, (await conflictsOf(payout)).length], [0, 0]);
+    // The provider confirms it, and nobody is asked again.
+    if (!steps.includes("refund" as never)) {
+      await report(payout, "won", HALF, "b");
+      assert.deepEqual([(await questionsOf(payout)).length, (await conflictsOf(payout)).length], [0, 0]);
+      assert.deepEqual(await stateOf(payout), freeWith(FULL));
+    }
+    // It opens again without a result yet, so staff are asked about the opening, and what they answered before stays answered.
+    if (steps.at(-1) === "lost" && steps.includes("opened" as never)) {
+      await report(payout, "opened", HALF, "b");
+      await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: "count" });
+      assert.equal((await getPayment(db, payout.paymentId)).status, "confirmed", "the old loss is not counted");
+      assert.equal((await stateOf(payout)).payout, "held");
+    }
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { ...adjustmentEvent(await getPayment(db, payout.paymentId), steps.includes("refund" as never) ? "succeeded" : "lost", 1_000_00, caseReference(payout, "b")) } });
+    for (const question of await questionsOf(payout)) await closeAlert(payout, question.id, { decision: "count" });
+    const { held, available } = await stateOf(payout);
+    assert.equal(held + available, FULL - 1_000_00, "only the new amount counts");
+    assert.equal((await books(payout)).unbalanced, 0);
+  });
+  await t.test("another chargeback stays open", async () => {
+    const payout = await executablePayout();
+    await report(payout, "opened", 1_000_00, "other");
+    await chargeAgain(payout);
+    for (const question of await questionsOf(payout)) await closeAlert(payout, question.id, { decision: "count" });
+    await after(["lost"], payout);
+    await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: "close" });
+    const { order, payout: status } = await stateOf(payout);
+    assert.deepEqual([order, status, (await books(payout)).reserves], ["disputed", "held", 1]);
+    await report(payout, "won", 1_000_00, "other");
+    assert.deepEqual(await stateOf(payout), freeWith(FULL));
+  });
+  await t.test("another chargeback ended while the question kept the order disputed", async () => {
+    const payout = await executablePayout();
+    await loseHalf(payout);
+    await report(payout, "opened", 1_000_00, "other");
+    await chargeAgain(payout);
+    for (const question of await questionsOf(payout)) await closeAlert(payout, question.id, { decision: "count" });
+    await report(payout, "lost", 1_000_00, "b");
+    await report(payout, "won", 1_000_00, "other");
+    assert.equal((await stateOf(payout)).order, "disputed");
+    await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: "close" });
+    assert.deepEqual(await stateOf(payout), freeWith(LEFT));
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+  });
+  await t.test("an alert about an amount of the same chargeback is open: the chargeback ends when both are answered", async () => {
+    const payout = await after(["opened", "too much", "second charge", "lost"]);
+    const [question] = await questionsOf(payout), [alert] = await conflictsOf(payout);
+    await assert.rejects(closeAlert(payout, alert!.id), /Answer that one first/);
+    await closeAlert(payout, question!.id, { decision: "close" });
+    assert.deepEqual([(await stateOf(payout)).order, (await books(payout)).reserves], ["disputed", 1]);
+    await closeAlert(payout, alert!.id);
+    assert.deepEqual(await stateOf(payout), freeWith(FULL));
+    assert.deepEqual(await books(payout), CLOSED_BOOKS);
+  });
+  await t.test("staff chose a charge before: they are asked again, because this answer says nothing about the charge", async () => {
+    for (const [first, transaction] of [["leave", "tx-1"], ["count", "tx-2"]] as const) {
+      const payout = await after(["second charge", "opened"]);
+      await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: first });
+      const named = { ...adjustmentEvent(await getPayment(db, payout.paymentId), "lost", HALF, caseReference(payout, "b")), providerTransactionId: transaction };
+      assert.equal((await processPaymentAdjustmentEvent(db, { provider: "mock", event: named })).outcome, "conflict");
+      await closeAlert(payout, (await onlyAlert(payout, true)).id, { decision: "close" });
+      assert.deepEqual(await stateOf(payout), freeWith(FULL));
+      assert.equal((await report(payout, "lost", 1_000_00, "b")).outcome, "conflict");
+      await onlyAlert(payout, true);
+    }
+  });
+  await t.test("a failure while it is written changes nothing, and two people cannot both answer", async () => {
+    const payout = await after(["opened", "second charge", "lost"]), { id } = await onlyAlert(payout, true);
+    const before = [await stateOf(payout), await ledgerRows(payout)];
+    await assert.rejects(closeAlert(payout, id, { decision: "close", on: failOn(other, /UPDATE orders SET status/) }), /forced failure/);
+    assert.deepEqual([await stateOf(payout), await ledgerRows(payout), (await onlyAlert(payout, true)).id], [...before, id]);
+    let second: Promise<unknown> | undefined;
+    await closeAlert(payout, id, { decision: "close", on: beforeExecute(other, /UPDATE financial_operations_alerts/, async () => {
+      second = closeAlert(payout, id, { decision: "count" });
+      second.catch(() => undefined);
+      assert.equal(await isWaitingForPayment(payout), true);
+    }) });
+    await assert.rejects(second!, /This alert is already closed\./);
+    assert.deepEqual(await stateOf(payout), freeWith(FULL));
+  });
+  await t.test("the page showed another amount as left: every button is refused, also for a loss that fits", async () => {
+    const payout = await after(["second charge", "lost"]), { id } = await onlyAlert(payout, true);
+    const own = { ...adjustmentEvent(await getPayment(db, payout.paymentId), "lost", 1_000_00, caseReference(payout, "meanwhile")), providerTransactionId: "tx-1" };
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: own });
+    for (const decision of ["count", "close", "leave"] as const) await assert.rejects(closeAlert(payout, id, { decision, left: FULL }), /NGN 9000\.00 of this payment is left now/);
+    await onlyAlert(payout, true);
+  });
+});
+
+test("staff are warned when Neo already counted the same amount", async () => {
+  const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Africa/Lagos" });
+  const SEVEN = 7_000_00, warning = (payout: Payout, what: string, caseId?: string) => `Neo already counted a ${what} of NGN 7000.00 on this payment on ${today}, ${caseId ? `in case ${caseReference(payout, caseId)}` : "in the same case"}. Check that this is not the same one.`;
+  for (const isTwice of [false, true]) for (const [status, caseId] of [["lost", "b"], ["succeeded", undefined]] as const) {
+    const payout = await executablePayout();
+    await report(payout, "lost", SEVEN, "a");
+    if (isTwice) await chargeAgain(payout);
+    await report(payout, status, SEVEN, caseId);
+    const { id, message } = await onlyAlert(payout, isTwice), text = warning(payout, "loss", "a");
+    assert.ok(message.includes(text), message);
+    assert.equal((await factsOnPage(id))!.sameAmount, text);
+    await closeAlert(payout, id, { decision: "close" });
+    assert.deepEqual(await stateOf(payout), freeWith(FULL - SEVEN), "it was the same one, so it counts once");
+  }
+  // The same case again, a refund that was counted, and another amount.
+  const same = await executablePayout();
+  await report(same, "lost", SEVEN, "a");
+  await chargeAgain(same);
+  await report(same, "lost", SEVEN, "a");
+  const { id, message } = await onlyAlert(same, true);
+  assert.ok(message.includes(warning(same, "loss")), message);
+  assert.deepEqual([(await factsOnPage(id))!.isRepeated, (await factsOnPage(id))!.isTooMuch], [true, false]);
+  const refunded = await executablePayout();
+  await report(refunded, "succeeded", SEVEN);
+  await report(refunded, "lost", SEVEN, "b");
+  assert.ok((await onlyAlert(refunded, false)).message.includes(warning(refunded, "refund", "refund")));
+  // Another case is the one to check, also when the same case is the newer one.
+  const both = await executablePayout();
+  for (const caseId of ["z", "a"]) await report(both, "lost", 2_000_00, caseId);
+  await chargeAgain(both);
+  await report(both, "lost", 2_000_00, "a");
+  assert.match((await onlyAlert(both, true)).message, new RegExp(`in case ${caseReference(both, "z")}\\.`));
+  const other = await executablePayout();
+  await report(other, "lost", SEVEN, "a");
+  await report(other, "lost", SEVEN + 1, "b");
+  const { id: otherId, message: otherMessage } = await onlyAlert(other, false);
+  assert.doesNotMatch(otherMessage, /already counted/);
+  assert.equal((await factsOnPage(otherId))!.sameAmount, undefined);
+  // It was counted after the alert was written, so only the page can say it.
+  const later = await executablePayout();
+  await chargeAgain(later);
+  await report(later, "lost", SEVEN, "b");
+  await processPaymentAdjustmentEvent(db, { provider: "mock", event: { ...adjustmentEvent(await getPayment(db, later.paymentId), "lost", SEVEN, caseReference(later, "a")), providerTransactionId: "tx-1" } });
+  const question = await onlyAlert(later, true);
+  assert.doesNotMatch(question.message, /already counted/);
+  assert.equal((await factsOnPage(question.id))!.sameAmount, warning(later, "loss", "a"));
 });
 
 test("a payout waits until staff say which charge a chargeback is about, and goes on after the answer", async (t) => {

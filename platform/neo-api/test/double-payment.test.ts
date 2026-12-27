@@ -8,7 +8,7 @@ import { listBuyerOrders } from "../src/commerce/buyer-retention";
 import { createProduct, createProductVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { buyerOrderRefundEligibility, createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/commerce/orders";
-import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, type LossOverRest } from "../src/commerce/payment-adjustments";
+import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, type AlertFacts } from "../src/commerce/payment-adjustments";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { OrderStatus } from "../src/shared/domain";
@@ -108,14 +108,13 @@ const noticesFor = async (paymentId: string) => (await db.query<{ payload: strin
   .map((notice) => JSON.parse(notice.payload).message as { toPhoneNumber: string; body: string });
 const payoutFor = async (orderId: string) => (await payoutLedgerForMerchant(db, shop.merchantId)).items.find((entry) => entry.order.id === orderId);
 
-const CHOOSE_REFUND = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. "Leave the order as it is": it is about the second charge, or it is already counted.`;
-const CHOOSE = `Check with the provider which transaction it is about, then choose here. "Count it against the order": it is about the order's own charge. If it is a loss of more than what is left, that button says "The bank took it: count what is left". "Leave the order as it is": it is about the second charge, and for no other reason.`;
 const UNTOUCHED = "Neo did not change the order. The seller's payout waits until you choose, unless it was already sent.";
 const heldFor = (paymentId: string) => db.query<{ id: string; message: string }>("SELECT id, message FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_held' AND entity_id LIKE $1 || '%' AND status = 'open'", [paymentId]);
-async function decide(paymentId: string, decision: "count" | "leave") {
+async function decide(paymentId: string, decision: "count" | "leave" | "close") {
   const alerts = await heldFor(paymentId);
   assert.equal(alerts.length, 1, "staff see one open question for each refund or chargeback");
-  await decideChargedTwice(db, { actor: admin, alertId: alerts[0]!.id, decision, note: "Checked in the provider's dashboard.", notificationProvider: "mock" });
+  const left = decision === "close" ? (await paymentAdjustmentOperationsPage(db)).alerts.find((alert) => alert.id === alerts[0]!.id)!.facts as AlertFacts : undefined;
+  await decideChargedTwice(db, { actor: admin, alertId: alerts[0]!.id, decision, left: left?.left, note: "Checked in the provider's dashboard.", notificationProvider: "mock" });
   assert.deepEqual(await heldFor(paymentId), []);
 }
 /** A completed order whose only link was charged as tx-1, and as tx-2 unless `second` is false. */
@@ -369,7 +368,7 @@ test("staff say if the bank took all of an extra payment or nothing, and the ord
     const refund = await queuePaymentRefund(db, { actor: admin, paymentId: extra.id, provider: mockPaymentProvider, reason: "Buyer paid twice", refundsEnabled: true });
     assert.equal((await adjust(extra, "lost", { ref, type: "chargeback", amount: extra.amount + 1_00 })).outcome, "conflict");
     const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => row.alert_type === "payment_adjustment_conflict" && row.entity_id.startsWith(extra.id))!;
-    const loss = (alert as unknown as { loss: LossOverRest }).loss;
+    const loss = (alert as unknown as { facts: AlertFacts }).facts;
     assert.deepEqual([loss.left, loss.seller, loss.isExtra], [extra.amount, 0, true]);
     await decideChargedTwice(db, { actor: admin, alertId: alert.id, decision, note: "Checked.", left: extra.amount });
     assert.equal((await getPayment(db, extra.id)).status, decision === "count" ? "refunded" : "confirmed");
@@ -533,7 +532,7 @@ test("a refund of a second charge that Neo did not start is given to staff, and 
   const waiting = (await payoutFor(order.id))!.payout;
   assert.deepEqual([waiting.status, waiting.amount, waiting.reason], ["held", 0, "Neo is checking a refund or chargeback on this payment. The payout can be sent after that."]);
   assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.message), [
-    `The provider reported a refund of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED} ${CHOOSE_REFUND}`]);
+    `The provider reported a refund of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED}`]);
   await decide(payment.id, "leave");
   assert.deepEqual(((after) => [after.status, after.amount])((await payoutFor(order.id))!.payout), ["eligible", payout.amount]);
   await untouched();
@@ -554,7 +553,7 @@ test("a refund of a second charge that Neo did not start is given to staff, and 
   const other = randomUUID();
   assert.equal((await adjust(payment, "succeeded", { ref: other })).outcome, "conflict", "nor for the one that Neo sent under another reference");
   const question = (await db.queryOne<{ id: string; message: string }>("SELECT alert.id, alert.message FROM financial_operations_alerts alert JOIN payment_adjustment_evidence e ON alert.entity_id = e.payment_id || ':' || e.provider_event_id WHERE e.provider_case_reference = $1", [other]))!;
-  assert.match(question.message, /Neo also sent its own refund of NGN 11500\.00 on this payment and waits for the answer\. Poll it first, under "Adjustment attempts"\. If this is the same refund, choose "Leave the order as it is"\./);
+  assert.match(question.message, /Neo also sent its own refund of NGN 11500\.00 on this payment and waits for the answer\. Poll it first, under "Adjustment attempts"\. If this is the same refund, choose "The provider took nothing more"\./);
   await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: question.id, decision: "count", note: "Same amount." }), /Poll it first/);
   await untouched();
   assert.equal((await adjust(payment, "succeeded", { ref: delivered.providerReference })).outcome, "applied");
@@ -787,7 +786,7 @@ test("a chargeback after a second charge leaves the order alone until staff say 
     assert.equal(await reserved(payment.id), 0);
     assert.deepEqual(await noticesFor(payment.id), [], "the seller is not told of a chargeback that may not be theirs");
     assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.message), [
-      `The provider opened a chargeback of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED} ${CHOOSE}`]);
+      `The provider opened a chargeback of NGN 11500.00 on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and the provider did not say which charge it is about. ${UNTOUCHED}`]);
     // Closing the charged-twice alert must not make a later result count against the seller by itself.
     const [twice] = await db.query<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_charged_twice' AND entity_id = $1", [`${payment.id}:tx-2`]);
     await decideChargedTwice(db, { actor: admin, alertId: twice!.id, decision: "close", note: "Settled." });
@@ -1013,7 +1012,7 @@ test("a chargeback that opened before the second charge never leaves the order s
     await send(db, payment, "confirmed", randomUUID(), "tx-2");
     assert.deepEqual(await stateOf(order.id, payment.id), ["disputed", 0, 10_000_00], "it was the only charge then, so the normal hold stays");
     assert.deepEqual((await heldFor(payment.id)).map((alert) => alert.message), [
-      `A chargeback of NGN 11500.00 was already open on payment ${payment.id} for order ${order.orderNumber} when the provider reported a second charge. The order is disputed and the seller's payout is on hold. ${CHOOSE}`]);
+      `A chargeback of NGN 11500.00 was already open on payment ${payment.id} for order ${order.orderNumber} when the provider reported a second charge. The order is disputed and the seller's payout is on hold.`]);
     if (end) await adjust(payment, end, { ref, type: "chargeback" });
     if (end === "lost") assert.match((await heldFor(payment.id))[0]!.message, /The order is disputed and the seller's payout is on hold until you choose\./);
     if (choice) await decide(payment.id, choice);
@@ -1050,7 +1049,7 @@ test("a chargeback that names the order's own charge counts against it without a
   assert.deepEqual(await heldFor(payment.id), []);
 });
 
-test("a choice that does not fit is refused and changes nothing", async () => {
+test("a second refund when nothing is left counts nothing, and gets its own alert to close", async () => {
   const { order, payment } = await chargedTwice();
   await adjust(payment, "succeeded");
   const [first] = await heldFor(payment.id);
@@ -1059,11 +1058,14 @@ test("a choice that does not fit is refused and changes nothing", async () => {
   await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: first!.id, decision: "leave", note: "Changed my mind." }), /already closed/);
   await adjust(payment, "succeeded");
   const [again] = await heldFor(payment.id);
-  await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: again!.id, decision: "count", note: "Both." }), /does not fit what is left/);
-  assert.equal((await heldFor(payment.id)).length, 1, "the question stays open");
-  await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: again!.id, decision: "close", note: "Skip it." }), /needs a choice/);
+  await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: again!.id, decision: "count", note: "Both." }), /NGN 0\.00 of this payment is left now/);
   await assert.rejects(decideChargedTwice(db, { actor: { actorType: "user", actorId: shop.buyerId }, alertId: again!.id, decision: "leave", note: "Not staff." }), /admin access is required/);
-  await decide(payment.id, "leave");
+  assert.equal((await heldFor(payment.id)).length, 1, "the question stays open");
+  await decideChargedTwice(db, { actor: admin, alertId: again!.id, decision: "count", left: 0, note: "Both." });
+  assert.deepEqual(await heldFor(payment.id), []);
+  const conflict = (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND status = 'open' AND entity_id LIKE $1 || ':%'", [payment.id]))!;
+  await decideChargedTwice(db, { actor: admin, alertId: conflict.id, decision: "close", left: 0, note: "Neo has it already." });
+  assert.deepEqual(await stateOf(order.id, payment.id), ["refunded", 0, 0]);
 });
 
 test("a refund that came before the second charge is named in the alert, so staff do not refund twice", async () => {
@@ -1343,8 +1345,8 @@ test("a refund that Neo already counted is not taken from the seller again", asy
       assert.equal(await owed(refund.payment.id, "merchant"), refund.left, label);
     }
     if (isUnknown) {
-      assert.match((await heldFor(refund.payment.id))[0]!.message, name.includes("poll") ? /waits for the answer\. Poll it first/ : /Neo also sent its own refund of NGN [\d.]+ on this payment and already counted it\. If this is the same refund, choose "Leave the order as it is"\./);
-      await decide(refund.payment.id, "leave");
+      assert.match((await heldFor(refund.payment.id))[0]!.message, name.includes("poll") ? /waits for the answer\. Poll it first/ : /Neo also sent its own refund of NGN [\d.]+ on this payment and already counted it\. If this is the same refund, choose "The provider took nothing more"\./);
+      await decide(refund.payment.id, "close");
       assert.equal(await owed(refund.payment.id, "merchant"), refund.left, label);
     }
   }
