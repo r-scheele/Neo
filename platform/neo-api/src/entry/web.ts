@@ -113,7 +113,7 @@ import {
 } from "../shared/identity";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { createOutboxWhatsAppProvider } from "../shared/provider-runtime";
-import { decideChargedTwice, type ChargedTwiceDecision, type LossOverRest } from "../commerce/payment-adjustments";
+import { decideChargedTwice, settleMaybeSentRefund, type ChargedTwiceDecision, type LossOverRest, type MaybeSentRefund } from "../commerce/payment-adjustments";
 import { parseWhatsAppNumberRoutes } from "../shared/whatsapp-routing";
 import { privacyRequestsForReview, reviewPrivacyRequest, type PrivacyRequestRecord } from "../shared/privacy";
 import {
@@ -1104,6 +1104,13 @@ async function adminWebResponse(
         return redirectResponse("/admin/payment-adjustments");
       }
       const provider = request?.paymentProvider ?? createPaymentProviderFromEnv(env);
+      if (form.get("action") === "settle_refund") {
+        const answer = form.get("answer") ?? "";
+        if (answer !== "found" && answer !== "absent") throw new Error("Choose what the provider showed about this refund.");
+        await settleMaybeSentRefund(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: required(form.get("attemptId") ?? undefined, "Refund attempt"), provider, answer,
+          reference: form.get("reference") ?? undefined, note: form.get("note") ?? "" });
+        return redirectResponse("/admin/payment-adjustments");
+      }
       if (form.get("action") === "poll") {
         await pollPaymentAdjustmentAttempt(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: required(form.get("attemptId") ?? undefined, "Refund attempt"), provider, note: required(form.get("note") ?? undefined, "Polling note") });
         return redirectResponse("/admin/payment-adjustments");
@@ -4723,12 +4730,31 @@ function lossOverRestForm(alert: Record<string, unknown>, { event, left, seller,
     ${choices.map(([value, label, effect]) => `<p>${effect}</p><button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</form>`;
 }
 
+/** Neo asked for this refund and got no result. Staff look at the provider and say if it is there. */
+function maybeSentRefundForm({ attempt, isExtra, absentFrom, noReference }: MaybeSentRefund, csrfToken?: string): string {
+  const money = (amount: number) => escapeHtml(`${attempt.currency} ${(amount / 100).toFixed(2)}`), total = money(attempt.amount), seller = money(attempt.owners.merchant);
+  const form = (answer: string, label: string, effect: string, fields = "") => `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="settle_refund"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}">
+    ${fields}<label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
+    <p>${effect}</p><button class="secondary" type="submit" name="answer" value="${answer}">${label}</button></form>`;
+  const found = `Neo asks the provider about this reference and sends no money: if the refund succeeded, ${total} counts as paid back to the buyer ${isExtra
+    ? "and the seller's order and payout do not change" : `and the seller loses their share of ${seller}`}; if it failed, ${total} is free again.`;
+  const absent = `Neo ends this refund as failed and frees its ${total}, ${isExtra ? "which stays held for the buyer" : `the normal checks decide if the seller can get their share of ${seller}`}, and you can queue a new refund; if this one was made after all, the buyer can get ${total} twice.`;
+  return `<p class="muted">Payment ${escapeHtml(attempt.paymentId)}. Neo asked ${escapeHtml(titleCase(attempt.provider))} for this refund of ${total} on ${escapeHtml(formatDateTime(attempt.startedAt ?? attempt.createdAt))} and got no result. Look for it there first${attempt.provider === "paystack" ? "" : ", because Neo cannot search there itself"}. Its note is ${escapeHtml(attempt.idempotencyKey)}.</p>
+    ${noReference ? `<p>${escapeHtml(noReference)}. If you find the refund there, do not say that it is not there: the buyer could get the money twice. Leave it as it is. The money stays on hold until Neo gets the result from the provider.</p>`
+      : form("found", "The refund is at the provider", found, `<label>The provider's reference of the refund <input name="reference" required></label>`)}
+    ${Date.now() < Date.parse(absentFrom) ? `<p class="muted">If the provider has no such refund, you can say so here from ${escapeHtml(formatDateTime(absentFrom))}, one day after Neo asked. Until then it can still show up there.</p>`
+      : form("absent", "The provider has no such refund", absent)}`;
+}
+
 function renderAdminPaymentAdjustmentsPage(
   page: Awaited<ReturnType<typeof paymentAdjustmentOperationsPage>>,
   session: AdminSessionContext,
   error?: string,
   csrfToken?: string,
 ): string {
+  // Each refund without a result has its form at its alert. One from an earlier version can have no alert.
+  const maybeSent = (alert: Record<string, unknown>) => alert.alert_type === "refund_outcome_unknown" ? page.maybeSent.find(({ attempt }) => attempt.id === alert.entity_id) : undefined;
+  const withoutAlert = page.maybeSent.filter((refund) => !page.alerts.some((alert) => maybeSent(alert) === refund));
   return pageShell("Refunds and chargebacks", `<main class="seller-shell">${adminSidebar("payment-adjustments")}<section class="seller-main">
     <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Refunds and chargebacks</h1><p class="lede">Provider commands remain separate from buyer intake. Signed provider evidence posts the compensating ledger entry and converges payment, order, reserve, and payout state.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
@@ -4739,7 +4765,8 @@ function renderAdminPaymentAdjustmentsPage(
         <label>Merchant NGN <input name="merchantAmount" inputmode="decimal"></label><label>Creator NGN <input name="creatorAmount" inputmode="decimal"></label>
         <label>Courier NGN <input name="courierAmount" inputmode="decimal"></label><label>Neo NGN <input name="neoAmount" inputmode="decimal"></label></details>
       <button class="primary" type="submit">Check balances and queue provider refund</button></form></section>
-    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>${chargedTwiceForm(alert, csrfToken)}`).join("")}</section>` : ""}
+    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>${maybeSent(alert) ? maybeSentRefundForm(maybeSent(alert)!, csrfToken) : chargedTwiceForm(alert, csrfToken)}`).join("")}</section>` : ""}
+    ${withoutAlert.length ? `<section class="seller-panel"><h2>Refunds without a result</h2>${withoutAlert.map((refund) => maybeSentRefundForm(refund, csrfToken)).join("")}</section>` : ""}
     ${page.negativeBalances.length ? `<section class="seller-panel"><h2>Outstanding recovery balances</h2>${page.negativeBalances.map((balance) => `<p><strong>${escapeHtml(titleCase(String(balance.owner_type)))}</strong> ${escapeHtml(String(balance.owner_id))} · ${formatPrice(Number(balance.amount), String(balance.currency))}</p>`).join("")}</section>` : ""}
     <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><button class="secondary" type="submit">Poll provider without replay</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
     <section class="seller-panel"><h2>Immutable provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>

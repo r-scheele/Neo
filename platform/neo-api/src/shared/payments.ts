@@ -174,6 +174,8 @@ export type PaymentRefundStatusResult = {
   currency?: Currency;
   observedAt: string;
   rawPayload: unknown;
+  /** What else the provider says about this refund, to check a reference that a person typed. `note` is the key that Neo sent with it. */
+  details?: { amount?: number; transactionId?: string; paymentReference?: string; note?: string };
 };
 
 export type PaymentProvider = {
@@ -206,7 +208,10 @@ export type PaymentProvider = {
   }): PaymentRefundResult | Promise<PaymentRefundResult>;
   getRefundBalance?(currency: Currency): PaymentProviderBalance | Promise<PaymentProviderBalance>;
   getRefundStatus?(request: { providerReference: string; idempotencyKey: string; timeoutMs?: number }): PaymentRefundStatusResult | Promise<PaymentRefundStatusResult>;
-  /** Looks for a refund whose answer never arrived. Only for a provider that documents how. Finding nothing does not prove that there is none. */
+  /**
+   * Looks for a refund whose answer never arrived. Only for a provider that documents how. Finding nothing does not prove that there
+   * is none. It throws when it could not search everything, or when what it found does not fit, so that nobody takes that for nothing.
+   */
   findRefund?(request: { idempotencyKey: string; amount: number; currency: Currency; startedAt: string }): Promise<PaymentRefundStatusResult | undefined>;
   parseWebhook(payload: unknown): PaymentProviderEvent;
 };
@@ -406,31 +411,38 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
     async getRefundStatus(request) {
       const response = await fetch(`${baseUrl}/refund/${encodeURIComponent(request.providerReference)}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(request.timeoutMs ?? 10_000) });
       if (response.status === 404) return { providerReference: request.providerReference, status: "not_found", observedAt: new Date().toISOString(), rawPayload: { status: 404 } };
-      const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { id?: number | string; refund_reference?: string; status?: string; amount?: number; currency?: string } } | undefined;
+      const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { id?: number | string; refund_reference?: string; status?: string; amount?: number; currency?: string; transaction?: number | string | { id?: number | string; reference?: string }; transaction_reference?: string; merchant_note?: string } } | undefined;
       if (!response.ok || !body?.status || !body.data) throw new Error(`Paystack refund status failed: ${body?.message ?? response.statusText}`);
       const status = paystackRefundStatus(body.data.status);
       const currency = body.data.currency?.toUpperCase();
       // Neo may have asked by the refund's id. The answer can carry another reference as well.
       const reference = String(body.data.id) === request.providerReference ? request.providerReference : String(body.data.refund_reference ?? request.providerReference);
+      const { transaction } = body.data, transactionId = typeof transaction === "object" ? transaction?.id : transaction;
       return { providerReference: reference, status, amount: body.data.amount,
-        currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body };
+        currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body,
+        details: { amount: body.data.amount, transactionId: transactionId === undefined ? undefined : String(transactionId),
+          paymentReference: (typeof transaction === "object" ? transaction?.reference : undefined) ?? body.data.transaction_reference, note: body.data.merchant_note || undefined } };
     },
     async findRefund(request) {
       // Paystack documents no filter by transaction. It does return our merchant note, which is different for every refund by Neo.
       const from = new Date(Date.parse(request.startedAt) - 24 * 60 * 60_000).toISOString();
-      const found: PaymentRefundStatusResult[] = [];
-      for (let page = 1; page <= 20; page++) {
+      const found = new Map<string, PaymentRefundStatusResult>();
+      let isComplete = false;
+      for (let page = 1; page <= 20 && !isComplete; page++) {
         const response = await fetch(`${baseUrl}/refund?${new URLSearchParams({ from, perPage: "100", page: String(page) })}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(10_000) });
         const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ id?: number | string; status?: string; amount?: number | string; currency?: string; merchant_note?: string }> } | undefined;
         if (!response.ok || !body?.status || !Array.isArray(body.data)) throw new Error(`Paystack refund list failed: ${body?.message ?? response.statusText}`);
         for (const item of body.data) {
-          if (item.id === undefined || item.merchant_note !== request.idempotencyKey || Number(item.amount) !== request.amount || item.currency?.toUpperCase() !== request.currency) continue;
-          found.push({ providerReference: String(item.id), status: paystackRefundStatus(item.status), amount: request.amount, currency: request.currency, observedAt: new Date().toISOString(), rawPayload: item });
+          if (item.id === undefined || item.merchant_note !== request.idempotencyKey) continue;
+          if (Number(item.amount) !== request.amount || item.currency?.toUpperCase() !== request.currency) throw new Error(`Paystack has refund ${item.id} with Neo's note, but for another amount or currency`);
+          found.set(String(item.id), { providerReference: String(item.id), status: paystackRefundStatus(item.status), amount: request.amount, currency: request.currency, observedAt: new Date().toISOString(), rawPayload: item });
         }
-        if (body.data.length < 100) break;
+        isComplete = body.data.length < 100;
       }
       // An earlier version of Neo could send one refund twice. Then a person must look.
-      return new Set(found.map((refund) => refund.providerReference)).size === 1 ? found[0] : undefined;
+      if (found.size > 1) throw new Error(`Paystack has more than one refund with Neo's note: ${[...found.keys()].join(", ")}`);
+      if (!found.size && !isComplete) throw new Error("Paystack has more than 2000 refunds since then, and Neo did not read them all");
+      return found.values().next().value;
     },
     parseWebhook(payload) {
       const { rawBody, signature } = paystackWebhookPayload(payload);
