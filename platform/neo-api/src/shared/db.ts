@@ -147,6 +147,7 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
+  #exited = false;
 
   constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
@@ -159,6 +160,12 @@ class PostgresDatabase implements AppDatabase {
     });
     this.#worker.on("error", (error) => {
       for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
+      this.#pending.clear();
+    });
+    // A crashed or terminated worker must never leave callers waiting forever.
+    this.#worker.on("exit", () => {
+      this.#exited = true;
+      for (const pending of this.#pending.values()) pending.reject(new Error("Postgres worker exited."));
       this.#pending.clear();
     });
     this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose });
@@ -232,7 +239,7 @@ class PostgresDatabase implements AppDatabase {
   }
 
   async close(): Promise<void> {
-    try { await this.#ready; await this.#async({ operation: "close" }); }
+    try { await this.#ready; if (!this.#exited) await this.#async({ operation: "close" }); }
     finally { await this.#worker.terminate(); }
   }
 
@@ -248,6 +255,7 @@ class PostgresDatabase implements AppDatabase {
   }
 
   #async(request: WorkerRequest): Promise<WorkerResponse> {
+    if (this.#exited) return Promise.reject(new Error("Postgres worker exited."));
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
