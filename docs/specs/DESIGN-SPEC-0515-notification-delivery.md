@@ -48,8 +48,11 @@ requests. The maximum verification age defaults to 24 hours and can be set with
 - A publisher marks an immediate or scheduled action-required task message with `aboutPause` when
   its subject is the task's pause. Other messages for a paused task wait. An item that would expire
   during the wait follows `expires_before_eligible`.
-- The signed message and its window and command facts commit together. The facts wait in
-  `neo_notification_ingress`, outside the message payload, and a row is deleted once applied.
+- One statement in `receiveInboxEvent` finds an earlier copy, takes the next `receipt_order`, stores the
+  signed message and stores its window and command facts, so they commit together or not at all. Meta gets
+  a 200 only after that commit. Every receipt takes its number from the same row, which stays locked until
+  the commit: numbers become visible in order, and other webhooks wait for one database trip.
+  The facts wait in `neo_notification_ingress`, outside the message payload, and a row is deleted once applied.
   Ingress never waits for the participant lock. It applies the facts when the lock is free, and the
   worker hook, the next send and the next explicit choice apply any that are left, in receipt order.
   Ingress does not provision an identity. Missing, future or duplicate timestamps cannot extend the
