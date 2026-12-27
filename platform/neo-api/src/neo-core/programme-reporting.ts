@@ -90,8 +90,10 @@ export async function authorizeNeoReport(
   const permissions = new Set<NeoWorkspacePermission>(["programme.read", ...selection.metrics.map((metric) => metricPermission[metric])]);
   if (manage) permissions.add("programme.manage");
   for (const ref of new Set(programmes.map((programme) => programme.definition_id))) {
-    for (const permission of permissions) {
-      await resolveNeoCoreTenantContext(db, { ...actor, permission, scope: { type: "application", ref } });
+    // One read returns every permission for this scope, so a role change cannot mix two versions of the role.
+    const { authorization } = await resolveNeoCoreTenantContext(db, { ...actor, permission: "programme.read", scope: { type: "application", ref } });
+    if (![...permissions].every((permission) => authorization.permissions.includes(permission))) {
+      throw new NeoTenantIsolationError("forbidden", "Access denied.");
     }
   }
   return programmes;
