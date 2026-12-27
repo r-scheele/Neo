@@ -6,6 +6,8 @@ import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
+import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
@@ -105,6 +107,10 @@ test("local privacy handlers converge idempotently and prove every postcondition
       ) VALUES ($1, $2, 'Home', 'Privacy Buyer', $3, '1 Private Street', 'Lagos', 'Lagos', 'Nigeria', 'Blue gate', 6.45, 3.39, $4, $5)`,
       ["privacy-address-local-complete", buyer.id, buyer.phoneNumber, "2026-07-28T00:00:00.000Z", "2026-07-28T00:00:00.000Z"],
     );
+    const handoffs = confirmationWebHandoffStore(db, "neo");
+    for (const actorId of [buyer.id, "another-account"]) {
+      await issueScopedWebHandoff({ store: handoffs, claims: handoffClaims(actorId) });
+    }
     const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
     const admin = await createAdmin(db, "2");
     const storage = memoryStorage();
@@ -204,8 +210,29 @@ test("local privacy handlers converge idempotently and prove every postcondition
       "Deleted user",
     );
     assert.ok((await privacyFulfilmentTasksForRequest(db, opened.request.id)).every((task) => task.status === "completed"));
+
+    const handoffOwners = async () => (await db.query<{ actor_id: string }>(
+      "SELECT actor_id FROM platform_pending_confirmations WHERE domain = 'web-handoff' ORDER BY actor_id",
+    )).map((row) => row.actor_id);
+    assert.deepEqual(await handoffOwners(), ["another-account"]);
+    // A row that survived would leave the identity step unproven.
+    const identity = privacyFulfilmentRegistry.find((handler) => handler.category === "identity_profile")!;
+    const subject = { userId: buyer.id, requestId: opened.request.id, phoneNumber: buyer.phoneNumber };
+    const [task] = await privacyFulfilmentTasksForRequest(db, opened.request.id);
+    const proof = () => identity.postcondition(db, { subject, task: task!, now: new Date().toISOString() });
+    assert.equal((await proof()).fulfilled, true);
+    await issueScopedWebHandoff({ store: handoffs, claims: handoffClaims(buyer.id) });
+    assert.equal((await proof()).fulfilled, false);
   });
 });
+
+function handoffClaims(actorId: string) {
+  const issued = Date.now();
+  return {
+    actorId, goalId: `goal:${actorId}`, subjectId: `order:${actorId}`, subjectVersion: "paid:1", purpose: "commerce.seller_handoff_point",
+    route: "whatsapp.commerce", issuedAt: new Date(issued).toISOString(), expiresAt: new Date(issued + 60_000).toISOString(),
+  };
+}
 
 test("funnel keeps anonymous stage totals separate after upgrade and live erasure", async () => {
   const db = openTestDatabase();

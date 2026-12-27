@@ -2,6 +2,8 @@ import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, rec
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
+import type { DeclaredFlow } from "./presentation/flow-selection";
+import { publishedCommerceFlowIds } from "./published-commerce-flows";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -86,6 +88,8 @@ export type RuntimeWorkerDependencies = {
   buyerCheckoutFlowEnabled?: boolean;
   sellerCatalogImportEnabled?: boolean;
   verificationFlowId?: string;
+  /** Where each configured Flow is published. Omit to send the configured ids on every route. */
+  publishedFlows?: readonly DeclaredFlow[];
   identityHashSecret?: string;
   ninVerificationProvider?: NinVerificationProvider;
   uploadStorage?: UploadStorage;
@@ -806,12 +810,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         logisticsDeliveryMode: dependencies.logisticsDeliveryMode,
         appUrl: dependencies.appUrl,
         metaCatalogId: dependencies.metaCatalogId,
-        addressFlowId: dependencies.addressFlowId,
-        paymentFlowId: dependencies.paymentFlowId,
-        buyerCheckoutFlowId: dependencies.buyerCheckoutFlowId,
+        ...publishedCommerceFlowIds(dependencies, dependencies.publishedFlows, inbound.channelRoute),
         buyerCheckoutFlowEnabled: dependencies.buyerCheckoutFlowEnabled,
         sellerCatalogImportEnabled: dependencies.sellerCatalogImportEnabled,
-        verificationFlowId: dependencies.verificationFlowId,
         identityHashSecret: dependencies.identityHashSecret,
         uploadStorage: dependencies.uploadStorage,
         payoutTransfersEnabled: dependencies.payoutTransfersEnabled,
