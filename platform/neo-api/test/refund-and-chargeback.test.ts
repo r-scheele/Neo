@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { randomInt, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test } from "node:test";
 
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/commerce/orders";
-import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, type PaymentRefundCommandPayload } from "../src/commerce/payment-adjustments";
+import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund, recoverStuckRefunds, type PaymentRefundCommandPayload } from "../src/commerce/payment-adjustments";
 import { merchantPayoutReadSnapshot, payoutLedgerForMerchant } from "../src/commerce/payouts";
+import { createAppServer } from "../src/entry/dev-server";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { OrderStatus } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
+import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { queuePayoutTransfer } from "../src/shared/payout-execution";
 import { createMockPayoutProvider } from "../src/shared/payout-provider";
 
@@ -94,11 +97,11 @@ const wantsRefund = (sale: Sale) => db.execute("UPDATE orders SET status = 'refu
 const attemptOf = async (queued: Awaited<ReturnType<typeof ask>>) => await getPaymentAdjustmentAttempt(db, queued.attempt.id);
 
 /** Runs the queue until nothing is due, as the worker does. `later` moves its clock. */
-async function work(at: Bank, { later = 0, enabled = true } = {}) {
+async function work(at: Bank, { later = 0, enabled = true, on = db } = {}) {
   for (let turn = 0; turn < 20; turn++) {
     const now = new Date(Date.now() + later + 5_000).toISOString();
-    const { outbox } = await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: async (command) => command.commandType === "payment_refund"
-      ? await deliverPaymentRefundCommand(db, command as OutboxCommand<PaymentRefundCommandPayload>, at.provider, enabled) : undefined }, { now });
+    const { outbox } = await runDurableWorkerOnce(on, { inbox: () => undefined, outbox: async (command) => command.commandType === "payment_refund"
+      ? await deliverPaymentRefundCommand(on, command as OutboxCommand<PaymentRefundCommandPayload>, at.provider, enabled) : undefined }, { now });
     // One that was put back waits by the real clock, so this one would take it again and again.
     if (!outbox || outbox.status === "pending") return;
   }
@@ -355,7 +358,7 @@ test("Neo finds a Paystack refund whose answer never arrived by its own note, an
     assert.equal((await getOutboxCommand(db, real.queued.command.id)).status, "completed");
     assert.deepEqual(await alertsFor(real.sale, "refund_outcome_unknown", real.queued.attempt.id), [], "staff need not look any more");
     assert.equal((await stateOf(real.sale)).reserves, reserves);
-    assert.deepEqual([...real.calls.lists[0]!.searchParams.keys()], ["from", "perPage", "page"], "only what Paystack documents");
+    assert.deepEqual([...real.calls.lists[0]!.searchParams.keys()], ["from", "to", "perPage", "page"], "only what Paystack documents");
   });
   await t.test("after the worker stopped during the call", async () => {
     const real = await realProvider("paystack", { post: () => Response.json({ status: true, data: { id: 72, status: "pending" } }), list: () => [{ id: 72, status: "pending", amount: PART, currency: "NGN", merchant_note: real.key }] });
@@ -386,7 +389,7 @@ test("Neo does not take over a Paystack refund when it is not sure, and stops lo
     assert.deepEqual([real.calls.posts, real.calls.lists.length], [1, 1]);
     assert.equal((await attemptOf(real.queued)).providerReference, undefined);
     assert.equal((await getOutboxCommand(db, real.queued.command.id)).status, "pending", "it looks again later");
-    await db.execute("UPDATE payment_adjustment_attempts SET started_at = $1 WHERE id = $2", [new Date(Date.now() - 25 * HOUR).toISOString(), real.queued.attempt.id]);
+    await db.execute("UPDATE payment_adjustment_attempts SET updated_at = $1 WHERE id = $2", [new Date(Date.now() - 25 * HOUR).toISOString(), real.queued.attempt.id]);
     await real.run(2 * HOUR);
     await real.run(3 * HOUR);
     assert.deepEqual([real.calls.posts, real.calls.lists.length], [1, 2]);
@@ -432,6 +435,408 @@ test("staff hear once that an order on its way lost its payment, also when a ref
   await report(sale, "succeeded", { amount: FULL - PART, ref: `refund-${queued.attempt.idempotencyKey}` });
   assert.equal((await alertsFor(sale, "order_lost_its_payment")).length, 1);
   assert.equal((await alertsFor(sale, "refund_exceeded_payment")).length, 1);
+});
+
+// ---- Errors of the database ----
+
+type Fault = "before" | "after" | "twice" | "gone" | "lock lost";
+/** Breaks the database at its n-th call from now on: once, two times in a row, for the rest, or only the connection that holds the lock. */
+function breakDatabase(kind: Fault, at: number) {
+  const real = { query: db.query, execute: db.execute, transaction: db.transaction, withAdvisoryLock: db.withAdvisoryLock };
+  const inTransaction = new AsyncLocalStorage<true>(), inLock = new AsyncLocalStorage<{ isDead: boolean }>();
+  const state = { calls: 0, isHit: false };
+  const next = () => {
+    const call = ++state.calls, lock = inLock.getStore();
+    let isBad = kind === "gone" ? call >= at : call === at || (kind === "twice" && call === at + 1);
+    state.isHit ||= isBad;
+    if (kind === "lock lost" && lock) isBad = lock.isDead ||= isBad;
+    const check = (isDone: boolean) => { if (isBad && (isDone || kind !== "after")) throw new Error("Connection terminated unexpectedly"); };
+    return { before: () => check(false), after: () => check(true) };
+  };
+  const call = async (action: () => Promise<unknown>) => { const step = next(); step.before(); const value = await action(); step.after(); return value; };
+  Object.assign(db, {
+    query: (sql: string, values?: unknown[]) => call(() => real.query.call(db, sql, values)),
+    execute: (sql: string, values?: unknown[]) => call(() => real.execute.call(db, sql, values)),
+    transaction: async (action: (on: AppDatabase) => Promise<unknown>) => {
+      if (inTransaction.getStore()) return await real.transaction.call(db, action);
+      await call(async () => undefined);
+      let commit!: ReturnType<typeof next>;
+      const value = await real.transaction.call(db, async (on) => { const result = await inTransaction.run(true, async () => await action(on)); commit = next(); commit.before(); return result; });
+      commit.after();
+      return value;
+    },
+    withAdvisoryLock: async (key: string, action: () => Promise<unknown>) => await inLock.run(inLock.getStore() ?? { isDead: false }, async () => {
+      const lock = next();
+      lock.before();
+      try { return await real.withAdvisoryLock.call(db, key, async () => { lock.after(); return await action(); }); }
+      finally { await call(async () => undefined); }
+    }),
+  });
+  return { state, repair: () => { for (const key of Object.keys(real)) delete (db as unknown as Record<string, unknown>)[key]; } };
+}
+
+/** A provider whose list of refunds can be searched. `isMade` says if it made the refund that it was asked for. */
+function searchable(answer: Answer, isMade = true) {
+  const at = Object.assign(bank(answer), { searches: 0, isMade, found: "pending" as "pending" | "succeeded" });
+  at.provider.findRefund = async ({ idempotencyKey }) => {
+    at.searches++;
+    return at.isMade && at.sent.some((refund) => refund.key === idempotencyKey) ? { providerReference: `refund-${idempotencyKey}`, status: at.found, observedAt: new Date().toISOString(), rawPayload: {} } : undefined;
+  };
+  return at;
+}
+
+for (const [name, answer, kinds] of [
+  ["the provider made it but gave no answer", http(503, "Service Temporarily Unavailable"), ["before", "after", "twice", "gone", "lock lost"]],
+  ["the provider took it", "pending", ["before"]],
+] as Array<[string, Answer, Fault[]]>) for (const kind of kinds) test(`an error at any database call of a delivery neither loses the refund nor sends it twice: ${name}, ${kind}`, async () => {
+  let call = 1;
+  for (; ; call++) {
+    const sale = await sell("paid"), at = searchable(answer);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    const broken = breakDatabase(kind, call);
+    await work(at).catch((error: Error) => assert.match(error.message, /^Connection terminated/)).finally(broken.repair);
+    if (!broken.state.isHit) break;
+    assert.notEqual((await getOutboxCommand(db, queued.command.id)).status, "dead_letter", `call ${call}`);
+    if ((await attemptOf(queued)).status === "reconciling" && !(await attemptOf(queued)).providerReference) {
+      assert.equal((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length, 1, `call ${call}: staff are told`);
+    }
+    for (const later of [90_000, HOUR, 2 * HOUR]) await work(at, { later });
+    const attempt = await attemptOf(queued);
+    assert.deepEqual([at.sent.length, attempt.status, attempt.providerReference], [1, "reconciling", `refund-${queued.attempt.idempotencyKey}`], `call ${call}`);
+    // When only the answer could not be saved, staff were told to look for this reference, and the provider's event ends it.
+    const isTold = (await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length === 1;
+    assert.equal((await getOutboxCommand(db, queued.command.id)).status, isTold ? "reconciling" : "completed", `call ${call}`);
+    if (isTold) assert.equal(answer, "pending", `call ${call}: a refund that was found needs no person`);
+  }
+  assert.ok(call > 25, "every call was broken once");
+});
+
+test("an error at any database call of a search does not lose what the search found, nor count it twice", async (t) => {
+  for (const kind of ["before", "after", "gone"] as const) await t.test(kind, async () => {
+    let call = 1;
+    for (; ; call++) {
+      const sale = await sell("paid"), at = searchable(http(503, "Service Temporarily Unavailable"));
+      at.found = "succeeded";
+      await wantsRefund(sale);
+      const queued = await ask(sale, at);
+      await work(at);
+      const broken = breakDatabase(kind, call);
+      await work(at, { later: HOUR }).catch((error: Error) => assert.match(error.message, /^Connection terminated/)).finally(broken.repair);
+      if (!broken.state.isHit) break;
+      assert.notEqual((await getOutboxCommand(db, queued.command.id)).status, "dead_letter", `call ${call}`);
+      for (const later of [HOUR + 90_000, 2 * HOUR]) await work(at, { later });
+      assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], [1, "succeeded", "completed"], `call ${call}`);
+      assert.deepEqual([await owed(sale, "psp_clearing"), (await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length], [0, 0], `call ${call}`);
+    }
+    assert.ok(call > 40, "every call was broken once");
+  });
+});
+
+test("a refund that was made at once is counted, also when that could not be saved the first time", async () => {
+  const sale = await sell(), at = bank("succeeded");
+  await wantsRefund(sale);
+  const queued = await ask(sale, at), { execute } = db;
+  let isBroken = true;
+  db.execute = async (sql, values) => { if (isBroken && sql.includes("INSERT INTO payment_adjustment_evidence")) { isBroken = false; throw new Error("deadlock detected"); } return await execute.call(db, sql, values); };
+  try { await work(at); } finally { delete (db as Partial<AppDatabase>).execute; }
+  assert.deepEqual([isBroken, at.sent.length, (await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], [false, 1, "succeeded", "completed"]);
+  assert.deepEqual(await stateOf(sale), refunded);
+});
+
+test("a refund of a provider that Neo no longer uses is told to staff, and not looked for elsewhere", async () => {
+  const at = searchable("pending"), { sale, queued } = await oldRow(at, ["processing", "dead_letter", true]);
+  await db.execute("UPDATE payment_adjustment_attempts SET provider = 'flutterwave' WHERE id = $1", [queued.attempt.id]);
+  await recoverStuckRefunds(db);
+  await work(at);
+  assert.deepEqual([at.sent.length, at.searches], [1, 0]);
+  await assertMaybeSent(sale, queued);
+  assert.doesNotMatch((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id))[0]!.message, /Neo looks for it/);
+});
+
+test("the alert about a stuck refund closes when the refund ended without being sent", async () => {
+  const sale = await sell(), at = bank("pending", 1);
+  await wantsRefund(sale);
+  const queued = await ask(sale, { ...at, provider: { ...at.provider, getRefundBalance: (currency) => ({ currency, available: Number.MAX_SAFE_INTEGER, observedAt: new Date().toISOString() }) } });
+  await db.execute(`INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, status, message, details_json, created_at)
+    VALUES ($1, 'refund_stuck', 'payment_adjustment_attempt', $2, 'critical', 'open', 'A test', '{}', $3)`, [randomUUID(), queued.attempt.id, new Date().toISOString()]);
+  await work(at);
+  assert.deepEqual([(await attemptOf(queued)).status, await alertsFor(sale, "refund_stuck", queued.attempt.id)], ["failed", []]);
+});
+
+test("an unclear answer about the balance is not taken for a sent refund", async () => {
+  const sale = await sell(), at = bank();
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  at.balanceError = new AmbiguousProviderError("The balance did not arrive in time.");
+  await work(at);
+  assert.deepEqual([(await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], ["queued", "pending"]);
+  at.balanceError = undefined;
+  await work(at, { later: HOUR });
+  assert.equal(at.sent.length, 1);
+});
+
+test("when the search fails, staff read why the refund is unclear and not why the search failed", async () => {
+  const sale = await sell(), at = searchable("pending");
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  await work(at);
+  await workerDied(queued);
+  at.provider.findRefund = async () => { throw new Error("the list does not answer"); };
+  await work(at);
+  assert.match((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id))[0]!.message, /does not know if it was made: The worker stopped before the provider's answer was saved\./);
+});
+
+test("a reference that came with an unclear answer is kept", async () => {
+  const sale = await sell(), at = bank("timeout");
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  await work(at);
+  assert.equal((await attemptOf(queued)).providerReference, `refund-${queued.attempt.idempotencyKey}`);
+});
+
+test("while the database stays unreachable the refund waits, and after two hours a developer is told", async () => {
+  const sale = await sell(), at = searchable("pending");
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  const unreachable = async (later: number) => {
+    const { withAdvisoryLock } = db;
+    db.withAdvisoryLock = async (key, action) => { if (key.startsWith("payment-adjustment:")) throw new Error("remaining connection slots are reserved"); return await withAdvisoryLock.call(db, key, action) as never; };
+    try { await work(at, { later }); } finally { delete (db as Partial<AppDatabase>).withAdvisoryLock; }
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], [0, "queued", "pending"]);
+    return await alertsFor(sale, "refund_stuck", queued.attempt.id);
+  };
+  assert.deepEqual(await unreachable(0), []);
+  await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.now() - 3 * HOUR).toISOString() }), queued.command.id]);
+  const [alert] = await unreachable(HOUR);
+  assert.match(alert!.message, /Do not send the money again before a developer has looked at it/);
+  at.answer = http(503, "Service Temporarily Unavailable");
+  await work(at, { later: 2 * HOUR });
+  assert.deepEqual((await getOutboxCommand(db, queued.command.id)).response, {}, "the two hours do not go on while Neo looks for the refund");
+  await report(sale, "succeeded", { ref: `refund-${queued.attempt.idempotencyKey}` });
+  assert.deepEqual(await alertsFor(sale, "refund_stuck", queued.attempt.id), [], "it closes with the refund");
+});
+
+test("a worker that lost its connection during the call still saves the reference, although another worker already told staff", async () => {
+  const sale = await sell(), at = searchable("pending", false);
+  await wantsRefund(sale);
+  const queued = await ask(sale, at), { createRefund } = at.provider, { withAdvisoryLock, execute } = db;
+  at.provider.createRefund = async (request) => {
+    delete (db as Partial<AppDatabase>).withAdvisoryLock;
+    await assert.rejects(deliverPaymentRefundCommand(db, queued.command, at.provider, true), /worker stopped before the provider's answer/);
+    db.execute = async () => { delete (db as Partial<AppDatabase>).execute; throw new Error("Connection terminated unexpectedly"); };
+    return await createRefund!.call(at.provider, request);
+  };
+  // The first lock is the one of the connection that dies, so it holds nothing back.
+  db.withAdvisoryLock = async (key, action) => key.startsWith("payment-adjustment:") ? await action() : await withAdvisoryLock.call(db, key, action) as never;
+  try { await assert.rejects(deliverPaymentRefundCommand(db, queued.command, at.provider, true), AmbiguousProviderError); }
+  finally { delete (db as Partial<AppDatabase>).withAdvisoryLock; db.execute = execute; delete (db as Partial<AppDatabase>).execute; }
+  assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await attemptOf(queued)).providerReference], [1, "reconciling", `refund-${queued.attempt.idempotencyKey}`]);
+});
+
+for (const hasEnded of [true, false]) test(`a worker that lost its connection does not put back a refund that another worker sent meanwhile, which ${hasEnded ? "has saved it" : "still waits for the answer"}`, async () => {
+  const sale = await sell(), at = searchable(http(503, "Service Temporarily Unavailable"));
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  const slow = { ...at.provider, getRefundBalance: async (currency: "NGN") => {
+    // This worker's lock is gone while it still asks for the balance, and its lease ends.
+    await deliverPaymentRefundCommand(db, queued.command, at.provider, true).catch(() => undefined);
+    if (!hasEnded) await workerDied(queued);
+    return await at.provider.getRefundBalance!(currency);
+  } } as PaymentProvider;
+  const { withAdvisoryLock } = db;
+  let locks = 0;
+  db.withAdvisoryLock = async (key, action) => key.startsWith("payment-adjustment:") && ++locks === 1 ? await action() : await withAdvisoryLock.call(db, key, action) as never;
+  try { await deliverPaymentRefundCommand(db, queued.command, slow, true).catch(() => undefined); } finally { delete (db as Partial<AppDatabase>).withAdvisoryLock; }
+  assert.deepEqual([at.sent.length, (await attemptOf(queued)).status], [1, "reconciling"]);
+  await work(at, { later: HOUR });
+  assert.deepEqual([at.sent.length, (await attemptOf(queued)).providerReference], [1, `refund-${queued.attempt.idempotencyKey}`]);
+});
+
+// ---- The search ----
+
+/** What somebody else does during a search. It must not have to wait until the search ends. */
+const meanwhile = (action: Promise<unknown>) => Promise.race([action, new Promise<string>((resolve) => { setTimeout(resolve, 5_000, "waited for the search"); })]);
+
+test("a reference that arrives while Neo looks for a refund stays", async () => {
+  const sale = await sell(), at = searchable(http(503, "Service Temporarily Unavailable"));
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  await work(at);
+  const search = at.provider.findRefund!;
+  at.provider.findRefund = async (request) => { await meanwhile(report(sale, "pending", { ref: "TRF_event", on: peer })); return await search(request); };
+  await work(at, { later: HOUR });
+  assert.deepEqual([(await attemptOf(queued)).providerReference, (await getOutboxCommand(db, queued.command.id)).status], ["TRF_event", "completed"]);
+});
+
+test("events and staff go on while Neo looks for a refund, and what they did stays", async () => {
+  const sale = await sell(), at = searchable(http(503, "Service Temporarily Unavailable"));
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  await work(at);
+  const search = at.provider.findRefund!;
+  let outcome: unknown;
+  at.provider.findRefund = async (request) => {
+    outcome = await meanwhile(report(sale, "succeeded", { ref: `refund-${queued.attempt.idempotencyKey}`, on: peer }).then((result) => result.outcome));
+    return await search(request);
+  };
+  await work(at, { later: HOUR });
+  assert.equal(outcome, "applied");
+  assert.deepEqual([(await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], ["succeeded", "completed"]);
+  assert.deepEqual(await stateOf(sale), refunded);
+});
+
+test("when a search takes longer than the worker may hold the command, the next worker takes over without an error", async (t) => {
+  for (const isMade of [true, false]) await t.test(`the provider made it: ${isMade}`, async () => {
+    const sale = await sell(), at = searchable(http(503, "Service Temporarily Unavailable"), isMade);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await work(at);
+    const search = at.provider.findRefund!;
+    const slow = { ...at, provider: { ...at.provider, findRefund: async (request) => {
+      assert.notEqual(await meanwhile(work(at, { later: HOUR + 60_000, on: peer })), "waited for the search");
+      return await search(request);
+    } } as PaymentProvider };
+    await work(slow, { later: HOUR });
+    assert.equal(at.searches, 2);
+    assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], [1, "reconciling", isMade ? "completed" : "pending"]);
+    assert.equal((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length, isMade ? 0 : 1);
+  });
+});
+
+test("one search takes at most ten seconds in total, however many pages there are", async () => {
+  const other = { id: 1, status: "processed", amount: PART, currency: "NGN", merchant_note: "another" };
+  const real = await realProvider("paystack", { post: unavailable, list: () => Array.from({ length: 100 }, () => other) });
+  await real.run();
+  const { timeout } = AbortSignal, limits: number[] = [];
+  AbortSignal.timeout = (ms) => { limits.push(ms); return timeout.call(AbortSignal, ms); };
+  try { await real.run(HOUR); } finally { AbortSignal.timeout = timeout; }
+  assert.deepEqual([limits, real.calls.lists.length], [[10_000], 20]);
+});
+
+// ---- Refunds that earlier versions left behind ----
+
+const OLD_ROWS = [
+  ["processing", "dead_letter", true], ["processing", "reconciling", true], ["reconciling", "reconciling", true], ["reconciling", "dead_letter", true], ["queued", "dead_letter", true], ["queued", "dead_letter", false],
+] as const;
+/** What an earlier version left when a database error or a lost answer ended the command: nobody was told, and nothing runs. */
+async function oldRow(at: Bank, [status, command, hasStarted]: typeof OLD_ROWS[number]) {
+  const sale = await sell();
+  await wantsRefund(sale);
+  const queued = await ask(sale, at), then = new Date(Date.now() - 90 * 24 * HOUR).toISOString();
+  await db.execute("UPDATE payment_adjustment_attempts SET status = $1, started_at = $2, updated_at = $3 WHERE id = $4", [status, hasStarted ? then : null, then, queued.attempt.id]);
+  await db.execute("UPDATE outbox_commands SET status = $1, error_message = 'deadlock detected', updated_at = $2 WHERE id = $3", [command, then, queued.command.id]);
+  if (hasStarted) at.sent.push({ amount: FULL, key: queued.attempt.idempotencyKey });
+  return { sale, queued };
+}
+
+test("a refund that an earlier version left without a result goes on, and is never sent a second time", async (t) => {
+  for (const row of OLD_ROWS.filter((kind) => kind[2])) for (const isMade of [true, false]) await t.test(`${row.join(", ")}, the provider made it: ${isMade}`, async () => {
+    const at = searchable("pending", isMade), { sale, queued } = await oldRow(at, row);
+    assert.equal(await recoverStuckRefunds(db), 1);
+    await work(at);
+    const attempt = await attemptOf(queued);
+    assert.deepEqual([at.sent.length, at.searches, attempt.status, attempt.providerReference], [1, 1, "reconciling", isMade ? `refund-${queued.attempt.idempotencyKey}` : undefined]);
+    assert.equal((await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length, isMade ? 0 : 1);
+    if (isMade) return;
+    await work(at, { later: HOUR });
+    assert.equal(at.searches, 2, "it has a whole day to be found, although it is old");
+    await db.execute("UPDATE payment_adjustment_attempts SET updated_at = $1 WHERE id = $2", [new Date(Date.now() - 25 * HOUR).toISOString(), queued.attempt.id]);
+    await work(at, { later: 2 * HOUR });
+    await assertMaybeSent(sale, queued);
+    assert.equal(await recoverStuckRefunds(db), 0, "staff know about it, so it does not start again");
+  });
+});
+
+test("an old refund that was certainly never sent ends, and staff can repeat it", async () => {
+  const at = searchable("pending"), { sale, queued } = await oldRow(at, ["queued", "dead_letter", false]);
+  assert.equal(await recoverStuckRefunds(db), 1);
+  assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await stateOf(sale)).reserves], [0, "failed", 0]);
+  assert.match((await alertsFor(sale, "refund_not_sent", queued.attempt.id))[0]!.message, /an error had stopped it before it was sent \(deadlock detected\)\. Nothing went back to the buyer/);
+  assert.equal(await recoverStuckRefunds(db), 0);
+  assert.equal((await ask(sale, at)).duplicate, false);
+  await work(at);
+  assert.equal(at.sent.length, 1);
+});
+
+test("a refund that had started is not sent, also when its row says that it waits", async () => {
+  const at = searchable("pending", false), { sale, queued } = await oldRow(at, ["queued", "dead_letter", true]);
+  await db.execute("UPDATE outbox_commands SET status = 'retry', next_attempt_at = created_at WHERE id = $1", [queued.command.id]);
+  await work(at);
+  assert.deepEqual([at.sent.length, at.searches, (await alertsFor(sale, "refund_outcome_unknown", queued.attempt.id)).length], [1, 1, 1]);
+});
+
+test("an old refund whose result arrives just before Neo takes it up stays as it is", async () => {
+  const at = searchable("pending"), { sale, queued } = await oldRow(at, ["processing", "dead_letter", true]), { withAdvisoryLock } = db;
+  db.withAdvisoryLock = async (key, action) => {
+    delete (db as Partial<AppDatabase>).withAdvisoryLock;
+    await report(sale, "succeeded", { ref: `refund-${queued.attempt.idempotencyKey}`, on: peer });
+    return await withAdvisoryLock.call(db, key, action) as never;
+  };
+  try { assert.equal(await recoverStuckRefunds(db), 1); } finally { delete (db as Partial<AppDatabase>).withAdvisoryLock; }
+  assert.deepEqual([(await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], ["succeeded", "dead_letter"]);
+});
+
+test("the worker takes up old refunds when it starts", async () => {
+  const at = searchable("pending"), { queued } = await oldRow(at, ["queued", "dead_letter", false]);
+  let isDone!: () => void;
+  const firstRound = new Promise<void>((resolve) => { isDone = resolve; });
+  const server = createAppServer({ db, paymentProvider: at.provider, onWorkerStateChange: (isRunning) => { if (!isRunning) isDone(); }, env: { APP_ENV: "test", APP_URL: "http://localhost", PROCESS_ROLE: "worker",
+    MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, RUN_LIVE_INTEGRATION_TESTS: false } });
+  server.listen(0, "127.0.0.1");
+  try { await firstRound; } finally { await new Promise((resolve) => { server.close(resolve); }); }
+  assert.equal((await attemptOf(queued)).status, "failed");
+});
+
+test("many old refunds reach staff a few at a time, and one that cannot go on does not stop the others", async () => {
+  const at = searchable("pending"), rows = [];
+  for (let index = 0; index < 7; index++) rows.push(await oldRow(at, OLD_ROWS[index % 2 ? 0 : 5]!));
+  const first = rows[0]!, { transaction } = db;
+  let isBroken = true;
+  db.transaction = async (action, options) => { if (isBroken) { isBroken = false; throw new Error("deadlock detected"); } return await transaction.call(db, action, options) as never; };
+  try { assert.equal(await recoverStuckRefunds(db), 5); } finally { delete (db as Partial<AppDatabase>).transaction; }
+  assert.equal((await alertsFor(first.sale, "refund_stuck", first.queued.attempt.id)).length, 1);
+  assert.deepEqual([await recoverStuckRefunds(db), await recoverStuckRefunds(db)], [2, 0]);
+  // A refund that runs in the normal way is not touched, and looking costs one question to the database.
+  const sale = await sell();
+  await wantsRefund(sale);
+  const queued = await ask(sale, at), broken = breakDatabase("before", 0);
+  try { assert.equal(await recoverStuckRefunds(db), 0); } finally { broken.repair(); }
+  assert.deepEqual([broken.state.calls, (await attemptOf(queued)).updatedAt], [1, queued.attempt.updatedAt]);
+});
+
+// ---- The scan of operations ----
+
+test("in blocking mode the scan does not hold back the repeat of a refund that ended as failed", async (t) => {
+  const scan = async (queued: Awaited<ReturnType<typeof ask>>) => {
+    const old = new Date(Date.now() - HOUR).toISOString();
+    await db.execute("UPDATE payment_adjustment_attempts SET updated_at = $1 WHERE id = $2", [old, queued.attempt.id]);
+    await db.execute("UPDATE outbox_commands SET updated_at = $1 WHERE id = $2", [old, queued.command.id]);
+    await runOperationsConvergenceScan(db, { idempotencyKey: randomUUID(), ownerAdminId: admin.actorId, mode: "blocking" });
+    return (await db.query<{ detector: string }>("SELECT detector FROM operations_convergence_cases WHERE source_id IN ($1, $2) AND status = 'open' ORDER BY detector", [queued.command.id, queued.attempt.id])).map((row) => row.detector);
+  };
+  for (const [how, answer, command] of [["the provider reported it", "pending", "completed"], ["the provider reported it after its answer was lost", "timeout", "reconciling"], ["the provider refused it", "refused", "dead_letter"]] as const) await t.test(how, async () => {
+    const sale = await sell(), at = bank(answer);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await work(at);
+    if (answer !== "refused") await report(sale, "failed", { ref: `refund-${queued.attempt.idempotencyKey}` });
+    assert.deepEqual([(await attemptOf(queued)).status, (await getOutboxCommand(db, queued.command.id)).status], ["failed", command]);
+    assert.deepEqual(await scan(queued), []);
+    at.answer = "pending";
+    await wantsRefund(sale);
+    const repeat = await ask(sale, at);
+    await work(at);
+    assert.deepEqual([repeat.duplicate, at.sent.length, (await attemptOf(repeat)).status], [false, 2, "reconciling"]);
+  });
+  for (const [status, command, found] of [["reconciling", "completed", ["missing_callback", "partial_effect"]], ["processing", "dead_letter", ["aged_command", "missing_callback"]], ["reconciling", "reconciling", ["missing_callback", "missing_callback"]]] as const) await t.test(`still found: a refund that is ${status} although its command is ${command}`, async () => {
+    const sale = await sell(), at = bank();
+    await wantsRefund(sale);
+    const queued = await ask(sale, at);
+    await db.execute("UPDATE payment_adjustment_attempts SET status = $1 WHERE id = $2", [status, queued.attempt.id]);
+    await db.execute("UPDATE outbox_commands SET status = $1 WHERE id = $2", [command, queued.command.id]);
+    assert.deepEqual(await scan(queued), found);
+  });
 });
 
 // ---- A refund that failed ----
@@ -806,6 +1211,32 @@ test("a chargeback that is won after everything already went back ends, and nobo
     assert.equal((await report(sale, "won")).outcome, "applied");
     assert.deepEqual(await stateOf(sale), refunded);
     assert.deepEqual(await alertsFor(sale, "payment_adjustment_conflict"), []);
+  });
+});
+
+test("a chargeback that is lost after everything already went back ends too, and staff check it", async (t) => {
+  for (const [name, other, reserves] of [["all of it was gone", FULL, 0], ["a part was left", FULL - PART, 1]] as const) await t.test(name, async () => {
+    const sale = await sell();
+    await report(sale, "opened");
+    await report(sale, "lost", { amount: other, ref: "another" });
+    assert.equal((await stateOf(sale)).reserves, 1);
+    const before = await owed(sale, "merchant_payable%");
+    assert.equal((await report(sale, "lost")).outcome, "conflict");
+    assert.deepEqual([(await stateOf(sale)).reserves, await owed(sale, "merchant_payable%")], [reserves, before], "a reserve that still holds money stays until staff have looked");
+    assert.equal((await alertsFor(sale, "payment_adjustment_conflict")).length, 1);
+  });
+});
+
+test("the reserve of a loss that Neo could not count ends when the rest of the payment goes back another way", async (t) => {
+  for (const isOpenAgain of [false, true]) await t.test(`the chargeback opened again: ${isOpenAgain}`, async () => {
+    const sale = await sell();
+    await report(sale, "opened");
+    await report(sale, "lost", { amount: PART, ref: "another" });
+    assert.equal((await report(sale, "lost")).outcome, "conflict");
+    assert.equal((await stateOf(sale)).reserves, 1);
+    if (isOpenAgain) await report(sale, "opened", { amount: PART });
+    assert.equal((await report(sale, "succeeded", { amount: FULL - PART, ref: "by-hand" })).outcome, "applied");
+    assert.deepEqual(await stateOf(sale), { ...refunded, reserves: isOpenAgain ? 1 : 0 });
   });
 });
 
