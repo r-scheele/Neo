@@ -208,7 +208,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
              WHERE earlier.conversation_key = event.conversation_key AND earlier.id <> event.id
                AND earlier.status NOT IN ('completed', 'dead_letter')
                AND ((event.provider_sequence IS NOT NULL AND earlier.provider_sequence IS NOT NULL AND earlier.provider_sequence < event.provider_sequence)
-                 OR ((event.provider_sequence IS NULL OR earlier.provider_sequence IS NULL)
+                 OR ((event.provider_sequence IS NULL OR earlier.provider_sequence IS NULL OR earlier.provider_sequence = event.provider_sequence)
                    AND (earlier.occurred_at < event.occurred_at OR (earlier.occurred_at = event.occurred_at AND earlier.receipt_order < event.receipt_order))))
            )
            ORDER BY event.occurred_at, event.receipt_order

@@ -1118,7 +1118,10 @@ async function isLateConversationEvent(db: AppDatabase, event: InboxEvent): Prom
     [`whatsapp:${event.conversationKey}`],
   );
   if (!row?.latest_processed_occurred_at) return false;
-  if (event.providerSequence && row.latest_processed_sequence) return event.providerSequence <= row.latest_processed_sequence;
+  // WhatsApp counts whole seconds, so two messages can share a sequence. Then the order of arrival decides.
+  if (event.providerSequence && row.latest_processed_sequence && event.providerSequence !== row.latest_processed_sequence) {
+    return event.providerSequence < row.latest_processed_sequence;
+  }
   if (event.occurredAt !== row.latest_processed_occurred_at) return event.occurredAt < row.latest_processed_occurred_at;
   return event.receiptOrder <= (row.latest_processed_receipt_order ?? -1);
 }
