@@ -1051,12 +1051,13 @@ test("a payout waits until staff say which charge a chargeback is about, and goe
   await t.test("before the seller asks for it", async () => {
     const payout = await executablePayout();
     await asked(payout);
-    await assert.rejects(queue(payout), /Neo is checking/);
+    await assert.rejects(queue(payout), /current status is held/);
     const another = await executablePayout();
     await queue(another);
     await deliver(another);
     await isSentOnce(another, ["paid"], ["completed"]);
     await answer(payout, "leave");
+    assert.equal(await readStatus(payout), "eligible");
     await queue(payout);
     await deliver(payout);
     await isSentOnce(payout, ["paid"], ["completed"]);
@@ -1067,12 +1068,76 @@ test("a payout waits until staff say which charge a chargeback is about, and goe
     await asked(payout);
     await deliver(payout);
     assert.deepEqual(payout.calls, []);
+    assert.equal(await readStatus(payout), "held");
     await answer(payout, "leave");
-    await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "The answer is given." });
-    assert.equal(await readStatus(payout), "eligible");
+    assert.equal(await readStatus(payout), "eligible", "it goes on without staff");
     await queue(payout);
     await deliver(payout);
     assert.equal(payout.calls.length, 1);
+  });
+  await t.test("the chargeback ends and opens again before staff answer", async () => {
+    for (const [first, choice] of [["won", "leave"], ["won", "count"], ["lost", "leave"], ["lost", "count"]] as const) {
+      const payout = await executablePayout(), left = first === "lost" && choice === "count" ? LEFT : FULL;
+      await asked(payout);
+      await report(payout, first, HALF);
+      await report(payout, "opened", HALF);
+      await assert.rejects(queue(payout), /current status is held/, `${first}, before the answer`);
+      await answer(payout, choice);
+      if (choice === "count") {
+        await assert.rejects(queue(payout), /current status is held/, `${first}, while the chargeback is open`);
+        await report(payout, "won", HALF);
+      }
+      assert.equal(await readStatus(payout), "eligible");
+      await queue(payout);
+      await deliver(payout);
+      assert.deepEqual((await payoutTransferAttemptsForPayout(db, payout.id)).map((attempt) => [attempt.status, attempt.amount]), [["paid", left]], `${first}, ${choice}`);
+    }
+  });
+  await t.test("the seller's page shows the payout as held and says why", async () => {
+    const payout = await executablePayout();
+    await asked(payout);
+    // Rows from before this rule can still say eligible.
+    await db.execute("UPDATE payouts SET status = 'eligible', amount = $1, reason = 'The return window is closed; payout is ready for review.' WHERE id = $2", [FULL, payout.id]);
+    assert.equal(await readStatus(payout), "held");
+    await db.execute("UPDATE payouts SET status = 'held', amount = 0, reason = 'Staff must say which charge a refund or chargeback is about.' WHERE id = $1", [payout.id]);
+    const { status, amount, reason } = await getPayout(db, payout.id);
+    assert.deepEqual([status, amount], ["held", 0]);
+    assert.equal(reason, "Staff must say which charge a refund or chargeback is about.");
+    // WhatsApp reads this and must not say that the money is available.
+    const waitingReason = "Neo is checking a refund or chargeback on one of your payments. That payout can be sent after that.";
+    const { heldBalance, availableBalance, ...said } = await merchantPayoutReadSnapshot(db, payout.ownerId);
+    assert.deepEqual([heldBalance, availableBalance, said.waitingReason], [FULL, 0, waitingReason]);
+    assert.equal(await readStatus(payout), "held");
+    assert.equal((await getPayout(db, payout.id)).reason, "Neo is checking a refund or chargeback on this payment. The payout can be sent after that.");
+    await answer(payout, "leave");
+    const { waitingReason: none, ...after } = await merchantPayoutReadSnapshot(db, payout.ownerId);
+    assert.deepEqual([after.heldBalance, after.availableBalance, none], [0, FULL, undefined]);
+  });
+  await t.test("a creator's payout waits in the same way", async () => {
+    const payout = await executablePayout("creator");
+    await asked(payout);
+    assert.equal(await readStatus(payout), "held");
+    assert.equal((await getPayout(db, payout.id)).reason, "Neo is checking a refund or chargeback on this payment. The payout can be sent after that.");
+    await answer(payout, "leave");
+    assert.equal(await readStatus(payout), "eligible");
+  });
+  await t.test("an open chargeback or question holds the payout, also when the order and the payout say otherwise", async () => {
+    for (const status of ["opened", "question"]) for (const isQueued of [false, true]) {
+      const payout = await executablePayout(), open = await executablePayout();
+      if (status === "opened") {
+        await report(open, "opened", FULL);
+        await db.execute("UPDATE orders SET status = 'completed' WHERE id = $1", [open.orderId]);
+        if (!isQueued) assert.equal(await readStatus(open), "held");
+        await db.execute("UPDATE payouts SET status = 'eligible', amount = $1 WHERE id = $2", [FULL, open.id]);
+      }
+      if (isQueued) await queue(payout);
+      // The lot or the alert of the other payment moves to this one, so nothing else about it changes.
+      if (status === "opened") await db.execute("UPDATE settlement_reserve_lots SET payment_id = $1 WHERE payment_id = $2", [payout.paymentId, open.paymentId]);
+      else await db.execute("INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, message, details_json, status, created_at) VALUES ($1, 'payment_adjustment_held', 'payment', $2, 'critical', 'A question.', '{}', 'open', $3)", [crypto.randomUUID(), `${payout.paymentId}:event`, new Date().toISOString()]);
+      if (isQueued) await deliver(payout); else await assert.rejects(queue(payout), /Neo is checking/);
+      assert.deepEqual(payout.calls, [], `${status}, queued: ${isQueued}`);
+      if (!isQueued) assert.equal(await readStatus(payout), "held");
+    }
   });
   await t.test("staff count it, so the chargeback itself holds the payout until it ends", async () => {
     const payout = await executablePayout();

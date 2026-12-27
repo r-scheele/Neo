@@ -5,11 +5,12 @@ import { insertAuditLogAsync, type AuditActor } from "../shared/audit";
 import { getMerchant, getUser } from "./commerce";
 import { latestReturnCaseForOrder } from "./disputes";
 import type { AppDatabase } from "../shared/db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
 import { isErasedPhone, type Currency, type PaymentProviderName } from "../shared/domain";
 import { alertStaff, amountText, CHARGED_TWICE_ALERT, isExtraPayment, mayBeSecondCharge, orderIsClosed, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
 import {
   chargebackLosses,
+  hasOpenQuestion,
   isCaseReserved,
   isPartlyLost,
   platformClearingBalance,
@@ -98,12 +99,9 @@ export async function queuePaymentRefund(
   if (amount !== remainingAmount && !input.owners) throw new Error("Partial refunds require an explicit original-owner allocation.");
   const owners = input.owners ?? remaining;
   assertOwnerAllocation(owners, amount, remaining);
-  const idempotencyKey = `payment:${payment.id}:refund:${ownerTotal(applied) + amount}:v1`;
-  const existing = await attemptByIdempotencyKey(db, idempotencyKey);
-  if (existing) {
-    if (!existing.outbox_command_id) throw new Error("Existing refund attempt has no outbox command.");
-    return { attempt: mapAttempt(existing), command: await getOutboxCommand(db, existing.outbox_command_id), duplicate: true };
-  }
+  // A second click finds the refund that still runs. One that failed is over, and asking again makes a new one.
+  const running = await db.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payment.id]);
+  if (running) return await sameRefund(db, running, owners);
 
   const [providerBalance, platformBalance] = await Promise.all([
     input.provider.getRefundBalance(payment.currency),
@@ -120,17 +118,21 @@ export async function queuePaymentRefund(
 
   return await withOrderPayoutLocks(db, payment.id, order.id, async () => await db.transaction(async (transaction) => {
     const active = await transaction.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payment.id]);
-    if (active) throw new Error("Another payment adjustment is already active.");
+    if (active) return await sameRefund(transaction, active, owners);
     const attemptId = randomUUID();
     const now = new Date().toISOString();
+    await closeEndedRefundCommands(transaction, payment.id, now);
+    const key = `payment:${payment.id}:refund:${ownerTotal(applied) + amount}:v`;
+    const earlier = await transaction.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payment_adjustment_attempts WHERE payment_id = $1 AND starts_with(idempotency_key, $2)", [payment.id, key]);
+    const idempotencyKey = `${key}${Number(earlier?.count ?? 0) + 1}`;
     await transaction.execute(
       `INSERT INTO payment_adjustment_attempts
        (id, payment_id, order_id, outbox_command_id, adjustment_type, status, provider, provider_reference,
         provider_case_reference, idempotency_key, amount, currency, owner_allocation_json, reason,
         requested_by_type, requested_by_id, failure_reason, started_at, completed_at, created_at, updated_at)
-       VALUES ($1, $2, $3, NULL, 'refund', 'queued', $4, NULL, NULL, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, NULL, $12, $13)`,
+       VALUES ($1, $2, $3, NULL, 'refund', 'queued', $4, NULL, NULL, $5, $6, $7, $8, $9, $10, $11, $12, NULL, NULL, $13, $14)`,
       [attemptId, payment.id, order.id, input.provider.name, idempotencyKey, amount, payment.currency,
-        JSON.stringify(owners), reason, input.actor.actorType, input.actor.actorId, now, now],
+        JSON.stringify(owners), reason, input.actor.actorType, input.actor.actorId, await refundWaitsFor(transaction, payment.id) ?? null, now, now],
     );
     const queued = await enqueueOutboxCommand<PaymentRefundCommandPayload>(transaction, {
       commandType: "payment_refund",
@@ -162,13 +164,78 @@ async function orderAllowsRefund(db: AppDatabase, order: OrderRecord, payment: P
   return ["refund_requested", "disputed"].includes(order.status) || await isPartlyLost(db, payment);
 }
 
+/** The refund that has not ended yet, if staff ask for the same one. Another one must wait for it. */
+async function sameRefund(db: AppDatabase, active: AttemptRow, owners: SettlementAdjustmentOwners) {
+  const attempt = mapAttempt(active);
+  if (!active.outbox_command_id || !fitsOwners(owners, attempt.owners) || !fitsOwners(attempt.owners, owners)) throw new Error("Another payment adjustment is already active.");
+  return { attempt, command: await getOutboxCommand<PaymentRefundCommandPayload>(db, active.outbox_command_id), duplicate: true };
+}
+
+/** The queue sends nothing more for a payment while an earlier command of it is unfinished, also when its refund ended. */
+async function closeEndedRefundCommands(db: AppDatabase, paymentId: string, now: string): Promise<void> {
+  const ended = await db.query<{ id: string; status: string; refund: PaymentAdjustmentStatus }>(
+    `SELECT command.id, command.status, attempt.status AS refund FROM outbox_commands command JOIN payment_adjustment_attempts attempt ON attempt.outbox_command_id = command.id
+     WHERE attempt.payment_id = $1 AND attempt.status IN ('succeeded', 'failed', 'cancelled') AND command.status NOT IN ('completed', 'cancelled') FOR UPDATE OF command`, [paymentId]);
+  if (ended.some((command) => command.status === "processing")) throw new Error("An earlier refund of this payment is still closing. Try again shortly.");
+  for (const { id, refund } of ended) {
+    await db.execute("UPDATE outbox_commands SET status = $1, updated_at = $2 WHERE id = $3", [refund === "succeeded" ? "completed" : "cancelled", now, id]);
+  }
+}
+
+/** Why a refund may not be sent yet: a chargeback can still take the same money back, and then the buyer would get it twice. */
+async function refundWaitsFor(db: AppDatabase, paymentId: string): Promise<string | undefined> {
+  if ((await openedOnOrder(db, paymentId)).length) return "Waiting: a chargeback on this payment is open. Neo sends the refund when the chargeback has ended, if the money is still there.";
+  if (await hasOpenQuestion(db, paymentId)) return "Waiting: first answer the open question about this payment under Open operations alerts. Neo sends the refund after that, if the money is still there.";
+  return undefined;
+}
+
+const REFUND_WAIT_MS = 15 * 60_000;
+
+/**
+ * Ends a refund that must not be sent. One that was never sent gives back what it held, so the order and the payout go on.
+ * If an earlier call may have reached the provider, nobody knows yet, and it keeps its hold until there is an answer.
+ */
+async function stopRefund(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord; isSent: boolean; reason: string; alert?: { type: string; details: unknown } }): Promise<never> {
+  const { attempt, order, isSent, reason } = input;
+  await withOrderPayoutLocks(db, attempt.paymentId, order.id, async () => await db.transaction(async (transaction) => {
+    await lockPaymentWithOrder(transaction, { id: attempt.paymentId });
+    if (isSent) await markAttemptReconciling(transaction, attempt.id, reason);
+    else {
+      await failAttempt(transaction, attempt.id, reason);
+      await giveBackAfterRefund(transaction, attempt, { actorType: "system", actorId: "refund-worker" }, new Date().toISOString());
+    }
+    await createOperationsAlert(transaction, { type: input.alert?.type ?? "refund_not_sent", entityType: "payment_adjustment_attempt", entityId: attempt.id, severity: "critical",
+      message: `Neo did not send the refund of ${amountText(attempt)} on payment ${attempt.paymentId} for order ${order.orderNumber}: ${reason.replace(/[.\s]+$/, "")}. ${isSent
+        ? "An earlier call may have reached the provider, so check there if this refund exists. The seller's payout stays on hold."
+        : "Nothing went back to the buyer. If the buyer should still get money back, queue a new refund."}`,
+      details: input.alert?.details ?? { requested: attempt.amount, currency: attempt.currency } });
+  }));
+  throw isSent ? new AmbiguousProviderError(reason) : new Error(reason);
+}
+
+/** A refund that failed holds nothing any more. A chargeback that ended meanwhile could not return the order, so that happens now. */
+async function giveBackAfterRefund(db: AppDatabase, attempt: PaymentAdjustmentAttempt, actor: AuditActor, occurredAt: string): Promise<void> {
+  await releaseSettlementReserve(db, { paymentId: attempt.paymentId, providerCaseReference: `refund-attempt:${attempt.id}`, occurredAt });
+  if (!await isExtraPayment(db, attempt.paymentId)) await restoreOrderAfterChargeback(db, attempt.paymentId, actor);
+}
+
+/** Why this refund must not be sent at all, read under the payment lock just before it would be. */
+async function refundNoLongerFits(db: AppDatabase, attempt: PaymentAdjustmentAttempt, order: OrderRecord, payment: PaymentRecord): Promise<string | undefined> {
+  const isExtra = await isExtraPayment(db, payment.id);
+  const remaining = ["confirmed", "partially_refunded", "refunded"].includes(payment.status)
+    ? subtractOwners((await adjustmentAllocation(db, order, payment, isExtra)).owners, await appliedOwners(db, payment.id)) : zeroOwners();
+  const left = ownerTotal(remaining);
+  if (attempt.amount > left) return `only ${amountText({ amount: left, currency: payment.currency })} of the payment is left`;
+  if (!fitsOwners(attempt.owners, remaining)) return "what is left of the payment no longer covers the split that was chosen";
+  return isExtra || await orderAllowsRefund(db, order, payment) ? undefined : "Payment or order became ineligible before refund delivery";
+}
+
 export async function deliverPaymentRefundCommand(
   db: AppDatabase,
   command: OutboxCommand<PaymentRefundCommandPayload>,
   provider: PaymentProvider,
   refundsEnabled = false,
 ): Promise<{ providerReference: string; response: unknown }> {
-  if (!refundsEnabled) throw new Error("Payment refunds are disabled by the independent refund kill switch.");
   if (!provider.createRefund || !provider.getRefundBalance) throw new Error("Configured payment provider does not support refunds.");
   const createRefund = provider.createRefund.bind(provider);
   const getRefundBalance = provider.getRefundBalance.bind(provider);
@@ -178,20 +245,25 @@ export async function deliverPaymentRefundCommand(
     if (attempt.provider !== provider.name || command.provider !== provider.name) throw new Error("Refund command provider mismatch.");
     if (attempt.status === "succeeded" && attempt.providerReference) return { providerReference: attempt.providerReference, response: { recovered: true } };
     if (["failed", "cancelled"].includes(attempt.status)) throw new Error("Terminal refund attempts cannot be delivered.");
+    // The provider already knows this refund, so only its result is missing. Not every provider refuses a second request.
+    if (attempt.status === "reconciling" && attempt.providerReference) return { providerReference: attempt.providerReference, response: { recovered: true } };
+    const isSent = attempt.status !== "queued" || attempt.startedAt !== undefined;
     const payment = await getPayment(db, attempt.paymentId);
     const order = await getOrder(db, attempt.orderId);
-    if (!["confirmed", "partially_refunded"].includes(payment.status)
-      || (!await orderAllowsRefund(db, order, payment) && !await isExtraPayment(db, payment.id))) {
-      await failAttempt(db, attempt.id, "Payment or order became ineligible before refund delivery.");
-      throw new Error("Payment or order became ineligible before refund delivery.");
+    const stop = async (reason: string, alert?: { type: string; details: unknown }) => await stopRefund(db, { attempt, order, isSent, reason, alert });
+    if (!refundsEnabled) return await stop("Payment refunds are disabled by the independent refund kill switch.");
+    const misfit = await refundNoLongerFits(db, attempt, order, payment);
+    if (misfit) return await stop(misfit);
+    const waiting = await refundWaitsFor(db, payment.id);
+    if (waiting) {
+      await db.execute("UPDATE payment_adjustment_attempts SET failure_reason = $1, updated_at = $2 WHERE id = $3", [waiting, new Date().toISOString(), attempt.id]);
+      throw new DeferredCommandError(new Date(Date.now() + REFUND_WAIT_MS).toISOString(), waiting);
     }
     const providerBalance = await getRefundBalance(payment.currency);
     const platformBalance = await platformClearingBalance(db, payment.currency);
     if (providerBalance.available < attempt.amount || platformBalance < attempt.amount) {
-      await failAttempt(db, attempt.id, "Provider or platform refund balance became insufficient before delivery.");
-      await createOperationsAlert(db, { type: "insufficient_refund_balance", entityType: "payment_adjustment_attempt", entityId: attempt.id, severity: "critical",
-        message: "Refund delivery stopped because provider or platform clearing funds became insufficient.", details: { requested: attempt.amount, providerAvailable: providerBalance.available, platformAvailable: platformBalance } });
-      throw new Error("Refund balance became insufficient before provider delivery.");
+      return await stop("Refund balance became insufficient before provider delivery.", { type: "insufficient_refund_balance",
+        details: { requested: attempt.amount, providerAvailable: providerBalance.available, platformAvailable: platformBalance } });
     }
     let result;
     try {
@@ -224,6 +296,9 @@ export async function deliverPaymentRefundCommand(
         await markAttemptReconciling(db, attempt.id, error instanceof Error ? error.message : "Refund outcome is unknown.");
         throw new AmbiguousProviderError(error instanceof Error ? error.message : "Refund outcome is unknown.");
       }
+      // The provider refused the only call that was made, so there is no refund. After an earlier call this proves nothing.
+      const refusal = (error as { status?: number }).status ?? 0;
+      if (!isSent && refusal >= 400 && refusal < 500 && ![408, 409, 429].includes(refusal)) return await stop((error as Error).message);
       throw error;
     }
     await db.execute("UPDATE payment_adjustment_attempts SET status = 'reconciling', provider_reference = $1, provider_case_reference = $1, started_at = COALESCE(started_at, $2), updated_at = $3 WHERE id = $4 AND status = 'processing'", [result.providerReference, new Date().toISOString(), new Date().toISOString(), attempt.id]);
@@ -315,6 +390,7 @@ export async function processPaymentAdjustmentEvent(
       return { outcome: "observed", payment, order };
     }
     let owners: SettlementAdjustmentOwners;
+    let excess = 0;
     if (attempt) {
       if (attempt.amount !== input.event.amount) return await recordConflict(transaction, input, payment, order, "Adjustment amount does not match the queued refund attempt.", attempt);
       owners = attempt.owners;
@@ -322,6 +398,12 @@ export async function processPaymentAdjustmentEvent(
       if (own?.isCounted) {
         await insertEvidence(transaction, input, payment.id, attempt.id, owners, "observed", "Neo already counted this refund; nothing to change.");
         return { outcome: "observed", payment, order };
+      }
+      const remaining = subtractOwners(allocation.owners, await appliedOwners(transaction, payment.id));
+      if (input.event.status === "succeeded" && !fitsOwners(owners, remaining)) {
+        // A chargeback took money while this refund was at the provider. The buyer has both, so it is recorded as it happened.
+        excess = Math.max(0, attempt.amount - ownerTotal(remaining));
+        owners = proportionalOwners(remaining, attempt.amount - excess);
       }
     } else {
       const applied = await appliedOwners(transaction, payment.id);
@@ -338,8 +420,10 @@ export async function processPaymentAdjustmentEvent(
       return { outcome: "observed", payment, order };
     }
     if (input.event.status === "failed") {
-      if (attempt) await failAttempt(transaction, attempt.id, "Provider reported the refund failed.");
-      await releaseSettlementReserve(transaction, { paymentId: payment.id, providerCaseReference: attempt ? `refund-attempt:${attempt.id}` : input.event.providerCaseReference, occurredAt: input.event.occurredAt });
+      if (attempt) {
+        await failAttempt(transaction, attempt.id, "Provider reported the refund failed.");
+        await giveBackAfterRefund(transaction, attempt, actor, input.event.occurredAt);
+      } else await releaseSettlementReserve(transaction, { paymentId: payment.id, providerCaseReference: input.event.providerCaseReference, occurredAt: input.event.occurredAt });
       await insertEvidence(transaction, input, payment.id, attempt?.id, owners, "applied", "Provider failure released the reserved settlement without moving money.");
       return { outcome: "applied", payment: await getPayment(transaction, payment.id), order: await getOrder(transaction, order.id) };
     }
@@ -371,21 +455,22 @@ export async function processPaymentAdjustmentEvent(
 
     const appliedBefore = await appliedOwners(transaction, payment.id);
     const remainingBefore = subtractOwners(allocation.owners, appliedBefore);
-    assertOwnerAllocation(owners, input.event.amount, remainingBefore);
+    assertOwnerAllocation(owners, input.event.amount - excess, remainingBefore);
     const ledgerCaseReference = attempt ? `refund-attempt:${attempt.id}` : input.event.providerCaseReference;
-    const cumulative = ownerTotal(appliedBefore) + input.event.amount;
+    const cumulative = ownerTotal(appliedBefore) + input.event.amount - excess;
     const ledger = isExtra ? {
       transaction: await postExtraPaymentAdjustment(transaction, { payment, amount: input.event.amount, adjustmentType: input.event.adjustmentType,
         sourceEventId: `${input.provider}:${input.event.eventId}`, occurredAt: input.event.occurredAt, fullyReturned: cumulative === payment.amount }),
       negativeBalances: [],
     } : await postPaymentAdjustmentLedger(transaction, {
-      paymentId: payment.id, order, currency: payment.currency, owners,
+      paymentId: payment.id, order, currency: payment.currency, owners, excess,
       adjustmentType: input.event.adjustmentType, sourceEventId: `${input.provider}:${input.event.eventId}`,
       providerCaseReference: ledgerCaseReference, occurredAt: input.event.occurredAt, creatorId: allocation.creatorId,
     });
     const nextPaymentStatus = cumulative === payment.amount ? "refunded" : "partially_refunded";
     await transaction.execute("UPDATE payments SET status = $1, updated_at = $2 WHERE id = $3 AND status IN ('confirmed', 'partially_refunded')", [nextPaymentStatus, input.event.occurredAt, payment.id]);
-    if (cumulative === payment.amount && !isExtra) {
+    if (excess) await tellStaff("refund_exceeded_payment", `the provider sent this refund of ${amountText(input.event)} to the buyer. That is ${amountText({ amount: excess, currency: payment.currency })} more than was left, because a chargeback took money while the refund was on its way. Neo counted all of it and took nothing more from the seller. Ask the provider or the buyer for the money that was too much.`, "critical");
+    if (cumulative === payment.amount && !isExtra && payment.status !== "refunded") {
       // The courier's updates need an order that is on its way, so one with a courier keeps its status. The seller's actions check the payment.
       await transaction.execute(`UPDATE orders SET status = 'refunded', updated_at = $1 WHERE id = $2 AND (status IN ('paid', 'completed', 'delivered', 'disputed', 'refund_requested')
         OR (status IN ('accepted', 'preparing', 'ready_for_dispatch') AND shipment_id IS NULL))`, [input.event.occurredAt, order.id]);
@@ -652,6 +737,17 @@ async function caseSoFar(db: AppDatabase, paymentId: string, event: PaymentAdjus
   };
 }
 
+/** What the provider reported about this chargeback since staff last answered, and Neo has not counted yet. Oldest first. */
+async function reportedSinceAnswer(db: AppDatabase, paymentId: string, caseReference: string) {
+  const rows = await db.query<ReportedAdjustmentRow & { note: string }>(
+    "SELECT * FROM payment_adjustment_evidence WHERE payment_id = $1 AND provider_case_reference = $2 AND adjustment_type = 'chargeback' AND note <> $3 ORDER BY created_at, id", [paymentId, caseReference, BEFORE_PAYMENT_NOTE]);
+  const answer = rows.map((row) => row.note === LEFT_NOTE || row.provider_event_id.endsWith(COUNTED)).lastIndexOf(true);
+  // Every case opens before it ends, so a first "opened" after a result came late and opens nothing.
+  const firstOpened = rows.findIndex((row) => row.provider_status === "opened");
+  const isLate = rows.slice(0, Math.max(0, firstOpened)).some((row) => ["won", "lost"].includes(row.provider_status));
+  return rows.filter((row, index) => index > answer && [HELD_NOTE, NOTHING_NOTE].includes(row.note) && !(isLate && index === firstOpened));
+}
+
 /** What staff chose last for this refund or chargeback. Later events about the same one follow it. */
 async function staffDecision(db: AppDatabase, paymentId: string, caseReference: string): Promise<"count" | "leave" | undefined> {
   const row = await db.queryOne<{ note: string }>(
@@ -686,22 +782,28 @@ async function keepApart(db: AppDatabase, input: Parameters<typeof insertEvidenc
   const decision = await staffDecision(db, payment.id, event.providerCaseReference);
   if (decision ? decision === "count" && (!named || isNamedOwn) : !await mayBeSecondCharge(db, payment, named)) return undefined;
   const onHold = (await openedOnOrder(db, payment.id, event.providerCaseReference)).length > 0;
-  if (event.status === "won" && onHold) return undefined;
+  // A win is about the case since it opened last, so a loss that staff have not answered yet stays a question.
+  const isAnswered = !(await reportedSinceAnswer(db, payment.id, event.providerCaseReference)).some((row) => row.provider_status === "lost");
+  if (event.status === "won" && onHold && isAnswered) return undefined;
   const questions = await questionsAbout(db, payment.id, event.providerCaseReference);
   const isContradicted = decision === "count" || (decision === "leave" && isNamedOwn);
   const isQuestion = (!decision || isContradicted) && (["succeeded", "lost"].includes(event.status)
-    || ((event.status === "opened" || (event.status === "failed" && own?.attempt.status === "reconciling")) && (isContradicted || !questions.length)));
+    || ((event.status === "opened" || (event.status === "failed" && own?.attempt.status === "reconciling")) && (isContradicted || !questions.some((question) => question.status === "open"))));
   await insertEvidence(db, input, payment.id, undefined, zeroOwners(), isQuestion ? "conflict" : "observed", isQuestion ? HELD_NOTE : decision === "leave" ? LEFT_NOTE : NOTHING_NOTE);
   // A changed question is a new one, so an answer from a page that still shows the old one is refused.
-  if (isQuestion || event.status === "won") await closeQuestions(db, payment.id, event.providerCaseReference);
-  // An open question stops the payout of a partly lost payment, as in chargebackLosses.
-  if (isQuestion && payment.status === "partially_refunded") await freezeOrderPayouts(db, order.id, { actorType: "provider", actorId: input.provider }, "Staff must say which charge a refund or chargeback is about.", new Date().toISOString());
+  if (isQuestion || (event.status === "won" && isAnswered)) await closeQuestions(db, payment.id, event.providerCaseReference);
+  // An open question stops the payout, as in payoutWaitReason.
+  const isExtra = await isExtraPayment(db, payment.id);
+  if (isQuestion && !isExtra) await freezeOrderPayouts(db, order.id, { actorType: "provider", actorId: input.provider }, "Staff must say which charge a refund or chargeback is about.", new Date().toISOString());
+  // Another chargeback can have ended while this question kept the order disputed.
+  if (event.status === "won" && isAnswered && !isExtra) await restoreOrderAfterChargeback(db, payment.id, { actorType: "provider", actorId: input.provider });
   if (!isQuestion) return { outcome: "observed" as const, payment, order };
   const what = event.status === "opened" ? `opened a ${event.adjustmentType}` : event.status === "failed" ? `reported a failed ${event.adjustmentType}` : `reported a ${event.status === "lost" ? "lost " : ""}${event.adjustmentType}`;
   const sent = event.adjustmentType === "refund" && own && own.attempt.status !== "queued" ? own : undefined;
   const message = `The provider ${what} of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}. This payment was charged twice, and ${!named ? "the provider did not say which charge it is about"
     : isNamedOwn ? `the provider named the order's own transaction ${named}` : `the provider named transaction ${named}, not the order's own transaction ${payment.providerTransactionId}`}.${
-    decision ? ` Staff chose "${CHOICES[decision]}" for it before.` : ""} ${onHold ? "The order is disputed and the seller's payout is on hold until you choose." : "Neo did not change the order or the seller's payout."}${
+    decision ? ` Staff chose "${CHOICES[decision]}" for it before.` : ""} ${onHold ? "The order is disputed and the seller's payout is on hold until you choose."
+      : isExtra ? "Neo did not change the order or the seller's payout." : "Neo did not change the order. The seller's payout waits until you choose, unless it was already sent."}${
     !sent ? "" : ` Neo also sent its own refund of ${amountText(sent.attempt)} on this payment and ${sent.isCounted ? "already counted it" : 'waits for the answer. Poll it first, under "Adjustment attempts"'}. If this is the same refund, choose "${CHOICES.leave}".`} ${CHOOSE}`;
   await alertStaff(db, { type: HELD_ALERT, entityId: `${payment.id}:${event.eventId}`, order, payment, now: new Date().toISOString(), message });
   return { outcome: "conflict" as const, payment, order };
@@ -766,12 +868,21 @@ export async function decideChargedTwice(db: AppDatabase, input: { actor: AuditA
       if (!await isExtraPayment(transaction, payment.id)) await restoreOrderAfterChargeback(transaction, payment.id, input.actor);
     } else {
       if (held.provider_status === "failed") throw new Error("This refund failed, so there is nothing to count. Poll Neo's own refund if one is waiting.");
-      if (held.adjustment_type === "refund" && await transaction.queryOne("SELECT id FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling')", [payment.id])) {
+      if (held.adjustment_type === "refund" && await transaction.queryOne("SELECT id FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('processing', 'reconciling')", [payment.id])) {
         throw new Error("Neo's own refund of this payment is still waiting for an answer. Poll it first, so one refund is not counted twice.");
       }
       // The seller was already told about a chargeback that changed the order when it opened.
-      const result = await processPaymentAdjustmentEvent(transaction, { provider: held.provider, event, actor: input.actor, countedByStaff: true, notificationProvider: held.note === HELD_NOTE ? input.notificationProvider : undefined });
-      if (!["applied", "observed"].includes(result.outcome)) throw new Error(`Neo could not count this against the order: it does not fit what is left of the payment. Nothing was changed. Choose "${CHOICES.leave}" to close the question.`);
+      // The chargeback can have ended and opened again since the question, so everything from its first loss counts.
+      const reported = await reportedSinceAnswer(transaction, payment.id, event.providerCaseReference);
+      const firstLoss = reported.findIndex((row) => row.provider_status === "lost");
+      // After a loss that Neo counted before, the same amount is a new loss only if the case opened again before it.
+      const isReopened = payment.status === "partially_refunded" && reported[firstLoss - 1]?.provider_status === "opened";
+      const rows = firstLoss < 0 ? [held] : reported.slice(isReopened ? firstLoss - 1 : firstLoss);
+      for (const row of rows) {
+        const result = await processPaymentAdjustmentEvent(transaction, { provider: held.provider, event: reportedEvent(row, payment, `${row.provider_event_id}${COUNTED}`), actor: input.actor, countedByStaff: true, notificationProvider: [HELD_NOTE, NOTHING_NOTE].includes(row.note) ? input.notificationProvider : undefined });
+        // A later one that does not fit has its own alert, which holds the payout.
+        if ((row === rows[0] || row === reported[firstLoss]) && !["applied", "observed"].includes(result.outcome)) throw new Error(`Neo could not count this against the order: it does not fit what is left of the payment. Nothing was changed. Choose "${CHOICES.leave}" to close the question.`);
+      }
     }
     await audit(transaction);
   }));
@@ -911,10 +1022,6 @@ async function assertFinanceAdmin(db: AppDatabase, actor: AuditActor) {
   return user;
 }
 
-async function attemptByIdempotencyKey(db: AppDatabase, idempotencyKey: string) {
-  return await db.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE idempotency_key = $1", [idempotencyKey]);
-}
-
 function mapAttempt(row: AttemptRow): PaymentAdjustmentAttempt {
   return { id: row.id, paymentId: row.payment_id, orderId: row.order_id, outboxCommandId: row.outbox_command_id ?? undefined,
     adjustmentType: row.adjustment_type, status: row.status, provider: row.provider, providerReference: row.provider_reference ?? undefined,
@@ -937,6 +1044,9 @@ function subtractOwners(left: SettlementAdjustmentOwners, right: SettlementAdjus
 function assertOwnerAllocation(owners: SettlementAdjustmentOwners, amount: number, remaining: SettlementAdjustmentOwners) {
   if (ownerTotal(owners) !== amount || Object.values(owners).some((value) => !Number.isSafeInteger(value) || value < 0)) throw new Error("Adjustment owner allocation must exactly equal the refund amount in minor units.");
   for (const owner of Object.keys(owners) as Array<keyof SettlementAdjustmentOwners>) if (owners[owner] > remaining[owner]) throw new Error(`Adjustment exceeds remaining ${owner} allocation.`);
+}
+function fitsOwners(owners: SettlementAdjustmentOwners, remaining: SettlementAdjustmentOwners): boolean {
+  return (Object.keys(owners) as Array<keyof SettlementAdjustmentOwners>).every((owner) => owners[owner] <= remaining[owner]);
 }
 function proportionalOwners(remaining: SettlementAdjustmentOwners, amount: number): SettlementAdjustmentOwners {
   const total = ownerTotal(remaining);
