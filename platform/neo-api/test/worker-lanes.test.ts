@@ -71,6 +71,66 @@ test("lanes never share a conversation or aggregate, even after its lease lapses
   }
 });
 
+test("lanes never write to one person at the same time, however a command names them", { timeout: 180_000 }, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  let gate = openGate();
+  const passes: Array<Promise<unknown>> = [];
+  try {
+    const phone = "+2348010000001";
+    // The rows that name the person by ID. Their own parents do not matter here, so foreign keys are off.
+    await db.transaction(async (tx) => {
+      await tx.execute("SET LOCAL session_replication_role = replica");
+      await tx.execute("INSERT INTO users (id, phone_number, roles_json, created_at, updated_at) VALUES ('user', $1, '[]', $2, $2)", [phone, START]);
+      await tx.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) VALUES ('renter', 'neo-homes', $1, 'whatsapp', $2, $2)", [phone, START]);
+      await tx.execute("INSERT INTO neo_notification_deliveries (id, participant_id, route_id, outbox_id, created_at, updated_at) VALUES ('d', 'user', 'r', 'pending', $1, $1)", [START]);
+      await tx.execute(`INSERT INTO neo_application_messages (id, workspace_id, instance_id, submission_id, recipient_user_id, channel, purpose, template_id, occurrence_key, outbox_id, status, estimated_minor_units, currency, created_at)
+        VALUES ('m', 'w', 'i', 's', 'user', 'whatsapp', 'p', 't', 'o', 'pending', 'queued', 0, 'NGN', $1)`, [START]);
+    });
+    const { event } = await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: "source", conversationKey: "source", payload: { fromPhoneNumber: phone }, now: START });
+    const waiting: Array<[string, Parameters<typeof enqueueOutboxCommand>[1]["commandType"], unknown]> = [
+      ["a chat reply", "whatsapp_send", { message: { toPhoneNumber: phone, body: "Hello" } }],
+      ["an alert, with the number written another way", "domain_notification", { toPhoneNumber: "08010000001" }],
+      ["an introduction", "domain_notification", { kind: "introduction", recipientParticipantId: "renter" }],
+      ["a registration reply", "whatsapp_send", { kind: "registration", sourceId: event.id }],
+      ["a notification", "neo_notification", { deliveryId: "d" }],
+      ["a programme message", "neo_application_message", { messageId: "m" }],
+      // Everybody else comes later in the queue. A number in the text does not make a message that person's.
+      ...Array.from({ length: 6 }, (_, index): [string, "whatsapp_send", unknown] => [`somebody else ${index}`, "whatsapp_send",
+        { message: { toPhoneNumber: `+234802000000${index}`, body: `Call ${phone} or send "toPhoneNumber":"${phone}"` } }]),
+    ];
+    for (const [index, [name, commandType, payload]] of waiting.entries()) {
+      const { command } = await enqueueOutboxCommand(db, { commandType, payload, aggregateType: "test", aggregateId: name, idempotencyKey: name, orderingSequence: 0, provider: "mock", now: `2026-12-20T09:59:${10 + index}.000Z` });
+      if (commandType === "neo_notification") await db.execute("UPDATE neo_notification_deliveries SET outbox_id = $1", [command.id]);
+      if (commandType === "neo_application_message") await db.execute("UPDATE neo_application_messages SET outbox_id = $1", [command.id]);
+    }
+    const openLane = createWorkerLanes(3);
+    const started: string[] = [];
+    const run = () => {
+      const lane = openLane();
+      const pass = runDurableWorkerOnce(db, { inbox: () => {}, notificationsEnabled: true, outbox: async ({ aggregateId }) => {
+        started.push(aggregateId);
+        if (!aggregateId.startsWith("somebody else")) await gate.promise;
+      } }, { now: START, lane }).finally(() => lane.close());
+      passes.push(pass);
+      return pass;
+    };
+    for (let index = 0; index < 6; index += 1) {
+      gate = openGate();
+      const slow = run();
+      await until(() => started.length === index * 2 + 1);
+      await bounded(run());
+      gate.resolve();
+      await slow;
+    }
+    assert.deepEqual(started, Array.from({ length: 6 }, (_, index) => [waiting[index]![0], `somebody else ${index}`]).flat(), "one message at a time, in queue order, and nobody else waits");
+  } finally {
+    gate.resolve();
+    await Promise.allSettled(passes);
+    await db.close();
+  }
+});
+
 test("slow work of one kind always leaves a lane for the other", { timeout: 180_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);
@@ -222,7 +282,7 @@ test("lanes claim one after another, and a failed claim does not stop the next",
   const [one, two, three] = [1, 2, 3].map(createWorkerLanes(4));
   const gate = openGate();
   const busySeen: string[][] = [];
-  const next = (id: string, wait?: Promise<void>) => async (busy: string[]) => { busySeen.push(busy); await wait; return id; };
+  const next = (id: string, wait?: Promise<void>) => async (busy: string[] = []) => { busySeen.push(busy); await wait; return id; };
   const first = one!.claim("inbox", next("a", gate.promise), (id) => id);
   const second = two!.claim("inbox", next("b"), (id) => id);
   await delay(50);
@@ -232,6 +292,7 @@ test("lanes claim one after another, and a failed claim does not stop the next",
   assert.deepEqual(busySeen, [[], ["a"]], "the second claim must know what the first one took");
   await assert.rejects(two!.claim("inbox", async () => { throw new Error("database unavailable"); }, String), /database unavailable/);
   assert.equal(await bounded(three!.claim("inbox", next("c"), (id) => id)), "c");
+  await createWorkerLanes(1)().claim("outbox", async (busy) => { assert.equal(busy, undefined, "one lane has nobody to wait for, so its claim stays as it was"); return "d"; }, String);
 });
 
 test("a server runs as many pieces of work at once as it has lanes, and none while paused", { timeout: 180_000 }, async () => {

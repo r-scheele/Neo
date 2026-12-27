@@ -35,6 +35,7 @@ type OutboxRow = {
   provider_reference: string | null; response_json: string | null; reconciliation_status: "none" | "pending" | "succeeded" | "failed";
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
   lease_exhausted?: boolean;
+  recipient_phone?: string | null;
   privacy_erased_at?: string | null;
 };
 
@@ -54,6 +55,8 @@ export type OutboxCommand<T = unknown, TCommandType extends string = OutboxComma
   traceId: string; completedAt?: string; createdAt: string; updatedAt: string;
   expiredFinalClaim?: true;
   privacyErasedAt?: string;
+  /** Who the command writes to. Read only when several lanes share a process. */
+  recipientPhone?: string;
 };
 
 export class TransientProviderError extends Error {
@@ -240,16 +243,34 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
+/**
+ * Who a command writes to, or null when it sends nobody a message. Some payloads name the person by ID only. A payload is
+ * never parsed as JSON in SQL: customer text can hold characters that jsonb rejects. That text cannot imitate a key,
+ * because its quotes are escaped.
+ */
+const RECIPIENT_PHONE = `CASE
+  WHEN command.command_type = 'neo_notification' THEN (SELECT person.phone_number FROM neo_notification_deliveries delivery
+    JOIN users person ON person.id = delivery.participant_id WHERE delivery.outbox_id = command.id)
+  WHEN command.command_type = 'neo_application_message' THEN (SELECT person.phone_number FROM neo_application_messages message
+    JOIN users person ON person.id = message.recipient_user_id WHERE message.outbox_id = command.id)
+  WHEN command.command_type IN ('whatsapp_send', 'domain_notification') THEN COALESCE(
+    substring(command.canonical_payload_json from '"toPhoneNumber":"([^"]+)"'),
+    (SELECT canonical_phone FROM homes_participants WHERE id = substring(command.canonical_payload_json from '"recipientParticipantId":"([^"]+)"')),
+    (SELECT substring(payload_json from '"fromPhoneNumber":"([^"]+)"') FROM inbox_events
+      WHERE id = substring(command.canonical_payload_json from '"sourceId":"([^"]+)"')))
+  END`;
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean; busyAggregates?: string[];
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
+  /** Aggregates and people the other lanes of this process hold. Undefined when there are no other lanes. */
+  busy?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
-      const claimed = await transaction.queryOne<OutboxRow>(
-        `WITH candidate AS (
+      const waiting = `
            SELECT command.id,
              ((command.command_type = 'neo_scheduled_action' OR command.command_type = ANY($9::text[]))
                AND command.attempts >= command.max_attempts) AS lease_exhausted
@@ -277,7 +298,18 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
            )
            ORDER BY command.priority, command.created_at, command.ordering_sequence
-           FOR UPDATE SKIP LOCKED LIMIT 1
+           FOR UPDATE SKIP LOCKED`;
+      // With several lanes, the queue is read from its front to the first command for a person no lane is writing to. The
+      // person is looked up only for the commands read on the way (OFFSET 0 keeps it so), which keeps long queues cheap.
+      const candidate = options.busy ? `
+           SELECT id, lease_exhausted, recipient_phone FROM (
+             SELECT due.id, due.lease_exhausted, (
+               SELECT COALESCE(canonical_participant_phone_key(phone), phone)
+               FROM (SELECT ${RECIPIENT_PHONE} AS phone FROM outbox_commands command WHERE command.id = due.id) recipient
+             ) AS recipient_phone FROM (${waiting} OFFSET 0) due OFFSET 0
+           ) named WHERE recipient_phone IS NULL OR recipient_phone <> ALL($11::text[]) LIMIT 1` : `${waiting} LIMIT 1`;
+      const claimed = await transaction.queryOne<OutboxRow>(
+        `WITH candidate AS (${candidate}
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
@@ -288,12 +320,12 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          FROM candidate WHERE command.id = candidate.id
            AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $2))
-         RETURNING command.*, candidate.lease_exhausted`,
+         RETURNING command.*, candidate.lease_exhausted${options.busy ? ", candidate.recipient_phone" : ""}`,
         [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true,
-          options.busyAggregates ?? []],
+          options.busy ?? []],
       );
       if (!claimed) return undefined;
-      const command = mapOutbox(claimed);
+      const command = { ...mapOutbox(claimed), ...(claimed.recipient_phone ? { recipientPhone: claimed.recipient_phone } : {}) };
       if (durableOutboxDispatchStarted(command)) return failOutboxCommand(transaction, command, undefined, now);
       if (usesDurableOutboxDispatch(command) && command.expiredFinalClaim) {
         return failOutboxCommand(transaction, command, new DurableOutboxPreDispatchError("stale"), now);
@@ -547,33 +579,34 @@ export type ScheduledOutboxHandler = {
 };
 
 export type WorkerLane = {
-  claim<T>(kind: "inbox" | "outbox", next: (busy: string[]) => Promise<T | undefined>, key: (work: T) => string): Promise<T | undefined>;
+  claim<T>(kind: "inbox" | "outbox", next: (busy: string[] | undefined) => Promise<T | undefined>, keys: (work: T) => string | string[]): Promise<T | undefined>;
   close(): void;
 };
 
 /**
  * Lanes run worker passes side by side in one process. Each lane holds one piece of work at a time. No lane claims a
- * conversation or aggregate another lane still holds, even after its lease lapses. With two or more lanes, neither
- * inbox handlers nor outbox sends can fill them all.
+ * conversation or aggregate another lane still holds, even after its lease lapses, or writes to a person another lane is
+ * writing to, so everybody gets their messages in queue order. With two or more lanes, neither inbox handlers nor outbox
+ * sends can fill them all.
  */
 export function createWorkerLanes(count: number): () => WorkerLane {
   const limit = Math.max(1, count - 1);
-  const held = { inbox: new Set<string>(), outbox: new Set<string>() };
+  const held = { inbox: new Set<string[]>(), outbox: new Set<string[]>() };
   let claims: Promise<unknown> = Promise.resolve();
   return () => {
     let release = () => {};
     return {
-      claim(kind, next, key) {
+      claim(kind, next, keys) {
         release();
         release = () => {};
         // One claim at a time, so the held keys are complete when the query reads them.
         const claimed = claims.then(async () => {
           if (held[kind].size >= limit) return undefined;
-          const work = await next([...held[kind]]);
+          const work = await next(count > 1 ? [...held[kind]].flat() : undefined);
           if (work) {
-            const name = key(work);
-            held[kind].add(name);
-            release = () => { held[kind].delete(name); };
+            const names = [keys(work)].flat();
+            held[kind].add(names);
+            release = () => { held[kind].delete(names); };
           }
           return work;
         });
@@ -612,10 +645,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       await failInboxEvent(db, await getInboxEvent(db, inbox.id), error, options.now);
     }
   }
-  const outbox = await lane.claim("outbox", (busyAggregates) => claimNextOutboxCommand(db, workerId, {
+  const outbox = await lane.claim("outbox", (busy) => claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
-    includeNotifications: handlers.notificationsEnabled, busyAggregates,
-  }), (command) => `${command.aggregateType}:${command.aggregateId}`);
+    includeNotifications: handlers.notificationsEnabled, busy,
+  }), (command) => [`${command.aggregateType}:${command.aggregateId}`, ...(command.recipientPhone ? [command.recipientPhone] : [])]);
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
     await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
   } else if (outbox?.status === "processing") {
