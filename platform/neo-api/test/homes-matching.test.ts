@@ -758,7 +758,7 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
     assert.deepEqual(await counts(shared.id), once);
 
     // The connection drops before the first write of the group, just after it, and just before the group is complete.
-    // In the app the refresh goes on with another connection. A WhatsApp turn owns its connection, so there it fails and leaves nothing half saved.
+    // The refresh fails and leaves nothing half saved, in the app and in a WhatsApp turn, which owns its connection. The next one saves everything.
     let phone = 633;
     for (const cut of ["FOR KEY SHARE OF p, s", "INSERT INTO homes_matches", "INSERT INTO homes_connection_events"]) for (const turn of [false, true]) {
       const dropped = await seedSearch(db, `+2348000000${phone++}`, "Gwarinpa", 4_000_000_00, true);
@@ -777,11 +777,9 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
       };
       const failing = interceptDatabase(db, { transaction: (action) => db.transaction((transaction) => action(watched(transaction))) });
       const refresh = () => evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${phone}`));
-      if (turn) {
-        await assert.rejects(db.withAdvisoryLock(`conversation:${phone}`, refresh), (error: Error) => error.name !== "AssertionError");
-        assert.deepEqual(await counts(dropped.id), { matches: 0, homes: 0, alerts: 0, commands: 0, events: 0 }, cut);
-        assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${phone}`))).queuedAlerts, 12);
-      } else assert.equal((await refresh()).queuedAlerts, 12, cut);
+      await assert.rejects(turn ? db.withAdvisoryLock(`conversation:${phone}`, refresh) : refresh(), (error: Error) => error.name !== "AssertionError");
+      assert.deepEqual(await counts(dropped.id), { matches: 0, homes: 0, alerts: 0, commands: 0, events: 0 }, cut);
+      assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${phone}`))).queuedAlerts, 12);
       assert.equal(written, cut.startsWith("FOR") ? 0 : 12, `${cut}: matches the lost connection could see`);
       assert.deepEqual(await counts(dropped.id), once, cut);
     }

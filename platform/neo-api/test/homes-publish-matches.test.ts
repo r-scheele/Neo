@@ -138,20 +138,20 @@ test("refreshing a search that has many new listings", { timeout: 180_000 }, asy
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    await marketplace(db, 14, 250);
-    await activeSearches(db, 14);
+    await marketplace(db, 19, 250);
+    await activeSearches(db, 19);
     const ids = (await db.query<{ id: string }>("SELECT id FROM homes_listings WHERE status = 'published' ORDER BY id")).map((row) => row.id);
     const alerted = async (subscriptionId: string) => (await db.query<{ id: string }>("SELECT m.listing_id AS id FROM homes_matches m JOIN homes_match_alerts a ON a.match_id = m.id JOIN outbox_commands c ON c.id = a.outbox_command_id WHERE m.subscription_id = $1 ORDER BY c.ordering_sequence", [subscriptionId])).map((row) => row.id);
     const matched = async (subscriptionId: string) => (await db.query<{ id: string; version: number; search: number }>("SELECT listing_id AS id, listing_version AS version, subscription_version AS search FROM homes_matches WHERE subscription_id = $1 ORDER BY listing_id", [subscriptionId]));
 
-    await context.test("saves them in groups of 100 and queues one alert each, in listing order", async (context) => {
+    await context.test("saves them in groups of 50 and queues one alert each, in listing order", async (context) => {
       const { result, count } = await trips(context, () => refresh(db, "s-01"));
       assert.deepEqual(result.eligible.map((match) => match.listingId), ids);
       assert.equal(result.queuedAlerts, 250);
-      assert.ok(count <= 85, `${count} trips`);
+      assert.ok(count <= 130, `${count} trips`);
       assert.deepEqual(await alerted("s-01"), ids);
       assert.deepEqual(await db.queryOne("SELECT min(ordering_sequence) AS first, max(ordering_sequence) AS last FROM outbox_commands WHERE aggregate_id = 's-01'"), { first: 0, last: 249 });
-      assert.equal((await db.query("SELECT 1 FROM homes_matches WHERE subscription_id = 's-01' GROUP BY xmin::text")).length, 3, "transactions");
+      assert.equal((await db.query("SELECT 1 FROM homes_matches WHERE subscription_id = 's-01' GROUP BY xmin::text")).length, 5, "transactions");
     });
 
     await context.test("waits for a listing that is in use without holding any other, and keeps its place in the order", async () => {
@@ -222,6 +222,50 @@ test("refreshing a search that has many new listings", { timeout: 180_000 }, asy
       assert.deepEqual(await alerted("s-09"), ids);
     });
 
+    await context.test("leaves a listing that somebody waits for out of the group", async () => {
+      // One refresh still holds the listing, so its owner waits. Joining that lock would keep the owner waiting for this group too.
+      let held!: () => void, finish!: () => void;
+      const holding = new Promise<void>((resolve) => { held = resolve; }), finished = new Promise<void>((resolve) => { finish = resolve; });
+      const first = db.transaction(async (transaction) => { await transaction.query("SELECT id FROM homes_listings WHERE id = $1 FOR KEY SHARE", [ids[20]]); held(); await finished; });
+      await holding;
+      const owner = db.transaction((transaction) => transaction.query("SELECT id FROM homes_listings WHERE id = $1 FOR UPDATE", [ids[20]]));
+      try {
+        for (let tries = 0; !(await db.queryOne("SELECT 1 AS waiting FROM pg_locks WHERE locktype = 'tuple' AND relation = 'homes_listings'::regclass")); tries++) { assert.ok(tries < 500, "the owner never waited"); await new Promise((resolve) => setTimeout(resolve, 20)); }
+        assert.equal((await refresh(db, "s-15")).queuedAlerts, 250);
+      } finally { finish(); await Promise.all([first, owner]); }
+      assert.deepEqual(await alerted("s-15"), ids);
+      const together = await db.queryOne("SELECT count(*)::int AS count FROM homes_matches WHERE subscription_id = 's-15' AND xmin = (SELECT xmin FROM homes_matches WHERE subscription_id = 's-15' AND listing_id = $1)", [ids[20]]);
+      assert.deepEqual(together, { count: 1 });
+    });
+
+    await context.test("logs a group that fails, and stops grouping after two in a row", async (context) => {
+      const log = context.mock.method(console, "error", () => undefined);
+      const always = failingGroups(db, () => new TypeError("a mistake in the group code"));
+      assert.equal((await refresh(always.db, "s-16")).queuedAlerts, 250);
+      assert.equal(always.attempts(), 2);
+      assert.deepEqual(log.mock.calls.map((call) => call.arguments), Array(2).fill(["homes.matching.group_failed", "TypeError"]));
+      assert.deepEqual(await alerted("s-16"), ids);
+
+      const sometimes = failingGroups(db, (attempt) => attempt % 2 ? Object.assign(new Error("deadlock detected"), { code: "40P01" }) : undefined);
+      assert.equal((await refresh(sometimes.db, "s-17")).queuedAlerts, 250);
+      assert.ok(sometimes.attempts() > 5, `${sometimes.attempts()} groups`);
+      assert.deepEqual(log.mock.calls.at(-1)?.arguments, ["homes.matching.group_failed", "40P01"]);
+      assert.deepEqual(await alerted("s-17"), ids);
+    });
+
+    await context.test("does not go on one by one when the database or the connection failed", async (context) => {
+      const log = context.mock.method(console, "error", () => undefined);
+      for (const failure of [Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }), new Error("Connection terminated unexpectedly")]) {
+        const second = failingGroups(db, (attempt) => attempt === 2 ? failure : undefined);
+        await assert.rejects(refresh(second.db, "s-18"), failure);
+        assert.equal(second.attempts(), 2);
+      }
+      assert.deepEqual(log.mock.calls.map((call) => call.arguments[1]), ["57014", "Error"]);
+      assert.deepEqual(await alerted("s-18"), ids.slice(0, 100));
+      assert.equal((await refresh(db, "s-18")).queuedAlerts, 150);
+      assert.deepEqual(await alerted("s-18"), ids);
+    });
+
     await context.test("a person whose two searches are refreshed together gets one alert for each listing", async () => {
       await db.execute("UPDATE homes_search_subscriptions SET participant_id = 'p-10' WHERE id = 's-11'");
       const second = await whileHolding(db, (holder) => refresh(holder, "s-10"), () => refresh(db, "s-11"), async () => undefined);
@@ -246,6 +290,14 @@ test("refreshing a search that has many new listings", { timeout: 180_000 }, asy
         assert.ok(result, "the refresh waited for the alert being sent");
         assert.deepEqual([result.eligible.length, result.queuedAlerts], [250, 1]);
       } finally { clearTimeout(waiting); finish(); await sending; }
+    });
+
+    await context.test("stays with one by one on the next pages after two failed groups", async (context) => {
+      context.mock.method(console, "error", () => undefined);
+      await db.execute("INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 260) n, jsonb_populate_record(l, jsonb_build_object('id', 'more-' || n, 'source_event_id', 'more-' || n)) r WHERE l.id = $1", [ids[0]]);
+      const always = failingGroups(db, () => new TypeError("a mistake in the group code"));
+      assert.equal((await refresh(always.db, "s-19")).queuedAlerts, 510);
+      assert.equal(always.attempts(), 2);
     });
   } finally { await db.close(); }
 });
@@ -304,6 +356,22 @@ function beforeTransaction(db: AppDatabase, change: () => Promise<unknown>): App
     };
     return typeof value === "function" ? value.bind(target) : value;
   } });
+}
+
+/** Every group asks `failure` with its number, from 1, before it locks its listings. */
+function failingGroups(db: AppDatabase, failure: (attempt: number) => Error | undefined): { db: AppDatabase; attempts: () => number } {
+  let attempts = 0;
+  const watched = (target: AppDatabase): AppDatabase => new Proxy(target, { get(inner, key) {
+    const value = Reflect.get(inner, key);
+    if (key === "transaction") return (action: (transaction: AppDatabase) => unknown) => inner.transaction((transaction) => action(watched(transaction)));
+    if (key === "query") return async (sql: string, params?: unknown[]) => {
+      const error = sql.includes("SKIP LOCKED") ? failure(++attempts) : undefined;
+      if (error) throw error;
+      return await inner.query(sql, params);
+    };
+    return typeof value === "function" ? value.bind(inner) : value;
+  } });
+  return { db: watched(db), attempts: () => attempts };
 }
 
 async function activeSearches(db: AppDatabase, count: number): Promise<void> {

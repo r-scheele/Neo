@@ -203,7 +203,8 @@ async function lockGroup(db: AppDatabase, matched: MatchedPair[]): Promise<Match
     WHERE s.id = $1 AND s.version = $2 AND s.status = 'active' AND s.notification_consent = TRUE FOR KEY SHARE OF p, s`, [search.id, search.version]);
   if (!unchanged) return [];
   const held = new Set((await db.query<{ id: string }>(`SELECT l.id FROM unnest($1::text[], $2::int[]) AS read(id, version) JOIN homes_listings l ON l.id = read.id AND l.version = read.version AND l.status = 'published'
-    JOIN homes_participants o ON o.id = l.owner_participant_id FOR KEY SHARE OF l, o SKIP LOCKED`, [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version)])).map((row) => row.id));
+    JOIN homes_participants o ON o.id = l.owner_participant_id
+    WHERE l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple' AND w.relation = 'homes_listings'::regclass)) FOR KEY SHARE OF l, o SKIP LOCKED`, [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version)])).map((row) => row.id));
   const stop = matched.findIndex(({ listing }) => !held.has(listing.id));
   return stop < 0 ? matched : matched.slice(0, stop);
 }
@@ -224,19 +225,38 @@ const activeSearch = (db: AppDatabase, tenantId: string, subscriptionId: string,
   "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3", [tenantId, now, subscriptionId]);
 
 /** The most listings a refresh saves in one transaction. It limits how long a change to one of them can have to wait. */
-const REFRESH_GROUP_SIZE = 100;
+const REFRESH_GROUP_SIZE = 50;
 
-/** The same rows and answer as evaluateHomesListingMatches for each listing in turn, with the reads and writes shared. */
-async function evaluateListingsTogether(db: AppDatabase, input: MatchingInput & { subscriptionId: string }, listingIds: string[], now: string): Promise<MatchingResult> {
+/** The database or the connection failed, not one listing. A connection that was cut often has no code, because its error comes from the driver. */
+function databaseUnavailable(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: string; message?: string };
+  return code ? /^(?:08|53|57|58)|^E[A-Z]+$/.test(code) : /connect/i.test(message ?? "");
+}
+
+/**
+ * The same rows and answer as evaluateHomesListingMatches for each listing in turn, with the reads and writes shared.
+ * `grouping` counts the groups that failed in a row. After two the cause is not one listing, so the rest of the refresh goes one by one.
+ */
+async function evaluateListingsTogether(db: AppDatabase, input: MatchingInput & { subscriptionId: string }, listingIds: string[], now: string, grouping: { failures: number }): Promise<MatchingResult> {
   const result: MatchingResult = { eligible: [], queuedAlerts: 0 };
   const add = (part: MatchingResult) => { result.eligible.push(...part.eligible); result.queuedAlerts += part.queuedAlerts; };
   for (let rest = listingIds; rest.length;) {
     const ids = rest.slice(0, REFRESH_GROUP_SIZE);
-    // A failed group left nothing behind. Its first listing is then taken on its own: one that cannot be saved still fails the refresh there, after those before it were saved.
-    const group = await evaluateListingGroup(db, input, ids, now).catch(() => ({ eligible: [], queuedAlerts: 0, busy: ids[0] }));
-    add(group);
-    if (group.busy) add(await evaluateHomesListingMatches(db, { ...input, listingId: group.busy, now }));
-    rest = rest.slice(group.busy ? rest.indexOf(group.busy) + 1 : ids.length);
+    let next: string | undefined = ids[0];
+    if (grouping.failures < 2) try {
+      const group = await evaluateListingGroup(db, input, ids, now);
+      grouping.failures = 0;
+      add(group);
+      next = group.busy;
+    } catch (error) {
+      grouping.failures += 1;
+      const { code, name } = (error ?? {}) as { code?: string; name?: string };
+      console.error("homes.matching.group_failed", code ?? name ?? "unknown");
+      // A failed group left nothing behind. Its first listing is then taken on its own: one that cannot be saved still fails the refresh there, after those before it were saved.
+      if (databaseUnavailable(error)) throw error;
+    }
+    if (next) add(await evaluateHomesListingMatches(db, { ...input, listingId: next, now }));
+    rest = rest.slice(next ? rest.indexOf(next) + 1 : ids.length);
   }
   return result;
 }
@@ -253,6 +273,7 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: Matchin
   const now = input.now ?? new Date().toISOString();
   const eligible: HomesMatch[] = [];
   let queuedAlerts = 0;
+  const grouping = { failures: 0 };
   const pageSize = 500;
   let afterId = "";
   while (true) {
@@ -267,7 +288,7 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: Matchin
     const matches = await settledMatches(db, search, fitting);
     const open = fitting.filter((listingId) => !matches.has(listingId));
     // Travel evidence belongs to one listing and expires within minutes, so a travel-limited search keeps taking them one by one.
-    const parts = search.desired_travel_minutes === null ? [await evaluateListingsTogether(db, input, open, now)] : [];
+    const parts = search.desired_travel_minutes === null ? [await evaluateListingsTogether(db, input, open, now, grouping)] : [];
     if (!parts.length) for (const listingId of open) parts.push(await evaluateHomesListingMatches(db, { ...input, listingId, now }));
     for (const part of parts) {
       for (const match of part.eligible) matches.set(match.listingId, match);
