@@ -4702,32 +4702,35 @@ function renderAdminPayoutExecutionPage(
 function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): string {
   const facts = alert.facts as AlertFacts | undefined;
   if (alert.waitsFor) return `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. You cannot answer this alert yet. ${escapeHtml(String(alert.waitsFor))}</p>`;
-  if (facts && (facts.isQuestion || facts.left)) return alertChoicesForm(alert, facts, csrfToken);
+  if (facts && (facts.isQuestion || facts.left || facts.isEndedRefund)) return alertChoicesForm(alert, facts, csrfToken);
   const label = alert.alert_type === "payment_charged_twice" ? "Close this alert" : alert.alert_type === "payment_adjustment_conflict" ? "I checked it with the provider, close this alert" : undefined;
   if (!label) return "";
   // Alerts from earlier versions do not name the payment in their text.
   const about = alert.alert_type !== "payment_adjustment_conflict" ? "" : `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. Closing says only that a person checked this with the provider. It counts no money, changes no balance and sends no payout. Neo's normal checks then decide again if the payout can be asked for, so something else can still hold it. If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>`;
-  return `${about}<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">${facts ? `<input type="hidden" name="left" value="${facts.left}">` : ""}
+  return `${about}${alert.stillOpen ? `<p>${escapeHtml(String(alert.stillOpen))}</p>` : ""}<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">${facts ? `<input type="hidden" name="left" value="${facts.left}">` : ""}
     <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
     <div class="actions"><button class="secondary" type="submit" name="decision" value="close">${label}</button></div></form>`;
 }
 
 /** Each button stands under the line that must be true for it. The form sends back the amount that it showed. */
 function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csrfToken?: string): string {
-  const { event, left, seller, isExtra, isQuestion, isTooMuch, isRepeated } = facts;
+  const { event, left, seller, isExtra, isQuestion, isTooMuch, isRepeated, isEndedRefund } = facts;
   const money = (amount: number) => `${event.currency} ${(amount / 100).toFixed(2)}`;
   const isRefund = event.adjustmentType === "refund", isResult = ["lost", "succeeded"].includes(event.status);
   const what = isRefund ? "refund" : "loss", taken = `${isRefund ? "the buyer got" : "the bank took"} money that Neo has not counted yet`;
   const count = !isResult ? `Neo counts nothing yet. ${isRefund ? "The refund that staff had recorded as not made is open again: the seller's payout and new refunds wait for its result." : "It holds the seller's payout until the chargeback ends."}`
     : isRepeated ? "Neo counts nothing more, because it already counted this loss in the same case."
+    : isEndedRefund && event.amount > left ? `Neo counts a refund of ${money(event.amount)}, which is ${money(event.amount - left)} more than is left. The seller does not pay for the part that is too much. No button can undo this.`
     : !left ? "Nothing is left of this payment, so Neo counts nothing. You then get a new alert to close."
     : `Neo counts a ${what} of ${money(isTooMuch ? left : event.amount)}${isTooMuch ? ", which is all that is left" : ""}. ${isExtra ? "The seller's order and payout do not change."
       : isTooMuch ? `The seller gets nothing of it (their share is ${money(seller)}).` : "The seller's part gets smaller."} No button can undo this.`;
   const rest = isExtra ? `${money(left)} stays held for the buyer.` : `Neo's normal checks decide if the seller can get what is left for them (${money(seller)}).`;
   const choices: Array<[value: string, label: string, when: string, effect: string]> = [];
-  if (event.status !== "failed") choices.push(["count", !isTooMuch || !left ? isQuestion ? "Count it against the order" : "The buyer got it: count it" : isRefund ? COUNT_REST : "The bank took it: count what is left",
+  if (isEndedRefund) choices.push(["count", isResult ? "The buyer got both: count it" : "Staff were wrong: the refund is there", `It is the refund that staff recorded as not made${isResult ? ", so the buyer got this money as well" : ""}.`, count]);
+  else if (event.status !== "failed") choices.push(["count", !isTooMuch || !left ? isQuestion ? "Count it against the order" : "The buyer got it: count it" : isRefund ? COUNT_REST : "The bank took it: count what is left",
     isQuestion ? `It is about the order's own charge${isResult ? `, and ${taken}` : ""}.` : `${taken[0]!.toUpperCase()}${taken.slice(1)}.`, count]);
-  if (!alert.isOwnRefund) choices.push(["close", "The provider took nothing more", isRefund ? "The buyer got nothing, or Neo already counted this refund." : "The bank took nothing, the chargeback was won, or Neo already counted it.",
+  if (isEndedRefund) choices.push(["close", "It is the other refund, close this alert", "It is another refund that Neo sent, or there is no such refund.", `Neo counts nothing more. ${rest}`]);
+  else if (!alert.isOwnRefund) choices.push(["close", "The provider took nothing more", isRefund ? "The buyer got nothing, or Neo already counted this refund." : "The bank took nothing, the chargeback was won, or Neo already counted it.",
     `Neo counts nothing${isRefund ? "" : ", and this chargeback ends"}. ${rest}`]);
   if (isQuestion) choices.push(["leave", "Leave the order as it is", "It is about the second charge.",
     `Neo counts nothing against the order, also when more news about this ${isRefund ? "refund" : "chargeback"} comes. ${rest} Never choose this for another reason: Neo could then pay out money that is gone.`]);
@@ -4735,7 +4738,7 @@ function alertChoicesForm(alert: Record<string, unknown>, facts: AlertFacts, csr
     `The provider reported ${isResult ? `a ${what}` : isRefund ? `a ${event.status} refund` : "an open chargeback"} of ${money(event.amount)}. ${isTooMuch ? "Only " : ""}${money(left)} of the payment is left.`,
     alert.isOwnRefund && "This is Neo's own refund, but with another amount. If the buyer got nothing or another amount, do not press the button: poll the refund under \"Adjustment attempts\" first.",
     !String(alert.message).includes(facts.sameAmount ?? "") && facts.sameAmount].filter(Boolean).join(" ");
-  return `<p class="muted">${escapeHtml(intro)}</p><p>Look this up at the provider and write what you saw. Then press the button under the one line that is true.</p>
+  return `<p class="muted">${escapeHtml(intro)}</p>${alert.stillOpen ? `<p>${escapeHtml(String(alert.stillOpen))}</p>` : ""}<p>Look this up at the provider and write what you saw. Then press the button under the one line that is true.</p>
     <form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}"><input type="hidden" name="left" value="${left}">
     <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
     ${choices.map(([value, label, when, effect]) => `<p><strong>${escapeHtml(when)}</strong> ${escapeHtml(effect)}</p><button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</form>
@@ -4754,7 +4757,7 @@ function maybeSentRefundForm({ attempt, isExtra, absentFrom, noReference }: Mayb
   return `<p class="muted">Payment ${escapeHtml(attempt.paymentId)}. Neo asked ${escapeHtml(titleCase(attempt.provider))} for this refund of ${total} on ${escapeHtml(formatDateTime(attempt.startedAt ?? attempt.createdAt))} and got no result. Look for it there first${attempt.provider === "paystack" ? "" : ", because Neo cannot search there itself"}. Its note is ${escapeHtml(attempt.idempotencyKey)}.</p>
     ${noReference ? `<p>${escapeHtml(noReference)}. If you find the refund there, do not say that it is not there: the buyer could get the money twice. Leave it as it is. The money stays on hold until Neo gets the result from the provider.</p>`
       : form("found", "The refund is at the provider", "Press this if you found the refund there.", found, `<label>The provider's reference of the refund <input name="reference" required></label>`)}
-    ${Date.now() < Date.parse(absentFrom) ? `<p class="muted">If the provider has no such refund, you can say so here from ${escapeHtml(formatDateTime(absentFrom))}, one day after Neo asked. Until then it can still show up there.</p>`
+    ${Date.now() < Date.parse(absentFrom) ? `<p class="muted">If the provider has no such refund, you can say so here from ${escapeHtml(formatDateTime(absentFrom))}, one day after the last sign of it. Until then it can still show up there.</p>`
       : form("absent", "The provider has no such refund", "Press this if you searched and it is not there.", absent)}`;
 }
 

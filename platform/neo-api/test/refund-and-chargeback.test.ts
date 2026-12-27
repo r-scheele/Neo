@@ -1281,6 +1281,8 @@ const auditsOf = async (queued: Queued) => (await db.query<{ action: string; aft
 /** An event as the provider sends it. */
 const say = (sale: Pick<Sale, "payment">, status: "pending" | "succeeded" | "failed", { amount = PART, ref = randomUUID() as string, on = db } = {}) =>
   processPaymentAdjustmentEvent(on, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: sale.payment.providerReference, providerCaseReference: ref, adjustmentType: "refund", status, amount, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } });
+/** What happens some hours from now. */
+const inHours = async (hours: number, action: () => Promise<unknown>) => { const { now } = Date; Date.now = () => now() + hours * HOUR; try { await action(); } finally { Date.now = now; } };
 const afterAll = (sale: Sale, queued: Queued) => alertsFor(sale, "refund_made_after_all", queued.attempt.id);
 
 test("staff give the reference of a refund that is at the provider, and Neo goes on with its result", async (t) => {
@@ -1434,7 +1436,7 @@ test("Neo refuses to end a refund while the provider can still have it", async (
     const { sale, at, queued } = await noResult({ amount: PART });
     await say(sale, "pending", { ref: `no-reference:${sale.payment.providerReference}` });
     assert.equal((await attemptOf(queued)).providerReference, undefined);
-    await refuses(sale, () => settle(queued, at, "absent"), /reported this refund as pending, so it has it/);
+    await refuses(sale, () => settle(queued, at, "absent"), /too early/);
   });
   await t.test("when the last search finds it, or fails", async () => {
     const { sale, at, queued, amount } = await noResult();
@@ -1452,7 +1454,9 @@ test("Neo refuses to end a refund while the provider can still have it", async (
 
 /** A refund that staff ended, because the provider did not have it. */
 const ended = async (amount = PART) => { const made = await noResult({ amount: amount === FULL ? undefined : amount }); await settle(made.queued, made.at, "absent"); made.at.answer = "pending"; return made; };
-type Shown = { id: string; message: string; facts?: { left: number; isTooMuch: boolean }; waitsFor?: string; isOwnRefund?: boolean };
+type Shown = { id: string; message: string; facts?: { left: number; isTooMuch: boolean; isEndedRefund: boolean }; waitsFor?: string; isOwnRefund?: boolean; stillOpen?: string };
+/** Neo sent the ended refund and a repeat, and the event does not say which one it is about. */
+const WHICH = "payment_adjustment_conflict";
 /** What staff see on the page, and an answer to it. */
 const alertOf = async (sale: Sale, type: string) => (await paymentAdjustmentOperationsPage(db)).alerts.filter((alert) => alert.alert_type === type && String(alert.entity_id).startsWith(sale.payment.id)).at(-1) as undefined | Shown;
 const answer = async (sale: Sale, type: string, decision: "count" | "close" | "leave") => { const alert = (await alertOf(sale, type))!; await decideChargedTwice(db, { actor: admin, alertId: alert.id, decision, left: alert.facts?.left, note: "Checked." }); return alert; };
@@ -1489,16 +1493,18 @@ test("a refund that staff ended succeeds after all: it is counted once, a waitin
       await work(at);
       assert.equal(at.sent.length, 2);
       const first = { ref: `TRF_${queued.attempt.id}` }, second = { ref: `refund-${repeat.attempt.idempotencyKey}` };
-      for (const event of isFirstFirst ? [first, second] : [second, first]) await say(sale, "succeeded", event);
+      const outcomes = [];
+      for (const event of isFirstFirst ? [first, second] : [second, first]) outcomes.push((await say(sale, "succeeded", event)).outcome);
       const what = `first first ${isFirstFirst}`;
+      assert.deepEqual([outcomes, (await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).payout], [isFirstFirst ? ["conflict", "applied"] : ["applied", "conflict"], "failed", PART - FULL, 0], "Neo does not count the first one by itself");
+      await answer(sale, WHICH, "count");
       assert.deepEqual([(await attemptOf(queued)).status, (await attemptOf(repeat)).status, await owed(sale, "psp_clearing")], ["succeeded", "succeeded", 2 * PART - FULL], what);
       const alerts = await afterAll(sale, queued);
       assert.ok(alerts.some((alert) => alert.severity === "critical" && /Neo also asked for a refund of NGN 5000\.00 after that, so the buyer can get the money twice/.test(alert.message)), what);
-      assert.equal(alerts.some((alert) => /did not say which one/.test(alert.message)), isFirstFirst, what);
     }
   });
   for (const [name, end] of [
-    ["the repeat fails as well", async (sale) => { await say(sale, "failed", { ref: `TRF_second_${sale.payment.id}` }); return "failed"; }],
+    ["staff end the repeat as well", async (_sale, at, repeat) => { await askedAgo(repeat, 25); await settle(repeat, at, "absent"); return "failed"; }],
     ["the repeat succeeds", async (sale) => { await say(sale, "succeeded", { ref: `TRF_second_${sale.payment.id}` }); return "succeeded"; }],
     ["staff find the repeat", async (sale, at, repeat) => { knows(at, sale, PART, { status: "failed" }); await settle(repeat, at, "found", { reference: `TRF_second_${sale.payment.id}` }); return "failed"; }],
   ] as Array<[string, (sale: Sale, at: Bank, repeat: Queued) => Promise<string>]>) await t.test(`the repeat got no answer either, the first one failed, and then ${name}`, async () => {
@@ -1510,13 +1516,13 @@ test("a refund that staff ended succeeds after all: it is counted once, a waitin
     const expected = await end(sale, at, repeat);
     assert.deepEqual([(await attemptOf(queued)).status, (await attemptOf(repeat)).status, (await stateOf(sale)).reserves, await owed(sale, "psp_clearing")], ["failed", expected, 0, expected === "succeeded" ? PART - FULL : -FULL]);
   });
-  for (const isTwice of [true, false]) await t.test(`the repeat's failure went to ${isTwice ? "no refund, because the payment was charged twice" : "the ended refund"}, and staff give its reference`, async () => {
+  for (const isTwice of [true, false]) await t.test(`the repeat's failure went to no refund${isTwice ? " on a payment that was charged twice" : ""}, and staff give its reference`, async () => {
     const { sale, at, queued } = await ended(), repeat = await ask(sale, at, PART), ref = `TRF_repeat_${sale.payment.id}`;
     at.answer = http(503, "Service Unavailable");
     await work(at);
     if (isTwice) await confirm(sale.payment, "tx-2");
     assert.equal((await say(sale, "failed", { ref })).outcome, isTwice ? "observed" : "applied");
-    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).providerReference], ["reconciling", isTwice ? undefined : ref]);
+    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).providerReference], ["reconciling", undefined]);
     for (const note of [undefined, queued.attempt.idempotencyKey]) {
       knows(at, sale, PART, { status: "failed", details: { transactionId: "tx-1", note } });
       await refuses(sale, () => settle(repeat, at, "found", { reference: ref }), note ? /does not have the note of this one/ : /has no note, .* Nothing was changed\./);
@@ -1541,19 +1547,24 @@ test("a refund that staff ended succeeds after all: it is counted once, a waitin
     await say(sale, "failed", { ref: `refund-${repeat.attempt.idempotencyKey}` });
     assert.deepEqual([(await attemptOf(repeat)).status, (await stateOf(sale)).reserves], ["failed", 0]);
   });
-  await t.test("the repeat was already counted from the provider's answer, and an event does not say which one it is", async () => {
-    const { sale, at, queued } = await ended();
+  for (const decision of ["count", "close"] as const) await t.test(`the repeat was already counted from the provider's answer, an event does not say which one it is, and staff ${decision}`, async () => {
+    const { sale, at, queued } = await ended(), event = { ref: "TRF_which" };
     at.answer = "succeeded";
     await ask(sale, at, PART);
     await work(at);
-    assert.equal((await say(sale, "succeeded")).outcome, "observed");
-    assert.match((await afterAll(sale, queued))[0]!.message, /did not say which one.*Check with the provider that the buyer did not get both/);
+    assert.equal((await say(sale, "succeeded", event)).outcome, "conflict");
+    const alert = (await alertOf(sale, WHICH))!;
+    assert.match(alert.message, /Neo sent more than one refund on this payment, and the provider did not say which one this is about\. .* Neo already counted a refund of NGN 5000\.00/);
+    assert.deepEqual([alert.facts!.isEndedRefund, alert.waitsFor, (await stateOf(sale)).payout, await owed(sale, "psp_clearing")], [true, undefined, 0, PART - FULL]);
+    await answer(sale, WHICH, decision);
+    assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing"), await alertOf(sale, WHICH)], decision === "count" ? ["succeeded", 2 * PART - FULL, undefined] : ["failed", PART - FULL, undefined]);
   });
   await t.test("more came back than was left", async () => {
     const { sale, at, queued } = await ended(FULL), repeat = await ask(sale, at);
     await work(at);
     await say(sale, "succeeded", { amount: FULL, ref: `refund-${repeat.attempt.idempotencyKey}` });
-    await say(sale, "succeeded", { amount: FULL });
+    assert.equal((await say(sale, "succeeded", { amount: FULL })).outcome, "conflict");
+    assert.equal((await answer(sale, WHICH, "count")).facts!.left, 0);
     assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale), await owed(sale, "psp_clearing"), await owed(sale, "buyer_refund_payable")], ["succeeded", refunded, FULL, -FULL]);
     assert.equal((await alertsFor(sale, "refund_exceeded_payment")).length, 1);
   });
@@ -1724,7 +1735,7 @@ test("a refund that staff ended is open again from the moment the provider repor
     const [alert, ...more] = await afterAll(sale, queued);
     assert.deepEqual([alert!.severity, more.length], ["critical", 0]);
     assert.match(alert!.message, /Until it is, Neo counts this refund as open again: the seller's payout and new refunds of this payment wait\. Do not refund it again\./);
-    await refuses(sale, () => settle(queued, at, "absent"), ref === "TRF" ? /no longer waits/ : /reported this refund as pending, so it has it/);
+    await refuses(sale, () => settle(queued, at, "absent"), /too early/);
     for (const outcome of ["applied", "observed"]) if (result === "succeeded" || outcome === "applied") assert.equal((await say(sale, result, event)).outcome, outcome);
     assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale), await owed(sale, "psp_clearing")], [result, result === "failed" ? free : refunded, result === "failed" ? PART - FULL : 0]);
     const last = await afterAll(sale, queued);
@@ -1791,7 +1802,9 @@ test("a refund that staff ended is open again from the moment the provider repor
     if (name.startsWith("got")) at.answer = http(503, "Service Unavailable");
     const repeat = await ask(sale, at, 1_000_00);
     await work(at);
-    await say(sale, "pending", event);
+    assert.equal((await say(sale, "pending", event)).outcome, "conflict");
+    assert.deepEqual(await afterAll(sale, queued), [], "Neo does not say that it is there");
+    await answer(sale, WHICH, "count");
     assert.deepEqual([(await attemptOf(queued)).status, (await attemptOf(repeat)).status, (await stateOf(sale)).payout], ["failed", "reconciling", 0], "only one can be open");
     assert.match((await afterAll(sale, queued))[0]!.message, /Neo also asked for a refund of NGN 1000\.00 after that, so the buyer can get the money twice/);
     await end(sale, at, repeat);
@@ -1799,14 +1812,213 @@ test("a refund that staff ended is open again from the moment the provider repor
     await say(sale, "succeeded", event);
     assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale), await owed(sale, "psp_clearing")], ["succeeded", refunded, status === "succeeded" ? 1_000_00 : 0], "the buyer has both, and each is counted");
   });
-  await t.test("no event has a reference, and the repeat that was sent succeeds first", async () => {
-    const { sale, at, queued, amount } = await partlyLost(), ref = `no-reference:${sale.payment.providerReference}`;
-    at.answer = http(503, "Service Unavailable");
-    const repeat = await ask(sale, at, 1_000_00);
+
+  await t.test("while a repeat runs, a pending event and then a failure under a reference that Neo does not know end nothing", async () => {
+    const { sale, at } = await ended(), ref = "TRF_of_one_of_the_two";
+    const repeat = await ask(sale, at, PART);
     await work(at);
+    for (const status of ["pending", "failed"] as const) await say(sale, status, { ref });
+    const { status, providerCaseReference } = await attemptOf(repeat);
+    assert.deepEqual([status, providerCaseReference === ref, (await stateOf(sale)).reserves], ["reconciling", false, 1], "the repeat may still pay the buyer");
+    await say(sale, "succeeded", { ref: `refund-${repeat.attempt.idempotencyKey}` });
+    assert.deepEqual([(await attemptOf(repeat)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], ["succeeded", PART - FULL, 0]);
+  });
+  await t.test("both refunds succeed and no event has a reference: the second success is a question", async () => {
+    const { sale, at, queued } = await ended(), ref = `no-reference:${sale.payment.providerReference}`;
+    at.answer = http(503, "Service Unavailable");
+    const repeat = await ask(sale, at, PART);
+    await work(at);
+    assert.deepEqual([(await say(sale, "succeeded", { ref })).outcome, (await say(sale, "succeeded", { ref })).outcome], ["applied", "conflict"]);
+    assert.match((await afterAll(sale, queued))[0]!.message, /did not say which one .* Check with the provider that the buyer did not get both/);
+    await answer(sale, WHICH, "count");
+    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).status, await owed(sale, "psp_clearing")], ["succeeded", "succeeded", 2 * PART - FULL]);
+  });
+  await t.test("one repeat is counted and the next one is not sent yet: a success without a reference goes to neither", async () => {
+    const amount = 3_000_00, { sale, at } = await ended(amount);
+    at.answer = "succeeded";
+    const repeat = await ask(sale, at, amount);
+    await work(at);
+    assert.equal((await say(sale, "succeeded", { amount, ref: `refund-${repeat.attempt.idempotencyKey}` })).outcome, "observed");
+    const next = await ask(sale, at, amount);
+    assert.equal((await say(sale, "succeeded", { amount })).outcome, "conflict");
+    assert.deepEqual([(await attemptOf(next)).status, await owed(sale, "psp_clearing")], ["queued", amount - FULL]);
+  });
+  for (const hasFailed of [false, true]) await t.test(`staff say that it is there while a repeat of another amount runs${hasFailed ? ", and it fails before the repeat does: it stays ended" : ": it opens when the repeat has ended"}`, async () => {
+    const { sale, at, queued } = await ended(), ref = `TRF_first_${hasFailed}`, repeat = await ask(sale, at, 1_000_00);
+    await work(at);
+    await say(sale, "pending", { ref });
+    await answer(sale, WHICH, "count");
+    assert.equal((await attemptOf(queued)).status, "failed", "only one refund can be open");
+    if (hasFailed) await say(sale, "failed", { ref });
+    await say(sale, "failed", { ref: `refund-${repeat.attempt.idempotencyKey}`, amount: 1_000_00 });
+    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).status, (await stateOf(sale)).reserves], ["failed", hasFailed ? "failed" : "reconciling", hasFailed ? 0 : 1]);
+  });
+  await t.test("staff said that it is there, and its success has only its other reference: it is counted once", async () => {
+    const { sale, at, queued } = await ended(), repeat = await ask(sale, at, 1_000_00);
+    await work(at);
+    await say(sale, "pending", { ref: "TRF_answered" });
+    await answer(sale, WHICH, "count");
+    // Two different ids are two refunds, so this one is not the repeat.
+    const [first, other] = [1, 2].map(() => String(randomInt(1e6, 1e12))) as [string, string];
+    await db.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1 WHERE id = $2", [other, repeat.attempt.id]);
+    const event = { kind: "adjustment", eventId: randomUUID(), providerReference: sale.payment.providerReference, providerCaseReference: first, providerRefundId: first, adjustmentType: "refund", status: "succeeded", amount: PART, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } as const;
+    assert.equal((await processPaymentAdjustmentEvent(db, { provider: "mock", event })).outcome, "conflict");
+    assert.equal((await alertOf(sale, WHICH))!.facts!.isEndedRefund, true);
+    await say(sale, "failed", { ref: other, amount: 1_000_00 });
+    assert.equal((await attemptOf(queued)).status, "reconciling");
+    knows(at, sale, PART, { status: "succeeded" });
+    await pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider: at.provider, note: "Now." });
+    assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing")], ["succeeded", PART - FULL]);
+    await answer(sale, WHICH, "close");
+    assert.deepEqual([await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves, await alertOf(sale, WHICH)], [PART - FULL, 0, undefined]);
+  });
+  await t.test("staff ended two refunds of one amount, and Neo learns that the event is about the second: staff count that one", async () => {
+    const { sale, at, queued } = await ended(), ref = "TRF_of_the_second";
+    at.answer = http(503, "Service Unavailable");
+    const second = await ask(sale, at, PART);
+    await work(at);
+    await askedAgo(second, 25);
+    await settle(second, at, "absent");
+    assert.equal((await say(sale, "succeeded", { ref })).outcome, "conflict");
+    await db.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1, provider_case_reference = $1 WHERE id = $2", [ref, second.attempt.id]);
+    await answer(sale, WHICH, "count");
+    assert.deepEqual([(await attemptOf(queued)).status, (await attemptOf(second)).status, await owed(sale, "psp_clearing")], ["failed", "succeeded", PART - FULL]);
+  });
+  await t.test("staff say that it is there, but the event was about the repeat: a poll shows that, and does not count the repeat again", async () => {
+    const { sale, at, queued } = await ended();
+    at.answer = "succeeded";
+    const repeat = await ask(sale, at, PART);
+    await work(at);
+    await say(sale, "pending", { ref: "TRF_of_the_repeat" });
+    await answer(sale, WHICH, "count");
+    const poll = () => pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider: at.provider, note: "Now." });
+    knows(at, sale, PART, { status: "succeeded", details: { note: repeat.attempt.idempotencyKey } });
+    await assert.rejects(poll(), /has the reference TRF_of_the_repeat for another refund of Neo.*No money was counted/);
+    const { status, providerReference, providerCaseReference } = await attemptOf(queued);
+    assert.deepEqual([status, providerReference, providerCaseReference, await owed(sale, "psp_clearing")], ["reconciling", undefined, undefined, PART - FULL]);
+    knows(at, sale, PART, { status: "succeeded" });
+    await settle(queued, at, "found");
+    assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], ["succeeded", 2 * PART - FULL, 0]);
+  });
+  await t.test("late events of a counted refund do not go to an equal one that waits without a result", async () => {
+    const amount = 3_000_00, sale = await sell(), at = bank("succeeded");
+    await wantsRefund(sale);
+    await ask(sale, at, amount);
+    await work(at);
+    at.answer = http(503, "Service Unavailable");
+    const second = await ask(sale, at, amount);
+    await work(at);
+    assert.equal((await say(sale, "pending", { amount, ref: "TRF_of_the_counted_one" })).outcome, "observed");
+    const { providerCaseReference } = (await db.queryOne<{ providerCaseReference: string }>("SELECT provider_case_reference AS \"providerCaseReference\" FROM payment_adjustment_attempts WHERE payment_id = $1 AND status = 'succeeded'", [sale.payment.id]))!;
+    assert.notEqual(providerCaseReference, "TRF_of_the_counted_one", "a pending event can be about either");
+    assert.equal((await say(sale, "succeeded", { amount, ref: "TRF_of_the_counted_one" })).outcome, "observed");
+    assert.deepEqual([(await attemptOf(second)).status, await owed(sale, "psp_clearing")], ["reconciling", amount - FULL]);
+    await say(sale, "succeeded", { amount });
+    assert.deepEqual([(await attemptOf(second)).status, await owed(sale, "psp_clearing")], ["succeeded", 2 * amount - FULL]);
+  });
+  for (const hasSearch of [true, false]) await t.test(`the first one was counted for the repeat, and then staff open it again: they can end it${hasSearch ? ", although the search finds it" : ""}, and its money counts once`, async () => {
+    const { sale, at, queued } = await ended(), first = String(randomInt(1e6, 1e12)), other = `TRF_${first}`;
+    at.answer = http(503, "Service Unavailable");
+    const repeat = await ask(sale, at, PART);
+    await work(at);
+    const event = { kind: "adjustment", eventId: randomUUID(), providerReference: sale.payment.providerReference, providerCaseReference: other, providerRefundId: first, adjustmentType: "refund", status: "succeeded", amount: PART, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } as const;
+    assert.equal((await processPaymentAdjustmentEvent(db, { provider: "mock", event })).outcome, "applied");
+    await say(sale, "pending", { ref: `no-reference:${sale.payment.providerReference}` });
+    await answer(sale, WHICH, "count");
+    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).status], ["succeeded", "reconciling"]);
+    if (hasSearch) at.provider.findRefund = async () => ({ providerReference: first, caseReference: other, status: "succeeded", observedAt: new Date().toISOString(), rawPayload: {} });
+    await inHours(25, async () => {
+      await refuses(sale, () => settle(queued, at, "found", { reference: other }), /already has it for another refund\. If the provider shows it with the note of this one \(payment:.*\), its money is already counted there, so end this one with "The provider has no such refund"/);
+      await settle(queued, at, "absent");
+    });
+    assert.deepEqual([(await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], ["failed", PART - FULL, 0]);
+  });
+  for (const result of ["succeeded", "failed"] as const) await t.test(`a success without a known reference comes while the repeat runs, and Neo can poll the repeat, which ${result}: staff poll it and then answer`, async () => {
+    const { sale, at, queued } = await ended(), repeat = await ask(sale, at, PART);
+    await work(at);
+    assert.equal((await say(sale, "succeeded")).outcome, "conflict");
+    assert.match((await alertOf(sale, WHICH))!.waitsFor!, /still waiting for an answer\. Poll it first/);
+    assert.deepEqual([(await attemptOf(repeat)).status, await owed(sale, "psp_clearing")], ["reconciling", -FULL]);
+    knows(at, sale, PART, { status: result });
+    await pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: repeat.attempt.id, provider: at.provider, note: "Now." });
+    await answer(sale, WHICH, result === "succeeded" ? "close" : "count");
+    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).status, await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], [result, result === "succeeded" ? "failed" : "succeeded", PART - FULL, 0]);
+  });
+  await t.test("one repeat is counted and the next one waits without a result: a success without a known reference goes to neither", async () => {
+    const amount = 3_000_00, { sale, at } = await ended(amount);
+    at.answer = "succeeded";
+    await ask(sale, at, amount);
+    await work(at);
+    at.answer = http(503, "Service Unavailable");
+    const next = await ask(sale, at, amount);
+    await work(at);
+    assert.equal((await say(sale, "succeeded", { amount })).outcome, "conflict");
+    await askedAgo(next, 25);
+    await settle(next, at, "absent");
+    await answer(sale, WHICH, "close");
+    assert.deepEqual([await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves], [amount - FULL, 0]);
+  });
+  await t.test("a late pending event of a counted refund does not go to the next one, which was not sent yet", async () => {
+    const sale = await sell(), at = bank("succeeded");
+    await wantsRefund(sale);
+    await ask(sale, at, PART);
+    await work(at);
+    await say(sale, "succeeded", { ref: "the-first-by-its-other-name" });
+    const second = await ask(sale, at, PART);
+    assert.equal((await say(sale, "pending", { ref: "TRF_of_the_first" })).outcome, "observed");
+    const { status, providerReference } = await attemptOf(second);
+    assert.deepEqual([status, providerReference], ["queued", undefined]);
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(second)).status, await owed(sale, "psp_clearing")], [2, "succeeded", 2 * PART - FULL]);
+  });
+  for (const end of ["failed", "succeeded"] as const) await t.test(`the repeat ${end}, and then late events of it come without a reference: the first one stays ended, and staff say so`, async () => {
+    const { sale, at, queued, amount } = await partlyLost(), ref = `no-reference:${sale.payment.providerReference}`;
+    const repeat = await ask(sale, at);
+    await work(at);
+    assert.equal((await say(sale, "pending", { ref, amount })).outcome, "observed", "while the repeat runs, the event is about it");
+    await say(sale, end, { ref: `refund-${repeat.attempt.idempotencyKey}`, amount });
+    const before = await stateOf(sale);
+    assert.deepEqual([(await say(sale, "pending", { ref, amount })).outcome, (await say(sale, "pending", { ref, amount })).outcome], ["conflict", "observed"], "one question is enough");
+    assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).payout, (await stateOf(sale)).reserves], ["failed", 0, 0]);
+    assert.equal((await say(sale, "failed", { ref, amount })).outcome, "applied");
+    assert.equal((await attemptOf(queued)).status, "failed");
+    await answer(sale, WHICH, "close");
+    assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale), await alertOf(sale, WHICH)], ["failed", before, undefined]);
+    // The same question again, and now staff find the first one.
     await say(sale, "pending", { ref, amount });
-    await say(sale, "succeeded", { ref, amount: 1_000_00 });
-    assert.deepEqual([(await attemptOf(repeat)).status, (await attemptOf(queued)).status, (await stateOf(sale)).payout], ["succeeded", "reconciling", 0]);
+    await answer(sale, WHICH, "count");
+    assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).payout], ["reconciling", 0]);
+    assert.equal((await say(sale, "pending", { ref, amount })).outcome, "observed", "it is open already");
+    assert.equal((await say(sale, "succeeded", { amount })).outcome, "conflict", "its success is not counted by itself either");
+    await refuses(sale, () => answer(sale, WHICH, "count"), /answer the form of that refund on this page/);
+  });
+  for (const provider of ["mock", "flutterwave"] as const) await t.test(`it was opened again by mistake at ${provider}: after one day staff can end it again`, async () => {
+    const { sale, at, queued, amount } = await partlyLost(), ref = `no-reference:${sale.payment.providerReference}`;
+    await say(sale, "pending", { ref, amount });
+    for (const table of ["payments", "payment_adjustment_attempts"]) await db.execute(`UPDATE ${table} SET provider = $1 WHERE id = $2`, [provider, table === "payments" ? sale.payment.id : queued.attempt.id]);
+    if (provider === "flutterwave") { at.provider.name = provider; delete at.provider.findRefund; }
+    await inHours(23, () => refuses(sale, () => settle(queued, at, "absent"), /too early/));
+    if (provider === "mock") {
+      at.isMade = true;
+      await inHours(25, () => refuses(sale, () => settle(queued, at, "absent"), /the provider does have this refund: its reference is/));
+      at.isMade = false;
+    }
+    await inHours(25, () => settle(queued, at, "absent"));
+    assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale)], ["failed", free], "the old event does not open it once more");
+  });
+  await t.test("it was opened again with a reference: staff can end it only if the provider does not know that one, or has it for another refund", async () => {
+    const { sale, at, queued, amount, event } = await partlyLost(), end = () => settle(queued, at, "absent");
+    await say(sale, "pending", event);
+    assert.match((await paymentAdjustmentOperationsPage(db)).maybeSent.find(({ attempt }) => attempt.id === queued.attempt.id)!.noReference!, /Neo already has a reference for this refund \(TRF_.*Poll it/);
+    await inHours(25, async () => {
+      await refuses(sale, () => settle(queued, at, "found"), /Neo already has a reference for this refund/);
+      for (const [details, reason] of [[undefined, /does know the reference/], [{ note: queued.attempt.idempotencyKey }, /does know the reference/]] as const) { knows(at, sale, amount, { status: "pending", details }); await refuses(sale, end, reason); }
+      at.provider.getRefundStatus = async () => { throw new Error("Bad Gateway"); };
+      await refuses(sale, end, /once more, and that failed: Bad Gateway/);
+      knows(at, sale, amount, { status: "pending", details: { note: "payment:other:refund:1:v1" } });
+      await end();
+    });
+    assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale)], ["failed", free]);
   });
   await t.test("it fails, turns up as pending again, fails again, and then succeeds", async () => {
     const { sale, queued, event } = await partlyLost();
@@ -1826,6 +2038,7 @@ test("a refund that staff ended is open again from the moment the provider repor
     await ask(sale, at, PART);
     await work(at);
     await say(sale, "pending", { ref: `no-reference:${sale.payment.providerReference}` });
+    await answer(sale, WHICH, "count");
     await confirm(sale.payment, "tx-2");
     assert.equal((await say(sale, "succeeded", { ref })).outcome, "conflict");
     await refuses(sale, () => answer(sale, "payment_adjustment_held", "count"), /answer the form of that refund on this page/);
@@ -1842,19 +2055,7 @@ test("a refund that staff ended is open again from the moment the provider repor
     await say(sale, "failed", { ref: `refund-${repeat.attempt.idempotencyKey}`, amount: event.amount });
     assert.deepEqual([(await attemptOf(queued)).status, await stateOf(sale)], ["failed", free]);
   });
-  await t.test("staff find that the pending one was the repeat, so the first one stays ended", async () => {
-    const { sale, at, queued, amount, event } = await partlyLost();
-    await db.execute("UPDATE payment_adjustment_attempts SET amount = amount - 1 WHERE id = $1", [queued.attempt.id]);
-    at.answer = http(503, "Service Unavailable");
-    const repeat = await ask(sale, at);
-    await work(at);
-    // The event named the first one, as when both have one amount and the first one was asked for last.
-    await db.execute("UPDATE payment_adjustment_attempts SET amount = amount + 1, provider_case_reference = $2 WHERE id = $1", [queued.attempt.id, event.ref]);
-    await say(sale, "pending", event);
-    knows(at, sale, amount, { status: "failed" });
-    await settle(repeat, at, "found", { reference: event.ref });
-    assert.deepEqual([(await attemptOf(queued)).status, (await attemptOf(repeat)).status, await stateOf(sale)], ["failed", "failed", free]);
-  });
+
   await t.test("on an extra payment the seller's payout does not wait", async () => {
     const other = await sell(), extra = await payAgain(other), { queued, at } = await noResult({ target: extra }), event = { ref: `TRF_${queued.attempt.id}`, amount: FULL };
     await settle(queued, at, "absent");
@@ -1909,6 +2110,48 @@ test("an alert about an amount that went back waits for the result of Neo's own 
     assert.deepEqual([(await alertOf(sale, conflict))!.waitsFor, (await alertOf(sale, conflict))!.facts!.left, (await stateOf(sale)).payout], [undefined, result === "succeeded" ? FULL - PART : FULL, 0]);
     await answer(sale, conflict, "count");
     assert.deepEqual([await owed(sale, "psp_clearing"), (await stateOf(sale)).reserves, await alertOf(sale, conflict)], [counted - FULL, 0, undefined]);
+  });
+  await t.test("the refund was opened again just now, with a reference: its day starts then and not with the call", async () => {
+    const { sale } = await ended();
+    await say(sale, "pending", { ref: "TRF_opened" });
+    await say(sale, "succeeded", { amount: OTHER });
+    await refuses(sale, () => answer(sale, conflict, "count"), waits);
+    await inHours(25, () => answer(sale, conflict, "count"));
+  });
+  await t.test("a poll of Neo's own refund says that it succeeded with another amount: staff are asked once, and count it", async () => {
+    const sale = await sell(), at = bank("pending");
+    await report(sale, "lost", { amount: 1_000_00 });
+    const queued = await ask(sale, at, PART);
+    await work(at);
+    knows(at, sale, 1_500_00, { status: "succeeded" });
+    for (const _ of [1, 2]) await pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider: at.provider, note: "Now." });
+    const alert = (await alertOf(sale, conflict))!;
+    assert.deepEqual([alert.isOwnRefund, (await alertsFor(sale, conflict)).length, (await attemptOf(queued)).status], [true, 1, "reconciling"]);
+    await refuses(sale, () => answer(sale, conflict, "close"), /The provider names Neo's own refund here/);
+    await answer(sale, conflict, "count");
+    assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).reserves, await owed(sale, "psp_clearing"), await alertOf(sale, conflict)], ["succeeded", 0, 1_000_00 + 1_500_00 - FULL, undefined]);
+  });
+  for (const poll of ["fails", "not_found", "pending", "another amount"] as const) await t.test(`Neo's own refund has a reference, and its poll says ${poll}: after one day staff can answer`, async () => {
+    const sale = await sell(), at = bank("pending");
+    await report(sale, "lost", { amount: 1_000_00 });
+    const queued = await ask(sale, at, PART);
+    await work(at);
+    assert.equal((await say(sale, "succeeded", { amount: OTHER })).outcome, "conflict");
+    knows(at, sale, poll === "another amount" ? 1 : PART, { status: poll === "not_found" ? poll : "pending" });
+    if (poll === "fails") at.provider.getRefundStatus = async () => { throw new Error("Bad Gateway"); };
+    await pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider: at.provider, note: "Now." }).catch(() => undefined);
+    await askedAgo(queued, 23);
+    for (const decision of ["count", "close"] as const) await refuses(sale, () => answer(sale, conflict, decision), waits);
+    await askedAgo(queued, 25);
+    const alert = (await alertOf(sale, conflict))!;
+    assert.equal(alert.waitsFor, undefined);
+    assert.match(alert.stillOpen!, /Neo's own refund of NGN 5000\.00 on this payment \(refund-.*\) is still open: the provider has given no result since .* If you count it here and Neo's own refund succeeds later, Neo counts both\./);
+    await answer(sale, conflict, "count");
+    assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).payout, (await stateOf(sale)).reserves, await owed(sale, "psp_clearing")], ["reconciling", 0, 1, 1_000_00 + OTHER - FULL]);
+    // Only a refund that the provider does not know has a form to end it.
+    if (poll !== "not_found") return await refuses(sale, () => settle(queued, at, "absent"), /no longer waits/);
+    await settle(queued, at, "absent");
+    assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).reserves], ["failed", 0]);
   });
   await t.test("staff close it after the result", async () => {
     const { sale, at, queued, amount } = await both();
@@ -1971,9 +2214,37 @@ test("before a repeat is sent, Neo looks once more for the refund that staff end
     await work(at);
     assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, search.asked.length], [1, "queued", 1]);
     assert.match((await attemptOf(repeat)).failureReason!, /Not sent yet: Neo first looks for the earlier refund that staff ended, and that search failed: Paystack refund list failed: Bad Gateway\. Neo tries again every 15 minutes\./);
-    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.now() - HOUR).toISOString() }), repeat.command.id]);
+    const hourAgo = new Date(Date.now() - HOUR).toISOString();
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: hourAgo, searchingSince: hourAgo }), repeat.command.id]);
     await work(at, { later: HOUR });
     assert.deepEqual([at.sent.length, search.asked.length], [2, 2]);
+  });
+  await t.test("the ended refund was already counted for another one: the search does not count it again, and the repeat is sent", async () => {
+    const amount = 3_000_00, { sale, at, queued } = await ended(amount), ref = `TRF_${randomUUID()}`;
+    at.answer = http(503, "Service Unavailable");
+    await ask(sale, at, amount);
+    await work(at);
+    assert.equal((await say(sale, "succeeded", { amount, ref })).outcome, "applied");
+    at.answer = "pending";
+    at.provider.findRefund = async () => ({ providerReference: `id-${queued.attempt.id}`, caseReference: ref, status: "succeeded", observedAt: new Date().toISOString(), rawPayload: {} });
+    const next = await ask(sale, at, amount);
+    await work(at);
+    assert.deepEqual([(await attemptOf(next)).status, (await attemptOf(queued)).status, at.sent.length, await owed(sale, "psp_clearing")], ["reconciling", "failed", 3, amount - FULL]);
+  });
+  await t.test("the hour of the search starts with its own first error, and another error does not end it", async () => {
+    const { at, repeat, search } = await again(), { getRefundBalance } = at.provider;
+    const since = async () => (await getOutboxCommand(db, repeat.command.id)).response as { retryingSince: string; searchingSince?: string };
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.now() - 1.5 * HOUR).toISOString() }), repeat.command.id]);
+    search.error = new Error("Bad Gateway");
+    await work(at);
+    const { searchingSince } = await since();
+    assert.ok(Date.now() - Date.parse(searchingSince!) < 60_000);
+    at.provider.getRefundBalance = async () => { throw new Error("balance down"); };
+    await work(at, { later: HOUR });
+    assert.equal((await since()).searchingSince, searchingSince);
+    at.provider.getRefundBalance = getRefundBalance;
+    await work(at, { later: 2 * HOUR });
+    assert.deepEqual([at.sent.length, search.asked.length], [1, 2], "the repeat is not sent after the first failed search");
   });
   await t.test("the payment is not locked meanwhile, and an event that comes then stops the repeat", async () => {
     const { sale, at, queued, repeat, search } = await again();
@@ -2111,13 +2382,13 @@ test("staff wait for the provider without a lock, and what happens meanwhile mak
   await t.test("absent: the provider reports it as pending, without a reference", async () => {
     const { sale, at, queued, result } = await during("absent", ({ sale }) => say(sale, "pending", { ref: `no-reference:${sale.payment.id}`, on: peer }));
     assert.match(result, /changed while Neo asked the provider/);
-    await refuses(sale, () => settle(queued, at, "absent"), /reported this refund as pending/);
+    await refuses(sale, () => settle(queued, at, "absent"), /too early/);
     assert.deepEqual([(await attemptOf(queued)).status, (await stateOf(sale)).reserves], ["reconciling", 1]);
   });
   await t.test("found: another refund gets the reference", async () => {
     const other = await noResult({ amount: PART });
     const { sale, queued, result } = await during("found", ({ queued }) => peer.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1 WHERE id = $2", [refOf(queued), other.queued.attempt.id]));
-    assert.match(result, /already has it for another refund\. Nothing was changed\./);
+    assert.match(result, /already has it for another refund\. .*Nothing was changed\./);
     assert.deepEqual([(await attemptOf(queued)).providerReference, (await stateOf(sale)).reserves, (await auditsOf(queued)).length], [undefined, 1, 0]);
   });
 });
@@ -2217,6 +2488,37 @@ test("the staff answers with the real adapters", async (t) => {
     assert.equal(real.calls.lists.at(-1)!.pathname, "/refund/91");
     assert.equal((await attemptOf(real.queued)).status, "succeeded");
   });
+  for (const learnt of ["a poll", "the search"] as const) await t.test(`Paystack's event has the other reference of a repeat, and Neo knows it from ${learnt}`, async () => {
+    let post = unavailable, list: object[] = [];
+    const id = learnt === "a poll" ? 95 : 98;
+    const real = await realProvider("paystack", { post: () => post(), list: (page) => Number.isNaN(page) || page === 0 ? Response.json({ status: true, data: list[0] }) : list as Listed[] });
+    await real.run();
+    await askedAgo(real.queued, 25);
+    await real.during(() => settle(real.queued, real, "absent"));
+    if (learnt === "a poll") post = () => Response.json({ status: true, data: { id, status: "pending" } });
+    const repeat = await real.during(() => ask(real.sale, real as never, PART));
+    await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE status = 'pending' AND id <> $1", [repeat.command.id]);
+    await real.run();
+    list = [refund({ sale: real.sale, key: repeat.attempt.idempotencyKey }, { id, refund_reference: `TRF_${id}` })];
+    if (learnt === "a poll") await real.during(() => pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: repeat.attempt.id, provider: real.provider, note: "Now." }));
+    else await real.run(HOUR);
+    const attempt = await attemptOf(repeat);
+    assert.deepEqual([attempt.status, attempt.providerReference, attempt.providerCaseReference], ["succeeded", String(id), `TRF_${id}`]);
+    const event = { kind: "adjustment", eventId: randomUUID(), providerReference: real.sale.payment.providerReference, providerCaseReference: `TRF_${id}`, adjustmentType: "refund", status: "succeeded", amount: PART, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } as const;
+    assert.deepEqual([(await processPaymentAdjustmentEvent(db, { provider: "paystack", event })).outcome, await alertOf(real.sale, WHICH)], ["observed", undefined], "nobody is asked");
+  });
+  for (const [name, rows] of [["more than one refund", [{}, { id: 97 }]], ["another amount", [{ amount: 1 }]]] as const) await t.test(`Paystack shows the ended refund with ${name}: the repeat is not sent, also not later`, async () => {
+    let list: object[] = [];
+    const real = await realProvider("paystack", { post: unavailable, list: () => list as Listed[] });
+    await real.run();
+    await askedAgo(real.queued, 25);
+    await real.during(() => settle(real.queued, real, "absent"));
+    list = rows.map((row) => refund(real, { id: 96, ...row }));
+    const repeat = await real.during(() => ask(real.sale, real as never, PART));
+    for (const later of [0, 2 * HOUR]) await real.run(later);
+    assert.deepEqual([real.calls.posts, (await attemptOf(repeat)).status, (await stateOf(real.sale)).reserves], [1, "failed", 0]);
+    assert.match((await alertsFor(real.sale, "refund_not_sent", repeat.attempt.id))[0]!.message, /Neo first looked for the earlier refund on this payment, which staff had recorded as not made: Paystack has .* with Neo's note.*\. The buyer may already have that money\. Check it at the provider before anybody sends money again\./);
+  });
   await t.test("Paystack does not have it, or its list says that a person must look", async () => {
     let made: Listed[] | Response = [];
     const real = await realProvider("paystack", { post: unavailable, list: () => made });
@@ -2243,7 +2545,7 @@ test("the staff answers with the real adapters", async (t) => {
     assert.equal(real.calls.lists.length, 0);
     const shown = (await paymentAdjustmentOperationsPage(db)).maybeSent;
     assert.match(shown.find(({ attempt }) => attempt.id === real.queued.attempt.id)!.noReference!, /cannot be used for Flutterwave/);
-    assert.ok(shown.every((refund) => refund.attempt.provider === "flutterwave" || !refund.noReference), "only there");
+    assert.ok(shown.every((refund) => refund.attempt.provider === "flutterwave" || refund.attempt.providerReference || !refund.noReference), "only there");
     const other = await realProvider("flutterwave", { post: unavailable, list: () => [] });
     await other.run();
     await askedAgo(other.queued, 25);

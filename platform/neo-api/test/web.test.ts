@@ -3886,7 +3886,7 @@ test("ops admins settle a refund without a result on the page", async () => {
       assert.match(early, new RegExp(`got no result\\. Look for it there first, because Neo cannot search there itself\\. Its note is ${attempt.idempotencyKey}\\.`));
       assert.match(early, new RegExp(`<p><strong>Press this if you found the refund there\\.</strong> Neo asks the provider about this reference and sends no money: if the refund succeeded, ${total} counts as paid back to the buyer and the seller loses their share of ${seller}; if it failed, ${total} is free again\\.</p><button[^>]*value="found">The refund is at the provider</button>`));
       assert.match(early, /<input name="reference" required>/);
-      assert.match(early, /If the provider has no such refund, you can say so here from [^<]+, one day after Neo asked\./);
+      assert.match(early, /If the provider has no such refund, you can say so here from [^<]+, one day after the last sign of it\./);
       assert.doesNotMatch(early, /value="absent"/);
       const csrfToken = extractCsrfToken(early);
       const send = (values: Record<string, string>, as = cookie) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: as },
@@ -3945,7 +3945,11 @@ test("ops admins settle a refund without a result on the page", async () => {
       assert.doesNotMatch(after, /value="settle_refund"|refund_stuck|refund_outcome_unknown/);
       assert.equal(/value="poll"/.test(after), answer === "found", "Neo can now ask for the result");
       if (answer === "found") {
-        assert.doesNotMatch(after, /name="decision"/, "it still has no result");
+        // Neo asked for it 25 hours ago, so staff can answer the alert without a result. Before that they cannot.
+        assert.match(after, /Neo&#39;s own refund of NGN [0-9.]+ on this payment \(R-1\) is still open: the provider has given no result since [^<]+ Neo&#39;s own refund stays open and holds the payout, whatever you answer\.<\/p>/);
+        assert.match(after, /name="decision" value="close"/);
+        await db.execute("UPDATE payment_adjustment_attempts SET started_at = $1 WHERE id = $2", [new Date().toISOString(), attempt.id]);
+        assert.doesNotMatch(await read(), /name="decision"|still open:/, "it still has no result");
         await processPaymentAdjustmentEvent(db, { provider: attempt.provider, attemptId: attempt.id, event: { ...other, eventId: "own-result", providerCaseReference: "R-1", status: "failed", amount: payment.amount } });
       }
       const free = await read();
@@ -3953,6 +3957,16 @@ test("ops admins settle a refund without a result on the page", async () => {
       assert.match(free, /name="decision" value="close">The provider took nothing more<\/button>/);
       assert.equal((await decide("count")).status, 303);
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1", [payment.id]))!.status, "partially_refunded");
+      if (answer === "found") return;
+      // Neo sent another refund as well, and the provider does not say which one its events are about.
+      await db.execute("UPDATE payment_adjustment_attempts SET status = 'failed', failure_reason = 'Staff checked with the provider: it has no such refund.', provider_reference = NULL, provider_case_reference = NULL WHERE id = $1", [attempt.id]);
+      await db.execute(`INSERT INTO payment_adjustment_attempts SELECT (jsonb_populate_record(attempt, '{"id":"repeat","status":"succeeded","idempotency_key":"repeat","provider_reference":"R-2","provider_case_reference":"R-2","outbox_command_id":null}')).* FROM payment_adjustment_attempts attempt WHERE id = $1`, [attempt.id]);
+      const which = async (eventId: string, state: "pending" | "succeeded") => { await processPaymentAdjustmentEvent(db, { provider: attempt.provider, event: { ...other, eventId, providerCaseReference: "R-3", status: state, amount: payment.amount } }); return await read(); };
+      const pending = await which("late-pending", "pending");
+      assert.match(pending, /<strong>It is the refund that staff recorded as not made\.<\/strong> Neo counts nothing yet\. The refund that staff had recorded as not made is open again: [^<]+<\/p><button[^>]+value="count">Staff were wrong: the refund is there<\/button>/);
+      assert.match(pending, /<strong>It is another refund that Neo sent, or there is no such refund\.<\/strong> Neo counts nothing more\. [^<]+<\/p><button[^>]+value="close">It is the other refund, close this alert<\/button>/);
+      await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE status = 'open'");
+      assert.match(await which("late-success", "succeeded"), new RegExp(`<strong>It is the refund that staff recorded as not made, so the buyer got this money as well\\.</strong> Neo counts a refund of ${total}, which is NGN 100\\.00 more than is left\\. The seller does not pay for the part that is too much\\. No button can undo this\\.</p><button[^>]+value="count">The buyer got both: count it</button>`));
     } finally {
       await close(server);
     }

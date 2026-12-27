@@ -167,8 +167,13 @@ export type PaymentProviderBalance = {
   providerReference?: string;
 };
 
+/** The provider has refunds with Neo's note, but not exactly the one that Neo asked for. A search that failed can work later. This stays until a person looks. */
+export class RefundMismatchError extends Error {}
+
 export type PaymentRefundStatusResult = {
   providerReference: string;
+  /** Another reference of the same refund. The provider's events can have this one instead. */
+  caseReference?: string;
   status: "pending" | "succeeded" | "failed" | "not_found";
   amount?: number;
   currency?: Currency;
@@ -418,7 +423,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       // Neo may have asked by the refund's id. The answer can carry another reference as well.
       const reference = String(body.data.id) === request.providerReference ? request.providerReference : String(body.data.refund_reference ?? request.providerReference);
       const { transaction } = body.data, transactionId = typeof transaction === "object" ? transaction?.id : transaction;
-      return { providerReference: reference, status, amount: body.data.amount,
+      return { providerReference: reference, caseReference: body.data.refund_reference, status, amount: body.data.amount,
         currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body,
         details: { amount: body.data.amount, currency, transactionId: transactionId === undefined ? undefined : String(transactionId),
           paymentReference: (typeof transaction === "object" ? transaction?.reference : undefined) ?? body.data.transaction_reference, note: body.data.merchant_note || undefined } };
@@ -432,17 +437,17 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       let isComplete = false;
       for (let page = 1; page <= 20 && !isComplete; page++) {
         const response = await fetch(`${baseUrl}/refund?${new URLSearchParams({ from, to, perPage: "100", page: String(page) })}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal });
-        const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ id?: number | string; status?: string; amount?: number | string; currency?: string; merchant_note?: string }> } | undefined;
+        const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ id?: number | string; refund_reference?: string; status?: string; amount?: number | string; currency?: string; merchant_note?: string }> } | undefined;
         if (!response.ok || !body?.status || !Array.isArray(body.data)) throw new Error(`Paystack refund list failed: ${body?.message ?? response.statusText}`);
         for (const item of body.data) {
           if (item.id === undefined || item.merchant_note !== request.idempotencyKey) continue;
-          if (Number(item.amount) !== request.amount || item.currency?.toUpperCase() !== request.currency) throw new Error(`Paystack has refund ${item.id} with Neo's note, but for another amount or currency`);
-          found.set(String(item.id), { providerReference: String(item.id), status: paystackRefundStatus(item.status), amount: request.amount, currency: request.currency, observedAt: new Date().toISOString(), rawPayload: item });
+          if (Number(item.amount) !== request.amount || item.currency?.toUpperCase() !== request.currency) throw new RefundMismatchError(`Paystack has refund ${item.id} with Neo's note, but for another amount or currency`);
+          found.set(String(item.id), { providerReference: String(item.id), caseReference: item.refund_reference, status: paystackRefundStatus(item.status), amount: request.amount, currency: request.currency, observedAt: new Date().toISOString(), rawPayload: item });
         }
         isComplete = body.data.length < 100;
       }
       // An earlier version of Neo could send one refund twice. Then a person must look.
-      if (found.size > 1) throw new Error(`Paystack has more than one refund with Neo's note: ${[...found.keys()].join(", ")}`);
+      if (found.size > 1) throw new RefundMismatchError(`Paystack has more than one refund with Neo's note: ${[...found.keys()].join(", ")}`);
       if (!found.size && !isComplete) throw new Error("Paystack has more than 2000 refunds from around that day, and Neo did not read them all");
       return found.values().next().value;
     },
