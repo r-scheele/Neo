@@ -30,7 +30,7 @@ import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerific
 import { createRuntimeWorkerHandlers, receivePayoutCallback } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
-import { postSettlementReserve } from "../src/shared/finance/ledger";
+import { chargebackLosses, postJournalTransaction, postSettlementReserve } from "../src/shared/finance/ledger";
 import { decideChargedTwice, deliverPaymentRefundCommand, paymentAdjustmentOperationsPage } from "../src/commerce/payment-adjustments";
 import { processPaymentWebhookEvent } from "../src/shared/payments";
 import { applySellerOrderAction } from "../src/commerce/seller-orders";
@@ -766,8 +766,270 @@ test("staff can read which order an amount that does not fit keeps on hold, and 
   await chargeback(payout, "lost", { amount: HALF });
   assert.deepEqual(await stateOf(payout), { order: "disputed", payout: "held", amount: 0, held: 0, available: LEFT });
   const { orderNumber } = await getOrder(db, payout.orderId);
-  const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => row.entity_id === payout.paymentId && row.alert_type === "payment_adjustment_conflict");
+  const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((row) => String(row.entity_id).startsWith(`${payout.paymentId}:`) && row.alert_type === "payment_adjustment_conflict");
   assert.equal(alert?.message, `Adjustment exceeds the remaining captured allocation. The provider reported a chargeback (lost) of NGN 10100.00 on payment ${payout.paymentId} for order ${orderNumber}, and Neo did not count it. If a part of this payment was lost to a chargeback, the seller's payout stays on hold while this alert is open.`);
+});
+
+/** Half of the payment is lost, and then a loss arrives that does not fit the rest. */
+async function unsurePayout(owner: "merchant" | "creator" = "merchant"): Promise<Payout> {
+  const payout = await executablePayout(owner);
+  await loseHalf(payout);
+  assert.equal((await report(payout, "lost", FULL, "too-much")).outcome, "conflict");
+  assert.equal((await stateOf(payout)).payout, "held");
+  return payout;
+}
+const conflictsOf = (payout: Payout) => db.query<{ id: string; entity_id: string; message: string }>(
+  "SELECT id, entity_id, message FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND status = 'open' AND split_part(entity_id, ':', 1) = $1 ORDER BY created_at, id", [payout.paymentId]);
+const closeAlert = (payout: Payout, alertId: string, { on = db, note = "The provider took this from another payment.", actor = admin(payout) as Parameters<typeof decideChargedTwice>[1]["actor"], decision = "close" as "close" | "count" | "leave" } = {}) =>
+  decideChargedTwice(on, { actor, alertId, decision, note });
+/** Closes the only open alert about an amount that Neo could not count. */
+async function closeOnly(payout: Payout) {
+  const open = await conflictsOf(payout);
+  assert.equal(open.length, 1);
+  await closeAlert(payout, open[0]!.id);
+}
+const closings = (payout: Payout) => db.query<{ actor_type: string; actor_id: string; created_at: string; after_snapshot: string }>(
+  "SELECT actor_type, actor_id, created_at, after_snapshot FROM audit_logs WHERE entity_type = 'payment' AND entity_id = $1 AND action = 'payment.adjustment_conflict_closed' ORDER BY created_at", [payout.paymentId]);
+const STILL_HELD = { payout: "held", amount: 0 };
+
+test("staff close an amount that Neo could not count, and the normal checks decide again", async (t) => {
+  for (const owner of ["merchant", "creator"] as const) await t.test(`${owner}: closing changes no money, and then what is left is sent once`, async () => {
+    const payout = await unsurePayout(owner);
+    const left = owner === "merchant" ? LEFT : LEFT / 10;
+    const [alert] = await conflictsOf(payout);
+    const money = async () => await Promise.all(["financial_journal_transactions", "financial_journal_entries", "settlement_reserve_lots", "settlement_negative_balances", "payment_adjustment_evidence", "payment_adjustment_attempts", "payout_transfer_attempts", "outbox_commands", "payouts", "payments", "orders"]
+      .map((table) => db.query(`SELECT * FROM ${table} ORDER BY 1`)));
+    const before = await money();
+    await closeAlert(payout, alert!.id);
+    assert.deepEqual(await money(), before);
+    const [closing, ...more] = await closings(payout);
+    assert.deepEqual(more, []);
+    assert.deepEqual([closing!.actor_type, closing!.actor_id, JSON.parse(closing!.after_snapshot)], ["admin", payout.adminId,
+      { alertId: alert!.id, alertType: "payment_adjustment_conflict", decision: "close", note: "The provider took this from another payment." }]);
+    assert.ok(Date.parse(closing!.created_at) > 0);
+    assert.deepEqual(await stateOf(payout), { order: "completed", payout: "eligible", amount: left, held: 0, available: left });
+    await queue(payout);
+    await deliver(payout);
+    assert.equal(payout.calls.length, 1);
+    assert.deepEqual(await stateOf(payout), { order: "completed", payout: "paid", amount: left, held: 0, available: 0 });
+  });
+  await t.test("an order that stayed disputed only because of the alert goes back", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened");
+    await report(payout, "lost", FULL + 100_00);
+    await chargeback(payout, "lost", { amount: HALF });
+    assert.deepEqual(await stateOf(payout), { order: "disputed", ...STILL_HELD, held: 0, available: LEFT });
+    await closeOnly(payout);
+    assert.deepEqual(await stateOf(payout), { order: "completed", payout: "eligible", amount: LEFT, held: 0, available: LEFT });
+  });
+  await t.test("a transfer that failed because of the alert needs a new attempt under Stopped payouts", async () => {
+    const payout = await executablePayout();
+    await loseHalf(payout);
+    await readStatus(payout);
+    await queue(payout);
+    await oldAlert(payout);
+    await deliver(payout);
+    assert.deepEqual(payout.calls, []);
+    await closeOnly(payout);
+    assert.equal(await readStatus(payout), "failed");
+    assert.equal((await payoutReconciliationOperationsPage(db)).stopped.find((row) => row.payout.id === payout.id)?.canReopen, true);
+    await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "The alert is closed." });
+    assert.equal(await readStatus(payout), "eligible");
+    await queue(payout);
+    await deliver(payout);
+    assert.equal(payout.calls.length, 1);
+  });
+});
+
+/** An alert as earlier versions stored it: only the payment id, and only for the first conflict. */
+async function oldAlert(payout: Payout, eventId?: string): Promise<void> {
+  await db.execute(`INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, message, details_json, status, created_at)
+    VALUES ($1, 'payment_adjustment_conflict', 'payment', $2, 'critical', 'Unsure.', $3, 'open', $4)`, [crypto.randomUUID(), payout.paymentId, JSON.stringify(eventId ? { provider: "mock", eventId } : {}), now()]);
+}
+
+test("closing one alert frees nothing that something else still holds", async (t) => {
+  /** The order waits for this alert and for one more thing. */
+  const waiting = async (more: (payout: Payout) => Promise<unknown>) => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened", { amount: HALF });
+    await report(payout, "lost", FULL + 100_00, "too-much");
+    await chargeback(payout, "lost", { amount: HALF });
+    await more(payout);
+    const [alert] = await conflictsOf(payout);
+    await closeAlert(payout, alert!.id);
+    assert.equal(await chargebackLosses(db, await getPayment(db, payout.paymentId)), undefined);
+    assert.deepEqual([(await getOrder(db, payout.orderId)).status, (await getPayout(db, payout.id)).status], ["disputed", "held"]);
+    await assert.rejects(queue(payout));
+    assert.equal((await closings(payout)).length, 1);
+    return payout;
+  };
+  const isFree = async (payout: Payout) => assert.deepEqual(await stateOf(payout), { order: "completed", payout: "eligible", amount: LEFT, held: 0, available: LEFT });
+  await t.test("a second conflict, until that is closed too", async () => {
+    const payout = await waiting((held) => report(held, "lost", FULL + 200_00, "second"));
+    const [second] = await conflictsOf(payout);
+    assert.match(second!.message, /NGN 10200\.00/);
+    await closeOnly(payout);
+    await isFree(payout);
+  });
+  await t.test("an open chargeback, until it ends", async () => {
+    const payout = await waiting((held) => report(held, "opened", 1_000_00, "open"));
+    await report(payout, "won", 1_000_00, "open");
+    await isFree(payout);
+  });
+  await t.test("a running refund", async () => {
+    await waiting((payout) => queuePaymentRefund(db, { actor: admin(payout), paymentId: payout.paymentId, provider: mockPaymentProvider, amount: 100_00, owners: { merchant: 100_00, creator: 0, courier: 0, neo: 0 }, reason: "Goodwill", refundsEnabled: true }));
+  });
+  await t.test("a question to staff", async () => {
+    await waiting((payout) => db.execute(`INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, message, details_json, status, created_at)
+      VALUES ($1, 'payment_adjustment_held', 'payment', $2, 'critical', 'Which charge?', '{}', 'open', $3)`, [crypto.randomUUID(), `${payout.paymentId}:asked`, now()]));
+  });
+  await t.test("a balance below zero", async () => {
+    await waiting((payout) => {
+      const account = (accountCode: "merchant_payable_held" | "merchant_payable_available") => ({ ownerType: "merchant" as const, ownerId: payout.ownerId, accountCode, accountClass: "liability" as const, normalSide: "credit" as const, currency: "NGN" as const });
+      return postJournalTransaction(db, { transactionType: "settlement_reserve_release", sourceType: "payment", sourceId: payout.paymentId, sourceEventId: `below-${payout.id}`, idempotencyKey: `below-${payout.id}`, policyVersion: "test", currency: "NGN", description: "Below zero.", occurredAt: now(),
+        entries: [{ account: account("merchant_payable_held"), direction: "debit", amount: 1, memo: "test" }, { account: account("merchant_payable_available"), direction: "credit", amount: 1, memo: "test" }] });
+    });
+  });
+  await t.test("the chargeback itself, when its result did not fit, until the provider reports one that does", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened");
+    await report(payout, "lost", FULL + 100_00);
+    await closeOnly(payout);
+    assert.deepEqual(await stateOf(payout), { order: "disputed", ...STILL_HELD, held: FULL, available: 0 });
+    await chargeback(payout, "lost", { amount: HALF });
+    await isFree(payout);
+  });
+  await t.test("an order that this alert did not hold stays as it is", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened", { amount: HALF });
+    await report(payout, "lost", FULL + 100_00, "too-much");
+    const refund = await queuePaymentRefund(db, { actor: admin(payout), paymentId: payout.paymentId, provider: mockPaymentProvider, amount: 100_00, owners: { merchant: 100_00, creator: 0, courier: 0, neo: 0 }, reason: "Goodwill", refundsEnabled: true });
+    await chargeback(payout, "won", { amount: HALF });
+    await db.execute("UPDATE payment_adjustment_attempts SET status = 'failed' WHERE id = $1", [refund.attempt.id]);
+    await releaseSettlementReserve(db, { paymentId: payout.paymentId, providerCaseReference: `refund-attempt:${refund.attempt.id}`, occurredAt: now() });
+    await closeOnly(payout);
+    assert.equal((await stateOf(payout)).order, "disputed");
+    await reopenPayoutTransfer(db, { payoutId: payout.id, actor: admin(payout), note: "The refund failed." });
+    assert.equal((await stateOf(payout)).order, "completed");
+  });
+});
+
+test("every amount that Neo could not count has its own alert, also after an earlier one was closed", async (t) => {
+  await t.test("two while the first is open, and one after closing", async () => {
+    const payout = await unsurePayout();
+    await report(payout, "lost", FULL + 200_00, "second");
+    const [first, second] = await conflictsOf(payout);
+    assert.match(first!.message, /NGN 10000\.00/);
+    assert.match(second!.message, /NGN 10200\.00/);
+    await closeAlert(payout, first!.id);
+    assert.equal((await stateOf(payout)).payout, "held");
+    await closeAlert(payout, second!.id);
+    assert.equal((await stateOf(payout)).payout, "eligible");
+    await queue(payout);
+
+    const event = adjustmentEvent(await getPayment(db, payout.paymentId), "lost", FULL, caseReference(payout, "later"));
+    const deliverEvent = async () => (await processPaymentAdjustmentEvent(db, { provider: "mock", event })).outcome;
+    assert.equal(await deliverEvent(), "conflict");
+    const held = await stateOf(payout);
+    assert.deepEqual([held.payout, held.amount], ["held", 0]);
+    assert.equal((await payoutTransferAttemptsForPayout(db, payout.id)).at(-1)!.status, "cancelled");
+    await closeOnly(payout);
+    assert.equal(await deliverEvent(), "duplicate");
+    assert.deepEqual(await conflictsOf(payout), [], "the same webhook does not open the alert again");
+    assert.equal((await stateOf(payout)).payout, "eligible");
+    assert.equal((await closings(payout)).length, 3);
+  });
+  await t.test("an alert from an earlier version holds the payout, can be closed, and then shows what it hid", async () => {
+    const payout = await executablePayout();
+    await loseHalf(payout);
+    const asEarlier = async (caseId: string, amount: number, isHidden: boolean) => {
+      const event = adjustmentEvent(await getPayment(db, payout.paymentId), "lost", amount, caseReference(payout, caseId));
+      await processPaymentAdjustmentEvent(db, { provider: "mock", event });
+      await db.execute("DELETE FROM financial_operations_alerts WHERE entity_id = $1", [`${payout.paymentId}:${event.eventId}`]);
+      if (!isHidden) await oldAlert(payout, event.eventId);
+    };
+    await asEarlier("first", FULL, false);
+    await asEarlier("hidden", FULL + 200_00, true);
+    // A question about a link that was charged twice is stored in the same way, but it has an alert of its own kind.
+    await db.execute(`INSERT INTO payment_adjustment_evidence SELECT (jsonb_populate_record(evidence, jsonb_build_object('id', $2::text, 'provider_event_id', $2::text,
+      'note', 'Payment was charged twice and this may be about the second charge; not applied. Staff must choose.'))).* FROM payment_adjustment_evidence evidence WHERE payment_id = $1 AND outcome = 'conflict' LIMIT 1`, [payout.paymentId, crypto.randomUUID()]);
+    assert.equal((await stateOf(payout)).payout, "held");
+    const [old] = await conflictsOf(payout);
+    assert.equal(old!.entity_id, payout.paymentId);
+    assert.ok((await paymentAdjustmentOperationsPage(db)).alerts.some((alert) => alert.id === old!.id));
+    await closeOnly(payout);
+    assert.equal((await stateOf(payout)).payout, "held", "staff have not seen the second one yet");
+    assert.match((await conflictsOf(payout))[0]!.message, /NGN 10200\.00/);
+    await closeOnly(payout);
+    assert.equal((await stateOf(payout)).payout, "eligible");
+
+    // A server that still runs the earlier version during a release stores one more.
+    await asEarlier("later", FULL + 300_00, false);
+    assert.equal((await stateOf(payout)).payout, "held");
+    await closeOnly(payout);
+    assert.deepEqual(await conflictsOf(payout), []);
+    assert.equal((await stateOf(payout)).payout, "eligible");
+  });
+});
+
+test("an alert is closed once, completely or not at all, and only by a finance admin with a note", async (t) => {
+  await t.test("two staff members at the same moment", async () => {
+    const payout = await unsurePayout();
+    const [alert] = await conflictsOf(payout);
+    const second = await createUser(db, { phoneNumber: uniquePhone("84"), roles: ["super_admin"] });
+    const results = await Promise.allSettled([closeAlert(payout, alert!.id), closeAlert(payout, alert!.id, { on: other, actor: { actorType: "admin", actorId: second.id } })]);
+    assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+    assert.match(String((results.find((result) => result.status === "rejected") as PromiseRejectedResult).reason), /This alert is already closed\./);
+    await assert.rejects(closeAlert(payout, alert!.id), /This alert is already closed\./, "a page that is still open");
+    assert.equal((await closings(payout)).length, 1);
+  });
+  await t.test("the second waits for the first one's transaction", async () => {
+    const payout = await unsurePayout();
+    const [alert] = await conflictsOf(payout);
+    let second: Promise<unknown> | undefined, waited = false;
+    await closeAlert(payout, alert!.id, { on: beforeExecute(other, /UPDATE financial_operations_alerts/, async () => {
+      second = closeAlert(payout, alert!.id);
+      second.catch(() => undefined);
+      waited = await isWaitingForPayment(payout);
+    }) });
+    assert.equal(waited, true);
+    await assert.rejects(second!, /This alert is already closed\./);
+    assert.equal((await closings(payout)).length, 1);
+  });
+  await t.test("another conflict that arrives during the closing holds the payout", async () => {
+    const payout = await unsurePayout();
+    const [alert] = await conflictsOf(payout);
+    let arriving: Promise<unknown> | undefined;
+    await closeAlert(payout, alert!.id, { on: beforeExecute(other, /UPDATE financial_operations_alerts/, async () => {
+      arriving = report(payout, "lost", FULL + 200_00, "arriving");
+      assert.equal(await isWaitingForPayment(payout), true);
+    }) });
+    await arriving;
+    assert.match((await conflictsOf(payout))[0]!.message, /NGN 10200\.00/);
+    assert.equal((await stateOf(payout)).payout, "held");
+  });
+  await t.test("a failure while it is written changes nothing", async () => {
+    const payout = await executablePayout();
+    await chargeback(payout, "opened", { amount: HALF });
+    await report(payout, "lost", FULL + 100_00, "too-much");
+    await chargeback(payout, "lost", { amount: HALF });
+    const [alert] = await conflictsOf(payout);
+    await assert.rejects(closeAlert(payout, alert!.id, { on: failOn(other, /UPDATE orders SET status/) }), /forced failure/);
+    assert.equal((await conflictsOf(payout)).length, 1);
+    assert.deepEqual(await closings(payout), []);
+    assert.equal((await stateOf(payout)).order, "disputed");
+  });
+  await t.test("roles, note and the other answers", async () => {
+    const payout = await unsurePayout();
+    const [alert] = await conflictsOf(payout);
+    const support = await createUser(db, { phoneNumber: uniquePhone("85"), roles: ["support_admin"] });
+    await assert.rejects(closeAlert(payout, alert!.id, { actor: { actorType: "admin", actorId: support.id } }), /admin access is required/);
+    await assert.rejects(closeAlert(payout, alert!.id, { actor: ownerOf(payout) }), /admin access is required/);
+    await assert.rejects(closeAlert(payout, alert!.id, { note: " " }), /note is required/);
+    for (const decision of ["count", "leave"] as const) await assert.rejects(closeAlert(payout, alert!.id, { decision }), /cannot be decided here/);
+    assert.equal((await conflictsOf(payout)).length, 1);
+    assert.deepEqual(await closings(payout), []);
+  });
 });
 
 test("a payout waits until staff say which charge a chargeback is about, and goes on after the answer", async (t) => {

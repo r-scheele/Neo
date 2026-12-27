@@ -4691,12 +4691,15 @@ function renderAdminPayoutExecutionPage(
   </section></main>`);
 }
 
-/** The two alerts about a link that was charged twice end with a choice by staff. */
+/** The two alerts about a link that was charged twice, and the one about an amount that Neo could not count, end with a choice by staff. */
 function chargedTwiceForm(alert: Record<string, unknown>, csrfToken?: string): string {
   const choices = alert.alert_type === "payment_adjustment_held" ? [["count", "Count it against the order"], ["leave", "Leave the order as it is"]]
-    : alert.alert_type === "payment_charged_twice" ? [["close", "Close this alert"]] : [];
+    : alert.alert_type === "payment_charged_twice" ? [["close", "Close this alert"]]
+    : alert.alert_type === "payment_adjustment_conflict" ? [["close", "I checked it with the provider, close this alert"]] : [];
   if (!choices.length) return "";
-  return `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">
+  // Alerts from earlier versions do not name the payment in their text.
+  const about = alert.alert_type !== "payment_adjustment_conflict" ? "" : `<p class="muted">Payment ${escapeHtml(String(alert.entity_id).split(":")[0]!)}. Closing says only that a person checked this with the provider. It counts no money, changes no balance and sends no payout. Neo's normal checks then decide again if the payout can be asked for, so something else can still hold it. If the payout is listed under Stopped payouts on the <a href="/admin/payout-execution">Payout execution</a> page, allow a new attempt there too.</p>`;
+  return `${about}<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="decide"><input type="hidden" name="alertId" value="${escapeAttr(String(alert.id))}">
     <label>What the provider showed <textarea name="note" rows="2" required></textarea></label>
     <div class="actions">${choices.map(([value, label]) => `<button class="secondary" type="submit" name="decision" value="${value}">${label}</button>`).join("")}</div></form>`;
 }

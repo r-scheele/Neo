@@ -211,7 +211,9 @@ If an order stayed disputed after such a loss, operations can release its payout
 
 When the first "opened" event of a chargeback arrives after its result, Neo records it, tells operations and holds nothing. When a chargeback that opened and ended opens again, Neo holds the seller's payout until the provider reports the new result, and tells operations. A loss after that counts as a second loss. The same loss reported again without a new opening counts once, and operations are told.
 
-A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`, which names the order, the payment and the amount. If a part of the payment was lost, before or after the alert, the payout stays held while it is open. Operations have no button to close it.
+A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`, which names the order, the payment and the amount. If a part of the payment was lost, before or after the alert, the payout stays held while it is open. Each such result has its own alert.
+
+Operations close the alert under Refunds and chargebacks, with a note, after they checked the amount with the provider. Closing counts no money and sends no payout. The normal checks then decide again: another open alert, an open chargeback, a running refund or a balance below zero still holds the payout. If the loss had left the order disputed only because of this alert, the order goes back to its earlier status. If a transfer had already failed because of the alert, operations must also allow a new attempt under Payout execution, Stopped payouts. A chargeback whose only result could not be counted stays open in Neo, so its payout stays held after the alert is closed. A later result that Neo cannot count raises a new alert and holds the payout again.
 
 The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
 

@@ -3761,6 +3761,42 @@ test("ops admins answer the questions about a payment link that was charged twic
   });
 });
 
+test("ops admins close an amount that Neo could not count, once and with a note", async () => {
+  await withWebDbAsync(async (db) => {
+    const { payment } = (await createPaidCheckoutFixture(db)).checkout;
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: "case-1", adjustmentType: "chargeback", amount: payment.amount + 1, currency: "NGN", status: "lost", occurredAt: new Date().toISOString(), rawPayload: {} } });
+    await createUser(db, { phoneNumber: "+2348077770303", roles: ["ops_admin"], name: "Refund Operator" });
+    await createUser(db, { phoneNumber: "+2348077770304", roles: ["support_admin"], name: "Support" });
+    const cookieFor = async (phoneNumber: string) => adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phoneNumber)).token), testEnv.AUTH_SESSION_SECRET!);
+    const cookie = await cookieFor("+2348077770303");
+    const server = createAppServer({ db, env: testEnv, paymentProvider: mockPaymentProvider });
+    try {
+      const baseUrl = await listen(server);
+      const read = async () => await (await fetch(`${baseUrl}/admin/payment-adjustments`, { headers: { cookie } })).text();
+      const isOpen = async () => Boolean(await db.queryOne("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND status = 'open'"));
+      const body = await read();
+      assert.match(body, new RegExp(`Payment ${payment.id}\\. Closing says only that a person checked this with the provider\\. It counts no money, changes no balance and sends no payout\\.`));
+      assert.match(body, /<textarea name="note" rows="2" required>/);
+      assert.match(body, /value="close">I checked it with the provider, close this alert<\/button>/);
+      const alertId = /name="alertId" value="([^"]+)"/.exec(body)![1]!, csrfToken = extractCsrfToken(body);
+      const send = (values: Record<string, string>, as = cookie) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: as }, body: new URLSearchParams({ action: "decide", decision: "close", alertId, note: "Checked.", ...values }), redirect: "manual" });
+      assert.equal((await send({})).status, 403, "a form without the page's token is refused");
+      assert.equal((await send({ csrfToken }, "")).status, 403);
+      assert.equal((await send({ csrfToken }, await cookieFor("+2348077770304"))).status, 403);
+      assert.equal((await send({ csrfToken, note: " " })).status, 400);
+      assert.equal(await isOpen(), true);
+      assert.equal((await send({ csrfToken })).status, 303);
+      assert.equal(await isOpen(), false);
+      const again = await send({ csrfToken });
+      assert.equal(again.status, 400);
+      assert.match(await again.text(), /This alert is already closed\./);
+      assert.doesNotMatch(await read(), /name="decision"/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
 test("admin payment reconciliation confirms failed payments with a required reason", async () => {
   await withWebDbAsync(async (db) => {
     const fixture = await createStoreFixture(db);

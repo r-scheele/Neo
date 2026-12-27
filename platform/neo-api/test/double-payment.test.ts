@@ -347,6 +347,16 @@ test("staff can refund an extra payment without touching the order or the seller
     body: `A NGN 11500.00 refund was confirmed for an extra payment on order ${before.orderNumber}. Your order has not changed. Your bank or card provider controls when it appears in your account.` }]);
 });
 
+test("closing an amount that did not fit an extra payment leaves an order that its own chargeback holds", async () => {
+  const { before, extra, paying } = await paidTwice("failed", "completed");
+  await adjust(extra, "lost", { type: "chargeback", amount: 1_000_00 });
+  assert.equal((await adjust(extra, "lost", { type: "chargeback" })).outcome, "conflict");
+  await adjust(paying, "opened", { type: "chargeback" });
+  const alert = await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = 'payment_adjustment_conflict' AND entity_id LIKE $1 || ':%' AND status = 'open'", [extra.id]);
+  await decideChargedTwice(db, { actor: admin, alertId: alert!.id, decision: "close", note: "Checked." });
+  assert.equal((await getOrder(db, before.id)).status, "disputed");
+});
+
 test("a chargeback on an extra payment leaves the order and the seller alone", async () => {
   for (const result of ["won", "lost"] as const) {
     const { before, extra, paying } = await paidTwice("failed", "completed");

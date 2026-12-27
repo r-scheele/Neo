@@ -366,7 +366,7 @@ export async function chargebackLosses(db: AppDatabase, payment: Pick<PaymentRec
   if (!counted.length || counted.some((row) => row.provider_status !== "lost")) return undefined;
   if (await db.queryOne(
     `SELECT 1 AS unsure WHERE EXISTS (SELECT 1 FROM financial_operations_alerts WHERE entity_type = 'payment' AND status = 'open'
-         AND ((alert_type = 'payment_adjustment_conflict' AND entity_id = $1) OR (alert_type = 'payment_adjustment_held' AND entity_id LIKE $1 || ':%')))
+         AND alert_type IN ('payment_adjustment_conflict', 'payment_adjustment_held') AND (entity_id = $1 OR entity_id LIKE $1 || ':%'))
        OR EXISTS (SELECT 1 FROM settlement_reserve_lots WHERE payment_id = $1 AND status = 'active')
        OR EXISTS (SELECT 1 FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling'))
        OR EXISTS (SELECT 1 FROM financial_journal_entries e JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id JOIN financial_accounts a ON a.id = e.account_id
