@@ -40,9 +40,12 @@ before(async () => {
   await openShop();
 });
 
+// Counted, not random: a run makes so many shops that two random numbers would sometimes be the same.
+let lastShopNumber = 1_000_000;
+
 /** Every failed payment and refund counts against a seller, so a test that reads a payout after many others needs a new shop. */
 async function openShop() {
-  const number = randomInt(1e6, 9e6);
+  const number = ++lastShopNumber;
   const buyer = await createUser(db, { phoneNumber: `+234801${number}`, roles: ["buyer"] });
   const owner = await createUser(db, { phoneNumber: `+234802${number}`, roles: ["merchant_owner"] });
   const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Twice Store", category: "home", whatsappNumber: owner.phoneNumber, status: "active", verificationStatus: "verified" });
