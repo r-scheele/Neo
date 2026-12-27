@@ -562,8 +562,6 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       response.writeHead(status, { "content-type": contentType, [REQUEST_ID_HEADER]: requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
       response.end(body);
     };
-    // Public pages answer HEAD with the headers of the same GET.
-    const method = request.method === "HEAD" && isPublicPath(url.pathname) ? "GET" : request.method;
     const sendPublic = async (contentType: string, body: string | Buffer, headers?: Record<string, string>) => {
       const reply = await publicReply({
         acceptEncoding: headerValue(request.headers["accept-encoding"]), ifNoneMatch: request.headers["if-none-match"],
@@ -694,7 +692,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }
 
       if (
-        (method === "GET" || method === "HEAD")
+        request.method === "GET"
         && !url.pathname.startsWith("/assets/")
         && matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)
       ) {
@@ -704,7 +702,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         return;
       }
 
-      if (method === "GET" && url.pathname === "/") {
+      if (request.method === "GET" && url.pathname === "/") {
         if (matchesDistinctOrigin(hostname, apiUrl(env), publicUrl)) {
           send(
             200,
@@ -1066,7 +1064,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
       const contentType = headerValue(request.headers["content-type"]);
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
-      const webResponse = await webResponseForRequest(db, env, method, request.url, webBody, {
+      const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
         authorization,
         cookie,
@@ -1095,7 +1093,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           const encoded = await encodeText(body, ownSite ? headerValue(request.headers["accept-encoding"]) : undefined);
           const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
           send(status, contentType, encoded.body, { ...headers, ...encoded.headers, Vary: vary });
-        } else if (status === 200 && method === "GET" && isPublicPath(url.pathname)) {
+        } else if (status === 200 && request.method === "GET" && isPublicPath(url.pathname)) {
           await sendPublic(contentType, body, headers);
         } else {
           send(status, contentType, body, headers);

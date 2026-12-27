@@ -33,12 +33,12 @@ function call(port: number, path: string, headers: Record<string, string> = {}, 
   });
 }
 
-async function withServer(run: (port: number) => Promise<void>): Promise<void> {
+async function withServer(run: (port: number) => Promise<void>, more: Partial<RuntimeEnv> = {}): Promise<void> {
   const db = openTestDatabase();
   let server: Server | undefined;
   try {
     await runMigrations(db);
-    server = createAppServer({ db, env });
+    server = createAppServer({ db, env: { ...env, ...more } });
     await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
     await run((server.address() as AddressInfo).port);
   } finally {
@@ -70,23 +70,35 @@ test("public text is sent compressed once and a returning visitor gets 304", asy
         assert.equal(reply.headers.vary, "Accept-Encoding", path);
       }
 
-      const head = await call(port, path, { "Accept-Encoding": "gzip" }, "HEAD");
-      assert.equal(head.status, 200, path);
-      assert.equal(head.body.length, 0, path);
-      for (const name of ["content-length", "content-encoding", "content-type", "etag"]) assert.equal(head.headers[name], zipped.headers[name], `${path} ${name}`);
-
       for (const known of [etag!, etag!.slice(2), `"old", ${etag}`]) {
         const unchanged = await call(port, path, { "Accept-Encoding": "gzip", "If-None-Match": known });
         assert.equal(unchanged.status, 304, path);
         assert.equal(unchanged.body.length, 0, path);
         assert.equal(unchanged.headers.etag, etag, path);
+        assert.equal(unchanged.headers.vary, "Accept-Encoding", path);
         assert.equal(unchanged.headers["cache-control"], plain.headers["cache-control"], path);
       }
       assert.equal((await call(port, path, { "If-None-Match": 'W/"old"' })).status, 200, path);
     }
     assert.equal((await call(port, STYLESHEET, { "Accept-Encoding": "gzip;q=0, *;q=1" })).headers["content-encoding"], undefined);
-    assert.equal((await call(port, "/assets/missing.css", {}, "HEAD")).status, 404);
+    // Uptime checks may use HEAD, so its answer stays what it was.
+    for (const path of ["/", "/ready", STYLESHEET]) {
+      const head = await call(port, path, {}, "HEAD");
+      assert.deepEqual([head.status, head.headers.etag, head.headers["content-encoding"]], [200, undefined, undefined], path);
+    }
   });
+});
+
+test("the docs host compresses its pages and answers 304, and a missing page stays plain", async () => {
+  await withServer(async (port) => {
+    const browser = { Host: "docs.neo.test", "Accept-Encoding": "gzip" };
+    const page = await call(port, "/", browser);
+    assert.deepEqual([page.status, page.headers["content-encoding"]], [200, "gzip"]);
+    assert.match(gunzipSync(page.body).toString(), /<html/);
+    assert.equal((await call(port, "/", { ...browser, "If-None-Match": page.headers.etag! })).status, 304);
+    const missing = await call(port, "/no-such-page", browser);
+    assert.deepEqual([missing.status, missing.headers["content-encoding"], missing.headers.etag], [404, undefined, undefined]);
+  }, { DOCS_URL: "https://docs.neo.test" });
 });
 
 test("images and fonts keep their bytes and gain a validator", async () => {

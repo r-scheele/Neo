@@ -188,7 +188,7 @@ The docs host serves a complete public engineering portal from the same containe
 
 The app sends gzip itself for public text (the Neo homepage, legal pages, docs, shop and product pages, CSS and JavaScript). Server files are compressed once per process, pages off the main thread. The Coolify proxy may also compress; it should pass on an answer that already has `Content-Encoding`.
 
-Public pages and files carry an `ETag`. When a browser asks again, for example after the one-day limit on files, an unchanged file is answered with 304 and no body. `HEAD` on these paths returns the headers of the same `GET`.
+Public pages and files carry an `ETag`. When a browser asks again, for example after the one-day limit on files, an unchanged file is answered with 304 and no body.
 
 An answer that holds a secret or private data next to text someone else can choose stays uncompressed, because its compressed size can give the secret away (BREACH). That covers sign-in answers, seller, admin, creator, order, checkout and deal pages, all Homes app answers, health and every provider callback, including WhatsApp Flow answers. Workspace pages keep their own rule: gzip only for requests from the same site. The public list is `PUBLIC_PATH` in `platform/neo-api/src/shared/http-compression.ts`; add a path only when it holds no secret for any visitor.
 
