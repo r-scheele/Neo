@@ -47,6 +47,11 @@ export function localPeriod(text: string): { unit: Period; start: number; end: n
   return undefined;
 }
 
+/** Replaces every period in one pass for each unit, in the order of localPeriod: "p.a month" holds a month, not a year. */
+export function replacePeriods(text: string, replacement: (period: string, unit: Period) => string): string {
+  return periods.reduce((rest, [unit, pattern]) => rest.replace(new RegExp(pattern, "gi"), period => replacement(period, unit)), text);
+}
+
 type Money = { currency: string; period?: Period; needsPeriod: boolean } &
   ({ qualifier: "exact" | "cap" | "floor" | "approximate"; minorUnits: number }
     | { qualifier: "range"; minimumMinorUnits: number; maximumMinorUnits: number });
