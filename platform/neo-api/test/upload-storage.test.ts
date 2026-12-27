@@ -243,11 +243,20 @@ test("a private upload keeps its record while its file may still be in storage",
 
   state = "works";
   const upload = await save();
+  // A failed read loses the new row only when the enclosing transaction rolls back.
+  const lost = new Error("Database disconnected");
+  const read = t.mock.method(db, "queryOne", async () => { throw lost; });
+  await assert.rejects(db.transaction(save), lost);
+  assert.deepEqual(await recorded(), [...files].sort());
+  await assert.rejects(save(), lost);
+  read.mock.restore();
+  assert.equal(files.size, 3);
+  assert.deepEqual(await recorded(), [...files].sort());
   state = "silent";
   await removePrivateUpload(db, storage, upload.id);
   assert.deepEqual(await recorded(), [...files].sort(), "a file that could not be removed keeps its record");
   state = "works";
   await removePrivateUpload(db, storage, upload.id);
   assert.equal(files.has(upload.storageKey), false);
-  assert.deepEqual(await recorded(), [...files]);
+  assert.deepEqual(await recorded(), [...files].sort());
 });

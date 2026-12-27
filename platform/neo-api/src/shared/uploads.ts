@@ -175,7 +175,11 @@ export async function createPrivateUpload(
     if (error instanceof UploadStorageTimeoutError) error.record = record;
     throw error;
   }
-  const upload = await findPrivateUpload(db, id);
+  const upload = await findPrivateUpload(db, id).catch(async (error) => {
+    // Only a rollback loses the record. A standalone upload already has a committed row.
+    if (db.inTransaction) await storage.remove(storageKey).catch(() => undefined);
+    throw error;
+  });
   if (!upload) {
     // The owner was erased while the file was on its way.
     await storage.remove(storageKey);

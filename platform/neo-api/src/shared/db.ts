@@ -14,6 +14,7 @@ export type ExecuteResult = { changes: number };
 
 export interface AppDatabase {
   readonly dialect: DatabaseDialect;
+  readonly inTransaction?: boolean;
   openTelemetryPool?(): Pool;
   query<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
@@ -254,6 +255,8 @@ class PostgresDatabase implements AppDatabase {
       this.#worker.postMessage({ ...request, requestId });
     });
   }
+
+  get inTransaction(): boolean { return this.#activeTransactionId() !== undefined; }
 
   #activeTransactionId(): string | undefined {
     return this.#transaction.getStore();
