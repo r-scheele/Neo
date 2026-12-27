@@ -240,7 +240,7 @@ test("refreshing a search that has many new listings", { timeout: 180_000 }, asy
 
     await context.test("logs a group that fails, and stops grouping after two in a row", async (context) => {
       const log = context.mock.method(console, "error", () => undefined);
-      const always = failingGroups(db, () => new TypeError("a mistake in the group code"));
+      const always = failingGroups(db, () => new TypeError("Cannot read properties of undefined (reading 'connection')"));
       assert.equal((await refresh(always.db, "s-16")).queuedAlerts, 250);
       assert.equal(always.attempts(), 2);
       assert.deepEqual(log.mock.calls.map((call) => call.arguments), Array(2).fill(["homes.matching.group_failed", "TypeError"]));

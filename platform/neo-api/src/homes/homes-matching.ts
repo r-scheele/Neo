@@ -204,7 +204,7 @@ async function lockGroup(db: AppDatabase, matched: MatchedPair[]): Promise<Match
   if (!unchanged) return [];
   const held = new Set((await db.query<{ id: string }>(`SELECT l.id FROM unnest($1::text[], $2::int[]) AS read(id, version) JOIN homes_listings l ON l.id = read.id AND l.version = read.version AND l.status = 'published'
     JOIN homes_participants o ON o.id = l.owner_participant_id
-    WHERE l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple' AND w.relation = 'homes_listings'::regclass)) FOR KEY SHARE OF l, o SKIP LOCKED`, [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version)])).map((row) => row.id));
+    WHERE l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple' AND w.relation = 'homes_listings'::regclass AND w.database = (SELECT oid FROM pg_database WHERE datname = current_database()))) FOR KEY SHARE OF l, o SKIP LOCKED`, [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version)])).map((row) => row.id));
   const stop = matched.findIndex(({ listing }) => !held.has(listing.id));
   return stop < 0 ? matched : matched.slice(0, stop);
 }
@@ -229,8 +229,8 @@ const REFRESH_GROUP_SIZE = 50;
 
 /** The database or the connection failed, not one listing. A connection that was cut often has no code, because its error comes from the driver. */
 function databaseUnavailable(error: unknown): boolean {
-  const { code, message } = (error ?? {}) as { code?: string; message?: string };
-  return code ? /^(?:08|53|57|58)|^E[A-Z]+$/.test(code) : /connect/i.test(message ?? "");
+  const { code, message, name } = (error ?? {}) as { code?: string; message?: string; name?: string };
+  return code ? /^(?:08|53|57|58)|^E[A-Z]+$/.test(code) : name !== "TypeError" && /connect/i.test(message ?? "");
 }
 
 /**
