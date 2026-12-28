@@ -58,6 +58,8 @@ Web surfaces are reserved for protected operations or evidence that WhatsApp can
 
 Every consequential step is reviewable and resumable. Publishing a listing, activating a paid urgency benefit, sending a targeted alert, reporting abuse, and sharing contact details require the current actor, subject, state, and versioned action boundary.
 
+The Connections screen loads My requests, Interested people and Connections together through `GET /api/homes/connections/overview`. The overview omits contact details. If an older server reports that the route is unavailable, the app uses the three existing lists. A failed network refresh keeps the last rows visible. An expired session clears them and asks the person to sign in.
+
 Who may see a person's number after an introduction is one rule, used for one person and for the whole connections list. The number shows only while the two people share a completed introduction that was not revoked. An erased person or a switched-off contact setting shows no number.
 
 ### Connected app discovery and forwarded listings
