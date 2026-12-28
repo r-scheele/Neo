@@ -134,7 +134,10 @@ jobs:
           cache: npm
           cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # Refreshing the package index can take minutes on a slow mirror, so only do it if needed.
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg ||
+            { sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg; }
       - name: Install dependencies
         run: npm ci
       - name: Validate canonical WhatsApp Flow assets
@@ -163,7 +166,8 @@ jobs:
   postgres-result:
     name: PostgreSQL tests
     needs: [scope, postgres-tests]
-    if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
+    # Runs after a cancellation too: GitHub counts a skipped required check as passed.
+    if: ${{ always() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -201,7 +205,10 @@ jobs:
           cache: npm
           cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # Refreshing the package index can take minutes on a slow mirror, so only do it if needed.
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg ||
+            { sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg; }
       - name: Install dependencies
         run: npm ci
       - name: Install Chromium
