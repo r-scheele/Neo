@@ -23,6 +23,9 @@ const LATE_WRITE_MS = 60 * 60_000;
 const MAX_REMEMBERED_ORIGINALS = 5_000;
 // Photos whose copy is not better, by content hash, so they are not converted again on every view.
 const bestAsStored = new Set<string>();
+const COPY_RETRY_MS = 10 * 60_000;
+// When converting a photo last failed, by content hash, so one bad photo cannot slow every view of it.
+const conversionFailedAt = new Map<string, number>();
 // Turns the pixels the way the EXIF orientation tag asks, because copies carry no metadata.
 const UPRIGHT: Record<number, string> = { 2: 'hflip', 3: 'hflip,vflip', 4: 'vflip', 5: 'transpose=0', 6: 'transpose=1', 7: 'transpose=3', 8: 'transpose=2' };
 const CHAPTER_SECONDS = 60;
@@ -286,6 +289,13 @@ function rememberBestAsStored(contentHash: string): void {
   bestAsStored.add(contentHash);
 }
 
+function rememberFailedConversion(contentHash: string): void {
+  conversionFailedAt.delete(contentHash);
+  const [oldest] = conversionFailedAt.keys();
+  if (conversionFailedAt.size >= MAX_REMEMBERED_ORIGINALS && oldest) conversionFailedAt.delete(oldest);
+  conversionFailedAt.set(contentHash, Date.now());
+}
+
 /**
  * Checks a stored photo and names the bytes to show. WebP always gets a JPEG copy. With `renterCopy`, a large or turned
  * JPEG or PNG gets one too; if that copy cannot be made, the original is checked and shown. Leave it off where the
@@ -302,10 +312,14 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
       let started = false;
       try {
         const copy = await storedCopy(db, storage, media, async () => {
-          if (copiesInProgress >= MAX_COPIES_AT_ONCE || Math.abs(Date.now() - copiesPausedAt) < COPY_PAUSE_MS) throw new Error('No photo copy can be made now');
+          if (copiesInProgress >= MAX_COPIES_AT_ONCE || Math.abs(Date.now() - copiesPausedAt) < COPY_PAUSE_MS || Math.abs(Date.now() - (conversionFailedAt.get(media.content_sha256) ?? 0)) < COPY_RETRY_MS) throw new Error('No photo copy can be made now');
           started = true;
           copiesInProgress++;
-          return await smallerCopy(sanitized, type, photoOrientation(original, type));
+          try {
+            const copy = await smallerCopy(sanitized, type, photoOrientation(original, type));
+            conversionFailedAt.delete(media.content_sha256);
+            return copy;
+          } catch (error) { rememberFailedConversion(media.content_sha256); throw error; }
         }, COPY_STEP_MS);
         if (!copy) rememberBestAsStored(media.content_sha256);
         return copy ? { captureDate, ...copy } : unchanged;

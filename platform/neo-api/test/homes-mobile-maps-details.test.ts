@@ -840,11 +840,12 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
           assert.equal(served.status, 200); assert.equal(look(directory, served.body).width, 2400);
           assert.equal((await f.copies()).length, 0);
         };
-        tools.set("fail"); await original();
-        tools.set("hang"); const started = performance.now(); await original(); assert.ok(performance.now() - started < 30_000, "a conversion that hangs for 60 seconds is stopped after 5");
-        tools.set("work");
         part.mock.timers.enable({ apis: ["Date"], now: Date.now() });
         const minutesLater = (minutes: number) => part.mock.timers.setTime(Date.now() + minutes * 60_000 + 1);
+        tools.set("fail"); await original();
+        minutesLater(10); tools.set("hang"); const started = performance.now(); await original(); assert.ok(performance.now() - started < 30_000, "a conversion that hangs for 60 seconds is stopped after 5");
+        minutesLater(9); tools.calls(); await f.prepare("large.jpg"); assert.equal(tools.calls(), 2, "the next view only checks the original, as before copies existed");
+        minutesLater(1); tools.set("work");
         let removals = 0, tries = 0;
         const full: UploadStorage = { ...f.mediaStorage, async put() { tries += 1; throw new Error("Storage is full"); }, async remove() { removals += 1; await new Promise(() => undefined); } };
         await original(full); await original(full); assert.equal(tries, 1, "after storage trouble no copy is tried for a minute");
