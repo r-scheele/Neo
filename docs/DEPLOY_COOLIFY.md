@@ -250,6 +250,18 @@ Use test Paystack or Flutterwave credentials. Sendbox uses its [documented stagi
 
 To roll back, pause staging ingress and workers, reconcile any accepted provider work, then restore the previous isolated image and its matching environment configuration as a pair. Verify the release, staging destinations and queue state before resuming.
 
+## WhatsApp assistant: what it remembers and sees
+
+With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message, the last 30 messages of the chat
+(both sides, up to 90 days old) and the last three messages in which they said what to call them ("my name is …",
+"call me …", "I am called …"). The name therefore survives a long chat. A name given any other way, such as
+"I'm Ada", is only remembered while it is within the last 30 messages.
+
+A JPEG, PNG or WEBP photo of up to 5 MB, with or without a caption, is sent to the model with the message. The photo
+is not stored by Neo, but it does leave for OpenAI, so the privacy notice has to cover it. Photos a step is waiting
+for (payment receipts, return evidence, product listings), forwarded photos and photos during a support hold are
+never sent. To check: send a photo and ask "what is this?", then give your name, chat for a while and ask for it.
+
 ## Self-hosted web search (SearXNG)
 
 Neo can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.
