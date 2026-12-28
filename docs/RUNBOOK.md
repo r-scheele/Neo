@@ -92,6 +92,11 @@ Then refresh the checkout screen in the app and tap Activate.
 - For the sharded CI command locally, start the test database first and run
   `npm run test:postgres:sharded` in `platform/neo-api`. Set `NEO_TEST_POSTGRES_WORKERS`
   to 1–4 (local default 2). Each worker creates and drops its own test database.
+  The runner also migrates one template database (`neo_test_tpl_*`). When a test calls `runMigrations`
+  on an untouched `openTestDatabase()`, it gets a copy of that template instead of running every
+  migration again. Plain `node --test` has no template and migrates each time.
+  CI splits the files across four machines with `NEO_TEST_POSTGRES_SHARD` (`1/4` to `4/4`).
+  The check named `PostgreSQL tests` passes only when all four parts pass.
   The full suite includes the WhatsApp Lab tests, which require exclusive use of their fixed ports and databases.
   For parallel runs, PostgreSQL needs `max_locks_per_transaction` of at least 256 per worker.
   `db:start` creates its container with the CI value and `synchronous_commit=off`, so a crash can lose the last

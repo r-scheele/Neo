@@ -8,7 +8,7 @@ const REQUIRED_JOBS = [
   },
   {
     name: "PostgreSQL tests",
-    steps: ["Validate canonical WhatsApp Flow assets", "Run migrations and the full test suite"],
+    steps: ["Require every test shard"],
   },
   {
     name: "WhatsApp Lab browser regression",

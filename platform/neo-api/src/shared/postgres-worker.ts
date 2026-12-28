@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { parentPort } from "node:worker_threads";
 import { Pool, types, type PoolClient } from "pg";
 
 types.setTypeParser(20, (value) => Number(value));
 
 type Request = {
-  operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
+  operation: "init" | "adopt" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string;
   schema?: string;
   sql?: string;
@@ -25,6 +25,14 @@ let lockPool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
 let dropSchemaOnClose = false;
+// Set when this test schema lives in its own copy of the migrated template database.
+let clone: string | undefined;
+
+/** The test runner migrates this schema once, in a database that tests then copy. */
+export const TEMPLATE_SCHEMA = "neo_template";
+const template = () => process.env.NEO_TEST_POSTGRES_TEMPLATE;
+// Named from the schema alone, so a script started by a test finds the copy without any extra setting.
+const cloneName = (schema: string) => `neo_test_copy_${createHash("md5").update(schema).digest("hex")}`;
 const transactions = new Map<string, { client: PoolClient; owned: boolean }>();
 const locks = new Map<string, { client: PoolClient; key: string; owned: boolean; transactional: boolean }>();
 
@@ -47,20 +55,48 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     dropSchemaOnClose = request.dropSchemaOnClose ?? false;
     if (testSchema) {
       assertIdentifier(testSchema);
-      const admin = new Pool({ connectionString: databaseUrl });
-      try { await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`); }
-      finally { await admin.end(); }
+      await administer(databaseUrl, async (admin) => {
+        // A second connection to a copied schema, or a restart, has to find the same copy.
+        const name = cloneName(testSchema!);
+        const { rowCount } = await admin.query("SELECT 1 FROM pg_database WHERE datname = $1", [name]);
+        if (rowCount) { clone = name; return; }
+        await admin.query(`CREATE SCHEMA IF NOT EXISTS "${testSchema}"`);
+      });
     }
-    const config = { connectionString: databaseUrl, max: 10, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) };
-    pool = new Pool(config);
-    lockPool = new Pool(config);
-    // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
-    for (const each of [pool, lockPool]) {
-      each.on("connect", (client) => client.on("error", () => {}));
-      each.on("error", () => {});
-    }
-    await pool.query("SELECT 1");
-    return {};
+    pool = await connect();
+    return { database: currentUrl() };
+  }
+  if (request.operation === "adopt") {
+    const source = template();
+    if (!source || !testSchema || clone) return { database: currentUrl(), adopted: Boolean(clone) };
+    // Only a schema nothing has been written to can be swapped for the copy.
+    const used = await requiredPool().query("SELECT 1 FROM pg_class WHERE relnamespace = to_regnamespace($1) UNION ALL SELECT 1 FROM pg_proc WHERE pronamespace = to_regnamespace($1) LIMIT 1", [testSchema]);
+    if (used.rowCount) return { database: currentUrl(), adopted: false };
+    assertIdentifier(source);
+    const name = cloneName(testSchema);
+    await requiredPool().query(`DROP SCHEMA "${testSchema}"`);
+    await Promise.all([requiredPool().end(), lockPool?.end()]);
+    await administer(required(databaseUrl, "Postgres database URL"), async (admin) => {
+      await admin.query(`CREATE DATABASE "${name}" TEMPLATE "${source}"`);
+      // The runner drops what is left of its own copies, and only its own.
+      await admin.query(`COMMENT ON DATABASE "${name}" IS '${source}'`);
+    });
+    clone = name;
+    pool = await connect();
+    await pool.query(`ALTER SCHEMA "${TEMPLATE_SCHEMA}" RENAME TO "${testSchema}"`);
+    // Migrations pin some functions to their schema by name, which the rename does not follow.
+    await pool.query(`DO $$
+      DECLARE routine record;
+      BEGIN
+        FOR routine IN
+          SELECT p.oid::regprocedure AS signature, substr(setting, length('search_path=') + 1) AS path
+          FROM pg_proc p, unnest(p.proconfig) AS setting
+          WHERE p.pronamespace = '${testSchema}'::regnamespace AND setting LIKE 'search_path=%'
+        LOOP
+          EXECUTE format('ALTER FUNCTION %s SET search_path = %s', routine.signature, replace(routine.path, '${TEMPLATE_SCHEMA}', '${testSchema}'));
+        END LOOP;
+      END $$`);
+    return { database: currentUrl(), adopted: true };
   }
   const activePool = requiredPool();
   if (request.operation === "query") {
@@ -124,13 +160,39 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     await Promise.all([activePool.end(), lockPool?.end()]);
     pool = lockPool = undefined;
     if (dropSchemaOnClose && testSchema && databaseUrl) {
-      const admin = new Pool({ connectionString: databaseUrl });
-      try { await admin.query(`DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`); }
-      finally { await admin.end(); }
+      await administer(databaseUrl, (admin) => admin.query(clone
+        ? `DROP DATABASE IF EXISTS "${clone}" WITH (FORCE)`
+        : `DROP SCHEMA IF EXISTS "${testSchema}" CASCADE`));
     }
     return {};
   }
   throw new Error(`Unsupported Postgres worker operation: ${request.operation}.`);
+}
+
+function currentUrl(): string {
+  if (!clone) return required(databaseUrl, "Postgres database URL");
+  const url = new URL(required(databaseUrl, "Postgres database URL"));
+  url.pathname = `/${clone}`;
+  return url.href;
+}
+
+async function connect(): Promise<Pool> {
+  const config = { connectionString: currentUrl(), max: 10, ...(testSchema ? { options: `-c search_path=${testSchema}` } : {}) };
+  const next = new Pool(config);
+  lockPool = new Pool(config);
+  // Failed queries still reject. An asynchronous socket error must not kill the worker or its pool.
+  for (const each of [next, lockPool]) {
+    each.on("connect", (client) => client.on("error", () => {}));
+    each.on("error", () => {});
+  }
+  await next.query("SELECT 1");
+  return next;
+}
+
+async function administer(url: string, action: (admin: Pool) => Promise<unknown>): Promise<void> {
+  const admin = new Pool({ connectionString: url, max: 1 });
+  try { await action(admin); }
+  finally { await admin.end(); }
 }
 
 function requiredPool(): Pool {
