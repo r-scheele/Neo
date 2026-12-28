@@ -9412,6 +9412,7 @@ test("with assistant tools on, a name survives a long chat and a photo reaches t
     await send(0, "Hello there friend");
     await send(1, "My name is Ada");
     for (let index = 2; index < 20; index += 1) await send(index, `Tell me fact ${index}`);
+    for (const [index, body] of ["call me tomorrow", "can the rider call me when he arrives", "call me back"].entries()) await send(30 + index, body);
     await send(20, "What is my name?");
     const asked = turns.at(-1)!.history!;
     assert.equal(asked.recent.some((entry) => entry.text === "My name is Ada"), false);
@@ -9421,6 +9422,10 @@ test("with assistant tools on, a name survives a long chat and a photo reaches t
     assert.equal(photo.outboundMessage?.body, "Seen.");
     assert.equal(turns.at(-1)!.message, "What is this?");
     assert.equal(turns.at(-1)!.image?.contentType, "image/jpeg");
+
+    const before = turns.length;
+    await send(22, "What is this?", { messageType: "image", media: { id: "photo-2", kind: "image" }, provider: { ...provider, downloadMedia: async () => { throw new Error("gone"); } } });
+    assert.equal(turns.length, before);
   });
 });
 
