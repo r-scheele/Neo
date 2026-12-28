@@ -37,7 +37,8 @@ test("the manual qualification runner signs one queued Meta reply after the depl
   try {
     await runMigrations(db);
     const dbUrl = new URL(process.env.NEO_TEST_POSTGRES_URL!);
-    const identity = await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema");
+    const identity = await db.queryOne<{ database: string; schema: string }>("SELECT current_database() AS database, current_schema() AS schema");
+    dbUrl.pathname = `/${identity!.database}`;
     dbUrl.searchParams.set("options", `-c search_path=${identity!.schema}`);
     const expectedDatabase = await databaseTargetSha256(db, dbUrl.href);
     const flowKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
