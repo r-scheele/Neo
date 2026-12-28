@@ -66,6 +66,8 @@ A forwarded listing starts privately. An unregistered sender's provisional renti
 
 The avatar opens the existing profile. The gear opens Settings, with account information, notification preferences, request consent, privacy controls, help and sign out. Inspection and other role-specific entry points remain in their existing destinations.
 
+Opening the notification list saves up to 200 new events for that person in one write. Neo reads notification settings before the write and checks alert consent and search status during it. Delivery checks all three again. If someone turns off alerts, pauses a search or deletes it while the list opens, an alert may stay in the list without being pushed. Once account erasure finishes, no notification rows remain for that person.
+
 ### Dedicated Homes number
 
 Neo Homes must run on an entirely separate WhatsApp display number and Meta `phone_number_id` from Neo Commerce. The services may share one signed webhook endpoint and one application image, but the receiving WABA, phone-number ID, environment, tenant, vertical contracts, sender credential version, feature profile, template profile, Flow profile, metrics, and release-evidence profile form one exact route. A Commerce route can never fall through to Homes, and Homes can never borrow the Commerce sender, credential, Flow, template, session, goal, confirmation, queue identity, or certification.
