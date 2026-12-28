@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, ProviderResponseError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
 import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, confirmAndQueueHomesIntroduction, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
@@ -19,7 +19,7 @@ import {
 import {
   confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch,
 } from "../src/homes/homes-searches";
-import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { mockWhatsAppProvider, StagingWhatsAppDispatchError } from "../src/shared/whatsapp-provider";
 import { type WhatsAppOutboundMessage, type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { confirmHomesAccessGrant, createHomesAccessProduct, stageHomesAccessGrant } from "../src/homes/homes-access";
@@ -259,7 +259,12 @@ for (const interruption of ["before suppression", "during deferral"] as const) {
 test("166-R8 recovers after PostgreSQL rejects the denial marker on the final attempt",
   context => checkMatchAlertQuotaRecovery(context, "during marker write"));
 
-async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?: "before suppression" | "during deferral" | "during marker write") {
+test("166-R9 keeps a quota denial when the connections drop while it is saved, also after renewal",
+  context => checkMatchAlertQuotaRecovery(context, "during a dropped marker write"));
+
+async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?: "before suppression" | "during deferral" | "during marker write" | "during a dropped marker write") {
+  const dropped = interruption === "during a dropped marker write";
+  const markerWrite = dropped || interruption === "during marker write";
   const period = { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-08-03T12:00:02.000Z" };
   const renewedPeriodEndsAt = "2026-08-03T12:01:02.000Z";
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse(period.startsAt) });
@@ -288,20 +293,21 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     await db.execute("UPDATE outbox_commands SET attempts=max_attempts-1 WHERE tenant_id=$1 AND id=$2", [tenantId, alert.outbox_command_id]);
 
     // PostgreSQL rejects only the quota suppression write while the trigger is installed.
+    // Or it ends the connection that writes, and for the marker also the one that holds the alert.
+    const drop = (first = "") => `BEGIN ${first} PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5); RETURN NEW; END`;
     await db.execute(`CREATE FUNCTION reject_quota_suppression() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN RAISE EXCEPTION 'Synthetic suppression write failure' USING ERRCODE = '40001'; END
+      ${dropped ? drop() : "BEGIN RAISE EXCEPTION 'Synthetic suppression write failure' USING ERRCODE = '40001'; END"}
       $$`);
     await db.execute(`CREATE TRIGGER reject_quota_suppression BEFORE UPDATE ON homes_match_alerts
       FOR EACH ROW WHEN (NEW.error_code = 'billing_entitlement_denied') EXECUTE FUNCTION reject_quota_suppression()`);
 
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       // Sequence increments survive rollback, proving the failing statement reached PostgreSQL.
       await db.execute("CREATE SEQUENCE rejected_quota_marker_writes");
       await db.execute(`CREATE FUNCTION reject_quota_marker() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          PERFORM nextval('rejected_quota_marker_writes');
-          RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001';
-        END
+        ${dropped ? drop(`PERFORM nextval('rejected_quota_marker_writes');
+          PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'homes_match_alerts'::regclass AND pid <> pg_backend_pid();`)
+          : `BEGIN PERFORM nextval('rejected_quota_marker_writes'); RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001'; END`}
       $$`);
       await db.execute(`CREATE TRIGGER reject_quota_marker BEFORE UPDATE OF response_json ON outbox_commands
         FOR EACH ROW WHEN (NEW.status = 'processing' AND NEW.response_json = '"homes_match_alert_quota_settlement"')
@@ -348,7 +354,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     assert.deepEqual(await alertState(), pending);
     assert.deepEqual(sends, []);
     assert.deepEqual(await usage(), []);
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       assert.deepEqual(await db.queryOne("SELECT last_value::int, is_called FROM rejected_quota_marker_writes"),
         { last_value: 1, is_called: true });
     }
@@ -408,7 +414,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     assert.deepEqual(sends, [delivery.id]);
     assert.deepEqual(await usage(), [{ workspace_id: tenantId, operation_id: delivery.id, delta: 1 }]);
 
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       // A genuine provider failure on the final attempt still uses the normal attempt limit.
       const startsAt = renewedPeriodEndsAt;
       context.mock.timers.setTime(Date.parse(startsAt));
@@ -784,6 +790,115 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
       assert.deepEqual(await counts(dropped.id), once, cut);
     }
   } finally { await other.close(); await db.close(); }
+});
+
+for (const failure of ["a deadlock", "a lost connection"] as const) test(`MV-05 ${failure} before the send delays the alerts of a refresh and loses none`, { timeout: 60_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000641", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    await copyListings(db, listing.id, "home-", 29);
+    const search = await seedSearch(db, "+2348000000642", "Gwarinpa", 4_000_000_00, true);
+    assert.equal((await evaluateHomesSearchMatches(db, refreshInput(search.id, "bulk"))).queuedAlerts, 30);
+    context.mock.timers.setTime(Date.parse("2026-08-04T12:00:00.000Z"));
+
+    const sends: string[] = [];
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+        sends.push(message.commandContext!.commandId);
+        return { providerMessageId: `wamid.${sends.length}`, rawPayload: {} };
+      } },
+      paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+    });
+    // Fails one numbered database call of a delivery. Each alert fails at the next call, until the failure comes after the send.
+    let failAt = -1, calls = 0, failed = false;
+    for (const method of ["query", "execute"] as const) {
+      const run = db[method].bind(db) as (sql: string, params?: unknown[]) => Promise<never>;
+      context.mock.method(db, method, async (sql: string, params?: unknown[]) => {
+        if (calls++ === failAt) {
+          failed = true;
+          if (failure === "a deadlock") throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+          await run("SELECT pg_terminate_backend(pg_backend_pid())").catch(() => undefined);
+        }
+        return run(sql, params);
+      });
+    }
+    const deliver = async (failingCall: number) => (await runDurableWorkerOnce(db, { ...handlers, async outbox(command) {
+      calls = 0; failed = false; failAt = failingCall;
+      try { return await handlers.outbox(command); } finally { failAt = -1; }
+    } })).outbox;
+
+    let call = 0, retried = 0;
+    for (; ; call++) {
+      const sent = sends.length;
+      const first = await deliver(call);
+      assert.ok(first && failed, `call ${call}`);
+      if (first.status !== "completed" && sends.length > sent) {
+        // The provider has the message: it waits for its receipt and never goes out again.
+        assert.equal(first.status, "reconciling");
+        assert.equal(first.providerReference, `wamid.${sends.length}`);
+        context.mock.timers.setTime(Date.now() + 3_600_000);
+        await deliver(-1);
+        assert.deepEqual(sends.filter((id) => id === first.id), [first.id]);
+        break;
+      }
+      if (first.status !== "completed") {
+        retried++;
+        assert.ok(["retry", "pending"].includes(first.status), `call ${call}: ${first.status} ${first.errorMessage}`);
+        assert.equal(sends.length, sent);
+        let next = first;
+        for (let retry = 0; retry < 3 && next.status !== "completed"; retry++) {
+          context.mock.timers.setTime(Date.parse(next.nextAttemptAt));
+          next = (await deliver(-1))!;
+          assert.equal(next.id, first.id, "the order of the alerts stays");
+        }
+        assert.equal(next.status, "completed");
+      }
+      assert.deepEqual(sends.slice(sent), [first.id]);
+      assert.deepEqual(await db.queryOne("SELECT status FROM homes_match_alerts WHERE outbox_command_id = $1", [first.id]), { status: "delivered" });
+    }
+    assert.ok(retried >= 14, `${retried} calls before the send were tried`);
+  } finally { await db.close(); }
+});
+
+test("MV-05 a match alert the provider may have accepted is reconciled and never sent twice", { timeout: 60_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000651", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    let phone = 652;
+    for (const [error, status, sends] of [
+      [Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }), "reconciling", 1],
+      [Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }), "reconciling", 1],
+      [new TypeError("terminated"), "reconciling", 1],
+      // These say that nothing was sent.
+      [new TransientProviderError("Try again"), "retry", 2],
+      [new ProviderResponseError("The recipient is not connected", {}, 400), "dead_letter", 1],
+      [new StagingWhatsAppDispatchError(), "dead_letter", 1],
+    ] as const) {
+      const search = await seedSearch(db, `+2348000000${phone++}`, "Gwarinpa", 4_000_000_00, true);
+      assert.equal((await evaluateHomesListingMatches(db, { ...refreshInput(search.id, error.message), listingId: listing.id })).queuedAlerts, 1);
+      context.mock.timers.setTime(Date.now() + 86_400_000);
+      const accepted: string[] = [];
+      const handlers = createRuntimeWorkerHandlers(db, {
+        whatsappProvider: { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+          accepted.push(message.commandContext!.commandId);
+          if (accepted.length === 1) throw error;
+          return { providerMessageId: `wamid.${error.message}`, rawPayload: {} };
+        } },
+        paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+        conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+        logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+      });
+      assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, status, error.message);
+      for (let hour = 0; hour < 2; hour++) { context.mock.timers.setTime(Date.now() + 3_600_000); await runDurableWorkerOnce(db, handlers); }
+      assert.equal(accepted.length, sends, error.message);
+    }
+  } finally { await db.close(); }
 });
 
 test("MV-05 resuming a search on WhatsApp matches homes that are already published", async (context) => {

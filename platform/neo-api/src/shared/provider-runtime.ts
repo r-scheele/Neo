@@ -45,7 +45,8 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
+import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt, StagingWhatsAppDispatchError } from "./whatsapp-provider";
+import { databaseUnavailable } from "../homes/homes-matching";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
@@ -285,7 +286,7 @@ async function settleHomesMatchAlertQuotaDenial(db: AppDatabase, command: Outbox
       [new Date().toISOString(), command.tenantId, alertId, command.id],
     );
   } catch (error) {
-    if (!isRetryablePostgresError(error)) throw error;
+    if (!isRetryablePostgresError(error) && !databaseUnavailable(error)) throw error;
     // Quota already denied the send. Retry only the settlement, even after renewal.
     throw new DeferredCommandError(new Date(Date.now() + 5000).toISOString(),
       "Homes match alert quota denial needs a retry.", HOMES_MATCH_QUOTA_SETTLEMENT);
@@ -317,7 +318,7 @@ async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxC
       }
     });
   } catch (error) {
-    if (!isRetryablePostgresError(error)) throw error;
+    if (!isRetryablePostgresError(error) && !databaseUnavailable(error)) throw error;
     if (!quotaDenied) throw new TransientProviderError("Homes match alert allowance needs a retry.");
     // The marker write rolled back. Still settle the known denial through the alert path.
   }
@@ -997,17 +998,32 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
+        // A lost connection can replace the error of the delivery, so what happened is kept here.
+        let denied = false;
+        let sending = false;
+        let sent: string | undefined;
         try {
           return await deliverHomesDomainNotification(db, typed, {
             ...provider,
             async sendMessage(message) {
-              await requireAllowance();
-              return await provider.sendMessage(message);
+              await requireAllowance().catch((error) => { denied = error instanceof HomesMatchAlertQuotaDenied; throw error; });
+              sending = true;
+              const delivery = await provider.sendMessage(message);
+              sent = delivery.providerMessageId;
+              return delivery;
             },
           }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
-          if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
+          if (denied && matchAlert) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
+          }
+          // Only an answer of the provider says that nothing was sent. After anything else another try could send the alert twice.
+          if (matchAlert && sending && !(error instanceof ProviderResponseError || error instanceof TransientProviderError || error instanceof StagingWhatsAppDispatchError)) {
+            throw new AmbiguousProviderError("Homes match alert outcome requires verification.", sent);
+          }
+          // Nothing was sent yet, so a deadlock or a lost database costs a retry, not the alert and every later one of its search.
+          if (matchAlert && !sending && (isRetryablePostgresError(error) || databaseUnavailable(error))) {
+            throw new TransientProviderError(`Homes match alert was not sent: database error ${(error as { code?: string }).code ?? "without a code"}.`);
           }
           throw error;
         }

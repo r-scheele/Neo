@@ -228,7 +228,7 @@ const activeSearch = (db: AppDatabase, tenantId: string, subscriptionId: string,
 const REFRESH_GROUP_SIZE = 50;
 
 /** The database or the connection failed, not one listing. A connection that was cut often has no code, because its error comes from the driver. */
-function databaseUnavailable(error: unknown): boolean {
+export function databaseUnavailable(error: unknown): boolean {
   const { code, message, name } = (error ?? {}) as { code?: string; message?: string; name?: string };
   return code ? /^(?:08|53|57|58)|^E[A-Z]+$/.test(code) : name !== "TypeError" && /connect/i.test(message ?? "");
 }
