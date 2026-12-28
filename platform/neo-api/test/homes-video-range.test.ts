@@ -28,10 +28,10 @@ async function videoServer(context: TestContext) {
   const env: RuntimeEnv = { APP_ENV: "test", APP_URL: "http://127.0.0.1:18093", HOMES_ENABLED: true, RUN_LIVE_INTEGRATION_TESTS: false, AUTH_SESSION_SECRET: secret, PRIVATE_UPLOAD_DIR: directory,
     MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true };
   const files = createUploadStorageFromEnv(env);
-  const seen = { bytes: 0, reads: 0, beforeRead: async (_start: number) => undefined as void };
+  const seen = { bytes: 0, reads: 0, noExactPart: false, beforeRead: async (_start: number, _signal?: AbortSignal) => undefined as void };
   const storage: UploadStorage = { ...files,
     async get(key) { const data = await files.get(key); seen.reads++; seen.bytes += data.length; return data; },
-    async getRange(key, start, end) { await seen.beforeRead(start); const part = await files.getRange!(key, start, end); seen.reads++; seen.bytes += part.data.length; return part; } };
+    async getRange(key, start, end, size, signal) { await seen.beforeRead(start, signal); if (seen.noExactPart) return undefined; const part = await files.getRange!(key, start, end, size); if (part) { seen.reads++; seen.bytes += part.length; } return part; } };
   const now = new Date().toISOString(), key = "homes/neo-homes/native/video.mp4", mediaId = "00000000-0000-4000-8000-000000000850", chapterId = `${mediaId}:0`;
   await files.put(key, { contentType: "video/mp4", data: video });
   await f.db.execute("UPDATE homes_listings SET matched_video_permission=TRUE WHERE id=$1", [f.listingId]);
@@ -96,6 +96,53 @@ test("a video request without a usable range still gets the whole checked file",
   const changed = Buffer.from(video); changed[100]! ^= 1;
   await files.put(key, { contentType: "video/mp4", data: changed });
   assert.equal((await read()).status, 404, "a whole answer is still checked against its hash");
+});
+
+test("storage that does not give the exact part still gives a player the whole checked file", { timeout: 60_000 }, async context => {
+  const { read, seen, db, listingId, files, key, logs } = await videoServer(context);
+  const permit = (allowed: boolean) => db.execute("UPDATE homes_listings SET matched_video_permission=$1 WHERE id=$2", [allowed, listingId]);
+  seen.noExactPart = true;
+  for (const range of ["bytes=0-1", "bytes=0-", "bytes=1750000-"]) {
+    const whole = await read({ range });
+    assert.equal(whole.status, 200, range);
+    assert.ok(whole.body.equals(video), range);
+    assert.equal(whole.header("content-range"), null);
+    assert.equal(whole.header("cache-control"), "private, no-store");
+    assert.equal(seen.reads, 1);
+  }
+  const head = await read({}, "HEAD");
+  assert.deepEqual([head.status, head.body.length], [200, 0]);
+  seen.beforeRead = async () => { await permit(false); };
+  assert.equal((await read({ range: "bytes=0-" })).status, 404, "permission ended before the whole file was sent");
+  await permit(true);
+  // Only a later part is wrong: the answer breaks off, because the player already has the start of a part.
+  seen.noExactPart = false;
+  seen.beforeRead = async start => { seen.noExactPart = start === 1_000_000; };
+  await assert.rejects(read({ range: "bytes=0-" }));
+  assert.equal(logs.filter(line => line.includes("http.stream_failed")).length, 1);
+  seen.beforeRead = async () => { seen.noExactPart = true; };
+  const changed = Buffer.from(video); changed[100]! ^= 1;
+  await files.remove(key); await files.put(key, { contentType: "video/mp4", data: changed });
+  assert.equal((await read({ range: "bytes=0-" })).status, 404, "the whole file is still checked against its hash");
+});
+
+test("a viewer who leaves ends the storage read that still waits for them, also the first one", { timeout: 60_000 }, async context => {
+  const { read, seen, viewer, logs } = await videoServer(context);
+  for (const stalled of [0, 1_000_000]) {
+    const entered = deferred(), ended = deferred();
+    seen.beforeRead = async (start, signal) => {
+      if (start !== stalled) return;
+      entered.resolve();
+      await new Promise((_resolve, reject) => signal!.addEventListener("abort", () => { ended.resolve(); reject(new Error("the read was ended")); }));
+    };
+    const player = viewer("bytes=0-"); player.resume(); await entered.promise;
+    assert.equal(await Promise.race([ended.promise.then(() => "ended"), delay(200, "waits")]), "waits", "a viewer who stays keeps their read");
+    player.destroy();
+    assert.equal(await Promise.race([ended.promise.then(() => "ended"), delay(5_000, "still open", { ref: false })]), "ended", `read at ${stalled}`);
+  }
+  seen.beforeRead = async () => undefined;
+  assert.equal((await read({ range: "bytes=0-1" })).status, 206, "the server is still up");
+  assert.equal(logs.filter(line => line.includes("http.stream_failed")).length, 0, "a viewer who leaves is not a failure");
 });
 
 test("every video range request is checked for access again, before and after the first read", { timeout: 60_000 }, async context => {

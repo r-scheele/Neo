@@ -1080,12 +1080,15 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
 
       const contentType = headerValue(request.headers["content-type"]);
       const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
+      const gone = new AbortController();
+      if (response.destroyed) gone.abort(); else response.once("close", () => gone.abort());
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
         authorization,
         cookie,
         range: headerValue(request.headers.range),
         ifRange: headerValue(request.headers["if-range"]),
+        signal: gone.signal,
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,

@@ -21,7 +21,8 @@ export const uuid = '[0-9a-f-]{36}';
 
 const noMedia: WebResponse = { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Media unavailable.', headers: { 'Cache-Control': 'private, no-store' } };
 
-export type MediaRequest = { head?: boolean; range?: string; ifRange?: string };
+/** The signal ends reads from storage once the viewer has gone. */
+export type MediaRequest = { head?: boolean; range?: string; ifRange?: string; signal?: AbortSignal };
 
 const PIECE_BYTES = 1_000_000;
 
@@ -34,12 +35,13 @@ export function requestedRange(request: MediaRequest, size: number, etag: string
 }
 
 /** Reads a piece at a time, so a slow viewer holds neither the whole file nor a storage connection. */
-async function* storedPieces(read: NonNullable<UploadStorage['getRange']>, key: string, size: number, start: number, end: number): AsyncGenerator<Buffer> {
+async function* storedPieces(read: (start: number, end: number) => Promise<Buffer | undefined>, start: number, end: number): AsyncGenerator<Buffer> {
   for (let at = start; at <= end; at += PIECE_BYTES) {
     const last = Math.min(end, at + PIECE_BYTES - 1);
-    const piece = await read(key, at, last);
-    if (piece.size !== size || piece.data.length !== last - at + 1) throw new Error('Homes media changed');
-    yield piece.data;
+    const piece = await read(at, last);
+    if (!piece && at === start) return;
+    if (piece?.length !== last - at + 1) throw new Error('Homes media changed');
+    yield piece;
   }
 }
 
@@ -141,14 +143,17 @@ export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv,
       if (source.getRange && range) {
         if (range === 'unsatisfiable') return { status: 416, contentType: 'text/plain; charset=utf-8', body: 'Range not satisfiable.', headers: { ...headers, 'Content-Range': `bytes */${size}` } };
         // The whole file was checked against its hash when this link was prepared. A part can only be checked for size.
-        const pieces = storedPieces((key, start, end) => source.getRange!(key, start, end), chapter.storage_key, size, range.start, range.end);
+        const pieces = storedPieces((start, end) => source.getRange!(chapter.storage_key, start, end, size, request.signal), range.start, range.end);
         const first = await pieces.next();
-        if (first.done || !await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
-        if (request.head) return { status: 200, contentType: 'video/mp4', body: '', headers: { ...headers, 'Content-Length': String(size) } };
-        const stream = Readable.from((async function* () { yield first.value; yield* pieces; })());
-        return { status: 206, contentType: 'video/mp4', body: '', stream, headers: { ...headers, 'Content-Length': String(range.end - range.start + 1), 'Content-Range': `bytes ${range.start}-${range.end}/${size}` } };
+        // Storage without the exact part leaves nothing here. The viewer then gets the whole checked file below.
+        if (!first.done) {
+          if (!await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
+          if (request.head) return { status: 200, contentType: 'video/mp4', body: '', headers: { ...headers, 'Content-Length': String(size) } };
+          const stream = Readable.from((async function* () { yield first.value; yield* pieces; })());
+          return { status: 206, contentType: 'video/mp4', body: '', stream, headers: { ...headers, 'Content-Length': String(range.end - range.start + 1), 'Content-Range': `bytes ${range.start}-${range.end}/${size}` } };
+        }
       }
-      const bytes = await source.get(chapter.storage_key);
+      const bytes = await source.get(chapter.storage_key, request.signal);
       if (!bytes.length || bytes.length !== Number(chapter.byte_size) || bytes.length > 16_000_000 || createHash('sha256').update(bytes).digest('hex') !== chapter.content_sha256) return noMedia;
       if (!await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET)) return noMedia;
       return { status: 200, contentType: 'video/mp4', body: bytes, headers };

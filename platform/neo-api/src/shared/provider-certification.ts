@@ -425,8 +425,8 @@ export function createCertifiedPayoutProvider(db: AppDatabase, provider: PayoutP
 
 export function createCertifiedUploadStorage(db: AppDatabase, storage: UploadStorage, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): UploadStorage {
   return {
-    get: (key) => storage.get(key),
-    ...(storage.getRange ? { getRange: (key, start, end) => storage.getRange!(key, start, end) } : {}),
+    get: (key, signal) => storage.get(key, signal),
+    ...(storage.getRange ? { getRange: (...asked) => storage.getRange!(...asked) } : {}),
     async put(key, file) {
       if (!closedBeta?.enabled) await assertProviderCertification(db, gate);
       await storage.put(key, file);

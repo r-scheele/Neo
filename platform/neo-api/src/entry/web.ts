@@ -215,6 +215,8 @@ type WebRequestContext = {
   cookie?: string;
   range?: string;
   ifRange?: string;
+  /** Ends when the person who asked has gone. */
+  signal?: AbortSignal;
   uploadStorage?: UploadStorage;
   inspectNeoDocument?: NeoDocumentInspection;
   identityProvider?: IdentityProvider;
@@ -479,7 +481,7 @@ export async function webResponseForRequest(
   }
   const registration = isNeoPublicRegistrationPath(url.pathname);
   if (method !== "GET" && method !== "POST") {
-    if (method === "HEAD" && url.pathname.startsWith("/homes/videos/")) return await homesPhotoResponse(db, env, url, request?.uploadStorage, { head: true });
+    if (method === "HEAD" && url.pathname.startsWith("/homes/videos/")) return await homesPhotoResponse(db, env, url, request?.uploadStorage, { head: true, signal: request?.signal });
     return registration
       ? { status: 405, contentType: "text/plain; charset=utf-8", body: "Method not allowed.", headers: { Allow: "GET, POST" } }
       : undefined;
@@ -561,7 +563,7 @@ export async function webResponseForRequest(
   }
 
   if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) {
-    return await homesPhotoResponse(db, env, url, request?.uploadStorage, { range: request?.range, ifRange: request?.ifRange });
+    return await homesPhotoResponse(db, env, url, request?.uploadStorage, { range: request?.range, ifRange: request?.ifRange, signal: request?.signal });
   }
 
 
