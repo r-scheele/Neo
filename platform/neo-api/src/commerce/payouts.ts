@@ -24,6 +24,7 @@ import {
   ensurePaymentSettlement,
   recipientSettlementBalance,
   recipientSettlementBeforePayouts,
+  restoreStoredDebts,
   settlementAllocationForPayment,
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
@@ -280,8 +281,10 @@ async function isOrderCompleted(transaction: AppDatabase, orderId: string): Prom
 /**
  * Corrects what an earlier version could store when a refund or lost chargeback arrived during a sync: a payout still shown as
  * pending or eligible, and an overdrawn held balance. The sync skips refunded payments, so nothing else would correct them.
+ * Also raises a stored debt that is lower than the ledger's.
  */
 async function correctRefundedPayouts(db: AppDatabase, recipientType: PayoutRecipientType, recipientId: string): Promise<void> {
+  await restoreStoredDebts(db, recipientType, recipientId);
   const payments = await db.query<{ id: string; currency: Currency }>(
     `SELECT id, currency FROM payments
      WHERE status IN ('partially_refunded', 'refunded') AND id IN (

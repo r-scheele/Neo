@@ -7,7 +7,7 @@ import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "../commerce/disputes";
-import { ensurePaymentSettlement, postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
+import { amountOwedByOwner, ensurePaymentSettlement, lockOwnerDebt, postPayoutTransferJournal, recipientSettlementBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder, withAdvisoryLocks } from "../commerce/orders";
@@ -170,8 +170,8 @@ export async function queuePayoutTransfer(
 
     const settlement = await ensurePaymentSettlement(db, { order, payment, releaseState: "releasable" });
     const recoveryOffset = await settlementRecoveryAllocatedForPayment(db, { paymentId: payment.id, ownerType: payout.recipientType, ownerId: payout.recipientId });
-    const negative = await settlementNegativeBalance(db, { ownerType: payout.recipientType, ownerId: payout.recipientId, currency: payout.currency });
-    if (negative.amount > 0) throw new Error("Outstanding negative settlement balance blocks payout execution until future proceeds recover it.");
+    const owed = await amountOwedByOwner(db, { ownerType: payout.recipientType, ownerId: payout.recipientId, currency: payout.currency });
+    if (owed > 0) throw new Error("Outstanding negative settlement balance blocks payout execution until future proceeds recover it.");
     assertPayoutExecutionAllowed({
       policyVersion: settlement.allocation.policyVersion,
       allocation: settlement.allocation,
@@ -272,7 +272,6 @@ async function deliverPayoutTransferCommandLocked(
   try {
     if (command.provider !== input.provider.name || attempt.provider !== input.provider.name) throw new Error("Payout transfer provider mismatch.");
     if (!input.transfersEnabled) throw new Error("Payout transfers are disabled by the payout kill switch.");
-    await revalidateAttemptForDelivery(db, command.payload, input.provider);
     recipientReference = await decryptPayoutRecipientReference(db, {
       encryptionSecret: input.encryptionSecret,
       ownerType: command.payload.ownerType,
@@ -290,7 +289,7 @@ async function deliverPayoutTransferCommandLocked(
       effectType: "payout_transfer",
       scopes: payoutEffectScopes(command.payload),
     }, async () => {
-      await markProviderCallStarted(db, attempt.id);
+      await markProviderCallStarted(db, attempt, command.payload, input.provider);
       calling = true;
       return await withProviderFailureDisposition(payoutFailureDisposition, () => input.provider.createTransfer({
         amount: command.payload.amount,
@@ -478,10 +477,6 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
   const eligibility = await payoutEligibilityForOwner(db, payload.ownerType, payload.ownerId);
   if (!recipient || recipient.id !== payload.recipientId || recipient.status !== "active" || recipient.provider !== provider.name) throw new Error("The queued payout recipient is no longer active.");
   if (!eligibility || eligibility.status !== "eligible" || eligibility.recipientId !== recipient.id) throw new Error("The payout owner is no longer eligible.");
-  if (payload.ownerType === "merchant") {
-    const hold = await payoutHoldReasonForMerchant(db, payload.ownerId);
-    if (hold) throw new Error(hold);
-  }
   const payment = await getPayment(db, payload.paymentId);
   const order = await getOrder(db, payout.orderId!);
   if (payment.status !== "confirmed" || order.status !== "completed") throw new Error("Payment or order became ineligible before payout delivery.");
@@ -493,16 +488,28 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
     `SELECT attempt.id FROM payout_transfer_attempts attempt WHERE attempt.payout_id = $1 AND attempt.id <> $2 AND NOT ${NEVER_SENT_SQL} LIMIT 1`,
     [payload.payoutId, payload.attemptId],
   )) throw new Error("An earlier transfer attempt of this payout may have reached the provider.");
-  const negative = await settlementNegativeBalance(db, { ownerType: payload.ownerType, ownerId: payload.ownerId, currency: payload.currency });
-  if (negative.amount > 0) throw new Error("Outstanding negative settlement balance blocks payout delivery.");
   const balance = await recipientSettlementBalance(db, { paymentId: payload.paymentId, recipientType: payload.ownerType, recipientId: payload.ownerId, currency: payload.currency });
   if (balance.held !== 0 || balance.available !== payload.amount) throw new Error("Funded payout balance changed before provider delivery.");
+  // Last, because a refund of any other sale can start a hold without waiting for the lock.
+  if (payload.ownerType === "merchant") {
+    const hold = await payoutHoldReasonForMerchant(db, payload.ownerId);
+    if (hold) throw new Error(hold);
+  }
 }
 
-/** Commits the marker that a provider call is about to start. Nothing else may run between this and the call. */
-async function markProviderCallStarted(db: AppDatabase, id: string): Promise<void> {
+/**
+ * Commits the marker that a provider call is about to start. Nothing else may run between this and the call. The debt is checked
+ * here, under a lock, because another payment of the same owner can be charged back at any moment before the marker. All checks
+ * come after the lock, because anything can change while this waits for it.
+ */
+async function markProviderCallStarted(db: AppDatabase, attempt: PayoutTransferAttempt, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
+  const { id } = attempt;
   const now = new Date().toISOString();
   await db.transaction(async (transaction) => {
+    await lockOwnerDebt(transaction, attempt);
+    if (await amountOwedByOwner(transaction, attempt) > 0) throw new Error("Outstanding negative settlement balance blocks payout delivery.");
+    await executeOperationalEffect(transaction, { effectType: "payout_transfer", scopes: payoutEffectScopes(payload) }, () => undefined);
+    await revalidateAttemptForDelivery(transaction, payload, provider);
     const started = await transaction.execute(
       "UPDATE payout_transfer_attempts SET status = 'processing', started_at = $1, failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status = 'queued' AND started_at IS NULL",
       [now, now, id],
