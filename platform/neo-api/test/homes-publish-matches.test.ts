@@ -4,11 +4,13 @@ import { Worker } from "node:worker_threads";
 
 import { dispatchHomesMatchAlert, evaluateHomesListingMatches, evaluateHomesSearchMatches, type HomesMatchAlertCommandPayload } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { createHomesAccessProduct } from "../src/homes/homes-access";
 import { homesAccessAlertDeliveryPlan } from "../src/homes/mobile-access-passes/access-pass-entitlements";
 import { getOutboxCommand } from "../src/shared/durable-queue";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const tenantId = "neo-homes";
 const now = "2026-08-03T13:00:00.000Z";
@@ -21,7 +23,7 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    await marketplace(db, 60);
+    await marketplace(db, 60, 15);
 
     await context.test("takes the same number of database trips for two matches as for sixty", async (context) => {
       await activeSearches(db, 2);
@@ -125,6 +127,42 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
       for (const id of ["l-6", "l-7"]) assert.deepEqual(await written(db, id), { matches: 20, alerts: 20, commands: 20, events: 20 });
       assert.deepEqual(await next(), before.map((row) => ({ ...row, next: row.next + 2 })));
       assert.equal(await db.queryOne("SELECT 1 AS repeated FROM outbox_commands GROUP BY aggregate_type, aggregate_id, ordering_sequence HAVING count(*) > 1 LIMIT 1"), undefined);
+    });
+
+    // Last, because an erased person stays erased.
+    await context.test("saves nothing for a person erased while the listing is being published, and alerts everyone else", async () => {
+      await activeSearches(db, 4);
+      // The matches of l-13 are saved without alerts, so publishing it again only queues alerts.
+      await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) SELECT $1, participant_id, 'match_alert', FALSE, $2 FROM homes_search_subscriptions WHERE status = 'active'", [tenantId, now]);
+      assert.equal((await publish(db, "l-13")).queuedAlerts, 0);
+      await db.execute("DELETE FROM homes_mobile_notification_preferences");
+      for (const [listingId, erased, others] of [["l-12", "p-02", ["s-01", "s-03", "s-04"]], ["l-13", "p-03", ["s-01", "s-04"]]] as const) {
+        const phone = (await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [erased]))!.canonical_phone;
+        const erase = await erasureOf(db, erased);
+        const result = await whileHolding(db, erase, () => publish(db, listingId), async () => undefined);
+        assert.deepEqual([result.eligible.map((match) => match.subscriptionId), result.queuedAlerts], [others, others.length], listingId);
+        assert.deepEqual((await db.query<{ id: string }>("SELECT m.subscription_id AS id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id JOIN outbox_commands c ON c.id = a.outbox_command_id WHERE m.listing_id = $1 AND a.status = 'pending' ORDER BY 1", [listingId])).map((row) => row.id), others, listingId);
+        assert.equal((await erase(db)).alreadyErased, true);
+        assert.deepEqual(await db.query("SELECT id FROM homes_match_alerts WHERE recipient_participant_id = $1 AND conversation_identity <> 'erased:' || $1", [erased]), [], "no old conversation identity");
+        assert.deepEqual(await db.query("SELECT id FROM outbox_commands WHERE canonical_payload_json LIKE '%' || $1 || '%'", [phone.slice(-10)]), [], "no number in a message");
+      }
+      assert.deepEqual(await db.query("SELECT id FROM homes_matches WHERE listing_id = 'l-12' AND seeker_participant_id = 'p-02'"), [], "no match");
+    });
+
+    await context.test("saves nothing and does not fail when the only matching person is erased while the listing is being published", async () => {
+      // l-14 has a new match to save. The match of l-15 is saved, and only its alert is missing.
+      for (const [listingId, number, matches] of [["l-14", "05", 0], ["l-15", "06", 1]] as const) {
+        await db.execute("UPDATE homes_search_subscriptions SET status = 'paused' WHERE status = 'active'");
+        await db.execute("UPDATE homes_search_subscriptions SET status = 'active' WHERE id = $1", [`s-${number}`]);
+        if (matches) {
+          await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) VALUES ($1, $2, 'match_alert', FALSE, $3)", [tenantId, `p-${number}`, now]);
+          assert.equal((await publish(db, listingId)).eligible.length, 1);
+          await db.execute("DELETE FROM homes_mobile_notification_preferences");
+        }
+        const { eligible, queuedAlerts } = await whileHolding(db, await erasureOf(db, `p-${number}`), () => publish(db, listingId), async () => undefined);
+        assert.deepEqual([eligible, queuedAlerts], [[], 0], listingId);
+        assert.deepEqual(await written(db, listingId), { matches, alerts: 0, commands: 0, events: 0 }, listingId);
+      }
     });
   } finally { await db.close(); }
 });
@@ -292,6 +330,16 @@ test("refreshing a search that has many new listings", { timeout: 180_000 }, asy
       } finally { clearTimeout(waiting); finish(); await sending; }
     });
 
+    await context.test("queues no missing alert, and logs no failed group, for a person who is erased meanwhile", async (context) => {
+      // Every match of s-12 is saved by now, so the group only has an alert to queue.
+      const log = context.mock.method(console, "error", () => undefined);
+      await db.execute("UPDATE homes_match_alerts SET status = 'failed', outbox_command_id = NULL WHERE match_id = (SELECT id FROM homes_matches WHERE subscription_id = 's-12' AND listing_id = $1)", [ids[7]]);
+      const erase = await erasureOf(db, "p-12");
+      assert.equal((await refresh(beforeTransaction(db, () => erase(db)), "s-12")).queuedAlerts, 0);
+      assert.deepEqual(log.mock.calls.map((call) => call.arguments), []);
+      assert.deepEqual(await db.query("SELECT id FROM homes_match_alerts WHERE recipient_participant_id = 'p-12' AND (status = 'pending' OR conversation_identity <> 'erased:p-12')"), []);
+    });
+
     await context.test("stays with one by one on the next pages after two failed groups", async (context) => {
       context.mock.method(console, "error", () => undefined);
       await db.execute("INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 260) n, jsonb_populate_record(l, jsonb_build_object('id', 'more-' || n, 'source_event_id', 'more-' || n)) r WHERE l.id = $1", [ids[0]]);
@@ -343,6 +391,12 @@ async function whileHolding<T>(db: AppDatabase, hold: (holder: AppDatabase) => P
     }
   } finally { release(); }
   return (await Promise.all([waiting, holder]))[0];
+}
+
+/** The erasure of one person, ready to run in any transaction. Running it again changes nothing. */
+async function erasureOf(db: AppDatabase, participantId: string) {
+  const authority = await homesErasureAuthority(db, tenantId, participantId);
+  return (erasure: AppDatabase) => deleteHomesParticipantData(erasure, { tenantId, participantId, actorId: "homes-privacy", sourceEventId: `erase:${participantId}`, traceId: `erase:${participantId}`, authority });
 }
 
 /** Runs `change` once, just before the first transaction begins: everything was read, and nothing is locked yet. */

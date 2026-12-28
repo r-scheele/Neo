@@ -185,11 +185,15 @@ async function recordMatches(db: AppDatabase, matched: MatchedPair[], input: Mat
     const ready = group && unsaved ? await lockGroup(transaction, matched) : matched;
     const busy = matched[ready.length]?.listing.id;
     if (!ready.length) return { eligible: [], queuedAlerts: 0, busy };
-    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) ORDER BY p.id FOR KEY SHARE OF ${unsaved && !group ? "l, p" : "p"}`,
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) AND p.erased_at IS NULL ORDER BY p.id FOR KEY SHARE OF ${unsaved && !group ? "l, p" : "p"}`,
       // A new match points at its lister too. Waiting for them here, not in the insert, keeps the search free for an alert being sent.
       [ready[0]!.listing.id, input.tenantId, [...new Set([...ready.map(({ search }) => search.participant_id), ...(unsaved && !group ? [ready[0]!.listing.owner_participant_id] : [])])]]);
-    const entries = entriesOf(ready, unsaved ? await saveMatches(transaction, ready, saved, now) : saved);
-    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, entries, new Map(people.map((row) => [row.id, row.canonical_phone])), input, now), busy };
+    const phones = new Map(people.map((row) => [row.id, row.canonical_phone]));
+    // Searches were read before this lock. Someone erased meanwhile is left out: their search here still holds the old conversation identity.
+    const present = ready.filter(({ search }) => phones.has(search.participant_id));
+    if (!present.length) return { eligible: [], queuedAlerts: 0, busy };
+    const entries = entriesOf(present, unsaved ? await saveMatches(transaction, present, saved, now) : saved);
+    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, entries, phones, input, now), busy };
   });
 }
 
