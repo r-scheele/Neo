@@ -29,6 +29,8 @@ export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 export const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
+/** All tries of one plan together, waits included: 25 s by default, less than the 30 s a worker may hold a message. */
+const PLANNER_TOTAL_LIMIT_FACTOR = 2.5;
 
 const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
 
@@ -282,6 +284,8 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
   }
 
   const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
+    const endsBy = performance.now() + requestTimeoutMs * PLANNER_TOTAL_LIMIT_FACTOR;
+    let attemptLimitMs = requestTimeoutMs;
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
       const { response, payload } = await fetchWithTimeout(
         `${baseUrl}/responses`,
@@ -294,7 +298,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
           body: JSON.stringify(buildPayload(model)),
           signal,
         },
-        requestTimeoutMs,
+        attemptLimitMs,
         readPayload,
       );
 
@@ -311,8 +315,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       }
 
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
-        await waitFor(openAiRetryDelayMs(response, payload, attempt));
-        continue;
+        const delay = openAiRetryDelayMs(response, payload, attempt);
+        if (performance.now() + delay < endsBy) {
+          await waitFor(delay);
+          attemptLimitMs = Math.min(requestTimeoutMs, endsBy - performance.now()); // The wait can end late.
+          if (attemptLimitMs > 0) continue;
+        }
       }
       throw new OpenAiJsonPlannerError("http_error", `OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
     }

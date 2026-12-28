@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+import type { ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
 
 import { processBuyerCheckoutFlowRequest } from "../../../whatsapp/neo-commerce/src/buyer-checkout-flow";
@@ -970,6 +971,38 @@ test("OpenAI conversation planner waits 0.5 s and 1 s between tries when the pro
   headers = { "retry-after": "0" };
   const [askedFirst, askedSecond] = await waits();
   assert.ok(askedFirst! + askedSecond! < 1_000, "an explicit zero still means retry now");
+});
+
+test("planner tries share one total limit, and a late answer inside it still counts", async (t) => {
+  // Each try may take 2 s here, and all tries and waits together 5 s (10 s and 25 s by default).
+  const answers: Record<string, (response: ServerResponse, attempt: number) => void> = {
+    "/late": (response, attempt) => attempt < 3
+      ? answerJson(response, { error: { message: "Slow down" } }, 429, { "retry-after": "2" }) : answerJson(response, { id: "late", output_text: "{}" }),
+    "/silent": (response, attempt) => { if (attempt < 3) answerJson(response, { error: { message: "Slow down" } }, 429, { "retry-after": "2" }); },
+    "/slow": (response) => { setTimeout(() => answerJson(response, { error: { message: "Unavailable" } }, 503, { "retry-after": "2" }), 1_400); },
+  };
+  const tries = (name: string) => local.requests.filter((request) => request.path.startsWith(name));
+  const local = await localProvider(t, (response, request) => {
+    const name = `/${request.url!.split("/")[1]}`;
+    answers[name]!(response, tries(name).length);
+  });
+  const run = async (name: string) => {
+    const { generate } = createOpenAiJsonPlannerTransport({ apiKey: "openai-test-key", model: "gpt-test", baseUrl: local.url + name, requestTimeoutMs: 2_000 });
+    const startedAt = performance.now();
+    const outcome = await generate(() => ({})).then((plan) => plan.providerResponseId, (error: Error) => error.name === "AbortError" ? "cut off" : error.message);
+    return { outcome, tookMs: performance.now() - startedAt };
+  };
+  const [late, silent, slow] = await Promise.all([run("/late"), run("/silent"), run("/slow")]);
+
+  assert.equal(late.outcome, "late");
+  const [first, second, third] = tries("/late");
+  assert.ok(second!.at - first!.at >= 1_990 && third!.at - second!.at >= 1_990, "the provider's own waits are kept");
+
+  assert.equal(silent.outcome, "cut off");
+  assert.ok(silent.tookMs > 4_900 && silent.tookMs < 5_700, `a last try after 4 s ended after ${silent.tookMs} ms`);
+
+  assert.match(slow.outcome!, /HTTP 503/);
+  assert.equal(tries("/slow").length, 2, "a wait that ends after the limit is not started");
 });
 
 test("OpenAI conversation planner capture can disable automatic provider retries", async () => {
