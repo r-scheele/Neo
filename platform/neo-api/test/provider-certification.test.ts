@@ -41,6 +41,24 @@ const target: ProviderCertificationTarget = {
 beforeEach(() => mock.timers.enable({ apis: ["Date"], now: new Date("2026-07-20T00:00:00.000Z") }));
 afterEach(() => mock.timers.reset());
 
+test("certification pages match individual reads in at most two queries", async () => {
+  await withDatabase(async db => {
+    const first = await recordProviderCertification(db, passedInput(target, "first"));
+    await recordProviderCertification(db, passedInput(target, "second"));
+    await recordProviderCertification(db, passedInput({ ...target, environment: "staging" }, "other"));
+    await revokeProviderCertification(db, { actor, certificationRunId: first.id, reason: "rotated" });
+
+    const ids = await db.query<{ id: string }>(
+      "SELECT id FROM provider_certification_runs WHERE environment = $1 ORDER BY completed_at DESC, id DESC",
+      [target.environment],
+    );
+    const expected = await Promise.all(ids.map(({ id }) => getProviderCertificationRun(db, id)));
+    const reads = mock.method(db, "query");
+    assert.deepEqual(await providerCertificationOperationsPage(db, target.environment), expected);
+    assert.ok(reads.mock.callCount() <= 2, `used ${reads.mock.callCount()} queries`);
+  });
+});
+
 test("S3 storage requires new adapter certification and rejects an otherwise valid old approval", async () => {
   await withDatabase(async db => {
     const current = providerCertificationTargetsFromEnv({ APP_ENV: "production", APP_URL: "https://api.neo.example", UPLOAD_CREDENTIAL_VERSION: "storage-a" } as RuntimeEnv,

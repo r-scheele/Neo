@@ -256,12 +256,28 @@ export async function assertProviderCertification(db: AppDatabase, gate: Provide
 }
 
 export async function providerCertificationOperationsPage(db: AppDatabase, environment?: string): Promise<ProviderCertificationRun[]> {
-  const rows = environment
-    ? await db.query<{ id: string }>("SELECT id FROM provider_certification_runs WHERE environment = $1 ORDER BY completed_at DESC, id DESC", [safeIdentifier(environment, "Certification environment", 80)])
-    : await db.query<{ id: string }>("SELECT id FROM provider_certification_runs ORDER BY completed_at DESC, id DESC LIMIT 200");
-  const runs: ProviderCertificationRun[] = [];
-  for (const row of rows) runs.push(await getProviderCertificationRun(db, row.id));
-  return runs;
+  const rows = await db.query<CertificationRunRow & { revoked_at: string | null; revocation_reason: string | null }>(
+    `SELECT r.*, v.revoked_at, v.reason AS revocation_reason
+     FROM provider_certification_runs r
+     LEFT JOIN provider_certification_revocations v ON v.certification_run_id = r.id
+     ${environment ? "WHERE r.environment = $1" : ""}
+     ORDER BY r.completed_at DESC, r.id DESC ${environment ? "" : "LIMIT 200"}`,
+    environment ? [safeIdentifier(environment, "Certification environment", 80)] : [],
+  );
+  if (!rows.length) return [];
+
+  const checks = await db.query<CertificationCheckRow>(
+    `SELECT * FROM provider_certification_checks
+     WHERE certification_run_id = ANY($1::text[]) ORDER BY certification_run_id, check_name, id`,
+    [rows.map(row => row.id)],
+  );
+  const byRun = new Map<string, CertificationCheckRow[]>();
+  for (const check of checks) {
+    const group = byRun.get(check.certification_run_id);
+    if (group) group.push(check);
+    else byRun.set(check.certification_run_id, [check]);
+  }
+  return rows.map(row => mapRun(row, byRun.get(row.id) ?? []));
 }
 
 type ProviderCertificationHealth = {
