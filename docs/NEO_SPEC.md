@@ -710,6 +710,7 @@ Settlement and payout requirements:
 - Post captures, payables, revenue, refunds, reserves, chargebacks, transfers, and reversals to a balanced, append-only financial ledger.
 - Derive merchant and creator net payouts from ledger balances; never copy the full buyer payment into a payout without applying the settlement policy.
 - Require protected, consent-based, provider-backed identity/business verification and an active payout recipient before eligibility. Ordinary WhatsApp chat must not collect BVN or NIN. Seller NIN may enter only through the signed `seller_identity@1` Flow, must be matched through Dojah to the seller's legal name and WhatsApp phone, and must be purged after every terminal attempt; BVN is not collected.
+- The payout verification queue reads current attempts, recipients and eligibility together in oldest-update order. Only attempts with multiple recipients need a separate lookup to preserve the previous choice.
 - Execute transfers through the transactional outbox with a stable payout-attempt key, kill switch, bounded retry, and explicit ambiguous-outcome reconciliation.
 - Durably ingest and verify payout callbacks before processing; duplicate, late, conflicting, and out-of-order events must converge on one legal state.
 - Support full and partial refunds, provider reversals/chargebacks, payout holds, reserves, insufficient settlement balance, and recovery of already-paid losses through visible negative balances and future offsets.

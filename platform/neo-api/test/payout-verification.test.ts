@@ -135,6 +135,30 @@ test("creator verification uses the same owned flow and supports admin rejection
   });
 });
 
+test("verification queue reads current attempts together and keeps the original recipient choice", async (t) => {
+  await withDb(async (db) => {
+    const provider = createMockPayoutProvider();
+    const expected = [];
+    for (const phoneNumber of ["+2348011110101", "+2348011110102", "+2348011110103"]) {
+      const owner = await createUser(db, { phoneNumber, roles: ["merchant_owner"] });
+      const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Verified Goods", category: "home", whatsappNumber: phoneNumber, status: "active" });
+      const input = { actor: { actorType: "user" as const, actorId: owner.id }, ownerId: merchant.id, ownerType: "merchant" as const, encryptionSecret: SECRET, provider };
+      const { attempt } = await startPayoutVerification(db, { ...input, callbackUrl: "https://app.example.test/return", consent: true, source: "web" });
+      expected.push(await refreshPayoutVerification(db, { ...input, attemptId: attempt.id }));
+    }
+    const reads = t.mock.method(db, "query");
+    assert.deepEqual(await payoutVerificationQueue(db), expected);
+    assert.equal(reads.mock.callCount(), 1);
+
+    const [first, second, third] = expected;
+    await db.execute("UPDATE payout_eligibilities SET verification_attempt_id = $1 WHERE owner_id = $2", [first.attempt.id, second.attempt.ownerId]);
+    await db.execute("UPDATE payout_recipients SET verification_attempt_id = $1 WHERE id = $2", [first.attempt.id, third.recipient!.id]);
+    const chosen = await db.queryOne("SELECT * FROM payout_recipients WHERE verification_attempt_id = $1", [first.attempt.id]);
+    const recipient = chosen?.id === first.recipient!.id ? first.recipient : { ...third.recipient, verificationAttemptId: first.attempt.id };
+    assert.deepEqual(await payoutVerificationQueue(db), [{ ...first, recipient }]);
+  });
+});
+
 async function withDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "neo-payout-verification-"));
   const db = openTestDatabase();
