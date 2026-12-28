@@ -16,7 +16,7 @@ Revising or withdrawing an unaccepted offer releases only its unused offer-creat
 
 Availability pauses new offers and bookings without cancelling existing work or deleting offers. Alerts are a separate opt-in. Turning them off does not hide matching requests, accepted jobs, reports or payments. Opportunity alerts reuse the existing private mobile inbox/outbox, with one idempotency key per request version and provider. No second WhatsApp send is introduced. Eligibility and preferences are checked again when sending or opening an alert.
 
-Areas are named city/neighbourhood subscriptions, not a radius. They do not require location permission. Denied or unsupported device notifications leave in-app discovery available. Expired/revoked approval, paused availability, closed requests and mismatched areas prevent new opportunities. Owners and declared/verified representatives cannot inspect their own listings as independent providers.
+Areas are named city/neighbourhood subscriptions, not a radius. They do not require location permission. Denied or unsupported device notifications leave in-app discovery available. Expired/revoked approval, paused availability, closed requests and mismatched areas prevent new opportunities. Owners and declared/verified representatives cannot inspect their own listings as independent providers. Discovery, opening a request and alerts share one rule. It reads the request, listing, approval, settings, access agreement and mover declaration of one tenant only, so a record in another tenant neither opens nor closes a request.
 
 ## Two separate fees
 

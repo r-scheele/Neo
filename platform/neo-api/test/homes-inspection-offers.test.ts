@@ -311,6 +311,12 @@ test("each refusal reason closes the list, the single check and the alert togeth
       ["listing version changed", () => listing("version=version+1"), closed],
       ["listing withdrawn", () => listing("status='withdrawn'"), closed],
       ["listing expired", () => listing("expires_at=$2", past), closed],
+      ["request and listing of another tenant", () => request("tenant_id='unrelated'").then(() => listing("tenant_id='unrelated'")), closed],
+      ["listing of another tenant", () => listing("tenant_id='unrelated'"), closed],
+      ["approved only in another tenant", () => agent("tenant_id='unrelated'"), closed],
+      ["settings only in another tenant", () => settings("tenant_id='unrelated'"), closed],
+      ["access declined in another tenant only", () => arrangement(false, 0).then(() => f.db.execute("UPDATE homes_inspection_arrangements SET tenant_id='unrelated'")), open],
+      ["mover in another tenant only", () => declaration("declared").then(() => f.db.execute("UPDATE homes_mover_declarations SET tenant_id='unrelated'")), open],
     ];
     for (const [name, change, expected] of cases) {
       await assert.rejects(f.db.transaction(async () => {
