@@ -616,6 +616,32 @@ test("an alert that was cut off half-way is sent once after the next refresh", {
   }
 });
 
+test("a stop while a match, its alert or its message is written leaves nothing half done, so other work can still alert", { timeout: 60_000 }, async () => {
+  for (const [tableName, when] of [["homes_match_alerts", "before the alert"], ["outbox_commands", "between the alert and its message"], ["homes_connection_events", "after the message"]] as const) {
+    const person = await seeker();
+    const [home] = await market(fitting(1));
+    await trigger(tableName, "RAISE EXCEPTION 'stopped';");
+    try { await assert.rejects(measureDirectly(person), when); } finally { await noTrigger(tableName); }
+    assert.deepEqual([await matched(person.searchId), await alertsOf(person), await queuedFor(person)], [[], [], []], when);
+    // Publishing the home again does this. It repairs nothing, and an alert without its message would stop it.
+    await evaluateHomesListingMatches(db, { tenantId: TENANT, listingId: home!.id, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, sourceEventId: `again-${home!.id}`, traceId: "again" });
+    const alerts = await alertsOf(person);
+    assert.equal(alerts.length, 1, when);
+    assert.deepEqual(alerts.map((alert) => alert.outbox_command_id), await queuedFor(person), when);
+  }
+});
+
+test("two searches of one person that find the same home at the same time give one alert", { timeout: 60_000 }, async () => {
+  const person = await seeker();
+  const second = await addSearch(person.participantId, "b", LIMIT_MINUTES);
+  await market(fitting(1));
+  await trigger("outbox_commands", "PERFORM pg_sleep(0.5);");
+  try { await Promise.all([measureDirectly(person), measureDirectly({ ...person, searchId: second })]); } finally { await noTrigger("outbox_commands"); }
+  assert.equal((await matched(person.searchId)).length + (await matched(second)).length, 2);
+  assert.equal((await alertsOf(person)).length, 1);
+  assert.equal((await queuedFor(person)).length, 1);
+});
+
 test("an alert that is being written at this moment is not taken for a cut-off one", { timeout: 60_000 }, async () => {
   const person = await seeker();
   const [home] = await market(fitting(1));

@@ -70,7 +70,8 @@ function start(key: string, { db, search, routing, matchHome }: Parameters<typeo
   let planned!: () => void;
   const run: TravelRun = { newest: refreshes, open: 0, unavailable: 0, waiting: 0, planned: new Promise((resolve) => { planned = resolve; }), finished: Promise.resolve({ unavailable: 0 }) };
   run.finished = homesRefreshSearchTravelEvidence(db, { tenantId: search.tenantId, participantId: search.participantId, subscriptionId: search.id }, { routing }, {
-    matchHome,
+    // The match, its alert and its message are saved together or not at all, so a stop in between loses no alert.
+    matchHome: (listingId) => db.transaction(() => matchHome(listingId)),
     priority: () => run.waiting ? "refresh" : "background",
     onProgress: (progress) => { Object.assign(run, progress); planned(); },
   }).finally(() => running.delete(key));
