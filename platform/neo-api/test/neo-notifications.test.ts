@@ -1278,7 +1278,9 @@ test("repair2: operators can find and close an unknown notification from the que
   const pass = await f.tick();
   const operator = await operationsAdmin(f);
   const url = new URL(testPostgresDatabaseUrl());
-  url.searchParams.set("options", `-c search_path=${(await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name}`);
+  const here = (await f.db.queryOne<{ database: string; schema: string }>("SELECT current_database() AS database, current_schema() AS schema"))!;
+  url.pathname = `/${here.database}`;
+  url.searchParams.set("options", `-c search_path=${here.schema}`);
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/queue-ops.ts", ...args], {
     env: { ...process.env, APP_ENV: "test", DATABASE_URL: url.toString() },
   })).stdout);
