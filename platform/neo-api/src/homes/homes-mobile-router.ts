@@ -23,6 +23,7 @@ import {
   verifyHomesMobileChallengeAndCreateSession,
   type HomesMobileAuthErrorCode,
   type HomesMobileSession,
+  type HomesParticipantOverview,
   type HomesStaffRole,
 } from "./homes-mobile-auth";
 import {
@@ -354,6 +355,22 @@ async function handleVerify(ctx: HomesMobileRouteContext, input: HomesMobileRout
   });
 }
 
+function restoreOverview({ maskedPhone, counts, searches, visits, listings, matches }: HomesParticipantOverview) {
+  return {
+    maskedPhone,
+    counts: { searches: counts.searches, listings: counts.listings, matches: counts.matches },
+    searches,
+    visits,
+    // Inspection screens can fall back to any owned listing. Home only previews the first match.
+    listings: listings.map(({ id, apartmentType, areaLabel, rentMinorUnits, rentPeriod, status }) => ({
+      id, apartmentType, areaLabel, rentMinorUnits, rentPeriod, status,
+    })),
+    matches: matches.slice(0, 1).map(({ id, role, annualTotalMinorUnits, distanceKm, distanceEvidenceType }) => ({
+      id, role, annualTotalMinorUnits, distanceKm, distanceEvidenceType,
+    })),
+  };
+}
+
 async function handleSession(ctx: HomesMobileRouteContext): Promise<void> {
   let session: HomesMobileSession | undefined;
   try { session = await ctx.requireSession(); } catch (error) {
@@ -364,7 +381,10 @@ async function handleSession(ctx: HomesMobileRouteContext): Promise<void> {
     return;
   }
   const overview = await buildHomesParticipantOverview(ctx.db, { participantId: session.participantId });
-  ctx.sendJson(200, { ok: true, user: mobileUserFromSession(session), session, overview });
+  ctx.sendJson(200, {
+    ok: true, user: mobileUserFromSession(session), session,
+    overview: ctx.url.searchParams.get("view") === "restore" ? restoreOverview(overview) : overview,
+  });
 }
 
 async function handleSignOut(ctx: HomesMobileRouteContext, res: ServerResponse): Promise<void> {

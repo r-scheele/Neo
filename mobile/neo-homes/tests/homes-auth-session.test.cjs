@@ -4,7 +4,10 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ts = require('typescript');
 
+const sessionPath = '/api/homes/auth/session?view=restore';
+
 function providerHarness() {
+  let mount;
   const slots = [];
   let cursor = 0;
   let auth;
@@ -17,7 +20,7 @@ function providerHarness() {
     useRef(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { current: initial }; return slots[index]; },
     useCallback: fn => fn,
     useMemo: fn => fn(),
-    useEffect() {},
+    useEffect(effect) { mount = effect; },
   };
   const api = {
     async apiJson(path) {
@@ -41,11 +44,27 @@ function providerHarness() {
   };
   vm.runInNewContext(compiled, { require: requireMock, exports });
   function render() { cursor = 0; exports.LocalAuthProvider({ children: null }); return auth; }
-  return { render, deferred, responses, tokens };
+  return { render, mount: () => mount(), deferred, responses, tokens };
 }
 
 const originalUser = { id: 'same-account', tenantId: 'homes', firstName: 'Old', lastName: 'Name', fullName: 'Old Name', location: 'Wuse', hasImage: true, imageUrl: '/api/homes/me/profile/photo?version=old' };
 const payload = user => ({ user, session: user ? { participantId: user.id } : null, overview: user ? { displayName: user.fullName } : null });
+test('restore accepts the compact overview and refresh accepts an older server response', async () => {
+  const h = providerHarness();
+  const overview = { counts: { matches: 12, listings: 2, searches: 1 }, matches: [{ id: 'first' }],
+    listings: [{ id: 'one' }, { id: 'two' }], searches: [{ id: 'search' }], visits: [{ id: 'visit' }], maskedPhone: '***' };
+  h.responses.set(sessionPath, { ...payload(originalUser), overview });
+  h.render();
+  h.mount();
+  await new Promise(setImmediate);
+  assert.equal(h.render().isLoaded, true);
+  assert.deepEqual(h.render().overview, overview);
+  const full = { ...overview, interests: [], matches: [{ id: 'updated' }, { id: 'older' }] };
+  h.responses.set(sessionPath, { ...payload(originalUser), overview: full });
+  await h.render().refreshSession();
+  assert.deepEqual(h.render().overview, full);
+});
+
 async function signedInHarness() {
   const h = providerHarness();
   h.responses.set('/api/homes/auth/verify', payload(originalUser));
@@ -56,7 +75,7 @@ async function signedInHarness() {
 for (const edit of ['photo', 'name']) test('a delayed same-account refresh preserves a successful ' + edit + ' edit', async () => {
   const h = await signedInHarness();
   const auth = h.render();
-  h.deferred.set('/api/homes/auth/session', true);
+  h.deferred.set(sessionPath, true);
   const pending = auth.refreshSession();
   if (edit === 'photo') {
     h.responses.set('/api/homes/me/profile/photo', { imageUrl: '/api/homes/me/profile/photo?version=new' });
@@ -65,7 +84,7 @@ for (const edit of ['photo', 'name']) test('a delayed same-account refresh prese
     h.responses.set('/api/homes/me/profile', payload({ ...originalUser, firstName: 'Abdul', fullName: 'Abdul Name', location: 'Jabi' }));
     await auth.updateProfile('Abdul', 'Name', 'Jabi');
   }
-  h.deferred.get('/api/homes/auth/session')(payload(originalUser));
+  h.deferred.get(sessionPath)(payload(originalUser));
   await pending;
   const current = h.render();
   assert.equal(current.user.firstName, edit === 'name' ? 'Abdul' : 'Old');
@@ -111,11 +130,11 @@ for (const revoked of [false, true]) test('profile revisions allow a subsequent 
   h.responses.set('/api/homes/me/profile/photo', { imageUrl: '/api/homes/me/profile/photo?version=new' });
   await auth.saveProfilePhoto({ contentType: 'image/jpeg', dataBase64: 'test' });
   auth = h.render();
-  h.deferred.set('/api/homes/auth/session', true);
+  h.deferred.set(sessionPath, true);
   const pending = auth.refreshSession();
   h.responses.set('/api/homes/me/profile', payload({ ...originalUser, firstName: 'Abdul' }));
   if (revoked) await auth.updateProfile('Abdul', 'Name', 'Wuse');
-  h.deferred.get('/api/homes/auth/session')(payload(revoked ? null : { ...originalUser, firstName: 'Newer', imageUrl: '/api/homes/me/profile/photo?version=another-device' }));
+  h.deferred.get(sessionPath)(payload(revoked ? null : { ...originalUser, firstName: 'Newer', imageUrl: '/api/homes/me/profile/photo?version=another-device' }));
   await pending;
   const current = h.render();
   assert.equal(current.isSignedIn, !revoked);
@@ -123,7 +142,7 @@ for (const revoked of [false, true]) test('profile revisions allow a subsequent 
   assert.equal(current.user?.imageUrl ?? null, revoked ? null : '/api/homes/me/profile/photo?version=another-device');
 });
 
-for (const path of ['/api/homes/auth/session', '/api/homes/me/profile', '/api/homes/me/profile/photo']) {
+for (const path of [sessionPath, '/api/homes/me/profile', '/api/homes/me/profile/photo']) {
   for (const signInAgain of [false, true]) {
     test('late ' + path + ' cannot restore a signed-out or replaced identity, new login=' + signInAgain, async () => {
       const h = providerHarness();
@@ -152,7 +171,7 @@ for (const path of ['/api/homes/auth/session', '/api/homes/me/profile', '/api/ho
   }
 }
 
-for (const path of ['/api/homes/me/profile', '/api/homes/me/profile/photo', '/api/homes/auth/session']) {
+for (const path of ['/api/homes/me/profile', '/api/homes/me/profile/photo', sessionPath]) {
   for (const transition of ['revoked', 'account', 'tenant']) test('authoritative ' + transition + ' invalidates a pending ' + path + ' response', async () => {
     const h = await signedInHarness();
     const auth = h.render();
@@ -161,7 +180,7 @@ for (const path of ['/api/homes/me/profile', '/api/homes/me/profile/photo', '/ap
     const finish = h.deferred.get(path);
     h.deferred.delete(path);
     const next = transition === 'revoked' ? null : { ...originalUser, id: transition === 'account' ? 'other-account' : originalUser.id, tenantId: transition === 'tenant' ? 'other-tenant' : originalUser.tenantId, firstName: 'Another', fullName: 'Another User', imageUrl: '/api/homes/me/profile/photo?version=other' };
-    h.responses.set('/api/homes/auth/session', payload(next));
+    h.responses.set(sessionPath, payload(next));
     await auth.refreshSession();
     assert.equal(h.render().isSignedIn, !!next);
     finish(path.endsWith('/photo') ? { imageUrl: '/api/homes/me/profile/photo?version=old-account' } : payload(originalUser));

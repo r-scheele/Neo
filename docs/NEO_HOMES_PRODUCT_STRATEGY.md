@@ -48,6 +48,10 @@ An interested searcher reviews the matched listing and explicitly asks to connec
 
 Introduction remains the WhatsApp discovery handoff. The Neo app and its Homes API additionally record unpaid inspection bookings, evidence, reports and disputes. A booking records an agreed time and scope; it does not dispatch a real inspector, collect a payment or certify a property. Native verification and protected delivery are required before a release claim.
 
+## Mobile session restore
+
+When the app opens or refreshes, `GET /api/homes/auth/session?view=restore` returns searches, visits, profile counts and a preview of the first match. It keeps a summary of every owned listing so inspection screens can still find older listings. Clients that omit `view=restore` receive the full overview.
+
 ## WhatsApp-first interaction contract
 
 Normal users should not need another application. The primary surfaces are WhatsApp text, images, video, voice notes, shared locations, buttons, lists, and narrowly scoped WhatsApp Flows where structured review is materially clearer than chat.

@@ -24,6 +24,7 @@ type AuthContextValue = {
   updateProfile: (firstName: string, lastName: string, location: string) => Promise<void>;
 };
 
+const sessionPath = "/api/homes/auth/session?view=restore";
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 /**
@@ -72,7 +73,7 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
     const expected = generation.current;
     (async () => {
       await restoreNativeToken();
-      const result = await apiJson<HomesSessionResponse>("/api/homes/auth/session");
+      const result = await apiJson<HomesSessionResponse>(sessionPath);
       if (active && generation.current === expected) applySession(result);
     })().catch(() => {
       if (active && generation.current === expected) applySession({ ok: true, user: null, session: null, overview: null });
@@ -104,7 +105,7 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
   const refreshSession = useCallback(async () => {
     const expected = generation.current;
     const observed = { ...profileRevision.current };
-    const result = await apiJson<HomesSessionResponse>("/api/homes/auth/session");
+    const result = await apiJson<HomesSessionResponse>(sessionPath);
     if (generation.current === expected) applySession(result, observed);
   }, [applySession]);
 
