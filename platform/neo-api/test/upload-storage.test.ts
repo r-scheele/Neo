@@ -260,3 +260,51 @@ test("a private upload keeps its record while its file may still be in storage",
   assert.equal(files.has(upload.storageKey), false);
   assert.deepEqual(await recorded(), [...files].sort());
 });
+
+test("only a rolled-back upload retries a stalled delete within the original deadline", { timeout: 30_000 }, async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const owner = await createUser(db, { phoneNumber: "+2348000000932", roles: ["buyer"] });
+  const files = new Set<string>();
+  const deletes: string[] = [];
+  let failure: "once" | "always" | "denied" = "once";
+  await withStorageServer(async (req, res) => {
+    const key = new URL(req.url!, "http://local").pathname.slice("/neo-private/".length);
+    await body(req);
+    if (req.method === "PUT") files.add(key);
+    if (req.method === "DELETE") {
+      deletes.push(key);
+      if (failure === "denied") { res.writeHead(403).end(); return; }
+      if (failure === "always" || deletes.length === 1) return;
+      files.delete(key);
+    }
+    res.writeHead(200).end();
+  }, async env => {
+    const storage = createUploadStorageFromEnv(env, FAST_LIMITS);
+    const save = () => createPrivateUpload(db, storage, {
+      ownerUserId: owner.id, purpose: "payment_receipt",
+      file: { contentType: "image/jpeg", data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]), fileName: "receipt.jpg" },
+    });
+    const good = await save();
+    const lost = new Error("Database disconnected");
+    const read = t.mock.method(db, "queryOne", async () => { throw lost; });
+    await assert.rejects(db.transaction(save), lost);
+    assert.equal(deletes.length, 2);
+    assert.equal(deletes[0], deletes[1]);
+    assert.deepEqual([...files], [good.storageKey]);
+    failure = "always";
+    const start = performance.now();
+    await assert.rejects(db.transaction(save), lost);
+    assert.ok(performance.now() - start < FAST_LIMITS.totalMs * 1.6);
+    assert.equal(deletes.length, 4);
+    failure = "denied";
+    await assert.rejects(db.transaction(save), lost);
+    assert.equal(deletes.length, 5);
+    await assert.rejects(save(), lost);
+    read.mock.restore();
+    assert.equal(deletes.length, 5);
+    assert.ok(!deletes.includes(good.storageKey));
+    assert.ok(files.has(good.storageKey));
+  });
+});

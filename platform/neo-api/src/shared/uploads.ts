@@ -42,7 +42,7 @@ export type IncomingUploadFile = {
 export type UploadStorage = {
   get(key: string): Promise<Buffer>;
   put(key: string, file: { contentType: string; data: Buffer }): Promise<void>;
-  remove(key: string): Promise<void>;
+  remove(key: string, options?: { rollback: true }): Promise<void>;
 };
 
 export type MinioCanaryStorage = UploadStorage & {
@@ -177,7 +177,7 @@ export async function createPrivateUpload(
   }
   const upload = await findPrivateUpload(db, id).catch(async (error) => {
     // Only a rollback loses the record. A standalone upload already has a committed row.
-    if (db.inTransaction) await storage.remove(storageKey).catch(() => undefined);
+    if (db.inTransaction) await storage.remove(storageKey, { rollback: true }).catch(() => undefined);
     throw error;
   });
   if (!upload) {
@@ -323,9 +323,20 @@ function createMinioUploadStorage(env: RuntimeEnv, limits: StorageLimits): Uploa
       await ensureBucket();
       await putMinioObject(client, bucket, key, file);
     },
-    async remove(key) {
+    async remove(key, options) {
       await ensureBucket();
-      await client.within(0, (s3, abortSignal) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal }));
+      await client.within(0, async (s3, deadline) => {
+        const remove = (abortSignal: AbortSignal) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal });
+        // A rollback loses the only record of this new key. Reserve half the same deadline for one more delete.
+        if (options?.rollback) {
+          const first = AbortSignal.any([deadline, AbortSignal.timeout(Math.floor(limits.totalMs / 2))]);
+          try { return await remove(first); }
+          catch (error) {
+            if (deadline.aborted || (!first.aborted && !gaveNoAnswer(error))) throw error;
+          }
+        }
+        return remove(deadline);
+      });
     },
   };
 }
