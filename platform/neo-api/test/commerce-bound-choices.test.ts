@@ -363,6 +363,29 @@ test("an old Confirm publish leaves the newer draft reply queued for delivery", 
   });
 });
 
+test("a stale publication card leaves the newer draft reply queued for delivery", async () => {
+  await withDb(async (db) => {
+    await seed(db);
+    await ingest(db, "Add product: Rose Serum, ₦7,000, 4 available", SELLER, { intent: "product_creation", roleContext: "seller" });
+    const confirm = choice(await ingest(db, "publish", SELLER), "Confirm publish").id;
+    await tap(db, confirm, SELLER);
+    await ingest(db, "Add product: Blue tote, ₦8,000, 2 available", SELLER, { intent: "product_creation", roleContext: "seller" });
+    const newer = choice(await ingest(db, "publish", SELLER), "Confirm publish").id;
+    assert.match((await tap(db, newer, SELLER)).outboundMessage?.body ?? "", /is now published/);
+    const { delivered, receive, drain, hold } = outboxPipeline(db, confirm);
+    await receive("start-scarf", "Add product: Red scarf");
+    await receive("repeat-serum");
+    hold(false);
+    await drain();
+    assert.match(delivered[0] ?? "", /still need the price and stock quantity/i, JSON.stringify(delivered));
+    assert.equal(delivered.length, 1);
+
+    await receive("repeat-serum-after-delivery");
+    await drain();
+    assert.match(delivered[1] ?? "", /out of date/);
+  });
+});
+
 test("an order card's button still works after 30 minutes, in an active chat and after a quiet one", async () => {
   for (const idle of [false, true]) {
     await withDb(async (db) => {

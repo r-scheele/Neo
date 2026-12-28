@@ -545,14 +545,14 @@ export async function ingestWhatsAppWebhook(
   const boundChoice = commerceEnabled && categoryResolution.kind === "none"
     ? await resolveTurnChoice(db, existingSession, event, now)
     : { kind: "none" as const };
-  if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "expired_order_card") {
+  if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication" || boundChoice.kind === "expired_order_card") {
     return answerTapWithoutTurn(db, {
       event: { ...event, body: boundChoice.label },
       provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: boundChoice.kind === "repeat_tap"
         ? (transaction, session) => repeatLastChoiceReplies(transaction, session, { provider, appUrl: input.appUrl, now, eventId: event.eventId })
-        : boundChoice.kind === "repeat_publication"
-          ? (transaction, session) => sendPublishedProductReply(transaction, session, provider, now)
+        : boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication"
+          ? (transaction, session) => sendPublishedProductReply(transaction, session, provider, now, boundChoice.kind === "stale_publication")
         : boundChoice.kind === "expired_order_card"
           ? (transaction, session) => sendFreshOrderCard(transaction, session, {
             provider, appUrl: input.appUrl, now, eventId: event.eventId, orderId: boundChoice.orderId,
@@ -12687,7 +12687,7 @@ const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anyt
 
 type TurnChoice =
   | { kind: "matched"; reply: string; label: string; controlId: string; offerId: string; tapped: boolean; retire: boolean; orderCard: boolean }
-  | { kind: "stale_tap" | "repeat_tap" | "repeat_publication" | "held_tap"; label: string }
+  | { kind: "stale_tap" | "repeat_tap" | "repeat_publication" | "stale_publication" | "held_tap"; label: string }
   | { kind: "expired_order_card"; label: string; orderId: string }
   | { kind: "none" };
 
@@ -12720,7 +12720,7 @@ async function resolveTurnChoice(
   if (session && publicationToken) {
     const label = /^confirm/i.test(body) ? "Confirm publish" : "Cancel";
     if (presentation?.lastPublication?.confirmation === publicationToken) return { kind: "repeat_publication", label };
-    return metadata?.productCreation?.step === "confirm" ? { kind: "none" } : { kind: "stale_tap", label };
+    return metadata?.productCreation?.step === "confirm" ? { kind: "none" } : { kind: "stale_publication", label };
   }
   // The same tap again with nothing in between: it was already acted on.
   if (tapped && session && last?.controlId === body && last.stateVersion === session.stateVersion
@@ -12812,10 +12812,7 @@ async function repeatLastChoiceReplies(
 }
 
 /** A later tap on a confirmed publication card. A first reply still queued is left to arrive; otherwise the product is shown as it is now. */
-async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string): Promise<TapReply> {
-  const last = readChatMetadata(session).presentation!.lastPublication!;
-  for (const messageId of last.messageIds) if ((await readSentReply(db, messageId)).pending) return { supersedes: false };
-
+async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string, stale: boolean): Promise<TapReply> {
   // A newer turn may still be waiting to show its draft. Advancing the event would drop that reply.
   if (session.latestProcessedEventId && await db.queryOne(
     `SELECT 1 FROM message_events m
@@ -12825,6 +12822,10 @@ async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRe
        AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
     [session.id, session.latestProcessedEventId],
   )) return { supersedes: false };
+
+  if (stale) return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
+  const last = readChatMetadata(session).presentation!.lastPublication!;
+  for (const messageId of last.messageIds) if ((await readSentReply(db, messageId)).pending) return { supersedes: false };
 
   const merchant = session.userId ? await merchantForOwner(db, session.userId) : undefined;
   const product = await getProduct(db, last.productId);
