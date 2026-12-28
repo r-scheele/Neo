@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import type { AppDatabase } from "../../shared/db";
-import { connectionListingSummary, listInterestedPeople, listIntroducedConnections, listSeekerInterestRequests, loadConnectionRequest, maskedParticipantLabel } from "./projections";
+import { connectionListingSummary, connectionsOverview, listInterestedPeople, listIntroducedConnections, listSeekerInterestRequests, loadConnectionRequest, maskedParticipantLabel } from "./projections";
 import {
   confirmHomesMobileInterest,
   confirmHomesMobileListerConsent,
@@ -55,6 +55,7 @@ export const HOMES_MOBILE_CONNECTIONS_ROUTES = {
   additionalPrefixes: ["/api/homes/interests", "/api/homes/introductions"],
   paths: {
     session: "GET /api/homes/connections/session",
+    overview: "GET /api/homes/connections/overview",
     listRequests: "GET /api/homes/connections/interests",
     listInterestedPeople: "GET /api/homes/connections/requests",
     listConnections: "GET /api/homes/connections/connections",
@@ -69,6 +70,7 @@ export const HOMES_MOBILE_CONNECTIONS_ROUTES = {
 
 type ResolvedRoute =
   | { kind: "session" }
+  | { kind: "overview" }
   | { kind: "list_requests" }
   | { kind: "list_people" }
   | { kind: "list_connections" }
@@ -129,6 +131,9 @@ async function runRoute(
       });
       return;
     }
+    case "overview":
+      ctx.sendJson(200, await connectionsOverview(ctx.db, scope));
+      return;
     case "list_requests": {
       const requests = await listSeekerInterestRequests(ctx.db, scope);
       const cards = [];
@@ -354,6 +359,7 @@ function resolveRoute(method: string, pathname: string): ResolvedRoute | undefin
     if (method === "POST" && rest === "consents/decline") return { kind: "decline_consent" };
     return undefined;
   }
+  if (method === "GET" && rest === "overview") return { kind: "overview" };
   if (method === "GET" && rest === "session") return { kind: "session" };
   if (method === "GET" && (rest === "" || rest === "interests")) return { kind: "list_requests" };
   if (method === "GET" && rest === "requests") return { kind: "list_people" };

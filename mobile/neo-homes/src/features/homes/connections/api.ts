@@ -3,6 +3,7 @@ import { apiFetch } from "@/lib/local-api";
 import {
   confirmConsentPath,
   confirmInterestPath,
+  connectionsOverviewPath,
   consentConfirmBody,
   consentDeclineBody,
   consentReviewBody,
@@ -19,6 +20,7 @@ import {
   withdrawInterestPath,
 } from "./paths";
 import type {
+  ConnectionsOverview,
   HomesConnection,
   HomesConnectionCard,
   HomesConnectionConsent,
@@ -64,6 +66,22 @@ export async function listInterestedPeople(): Promise<{ people: HomesInterestedP
 
 export async function listConnections(): Promise<{ connections: HomesConnection[] }> {
   return await request(listConnectionsPath());
+}
+
+export async function loadConnectionsOverview(): Promise<ConnectionsOverview> {
+  let result: ConnectionsOverview;
+  try {
+    result = await request<ConnectionsOverview>(connectionsOverviewPath());
+  } catch (error) {
+    // Older Homes servers do not register the overview route.
+    if (!(error instanceof HomesConnectionsApiError && error.status === 404 && error.code === "homes_route_unavailable")) throw error;
+    const [requests, people, connections] = await Promise.all([listInterestRequests(), listInterestedPeople(), listConnections()]);
+    result = { requests: requests.requests, people: people.people, connections: connections.connections };
+  }
+  if (![result.requests, result.people, result.connections].every(Array.isArray)) {
+    throw new Error("This request could not be completed. Try again.");
+  }
+  return result;
 }
 
 /** Start a review of one apartment. Feature 27. */

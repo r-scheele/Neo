@@ -158,3 +158,124 @@ test('only an expired review offers renewal', () => {
   assert.equal(isExpiredReview(new Error('expired text without an API status')), false);
   assert.equal(isExpiredReview(null), false);
 });
+
+const overview = {
+  requests: [{ interestId: 'sent', matchId: 'home', listing, status: 'introduced', updatedAt: '2026-08-01' }],
+  people: [],
+  connections: [{ introductionId: 'met', interestId: 'sent', matchId: 'home', viewerParty: 'seeker', listing, introducedAt: '2026-08-01' }],
+};
+
+function overviewClient(apiFetch) {
+  const paths = {}, api = {};
+  new Function('exports', compile('../src/features/homes/connections/paths.ts'))(paths);
+  new Function('exports', 'require', compile('../src/features/homes/connections/api.ts'))(api,
+    name => ({ './paths': paths, '@/lib/local-api': { apiFetch } })[name]);
+  return api;
+}
+
+test('only an unavailable overview route falls back to the three original lists', async () => {
+  const calls = [];
+  const client = overviewClient(path => {
+    const route = path.split('/').at(-1);
+    calls.push(route);
+    if (route === 'overview') return Response.json({ error: 'homes_route_unavailable' }, { status: 404 });
+    const field = { interests: 'requests', requests: 'people', connections: 'connections' }[route];
+    return Response.json({ [field]: overview[field] });
+  });
+  assert.deepEqual(await client.loadConnectionsOverview(), overview);
+  assert.deepEqual(calls, ['overview', 'interests', 'requests', 'connections']);
+  for (const status of [401, 403, 404, 500]) {
+    let count = 0;
+    const unavailable = overviewClient(() => {
+      count++;
+      return Response.json({ error: 'homes_unavailable' }, { status });
+    });
+    await assert.rejects(unavailable.loadConnectionsOverview(), { status });
+    assert.equal(count, 1);
+  }
+});
+
+function overviewScreen() {
+  const state = [], hooks = {};
+  let cursor, focus, respond = () => Response.json(overview);
+  const modules = {
+    react: {
+      useState(initial) {
+        const index = cursor++;
+        if (!(index in state)) state[index] = initial;
+        return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value; }];
+      },
+      useRef(initial) { return state[cursor++] ??= { current: initial }; },
+      useCallback: fn => fn,
+    },
+    'expo-router': { useFocusEffect: fn => { focus = fn; } },
+    './api': overviewClient(() => respond()),
+    './types': typeExports,
+  };
+  new Function('exports', 'require', compile('../src/features/homes/connections/use-connections.ts'))(hooks, name => modules[name]);
+  const render = () => { cursor = 0; return hooks.useConnectionsOverview(); };
+  render();
+  return { render, focus: () => focus(), respondWith: fn => { respond = fn; }, needsSignIn: hooks.needsSignIn };
+}
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const unauthorized = () => Response.json({ error: 'unauthorized' }, { status: 401 });
+
+test('a revoked session clears populated rows when refresh overtakes refocus', async () => {
+  const screen = overviewScreen();
+  const blur = screen.focus();
+  await settle();
+  assert.deepEqual(screen.render().overview, overview);
+  blur();
+  const first = Promise.withResolvers();
+  screen.respondWith(() => first.promise);
+  screen.focus();
+  screen.respondWith(unauthorized);
+  await screen.render().refresh();
+  first.resolve(unauthorized());
+  await settle();
+  const result = screen.render();
+  assert.equal(result.overview, undefined);
+  assert.equal(screen.needsSignIn(result.error), true);
+  assert.equal(result.refreshError, null);
+  assert.equal(result.refreshing, false);
+});
+
+test('failed refresh keeps rows, and older or blurred replies cannot replace current state', async () => {
+  const screen = overviewScreen();
+  const blur = screen.focus();
+  await settle();
+  const first = Promise.withResolvers();
+  screen.respondWith(() => first.promise);
+  const pending = screen.render().refresh();
+  screen.respondWith(() => { throw new Error('offline'); });
+  await screen.render().refresh();
+  first.resolve(unauthorized());
+  await pending;
+  assert.deepEqual(screen.render().overview, overview);
+  assert.equal(screen.render().error, null);
+  assert.equal(screen.render().refreshError.message, 'offline');
+  screen.respondWith(unauthorized);
+  const late = screen.render().refresh();
+  blur();
+  await late;
+  assert.deepEqual(screen.render().overview, overview);
+});
+
+test('a sign-in failure on refocus clears rows even if an earlier refresh succeeds later', async () => {
+  const screen = overviewScreen();
+  const blur = screen.focus();
+  await settle();
+  assert.deepEqual(screen.render().overview, overview);
+  const first = Promise.withResolvers();
+  screen.respondWith(() => first.promise);
+  const pending = screen.render().refresh();
+  blur();
+  screen.respondWith(unauthorized);
+  screen.focus();
+  await settle();
+  first.resolve(Response.json(overview));
+  await pending;
+  assert.equal(screen.render().overview, undefined);
+  assert.equal(screen.needsSignIn(screen.render().error), true);
+});

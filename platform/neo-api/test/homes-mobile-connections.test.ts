@@ -411,6 +411,20 @@ test("MC-12 the mobile handler needs a session, checks ownership and maps failur
     assert.equal((people.body as { people: unknown[] }).people.length, 1);
     assert.doesNotMatch(JSON.stringify(people.body), new RegExp(SEEKER_PHONE.slice(3)));
 
+    const pathname = "/api/homes/connections/overview";
+    assert.equal((await runHandler(db, { pathname })).status, 401);
+    const foreign = await runHandler(db, { pathname, session: { ...lister, tenantId: "another-tenant" } });
+    assert.deepEqual(foreign.body, { requests: [], people: [], connections: [] });
+    const overview = await runHandler(db, { pathname, session: lister });
+    const [person] = (people.body as { people: Awaited<ReturnType<typeof listInterestedPeople>> }).people;
+    assert.deepEqual(overview.body, {
+      requests: [], connections: [],
+      people: [{
+        interestId: person.interestId, status: person.status, seeker: person.seeker,
+        listing: { apartmentType: person.listing.apartmentType, areaLabel: person.listing.areaLabel },
+      }],
+    });
+
     const forbidden = await runHandler(db, { pathname: "/api/homes/connections/consents/decline", session: seeker, body: { interestId: review.interestId } });
     assert.equal(forbidden.status, 403);
 

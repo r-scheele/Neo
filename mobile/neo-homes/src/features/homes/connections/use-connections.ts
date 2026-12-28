@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useFocusEffect } from "expo-router";
 
 import {
   confirmConsent,
   confirmInterest,
   declineConsent,
-  listConnections,
-  listInterestedPeople,
-  listInterestRequests,
+  loadConnectionsOverview,
   reviewConsent,
   reviewInterest,
   withdrawInterest,
@@ -15,12 +13,10 @@ import {
 } from "./api";
 import { isExpiredReview } from "./types";
 import type {
-  HomesConnection,
+  ConnectionsOverview,
   HomesConnectionCard,
   HomesConnectionConsent,
   HomesConnectionReview,
-  HomesInterestedPerson,
-  HomesInterestRequest,
 } from "./types";
 
 /**
@@ -30,12 +26,6 @@ import type {
  * and empty states, and keeps a failed refresh from wiping what is on screen.
  */
 
-export type ConnectionsOverview = {
-  requests: HomesInterestRequest[];
-  people: HomesInterestedPerson[];
-  connections: HomesConnection[];
-};
-
 export function useConnectionsOverview() {
   const [overview, setOverview] = useState<ConnectionsOverview>();
   const [error, setError] = useState<Error | null>(null);
@@ -43,27 +33,33 @@ export function useConnectionsOverview() {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<Error | null>(null);
 
-  const load = useCallback(async () => {
-    const [requests, people, connections] = await Promise.all([listInterestRequests(), listInterestedPeople(), listConnections()]);
-    return { requests: requests.requests, people: people.people, connections: connections.connections } satisfies ConnectionsOverview;
+  const generation = useRef(0);
+  const load = useCallback(async (refresh: boolean) => {
+    const current = ++generation.current;
+    setRefreshing(refresh);
+    setRefreshError(null);
+    try {
+      const next = await loadConnectionsOverview();
+      if (current !== generation.current) return;
+      setOverview(next);
+      setError(null);
+    } catch (cause) {
+      if (current !== generation.current) return;
+      if (needsSignIn(cause as Error)) {
+        setOverview(undefined);
+        setError(cause as Error);
+      } else if (refresh) setRefreshError(cause as Error);
+      else setError(cause as Error);
+    } finally {
+      if (current === generation.current) setRefreshing(false);
+    }
   }, []);
 
   useFocusEffect(useCallback(() => {
     if (attempt) setError(null);
-    let active = true;
-    (async () => {
-      try {
-        const next = await load();
-        if (active) {
-          setOverview(next);
-          setError(null);
-        }
-      } catch (cause) {
-        if (active) setError(cause as Error);
-      }
-    })();
+    void load(false);
     return () => {
-      active = false;
+      generation.current++;
     };
   }, [load, attempt]));
 
@@ -71,17 +67,7 @@ export function useConnectionsOverview() {
     setAttempt((n) => n + 1);
   }, []);
 
-  const refresh = useCallback(async () => {
-    setRefreshing(true);
-    setRefreshError(null);
-    try {
-      setOverview(await load());
-    } catch (cause) {
-      setRefreshError(cause as Error);
-    } finally {
-      setRefreshing(false);
-    }
-  }, [load]);
+  const refresh = useCallback(() => load(!!overview), [load, overview]);
 
   return {
     overview,

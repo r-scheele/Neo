@@ -65,6 +65,14 @@ export type HomesConnection = {
   introducedAt: string;
 };
 
+type OverviewListing = { listing: Pick<HomesConnectionListingSummary, "apartmentType" | "areaLabel"> };
+
+export type ConnectionsOverview = {
+  requests: Array<OverviewListing & Pick<HomesInterestRequest, "interestId" | "matchId" | "updatedAt" | "status">>;
+  people: Array<OverviewListing & Pick<HomesInterestedPerson, "interestId" | "seeker" | "status">>;
+  connections: Array<OverviewListing & Pick<HomesConnection, "introductionId" | "matchId" | "interestId" | "viewerParty" | "introducedAt">>;
+};
+
 export type HomesConnectionReview = {
   interestId: string;
   matchId: string;
