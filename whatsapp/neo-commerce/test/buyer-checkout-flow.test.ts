@@ -258,6 +258,65 @@ test("buyer_checkout broad discovery applies explicit Flow filters before exposi
   });
 });
 
+async function startFilteredCart(db: AppDatabase) {
+  const [shop] = await createMultiShopFixtures(db, { shopNames: ["Alpha Gadgets"], productsPerShop: 3 });
+  const buyer = await createBuyerSession(db, "gadgets");
+  const launch = await createBuyerCheckoutFlowSession(db, {
+    actorUserId: buyer.session.userId!, chatSessionId: buyer.session.id, query: "gadgets", tokenSecret: TOKEN_SECRET,
+  });
+  const send = (screen: string, data: Record<string, unknown>) => processBuyerCheckoutFlowRequest(db, {
+    request: { version: "3.0", action: "data_exchange", screen, flow_token: launch.flowToken, data },
+    tokenSecret: TOKEN_SECRET, logisticsProvider: mockLogisticsProvider,
+  });
+  const [first, second] = shop!.variants;
+  await send("FILTERS", { maximum_price: "12000" });
+  await send("OFFERS", { offer_ids: [first!.id] });
+  await send("DETAIL", { offer_id: first!.id });
+  return { send, firstId: first!.id, secondId: second!.id };
+}
+
+test("buyer_checkout rechecks the price filter after saving a product", async () => {
+  await withCheckoutDb(async (db) => {
+    const { send, secondId } = await startFilteredCart(db);
+    const execute = db.execute.bind(db);
+    let changed = false;
+    db.execute = async (sql, params) => {
+      const result = await execute(sql, params);
+      if (sql.includes("UPDATE whatsapp_flow_sessions") && params?.[0] === "CART" && result.changes === 1) {
+        await execute("UPDATE product_variants SET price = $1 WHERE id = $2", [13_000 * 100, secondId]);
+        changed = true;
+      }
+      return result;
+    };
+    await assert.rejects(send("PRODUCTS", { product_variant_id: secondId, quantity: "1" }),
+      (error) => error instanceof BuyerCheckoutFlowError && error.code === "stale_catalogue");
+    assert.equal(changed, true);
+  });
+});
+
+test("buyer_checkout reviews two items with one search and a fresh read per selected variant", async () => {
+  await withCheckoutDb(async (db) => {
+    const { send, firstId, secondId } = await startFilteredCart(db);
+    await send("PRODUCTS", { product_variant_id: secondId, quantity: "1" });
+    await send("CART", { cart_action: "checkout" });
+    const address = { recipient_name: "Ada", line1: "1 Market Street", city: "Yaba", state: "Lagos", payment_method: "bank_transfer" };
+    await send("ADDRESS", address);
+    await send("DELIVERY", address);
+
+    const query = db.query.bind(db);
+    let searches = 0;
+    const reads: unknown[] = [];
+    db.query = (sql, params) => {
+      if (sql.includes("WHERE product_variants.id = $1")) reads.push(params?.[0]);
+      else if (sql.includes("FROM products") && sql.includes("JOIN product_variants")) searches++;
+      return query(sql, params);
+    };
+    assert.equal((await send("PAYMENT", address)).screen, "REVIEW");
+    assert.equal(searches, 1);
+    assert.deepEqual(reads.sort(), [firstId, secondId].sort());
+  });
+});
+
 test("buyer_checkout Flow chooses a shop before building a multi-item cart and stages no commerce writes", async () => {
   await withCheckoutDb(async (db) => {
     const fixtures = await createMultiShopFixtures(db);

@@ -271,7 +271,7 @@ export async function processBuyerCheckoutFlowRequest(
   if (screen === "COMPARE") {
     const offerId = requiredString(data.offer_id, "offer_id");
     if (!session.state.selectedOfferIds?.includes(offerId)) throw new BuyerCheckoutFlowError("tampered", "The selected offer was not part of this comparison.");
-    const offer = await currentOffer(db, session.state, offerId);
+    const offer = currentOffer((await currentOffers(db, session.state)).offers, offerId);
     session = await updateSession(db, session, {
       ...session.state,
       selectedOfferId: offerId,
@@ -283,7 +283,8 @@ export async function processBuyerCheckoutFlowRequest(
   if (screen === "DETAIL") {
     const offerId = requiredString(data.offer_id, "offer_id");
     if (offerId !== session.state.selectedOfferId) throw new BuyerCheckoutFlowError("tampered", "The selected offer does not match the reviewed detail.");
-    const offer = await currentOffer(db, session.state, offerId);
+    const offers = await currentCheckoutResults(db, session.state);
+    const offer = currentOffer(offers, offerId);
     if (offer.price !== session.state.selectedOfferPrice || offer.availableForSale !== session.state.selectedOfferAvailableForSale) {
       const formerPrice = session.state.selectedOfferPrice;
       const formerStock = session.state.selectedOfferAvailableForSale;
@@ -300,7 +301,7 @@ export async function processBuyerCheckoutFlowRequest(
     }
     const nextState = { ...session.state, selectedStoreId: offer.storeId, items: [{ productVariantId: offer.id, quantity: 1 }], quote: undefined, addressDigest: undefined };
     session = await updateSession(db, session, nextState, "PRODUCTS", "open", undefined, input.now);
-    return productsResponse((await currentCheckoutResults(db, nextState)).filter((result) => result.storeId === offer.storeId), session, true);
+    return productsResponse(offers.filter((result) => result.storeId === offer.storeId), session, true);
   }
   if (screen === "SHOP") {
     const storeId = requiredString(data.shop_id, "shop_id");
@@ -317,7 +318,8 @@ export async function processBuyerCheckoutFlowRequest(
       return await cartResponse(db, session);
     }
     const quantity = positiveInteger(data.quantity, "quantity");
-    const result = await currentVariantForSession(db, session, variantId);
+    const allowedIds = await checkoutVariantIds(db, session.state);
+    const result = await currentVariantForSession(db, session, variantId, allowedIds);
     if (!session.state.selectedStoreId || result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "The selected product does not belong to the active shop.");
     if (result.availableForSale < quantity) throw new BuyerCheckoutFlowError("stale_catalogue", `${result.product.title} no longer has that quantity in stock.`);
     const items = normalizeItems([...session.state.items.filter((item) => item.productVariantId !== variantId), { productVariantId: variantId, quantity }]);
@@ -486,12 +488,14 @@ async function requireCurrentDiscoveryState(db: AppDatabase, session: BuyerCheck
 
 async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSession, imageAllowedHosts?: string[]): Promise<BuyerCheckoutFlowEndpointResponse> {
   if (session.currentScreen === "ADDRESS_ENTRY") return await addressResponse(db, session, "ADDRESS_ENTRY");
-  const offerRead = await currentOffers(db, session.state);
-  if (session.currentScreen === "FILTERS") return filtersResponse(session.state, offerRead.facets);
-  if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
-  if (session.currentScreen === "DETAIL") return await detailResponse(await currentOffer(db, session.state, required(session.state.selectedOfferId, "Selected offer id")), session, imageAllowedHosts);
+  if (session.currentScreen === "FILTERS" || session.currentScreen === "OFFERS" || session.currentScreen === "DETAIL") {
+    const offerRead = await currentOffers(db, session.state);
+    if (session.currentScreen === "FILTERS") return filtersResponse(session.state, offerRead.facets);
+    if (session.currentScreen === "OFFERS") return offersResponse(offerRead.offers, session);
+    return await detailResponse(currentOffer(offerRead.offers, required(session.state.selectedOfferId, "Selected offer id")), session, imageAllowedHosts);
+  }
   const results = await currentCheckoutResults(db, session.state);
-  const shops = shopOptions(results, offerRead.offers);
+  const shops = shopOptions(results);
   if (shops.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "No matching products remain in stock.");
   if (session.currentScreen === "PRODUCTS_ENTRY") {
     const selectedStoreId = shops[0]!.id;
@@ -604,7 +608,7 @@ async function backResponse(
     return await moveSession(db, session, "OFFERS", offersResponse(offerRead.offers, session));
   }
   if (current === "PRODUCTS" && session.state.selectedOfferId) {
-    const offer = await currentOffer(db, session.state, session.state.selectedOfferId);
+    const offer = currentOffer((await currentOffers(db, session.state)).offers, session.state.selectedOfferId);
     return await moveSession(db, session, "DETAIL", await detailResponse(offer, session, imageAllowedHosts));
   }
   if (current === "PRODUCTS") return await moveSession(db, session, "SHOP", {
@@ -612,7 +616,7 @@ async function backResponse(
     data: {
       query: session.state.query,
       shop_label: shopLabel(session.state.query),
-      shops: shopOptions(await currentCheckoutResults(db, session.state), (await currentOffers(db, session.state)).offers),
+      shops: shopOptions(await currentCheckoutResults(db, session.state)),
       shop_warning: session.state.items.length ? "Changing shops clears the products currently selected in this Flow." : "",
     },
   });
@@ -639,13 +643,13 @@ async function backResponse(
   throw new BuyerCheckoutFlowError("invalid_screen", "This checkout step cannot move back through the endpoint.");
 }
 
-function productsResponse(results: CatalogueSearchResult[], session: BuyerCheckoutFlowSession, canContinue: boolean, screen: "PRODUCTS" | "PRODUCTS_ENTRY" = "PRODUCTS"): BuyerCheckoutFlowEndpointResponse {
+function productsResponse(results: BuyerCheckoutOffer[], session: BuyerCheckoutFlowSession, canContinue: boolean, screen: "PRODUCTS" | "PRODUCTS_ENTRY" = "PRODUCTS"): BuyerCheckoutFlowEndpointResponse {
   const products = [
     ...(canContinue ? [{ id: "continue_to_cart", title: "Review selected products", description: "Continue to the one-shop cart" }] : []),
     ...results.slice(0, MAX_FLOW_PRODUCTS - (canContinue ? 1 : 0)).map((result) => ({
-    id: result.variant.id,
-    title: result.product.title,
-    description: `${money(result.variant.price)} · ${result.variant.name} · ${result.availableForSale} available`,
+    id: result.id,
+    title: result.productTitle,
+    description: `${money(result.price)} · ${result.variantName} · ${result.availableForSale} available`,
     })),
   ];
   if (products.length === 0) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected shop has no matching in-stock products.");
@@ -794,8 +798,8 @@ async function currentOffers(db: AppDatabase, state: BuyerCheckoutFlowState) {
   return await readBuyerCheckoutOffers(db, { query: state.query, filters: state.filters, recoveryItems: state.recoveryItems });
 }
 
-async function currentOffer(db: AppDatabase, state: BuyerCheckoutFlowState, offerId: string): Promise<BuyerCheckoutOffer> {
-  const offer = (await currentOffers(db, state)).offers.find((candidate) => candidate.id === offerId);
+function currentOffer(offers: BuyerCheckoutOffer[], offerId: string): BuyerCheckoutOffer {
+  const offer = offers.find((candidate) => candidate.id === offerId);
   if (!offer) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected offer is no longer published and in stock.");
   return offer;
 }
@@ -844,30 +848,32 @@ function optionalFacet(value: unknown, name: "color" | "size" | "brand" | "locat
   return !selected || selected === "any" ? {} : { [name]: selected };
 }
 
-function shopOptions(results: CatalogueSearchResult[], offers: BuyerCheckoutOffer[] = []) {
-  const groups = new Map<string, CatalogueSearchResult[]>();
-  const locationByStore = new Map(offers.map((offer) => [offer.storeId, offer.location]));
+function shopOptions(results: BuyerCheckoutOffer[]) {
+  const groups = new Map<string, BuyerCheckoutOffer[]>();
   for (const result of results) groups.set(result.storeId, [...(groups.get(result.storeId) ?? []), result]);
   return [...groups.entries()].slice(0, MAX_FLOW_SHOPS).map(([storeId, matches]) => {
     const first = matches[0]!;
-    const startingPrice = Math.min(...matches.map((match) => match.variant.price));
-    const verified = first.merchantVerificationStatus === "verified" ? "Verified · " : "";
-    return { id: storeId, title: first.storeName, description: `${verified}${locationByStore.get(storeId) ?? "Location unavailable"} · ${matches.length} matching ${matches.length === 1 ? "item" : "items"} · from ${money(startingPrice)}` };
+    const startingPrice = Math.min(...matches.map((match) => match.price));
+    const verified = first.verified ? "Verified · " : "";
+    return { id: storeId, title: first.storeName, description: `${verified}${first.location ?? "Location unavailable"} · ${matches.length} matching ${matches.length === 1 ? "item" : "items"} · from ${money(startingPrice)}` };
   });
 }
 
-async function currentCheckoutResults(db: AppDatabase, state: BuyerCheckoutFlowState): Promise<CatalogueSearchResult[]> {
-  if (state.recoveryItems?.length) {
-    const current = await Promise.all(state.recoveryItems.map((item) => publishedCatalogueVariant(db, item.productVariantId)));
-    return current.filter((result): result is CatalogueSearchResult => Boolean(result));
-  }
-  const offerRead = await currentOffers(db, state);
-  const current = await Promise.all(offerRead.offers.map((offer) => publishedCatalogueVariant(db, offer.id)));
-  return current.filter((result): result is CatalogueSearchResult => Boolean(result));
+async function currentCheckoutResults(db: AppDatabase, state: BuyerCheckoutFlowState) {
+  // Recovery lists follow the supplied cart order, independent of discovery sorting.
+  const filters = state.recoveryItems?.length ? { ...state.filters, sort: "relevance" as const } : state.filters;
+  return (await currentOffers(db, { ...state, filters })).offers;
 }
 
-async function currentVariantForSession(db: AppDatabase, session: BuyerCheckoutFlowSession, variantId: string): Promise<CatalogueSearchResult> {
-  const result = (await currentCheckoutResults(db, session.state)).find((candidate) => candidate.variant.id === variantId);
+async function checkoutVariantIds(db: AppDatabase, state: BuyerCheckoutFlowState) {
+  return new Set(state.recoveryItems?.length
+    ? state.recoveryItems.map((item) => item.productVariantId)
+    : (await currentOffers(db, state)).offers.map((offer) => offer.id));
+}
+
+async function currentVariantForSession(db: AppDatabase, session: BuyerCheckoutFlowSession, variantId: string, allowedIds: Set<string>): Promise<CatalogueSearchResult> {
+  // Ranking determines eligibility. Re-read selected variants for current price, stock and provider freshness.
+  const result = allowedIds.has(variantId) ? await publishedCatalogueVariant(db, variantId) : undefined;
   if (!result) throw new BuyerCheckoutFlowError("stale_catalogue", "The selected product is no longer available in this checkout.");
   if (session.state.selectedStoreId && result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "The selected product does not belong to the active shop.");
   return result;
@@ -875,8 +881,9 @@ async function currentVariantForSession(db: AppDatabase, session: BuyerCheckoutF
 
 async function currentSessionItems(db: AppDatabase, session: BuyerCheckoutFlowSession) {
   const items = [];
+  const ids = await checkoutVariantIds(db, session.state);
   for (const selected of session.state.items) {
-    const result = await currentVariantForSession(db, session, selected.productVariantId);
+    const result = await currentVariantForSession(db, session, selected.productVariantId, ids);
     if (result.storeId !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "Every checkout item must belong to one shop.");
     if (result.availableForSale < selected.quantity) throw new BuyerCheckoutFlowError("stale_catalogue", `${result.product.title} no longer has the requested quantity in stock.`);
     items.push({ ...result, quantity: selected.quantity });
