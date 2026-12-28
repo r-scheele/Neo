@@ -224,7 +224,7 @@ A chargeback that is lost for a part of the amount takes only that part. When no
 
 After such a partial loss the buyer can still ask for a refund of the rest, and operations can refund it in any order status, but never more than what is left. The payout is held from the moment the refund is queued, and it stays held after the refund.
 
-When the rest of a payment goes back while the seller prepares the order, the order becomes refunded. When a courier is already booked, the order keeps its status so that tracking goes on, but the seller cannot complete it. In both cases operations get the alert `order_lost_its_payment`. While another chargeback on the rest is open, the seller cannot go on with the order, on the web or in WhatsApp.
+When the rest of a payment goes back while the seller prepares the order, the order becomes refunded. When a courier is already booked, the order keeps its status so that tracking goes on, but the seller cannot complete it. In both cases operations get the alert `order_lost_its_payment`. When a chargeback opens while the seller prepares the order or the courier has it, the order keeps its status, and the payout waits until the chargeback ends. While any chargeback on the payment is open, or a refund or chargeback message about it is not processed, the seller cannot go on with the order, on the web or in WhatsApp. Neo looks again in the same transaction that changes the status of the order, so a chargeback that opens at that moment comes either before the step and stops it, or after it. The seller can take the same step again when the hold is over. A message that failed for good counts too, until staff replay it.
 
 If an order stayed disputed after such a loss, operations can release its payout under Payout execution, Stopped payouts, with a note.
 
@@ -243,6 +243,14 @@ A buyer whose data was erased gets no payment or refund message, and a late prov
 Neo never derives delivery speed from catalogue copy or stock. A delivery claim requires a current provider quote with service, fee, window, and expiry.
 
 Courier booking happens after the relevant confirmation and through the provider command boundary. Unknown outcomes reconcile rather than blindly booking again.
+
+Right before Neo asks the courier, it looks at the payment again, under the lock that a chargeback opens under. While the payment is on hold, or while a refund or chargeback message about it is not processed, a booking in the queue waits and looks again after 10 minutes. A message that failed for good counts too, until staff replay it. This costs it no attempt. When the chargeback has ended and the order goes on, the courier is booked once, for the price that the seller confirmed, also when that price is no longer valid by then. Neo does not ask for a new price or tell the seller. When the order lost all of its money, the booking ends without a courier. A booking waits in the same way while an open operations case blocks it.
+
+Neo stores that it asks the courier before it does so, and it stores when an attempt certainly did not ask. Without such a note, which older releases do not leave, the courier may have the booking. Only a clear refusal (a 4xx status other than 408, 409 and 429) proves that there is no booking, and after a 429 Neo tries again. After every other failure, such as a 5xx status, a time-out or a worker that stopped during the call, the courier may have the booking. It then waits for reconciliation, and Neo does not ask again by itself, also not when the seller takes a new price for the same order. When another booking of the order has saved its shipment by then, a booking ends with that shipment and Neo does not ask the courier. A booking that an older release ended blocks a new price in the same way, unless its error proves that the courier has nothing. Staff look at the courier, and then end that booking or send it again. A chargeback that opens after the courier was asked does not cancel the booking.
+
+A queued payout transfer and a queued refund also wait while such a message is not processed. A chargeback then cancels the transfer, and the refund waits for the end of the chargeback.
+
+Tracking does not depend on the payment. It goes on during a hold, and after the money went back the order keeps its status while the shipment moves on.
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
