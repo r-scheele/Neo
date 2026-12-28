@@ -285,6 +285,10 @@ A payout requires:
 
 Neo commits a marker immediately before it calls the provider. If delivery stops after that point, Neo checks the original transfer through a signed callback, provider lookup, or audited operations resolution. A restart, expired worker lease, or provider lookup that finds no transfer cannot send it again, even with the same transfer key. A new attempt is allowed only when every earlier attempt provably stopped before the provider call.
 
+Before recording the marker, Neo locks the seller’s or creator’s debt balance and repeats the payout checks. Outstanding debt stops the transfer. A separate seller hold can still arrive between the last check and the marker. Once Neo records the marker, a later hold cannot stop that transfer.
+
+When a later sale repays a debt, only the remainder can be released. If overlapping updates leave the recorded debt too low, Neo raises it only when the payment records support the amount and the original sale has no money left. An unexplained shortage blocks payouts for review.
+
 A confirmed payout remains visible in the owner’s Paid history if a refund or chargeback reverses the underlying payment. The reversal and any money to recover appear separately.
 
 When a check or the kill switch stops a transfer before the marker, an operations admin can allow a new attempt on the payout operations page, with a note. That sends nothing: the payout is checked again and its owner must confirm it again. The operations scan reports any payout that is processing without an active attempt.
