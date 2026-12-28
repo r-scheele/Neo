@@ -4,9 +4,11 @@ import { Worker } from "node:worker_threads";
 
 import { dispatchHomesMatchAlert, evaluateHomesListingMatches, type HomesMatchAlertCommandPayload } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { getOutboxCommand } from "../src/shared/durable-queue";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const tenantId = "neo-homes";
 const now = "2026-08-03T13:00:00.000Z";
@@ -124,15 +126,36 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
       assert.deepEqual(await next(), before.map((row) => ({ ...row, next: row.next + 2 })));
       assert.equal(await db.queryOne("SELECT 1 AS repeated FROM outbox_commands GROUP BY aggregate_type, aggregate_id, ordering_sequence HAVING count(*) > 1 LIMIT 1"), undefined);
     });
+
+    // Last, because an erased person stays erased.
+    await context.test("saves nothing for a person erased while the listing is being published, and alerts everyone else", async () => {
+      await activeSearches(db, 4);
+      // The matches of l-13 are saved without alerts, so publishing it again only queues alerts.
+      await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) SELECT $1, participant_id, 'match_alert', FALSE, $2 FROM homes_search_subscriptions WHERE status = 'active'", [tenantId, now]);
+      assert.equal((await publish(db, "l-13")).queuedAlerts, 0);
+      await db.execute("DELETE FROM homes_mobile_notification_preferences");
+      for (const [listingId, erased, others] of [["l-12", "p-02", ["s-01", "s-03", "s-04"]], ["l-13", "p-03", ["s-01", "s-04"]]] as const) {
+        const phone = (await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1", [erased]))!.canonical_phone;
+        const authority = await homesErasureAuthority(db, tenantId, erased);
+        const erase = (erasure: AppDatabase) => deleteHomesParticipantData(erasure, { tenantId, participantId: erased, actorId: "homes-privacy", sourceEventId: `erase:${erased}`, traceId: `erase:${erased}`, authority });
+        const result = await whileHolding(db, erase, () => publish(db, listingId), async () => undefined);
+        assert.deepEqual([result.eligible.map((match) => match.subscriptionId), result.queuedAlerts], [others, others.length], listingId);
+        assert.deepEqual((await db.query<{ id: string }>("SELECT m.subscription_id AS id FROM homes_match_alerts a JOIN homes_matches m ON m.id = a.match_id JOIN outbox_commands c ON c.id = a.outbox_command_id WHERE m.listing_id = $1 AND a.status = 'pending' ORDER BY 1", [listingId])).map((row) => row.id), others, listingId);
+        assert.equal((await erase(db)).alreadyErased, true);
+        assert.deepEqual(await db.query("SELECT id FROM homes_match_alerts WHERE recipient_participant_id = $1 AND conversation_identity <> 'erased:' || $1", [erased]), [], "no old conversation identity");
+        assert.deepEqual(await db.query("SELECT id FROM outbox_commands WHERE canonical_payload_json LIKE '%' || $1 || '%'", [phone.slice(-10)]), [], "no number in a message");
+      }
+      assert.deepEqual(await db.query("SELECT id FROM homes_matches WHERE listing_id = 'l-12' AND seeker_participant_id = 'p-02'"), [], "no match");
+    });
   } finally { await db.close(); }
 });
 
-/** Eleven published listings by one lister, and `searches` people with one matching search each. */
+/** Thirteen published listings by one lister, and `searches` people with one matching search each. */
 async function marketplace(db: AppDatabase, searches: number): Promise<void> {
   const draft = { tenantId, sourceRouteId: "homes-primary", now: "2026-08-03T10:00:00.000Z" };
   const { listing } = await createOrResumeHomesListingDraft(db, { ...draft, actorId: "lister", phoneNumber: "+2348000000001", conversationIdentity: "homes:lister", sourceEventId: "listing", traceId: "listing" });
   const { subscription, participant } = await createOrResumeHomesSearchDraft(db, { ...draft, actorId: "seeker", phoneNumber: "+2348000000002", conversationIdentity: "homes:seeker", sourceEventId: "search", traceId: "search" });
-  await db.execute(`INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 11) n, jsonb_populate_record(l, jsonb_build_object('id', 'l-' || n, 'source_event_id', 'listing-' || n, 'status', 'published', 'apartment_type', 'Two-bedroom flat',
+  await db.execute(`INSERT INTO homes_listings SELECT r.* FROM homes_listings l, generate_series(1, 13) n, jsonb_populate_record(l, jsonb_build_object('id', 'l-' || n, 'source_event_id', 'listing-' || n, 'status', 'published', 'apartment_type', 'Two-bedroom flat',
     'area_label', 'Yaba, Lagos', 'rent_minor_units', 350000000, 'rent_period', 'annual', 'rent_periods_due_upfront', 1, 'currency', 'NGN', 'fees_confirmed', TRUE, 'availability_date', '2026-09-01', 'published_at', $2::text)) r WHERE l.id = $1`, [listing.id, now]);
   await db.execute("INSERT INTO homes_participants SELECT r.* FROM homes_participants p, generate_series(1, $2::int) n, jsonb_populate_record(p, jsonb_build_object('id', 'p-' || lpad(n::text, 2, '0'), 'user_id', NULL, 'canonical_phone', '+23481' || lpad(n::text, 8, '0'))) r WHERE p.id = $1", [participant.id, searches]);
   await db.execute(`INSERT INTO homes_search_subscriptions SELECT r.* FROM homes_search_subscriptions s, generate_series(1, $2::int) n, jsonb_populate_record(s, jsonb_build_object('id', 's-' || lpad(n::text, 2, '0'), 'participant_id', 'p-' || lpad(n::text, 2, '0'),

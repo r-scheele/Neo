@@ -172,9 +172,12 @@ export async function evaluateHomesListingMatches(db: AppDatabase, input: {
   }
   // New matches lock the listing, as publication does, then people, as erasure does, then the writes in one order: concurrent changes wait here instead of deadlocking.
   return await db.transaction(async (transaction) => {
-    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) ORDER BY p.id FOR KEY SHARE OF ${unsaved ? "l, p" : "p"}`, [listing.id, input.tenantId, matched.map(({ search }) => search.participant_id)]);
-    const entries = entriesOf(matched, unsaved ? await saveMatches(transaction, listing, matched, saved, now) : saved);
-    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, listing, entries, new Map(people.map((row) => [row.id, row.canonical_phone])), input, now) };
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) AND p.erased_at IS NULL ORDER BY p.id FOR KEY SHARE OF ${unsaved ? "l, p" : "p"}`, [listing.id, input.tenantId, matched.map(({ search }) => search.participant_id)]);
+    const phones = new Map(people.map((row) => [row.id, row.canonical_phone]));
+    // Searches were read before this lock. Someone erased meanwhile is left out: their search here still holds the old conversation identity.
+    const present = matched.filter(({ search }) => phones.has(search.participant_id));
+    const entries = entriesOf(present, unsaved ? await saveMatches(transaction, listing, present, saved, now) : saved);
+    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, listing, entries, phones, input, now) };
   });
 }
 
