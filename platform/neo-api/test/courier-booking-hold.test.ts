@@ -492,6 +492,46 @@ test("the rollback check has a line while the older release would go wrong, and 
   }
 });
 
+test("the direct check names an order whose direct booking got no answer, also when a repeat is in the queue", async () => {
+  const admin = { actorType: "admin" as const, actorId: shop.adminId };
+  const line = async (sale: Sale, query = "direct-bookings") => { const { orderNumber } = await getOrder(db, sale.orderId); return (await staffQuery(query)).filter((row) => row.order_number === orderNumber); };
+  const next = async (sale: Sale) => (await line(sale)).map((row) => /^(DANGER|Look for order_number and|The seller can|Neo books no)/.exec(row.next_step!)?.[1]);
+  /** The courier has the booking, and the older release does not see the answer. */
+  const lost = async () => { const sale = await readyOrder(); await assert.rejects(sellerDoes("confirm_dispatch", sale.orderId, sale.courier(() => { throw new Error("timed out"); }), "direct")); assert.deepEqual(sale.asked, ["direct"]); return sale; };
+  const queued = async (sale: Sale, isNewPrice: boolean): Promise<Booking> => {
+    if (isNewPrice) return await newPrice({ ...sale, id: "" });
+    await sellerDoes("confirm_dispatch", sale.orderId, sale.courier());
+    return { ...sale, id: (await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key = $1", [`logistics_book:${sale.quoteId}`]))!.id };
+  };
+  for (const isNewPrice of [false, true]) {
+    const sale = await lost();
+    assert.deepEqual(await next(sale), ["The seller can"]);
+    const booking = await queued(sale, isNewPrice);
+    // The other two queries see only a new booking, so this one has to stop the start.
+    assert.deepEqual([(await line(booking, "courier-bookings"))[0]?.courier, await line(booking, "rollback-check")], ["not asked", []]);
+    for (const [status, step] of [["pending", "DANGER"], ["retry", "DANGER"], ["processing", "DANGER"], ["reconciling", "Look for order_number and"], ["dead_letter", "Look for order_number and"], ["pending", "DANGER"]]) {
+      await db.execute("UPDATE outbox_commands SET status = $2 WHERE id = $1", [booking.id, status]);
+      assert.deepEqual(await next(booking), [step], status);
+    }
+    const [row] = await line(booking);
+    assert.deepEqual([row!.queued_bookings, row!.queued_references], [`${booking.id} pending`, `logistics_book:${booking.quoteId}`]);
+    await assert.rejects(resolveOutboxReconciliation(db, booking.id, { outcome: "failed", actor: admin, note: "Stop it." }), /Only reconciling/);
+    await assert.rejects(replayOutboxCommand(db, booking.id, admin), /Only dead-letter or reconciling/);
+    // The courier's booking stays, so a developer saves it. The queued one ends with it and asks nobody.
+    await db.execute(`INSERT INTO shipments (id, order_id, provider, status, pickup_address_id, delivery_address_id, tracking_number, quoted_fee, promised_delivery_window, provider_reference, provider_payload, created_at, updated_at)
+      SELECT $2, order_id, provider, 'booked', pickup_address_id, delivery_address_id, $3, fee, 'Today', $3, '{}', created_at, created_at FROM shipment_quotes WHERE id = $1`, [sale.quoteId, randomUUID(), `found-${sale.orderId}`]);
+    assert.deepEqual(await line(booking), []);
+    assert.equal((await work(booking)).status, "completed");
+    assert.deepEqual(booking.asked, ["direct"]);
+  }
+  const over = await queued(await lost(), true);
+  await db.execute("UPDATE orders SET status = 'refunded' WHERE id = $1", [over.orderId]);
+  assert.deepEqual(await next(over), ["Neo books no"]);
+  const normal = await queuedBooking();
+  await work(normal);
+  assert.deepEqual([(await stateOf(normal)).command, await line(normal)], ["completed", []]);
+});
+
 /** A connection that waits once for `run`, in front of the first call of `method` whose first argument fits. Its transactions do the same. */
 function stopped(on: AppDatabase, method: "withAdvisoryLock" | "queryOne" | "execute", fits: RegExp, run: () => Promise<unknown>): AppDatabase {
   let isOver = false;

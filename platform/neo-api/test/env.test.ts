@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { closedBetaInviteUrl } from "../src/shared/closed-beta";
-import { apiUrl, applicationUrl, docsUrl, EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, EnvError, envSourceFromDotEnv, isFullyMocked, parseDotEnv, readEnv as readRuntimeEnv } from "../src/shared/env";
 
 const TEST_DATABASE_URL = "postgresql://neo:neo@localhost:5432/neo_test";
 
@@ -274,6 +274,13 @@ test("production automated commerce writes require every provider boundary to us
   assert.equal(env.WHATSAPP_DELIVERY_MODE, "outbox");
   assert.equal(env.PAYMENT_DELIVERY_MODE, "outbox");
   assert.equal(env.LOGISTICS_DELIVERY_MODE, "outbox");
+});
+
+test("a deployed server books couriers through the queue, also with automated writes off and direct delivery set", () => {
+  const env = readEnv({ ...productionEnv(), AUTOMATED_COMMERCE_WRITES_ENABLED: "false", LOGISTICS_DELIVERY_MODE: "direct" });
+  assert.equal(effectiveLogisticsDeliveryMode(env), "outbox");
+  assert.equal(effectiveLogisticsDeliveryMode({ ...env, APP_ENV: "staging" }), "outbox");
+  assert.equal(effectiveLogisticsDeliveryMode(readEnv({ LOGISTICS_DELIVERY_MODE: "direct" })), "direct");
 });
 
 test("production closed beta permits test refunds and explicit sandbox payout and courier workflows", () => {

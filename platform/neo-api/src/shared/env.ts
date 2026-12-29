@@ -962,8 +962,9 @@ function validateRouteAccessTokenMap(value: string, issues: string[]): void {
   }
 }
 
+/** A deployed server always books the courier through the queue. A direct booking leaves no record that Neo asked, so another process, or a repeat after a lost answer, asks the courier again. */
 export function effectiveLogisticsDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
-  return env.APP_ENV === "staging" ? "outbox" : env.LOGISTICS_DELIVERY_MODE ?? "direct";
+  return isRemoteDeployedEnv(env) ? "outbox" : env.LOGISTICS_DELIVERY_MODE ?? "direct";
 }
 
 export function effectivePaymentDeliveryMode(env: RuntimeEnv): ProviderDeliveryMode {
