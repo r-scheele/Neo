@@ -1434,6 +1434,13 @@ export async function getPayment(db: AppDatabase, id: string): Promise<PaymentRe
   return mapPayment(row);
 }
 
+/** Neo received a refund or chargeback of this payment and did not process it: it waits behind older messages, or it failed for good and staff did not replay it yet. */
+export async function hasUnreadAdjustment(db: AppDatabase, payment: PaymentRecord): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 AS unread FROM inbox_events WHERE conversation_key = $1 AND provider = $2 AND event_type = 'payment_adjustment_callback'
+     AND status IN ('pending', 'retry', 'processing', 'dead_letter') LIMIT 1`, [payment.providerReference, payment.provider]));
+}
+
 /** Locks a payment and then its order until the transaction ends, so neither status can change before it is written. */
 export async function lockPaymentWithOrder(
   db: AppDatabase,

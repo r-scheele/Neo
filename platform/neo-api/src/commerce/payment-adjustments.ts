@@ -26,6 +26,7 @@ import { executeOperationalEffect } from "../shared/operations/convergence-scann
 import { cancelQueuedPayoutTransfers, withOrderPayoutLocks } from "../shared/payout-execution";
 import {
   getPayment,
+  hasUnreadAdjustment,
   lockPaymentWithOrder,
   NO_REFUND_REFERENCE,
   type PaymentAdjustmentWebhookEvent,
@@ -189,6 +190,7 @@ async function closeEndedRefundCommands(db: AppDatabase, paymentId: string, now:
 /** Why a refund may not be sent yet: a chargeback can still take the same money back, and then the buyer would get it twice. */
 async function refundWaitsFor(db: AppDatabase, paymentId: string): Promise<string | undefined> {
   if ((await openedOnOrder(db, paymentId)).length) return "Waiting: a chargeback on this payment is open. Neo sends the refund when the chargeback has ended, if the money is still there.";
+  if (await hasUnreadAdjustment(db, await getPayment(db, paymentId))) return "Waiting: Neo did not process another refund or chargeback message about this payment yet. If that message failed, staff must replay it first.";
   const unsure = await whyMoneyIsUnsure(db, paymentId);
   return unsure && `Waiting: first ${unsure === "question" ? "answer the open question about this payment" : 'check the amount on this payment that Neo could not count, and close its alert "payment_adjustment_conflict"'} under Open operations alerts. Neo sends the refund after that, if the money is still there.`;
 }
@@ -912,8 +914,8 @@ export async function processPaymentAdjustmentEvent(
       await postSettlementReserve(transaction, { paymentId: payment.id, orderId: order.id, providerCaseReference: input.event.providerCaseReference,
         currency: payment.currency, merchantId: order.merchantId, creatorId: allocation.creatorId, owners, reason: "Provider chargeback opened.", occurredAt: input.event.occurredAt });
       if (!isExtra) {
-        // After a partial loss the seller can be on the way with the order. The active reserve then holds the payout by itself.
-        if (payment.status === "confirmed" || CHARGEBACK_ORDER_STATUSES.includes(order.status)) await markOrderDisputed(transaction, order, actor, input.event.providerCaseReference);
+        // An order that the seller prepares or the courier has keeps its status for tracking. The active reserve then holds the payout by itself.
+        if (CHARGEBACK_ORDER_STATUSES.includes(order.status)) await markOrderDisputed(transaction, order, actor, input.event.providerCaseReference);
         await freezeOrderPayouts(transaction, order.id, actor, "Provider chargeback opened; settlement is reserved.", input.event.occurredAt);
       }
       if (hasEnded && !isOpen) await tellStaff("provider_chargeback_reopened", `the provider opened it again after it had ended. ${isExtra ? "It is on an extra payment, so nothing changed for the seller." : "Neo holds the seller's payout until the provider reports the new result."} Check with the provider that it is open.`);

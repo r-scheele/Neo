@@ -4,7 +4,7 @@ import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getMerchant, getUser } from "../commerce/commerce";
 import { getCreatorProfile } from "../commerce/creators";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "../commerce/disputes";
 import { chargebackLosses, ensurePaymentSettlement, payoutWaitReason, postPayoutTransferJournal, recipientSettlementBalance, settlementNegativeBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
@@ -13,7 +13,7 @@ import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder, withAdvisoryLocks } from "../commerce/orders";
 import { withProviderFailureDisposition } from "./observability";
 import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
-import { getPayment } from "./payments";
+import { getPayment, hasUnreadAdjustment } from "./payments";
 import { PayoutTransferRejectedError, type PayoutProvider } from "./payout-provider";
 import { activePayoutRecipientForOwner, decryptPayoutRecipientReference, payoutEligibilityForOwner } from "./payout-verification";
 import { getPayout, type PayoutRecord } from "../commerce/payouts";
@@ -258,6 +258,11 @@ async function deliverPayoutTransferCommandLocked(
   // A committed marker permits only the worker that wrote it to make the call.
   if (attempt.status !== "queued" || attempt.startedAt !== undefined) {
     return await reconcile(new Error("A previous delivery may have reached the provider. Check its status before resolving the payout."), attempt);
+  }
+
+  // The transfer stays queued. A chargeback cancels it when it is processed.
+  if (await hasUnreadAdjustment(db, await getPayment(db, attempt.paymentId))) {
+    throw new DeferredCommandError(new Date(Date.now() + 60_000).toISOString(), "A refund or chargeback of this payment is not processed yet.");
   }
 
   const stopBeforeCall = async (error: unknown): Promise<never> => {
