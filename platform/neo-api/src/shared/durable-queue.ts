@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { newExecutionTraceId, parentExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
+import { newExecutionTraceId, parentExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
@@ -146,7 +146,47 @@ type OutboxCommandInput<T, TCommandType extends string = OutboxCommandType> = {
 };
 
 export async function enqueueOutboxCommand<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, input: OutboxCommandInput<T, TCommandType>): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }> {
-  return (await enqueueOutboxCommands(db, [input]))[0]!;
+  return await db.transaction(async (transaction) => {
+    const existing = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
+    if (existing) return { command: mapOutbox(existing) as OutboxCommand<T, TCommandType>, duplicate: true };
+    const now = input.now ?? new Date().toISOString();
+    const id = randomUUID();
+    await transaction.execute(
+      `INSERT INTO outbox_aggregate_sequences (aggregate_type, aggregate_id, next_value)
+       VALUES ($1, $2, $3) ON CONFLICT (aggregate_type, aggregate_id) DO NOTHING`,
+      [input.aggregateType, input.aggregateId, input.orderingSequence],
+    );
+    const sequenceRow = await transaction.queryOne<{ next: number }>(
+      `UPDATE outbox_aggregate_sequences
+       SET next_value = CASE WHEN next_value < $1 THEN $2 ELSE next_value + 1 END
+       WHERE aggregate_type = $3 AND aggregate_id = $4 RETURNING next_value - 1 AS next`,
+      [input.orderingSequence + 1, input.orderingSequence + 1, input.aggregateType, input.aggregateId],
+    );
+    if (!sequenceRow) throw new Error("Outbox aggregate sequence is unavailable.");
+    const notBefore = input.notBefore ?? now;
+    if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
+    // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the
+    // transaction usable (callers may be inside an outer transaction), and the loser returns the stored command.
+    const inserted = await transaction.execute(
+      `INSERT INTO outbox_commands (
+        id, tenant_id, domain, command_contract_version, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
+        ordering_sequence, priority, provider, status, attempts, max_attempts, next_attempt_at, reconciliation_status,
+        trace_id, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', 0, $14, $15, 'none', $16, $17, $18)
+      ON CONFLICT (idempotency_key) DO NOTHING`,
+      [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
+        input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
+        required(input.idempotencyKey, "Outbox idempotency key"), sequenceRow.next, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
+        notBefore, await queuedExecutionTraceId(transaction, input.tenantId ?? "neo"), now, now],
+    );
+    if (Number(inserted.changes) !== 1) {
+      const stored = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
+      if (!stored) throw new Error("Outbox command could not be stored.");
+      return { command: mapOutbox(stored) as OutboxCommand<T, TCommandType>, duplicate: true };
+    }
+    const command = await getOutboxCommand<T, TCommandType>(transaction, id);
+    return { command, duplicate: false };
+  });
 }
 
 /** Queues commands for different aggregates together and returns them in the input order. An aggregate may appear only once. */

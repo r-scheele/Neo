@@ -205,7 +205,7 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     expected[path] = calls;
   }
   for (const [path, call] of [
-    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand enqueueOutboxCommands"],
+    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
     ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommands outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
     // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
