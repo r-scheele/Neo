@@ -29,7 +29,7 @@ import { completeMerchantNinVerification, type NinVerificationProvider } from ".
 import type { UploadStorage } from "./uploads";
 import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
-import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
+import { REFUND_COMMAND_CONTRACT, deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import { withoutErasedPayer, type PaymentAdjustmentWebhookEvent, type PaymentProviderEvent } from "./payments";
 import { closeCancelledPayoutCommand, deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
 import { processPayoutCallbackEvent } from "./payout-reconciliation";
@@ -838,6 +838,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     domain: "commerce",
     eventContractVersion: "neo-commerce-provider-events-v1",
     commandContractVersion: "neo-commerce-provider-commands-v1",
+    newerCommandContracts: { payment_refund: REFUND_COMMAND_CONTRACT },
     inbox: {
       whatsapp_status: async () => ({ ignored: true }),
       whatsapp_message: async (_database, queuedEvent) => {

@@ -9,6 +9,8 @@ export type DomainQueueRegistration = {
   domain: string;
   eventContractVersion: VersionedContractId;
   commandContractVersion: VersionedContractId;
+  /** A newer version of one command. This worker runs both. An older worker refuses the newer one before its handler starts. */
+  newerCommandContracts?: Partial<Record<string, VersionedContractId>>;
   inbox: Record<string, (db: AppDatabase, event: InboxEvent<unknown, string>) => Promise<unknown>>;
   outbox: Record<string, (db: AppDatabase, command: OutboxCommand<unknown, string>) => Promise<unknown>>;
   reconciliation?: Record<string, (db: AppDatabase, command: OutboxCommand<unknown, string>, providerReference: string) => Promise<boolean>>;
@@ -51,7 +53,7 @@ export async function dispatchDomainInbox(db: AppDatabase, directory: DomainQueu
 export async function dispatchDomainOutbox(db: AppDatabase, directory: DomainQueueDirectory, command: OutboxCommand<unknown, string>): Promise<unknown> {
   const registration = directory.get(command.domain);
   if (!registration) throw new PlatformDomainQueueError("unknown_domain", `No outbox runtime is registered for ${command.domain}.`);
-  if (command.commandContractVersion !== registration.commandContractVersion) throw new PlatformDomainQueueError("contract_mismatch", `Outbox command contract ${command.commandContractVersion} is unsupported for ${command.domain}.`);
+  if (![registration.commandContractVersion, registration.newerCommandContracts?.[command.commandType]].includes(command.commandContractVersion as VersionedContractId)) throw new PlatformDomainQueueError("contract_mismatch", `Outbox command contract ${command.commandContractVersion} is unsupported for ${command.domain}.`);
   const handler = registration.outbox[command.commandType];
   if (!handler) throw new PlatformDomainQueueError("unknown_type", `Outbox command ${command.commandType} is not registered for ${command.domain}.`);
   return await handler(db, structuredClone(command));

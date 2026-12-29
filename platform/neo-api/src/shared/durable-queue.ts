@@ -279,7 +279,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification', 'payment_refund')
              OR command.command_type = ANY($9::text[])
              OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
            lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
@@ -625,7 +625,7 @@ export async function lockMessageClaim(db: AppDatabase, command: OutboxCommand<u
   const locked = await db.queryOne<{ lease_expires_at: string }>(
     `SELECT lease_expires_at FROM outbox_commands WHERE id = $1 AND tenant_id = $2 AND command_type = $3 AND status = 'processing'
        AND lease_owner = $4 AND ($7 OR lease_expires_at = $5) AND domain = $6 FOR UPDATE`,
-    [command.id, command.tenantId, command.commandType, command.leaseOwner, command.leaseExpiresAt, command.domain, usesDurableOutboxDispatch(command)],
+    [command.id, command.tenantId, command.commandType, command.leaseOwner, command.leaseExpiresAt, command.domain, usesDurableOutboxDispatch(command) || command.commandType === "payment_refund"],
   );
   return locked?.lease_expires_at;
 }
@@ -860,6 +860,18 @@ async function runScheduledOutbox(
       await handler.recordFailure(transaction, failed, now);
     });
   }
+}
+
+/**
+ * Keeps the claim of a refund while its handler makes several slow calls. False when another worker has it now. The owner names one claim
+ * only, so the end of the claim may move.
+ */
+export async function keepRefundClaim(db: AppDatabase, command: OutboxCommand<unknown, string>): Promise<boolean> {
+  if (!command.leaseOwner) return true;
+  const { changes } = await db.execute(
+    "UPDATE outbox_commands SET lease_expires_at = GREATEST(lease_expires_at, $1) WHERE id = $2 AND command_type = 'payment_refund' AND status = 'processing' AND lease_owner = $3",
+    [new Date(Date.now() + 30_000).toISOString(), command.id, command.leaseOwner]);
+  return Number(changes) === 1;
 }
 
 async function renewScheduledClaim(db: AppDatabase, command: OutboxCommand, now: string): Promise<boolean> {
