@@ -8,7 +8,7 @@ One mobile app, two WhatsApp channels and one backend share the canonical identi
 | `whatsapp/` | Homes and Commerce conversation adapters, replies, Flow bindings and channel tests | Canonical domain rules, storage, identity and the worker | Source compiled and run by `@neo/api`: `npm run test:api` |
 | `platform/` | One HTTP API/worker, domain services, providers, database and migrations | Mobile UI and channel-specific conversation rendering | `@neo/api`: `npm run typecheck` |
 | `docs/` | Architecture, product decisions, operations and release instructions | Application implementations | No documentation framework: `npm --workspace @neo/api run docs:check` |
-| `landing/` | Existing parent, Homes and Commerce static pages and their landing images | An independent server or new application | Served by `@neo/api`; checked by its HTTP and browser tests |
+| `landing/` | The Neo homepage, the not-found page and their images | An independent server or new application | Served by `@neo/api`; checked by its HTTP and browser tests |
 
 ```text
 mobile/neo-homes/       existing Expo application
@@ -17,7 +17,7 @@ whatsapp/neo-homes/     Homes channel source and tests
 whatsapp/neo-commerce/  Commerce channel source and tests
 platform/neo-api/      backend composition, canonical domains and shared runtime
 docs/                  durable repository documentation
-landing/               existing static landing surfaces
+landing/               Neo homepage and not-found page
 ```
 
 The WhatsApp directories belong to the backend's TypeScript project. They start no separate servers or workers. Their source uses canonical platform domain services; mobile communicates through authenticated HTTP. See [separation decisions](docs/SEPARATION.md).
@@ -42,6 +42,7 @@ The app keeps its existing identity and WhatsApp-number sign-in. Local mock veri
 ```bash
 npm run typecheck
 npm --workspace @neo/api run docs:check
+npm --workspace @neo/api run docs:updated   # every change must update the docs
 NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5549/neo_test npm run test:api
 
 cd mobile/neo-homes

@@ -86,6 +86,8 @@ export type ConversationalReplyContext = {
 
 export type ConversationHistory = {
   firstMessage?: string;
+  /** Earlier messages in which this person said what to call them, kept after they leave the recent ones. */
+  aboutThemselves?: readonly string[];
   /** Oldest first, without the message being answered. */
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
@@ -98,8 +100,15 @@ function promptHistory(history: ConversationHistory) {
     .slice(0, 300).join("");
   return {
     ...(history.firstMessage ? { firstMessage: clean(history.firstMessage) } : {}),
+    ...(history.aboutThemselves?.length ? { aboutThemselves: history.aboutThemselves.map(clean) } : {}),
     history: history.recent.map(({ from, text }) => ({ from, text: clean(text) })),
   };
+}
+
+/** Recent chat with links, secure-page tokens, codes and account numbers removed, as every model prompt must receive it. */
+export function redactedConversationHistory(history: ConversationHistory): ConversationHistory {
+  const { history: recent, ...rest } = promptHistory(history);
+  return { ...rest, recent };
 }
 
 export type ConversationalReplyWriter = (input: ConversationalReplyContext) => Promise<string>;
@@ -598,6 +607,11 @@ const NON_NEGATING_PHRASES = /\b(?:can['’]?t\s+wait|cannot\s+wait|(?:don['’]
  * it because I'll remind you" are claims. "Not only can I find products, I can also let you check out" is a claim too,
  * because the denial sits in another clause. With a subject, only clauses that also match it count.
  */
+/** True when text claims Neo itself did something for the person, or names another company as Neo's maker. */
+export function claimsNeoDidOrMadeSomething(text: string): boolean {
+  return MAKER_FIRST.test(text) || PIDGIN_MAKER.test(text) || claims(text, COMPLETED_ACTION) || claims(text, PIDGIN_COMPLETED_ACTION);
+}
+
 function claims(text: string, wording: RegExp, subject?: RegExp): boolean {
   const every = new RegExp(wording.source, `${wording.flags.replace("g", "")}g`);
   return clauses(text).some((clause) => {
