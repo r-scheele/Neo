@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mockConversationPlanner, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createAppServer } from "../src/entry/dev-server";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
-import { createWorkerLanes, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, createWorkerLanes, enqueueOutboxCommand, getInboxEvent, getOutboxCommand, receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
 import { createOutboxWhatsAppProvider, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -127,6 +127,59 @@ test("lanes never write to one person at the same time, however a command names 
   } finally {
     gate.resolve();
     await Promise.allSettled(passes);
+    await db.close();
+  }
+});
+
+test("worker processes never write to one person or aggregate at the same time, and never wait for each other", { timeout: 180_000 }, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+  const enqueue = async (aggregateId: string, second: number, phone?: string, orderingSequence = 0, notBefore?: string, priority?: number) => (await enqueueOutboxCommand(db, {
+    commandType: "whatsapp_send", aggregateType: "test", aggregateId, payload: phone ? { message: { toPhoneNumber: phone, body: "Hello" } } : {},
+    idempotencyKey: `${aggregateId}-${orderingSequence}`, orderingSequence, provider: "mock", now: `2026-12-20T09:59:1${second}.000Z`, notBefore, priority,
+  })).command.id;
+  const claim = (from: typeof db, now = START) => claimNextOutboxCommand(from, "worker", { now, busy: [] });
+  const set = (id: string, values: string) => other.execute(`UPDATE outbox_commands SET ${values} WHERE id = $1`, [id]);
+  try {
+    const [first, second, somebodyElse] = [await enqueue("one", 0, "+2348010000001"), await enqueue("two", 1, "08010000001"), await enqueue("three", 2, "+2348020000002")];
+    let urgent = "";
+    await other.transaction(async (tx) => {
+      assert.equal((await claim(tx))?.id, first);
+      urgent = await enqueue("urgent", 3, "+2348010000001", 0, undefined, 1);
+      // The other process has not committed. It may be stuck, so this claim must not wait for it.
+      assert.equal((await bounded(claim(db)))?.id, somebodyElse, "only the person being claimed is passed over");
+      assert.equal(await bounded(claim(db)), undefined);
+    });
+    assert.equal(await claim(db), undefined, "a person the other process writes to must wait");
+    await set(urgent, "status = 'completed'");
+    assert.equal((await claim(db, LEASE_LAPSED))?.id, first, "a process that died holds its person only until the lease lapses");
+
+    // Another process starts on this person after the search and before the claim.
+    await set(first, "status = 'pending', lease_expires_at = NULL");
+    const queryOne = db.queryOne.bind(db);
+    db.queryOne = (async (sql: string, params?: unknown[]) => {
+      const row = await queryOne(sql, params);
+      if (sql.includes("AS mine")) await set(second, `status = 'processing', lease_expires_at = '${LEASE_LAPSED}'`);
+      return row;
+    }) as typeof db.queryOne;
+    assert.equal(await claim(db), undefined, "the claim must look again once it holds the person");
+    db.queryOne = queryOne;
+    await set(second, "status = 'completed'");
+    assert.equal((await claim(db))?.id, first);
+
+    // The earlier command of an aggregate comes due while the other process sends the later one.
+    const [early, late] = [await enqueue("same", 3, undefined, 0, "2026-12-20T10:00:30.000Z"), await enqueue("same", 4, undefined, 1)];
+    assert.equal((await claim(other, "2026-12-20T10:00:15.000Z"))?.id, late);
+    await set(first, "status = 'completed'");
+    assert.equal(await claim(db, "2026-12-20T10:00:29.000Z"), undefined);
+    await set(late, "lease_expires_at = '2026-12-20T10:02:00.000Z'");
+    await set(somebodyElse, "status = 'completed'");
+    assert.equal(await claim(db, "2026-12-20T10:00:31.000Z"), undefined, "an aggregate the other process works on must wait");
+    await set(late, "status = 'completed'");
+    assert.equal((await claim(db, "2026-12-20T10:00:31.000Z"))?.id, early);
+  } finally {
+    await other.close();
     await db.close();
   }
 });
@@ -292,7 +345,7 @@ test("lanes claim one after another, and a failed claim does not stop the next",
   assert.deepEqual(busySeen, [[], ["a"]], "the second claim must know what the first one took");
   await assert.rejects(two!.claim("inbox", async () => { throw new Error("database unavailable"); }, String), /database unavailable/);
   assert.equal(await bounded(three!.claim("inbox", next("c"), (id) => id)), "c");
-  await createWorkerLanes(1)().claim("outbox", async (busy) => { assert.equal(busy, undefined, "one lane has nobody to wait for, so its claim stays as it was"); return "d"; }, String);
+  await createWorkerLanes(1)().claim("outbox", async (busy) => { assert.deepEqual(busy, [], "one lane still looks at other processes"); return "d"; }, String);
 });
 
 test("a server runs as many pieces of work at once as it has lanes, and none while paused", { timeout: 180_000 }, async () => {

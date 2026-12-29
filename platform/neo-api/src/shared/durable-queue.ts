@@ -35,7 +35,6 @@ type OutboxRow = {
   provider_reference: string | null; response_json: string | null; reconciliation_status: "none" | "pending" | "succeeded" | "failed";
   error_type: string | null; error_message: string | null; trace_id: string; completed_at: string | null; created_at: string; updated_at: string;
   lease_exhausted?: boolean;
-  recipient_phone?: string | null;
   privacy_erased_at?: string | null;
 };
 
@@ -264,10 +263,16 @@ const RECIPIENT_PHONE = `CASE
     (SELECT substring(payload_json from '"fromPhoneNumber":"([^"]+)"') FROM inbox_events
       WHERE id = substring(command.canonical_payload_json from '"sourceId":"([^"]+)"')))
   END`;
+// OFFSET 0 keeps the lookup in one piece. Without it the query holds the whole lookup twice.
+const RECIPIENT = `(SELECT COALESCE(canonical_participant_phone_key(phone), phone) FROM (SELECT ${RECIPIENT_PHONE} AS phone OFFSET 0) recipient)`;
+const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
+/** What any process is sending at the moment, by aggregate and person. */
+const SENDING = `SELECT command.id, ${AGGREGATE} AS aggregate, ${RECIPIENT} AS person FROM outbox_commands command
+  WHERE command.status = 'processing' AND command.lease_expires_at > $1`;
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
-  /** Aggregates and people the other lanes of this process hold. Undefined when there are no other lanes. */
+  /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
   busy?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
@@ -275,62 +280,82 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
-      const waiting = `
-           SELECT command.id,
-             ((command.command_type = 'neo_scheduled_action' OR command.command_type = ANY($9::text[]))
-               AND command.attempts >= command.max_attempts) AS lease_exhausted
-           FROM outbox_commands command
-           WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
-             OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+      // $1 to $6 belong to the search, the rest to the update.
+      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true];
+      const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
+             OR (command.status = 'processing' AND command.lease_expires_at <= $1))`;
+      const due = `${lapsedOrDue}
            AND command.privacy_erased_at IS NULL
-           AND ($6 OR command.command_type <> 'neo_scheduled_action')
-           AND ($10 OR command.command_type <> 'neo_notification')
-           AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
-           AND command.aggregate_type || ':' || command.aggregate_id <> ALL($11::text[])
-           AND NOT EXISTS (
+           AND ($2 OR command.command_type <> 'neo_scheduled_action')
+           AND ($5 OR command.command_type <> 'neo_notification')
+           AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $3)
+           AND ${AGGREGATE} <> ALL($6::text[])`;
+      const unblocked = `NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
-               AND ((NOT (earlier.command_type = ANY($9::text[]) OR command.command_type = ANY($9::text[])))
+               AND ((NOT (earlier.command_type = ANY($4::text[]) OR command.command_type = ANY($4::text[])))
                  OR (earlier.tenant_id = command.tenant_id AND earlier.domain = command.domain))
                AND earlier.ordering_sequence < command.ordering_sequence
                AND earlier.status NOT IN ('completed', 'cancelled')
                AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
                AND NOT (earlier.status = 'dead_letter' AND (
                  earlier.reconciliation_status = 'failed' OR (
-                   earlier.command_type = ANY($9::text[])
+                   earlier.command_type = ANY($4::text[])
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
-           )
-           ORDER BY command.priority, command.created_at, command.ordering_sequence
-           FOR UPDATE SKIP LOCKED`;
-      // With several lanes, the queue is read from its front to the first command for a person no lane is writing to. The
-      // person is looked up only for the commands read on the way (OFFSET 0 keeps it so), which keeps long queues cheap.
-      const candidate = options.busy ? `
-           SELECT id, lease_exhausted, recipient_phone FROM (
-             SELECT due.id, due.lease_exhausted, (
-               SELECT COALESCE(canonical_participant_phone_key(phone), phone)
-               FROM (SELECT ${RECIPIENT_PHONE} AS phone FROM outbox_commands command WHERE command.id = due.id) recipient
-             ) AS recipient_phone FROM (${waiting} OFFSET 0) due OFFSET 0
-           ) named WHERE recipient_phone IS NULL OR recipient_phone <> ALL($11::text[]) LIMIT 1` : `${waiting} LIMIT 1`;
-      const claimed = await transaction.queryOne<OutboxRow>(
-        `WITH candidate AS (${candidate}
+           )`;
+      const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
+      const claim = async (only: string, busy: string[], ...picked: unknown[]) => await transaction.queryOne<OutboxRow>(
+        `WITH candidate AS (
+           SELECT command.id,
+             ((command.command_type = 'neo_scheduled_action' OR command.command_type = ANY($4::text[]))
+               AND command.attempts >= command.max_attempts) AS lease_exhausted
+           FROM outbox_commands command WHERE ${due} AND ${unblocked} ${only}
+           ${inOrder}
+           FOR UPDATE SKIP LOCKED LIMIT 1
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
            lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
-             OR command.command_type = ANY($9::text[])
-             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
-           lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
-         FROM candidate WHERE command.id = candidate.id
-           AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
-             OR (command.status = 'processing' AND command.lease_expires_at <= $2))
-         RETURNING command.*, candidate.lease_exhausted${options.busy ? ", candidate.recipient_phone" : ""}`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true,
-          options.busy ?? []],
+             OR command.command_type = ANY($4::text[])
+             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $9 ELSE $7 END,
+           lease_expires_at = $8, error_type = NULL, error_message = NULL, updated_at = $1
+         FROM candidate WHERE command.id = candidate.id AND ${lapsedOrDue}
+         RETURNING command.*, candidate.lease_exhausted`,
+        [...search, busy, workerId, leaseExpiresAt, fencedLeaseOwner, ...picked],
       );
+      let claimed: OutboxRow | undefined;
+      let person: string | null = null;
+      if (!options.busy) claimed = await claim("", []);
+      else for (const busy = [...options.busy]; !claimed;) {
+        // The queue is read from its front to the first command for a person nobody is writing to. Earlier commands and the
+        // person are looked up only for the commands read on the way (OFFSET 0 keeps it so), which keeps long queues cheap.
+        // Claims never wait for each other: when another process is claiming for the same person right now, that person is
+        // passed over.
+        const next = await transaction.queryOne<{ id: string; aggregate: string; person: string | null; mine: boolean }>(
+          `WITH sending AS MATERIALIZED (${SENDING})
+           SELECT picked.*, pg_try_advisory_xact_lock(hashtext('outbox-claim:' || aggregate))
+             AND (person IS NULL OR pg_try_advisory_xact_lock(hashtext('outbox-claim:' || person))) AS mine
+           FROM (SELECT * FROM (
+             SELECT line.*, (SELECT ${RECIPIENT} FROM outbox_commands command WHERE command.id = line.id) AS person FROM (
+               SELECT command.id, ${AGGREGATE} AS aggregate FROM (
+                 SELECT id, tenant_id, domain, command_type, aggregate_type, aggregate_id, priority, created_at, ordering_sequence
+                 FROM outbox_commands command WHERE ${due} ${inOrder} OFFSET 0
+               ) command WHERE ${unblocked} ${inOrder} OFFSET 0
+             ) line OFFSET 0
+           ) named WHERE aggregate <> ALL(ARRAY(SELECT aggregate FROM sending))
+             AND (person IS NULL OR person <> ALL($6::text[] || ARRAY(SELECT sending.person FROM sending WHERE sending.person IS NOT NULL))) LIMIT 1) picked`,
+          [...search, busy]);
+        if (!next) return undefined;
+        // Under both locks a new statement sees what other processes committed since the search.
+        if (next.mine) claimed = await claim(`AND command.id = $10 AND NOT EXISTS (
+          SELECT 1 FROM (${SENDING}) sending WHERE sending.id <> $10 AND (sending.aggregate = $11 OR sending.person = $12))`, busy, next.id, next.aggregate, next.person);
+        person = next.person;
+        busy.push(next.aggregate, ...(next.person ? [next.person] : []));
+      }
       if (!claimed) return undefined;
-      const command = { ...mapOutbox(claimed), ...(claimed.recipient_phone ? { recipientPhone: claimed.recipient_phone } : {}) };
+      const command = { ...mapOutbox(claimed), ...(person ? { recipientPhone: person } : {}) };
       if (durableOutboxDispatchStarted(command)) return failOutboxCommand(transaction, command, undefined, now);
       if (usesDurableOutboxDispatch(command) && command.expiredFinalClaim) {
         return failOutboxCommand(transaction, command, new DurableOutboxPreDispatchError("stale"), now);
@@ -584,15 +609,15 @@ export type ScheduledOutboxHandler = {
 };
 
 export type WorkerLane = {
-  claim<T>(kind: "inbox" | "outbox", next: (busy: string[] | undefined) => Promise<T | undefined>, keys: (work: T) => string | string[]): Promise<T | undefined>;
+  claim<T>(kind: "inbox" | "outbox", next: (busy: string[]) => Promise<T | undefined>, keys: (work: T) => string | string[]): Promise<T | undefined>;
   close(): void;
 };
 
 /**
  * Lanes run worker passes side by side in one process. Each lane holds one piece of work at a time. No lane claims a
  * conversation or aggregate another lane still holds, even after its lease lapses, or writes to a person another lane is
- * writing to, so everybody gets their messages in queue order. With two or more lanes, neither inbox handlers nor outbox
- * sends can fill them all.
+ * writing to, so everybody gets their messages in queue order. Sends keep the same rule between processes.
+ * With two or more lanes, neither inbox handlers nor outbox sends can fill them all.
  */
 export function createWorkerLanes(count: number): () => WorkerLane {
   const limit = Math.max(1, count - 1);
@@ -607,7 +632,7 @@ export function createWorkerLanes(count: number): () => WorkerLane {
         // One claim at a time, so the held keys are complete when the query reads them.
         const claimed = claims.then(async () => {
           if (held[kind].size >= limit) return undefined;
-          const work = await next(count > 1 ? [...held[kind]].flat() : undefined);
+          const work = await next([...held[kind]].flat());
           if (work) {
             const names = [keys(work)].flat();
             held[kind].add(names);
