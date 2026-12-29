@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomInt, randomUUID } from "node:crypto";
+import { createHmac, randomInt, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { after, afterEach, before, test } from "node:test";
 
@@ -2595,3 +2595,283 @@ async function payAgain(sale: Sale) {
 }
 const evidenceColumns = async () => (await db.query<{ name: string }>("SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'payment_adjustment_evidence' ORDER BY ordinal_position")).map((row) => row.name);
 const columns = async () => (await db.query<{ name: string }>("SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'payments' ORDER BY ordinal_position")).map((row) => row.name);
+
+// ---- What nobody was told ----
+
+const answerConflict = async (sale: Sale, decision: "count" | "close") => {
+  const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((item) => item.alert_type === "payment_adjustment_conflict" && String(item.entity_id).startsWith(sale.payment.id))!;
+  await decideChargedTwice(db, { actor: admin, alertId: String(alert.id), decision, note: "I looked in the dashboard.", left: (alert as { facts?: { left: number } }).facts?.left });
+};
+/** Neo's real Paystack adapter, for a refund that Neo sent. `first` is Paystack's answer to it. No call leaves this test. */
+type PaystackRefund = { id?: number | null; refund_reference?: string | null; status: "pending" | "processed" | "failed" };
+async function paystackRefund(first: PaystackRefund | "lost") {
+  const sale = await sell(), provider = createPaystackPaymentProvider({ secretKey: "test-key" }), at = { ...bank(), provider };
+  await db.execute("UPDATE payments SET provider = 'paystack' WHERE id = $1", [sale.payment.id]);
+  await wantsRefund(sale);
+  const answering = async <T>(answer: PaystackRefund | "lost", action: () => Promise<T>): Promise<T> => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => String(url).endsWith("/balance") ? Response.json({ status: true, data: [{ currency: "NGN", balance: 1e12 }] })
+      : answer === "lost" ? unavailable() : Response.json({ status: true, data: { amount: PART, currency: "NGN", merchant_note: queued.attempt.idempotencyKey, transaction_reference: sale.payment.providerReference, ...answer } })) as typeof fetch;
+    try { return await action(); } finally { globalThis.fetch = realFetch; }
+  };
+  const queued: Awaited<ReturnType<typeof ask>> = await answering("lost", () => ask(sale, at, PART));
+  const send = () => answering(first, () => deliverPaymentRefundCommand(db, queued.command, provider, true));
+  if (first === "lost") await assert.rejects(send()); else await send();
+  return { sale, queued, provider, answering,
+    /** A signed event. A name that is left out was not sent. */
+    event: async (status: "pending" | "processed" | "failed", names: Partial<PaystackRefund>, on = db) => {
+      const rawBody = JSON.stringify({ event: `refund.${status}`, data: { status, transaction_reference: sale.payment.providerReference, refund_reference: null, ...names, amount: String(PART), currency: "NGN" } });
+      const parsed = provider.parseWebhook({ rawBody, signature: createHmac("sha512", "test-key").update(rawBody).digest("hex") });
+      return await processPaymentAdjustmentEvent(on, { provider: "paystack", event: parsed as Extract<typeof parsed, { kind: "adjustment" }> });
+    },
+    poll: (answer: PaystackRefund, on = db) => answering(answer, () => pollPaymentAdjustmentAttempt(on, { actor: admin, attemptId: queued.attempt.id, provider, note: "How is it?" })) };
+}
+
+test("a refund that the provider reports as failed after Neo counted it: staff hear of it under both names that Paystack gave", async (t) => {
+  type Names = { id: number; refund_reference: string };
+  const cases: Array<[string, 0 | 1, (names: Names) => Promise<{ real: Awaited<ReturnType<typeof paystackRefund>>; fails: Partial<PaystackRefund> }>]> = [
+    ["made at once, and it fails by its id", 1, async ({ id, refund_reference }) => ({ real: await paystackRefund({ id, refund_reference, status: "processed" }), fails: { id } })],
+    ["made at once, and it fails by its reference", 1, async ({ id, refund_reference }) => ({ real: await paystackRefund({ id, refund_reference, status: "processed" }), fails: { refund_reference } })],
+    ["pending first, counted by its reference, and it fails by its id", 1, async ({ id, refund_reference }) => { const real = await paystackRefund({ id, refund_reference, status: "pending" }); await real.event("processed", { refund_reference }); return { real, fails: { id } }; }],
+    ["the answer had only the id", 0, async ({ id, refund_reference }) => ({ real: await paystackRefund({ id, status: "processed" }), fails: { refund_reference } })],
+    ["the answer had only the reference", 0, async ({ id, refund_reference }) => ({ real: await paystackRefund({ refund_reference, status: "processed" }), fails: { id } })],
+    ["the answer had an empty id", 0, async ({ refund_reference }) => ({ real: await paystackRefund({ id: null, refund_reference, status: "processed" }), fails: { refund_reference: "null" } })],
+    ["the answer had no id", 0, async ({ refund_reference }) => ({ real: await paystackRefund({ refund_reference, status: "processed" }), fails: { refund_reference: "undefined" } })],
+    ["counted with an empty id, and an unrelated refund with an empty id fails", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.event("processed", { refund_reference, id: null }); return { real, fails: { refund_reference: `other-${id}`, id: null } }; }],
+    ["counted with an empty id, and a failure has no name at all", 0, async ({ refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.event("processed", { refund_reference, id: null }); return { real, fails: { id: null } }; }],
+    ["counted with an empty id, and the same refund fails with an empty id", 1, async ({ refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.event("processed", { refund_reference, id: null }); return { real, fails: { refund_reference, id: null } }; }],
+    ["counted with a valid id, and an unrelated refund with another valid id fails", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.event("processed", { refund_reference, id }); return { real, fails: { refund_reference: `other-${id}`, id: id + 1 } }; }],
+    ["another refund's pending event had both names, and that one fails", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ id, refund_reference, status: "processed" }); await real.event("pending", { id: id + 1, refund_reference: `other-${id}` }); return { real, fails: { id: id + 1 } }; }],
+    ["Neo asked by the id, and it fails by its reference", 1, async ({ id, refund_reference }) => { const real = await paystackRefund({ id, status: "pending" }); await real.poll({ id, refund_reference, status: "processed" }); return { real, fails: { refund_reference } }; }],
+    ["Neo asked by the reference, and it fails by its id", 1, async ({ id, refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.poll({ id, refund_reference, status: "processed" }); return { real, fails: { id } }; }],
+    ["staff gave the reference, and it fails by its id", 1, async ({ id, refund_reference }) => { const real = await paystackRefund("lost"); await real.answering({ id, refund_reference, status: "processed" }, () => settle(real.queued, real, "found", { reference: refund_reference })); return { real, fails: { id } }; }],
+    ["Neo asked by the reference, and the answer had no id", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.poll({ refund_reference, status: "processed" }); return { real, fails: { id } }; }],
+    ["Neo asked by the reference, and the answer had only the id", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ refund_reference, status: "pending" }); await real.poll({ id, refund_reference: null, status: "processed" }); return { real, fails: { id } }; }],
+    ["Neo asked by the id, and the answer had no reference", 0, async ({ id, refund_reference }) => { const real = await paystackRefund({ id, status: "pending" }); await real.poll({ id, status: "processed" }); return { real, fails: { refund_reference } }; }],
+  ];
+  const freshNames = (): Names => { const id = randomInt(1e6, 9e8); return { id, refund_reference: `TRF_${id}` }; };
+  const told = (sale: Sale) => alertsFor(sale, "refund_failed_after_count");
+  for (const [name, expected, happen] of cases) await t.test(`${expected ? "one alert" : "no alert"}: ${name}`, async () => {
+    const { real: { sale, event, queued }, fails } = await happen(freshNames());
+    const books = async () => [await stateOf(sale), await owed(sale, "psp_clearing"), (await getPayment(db, sale.payment.id)).status, (await attemptOf(queued)).status];
+    const before = await books();
+    assert.deepEqual([before[3], await told(sale)], ["succeeded", []]);
+    await event("failed", fails);
+    assert.equal((await told(sale)).length, expected);
+    assert.deepEqual(await books(), before, "what Neo counted stays as it was");
+  });
+  await t.test("two refunds were counted with an empty id, and one fails: one alert, about that one", async () => {
+    const { id, refund_reference } = freshNames(), real = await paystackRefund({ refund_reference, status: "pending" });
+    for (const name of [refund_reference, `other-${id}`]) assert.equal((await real.event("processed", { refund_reference: name, id: null })).outcome, "applied");
+    await real.event("failed", { refund_reference: `other-${id}`, id: null });
+    const alerts = await db.query<{ entity_id: string }>("SELECT entity_id FROM financial_operations_alerts WHERE alert_type = 'refund_failed_after_count' AND entity_id LIKE $1 || '%'", [real.sale.payment.id]);
+    assert.deepEqual(alerts.map((alert) => alert.entity_id), [`${real.sale.payment.id}:other-${id}`]);
+  });
+  await t.test("the reference that Neo works with does not change", async () => {
+    const names = freshNames(), { queued } = await paystackRefund({ ...names, status: "pending" });
+    const attempt = await attemptOf(queued);
+    assert.deepEqual([attempt.status, attempt.providerReference, attempt.providerCaseReference], ["reconciling", names.refund_reference, names.refund_reference]);
+  });
+  await t.test("a database error while Neo keeps both names: the refund is sent once and waits for its result, and the names are kept", async () => {
+    const names = freshNames(), { execute } = db;
+    let isBroken = true;
+    db.execute = async (sql, values) => { if (isBroken && values?.includes("payment.refund_names_reported")) { isBroken = false; throw new Error("deadlock detected"); } return await execute.call(db, sql, values); };
+    const real = await paystackRefund({ ...names, status: "pending" }).finally(() => { db.execute = execute; });
+    assert.deepEqual([isBroken, (await attemptOf(real.queued)).status, (await attemptOf(real.queued)).providerReference, (await stateOf(real.sale)).reserves], [false, "reconciling", names.refund_reference, 1]);
+    await real.event("processed", { refund_reference: names.refund_reference });
+    await real.event("failed", { id: names.id });
+    assert.equal((await told(real.sale)).length, 1);
+  });
+  await t.test("many polls and failures at once: one alert, and the money is counted once", async () => {
+    const names = freshNames(), { id, refund_reference } = names, real = await paystackRefund({ refund_reference, status: "pending" });
+    const ask = (on: AppDatabase) => pollPaymentAdjustmentAttempt(on, { actor: admin, attemptId: real.queued.attempt.id, provider: real.provider, note: "At once." });
+    await real.answering({ ...names, status: "processed" }, () => Promise.all([db, peer, db, peer, db, peer].map(ask)));
+    const before = [await stateOf(real.sale), await owed(real.sale, "psp_clearing")];
+    assert.equal(before[1], PART - FULL);
+    await real.answering({ ...names, status: "failed" }, () => Promise.all([ask(db), ask(peer), real.event("failed", { id }), real.event("failed", { refund_reference }, peer)]));
+    assert.equal((await told(real.sale)).length, 1);
+    assert.deepEqual([await stateOf(real.sale), await owed(real.sale, "psp_clearing")], before);
+  });
+});
+
+/** A refund event as Paystack sends it: with a reference, with its number, with both or with none. */
+const refundEvent = (sale: Pick<Sale, "payment">, status: "pending" | "succeeded" | "failed", { amount = PART, ref, id, eventId = randomUUID(), on = db }: { amount?: number; ref?: string; id?: string; eventId?: string; on?: AppDatabase }) =>
+  processPaymentAdjustmentEvent(on, { provider: "mock", event: { kind: "adjustment", eventId, providerReference: sale.payment.providerReference, providerCaseReference: ref ?? id ?? `no-reference:${sale.payment.providerReference}`,
+    providerRefundId: id, adjustmentType: "refund", status, amount, currency: "NGN", occurredAt: new Date().toISOString(), rawPayload: {} } });
+const naira = (amount: number) => `NGN ${(amount / 100).toFixed(2)}`;
+
+test("a refund that the provider reports as failed after Neo counted it reaches staff, who read what Neo counted", async (t) => {
+  type Counted = { ref: string; told?: string; amount?: number; counted?: number; fail?: () => Promise<unknown> };
+  const failures = (sale: Pick<Sale, "payment">) => alertsFor(sale, "refund_failed_after_count");
+  /** Neo's own refund, and what the provider says when Neo asks for it. */
+  const ownRefund = async (sale: Sale, { amount = PART, answer = "succeeded" as Answer } = {}) => {
+    const at = bank(answer);
+    await wantsRefund(sale);
+    const queued = await ask(sale, at, amount === FULL ? undefined : amount);
+    await work(at);
+    const poll = async (status: "failed" | "succeeded") => {
+      at.provider.getRefundStatus = (request) => ({ providerReference: request.providerReference, status, observedAt: new Date().toISOString(), rawPayload: {} });
+      return await pollPaymentAdjustmentAttempt(db, { actor: admin, attemptId: queued.attempt.id, provider: at.provider, note: "How is it?" });
+    };
+    return { queued, poll, ref: `refund-${queued.attempt.idempotencyKey}` };
+  };
+  /** The reference and the number of one refund, and those of another one. */
+  const both = (sale: Sale) => ({ ref: `TRF_${sale.payment.id}`, id: `5${sale.payment.id}` }), other = (sale: Sale) => ({ ref: `x-${sale.payment.id}`, id: `6${sale.payment.id}` });
+  const lostAnswer = (sale: Sale) => ownRefund(sale, { answer: http(503, "Service Unavailable") });
+  /** The provider's answer was lost. Then Neo finds the refund at the provider by its note, with both names. */
+  const foundLater = async (sale: Sale, status: "pending" | "succeeded" = "succeeded") => {
+    const own = await lostAnswer(sale), { ref, id } = both(sale);
+    const provider: PaymentProvider = { ...bank().provider, findRefund: async () => ({ providerReference: id, caseReference: ref, status, observedAt: new Date().toISOString(), rawPayload: {} }) };
+    assert.equal((await deliverPaymentRefundCommand(db, await getOutboxCommand<PaymentRefundCommandPayload>(db, own.queued.command.id), provider, true)).providerReference, id);
+    return own;
+  };
+  const outside = async (sale: Sale) => { const ref = `out-${sale.payment.id}`; assert.equal((await refundEvent(sale, "succeeded", { ref })).outcome, "applied"); return ref; };
+
+  const cases: Record<string, (sale: Sale) => Promise<Counted>> = {
+    "made outside Neo": async (sale) => ({ ref: await outside(sale) }),
+    "made outside Neo, known by its number and now also by a reference": async (sale) => { await refundEvent(sale, "succeeded", { id: `9${sale.payment.id}` }); return { ref: "", told: "TRF_both", fail: () => refundEvent(sale, "failed", { ref: "TRF_both", id: `9${sale.payment.id}` }) }; },
+    "counted by staff as what was left": async (sale) => {
+      const ref = `out-${sale.payment.id}`;
+      await report(sale, "lost", { amount: PART });
+      assert.equal((await refundEvent(sale, "succeeded", { ref, amount: FULL })).outcome, "conflict");
+      await answerConflict(sale, "count");
+      return { ref, amount: FULL, counted: FULL - PART };
+    },
+    "sent by Neo": async (sale) => ({ ref: (await ownRefund(sale, { amount: FULL })).ref, amount: FULL }),
+    "sent by Neo, more than a chargeback left": async (sale) => {
+      const { ref } = await ownRefund(sale, { amount: FULL, answer: "pending" });
+      await report(sale, "lost", { amount: PART });
+      assert.equal((await refundEvent(sale, "succeeded", { ref, amount: FULL })).outcome, "applied");
+      return { ref, amount: FULL };
+    },
+    "sent by Neo, known from an event without a reference, and polled": async (sale) => {
+      const { ref, poll } = await ownRefund(sale, { answer: "pending" });
+      assert.equal((await refundEvent(sale, "succeeded", {})).outcome, "applied");
+      return { ref, fail: () => poll("failed") };
+    },
+    "sent by Neo, known from an event without a reference, and named by Neo's reference": async (sale) => {
+      const { ref } = await ownRefund(sale, { answer: "pending" });
+      await refundEvent(sale, "succeeded", {});
+      return { ref };
+    },
+    "sent by Neo, and the failure has another reference and the number of Neo's refund": async (sale) => { const { ref } = await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "succeeded", { ref: `TRF-${sale.payment.id}` }); return { ref: "", told: "TRF_new", fail: () => refundEvent(sale, "failed", { ref: "TRF_new", id: ref }) }; },
+    "made outside Neo, while Neo's own refund of the same amount waits in the queue": async (sale) => { const ref = await outside(sale); await wantsRefund(sale); await ask(sale, bank(), PART); return { ref }; },
+    "made outside Neo, while Neo's own refund of another amount waits in the queue": async (sale) => { const ref = await outside(sale); await wantsRefund(sale); await ask(sale, bank(), 1_000_00); return { ref }; },
+    "made outside Neo, while Neo's own refund of another amount is at the provider": async (sale) => { const ref = await outside(sale); await ownRefund(sale, { amount: 1_000_00, answer: "pending" }); return { ref }; },
+    "made outside Neo, before the buyer paid another link of the order": async (sale) => { const ref = await outside(sale); await payAgain(sale); return { ref }; },
+    "made outside Neo, counted with a reference and a number, and the failure has only the number": async (sale) => { await refundEvent(sale, "succeeded", both(sale)); const { id } = both(sale); return { ref: id, fail: () => refundEvent(sale, "failed", { id }) }; },
+    "sent by Neo, whose answer was lost, counted with both, and the failure has only the number": async (sale) => { await lostAnswer(sale); await refundEvent(sale, "succeeded", both(sale)); const { id } = both(sale); return { ref: id, fail: () => refundEvent(sale, "failed", { id }) }; },
+    "the same, after Neo took a pending event of another refund for it": async (sale) => { await lostAnswer(sale); await refundEvent(sale, "pending", other(sale)); await refundEvent(sale, "succeeded", both(sale)); const { id } = both(sale); return { ref: id, fail: () => refundEvent(sale, "failed", { id }) }; },
+    "sent by Neo, counted by the answer, then named with both, and the failure has only the reference": async (sale) => { const own = await ownRefund(sale), { ref } = both(sale); await refundEvent(sale, "succeeded", { ref, id: own.ref }); await refundEvent(sale, "pending", other(sale)); return { ref }; },
+    "sent by Neo, found by a search and counted by its number, and the failure has only the reference": async (sale) => { await foundLater(sale); return { ref: both(sale).ref }; },
+    "found by a search while it was pending, counted by a poll, and the failure has only the reference": async (sale) => { const { poll } = await foundLater(sale, "pending"); await poll("succeeded"); return { ref: both(sale).ref }; },
+    "found by a search, then Neo took the success of another refund for late news of it": async (sale) => { await foundLater(sale); await refundEvent(sale, "succeeded", other(sale)); return { ref: both(sale).ref }; },
+    "found by staff, who gave its number": async (sale) => { const { queued } = await lostAnswer(sale), { ref, id } = both(sale), at = bank(); knows(at, sale, PART, { status: "succeeded", caseReference: ref }); await settle(queued, at, "found", { reference: id }); return { ref }; },
+    "made outside Neo, before the same link was charged twice": async (sale) => { const ref = await outside(sale); await confirm(sale.payment, "tx-2"); return { ref }; },
+  };
+  for (const [name, count] of Object.entries(cases)) await t.test(name, async () => {
+    const sale = await sell(), { ref, told = ref, amount = PART, counted = amount, fail = () => refundEvent(sale, "failed", { ref, amount }) } = await count(sale);
+    const books = async () => [await owed(sale, "psp_clearing"), await owed(sale, "buyer_refund_payable"), (await getPayment(db, sale.payment.id)).status];
+    const before = await books();
+    assert.deepEqual(await failures(sale), []);
+    await fail();
+    const [alert, ...others] = await failures(sale);
+    assert.deepEqual([alert?.severity, others.length], ["critical", 0]);
+    assert.ok(alert!.message.startsWith(`Refund ${told} on payment ${sale.payment.id} for order ${sale.order.orderNumber}: the provider reported that this refund of ${naira(amount)} failed or needs attention, but Neo had already counted ${naira(counted)} for it as paid back. `), alert!.message);
+    assert.deepEqual(await books(), before, "what Neo counted stays as it was");
+  });
+
+  await t.test("Neo's own refund got the reference of a counted one by a guess: only that one is in the amount", async () => {
+    const sale = await sell(), ref = await outside(sale), { queued, poll } = await ownRefund(sale, { answer: "pending" });
+    await refundEvent(sale, "pending", { ref });
+    await poll("succeeded");
+    assert.equal((await attemptOf(queued)).providerCaseReference, ref, "Neo now has this reference for both");
+    await refundEvent(sale, "failed", { ref });
+    const [alert, ...others] = await failures(sale);
+    assert.equal(others.length, 0);
+    assert.ok(alert?.message.includes(`counted ${naira(PART)} for it`), alert?.message);
+  });
+
+  const silent: Record<string, (sale: Sale) => Promise<unknown>> = {
+    "Neo counted nothing, and it fails twice": async (sale) => { for (let times = 0; times < 2; times++) await refundEvent(sale, "failed", { ref: "TRF_never" }); },
+    "it was too much to count, and staff have not answered": async (sale) => { await report(sale, "lost", { amount: PART }); assert.equal((await refundEvent(sale, "succeeded", { ref: "TRF_much", amount: FULL })).outcome, "conflict"); await refundEvent(sale, "failed", { ref: "TRF_much", amount: FULL }); },
+    "Neo's own counted refund succeeds again": async (sale) => { const { ref, poll } = await ownRefund(sale); await refundEvent(sale, "succeeded", { ref }); await poll("succeeded"); },
+    "Neo counted another refund of the same amount": async (sale) => { await outside(sale); await refundEvent(sale, "failed", { ref: "TRF_other" }); },
+    "it failed before it succeeded": async (sale) => { await refundEvent(sale, "failed", { ref: "TRF_retry" }); await refundEvent(sale, "succeeded", { ref: "TRF_retry" }); },
+    "a refund made outside Neo, both events without a reference": async (sale) => { await refundEvent(sale, "succeeded", {}); await refundEvent(sale, "failed", {}); },
+    "Neo's own refund, both events without a reference": async (sale) => { await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "succeeded", {}); await refundEvent(sale, "failed", {}); },
+    "Neo's own refund counted by its answer, and a failure without a reference": async (sale) => { await ownRefund(sale); await refundEvent(sale, "failed", {}); },
+    "two counted refunds, and a failure without a reference": async (sale) => { await outside(sale); await ownRefund(sale); await refundEvent(sale, "failed", {}); },
+    "Neo took a pending event of another refund for its own, and then its own succeeded by a poll": async (sale) => { const { poll } = await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "pending", { ref: `x-${sale.payment.id}` }); await poll("succeeded"); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); },
+    "the same, and its own succeeded by an event": async (sale) => { const { ref } = await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "pending", { ref: `x-${sale.payment.id}` }); await refundEvent(sale, "succeeded", { ref }); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); },
+    "the provider's answer to Neo's own refund was lost, so Neo has only the reference of the other one": async (sale) => { await ownRefund(sale, { answer: http(503, "Service Unavailable") }); await refundEvent(sale, "pending", { ref: `x-${sale.payment.id}` }); await refundEvent(sale, "succeeded", { ref: `own-${sale.payment.id}` }); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); },
+    "the same, and the other one has a number": async (sale) => { await ownRefund(sale, { answer: http(503, "Service Unavailable") }); await refundEvent(sale, "pending", { ref: `x-${sale.payment.id}`, id: `7${sale.payment.id}` }); await refundEvent(sale, "succeeded", { ref: `own-${sale.payment.id}` }); await refundEvent(sale, "failed", { id: `7${sale.payment.id}` }); },
+    "the same, and the worker took that reference over from Neo's own record": async (sale) => {
+      const at = bank(http(503, "Service Unavailable")), other = `x-${sale.payment.id}`;
+      at.provider.findRefund = async () => undefined;
+      await wantsRefund(sale);
+      const queued = await ask(sale, at, PART);
+      await work(at);
+      await refundEvent(sale, "pending", { ref: other });
+      await work(at, { later: HOUR });
+      assert.equal((await getOutboxCommand(db, queued.command.id)).providerReference, other);
+      await refundEvent(sale, "succeeded", { ref: `own-${sale.payment.id}` });
+      await refundEvent(sale, "failed", { ref: other });
+    },
+    "Neo only took the success of another refund for late news of its own": async (sale) => { await ownRefund(sale); assert.equal((await refundEvent(sale, "succeeded", { ref: `x-${sale.payment.id}` })).outcome, "observed"); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); },
+    "a refund that Neo never counted fails twice, and Neo took it for its own": async (sale) => { const { poll } = await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); await poll("succeeded"); await refundEvent(sale, "failed", { ref: `x-${sale.payment.id}` }); },
+    "Neo's own refund was counted with both names, and the one that Neo took for it before fails": async (sale) => { await lostAnswer(sale); await refundEvent(sale, "pending", other(sale)); await refundEvent(sale, "succeeded", both(sale)); await refundEvent(sale, "failed", { id: other(sale).id }); await refundEvent(sale, "failed", other(sale)); },
+    "another refund that succeeded with both names was taken for late news": async (sale) => { await ownRefund(sale); await refundEvent(sale, "succeeded", other(sale)); await refundEvent(sale, "failed", { id: other(sale).id }); await refundEvent(sale, "failed", { ref: other(sale).ref }); },
+    "only a pending event had both names": async (sale) => { const { ref, id } = both(sale); await refundEvent(sale, "pending", { ref, id }); await refundEvent(sale, "succeeded", { ref }); await refundEvent(sale, "failed", { id }); },
+    "a search found Neo's own, and the refund that Neo took for late news of it fails": async (sale) => { await foundLater(sale); await refundEvent(sale, "succeeded", other(sale)); await refundEvent(sale, "failed", { ref: other(sale).ref }); await refundEvent(sale, "failed", { id: other(sale).id }); },
+    "the reference is that of a counted chargeback": async (sale) => { await report(sale, "lost", { amount: PART, ref: "case-both" }); await refundEvent(sale, "failed", { ref: "case-both" }); },
+  };
+  for (const [name, happen] of Object.entries(silent)) await t.test(`no alert: ${name}`, async () => {
+    const sale = await sell();
+    await happen(sale);
+    assert.deepEqual(await failures(sale), []);
+  });
+
+  /** The amounts that staff read, one for each open alert. */
+  const amounts = async (sale: Sale) => (await failures(sale)).map(({ message }) => /counted (NGN [\d.]+) for it/.exec(message)![1]).sort();
+  const once: Record<string, (sale: Sale) => Promise<unknown>> = {
+    "staff poll it three times": async (sale) => { const { poll } = await ownRefund(sale); for (let times = 0; times < 3; times++) await poll("failed"); },
+    "it needs attention and then fails": async (sale) => { const ref = await outside(sale); for (const type of ["needs-attention", "failed"]) await refundEvent(sale, "failed", { ref, eventId: `refund.${type}:${ref}` }); },
+    "an event and a poll name Neo's own refund differently": async (sale) => { const ref = `TRF-${sale.payment.id}`, { poll } = await ownRefund(sale, { answer: "pending" }); await refundEvent(sale, "succeeded", { ref }); await refundEvent(sale, "failed", { ref }); await poll("failed"); },
+    "it fails by its number, by its reference and by both": async (sale) => { await lostAnswer(sale); const { ref, id } = both(sale); await refundEvent(sale, "succeeded", { ref, id }); for (const names of [{ id }, { ref }, { ref, id }]) await refundEvent(sale, "failed", names); },
+    "a search found it, and it fails by its number, by its reference and by a poll": async (sale) => { const { poll } = await foundLater(sale), { ref, id } = both(sale); for (const names of [{ id }, { ref }]) await refundEvent(sale, "failed", names); await poll("failed"); },
+    "two servers hear of it at once": async (sale) => { const ref = await outside(sale); await Promise.all([refundEvent(sale, "failed", { ref }), refundEvent(sale, "failed", { ref, on: peer })]); },
+  };
+  for (const [name, happen] of Object.entries(once)) await t.test(`one alert: ${name}`, async () => {
+    const sale = await sell();
+    await happen(sale);
+    assert.deepEqual(await amounts(sale), [naira(PART)]);
+  });
+  const apart: Record<string, (sale: Sale) => Promise<{ expected: number[] }>> = {
+    "two refunds of one amount made outside Neo": async (sale) => { for (const status of ["succeeded", "failed"] as const) for (const name of ["a", "b"]) await refundEvent(sale, status, { ref: `${name}-${sale.payment.id}`, amount: 2_000_00 }); return { expected: [2_000_00, 2_000_00] }; },
+    "two refunds of one amount, each counted with both names, fail by their numbers": async (sale) => { for (const { ref, id } of [both(sale), other(sale)]) await refundEvent(sale, "succeeded", { ref, id, amount: 2_000_00 }); for (const { id } of [both(sale), other(sale)]) await refundEvent(sale, "failed", { id, amount: 2_000_00 }); return { expected: [2_000_00, 2_000_00] }; },
+    "one made outside Neo, and Neo's own": async (sale) => { const ref = await outside(sale), own = await ownRefund(sale, { amount: 1_000_00 }); await refundEvent(sale, "failed", { ref }); await own.poll("failed"); return { expected: [1_000_00, PART] }; },
+    "one failure names both the reference of one and the number of another": async (sale) => { const ref = `a-${sale.payment.id}`, id = `8${sale.payment.id}`; await refundEvent(sale, "succeeded", { ref, amount: 1_000_00 }); await refundEvent(sale, "succeeded", { id, amount: 2_000_00 }); await refundEvent(sale, "failed", { ref, id, amount: 1_000_00 }); return { expected: [1_000_00, 2_000_00] }; },
+    "two refunds by Neo, one of them known without a reference": async (sale) => { const first = await ownRefund(sale, { amount: 1_000_00, answer: "pending" }); await refundEvent(sale, "succeeded", { amount: 1_000_00 }); const second = await ownRefund(sale, { amount: 2_000_00 }); await first.poll("failed"); await second.poll("failed"); return { expected: [1_000_00, 2_000_00] }; },
+  };
+  for (const [name, happen] of Object.entries(apart)) await t.test(`separate alerts, each with its own amount: ${name}`, async () => {
+    const sale = await sell(), { expected } = await happen(sale);
+    assert.deepEqual(await amounts(sale), expected.map(naira).sort());
+  });
+  await t.test("a new failure is told again after a developer closed the alert", async () => {
+    const sale = await sell(), ref = await outside(sale);
+    await refundEvent(sale, "failed", { ref });
+    await db.execute("UPDATE financial_operations_alerts SET status = 'resolved' WHERE alert_type = 'refund_failed_after_count' AND entity_id LIKE $1 || ':%'", [sale.payment.id]);
+    assert.deepEqual(await amounts(sale), []);
+    await refundEvent(sale, "failed", { ref });
+    assert.deepEqual(await amounts(sale), [naira(PART)]);
+  });
+  await t.test("staff cannot answer it with the choices for other alerts, and trying changes nothing", async () => {
+    const sale = await sell(), ref = await outside(sale);
+    await refundEvent(sale, "failed", { ref });
+    const alert = (await paymentAdjustmentOperationsPage(db)).alerts.find((item) => item.alert_type === "refund_failed_after_count" && String(item.entity_id).startsWith(sale.payment.id))!;
+    const before = [await stateOf(sale), await owed(sale, "psp_clearing")];
+    for (const decision of ["close", "count", "leave"] as const) await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: String(alert.id), decision, note: "Seen." }), /This alert cannot be decided here/);
+    assert.deepEqual([await amounts(sale), await stateOf(sale), await owed(sale, "psp_clearing")], [[naira(PART)], ...before]);
+  });
+});

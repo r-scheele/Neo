@@ -156,6 +156,8 @@ export type PaymentProviderEvent = PaymentWebhookEvent | PaymentAdjustmentWebhoo
 
 export type PaymentRefundResult = {
   providerReference: string;
+  /** The provider's own id of the refund, only when its answer has one. `providerReference` can be another reference. */
+  refundId?: string;
   status: "pending" | "succeeded";
   rawPayload: unknown;
 };
@@ -174,6 +176,8 @@ export type PaymentRefundStatusResult = {
   providerReference: string;
   /** Another reference of the same refund. The provider's events can have this one instead. */
   caseReference?: string;
+  /** The provider's own id of the refund, only when its answer has one. Neo keeps it with the other references and finds no refund by it. */
+  refundId?: string;
   status: "pending" | "succeeded" | "failed" | "not_found";
   amount?: number;
   currency?: Currency;
@@ -404,7 +408,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         throw Object.assign(new Error(`Paystack refund failed: ${body?.message ?? response.statusText}`), { status: response.status });
       }
       const status = body.data.status === "processed" ? "succeeded" : "pending";
-      return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), status, rawPayload: body };
+      return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), refundId: body.data.id == null ? undefined : String(body.data.id), status, rawPayload: body };
     },
     async getRefundBalance(currency) {
       const response = await fetch(`${baseUrl}/balance`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(10_000) });
@@ -423,7 +427,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       // Neo may have asked by the refund's id. The answer can carry another reference as well.
       const reference = String(body.data.id) === request.providerReference ? request.providerReference : String(body.data.refund_reference ?? request.providerReference);
       const { transaction } = body.data, transactionId = typeof transaction === "object" ? transaction?.id : transaction;
-      return { providerReference: reference, caseReference: body.data.refund_reference, status, amount: body.data.amount,
+      return { providerReference: reference, caseReference: body.data.refund_reference, refundId: body.data.id == null ? undefined : String(body.data.id), status, amount: body.data.amount,
         currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body,
         details: { amount: body.data.amount, currency, transactionId: transactionId === undefined ? undefined : String(transactionId),
           paymentReference: (typeof transaction === "object" ? transaction?.reference : undefined) ?? body.data.transaction_reference, note: body.data.merchant_note || undefined } };
