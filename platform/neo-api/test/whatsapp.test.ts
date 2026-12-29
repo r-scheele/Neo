@@ -9429,6 +9429,32 @@ test("with assistant tools on, a name survives a long chat and a photo reaches t
   });
 });
 
+test("with assistant tools on, the assistant takes a failed plan, an unnamed product and another shop", async () => {
+  await withWhatsAppDb(async (db) => {
+    let productQuery: string | undefined;
+    let broken = false;
+    const planner: ConversationPlanner = {
+      name: "assistant-follow-up",
+      plan: () => {
+        if (broken) throw new Error("planner down");
+        return { ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }), extractedEntities: productQuery ? { productQuery } : {} };
+      },
+      checkReply: approveReply,
+      converse: async () => "Here is a chat answer.",
+      assist: async (turn) => ({ reply: `Assistant: ${turn.message}`, toolsUsed: [], sourceUrls: [], latencyMs: 1 }),
+    };
+    const send = async (index: number, body: string) => (await ingestMockWhatsApp(db, `follow-up-${index}`, body, "+2348022299933", {
+      conversationPlanner: planner, assistantToolsEnabled: true,
+    })).outboundMessage?.body;
+
+    assert.equal(await send(1, "I'd like to buy something similar"), "Assistant: I'd like to buy something similar");
+    productQuery = "black sneakers";
+    assert.equal(await send(2, "black sneakers like these on Jumia"), "Assistant: black sneakers like these on Jumia");
+    broken = true;
+    assert.equal(await send(3, "Need to know the price"), "Assistant: Need to know the price");
+  });
+});
+
 test("a fresh search is only announced when an earlier search is replaced", async () => {
   await withWhatsAppDb(async (db) => {
     const phone = "+2348022299920";

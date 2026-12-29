@@ -852,15 +852,20 @@ export async function ingestWhatsAppWebhook(
     && !returnLaterContinueRequested
     && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
     && event.messageType === "text";
-  // With assistant tools on, the model reads the chat and answers ordinary turns, and shopping searches Neo has nothing for.
+  // With assistant tools on, the model reads the chat and answers ordinary turns, messages the planner failed on, and
+  // shopping requests Neo's catalogue cannot serve: no product named, nothing listed, or another shop asked for.
   const assistantTurn = input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
     && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
-    && ((plan.intent === "unknown" && plan.conversationalAct === "chat")
-      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview && !input.supplyComparisonEnabled
-        && Boolean(plan.extractedEntities?.productQuery?.trim())
-        && !(await searchPublishedProducts(db, plan.extractedEntities!.productQuery!.trim(), 1, now)).length))
+    && (Boolean(plannerRecovery)
+      || (plan.intent === "unknown" && plan.conversationalAct === "chat")
+      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
+        && (OUTSIDE_SHOP_PATTERN.test(event.body ?? "")
+          || !plan.extractedEntities?.productQuery?.trim()
+          // With supply comparison on, a named product with nothing listed is its to search for.
+          || (!input.supplyComparisonEnabled
+            && !(await searchPublishedProducts(db, plan.extractedEntities.productQuery.trim(), 1, now)).length))))
     ? await answerWithAssistant(db, conversationPlanner.assist, {
         event, commerceEnabled, now,
         chatSessionId: existingSession?.id,
@@ -9203,6 +9208,9 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   ];
   return assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}) });
 }
+
+/** The person asked about a shop that is not Neo, so Neo's own catalogue is not what they want. */
+const OUTSIDE_SHOP_PATTERN = /\b(?:jumia|konga|jiji|temu|aliexpress|amazon|shein)\b/i;
 
 const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
