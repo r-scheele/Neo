@@ -92,10 +92,12 @@ test("a video request without a usable range still gets the whole checked file",
   const head = await read({ range: "bytes=0-1" }, "HEAD");
   assert.deepEqual([head.status, head.body.length, head.header("content-length"), head.header("accept-ranges"), head.header("content-type")], [200, 0, String(video.length), "bytes", "video/mp4"]);
   assert.ok(seen.bytes <= 1, "HEAD does not read the file");
-  await files.remove(key);
-  const changed = Buffer.from(video); changed[100]! ^= 1;
-  await files.put(key, { contentType: "video/mp4", data: changed });
-  assert.equal((await read()).status, 404, "a whole answer is still checked against its hash");
+  for (const at of [100, video.length - 1]) {
+    const changed = Buffer.from(video); changed[at]! ^= 1;
+    await files.remove(key); await files.put(key, { contentType: "video/mp4", data: changed });
+    const refused = await read();
+    assert.deepEqual([refused.status, refused.body.toString()], [404, "Media unavailable."], `byte ${at} was changed: no video byte is sent before the whole file is checked`);
+  }
 });
 
 test("storage that does not give the exact part still gives a player the whole checked file", { timeout: 60_000 }, async context => {
@@ -121,9 +123,12 @@ test("storage that does not give the exact part still gives a player the whole c
   await assert.rejects(read({ range: "bytes=0-" }));
   assert.equal(logs.filter(line => line.includes("http.stream_failed")).length, 1);
   seen.beforeRead = async () => { seen.noExactPart = true; };
-  const changed = Buffer.from(video); changed[100]! ^= 1;
-  await files.remove(key); await files.put(key, { contentType: "video/mp4", data: changed });
-  assert.equal((await read({ range: "bytes=0-" })).status, 404, "the whole file is still checked against its hash");
+  for (const at of [100, video.length - 1]) {
+    const changed = Buffer.from(video); changed[at]! ^= 1;
+    await files.remove(key); await files.put(key, { contentType: "video/mp4", data: changed });
+    const refused = await read({ range: "bytes=0-" });
+    assert.deepEqual([refused.status, refused.body.length], [404, 0], `byte ${at} was changed: no video byte is sent before the whole file is checked`);
+  }
 });
 
 test("a viewer who leaves ends the storage read that still waits for them, also the first one", { timeout: 60_000 }, async context => {
@@ -149,9 +154,15 @@ test("every video range request is checked for access again, before and after th
   const { read, seen, path, db, listingId } = await videoServer(context);
   const range = "bytes=0-1", permit = (allowed: boolean) => db.execute("UPDATE homes_listings SET matched_video_permission=$1 WHERE id=$2", [allowed, listingId]);
   assert.equal((await read({ range })).status, 206);
-  for (const target of [`${path()}x`, path(Date.now() - 1)]) assert.equal((await read({ range }, "GET", target)).status, 404);
+  const refusal = async (asked: string, target = path()) => { const { status, body, response } = await read({ range: asked }, "GET", target); return [status, body.length, response.headers.get("content-type"), response.headers.get("content-range"), response.headers.get("etag"), seen.reads]; };
+  const refused = [404, 0, "text/plain; charset=utf-8", null, null, 0];
+  for (const target of [`${path()}x`, path(Date.now() - 1)]) {
+    assert.deepEqual(await refusal(range, target), refused, "Safari reads text as video data");
+    const person = await read({}, "GET", target);
+    assert.deepEqual([person.status, person.body.toString()], [404, "Media unavailable."], "a person still sees the message");
+  }
   await permit(false);
-  for (const asked of [range, "bytes=99999999-"]) { assert.equal((await read({ range: asked })).status, 404); assert.equal(seen.reads, 0); }
+  for (const asked of [range, "bytes=99999999-"]) assert.deepEqual(await refusal(asked), refused, "every refusal looks the same");
   assert.equal((await read({}, "HEAD")).status, 404);
   await permit(true);
   seen.beforeRead = async () => { await permit(false); };

@@ -19,7 +19,7 @@ type Proof = HomesRenterScope & { matchId: string; listingId: string; mediaId: s
 
 export const uuid = '[0-9a-f-]{36}';
 
-const noMedia: WebResponse = { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Media unavailable.', headers: { 'Cache-Control': 'private, no-store' } };
+const mediaUnavailable: WebResponse = { status: 404, contentType: 'text/plain; charset=utf-8', body: 'Media unavailable.', headers: { 'Cache-Control': 'private, no-store' } };
 
 /** The signal ends reads from storage once the viewer has gone. */
 export type MediaRequest = { head?: boolean; range?: string; ifRange?: string; signal?: AbortSignal };
@@ -128,6 +128,8 @@ export async function refreshHomesNativeMediaUrl(db: AppDatabase, url: URL, secr
 }
 
 export async function homesNativeMediaResponse(db: AppDatabase, env: RuntimeEnv, url: URL, storage?: UploadStorage, request: MediaRequest = {}): Promise<WebResponse> {
+  // Safari's player reads the text of a refused part as video data, and then often cannot go back to what it already has.
+  const noMedia = request.range ? { ...mediaUnavailable, body: '' } : mediaUnavailable;
   if (!env.HOMES_ENABLED || !env.AUTH_SESSION_SECRET) return noMedia;
   const allowed = await homesNativeMediaAllowed(db, url, env.AUTH_SESSION_SECRET);
   if (!allowed) return noMedia;
