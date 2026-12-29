@@ -156,6 +156,8 @@ export type PaymentProviderEvent = PaymentWebhookEvent | PaymentAdjustmentWebhoo
 
 export type PaymentRefundResult = {
   providerReference: string;
+  /** The provider's own id of the refund, only when its answer has one. `providerReference` can be another reference. */
+  refundId?: string;
   status: "pending" | "succeeded";
   rawPayload: unknown;
 };
@@ -394,7 +396,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         throw Object.assign(new Error(`Paystack refund failed: ${body?.message ?? response.statusText}`), { status: response.status });
       }
       const status = body.data.status === "processed" ? "succeeded" : "pending";
-      return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), status, rawPayload: body };
+      return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), refundId: body.data.id == null ? undefined : String(body.data.id), status, rawPayload: body };
     },
     async getRefundBalance(currency) {
       const response = await fetch(`${baseUrl}/balance`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal: AbortSignal.timeout(10_000) });

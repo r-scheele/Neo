@@ -422,8 +422,9 @@ export async function recoverStuckRefunds(db: AppDatabase, limit = 5): Promise<n
   return stuck.length;
 }
 
-/** Counts a refund that the provider made at once. */
+/** Keeps both names of a refund when the provider's answer has two, and counts a refund that the provider made at once. */
 async function recordRefundAnswer(db: AppDatabase, attempt: PaymentAdjustmentAttempt, result: PaymentRefundResult): Promise<void> {
+  await keepReportedNames(db, attempt.paymentId, attempt.provider, [result.providerReference, result.refundId]);
   if (result.status !== "succeeded") return;
   const { providerReference } = await getPayment(db, attempt.paymentId);
   await processPaymentAdjustmentEvent(db, {
@@ -545,13 +546,15 @@ export async function processPaymentAdjustmentEvent(
     const order = await getOrder(transaction, payment.orderId);
     if (payment.currency !== input.event.currency) return await recordConflict(transaction, input, payment, order, "Adjustment currency does not match the payment.");
     if (!["confirmed", "partially_refunded", "refunded"].includes(payment.status)) return await recordBeforePayment(transaction, input, payment, order);
+    // Only a success proves which names belong together. Neo can take a pending event of another refund for its own.
+    if (input.event.adjustmentType === "refund" && input.event.status === "succeeded") await keepReportedNames(transaction, payment.id, input.provider, [input.event.providerCaseReference, input.event.providerRefundId]);
     // An extra payment never paid for the order, so nothing below may change the order, its payout or the seller's balance.
     const isExtra = await isExtraPayment(transaction, payment.id);
     const allocation = await adjustmentAllocation(transaction, order, payment, isExtra);
     const { lost: lostBefore, hasEnded, hasOpened, isOpen } = await caseSoFar(transaction, payment.id, input.event);
     // Staff who say how a chargeback ended know the earlier losses, so this is not one of those again.
     const lost = input.isStaffResult ? [] : lostBefore;
-    const tellStaff = async (type: string, message: string, severity: "warning" | "critical" = "warning") => await createOperationsAlert(transaction, { type, entityType: "payment", entityId: `${payment.id}:${input.event.eventId}`, severity,
+    const tellStaff = async (type: string, message: string, severity: "warning" | "critical" = "warning", about = input.event.eventId) => await createOperationsAlert(transaction, { type, entityType: "payment", entityId: `${payment.id}:${about}`, severity,
       message: `${input.event.adjustmentType[0]!.toUpperCase()}${input.event.adjustmentType.slice(1)} ${input.event.providerCaseReference} on payment ${payment.id} for order ${order.orderNumber}: ${message}`,
       details: { provider: input.provider, eventId: input.event.eventId, amount: input.event.amount, currency: input.event.currency } });
     // Every case opens before it ends. An "opened" that Neo sees for the first time after the result is that one, and it comes late.
@@ -560,6 +563,10 @@ export async function processPaymentAdjustmentEvent(
       await tellStaff("provider_chargeback_opened_late", "the provider reported that it opened, but Neo already had its result. Neo took it as a late message and held nothing. Check with the provider that it is not open now.");
       return { outcome: "observed", payment, order };
     }
+    // Nothing else shows that the buyer may not have money that Neo counted as paid back. It is said before Neo looks which open refund this event ends. This changes no balance.
+    // There is one open alert for each counted refund, however often and under whatever name the provider reports it. "Needs attention" also comes as failed.
+    if (input.event.status === "failed") for (const { refund, amount } of await countedUnderNamesOf(transaction, payment.id, input.event)) await tellStaff("refund_failed_after_count",
+      `the provider reported that this refund of ${amountText(input.event)} failed or needs attention, but Neo had already counted ${amountText({ amount: Number(amount), currency: payment.currency })} for it as paid back. That stays counted. Check with the provider what happened. If the buyer does not get the money, they are still owed it, and a developer must correct Neo's records of this payment.`, "critical", refund);
     // Staff who count a refund were told about Neo's own one and say that this is another.
     const own = input.countedByStaff ? undefined : await findOwnRefund(transaction, payment.id, input.event, input.attemptId);
     const attempt = own?.attempt;
@@ -836,6 +843,38 @@ async function alertConflict(db: AppDatabase, { provider, event }: { provider: P
     message: `${note} The provider reported a ${event.adjustmentType} (${event.status}) of ${amountText(event)} on payment ${payment.id} for order ${order.orderNumber}, and Neo did not count it. ${same ? `${same} ` : ""}${
       await isExtraPayment(db, payment.id) ? "Refunds of this extra payment wait while this alert is open." : "The seller's payout and refunds of this payment wait while this alert is open."}`,
     details: { provider, eventId: event.eventId } });
+}
+
+const REFUND_NAMES_ACTION = "payment.refund_names_reported";
+/** What names a refund. The mark for "no reference" can be any refund of the payment, and an id that Paystack left empty comes as the text "null", so neither names one. */
+const realNames = (names: Array<string | undefined>) => [...new Set(names.filter((name): name is string => Boolean(name) && name !== "null" && !name!.startsWith(NO_REFUND_REFERENCE)))];
+/** The names that the provider itself gave to one refund, for each such refund of this payment. */
+const namesReportedTogether = async (db: AppDatabase, paymentId: string) => (await db.query<{ after_snapshot: string }>(
+  "SELECT after_snapshot FROM audit_logs WHERE entity_type = 'payment' AND entity_id = $1 AND action = $2 ORDER BY created_at, id", [paymentId, REFUND_NAMES_ACTION]))
+  .map((row) => (JSON.parse(row.after_snapshot) as { names?: string[] } | null)?.names ?? []);
+
+/** A refund can have a reference and a number, and the evidence has one of them. When a success, or the provider's answer when Neo sends a refund, has both, the audit log keeps them together. */
+async function keepReportedNames(db: AppDatabase, paymentId: string, provider: string, reported: Array<string | undefined>): Promise<void> {
+  const names = realNames(reported);
+  if (names.length < 2 || (await namesReportedTogether(db, paymentId)).some((known) => names.every((name) => known.includes(name)))) return;
+  await insertAuditLogAsync(db, { actor: { actorType: "provider", actorId: provider }, action: REFUND_NAMES_ACTION, entityType: "payment", entityId: paymentId, before: null, after: { names } });
+}
+
+/**
+ * The counted refunds that this event names, each with its own amount. Two names are sure: the one under which Neo counted the money, and the one in the
+ * provider's answer when Neo asked for the refund, which its command keeps. So is a name that the provider reported together with one of them. Neo's own refund
+ * can also have a name that Neo guessed from an event, or, in a recovered command, copied from such a guess.
+ */
+async function countedUnderNamesOf(db: AppDatabase, paymentId: string, event: PaymentAdjustmentWebhookEvent) {
+  const reported = realNames([event.providerCaseReference, event.providerRefundId]);
+  const names = realNames([...reported, ...(await namesReportedTogether(db, paymentId)).filter((known) => known.some((name) => reported.includes(name))).flat()]);
+  return await db.query<{ refund: string; amount: number | string }>(
+    `SELECT COALESCE(counted.payment_adjustment_attempt_id, counted.provider_case_reference) AS refund, SUM(counted.amount) AS amount
+     FROM payment_adjustment_evidence counted LEFT JOIN payment_adjustment_attempts attempt ON attempt.id = counted.payment_adjustment_attempt_id
+       LEFT JOIN outbox_commands command ON command.id = attempt.outbox_command_id AND command.response_json IS DISTINCT FROM '{"recovered":true}'
+     WHERE counted.payment_id = $1 AND counted.provider_status = 'succeeded' AND counted.outcome = 'applied'
+       AND (counted.provider_case_reference = ANY($2::text[]) OR command.provider_reference = ANY($2::text[]))
+     GROUP BY 1 ORDER BY 1`, [paymentId, names]);
 }
 
 /** One chargeback or refund can come under two case numbers. Neo cannot know that, so it warns when it already counted the same amount. */
