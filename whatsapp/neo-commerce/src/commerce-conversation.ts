@@ -1,5 +1,7 @@
+import { createOpenAiAssistant, type AssistantTool, type AssistantTurnResult, type AssistantTurnRunner } from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
+import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
@@ -7,10 +9,11 @@ import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../.
 import { catalogueOverview, catalogueSummaryForStore, getProductVariant, lockVariantStock, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
 import { createExternalCheckoutRoute, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
-import { createReorderCart, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
+import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
-import { type DeliveryMode } from "../../../platform/neo-api/src/shared/durable-queue";
+import { getOutboxCommand, type DeliveryMode } from "../../../platform/neo-api/src/shared/durable-queue";
+import type { WhatsAppSendCommandPayload } from "../../../platform/neo-api/src/shared/provider-runtime";
 import { createPlatformLifecycleRecorder } from "../../../platform/neo-api/src/shared/platform/domain-observability";
 import { listBuyerSavedIntents, notificationConsentForBuyer, saveBuyerIntent, setBuyerNotificationConsent, type NotificationPurpose } from "../../../platform/neo-api/src/shared/saved-intents";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
@@ -30,6 +33,7 @@ import { BuyerCheckoutFlowError, completeBuyerCheckoutFlowSession, createBuyerCh
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../../../platform/neo-api/src/shared/whatsapp-flow-token";
 import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "../../../platform/neo-api/src/commerce/seller-conversation-actions";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/neo-api/src/commerce/seller-auth";
+import { issueSellerHandoffPath } from "../../../platform/neo-api/src/commerce/seller-handoff-link";
 import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, cartLockKey, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
 import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
@@ -55,15 +59,21 @@ import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/s
 import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
-import { optional, required, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
+import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
 import { asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
+import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel } from "./commerce-bound-choices";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v5" as const;
+
+const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
 export const CONVERSATION_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v4" as const;
 
@@ -397,7 +407,8 @@ export function createOpenAiConversationPlanner(config: OpenAiConversationPlanne
     interpret: (output, input) => constrainConversationPlan(normalizeConversationPlan(output), input),
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
     schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
-  }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config) };
+  }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config),
+    assist: createOpenAiAssistant({ apiKey: config.apiKey ?? "", model: optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL, baseUrl: optional(config.baseUrl) ?? DEFAULT_OPENAI_API_BASE_URL }) };
 }
 
 export const mockCatalogueAiProvider: CatalogueAiProvider = {
@@ -435,6 +446,7 @@ export async function ingestWhatsAppWebhook(
     automatedCommerceWritesEnabled?: boolean;
     commerceEnabled?: boolean;
     webLookupEnabled?: boolean;
+    assistantToolsEnabled?: boolean;
     webLookupProvider?: WebLookupProvider;
     stagingCommerceEnv?: RuntimeEnv;
     assistantDialoguePolicyEnabled?: boolean;
@@ -521,7 +533,42 @@ export async function ingestWhatsAppWebhook(
   });
   const routeConversationIdentity = input.inboxEvent?.conversationKey ? `whatsapp:${input.inboxEvent.conversationKey}` : undefined;
   const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber, routeConversationIdentity);
-  const existingUserIdentity = event.forwarded || !commerceEnabled || webLookupLive
+  // Resolve an engine-rendered category-browse offer before any planner/model work, so a matched tap or
+  // typed reply (number, ordinal, exact label) performs no model call. Any later turn retires the offer.
+  const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
+  const categoryResolution: CommerceCategoryBrowseResolution = commerceEnabled
+    ? await resolveCommerceCategoryBrowseOffer(db, existingSession, event, now)
+    : { kind: "none" };
+  if (categoryResolution.kind === "stale_tap") {
+    return answerTapWithoutTurn(db, { event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent });
+  }
+  const boundChoice = commerceEnabled && categoryResolution.kind === "none"
+    ? await resolveTurnChoice(db, existingSession, event, now)
+    : { kind: "none" as const };
+  if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "expired_order_card") {
+    return answerTapWithoutTurn(db, {
+      event: { ...event, body: boundChoice.label },
+      provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
+      respond: boundChoice.kind === "repeat_tap"
+        ? (transaction, session) => repeatLastChoiceReplies(transaction, session, { provider, appUrl: input.appUrl, now, eventId: event.eventId })
+        : boundChoice.kind === "expired_order_card"
+          ? (transaction, session) => sendFreshOrderCard(transaction, session, {
+            provider, appUrl: input.appUrl, now, eventId: event.eventId, orderId: boundChoice.orderId,
+            tap: { controlId: event.body?.trim() ?? "", label: boundChoice.label },
+            prefix: "That button had expired, so here is the order as it is now.",
+          })
+          : (transaction, session) => sendOutOfDateReply(transaction, session, provider, STALE_CHOICE_REPLY, now),
+    });
+  }
+  // The stored message keeps what was typed (a bound tap keeps its row's own reply); only the parsers see the resolved value.
+  // A tap during a support hold is stored as its label. The parsers still see the control id, so nothing runs on it.
+  const inboundBody = boundChoice.kind === "matched" && boundChoice.tapped ? boundChoice.reply
+    : boundChoice.kind === "held_tap" ? boundChoice.label : event.body;
+  // An order card names its order, so a quiet spell does not drop the selection its button needs.
+  const keepsOrderCard = boundChoice.kind === "matched" && boundChoice.tapped && boundChoice.orderCard;
+  if (categoryResolution.kind === "matched") event = { ...event, body: categoryResolution.reply };
+  if (boundChoice.kind === "matched") event = { ...event, body: boundChoice.reply };
+  const existingUserIdentity = event.forwarded || !commerceEnabled || webLookupLive || input.assistantToolsEnabled
     ? await db.queryOne<{ id: string; identity_state: string }>("SELECT id, identity_state FROM users WHERE phone_number = $1", [event.fromPhoneNumber])
     : undefined;
   const existingSenderMerchant = commerceEnabled && event.forwarded && existingUserIdentity
@@ -570,7 +617,7 @@ export async function ingestWhatsAppWebhook(
       throw new WhatsAppFlowContractError("unknown_flow_key", `Unknown WhatsApp Flow key: ${suppliedFlowKey ?? "[missing]"}.`);
     }
   }
-  const planningSession = existingSession ? conversationSessionForPlanning(existingSession, now) : undefined;
+  const planningSession = existingSession ? conversationSessionForPlanning(existingSession, keepsOrderCard ? existingSession.lastMessageAt : now) : undefined;
   // Read from the same switches the handlers below obey, so Neo only describes what this chat can do right now.
   const chatCapabilities = commerceChatCapabilities({
     commerceEnabled,
@@ -788,8 +835,8 @@ export async function ingestWhatsAppWebhook(
   const awaitingTypedStep = Boolean(pendingOrderConfirmation || pendingGroupDealConfirmation || pendingOrderRemedyConfirmation || pendingPrivacyDeletionConfirmation || pendingPrivacyDeletionCancellation)
     || activeShopNameChange
     || Boolean(commerceEnabled && existingSession && awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now));
-  const webLookupCandidate = (!commerceEnabled || plan.intent === "unknown")
-    && !pureGreetingRequested
+  // Turns that may be answered or searched outside a workflow. A pending step, choice or protected request never is.
+  const openTurn = !pureGreetingRequested
     && !input.lateEvent
     && !supportRequested
     && !conversationSupportHold
@@ -804,7 +851,23 @@ export async function ingestWhatsAppWebhook(
     && !hasSensitiveIdentityEvent(event)
     && !returnLaterContinueRequested
     && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
-    && event.messageType === "text"
+    && event.messageType === "text";
+  // With assistant tools on, the model reads the chat and answers ordinary turns, and shopping searches Neo has nothing for.
+  const assistantTurn = input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
+    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
+    && ((plan.intent === "unknown" && plan.conversationalAct === "chat")
+      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview && !input.supplyComparisonEnabled
+        && Boolean(plan.extractedEntities?.productQuery?.trim())
+        && !(await searchPublishedProducts(db, plan.extractedEntities!.productQuery!.trim(), 1, now)).length))
+    ? await answerWithAssistant(db, conversationPlanner.assist, {
+        event, commerceEnabled, now,
+        chatSessionId: existingSession?.id,
+        webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
+      })
+    : undefined;
+  const webLookupCandidate = !assistantTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
         commerceEnabled,
@@ -813,7 +876,10 @@ export async function ingestWhatsAppWebhook(
         hasMedia: Boolean(event.media),
       })
     : undefined;
-  let preparedWebLookupReply: WebLookupReplyResult | undefined;
+  // Both kinds of reply answer the turn outright, leaving workflow state as it was.
+  let preparedWebLookupReply: WebLookupReplyResult | undefined = assistantTurn
+    ? { body: assistantTurn.reply, source: "sources", sourceUrls: assistantTurn.sourceUrls, latencyMs: assistantTurn.latencyMs }
+    : undefined;
   if (webLookupCandidate) {
     if (existingUserIdentity && existingUserIdentity.identity_state !== "active") {
       preparedWebLookupReply = {
@@ -840,6 +906,8 @@ export async function ingestWhatsAppWebhook(
         },
       });
     }
+  }
+  if (preparedWebLookupReply) {
     plan = { ...plan, intent: "unknown", requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
     route = routeFromConversationPlan(plan);
@@ -895,8 +963,9 @@ export async function ingestWhatsAppWebhook(
     ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }) }
     : undefined;
 
+  const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [] };
   try {
-    return await db.transaction(async (transaction) => {
+    return await choicesByTurn.run(turnChoices, () => db.transaction(async (transaction) => {
     const duplicate = await transaction.queryOne<WebhookEventRow>(
       "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
       [provider.name, event.eventId],
@@ -909,8 +978,16 @@ export async function ingestWhatsAppWebhook(
     }
 
     const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity);
+    // The reply was resolved before this transaction; retry if the conversation moved on since then.
+    if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
+      throw new Error("Conversation state conflict; retry this inbox event.");
+    }
+    if (boundChoice.kind === "matched" && session.stateVersion !== existingSession?.stateVersion) {
+      throw new Error("Conversation state conflict; retry this inbox event.");
+    }
+    turnChoices.sessionId = session.id;
     const storedMetadata = readChatMetadata(session);
-    const activeMetadata: ChatMetadata = !commerceEnabled ? {} : pureGreetingRequested || categoryBrowseRequested
+    const activeMetadata: ChatMetadata = !commerceEnabled ? {} : pureGreetingRequested || categoryBrowseRequested || keepsOrderCard
       ? storedMetadata
       : activeConversationMetadata(storedMetadata, session.lastMessageAt, now);
     const sellerAttentionRequested = commerceEnabled
@@ -1694,7 +1771,7 @@ export async function ingestWhatsAppWebhook(
       provider.name,
       required(event.providerMessageId, "Provider message id"),
       event.messageType,
-      nullable(event.body),
+      nullable(inboundBody),
       nullable(event.mediaUrl),
       parsedIntent,
       nullable(plan.providerResponseId),
@@ -2003,16 +2080,21 @@ export async function ingestWhatsAppWebhook(
       currentIntent = preserved ? (chatIntentValue(session.currentIntent) ?? "buyer_discovery") : "buyer_discovery";
       roleContext = preserved ? session.roleContext : "buyer";
       state = preserved ? session.state : "buyer_discovery_search";
-      nextMetadata = preserved
-        ? metadata
-        : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } };
+      // With a step waiting on an answer, send the plain list so a later number still answers that step.
+      const browseCatalogue = await listedCatalogue(transaction, now);
+      const renderedCategoryBrowse = !preserved && !hasUnfinishedDraft(activeMetadata) ? renderCategoryBrowseOffer(session, browseCatalogue, event.eventId, now) : undefined;
+      nextMetadata = {
+        ...(preserved ? metadata : { ...metadata, buyerDiscovery: { step: "results", recommendations: [] } }),
+        ...(renderedCategoryBrowse ? { presentation: { ...metadata.presentation, categoryBrowseOffer: renderedCategoryBrowse.offer } } : {}),
+      };
       outboundMessage = await insertOutboundWhatsAppMessage(
         transaction,
         session,
         provider,
-        categoryBrowseMessage(await listedCatalogue(transaction, now)),
+        renderedCategoryBrowse?.content ?? categoryBrowseMessage(browseCatalogue),
         now,
       );
+      if (renderedCategoryBrowse) nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, categoryBrowseMessageId: outboundMessage.id } };
     } else if (isPrivacyRequest) {
       currentIntent = "privacy_request";
       roleContext = roleContextForUser(user);
@@ -2259,7 +2341,8 @@ export async function ingestWhatsAppWebhook(
     } else if (isWebLookupTurn && preparedWebLookupReply) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
       roleContext = commerceEnabled ? session.roleContext : "unknown";
-      state = commerceEnabled ? session.state : "web_lookup_answered";
+      // A step left waiting before the chat went quiet is not revived by an assistant answer.
+      state = !commerceEnabled ? "web_lookup_answered" : assistantTurn && isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedWebLookupReply.body), now);
@@ -2938,6 +3021,7 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
+      ...(assistantTurn ? { assistant: { tools: assistantTurn.toolsUsed, latencyMs: assistantTurn.latencyMs } } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -3099,6 +3183,38 @@ export async function ingestWhatsAppWebhook(
       [now, provider.name, event.eventId],
     );
 
+    // The offer that was open when this turn arrived is cleared, so a later "2" or "the first one" cannot
+    // pick a stale category. A list rendered during this turn has a new offer id and is kept.
+    if (openCategoryOfferId && nextMetadata.presentation?.categoryBrowseOffer?.offerId === openCategoryOfferId) {
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, categoryBrowseOffer: undefined } };
+    }
+    // New bound choices are tied to the records this turn leaves selected; a used consequential one is retired.
+    const shownBefore = storedMetadata.presentation;
+    const used = boundChoice.kind === "matched" ? boundChoice : undefined;
+    if (turnChoices.sent) {
+      const { offer, messageId: choiceMessageId } = turnChoices.sent;
+      // A greeting's Continue / Cancel does not replace the list or card it interrupts.
+      const heldChoiceOffer = !pureGreetingRequested ? undefined
+        : shownBefore?.choiceFromGreeting ? shownBefore.heldChoiceOffer : shownBefore?.choiceOffer;
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, choiceOffer: { ...offer, version: choiceSubjectVersion(nextMetadata, offer) }, choiceMessageId, choiceFromGreeting: pureGreetingRequested || undefined, heldChoiceOffer } };
+    } else if (used?.retire) {
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, ...(used.offerId === shownBefore?.heldChoiceOffer?.offerId
+        ? { heldChoiceOffer: undefined }
+        : { choiceOffer: undefined, choiceMessageId: undefined }) } };
+    }
+    if (used?.tapped || shownBefore?.lastChoiceTap) {
+      // The order this tap was about: the one its card showed, or the one it opened.
+      const orderBefore = storedMetadata.sellerOrders?.selectedOrderId;
+      const orderAfter = nextMetadata.sellerOrders?.selectedOrderId;
+      const orderId = used?.orderCard ? orderBefore : orderAfter !== orderBefore ? orderAfter : undefined;
+      const lastChoiceTap = used?.tapped
+        ? { controlId: used.controlId, label: used.label, stateVersion: session.stateVersion + 1, at: now, messageIds: turnChoices.messageIds, ...(orderId ? { orderId, orderCard: await orderCardDigest(transaction, orderId) } : {}) }
+        : undefined;
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, lastChoiceTap } };
+    }
+    // Anything sent from here on would have no stored offer, so it keeps its own ids.
+    turnChoices.sessionId = undefined;
+
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
        SET user_id = $1, role_context = $2, current_intent = $3, state = $4, metadata_json = $5, last_message_at = $6,
@@ -3158,7 +3274,7 @@ export async function ingestWhatsAppWebhook(
       },
     });
     return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
-    });
+    }));
   } catch (error) {
     await recordConversationProcessingFailure(db, {
       provider: provider.name,
@@ -3933,7 +4049,7 @@ async function advanceSellerOrders(
             securePageMessage(
               `Before accepting ${sellerOrderName(order)}, add a private courier handoff point. It can be a home, workspace, warehouse, agreed rider pickup point, or drop-off point. Buyers will not see it as a public shop address.`,
               "Add handoff point",
-              sellerVerifyPath(challenge, { returnTo: "/seller/handoff" }),
+              sellerVerifyPath(challenge, { returnTo: await issueSellerHandoffPath(db, { merchantId: merchant.id, orderId: order.id, now: input.now }) }),
               input.appUrl,
             ),
           ),
@@ -8938,9 +9054,15 @@ async function insertOutboundWhatsAppMessage(
   message: WhatsAppOutboundMessageContent,
   now: string,
 ): Promise<MessageEventRecord> {
-  const outboundMessage = normalizeOutboundMessage(session, message);
+  const turn = choicesByTurn.getStore();
+  const bound = turn?.sessionId === session.id
+    ? bindChoices(message, { sessionId: session.id, seed: `${turn.eventId}:${++turn.sends}`, now, ttlMs: ACTIVE_CONVERSATION_TTL_MS })
+    : undefined;
+  const outboundMessage = normalizeOutboundMessage(session, bound?.content ?? message);
   const delivery = await provider.sendMessage(outboundMessage);
   const messageId = createSortableId(new Date(now));
+  if (turn && bound) turn.sent = { offer: bound.offer, messageId };
+  if (turn?.sessionId === session.id) turn.messageIds.push(messageId);
   const body = outboundMessageBody(outboundMessage);
 
   await db.execute(
@@ -9008,6 +9130,80 @@ async function latestInboundMessageBody(db: AppDatabase, chatSessionId: string):
  * under a legal hold keeps the messages, and the number's next account inherits the session. Nothing older than the
  * account, or than the retention window, is read.
  */
+/**
+ * True when nothing is waiting on this person: no workflow step, no shown choice and no wording that names earlier work.
+ * The assistant answers only then, so it can never swallow a reply a handler is expecting.
+ */
+function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: string | undefined, now: string): boolean {
+  if (parseBuyerProductReference(body) || parseBuyerGoalTerminalRequest(body) || parseBuyerWorkflowReference(body) || parseSellerWorkflowReference(body)
+    || isSellerAttentionRequest(body) || isCommerceDisabledRequest({ body, routeIntent: "unknown", hasCommercePayload: false })) return false;
+  if (!session) return true;
+  const metadata = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+  const waiting = [metadata.sellerRegistration, metadata.productCreation, metadata.sellerOrders, metadata.sellerCustomers, metadata.buyerReturn]
+    .some((workflow) => workflow && !["completed", "submitted"].includes(workflow.step));
+  // A finished purchase keeps its recommendations on record; they are no longer a choice on screen.
+  const shown = !["ordered", "paid"].includes(metadata.buyerDiscovery?.step ?? "")
+    && (metadata.buyerDiscovery?.recommendations?.length || metadata.buyerDiscovery?.externalRecommendations?.length);
+  return !waiting && !shown && (BUYER_BROWSE_IDLE_STATES.has(session.state) || isInactiveConversation(session.lastMessageAt, now));
+}
+
+/** Runs one assistant turn with the tools this chat is allowed, bound to the person who sent the message. */
+async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner, turn: {
+  event: { eventId: string; body?: string; fromPhoneNumber: string; channelRoute?: Parameters<typeof findOrCreateWhatsAppUser>[3] };
+  commerceEnabled: boolean;
+  now: string;
+  chatSessionId?: string;
+  webLookupProvider?: WebLookupProvider;
+}): Promise<AssistantTurnResult | undefined> {
+  const message = turn.event.body?.trim();
+  if (!message || message.length > 1_000) return undefined;
+  // A first message may need a search. Bind every read to its owner.
+  const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
+  const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
+  if (identity?.identity_state !== "active") return undefined;
+  const history = turn.chatSessionId
+    ? await readConversationHistory(db, turn.chatSessionId, turn.event.fromPhoneNumber, turn.now).catch(() => undefined)
+    : undefined;
+  const provider = turn.webLookupProvider;
+  let searches = 0;
+  const tools: AssistantTool[] = [
+    ...(provider ? [{
+      name: "web_search" as const,
+      web: true,
+      description: "Search the public web. Returns page titles, short extracts and links.",
+      argument: { name: "query", description: "What to search for, without names, phone numbers or other personal details." },
+      async run(query: string) {
+        searches += 1;
+        const found = await provider.lookup({
+          query, participantUserId: owner.id, messageEventId: `${turn.event.eventId}:${searches}`, now: turn.now,
+          ...(turn.chatSessionId ? { chatSessionId: turn.chatSessionId } : {}),
+        });
+        if (found.status !== "ok") return { output: { error: `Web search is unavailable (${found.reason}).` } };
+        const sources = found.sources.filter(({ sourceUrl }) => /^https:\/\/\S+$/.test(sourceUrl)).slice(0, 3);
+        return { output: { results: sources.map(({ sourceUrl, title, snippet }) => ({ url: sourceUrl, title, extract: snippet })) }, urls: sources.map(({ sourceUrl }) => sourceUrl) };
+      },
+    }] : []),
+    ...(turn.commerceEnabled ? [{
+      name: "search_neo_catalogue" as const,
+      description: "Search products listed for sale on Neo right now.",
+      argument: { name: "query", description: "Product name or category." },
+      async run(query: string) {
+        const found = query ? await searchPublishedProducts(db, query, 5, turn.now) : [];
+        return { output: { products: found.map((item) => ({ title: item.product.title, variant: item.variant.name, price: formatNaira(item.variant.price), shop: item.storeName, inStock: item.availableForSale })) } };
+      },
+    }, {
+      name: "list_my_orders" as const,
+      private: true,
+      description: "This person's own most recent Neo orders.",
+      async run() {
+        const orders = await listBuyerOrders(db, owner.id, 5);
+        return { output: { orders: orders.map((order) => ({ number: order.orderNumber, shop: order.merchantName, items: order.itemTitles, total: formatNaira(order.total), status: order.status, payment: order.paymentStatus, delivery: order.shipmentStatus, placed: order.createdAt })) } };
+      },
+    }] : []),
+  ];
+  return assist({ message, history, tools, now: turn.now });
+}
+
 async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, now: string): Promise<ConversationHistory | undefined> {
   const owner = await db.queryOne<{ created_at: string }>(
     `SELECT users.created_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
@@ -9047,7 +9243,7 @@ function conversationSessionForPlanning(
       roleContext: "unknown",
       currentIntent: "unknown",
       state: "identified",
-      metadata: resetEphemeralConversationMetadata(readChatMetadata(session)),
+      metadata: withoutBoundChoiceState(resetEphemeralConversationMetadata(readChatMetadata(session))),
     };
   }
 
@@ -9055,7 +9251,7 @@ function conversationSessionForPlanning(
     roleContext: session.roleContext,
     currentIntent: session.currentIntent,
     state: session.state,
-    metadata: session.metadata,
+    metadata: withoutBoundChoiceState(readChatMetadata(session)),
   };
 }
 
@@ -9314,7 +9510,7 @@ async function activeWorkflowGreetingMessage(
   if (input.session.roleContext === "seller") {
     return sellerActionMenuMessage(`${input.prefix}\n\nYour seller workflow is unchanged.`);
   }
-  return buyerActionMenuMessage(`${input.prefix}\n\nYour shopping workflow is unchanged.`);
+  return buyerActionMenuMessage(`${input.prefix}\n\nNothing has changed.`);
 }
 
 async function sellerReturnLaterRecapMessage(
@@ -10808,7 +11004,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
       action: "none",
       selectionIndex: 0,
       needsClarification: true,
-      clarificationQuestion: ASK_BUYING_OR_SELLING,
+      clarificationQuestion: clarificationQuestion("unknown"),
     };
   }
 
@@ -12418,6 +12614,340 @@ function categoryBrowseMessage(overview: CatalogueOverview, body?: string): What
   ]);
 }
 
+const CATEGORY_BROWSE_OFFER_PURPOSE = "commerce:discovery:browse-categories";
+const CATEGORY_BROWSE_VERSION = "1";
+/** Marks a control id as ours, so a tap on a retired list is recognised after its offer is gone. */
+const CATEGORY_BROWSE_OFFER_ID_PREFIX = "cbrowse-";
+const CATEGORY_BROWSE_OFFER_TTL_MS = 15 * 60_000;
+
+/** The same categories the plain menu offers: those with something listed, then group deals. */
+function categoryBrowseInteraction(overview: CatalogueOverview, scope: InteractionScope, expiresAt: string): Interaction | undefined {
+  const menu = categoryBrowseMessage(overview);
+  if (typeof menu === "string" || menu.messageType !== "interactive" || menu.interactive?.type !== "list") return undefined;
+  const rows = menu.interactive.sections.flatMap((section) => section.rows);
+  const choices: InteractionChoice[] = rows.map((row, index) => ({
+    key: `category-${index + 1}`,
+    label: row.title,
+    description: row.description,
+    action: { id: CATEGORY_BROWSE_OFFER_PURPOSE, args: { reply: row.id } },
+    effect: "read",
+  }));
+  return {
+    version: CATEGORY_BROWSE_VERSION,
+    purpose: CATEGORY_BROWSE_OFFER_PURPOSE,
+    body: menu.body ?? "Pick a category, or type what you’re looking for.",
+    choices,
+    scope,
+    expiresAt,
+  };
+}
+
+/** Renders the category browse list through the engine and returns the payload plus the offer to store. */
+function renderCategoryBrowseOffer(session: ChatSessionRecord, overview: CatalogueOverview, sourceEventId: string, now: string): { content: WhatsAppOutboundMessageContent; offer: PresentationOffer } | undefined {
+  const scope: InteractionScope = { participant: session.id, workspace: "neo", goal: CATEGORY_BROWSE_OFFER_PURPOSE };
+  const expiresAt = new Date(Date.parse(now) + CATEGORY_BROWSE_OFFER_TTL_MS).toISOString();
+  const offerId = `${CATEGORY_BROWSE_OFFER_ID_PREFIX}${createHash("sha256").update(`${session.id}:${sourceEventId}`).digest("hex").slice(0, 32)}`;
+  const interaction = categoryBrowseInteraction(overview, scope, expiresAt);
+  if (!interaction) return undefined;
+  const rendered = renderPresentation(interaction, DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, {
+    deliveryEligibility: { mode: "in_session" },
+    offerId,
+    now,
+    listButtonText: "Browse categories",
+  });
+  if (rendered.status !== "rendered") return undefined;
+  const content: WhatsAppOutboundMessageContent = rendered.payload.messageType === "interactive" && rendered.payload.body === undefined && rendered.payload.interactive?.body
+    ? { ...rendered.payload, body: rendered.payload.interactive.body }
+    : rendered.payload;
+  return { content, offer: rendered.offer };
+}
+
+/** What each inbound turn's transaction sends to its own chat; the bound offer is stored when the turn commits. */
+type TurnChoices = { sessionId?: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string }; messageIds: string[] };
+const choicesByTurn = new AsyncLocalStorage<TurnChoices>();
+const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anything. Ask again for a fresh one, or type what you want to do.";
+
+type TurnChoice =
+  | { kind: "matched"; reply: string; label: string; controlId: string; offerId: string; tapped: boolean; retire: boolean; orderCard: boolean }
+  | { kind: "stale_tap" | "repeat_tap" | "held_tap"; label: string }
+  | { kind: "expired_order_card"; label: string; orderId: string }
+  | { kind: "none" };
+
+/**
+ * A tap on a bound row or button resolves only while the records it was shown for are still the current ones.
+ * A typed exact label also needs that message to be the latest thing Neo said.
+ */
+async function resolveTurnChoice(
+  db: AppDatabase,
+  session: ChatSessionRecord | undefined,
+  event: WhatsAppInboundWebhookEvent,
+  now: string,
+): Promise<TurnChoice> {
+  const body = event.body?.trim() ?? "";
+  const tapped = isBoundControlId(body);
+  const metadata = session ? readChatMetadata(session) : undefined;
+  const presentation = metadata?.presentation;
+  const current = presentation?.choiceOffer;
+  if (!tapped && (!current || event.messageType !== "text")) return { kind: "none" };
+
+  const offers = [current, presentation?.heldChoiceOffer].filter((offer): offer is PresentationOffer => Boolean(offer));
+  const last = presentation?.lastChoiceTap;
+  const label = (tapped ? tappedLabel(offers, body) ?? (last?.controlId === body ? last.label : undefined) : body) ?? "An earlier option";
+  // While support holds the conversation, the normal paused path handles the message.
+  if (session && (session.automationStatus === "paused" || (await openSupportCaseForSession(db, session.id))?.automationScope === "conversation")) {
+    return tapped ? { kind: "held_tap", label } : { kind: "none" };
+  }
+  // The same tap again with nothing in between: it was already acted on.
+  if (tapped && session && last?.controlId === body && last.stateVersion === session.stateVersion
+      && Date.parse(now) - Date.parse(last.at) < ACTIVE_CONVERSATION_TTL_MS) {
+    return { kind: "repeat_tap", label };
+  }
+
+  const offer = tapped
+    ? offers.find((item) => item.offerId === offerIdFromControlId(body))
+    : await isLatestReply(db, session!.id, presentation?.choiceMessageId) ? current : undefined;
+  const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
+  if (choice?.status === "resolved") {
+    return { kind: "matched", reply: choice.reply, label, controlId: body, offerId: offer!.offerId, tapped: choice.tapped, retire: choice.retire, orderCard: choice.orderCard };
+  }
+  if (choice?.status === "expired_order_card") return { kind: "expired_order_card", label, orderId: choice.orderId };
+  return tapped ? { kind: "stale_tap", label } : { kind: "none" };
+}
+
+/** A reply to a tap that runs no turn. `supersedes` lets it replace any reply still waiting to be delivered. */
+type TapReply = { outboundMessage?: MessageEventRecord; supersedes: boolean };
+
+async function sendOutOfDateReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, body: string, now: string): Promise<TapReply> {
+  return { outboundMessage: await insertOutboundWhatsAppMessage(db, session, provider, textInputPrompt(body), now), supersedes: true };
+}
+
+/** A sent reply's delivery state, and what is needed to send it again. */
+async function readSentReply(db: AppDatabase, messageId: string): Promise<{ pending: boolean; content?: WhatsAppOutboundMessageContent }> {
+  const row = await db.queryOne<{ raw_payload: string | null }>("SELECT raw_payload FROM message_events WHERE id = $1", [messageId]);
+  const raw = row?.raw_payload ? JSON.parse(row.raw_payload) as Partial<WhatsAppOutboundMessagePayload> & { commandId?: string } : undefined;
+  if (raw?.commandId) {
+    const command = await getOutboxCommand<WhatsAppSendCommandPayload>(db, raw.commandId);
+    // Erasure empties the payload, so an erased reply has nothing to send again.
+    const { message, failureFallback } = command.payload;
+    if (!message) return { pending: false };
+    const { toPhoneNumber, channelAddress, commandContext, ...content } = message;
+    return {
+      pending: ["pending", "processing", "retry"].includes(command.status),
+      content: { ...content, ...(failureFallback ? { deliveryFailureFallback: failureFallback } : {}) },
+    };
+  }
+  // Direct delivery is local only; the mock provider echoes the message back.
+  if (!raw?.messageType) return { pending: false };
+  const { messageType, body, mediaUrl, fileName, location, interactive } = raw;
+  return { pending: false, content: { messageType, body, mediaUrl, fileName, location, interactive } };
+}
+
+/** What the order's card shows now: status, payment, shipment, quote and next action. */
+async function orderCardDigest(db: AppDatabase, orderId: string): Promise<string> {
+  const order = await getOrder(db, orderId);
+  const card = await sellerOrderDetailMessage(db, await getMerchant(db, order.merchantId), order);
+  return createHash("sha256").update(JSON.stringify(card)).digest("hex");
+}
+
+/**
+ * A second tap runs nothing. A reply still queued is left to arrive. A delivered one is sent again only while it is
+ * the latest thing Neo said and its order's card would read the same; otherwise the order is shown as it is now.
+ */
+async function repeatLastChoiceReplies(
+  db: AppDatabase,
+  session: ChatSessionRecord,
+  input: { provider: WhatsAppProvider; appUrl?: string; now: string; eventId: string },
+): Promise<TapReply> {
+  const metadata = readChatMetadata(session);
+  const last = metadata.presentation?.lastChoiceTap;
+  if (!last?.messageIds.length) return { supersedes: false };
+  const replies: Awaited<ReturnType<typeof readSentReply>>[] = [];
+  for (const messageId of last.messageIds) replies.push(await readSentReply(db, messageId));
+  if (replies.some((reply) => reply.pending)) return { supersedes: false };
+
+  const current = await isLatestReply(db, session.id, last.messageIds.at(-1))
+    && (!last.orderId || (await orderCardDigest(db, last.orderId)) === last.orderCard)
+    && replies.every((reply) => reply.content);
+  if (!current) {
+    return last.orderId
+      ? sendFreshOrderCard(db, session, { ...input, orderId: last.orderId, tap: last, prefix: "You already tapped that, so here is the order as it is now." })
+      : sendOutOfDateReply(db, session, input.provider, STALE_CHOICE_REPLY, input.now);
+  }
+  let outboundMessage: MessageEventRecord | undefined;
+  const messageIds: string[] = [];
+  for (const reply of replies) {
+    outboundMessage = await insertOutboundWhatsAppMessage(db, session, input.provider, reply.content!, input.now);
+    messageIds.push(outboundMessage.id);
+  }
+  await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [
+    JSON.stringify({ ...metadata, presentation: { ...metadata.presentation, lastChoiceTap: { ...last, messageIds } } }),
+    session.id,
+  ]);
+  return { outboundMessage, supersedes: true };
+}
+
+/** The order as it stands now, with buttons that work again, sent in place of running an old tap. */
+async function sendFreshOrderCard(
+  db: AppDatabase,
+  session: ChatSessionRecord,
+  input: { provider: WhatsAppProvider; appUrl?: string; now: string; eventId: string; orderId: string; tap: { controlId: string; label: string }; prefix: string },
+): Promise<TapReply> {
+  const merchant = session.userId ? await merchantForOwner(db, session.userId) : undefined;
+  const order = merchant ? (await ordersForMerchant(db, merchant.id)).find((item) => item.id === input.orderId) : undefined;
+  if (!merchant || !order) return sendOutOfDateReply(db, session, input.provider, STALE_CHOICE_REPLY, input.now);
+
+  const turn: TurnChoices = { sessionId: session.id, eventId: input.eventId, sends: 0, messageIds: [] };
+  const outboundMessage = await choicesByTurn.run(turn, async () => insertOrderContextMessage(
+    db, { session, provider: input.provider, appUrl: input.appUrl, now: input.now }, order,
+    await sellerOrderDetailMessage(db, merchant, order, input.prefix),
+  ));
+  const stored = readChatMetadata(session);
+  const metadata: ChatMetadata = { ...stored, sellerOrders: { step: "selected", selectedOrderId: order.id, selectedOrderNumber: order.orderNumber } };
+  metadata.presentation = {
+    ...stored.presentation,
+    choiceOffer: turn.sent ? { ...turn.sent.offer, version: choiceSubjectVersion(metadata, turn.sent.offer) } : undefined,
+    choiceMessageId: turn.sent?.messageId,
+    choiceFromGreeting: undefined,
+    heldChoiceOffer: undefined,
+    // The same button again repeats this card rather than calling it out of date.
+    lastChoiceTap: { controlId: input.tap.controlId, label: input.tap.label, stateVersion: session.stateVersion + 1, at: input.now, messageIds: turn.messageIds, orderId: order.id, orderCard: await orderCardDigest(db, order.id) },
+  };
+  const updated = await db.execute(
+    `UPDATE chat_sessions SET role_context = 'seller', current_intent = 'seller_orders', state = 'seller_orders_selected',
+       metadata_json = $1, last_message_at = $2, state_version = state_version + 1 WHERE id = $3 AND state_version = $4`,
+    [JSON.stringify(metadata), input.now, session.id, session.stateVersion],
+  );
+  if (Number(updated.changes) !== 1) throw new Error("Conversation state conflict; retry this inbox event.");
+  return { outboundMessage, supersedes: true };
+}
+
+/** True when nothing was sent after this message. Messages of one turn share a timestamp. */
+async function isLatestReply(db: AppDatabase, chatSessionId: string, messageId: string | undefined): Promise<boolean> {
+  if (!messageId) return false;
+  const row = await db.queryOne<{ id: string }>(
+    `SELECT shown.id FROM message_events shown
+     WHERE shown.id = $1 AND shown.chat_session_id = $2 AND NOT EXISTS (
+       SELECT 1 FROM message_events later
+       WHERE later.chat_session_id = $2 AND later.direction = 'outbound' AND later.created_at > shown.created_at
+     )`,
+    [messageId, chatSessionId],
+  );
+  return Boolean(row);
+}
+
+type CommerceCategoryBrowseResolution =
+  | { kind: "matched"; reply: string }
+  | { kind: "stale_tap" }
+  | { kind: "none" };
+
+/**
+ * Resolves a reply against the stored category-browse offer. A matched choice is handed back as the value
+ * the existing parser recognises (its `args.reply`). A tap on any other category list (retired, expired,
+ * superseded or another participant's) is stale. Everything else is an ordinary message.
+ */
+async function resolveCommerceCategoryBrowseOffer(
+  db: AppDatabase,
+  session: ChatSessionRecord | undefined,
+  event: WhatsAppInboundWebhookEvent,
+  now: string,
+): Promise<CommerceCategoryBrowseResolution> {
+  // While support holds the conversation, the normal paused path handles the message.
+  if (session && (session.automationStatus === "paused" || (await openSupportCaseForSession(db, session.id))?.automationScope === "conversation")) return { kind: "none" };
+  const body = event.body?.trim() ?? "";
+  const tappedId = event.messageType === "interactive" && offerIdFromControlId(body)?.startsWith(CATEGORY_BROWSE_OFFER_ID_PREFIX) ? body : undefined;
+  const offer = session ? readChatMetadata(session).presentation?.categoryBrowseOffer : undefined;
+  const resolution = session && offer && (event.messageType === "text" || event.messageType === "interactive")
+    && await isCategoryBrowsePromptCurrent(db, session)
+    ? resolveOfferReply(offer, tappedId ? { tappedId } : { text: body }, {
+        participant: session.id,
+        workspace: "neo",
+        goal: CATEGORY_BROWSE_OFFER_PURPOSE,
+        subjectVersion: CATEGORY_BROWSE_VERSION,
+        currentOfferId: offer.offerId,
+        now,
+      })
+    : undefined;
+
+  if (resolution?.status === "resolved") {
+    const reply = resolution.choice.action.args.reply;
+    return { kind: "matched", reply: typeof reply === "string" ? reply : resolution.choice.label };
+  }
+  return tappedId ? { kind: "stale_tap" } : { kind: "none" };
+}
+
+function hasUnfinishedDraft(metadata: ChatMetadata): boolean {
+  return [metadata.sellerRegistration, metadata.productCreation, metadata.sellerOrders, metadata.sellerCustomers]
+    .some((draft) => draft && draft.step !== "completed")
+    || Boolean(metadata.buyerReturn && metadata.buyerReturn.step !== "submitted");
+}
+
+/**
+ * True while the category list is still the question being asked: nothing is waiting on the buyer and no
+ * newer message (payment notice, notification, late-event notice) has been sent to the conversation.
+ */
+async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessionRecord): Promise<boolean> {
+  const metadata = readChatMetadata(session);
+  if (session.state !== "buyer_discovery_search" || !isIdleForBuyerBrowse(session.state, metadata) || hasUnfinishedDraft(metadata)) return false;
+  const latest = await db.queryOne<{ id: string }>(
+    "SELECT id FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1",
+    [session.id],
+  );
+  return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
+}
+
+/** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
+async function answerTapWithoutTurn(
+  db: AppDatabase,
+  input: {
+    event: WhatsAppInboundWebhookEvent;
+    provider: WhatsAppProvider;
+    now: string;
+    routeConversationIdentity?: string;
+    inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    respond?: (transaction: AppDatabase, session: ChatSessionRecord) => Promise<TapReply>;
+  },
+): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
+  const { event, provider, now } = input;
+  return db.transaction(async (transaction) => {
+    // Concurrent redeliveries of one tap queue here, so the later copies see the first one's record.
+    await transaction.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`${provider.name}:${event.eventId}`]);
+    const duplicate = await transaction.queryOne<WebhookEventRow>(
+      "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
+      [provider.name, event.eventId],
+    );
+    if (duplicate) {
+      const message = await getMessageEvent(transaction, duplicate.message_event_id);
+      return { session: await getChatSession(transaction, message.chatSessionId), message, duplicate: true };
+    }
+    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const messageId = createSortableId(new Date(now));
+    await transaction.execute(
+      `INSERT INTO message_events (
+        id, chat_session_id, provider, direction, provider_message_id, message_type, body, raw_payload, created_at
+      ) VALUES ($1, $2, $3, 'inbound', $4, $5, $6, $7, $8)`,
+      [messageId, session.id, provider.name, required(event.providerMessageId, "Provider message id"), event.messageType, nullable(event.body), JSON.stringify(event.rawPayload), now],
+    );
+    await transaction.execute(
+      `INSERT INTO whatsapp_webhook_events (id, message_event_id, provider, provider_event_id, payload_json, processed_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [randomUUID(), messageId, provider.name, required(event.eventId, "Provider event id"), JSON.stringify(event.rawPayload), now],
+    );
+    const { outboundMessage, supersedes } = input.respond
+      ? await input.respond(transaction, session)
+      : await sendOutOfDateReply(transaction, session, provider, "That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list.", now);
+    // Outbox delivery drops a reply whose source is not the session's latest processed event.
+    if (input.inboxEvent && supersedes) {
+      await transaction.execute(
+        `UPDATE chat_sessions SET latest_processed_event_id = $1, latest_processed_occurred_at = $2,
+           latest_processed_sequence = COALESCE($3, latest_processed_sequence), latest_processed_receipt_order = $4
+         WHERE id = $5`,
+        [input.inboxEvent.id, input.inboxEvent.occurredAt, input.inboxEvent.providerSequence ?? null, input.inboxEvent.receiptOrder, session.id],
+      );
+    }
+    return { session, message: await getMessageEvent(transaction, messageId), duplicate: false, outboundMessage };
+  });
+}
+
 function truncateRowTitle(value: string): string {
   const characters = Array.from(value);
   return characters.length > CATEGORY_ROW_TITLE_LIMIT ? `${characters.slice(0, CATEGORY_ROW_TITLE_LIMIT - 1).join("").trimEnd()}…` : value;
@@ -12435,7 +12965,7 @@ function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
 }
 
 function sellerOnboardingChoiceMessage(): WhatsAppOutboundMessageContent {
-  return interactiveButtons(`Welcome 👋\n\nI’m ${neoBrand("neo").name}. I’ll help you sell on WhatsApp. Bring in an authorized Meta catalog or start with a new ${neoBrand("neo").name} catalogue.`, [
+  return interactiveButtons(`Welcome 👋\n\nI’m ${neoBrand("neo").name}. Bring in an authorized Meta catalog or start with a new ${neoBrand("neo").name} catalogue.`, [
     { id: "Connect Existing Shop", title: "Connect shop" },
     { id: "Start Fresh", title: "Start fresh" },
   ]);
@@ -13412,6 +13942,11 @@ function sellerOrderActionLabel(action: SellerOrderActionIntent): string {
   }[action];
 }
 
+/** A general menu offers only confirmed features; without any, the reply is plain text. */
+function confirmedFeatureMenu(body: string, choices: readonly FeatureChoice[]): WhatsAppOutboundMessageContent {
+  const buttons = confirmedChoices(choices);
+  return buttons.length > 0 ? interactiveButtons(body, buttons) : textInputPrompt(body);
+}
 
 
 function sellerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
@@ -13423,10 +13958,10 @@ function sellerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
 }
 
 function buyerActionMenuMessage(body: string): WhatsAppOutboundMessageContent {
-  return interactiveButtons(body, [
-    { id: "Shop products", title: "Shop products" },
-    { id: "Group deals", title: "Group deals" },
-    { id: "Track order", title: "Track order" },
+  return confirmedFeatureMenu(body, [
+    SHOP_PRODUCTS_CHOICE,
+    { feature: "group_deals", id: "Group deals", title: "Group deals" },
+    { feature: "order_tracking", id: "Track order", title: "Track order" },
   ]);
 }
 
@@ -13576,7 +14111,7 @@ async function sellerCustomerReadReply(
 
 function trackingReferencePromptMessage(body = "Send your Neo order reference, like NEO-20260707-ABC123, from the buyer WhatsApp number."): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
-    { id: "Shop products", title: "Shop products" },
+    ...confirmedChoices([SHOP_PRODUCTS_CHOICE]),
     { id: "menu", title: "Main menu" },
   ]);
 }
@@ -13584,7 +14119,7 @@ function trackingReferencePromptMessage(body = "Send your Neo order reference, l
 function trackingAccessRecoveryMessage(body = "I could not open that order from this WhatsApp number. Check the reference and try again from the buyer WhatsApp number."): WhatsAppOutboundMessageContent {
   return interactiveButtons(body, [
     { id: "Track order", title: "Try another order" },
-    { id: "Shop products", title: "Shop products" },
+    ...confirmedChoices([SHOP_PRODUCTS_CHOICE]),
   ]);
 }
 

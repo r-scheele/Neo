@@ -1,6 +1,6 @@
 # Current product-directory layout
 
-The current layout moves `apps/homes-mobile` to `mobile/neo-homes` and `services/neo-api` to `platform/neo-api`, preserving the package names `@neo/homes-mobile` and `@neo/api`. Backend documentation lives in root `docs`; the existing static landing pages and their images live in root `landing` and retain their public HTTP routes.
+The current layout moves `apps/homes-mobile` to `mobile/neo-homes` and `services/neo-api` to `platform/neo-api`, preserving the package names `@neo/homes-mobile` and `@neo/api`. Backend documentation lives in root `docs`; the Neo homepage, the not-found page and their images live in root `landing`. The separate Commerce and Homes pages were removed on 24 December 2026.
 
 `whatsapp/neo-homes` owns conversations, replies, media presentation and notification rendering/delivery. `whatsapp/neo-commerce` owns Commerce conversation interpretation, buyer/seller replies and WhatsApp Flow bindings. Both are source directories in the one backend TypeScript application, not separate runtimes or npm packages. The root ESM scope preserves their module behavior. The mobile package keeps its original module scope and CommonJS Metro configuration.
 
