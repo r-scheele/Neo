@@ -127,6 +127,8 @@ export type PaymentWebhookEvent = {
   payerName?: string;
   confirmedAt?: string;
   amount?: number;
+  /** Flutterwave successes only: the amount in kobo when it was sent as a plain, exact decimal. `amount` is converted and rounded. */
+  exactAmount?: number;
   providerFee?: number;
   currency?: Currency;
   rawPayload: unknown;
@@ -497,6 +499,28 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
   };
 }
 
+/** The only form in which Flutterwave gets one of our keys. */
+function flutterwaveReference(key: string): string {
+  return key.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100);
+}
+
+const QUEUED_FLUTTERWAVE_REFERENCE = /^payment_initialize-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+/** The key of the one queued payment that a provider can know by this reference. Flutterwave got its two ids between dashes, so nothing else fits. */
+function queuedPaymentKey(provider: PaymentProviderName, reference: string): string | null {
+  if (provider !== "flutterwave") return reference;
+  const ids = QUEUED_FLUTTERWAVE_REFERENCE.exec(reference);
+  return ids && `payment_initialize:${ids[1]}:${ids[2]}`;
+}
+
+/** The amount of a Flutterwave event in kobo, or undefined unless it is a plain decimal without parts of a kobo. It is read from the text: as a number, 9999.99999999999999999 is already 10000. */
+function exactFlutterwaveAmount(rawBody: string): number | undefined {
+  const event = JSON.parse(rawBody, (_key, value: unknown, context?: { source?: string }) => typeof value === "number" ? context?.source : value) as { data?: { amount?: unknown } };
+  const amount = event.data?.amount;
+  const digits = typeof amount === "string" ? /^(0|[1-9]\d*)(?:\.(\d{1,2})0*)?$/.exec(amount) : null;
+  const kobo = digits ? Number(digits[1] + (digits[2] ?? "").padEnd(2, "0")) : undefined;
+  return Number.isSafeInteger(kobo) ? kobo : undefined;
+}
+
 export function createFlutterwavePaymentProvider(input: { secretKey: string; webhookSecret: string; baseUrl?: string }): PaymentProvider {
   const secretKey = required(input.secretKey, "Flutterwave secret key");
   const webhookSecret = required(input.webhookSecret, "Flutterwave webhook secret");
@@ -506,7 +530,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
     name: "flutterwave",
     async initiatePayment(request) {
       const email = request.customerEmail ?? fallbackPaymentEmail(request);
-      const txRef = (request.idempotencyKey ?? request.commandId ?? request.orderNumber).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100);
+      const txRef = flutterwaveReference(request.idempotencyKey ?? request.commandId ?? request.orderNumber);
       const amount = request.amount / 100;
       const response = await fetch(`${baseUrl}/payments`, {
         method: "POST",
@@ -636,6 +660,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
         payerName: event.data?.customer?.name ?? event.data?.customer?.email,
         confirmedAt: status === "confirmed" ? event.data?.created_at : undefined,
         amount: Number.isFinite(amount) ? Math.round(amount * 100) : undefined,
+        ...(status === "confirmed" && { exactAmount: exactFlutterwaveAmount(rawBody) }),
         providerFee: Number.isFinite(providerFee) ? Math.round(providerFee * 100) : undefined,
         currency: currency as Currency | undefined,
         rawPayload: event,
@@ -1083,11 +1108,13 @@ async function persistQueuedPaymentInitialization(
 ): Promise<PaymentRecord> {
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
-  const order = await getOrder(db, command.payload.orderId);
   return await db.transaction(async (transaction) => {
     const before = await lockPaymentWithOrder(transaction, { id: command.payload.paymentId }) ?? await getPayment(transaction, command.payload.paymentId);
     // Staff may have closed this payment, and the buyer may have a new one, while the provider's answer was missing.
     const stillOpen = before.status === "initiated" || before.status === "pending";
+    // Read under the lock: the order may have been paid by an older link, or cancelled, while the provider was asked. The buyer then gets no link.
+    const order = await getOrder(transaction, command.payload.orderId);
+    const awaitsPayment = ["awaiting_payment", "payment_pending"].includes(order.status);
     if (before.providerReference !== `outbox:${command.id}` && before.providerReference !== providerPayment.providerReference) {
       throw new Error("Queued payment was changed before provider result persistence.");
     }
@@ -1103,7 +1130,7 @@ async function persistQueuedPaymentInitialization(
     if (before.providerReference !== after.providerReference) {
       await insertAuditLogAsync(transaction, { actor: command.payload.actor, action: "payment.initiated", entityType: "payment", entityId: before.id, before, after });
     }
-    if (command.payload.notification && stillOpen) {
+    if (command.payload.notification && stillOpen && awaitsPayment) {
       const displayName = orderDisplayName(order);
       const paymentBody = providerPayment.checkoutUrl
         ? `Your secure payment link for ${displayName} is ready: ${providerPayment.checkoutUrl}`
@@ -1216,7 +1243,7 @@ export async function withoutErasedPayer<T extends PaymentProviderEvent>(db: App
   const erased = await db.queryOne(
     `SELECT payments.id FROM payments JOIN orders ON orders.id = payments.order_id JOIN users buyer ON buyer.id = orders.buyer_id
      WHERE payments.provider = $1 AND buyer.phone_number LIKE 'deleted:%' AND payments.provider_reference IN ($2,
-       (SELECT 'outbox:' || id FROM outbox_commands WHERE command_type = 'payment_initialize' AND idempotency_key = $2))`, [provider, event.providerReference]);
+       (SELECT 'outbox:' || id FROM outbox_commands WHERE command_type = 'payment_initialize' AND idempotency_key = $3))`, [provider, event.providerReference, queuedPaymentKey(provider, event.providerReference)]);
   if (!erased) return event;
   const { payerName: _payerName, rawPayload: _rawPayload, ...kept } = event as PaymentWebhookEvent;
   return kept as T;
@@ -1462,12 +1489,16 @@ async function queuedPaymentWithLostAnswer(db: AppDatabase, provider: PaymentPro
   if (event.status !== "confirmed") return undefined;
   const command = await db.queryOne<{ payment_id: string | null; reference: string }>(
     `SELECT action_id AS payment_id, 'outbox:' || id AS reference FROM outbox_commands
-     WHERE command_type = 'payment_initialize' AND idempotency_key = $1 AND provider = $2 AND attempts > 0`, [event.providerReference, provider]);
+     WHERE command_type = 'payment_initialize' AND idempotency_key = $1 AND provider = $2 AND attempts > 0`, [queuedPaymentKey(provider, event.providerReference), provider]);
   if (!command?.payment_id) return undefined;
   const before = await lockPaymentWithOrder(db, { id: command.payment_id });
   // The answer, or another event, may have saved the reference while this one waited for the lock.
   if (before?.provider === provider && before.providerReference === event.providerReference) return before;
   if (before?.provider !== provider || before.providerReference !== command.reference) return undefined;
+  // Flutterwave does not name the order, so its amount and currency must be there and match before this payment is taken as the one it is about.
+  if (provider === "flutterwave" && (event.exactAmount !== before.amount || event.currency !== before.currency)) {
+    throw new Error(`Late Flutterwave payment ${event.providerReference} needs the exact amount and currency.`);
+  }
   await db.execute("UPDATE payments SET provider_reference = $1, updated_at = $2 WHERE id = $3", [event.providerReference, new Date().toISOString(), before.id]);
   const after = await getPayment(db, before.id);
   await insertAuditLogAsync(db, { actor, action: "payment.found_by_provider_event", entityType: "payment", entityId: before.id, before, after });

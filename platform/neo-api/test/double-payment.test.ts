@@ -1413,17 +1413,101 @@ test("a new payment request still waits for one whose answer is unknown", async 
   assert.deepEqual(await requestsOf(order.id), ["dead_letter", "pending"]);
 });
 
-test("Flutterwave gets our key with other characters, so its lost answer is refused and its saved one is accepted", async () => {
+test("Flutterwave gets our key with other characters, and a success counts only for exactly the queued payment it was asked for", async () => {
   const lost = await queuedAnswerLost({ provider: flutterwave });
-  const sentAs = lost.reference.replaceAll(":", "-");
-  await assert.rejects(flutterwaveSends({ ...lost.payment, providerReference: sentAs }, randomInt(1e9, 2e9), "successful"), /Payment not found/);
-  assert.deepEqual([await getPayment(db, lost.payment.id), await requestsOf(lost.order.id)], [lost.payment, ["dead_letter"]]);
+  const waiting = await queuedAnswerLost({ provider: flutterwave, sent: false });
+  const elsewhere = await queuedAnswerLost();
+  const sentAs = (reference: string) => reference.replaceAll(":", "-");
+  const success = (payment: PaymentRecord, providerReference: string, status: "failed" | "successful" = "successful") => flutterwaveSends({ ...payment, providerReference }, randomInt(1e9, 2e9), status);
+  const [, orderId, paymentId] = lost.reference.split(":");
+  for (const [attempt, reason] of [
+    [() => success(waiting.payment, sentAs(waiting.reference)), /Payment not found/],
+    [() => success(elsewhere.payment, sentAs(elsewhere.reference)), /Payment not found/],
+    [() => success(lost.payment, lost.reference), /Payment not found/],
+    [() => success(lost.payment, `payment_initialize-${paymentId}-${orderId}`), /Payment not found/],
+    [() => success(lost.payment, `${sentAs(lost.reference)}-1`), /Payment not found/],
+    [() => success(lost.payment, sentAs(lost.reference), "failed"), /Payment not found/],
+    [() => success({ ...lost.payment, amount: lost.payment.amount - 100 }, sentAs(lost.reference)), /needs the exact amount and currency/],
+  ] as const) await assert.rejects(attempt(), reason);
+  for (const { payment } of [lost, waiting, elsewhere]) assert.deepEqual(await getPayment(db, payment.id), payment);
+  const transaction = randomInt(1e9, 2e9);
+  const twice = await Promise.all([db, peer].map((session) => processPaymentWebhook(session, { provider: flutterwave, payload: flutterwaveCharge({ ...lost.payment, providerReference: sentAs(lost.reference) }, transaction, "successful") })));
+  assert.deepEqual(twice.map((result) => result.duplicate).sort(), [false, true]);
+  assert.deepEqual([(await getOrder(db, lost.order.id)).status, await paymentsOf(lost.order.id)], ["paid", [{ id: lost.payment.id, status: "confirmed" }]]);
+
   const order = await placeOrder();
   const queued = await queuePaymentInitialization(db, { orderId: order.id, provider: flutterwave, callbackUrl: "https://neo.invalid/paid", actor: system, traceId: randomUUID() });
   const command = await commandFor(queued.id);
   await answering({ status: "success", data: { link: "https://checkout.invalid/x" } }, () => deliverPaymentInitializationCommand(db, command, flutterwave));
   const saved = await getPayment(db, queued.id);
-  assert.equal(saved.providerReference, command.idempotencyKey.replaceAll(":", "-"));
+  assert.equal(saved.providerReference, sentAs(command.idempotencyKey));
   await flutterwaveSends(saved, randomInt(1e9, 2e9), "successful");
   assert.equal((await getOrder(db, order.id)).status, "paid");
+});
+
+test("a late Flutterwave success counts only with an exact amount and the currency, and a refused one changes nothing", async () => {
+  /** A signed event with the amount and the currency exactly as they are written here. */
+  const charge = (reference: string, amount: string, currency = '"NGN"') => {
+    const rawBody = `{"event":"charge.completed","data":{"id":${randomInt(1e9, 2e9)},"tx_ref":"${reference.replaceAll(":", "-")}","status":"successful"${amount && `,"amount":${amount}`}${currency && `,"currency":${currency}`}}}`;
+    return { provider: flutterwave, payload: { rawBody, signature: createHmac("sha256", "test-hash").update(rawBody).digest("base64") } };
+  };
+  const { order, payment, reference } = await queuedAnswerLost({ provider: flutterwave });
+  const state = async () => JSON.stringify([await getPayment(db, payment.id), await getOrder(db, order.id), await getOutboxCommand(db, (await commandFor(payment.id)).id),
+    await db.query("SELECT id FROM audit_logs WHERE entity_id IN ($1, $2) ORDER BY id", [payment.id, order.id]), await db.query("SELECT id FROM payment_webhook_events WHERE payment_id = $1", [payment.id]), await alertsFor(payment.id)]);
+  assert.equal(payment.amount, 11_500_00, "the amounts below are about this one");
+  const before = await state();
+  const wrong: [amount: string, currency?: string][] = [[""], ["11500", ""], ["", ""], ["11500", "null"], ["11500", '""'], ["null"], ["11499.99"], ["11500.01"], ["1150000"], ["0"], ["-11500"], ["{}"], ["[11500]"], ['["11500"]'], ['"0x2cec"'], ["11499.996"], ['"11499.996"'], ["11500.004"],
+    ["11499.99999999999999999"], ["11500.00000000000000001"], ["115e2"], ['"115e2"'], ['" 11500"'], ['"11500\\n"'], ['"+11500"'], ['"011500"'], ['"11500."'], ['"11,500"'], ["9".repeat(30)]];
+  for (const [amount, currency] of wrong) {
+    const event = charge(reference, amount, currency);
+    for (const delivery of ["first", "again"]) await assert.rejects(processPaymentWebhook(db, event), /needs the exact amount and currency/, `${delivery}: ${amount} ${currency}`);
+    assert.equal(await state(), before, `${amount} ${currency}`);
+  }
+  const right = charge(reference, "11500.00");
+  assert.deepEqual([(await processPaymentWebhook(db, right)).duplicate, (await processPaymentWebhook(db, right)).duplicate], [false, true]);
+  assert.deepEqual([(await getOrder(db, order.id)).status, await paymentsOf(order.id)], ["paid", [{ id: payment.id, status: "confirmed" }]], "the refused events do not stand in its way");
+  // The item costs 10,000 naira; the fee makes the total.
+  for (const [serviceFee, amounts] of [[0, ["10000", '"10000"', '"10000.00"', "10000.000"]], [50, ["10000.5", "10000.50", '"10000.5"', '"10000.50"']], [5, ["10000.05", '"10000.05"']], [1_15, ["10001.15"]], [99_99, ["10099.99", '"10099.99"']]] as const) for (const amount of amounts) {
+    const { id: orderId } = await createOrderFromVariant(db, { ...shop, quantity: 1, deliveryFee: 0, serviceFee, actor: system });
+    const late = await queuedAnswerLost({ orderId, provider: flutterwave });
+    assert.equal((await processPaymentWebhook(db, charge(late.reference, amount))).order.status, "paid", amount);
+  }
+  // A payment whose answer was saved works as before: a value that is there must match, and a missing one is allowed.
+  const saved = await openFlutterwave();
+  const usual = (event: object) => processPaymentWebhookEvent(db, { provider: "flutterwave", event: { eventId: randomUUID(), providerReference: saved.payment.providerReference, status: "confirmed", rawPayload: {}, ...event } });
+  await assert.rejects(usual({ amount: saved.payment.amount - 1 }), /Payment amount mismatch/);
+  await assert.rejects(usual({ currency: "USD" }), /Payment currency mismatch/);
+  await usual({});
+  assert.equal((await getOrder(db, saved.order.id)).status, "paid");
+});
+
+test("a late lost Flutterwave payment does not bring back the name of an erased buyer", async () => {
+  const { order, payment, reference } = await queuedAnswerLost({ provider: flutterwave });
+  await db.execute("UPDATE users SET phone_number = $1 WHERE id = $2", [`deleted:${randomUUID()}`, order.buyerId]);
+  await openShop();
+  const rawBody = JSON.stringify({ event: "charge.completed", data: { id: randomInt(1e9, 2e9), tx_ref: reference.replaceAll(":", "-"), status: "successful", amount: payment.amount / 100, currency: payment.currency, customer: { name: "Late Payer" } } });
+  const payload = { rawBody, signature: createHmac("sha256", "test-hash").update(rawBody).digest("base64") };
+  const { event } = await receivePaymentCallback(db, { provider: flutterwave, payload, rawBody });
+  await processPaymentWebhook(db, { provider: flutterwave, payload });
+  const stored = await db.query("SELECT payer_name AS a, webhook_payload AS b FROM payments WHERE id = $1 UNION ALL SELECT payload_json, NULL FROM payment_webhook_events WHERE payment_id = $1 UNION ALL SELECT payload_json, NULL FROM inbox_events WHERE id = $2 UNION ALL SELECT after_snapshot, NULL FROM audit_logs WHERE entity_id = $1", [payment.id, event.id]);
+  assert.ok(stored.length >= 4);
+  assert.doesNotMatch(JSON.stringify(stored), /Late|Payer/);
+  assert.equal((await getPayment(db, payment.id)).status, "confirmed");
+});
+
+test("the buyer gets no payment link when the order was paid or cancelled while the provider was asked", async () => {
+  for (const change of [undefined, "paid", "cancelled"] as const) {
+    const order = await placeOrder();
+    const payment = await queue(db, order.id, { chatSessionId: randomUUID(), phoneNumber: shop.buyerPhone, provider: "mock" });
+    const command = await commandFor(payment.id);
+    const provider: PaymentProvider = { ...mockPaymentProvider, initiatePayment: async () => {
+      if (change) await transitionOrderStatus(peer, order.id, change, system);
+      return { providerReference: `made-${payment.id}`, method: "payment_link", status: "pending", checkoutUrl: "https://checkout.invalid/made" };
+    } };
+    await deliverPaymentInitializationCommand(db, command, provider);
+    const links = await db.query("SELECT canonical_payload_json AS body FROM outbox_commands WHERE idempotency_key = $1", [`${command.id}:payment_ready:0`]);
+    assert.equal(links.length, change ? 0 : 1, change ?? "nothing changed");
+    // The provider has this payment, so its reference is kept and money sent to it can be traced.
+    assert.equal((await getPayment(db, payment.id)).providerReference, `made-${payment.id}`);
+  }
 });
