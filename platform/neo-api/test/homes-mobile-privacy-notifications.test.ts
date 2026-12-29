@@ -902,6 +902,35 @@ test("a notification backlog keeps every rule about who is told what", async () 
   } finally {await db.close();}
 });
 
+test("a single notification is never saved for an erased person, before or while the erasure commits", async () => {
+  const db=openTestDatabase();await runMigrations(db);
+  try {
+    const enqueue=(participantId:string,key:string)=>enqueueHomesDeviceNotification(db,{tenantId:TENANT,participantId,kind:"connection_update",targetType:"match",targetId:"match",idempotencyKey:key,now:NOW});
+    const rows=async(participantId:string)=>(await db.query("SELECT id FROM homes_mobile_notifications WHERE participant_id=$1",[participantId])).length;
+    const { deleteHomesParticipantData } = await import("../src/homes/homes-privacy");
+    const { homesErasureAuthority } = await import("./homes-erasure-fixture");
+    const erased=await seedParticipant(db,"+2348000000994"),other=await seedParticipant(db,"+2348000000995"),racing=await seedParticipant(db,"+2348000000996");
+    assert.equal((await enqueue(erased,"before")).created,true);
+    await deleteHomesParticipantData(db,{tenantId:TENANT,participantId:erased,actorId:"fixture",sourceEventId:"erase",traceId:"test",authority:await homesErasureAuthority(db,TENANT,erased),now:NOW});
+    assert.deepEqual(await enqueue(erased,"after"),{id:null,created:false,suppressed:false});
+    assert.equal(await rows(erased),0);
+    assert.equal((await enqueue(other,"other")).created,true);
+
+    // An erasure that already holds the person: the save waits for it and then finds nobody to save for.
+    const outside=AsyncLocalStorage.bind(()=>enqueue(racing,"racing"));
+    const waits=AsyncLocalStorage.bind(async()=>{for(let i=0;i<200;i++){if((await db.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%INTO homes_mobile_notifications%'")).length)return true;await new Promise(resolve=>setTimeout(resolve,25));}return false;});
+    const saving=await db.transaction(async tx=>{
+      await tx.query("SELECT id FROM homes_participants WHERE id=$1 FOR UPDATE",[racing]);
+      const pending=outside();
+      assert.equal(await waits(),true,"the save waits for the erasure");
+      await tx.execute("UPDATE homes_participants SET erased_at=$1 WHERE id=$2",[NOW,racing]);
+      return {pending};
+    });
+    assert.deepEqual(await saving.pending,{id:null,created:false,suppressed:false});
+    assert.equal(await rows(racing),0);
+  } finally {await db.close();}
+});
+
 test("opening notifications never deadlocks with a pause, deletion or erasure, and never waits for an alert being sent", { timeout: 180_000 }, async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
   const db=openTestDatabase();await runMigrations(db);

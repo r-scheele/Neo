@@ -135,10 +135,12 @@ export async function enqueueHomesDeviceNotification(
   const copy = HOMES_DEVICE_NOTIFICATION_COPY[kind];
   const deepLink = `/homes/privacy-notifications/notification/${id}`;
   const inserted = await db.execute(
-    `INSERT INTO homes_mobile_notifications (
+    // The person is locked as in the list sync, so an erased person gets no row, whichever of the two commits first.
+    `WITH person AS (SELECT id FROM homes_participants WHERE id = $3 AND tenant_id = $2 AND erased_at IS NULL FOR KEY SHARE)
+     INSERT INTO homes_mobile_notifications (
        id, tenant_id, participant_id, kind, title, body, deep_link, target_type, target_id, payload_json,
        idempotency_key, status, delivery_channel, attempts, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}', $10, 'queued', 'local', 0, $11, $12)
+     ) SELECT $1, $2, person.id, $4, $5, $6, $7, $8, $9, '{}', $10, 'queued', 'local', 0, $11, $12 FROM person
      ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
     [id, input.tenantId, input.participantId, kind, copy.title, copy.body, deepLink, input.targetType, input.targetId,
       input.idempotencyKey, now, now],
