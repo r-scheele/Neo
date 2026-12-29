@@ -67,6 +67,12 @@ export type PaymentRefundCommandPayload = {
   notificationProvider?: string;
 };
 
+/**
+ * Workers from before the checks that `deliverPaymentRefundCommand` makes just before it sends would send a refund without them,
+ * and again after a lost answer. They do not know this version, so they refuse the command and send nothing.
+ */
+export const REFUND_COMMAND_CONTRACT = "neo-commerce-refund-commands-v2";
+
 export async function queuePaymentRefund(
   db: AppDatabase,
   input: {
@@ -141,6 +147,7 @@ export async function queuePaymentRefund(
     );
     const queued = await enqueueOutboxCommand<PaymentRefundCommandPayload>(transaction, {
       commandType: "payment_refund",
+      commandContractVersion: REFUND_COMMAND_CONTRACT,
       aggregateType: "payment",
       aggregateId: payment.id,
       actionId: attemptId,

@@ -13,6 +13,8 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl,
 import type { OrderStatus } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, type PaymentProvider, type PaymentRecord, type PaymentRefundStatusResult } from "../src/shared/payments";
+import { createRuntimeWorkerHandlers, type RuntimeWorkerDependencies } from "../src/shared/provider-runtime";
+import { createDomainQueueDirectory, defineDomainQueueRegistration, dispatchDomainOutbox } from "../src/shared/platform/domain-queue";
 import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { postPayoutTransferJournal } from "../src/shared/finance/ledger";
 import { queuePayoutTransfer } from "../src/shared/payout-execution";
@@ -2874,4 +2876,36 @@ test("a refund that the provider reports as failed after Neo counted it reaches 
     for (const decision of ["close", "count", "leave"] as const) await assert.rejects(decideChargedTwice(db, { actor: admin, alertId: String(alert.id), decision, note: "Seen." }), /This alert cannot be decided here/);
     assert.deepEqual([await amounts(sale), await stateOf(sale), await owed(sale, "psp_clearing")], [[naira(PART)], ...before]);
   });
+});
+
+// ---- A worker of the version before, during a release ----
+
+test("a worker without the checks refuses a new refund and sends nothing, and this one still sends a refund that the old version queued", async () => {
+  const sent = new Array<string>();
+  const send = async () => { sent.push("sent without the checks"); return {}; };
+  const before = createDomainQueueDirectory(defineDomainQueueRegistration({ schemaVersion: "neo-domain-queue-registration-v1", domain: "commerce",
+    eventContractVersion: "neo-commerce-provider-events-v1", commandContractVersion: "neo-commerce-provider-commands-v1", inbox: {}, outbox: { payment_refund: send } }));
+  const run = (outbox: (command: OutboxCommand) => Promise<unknown>) => runDurableWorkerOnce(db, { inbox: () => undefined, outbox: async (command) => await outbox(command) as undefined }, { now: new Date(Date.now() + 5_000).toISOString() });
+
+  const sale = await sell(), at = bank();
+  await wantsRefund(sale);
+  const queued = await ask(sale, at);
+  assert.equal((await run((command) => dispatchDomainOutbox(db, before, command))).outbox?.id, queued.command.id);
+  assert.deepEqual(sent, []);
+  assert.equal(await recoverStuckRefunds(db), 1);
+  assert.equal((await attemptOf(queued)).status, "failed");
+  assert.equal((await alertsFor(sale, "refund_not_sent", queued.attempt.id)).length, 1, "staff hear that it was not sent");
+
+  // Staff repeat it. Now this version runs it, in the way the real worker does.
+  const now = createRuntimeWorkerHandlers(db, { paymentProvider: at.provider, whatsappProvider: { name: "mock" }, paymentRefundsEnabled: true, automatedCommerceWritesEnabled: true } as RuntimeWorkerDependencies);
+  await ask(sale, at);
+  await run(now.outbox);
+  assert.equal(at.sent.length, 1);
+
+  const older = await sell();
+  await wantsRefund(older);
+  const old = await ask(older, at);
+  await db.execute("UPDATE outbox_commands SET command_contract_version = 'neo-commerce-provider-commands-v1' WHERE id = $1", [old.command.id]);
+  await run(now.outbox);
+  assert.equal(at.sent.length, 2, "a refund from before the release is not left behind");
 });
