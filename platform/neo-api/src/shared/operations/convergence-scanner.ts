@@ -293,6 +293,9 @@ export async function operationsConvergenceCases(
   return rows.map(mapCase);
 }
 
+/** The effect did not start. It can go on when the case is resolved. */
+export class OperationalEffectBlockedError extends Error {}
+
 export async function assertOperationalEffectClear(
   db: AppDatabase,
   input: { effectType: OperationsDependentEffect; scopeType: string; scopeId: string },
@@ -304,7 +307,7 @@ export async function assertOperationalEffectClear(
     [input.effectType, required(input.scopeType, "Effect scope type", 80), required(input.scopeId, "Effect scope ID", 180)],
   );
   if (block) {
-    throw new Error(`The ${input.effectType} effect is temporarily blocked by unresolved operations convergence case ${block.case_id}.`);
+    throw new OperationalEffectBlockedError(`The ${input.effectType} effect is temporarily blocked by unresolved operations convergence case ${block.case_id}.`);
   }
 }
 

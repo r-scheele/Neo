@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand, type OutboxStatus } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, TransientProviderError, type OutboxCommand, type OutboxStatus } from "./durable-queue";
 import {
   type Currency,
   type LogisticsProviderName,
@@ -15,7 +15,9 @@ import {
 } from "./domain";
 import { getOrder, lockOrder, type OrderRecord } from "../commerce/orders";
 import { apiUrl, type RuntimeEnv } from "./env";
-import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
+import { isPaymentReserved } from "./finance/ledger";
+import { executeOperationalEffect, OperationalEffectBlockedError, type OperationsEffectScope } from "./operations/convergence-scanner";
+import { hasUnreadAdjustment, paymentForOrder } from "./payments";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
 
 export type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
@@ -277,6 +279,10 @@ type ShipmentCreateInput = ShipmentQuoteInput & {
   quote?: LogisticsQuote;
   actor: AuditActor;
   providerContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string };
+  /** Runs right before the courier is asked. When it fails, the courier is not asked. */
+  markStarted?: () => Promise<void>;
+  /** The command that asks. Another one of the same order may be at the courier. */
+  commandId?: string;
   effectScopes?: readonly OperationsEffectScope[];
 };
 
@@ -418,6 +424,42 @@ export async function requestShipmentQuote(db: AppDatabase, input: RequestShipme
   return await persist(quoteResult);
 }
 
+/** The courier was not asked. The booking can go out later. */
+class BookingWaitsError extends Error {}
+/** Shorter than the 15 minutes after which the operations scan calls a command aged. */
+const BOOKING_WAIT_MS = 10 * 60_000;
+
+/** What a booking command stores: the last attempt that certainly did not ask the courier, or when Neo asked. */
+type BookingNote = { notAskedIn: number } | { askedAt: string };
+
+/** Older releases store no note. A booking that they took once and that ended with one of these messages was not sent, or got a 4xx status. A message with the courier's own words proves nothing. */
+const NEVER_BOOKED = String.raw`^(Cannot create shipment for order in [a-z_]+ status\.|Logistics command provider [a-z]+ is not configured\.|Address not found: [0-9a-f-]{36}|Sendbox booking requires a catalogue weight for every ordered variant\.|(Sendbox|Kwik) request failed \(4(?!08|09|29)[0-9][0-9]\)\.)$`;
+
+/** Another booking of this order that the courier may have, also one that ended without an answer. It counts until staff end it, and the seller can take a new price meanwhile. */
+async function hasUnclearBooking(db: AppDatabase, orderId: string, commandId = ""): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 AS unclear FROM outbox_commands command JOIN shipment_quotes quote ON quote.id = command.aggregate_id
+     WHERE quote.order_id = $1 AND command.command_type = 'logistics_book' AND command.id <> $2 AND command.attempts > 0
+       AND command.status NOT IN ('completed', 'cancelled') AND command.reconciliation_status <> 'failed' AND COALESCE((command.response_json::jsonb ->> 'notAskedIn')::int, 0) <> command.attempts
+       AND NOT (command.status = 'dead_letter' AND command.attempts = 1 AND COALESCE(command.error_message, '') ~ $3
+         AND NOT EXISTS (SELECT 1 FROM audit_logs WHERE entity_type = 'outbox_command' AND entity_id = command.id AND action = 'outbox.replayed')) LIMIT 1`, [orderId, commandId, NEVER_BOOKED]));
+}
+
+/** The last look before the courier is asked. A chargeback opens under the same lock, so it comes after the start, or the booking waits for its end. Returns the shipment that another booking saved meanwhile; the courier is not asked again then. */
+async function startBooking(db: AppDatabase, orderId: string, { markStarted, commandId }: Pick<ShipmentCreateInput, "markStarted" | "commandId">): Promise<ShipmentRecord | undefined> {
+  const payment = await paymentForOrder(db, orderId);
+  const start = async () => {
+    if (payment && (await hasUnreadAdjustment(db, payment) || await isPaymentReserved(db, payment.id))) throw new BookingWaitsError("The payment for this order is on hold, so no courier is booked. Contact Neo support before you send anything.");
+    assertShippableOrder(await getOrder(db, orderId));
+    if (await hasUnclearBooking(db, orderId, commandId)) throw new BookingWaitsError("The courier may have another booking of this order. Contact Neo support before you book again.");
+    // After the look at the other bookings: one of them can end in between, and it saves its shipment before it ends.
+    const saved = await shipmentForOrder(db, orderId);
+    if (!saved) await markStarted?.();
+    return saved;
+  };
+  return await (payment ? db.withAdvisoryLock(`payment-adjustment:${payment.id}`, start) : start());
+}
+
 export function createShipment(db: AppDatabase, input: ShipmentCreateInput & { provider: LogisticsProvider }): Promise<ShipmentRecord>;
 export function createShipment(db: AppDatabase, input: Omit<ShipmentCreateInput, "provider">): Promise<ShipmentRecord>;
 export async function createShipment(
@@ -444,19 +486,24 @@ export async function createShipment(
       deliveryAddressId: input.deliveryAddressId,
       ...(input.provider ? { provider } : {}),
     });
-  const booking = await executeOperationalEffect(db, {
+  const weightKg = await shipmentWeightKg(db, order, provider.name === "sendbox");
+  const { saved, booking } = await executeOperationalEffect<{ saved: ShipmentRecord; booking?: never } | { saved?: never; booking: LogisticsShipmentBooking }>(db, {
     effectType: "logistics_booking",
     scopes: input.effectScopes ?? [{ scopeType: "order", scopeId: order.id }],
-  }, async () => await provider.createShipment({
+  }, async () => {
+    const saved = await startBooking(db, order.id, input);
+    return saved ? { saved } : { booking: await provider.createShipment({
       orderId: order.id,
       orderNumber: order.orderNumber,
       pickup,
       delivery,
       quote: quoteResult,
       totalValue: order.total,
-      weightKg: await shipmentWeightKg(db, order, provider.name === "sendbox"),
+      weightKg,
       ...input.providerContext,
-    }));
+    }) };
+  });
+  if (saved) return saved;
   try {
     return await persistShipmentBooking(db, { order, provider: provider.name, pickupAddressId: input.pickupAddressId,
       deliveryAddressId: input.deliveryAddressId, quote: quoteResult, booking, actor: input.actor });
@@ -583,8 +630,21 @@ export async function deliverShipmentBookingCommand(
   if (command.provider !== provider.name) throw new Error(`Logistics command provider ${command.provider} is not configured.`);
   const existing = await shipmentForOrder(db, command.payload.orderId);
   if (existing) return { providerReference: existing.providerReference, response: existing };
+  // An earlier attempt may have asked, unless it stored that it did not. An older release stores nothing, so its bookings end here too.
+  const last = command.response as { notAskedIn?: number; askedAt?: string } | undefined;
+  if (command.attempts > 1 && last?.notAskedIn !== command.attempts - 1) {
+    throw new AmbiguousProviderError(`Neo ${last?.askedAt ? `asked the courier for this booking at ${last.askedAt}` : "may have asked the courier for this booking"} and did not see the answer. Look at the courier for ${command.idempotencyKey} before it is booked again.`);
+  }
   const quote = await getShipmentQuote(db, command.payload.quoteId);
+  let isStarted = false;
+  // The lease names this claim, so a worker that was overtaken does not ask the courier.
+  const mark = async (note: BookingNote) => {
+    const { changes } = await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND status = 'processing' AND attempts = $3 AND lease_expires_at = $4",
+      [JSON.stringify(note), command.id, command.attempts, command.leaseExpiresAt ?? null]);
+    if (Number(changes) !== 1) throw new BookingWaitsError("Another worker has this booking now.");
+  };
   try {
+    await mark({ notAskedIn: command.attempts });
     const shipment = await createShipment(db, {
       orderId: command.payload.orderId,
       pickupAddressId: quote.pickupAddressId,
@@ -597,21 +657,34 @@ export async function deliverShipmentBookingCommand(
         { scopeType: "order", scopeId: command.payload.orderId },
       ],
       providerContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+      commandId: command.id,
+      markStarted: async () => {
+        await mark({ askedAt: new Date().toISOString() });
+        isStarted = true;
+      },
     });
     return { providerReference: shipment.providerReference, response: shipment };
   } catch (error) {
+    if (error instanceof BookingWaitsError || error instanceof OperationalEffectBlockedError) {
+      // The queue takes the attempt back, so the note goes back with it.
+      await mark({ notAskedIn: command.attempts - 1 }).catch(() => undefined);
+      throw new DeferredCommandError(new Date(Date.now() + BOOKING_WAIT_MS).toISOString(), error.message);
+    }
     const after = await shipmentForOrder(db, command.payload.orderId);
     if (after) return { providerReference: after.providerReference, response: after };
     if (error instanceof ShipmentProviderPersistenceError) {
       throw new AmbiguousProviderError(error.message, error.booking.providerReference, error.booking);
     }
-    if (/abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(error instanceof Error ? error.message : String(error))) {
-      throw new AmbiguousProviderError(error instanceof Error ? error.message : "Courier booking outcome is unknown.");
+    const message = error instanceof Error ? error.message : String(error);
+    if (!isStarted) {
+      if (/abort|connection|econn|network|socket|timed?\s*out|timeout|database/i.test(message)) throw new TransientProviderError(message);
+      throw error;
     }
-    if (/persist|constraint|database|SQLITE/i.test(error instanceof Error ? error.message : String(error))) {
-      throw new AmbiguousProviderError(error instanceof Error ? error.message : "Provider booking succeeded but shipment persistence failed.");
-    }
-    throw error;
+    // Only a clear refusal by the courier proves that there is no booking. The words of a message prove nothing.
+    const status = (error as { status?: number } | undefined)?.status ?? 0;
+    if (status < 400 || status >= 500 || [408, 409].includes(status)) throw new AmbiguousProviderError(message);
+    await mark({ notAskedIn: command.attempts });
+    throw status === 429 ? new TransientProviderError(message) : error;
   }
 }
 
@@ -1001,7 +1074,8 @@ async function syncOrderWithShipmentStatus(
 }
 
 async function updateOrderForShipment(db: AppDatabase, beforeOrder: OrderRecord, shipment: ShipmentRecord, targetStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {
-  const currentRank = ORDER_STATUS_RANK[beforeOrder.status];
+  // The money can go back while the courier is asked or on its way. Tracking goes on, and the order keeps the status that the payment gave it.
+  const currentRank = ["refund_requested", "disputed", "refunded"].includes(beforeOrder.status) ? Infinity : ORDER_STATUS_RANK[beforeOrder.status];
   const targetRank = ORDER_STATUS_RANK[targetStatus];
 
   if (currentRank === undefined || targetRank === undefined) {

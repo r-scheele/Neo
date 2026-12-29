@@ -7,7 +7,7 @@ import test, { after, afterEach, before } from "node:test";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
-import { createMerchant, createStore, createUser, getMerchant, getUser } from "../src/commerce/commerce";
+import { createAddress, createMerchant, createStore, createUser, getMerchant, getUser } from "../src/commerce/commerce";
 import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/commerce/creators";
 import { createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
 import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
@@ -674,6 +674,136 @@ test("the seller waits on the web too while a chargeback on the rest is open", a
   await assert.rejects(sellerActs(part, userId, "web"), /payment/);
   await report(part, "won", HALF, "b");
   assert.equal((await sellerActs(part, userId, "web")).order.status, "preparing");
+});
+
+for (const at of ["accepted", "preparing", "ready_for_dispatch", "dispatched", "in_transit"] as const) test(`a first chargeback that opens on an order that is ${at} holds the payout until it ends`, async () => {
+  const system = { actorType: "system" as const, actorId: "payout-stranded-test" };
+  for (const [result, isDelivered, expected] of [
+    ["won", true, { order: "completed", payout: "eligible", amount: 10_000_00, held: 0, available: 10_000_00 }],
+    ["won", false, { order: "completed", payout: "eligible", amount: 10_000_00, held: 0, available: 10_000_00 }],
+    ["lost half", true, { order: "completed", payout: "eligible", amount: LEFT, held: 0, available: LEFT }],
+    ["lost half", false, { order: "completed", payout: "eligible", amount: LEFT, held: 0, available: LEFT }],
+    ["lost all", true, { order: "refunded", payout: "held", amount: 0, held: 0, available: 0 }],
+  ] as const) {
+    const label = `${result} ${isDelivered ? "after" : "before"} the order is completed`;
+    const { sale, ownerId, userId } = await executablePayout();
+    const part = { ...await orderAt(sale, ownerId, "paid"), userId };
+    const goTo = async (from: string, to: string) => { for (const next of AFTER_PAID.slice(AFTER_PAID.indexOf(from as never) + 1, AFTER_PAID.indexOf(to as never) + 1)) await transitionOrderStatus(db, part.orderId, next, system); };
+    await goTo("paid", at);
+    assert.equal((await report(part, "opened", HALF)).outcome, "observed", label);
+    assert.equal((await getOrder(db, part.orderId)).status, at, `${label}: tracking needs the status`);
+    assert.equal(await alerts(part, "provider_chargeback_opened"), 1, label);
+    if (["accepted", "preparing", "ready_for_dispatch"].includes(at)) for (const where of ["web", "whatsapp"] as const) await assert.rejects(sellerActs(part, userId, where), /is on hold/, `${label}: ${where}`);
+    if (isDelivered) {
+      // The courier's updates go on. The order can be completed, but nothing is paid out.
+      await goTo(at, "completed");
+      const waiting = await stateOf(part);
+      assert.deepEqual([waiting.order, waiting.payout, waiting.amount], ["completed", "held", 0], label);
+      await assert.rejects(queue(part), label);
+    }
+    if (result === "won") await report(part, "won", HALF);
+    else await report(part, "lost", result === "lost all" ? (await getPayment(db, part.paymentId)).amount : HALF);
+    if (!isDelivered) await goTo(at, "completed");
+    assert.deepEqual(await stateOf(part), expected, label);
+    assert.equal(await count("SELECT COUNT(*) AS count FROM settlement_reserve_lots WHERE payment_id = $1 AND status = 'active'", part.paymentId), 0, label);
+    assert.equal(await owedBack(part), 0, label);
+  }
+});
+
+test("a queued payout waits while a chargeback message of its payment is not processed yet", async () => {
+  const { receiveInboxEvent } = await import("../src/shared/durable-queue");
+  for (const result of ["won", "lost"] as const) {
+    const payout = await executablePayout();
+    await queue(payout);
+    // The worker was off, and older messages are in front of the chargeback.
+    for (const one of [await executablePayout(), await executablePayout(), payout]) {
+      const event = adjustmentEvent(await getPayment(db, one.paymentId), "opened", HALF, caseReference(one));
+      await receiveInboxEvent(db, { provider: "mock", eventType: "payment_adjustment_callback", providerEventId: event.eventId, conversationKey: event.providerReference, payload: event });
+    }
+    const { outbox } = await deliver(payout);
+    assert.deepEqual([outbox?.status, outbox?.attempts, payout.calls.length], ["pending", 0, 0]);
+    // These turns also send the messages about the chargebacks, which `deliver` does not expect.
+    for (const later of [61_000, 122_000]) await settle(deliver(payout, { at: new Date(Date.now() + later).toISOString() }));
+    await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'whatsapp_send' AND status = 'pending'");
+    await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+    await chargeback(payout, result, { amount: HALF });
+    assert.equal(await readStatus(payout), "eligible");
+    await queue({ ...payout, amount: (await getPayout(db, payout.id)).amount });
+    await deliver(payout);
+    assert.deepEqual([payout.calls.length, (await getPayout(db, payout.id)).amount, await owedBack(payout)], [1, result === "won" ? FULL : HALF, 0]);
+  }
+});
+
+test("a queued payout and a queued refund wait for a chargeback message of its payment that failed for good, until staff replay it", async () => {
+  const { receiveInboxEvent, replayInboxEvent } = await import("../src/shared/durable-queue");
+  const lose = async (part: Payout) => {
+    const event = adjustmentEvent(await getPayment(db, part.paymentId), "opened", HALF, caseReference(part));
+    const { event: { id } } = await receiveInboxEvent(db, { provider: "mock", eventType: "payment_adjustment_callback", providerEventId: event.eventId, conversationKey: event.providerReference, payload: event });
+    await db.execute("UPDATE inbox_events SET status = 'dead_letter' WHERE id = $1", [id]);
+    return id;
+  };
+  const payout = await executablePayout();
+  await queue(payout);
+  const id = await lose(payout);
+  for (const later of [0, 61_000, 3_600_000]) {
+    const { outbox } = await deliver(payout, { at: new Date(Date.now() + later).toISOString() });
+    assert.deepEqual([outbox?.status, outbox?.attempts, payout.calls.length], ["pending", 0, 0]);
+  }
+  await replayInboxEvent(db, id, admin(payout));
+  await settle(deliver(payout, { at: new Date(Date.now() + 7_200_000).toISOString() }));
+  await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'whatsapp_send' AND status = 'pending'");
+  await assertMoney(payout, { payout: "held", attempts: ["cancelled"], commands: ["cancelled"], sent: 0 });
+
+  const { sale, ownerId, adminId } = await executablePayout();
+  const part = await orderAt(sale, ownerId, "delivered");
+  await db.execute("UPDATE orders SET status = 'refund_requested' WHERE id = $1", [part.orderId]);
+  const { command } = await queuePaymentRefund(db, { actor: { actorType: "admin", actorId: adminId }, paymentId: part.paymentId, provider: mockPaymentProvider, reason: "The buyer sent it back.", refundsEnabled: true });
+  const failed = await lose(part);
+  let sent = 0;
+  const provider = { ...mockPaymentProvider, async createRefund(input: Parameters<NonNullable<typeof mockPaymentProvider.createRefund>>[0]) { sent += 1; return await mockPaymentProvider.createRefund!(input); } };
+  await assert.rejects(deliverPaymentRefundCommand(db, command, provider, true), /staff must replay it/);
+  await db.execute("UPDATE inbox_events SET status = 'completed' WHERE id = $1", [failed]);
+  assert.equal(sent, 0);
+  await deliverPaymentRefundCommand(db, command, provider, true);
+  assert.equal(sent, 1, "without that message the refund goes out");
+});
+
+test("the seller cannot go on while a chargeback message of the payment failed, nor during the chargeback, and can after it", async () => {
+  const { receiveInboxEvent } = await import("../src/shared/durable-queue");
+  for (const where of ["web", "whatsapp"] as const) for (const [status, result, next] of [["accepted", "won", "preparing"], ["preparing", "lost", "ready_for_dispatch"]] as const) {
+    const { sale, ownerId, userId } = await executablePayout();
+    const part = await orderAt(sale, ownerId, "paid");
+    for (const to of status === "preparing" ? ["accepted", "preparing"] as const : ["accepted"] as const) await transitionOrderStatus(db, part.orderId, to, { actorType: "system", actorId: "payout-stranded-test" });
+    const stops = async (why: string) => {
+      await assert.rejects(sellerActs(part, userId, where), /is on hold/, `${where} ${status}: ${why}`);
+      assert.equal((await getOrder(db, part.orderId)).status, status);
+      assert.equal(await count("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE subject_id = $1", part.orderId), 0, "the same tap works later");
+    };
+    const event = adjustmentEvent(await getPayment(db, part.paymentId), "opened", HALF, caseReference(part));
+    const { event: { id } } = await receiveInboxEvent(db, { provider: "mock", eventType: "payment_adjustment_callback", providerEventId: event.eventId, conversationKey: event.providerReference, payload: event });
+    await stops("the message waits");
+    await db.execute("UPDATE inbox_events SET status = 'dead_letter' WHERE id = $1", [id]);
+    await stops("the message failed for good");
+    await report(part, "opened", HALF);
+    await db.execute("UPDATE inbox_events SET status = 'completed' WHERE id = $1", [id]);
+    await stops("the chargeback is open");
+    await report(part, result, HALF);
+    await sellerActs(part, userId, where);
+    assert.equal((await getOrder(db, part.orderId)).status, next);
+  }
+});
+
+test("a seller cannot order a courier in WhatsApp while a first chargeback is open", async () => {
+  const { sale, ownerId, userId } = await executablePayout();
+  const part = await orderAt(sale, ownerId, "paid");
+  for (const next of ["accepted", "preparing", "ready_for_dispatch"] as const) await transitionOrderStatus(db, part.orderId, next, { actorType: "system", actorId: "payout-stranded-test" });
+  const { id } = await createAddress(db, { userId, recipientName: "Seller", phoneNumber: "+2348000000001", line1: "1 Seller Road", city: "Lagos", state: "Lagos" });
+  await db.execute("UPDATE merchants SET pickup_address_id = $1 WHERE id = $2", [id, ownerId]);
+  await db.execute("UPDATE orders SET delivery_address_id = $1 WHERE id = $2", [id, part.orderId]);
+  await report(part, "opened", HALF);
+  await assert.rejects(executeSellerOrderFulfilmentAction(db, { actorUserId: userId, merchantId: ownerId, orderId: part.orderId, action: "request_dispatch", expectedOrderStatus: "ready_for_dispatch",
+    idempotencyKey: `dispatch-${part.orderId}`, logisticsProvider: mockLogisticsProvider }), /is on hold/);
+  assert.equal(await count("SELECT COUNT(*) AS count FROM conversation_action_receipts WHERE subject_id = $1", part.orderId), 0, "the same tap works after the chargeback ended");
 });
 
 test("the rest of an order that came back can be refunded, and never more than the rest", async () => {

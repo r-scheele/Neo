@@ -4,9 +4,9 @@ import type { RuntimeEnv } from "../shared/env";
 import type { AppDatabase } from "../shared/db";
 import type { DeliveryMode } from "../shared/durable-queue";
 import { isPaymentReserved } from "../shared/finance/ledger";
-import { paymentForOrder } from "../shared/payments";
+import { hasUnreadAdjustment, paymentForOrder } from "../shared/payments";
 import type { OrderRecord } from "./orders";
-import { getOrder, transitionOrderStatus } from "./orders";
+import { getOrder, lockOrder, transitionOrderStatus } from "./orders";
 import { confirmShipmentQuote, latestPendingShipmentQuote, queueShipmentBooking, queueRetryableShipmentQuote, requestShipmentQuote, shipmentForOrder, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord } from "../shared/shipments";
 
 export type SellerOrderActionIntent = "confirm_stock" | "mark_preparing" | "mark_ready" | "request_dispatch" | "confirm_dispatch" | "complete_order";
@@ -55,6 +55,17 @@ export function sellerOrderNoActionCopy(order: OrderRecord): string {
   return "No seller action is available for this status.";
 }
 
+/** The step changed nothing, so the seller can take it again when the payment is free. */
+export class PaymentOnHoldError extends Error {}
+
+/** A chargeback can open, or take the rest of the payment, while the seller goes on with the order. Neo may also not have processed it yet. */
+async function assertPaymentIsFree(db: AppDatabase, orderId: string): Promise<void> {
+  const payment = await paymentForOrder(db, orderId);
+  if (payment && (payment.status === "refunded" || await hasUnreadAdjustment(db, payment) || await isPaymentReserved(db, payment.id))) {
+    throw new PaymentOnHoldError("The payment for this order went back or is on hold, so this order cannot go on. Contact Neo support before you send anything.");
+  }
+}
+
 export async function applySellerOrderAction(
   db: AppDatabase,
   input: {
@@ -73,26 +84,28 @@ export async function applySellerOrderAction(
   }
 
   await assertStagingCommerceWrite(db, input.stagingCommerceEnv, input.user.phoneNumber);
-  // After a chargeback was lost for a part, another one can hold or take the rest while the seller goes on with the order.
-  const payment = await paymentForOrder(db, input.order.id);
-  if (payment?.status === "refunded" || (payment?.status === "partially_refunded" && await isPaymentReserved(db, payment.id))) {
-    throw new Error("The payment for this order went back or is on hold, so this order cannot go on. Contact Neo support before you send anything.");
-  }
+  await assertPaymentIsFree(db, input.order.id);
   const actor = { actorType: "user" as const, actorId: input.user.id };
+  // A chargeback changes the order row when it opens, so with this lock none opens between the check and the new status.
+  const moveTo = async (status: OrderRecord["status"]) => ({ order: await db.transaction(async (transaction) => {
+    await lockOrder(transaction, input.order.id);
+    await assertPaymentIsFree(transaction, input.order.id);
+    return await transitionOrderStatus(transaction, input.order.id, status, actor);
+  }) });
 
   if (input.intent === "confirm_stock") {
-    return { order: await transitionOrderStatus(db, input.order.id, "accepted", actor) };
+    return await moveTo("accepted");
   }
 
   if (input.intent === "mark_preparing") {
-    return { order: await transitionOrderStatus(db, input.order.id, "preparing", actor) };
+    return await moveTo("preparing");
   }
 
   if (input.intent === "mark_ready") {
-    return { order: await transitionOrderStatus(db, input.order.id, "ready_for_dispatch", actor) };
+    return await moveTo("ready_for_dispatch");
   }
   if (input.intent === "complete_order") {
-    return { order: await transitionOrderStatus(db, input.order.id, "completed", actor) };
+    return await moveTo("completed");
   }
 
   if (input.order.status !== "ready_for_dispatch") {
