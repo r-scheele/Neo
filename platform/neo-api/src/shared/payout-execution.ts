@@ -470,7 +470,6 @@ async function persistPayoutTransferSuccess(
 }
 
 async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
-  await assertFinancialReconciliationClear(db, payload.currency);
   const payout = await getPayout(db, payload.payoutId);
   if (payout.status !== "processing" || payout.amount !== payload.amount || payout.currency !== payload.currency || payout.paymentId !== payload.paymentId) throw new Error("Payout changed after transfer queuing.");
   const recipient = await activePayoutRecipientForOwner(db, payload.ownerType, payload.ownerId);
@@ -490,7 +489,9 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
   )) throw new Error("An earlier transfer attempt of this payout may have reached the provider.");
   const balance = await recipientSettlementBalance(db, { paymentId: payload.paymentId, recipientType: payload.ownerType, recipientId: payload.ownerId, currency: payload.currency });
   if (balance.held !== 0 || balance.available !== payload.amount) throw new Error("Funded payout balance changed before provider delivery.");
-  // Last, because a refund of any other sale can start a hold without waiting for the lock.
+  // Last, because these can start without waiting for any lock taken here.
+  await assertFinancialReconciliationClear(db, payload.currency);
+  await executeOperationalEffect(db, { effectType: "payout_transfer", scopes: payoutEffectScopes(payload) }, () => undefined);
   if (payload.ownerType === "merchant") {
     const hold = await payoutHoldReasonForMerchant(db, payload.ownerId);
     if (hold) throw new Error(hold);
@@ -500,22 +501,25 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
 /**
  * Commits the marker that a provider call is about to start. Nothing else may run between this and the call. The debt is checked
  * here, under a lock, because another payment of the same owner can be charged back at any moment before the marker. All checks
- * come after the lock, because anything can change while this waits for it.
+ * come after the locks, because anything can change while this waits for one, and after the marker's own writes, so that only the
+ * commit follows the last check.
  */
 async function markProviderCallStarted(db: AppDatabase, attempt: PayoutTransferAttempt, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
   const { id } = attempt;
   const now = new Date().toISOString();
   await db.transaction(async (transaction) => {
     await lockOwnerDebt(transaction, attempt);
-    if (await amountOwedByOwner(transaction, attempt) > 0) throw new Error("Outstanding negative settlement balance blocks payout delivery.");
-    await executeOperationalEffect(transaction, { effectType: "payout_transfer", scopes: payoutEffectScopes(payload) }, () => undefined);
-    await revalidateAttemptForDelivery(transaction, payload, provider);
+    // A changed bank account and a suspended seller update these rows, so they wait for the marker.
+    await transaction.queryOne("SELECT id FROM payout_eligibilities WHERE owner_type = $1 AND owner_id = $2 FOR SHARE", [payload.ownerType, payload.ownerId]);
+    if (payload.ownerType === "merchant") await transaction.queryOne("SELECT id FROM merchants WHERE id = $1 FOR SHARE", [payload.ownerId]);
     const started = await transaction.execute(
       "UPDATE payout_transfer_attempts SET status = 'processing', started_at = $1, failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status = 'queued' AND started_at IS NULL",
       [now, now, id],
     );
     if (started.changes !== 1) throw new Error("Payout transfer attempt cannot enter processing with a fresh call marker.");
     await insertAttemptEvent(transaction, id, "processing", { actorType: "system", actorId: "payout-worker" }, "Payout worker is calling the provider.", undefined, now);
+    if (await amountOwedByOwner(transaction, attempt) > 0) throw new Error("Outstanding negative settlement balance blocks payout delivery.");
+    await revalidateAttemptForDelivery(transaction, payload, provider);
   }, { requireTopLevel: true });
 }
 

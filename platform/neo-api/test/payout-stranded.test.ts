@@ -7,7 +7,7 @@ import test, { after, afterEach, before } from "node:test";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
-import { createMerchant, createStore, createUser, getMerchant, getUser } from "../src/commerce/commerce";
+import { createMerchant, createStore, createUser, getMerchant, getUser, updateMerchantStatus } from "../src/commerce/commerce";
 import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/commerce/creators";
 import { createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
 import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
@@ -1135,6 +1135,36 @@ for (const owner of ["merchant", "creator"] as const) {
       assert.equal(await owedBack(ready), 0);
     });
   }
+
+  for (const [stop, prepare] of Object.entries(lateStops)) {
+    if (stop === "a revoked recipient" || (owner === "creator" && stop === "a hold on the seller")) continue;
+    test(`${stop} saved while a ${owner} payout is being marked as sent stops it`, async () => {
+      // The second one is the last read before the seller's holds.
+      for (const statement of [/UPDATE payout_transfer_attempts SET status = 'processing'/, ...(stop === "a hold on the seller" ? [/orders WHERE merchant_id = \$1 AND created_at/] : [])]) {
+        const ready = await executablePayout(owner);
+        await queue(ready);
+        await deliver(ready, { on: beforeExecute(db, statement, await prepare(ready)) });
+        assert.deepEqual(ready.calls, []);
+        assert.deepEqual((await payoutTransferAttemptsForPayout(db, ready.id)).map((attempt) => [attempt.status, attempt.neverSent]), [["failed", true]]);
+      }
+    });
+  }
+
+  test(`a revoked recipient or suspended owner waits while a ${owner} payout is being marked as sent`, async () => {
+    const changes = { revoked: lateStops["a revoked recipient"]!, ...(owner === "merchant" && { suspended: async (ready: Payout) => async () => await updateMerchantStatus(other, ready.ownerId, "suspended", admin(ready)) }) };
+    for (const prepare of Object.values(changes)) {
+      const ready = await executablePayout(owner);
+      await queue(ready);
+      const save = await prepare(ready);
+      let late: Promise<unknown> | undefined;
+      await deliver(ready, { on: beforeExecute(db, /UPDATE payout_transfer_attempts SET status = 'processing'/, async () => {
+        late = save();
+        assert.ok(await isWaitingForRow());
+      }) });
+      await late;
+      assert.equal(ready.calls.length, 1);
+    }
+  });
 
   test(`no transaction is open while the provider is called for a ${owner} payout`, async () => {
     const paid = await paidPayout(owner);
