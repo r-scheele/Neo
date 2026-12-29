@@ -33,6 +33,35 @@ export function mediaClientId(fileName: string, byteSize: number): string {
 }
 
 /**
+ * The first picture in a JPEG file. Android saves the light map of an HDR photo as a second JPEG behind
+ * the first, and a server can refuse such a file. Answers undefined when the first picture is not complete.
+ */
+export function firstPicture(jpeg: Uint8Array): Uint8Array | undefined {
+  if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return undefined;
+  let scanned = false;
+  for (let at = 2; jpeg[at] === 0xff; ) {
+    const marker = jpeg[at + 1];
+    if (marker === 0xff) { // padding
+      at += 1;
+      continue;
+    }
+    if (marker === 0xd9) {
+      if (!scanned) return undefined;
+      return at + 2 === jpeg.length ? jpeg : jpeg.slice(0, at + 2);
+    }
+    // Every other part says how long it is. Its content can hold any bytes, so it is stepped over.
+    const length = jpeg[at + 2] * 256 + jpeg[at + 3];
+    if (!(length >= (marker === 0xda ? 8 : 2))) return undefined;
+    at += 2 + length;
+    if (marker !== 0xda) continue;
+    // Picture data follows. In it, 0xff comes before 0, padding or a restart marker; anything else ends the data.
+    if (jpeg[at] !== 0xff || jpeg[at + 1] === 0) scanned = true;
+    while (at !== -1 && (jpeg[at] !== 0xff || jpeg[at + 1] === 0 || jpeg[at + 1] === 0xff || (jpeg[at + 1] >= 0xd0 && jpeg[at + 1] <= 0xd7))) at = jpeg.indexOf(0xff, at + 1);
+  }
+  return undefined;
+}
+
+/**
  * Adds the date a photo was taken, and nothing else, to a JPEG as EXIF DateTimeOriginal.
  * Answers undefined when there is no usable date or the bytes are not a JPEG.
  */

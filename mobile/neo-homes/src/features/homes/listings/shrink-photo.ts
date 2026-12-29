@@ -5,7 +5,7 @@ import type { ImageManipulator } from "expo-image-manipulator";
 import type { ImagePickerAsset } from "expo-image-picker";
 import { Platform } from "react-native";
 
-import { withCaptureDate } from "./media-policy";
+import { firstPicture, withCaptureDate } from "./media-policy";
 
 /** Same long side as the server's own copies. */
 const LONG_SIDE = 1600;
@@ -14,14 +14,16 @@ const QUALITY = Platform.OS === "ios" ? 0.6 : 0.8;
 
 /**
  * Makes a smaller, upright JPEG of a camera photo, without its location. Answers undefined when
- * the original should be sent: other formats, a photo that is small already, or any failure.
+ * the original should be sent: other formats, a photo that is small and upright already, or any failure.
  * The caller deletes the returned file.
  */
 export async function shrinkListingPhoto(asset: ImagePickerAsset, contentType: string, byteSize: number): Promise<File | undefined> {
   const heic = contentType === "image/heic" || contentType === "image/heif";
   if (!heic && contentType !== "image/jpeg") return undefined;
   const longSide = Math.max(asset.width, asset.height);
-  if (!heic && longSide > 0 && longSide <= LONG_SIDE) return undefined;
+  // The server drops the tag that says which way is up, so a photo that needs it is turned at any size.
+  const turned = Number(asset.exif?.Orientation) > 1;
+  if (!heic && !turned && longSide > 0 && longSide <= LONG_SIDE) return undefined;
 
   // Older builds do not have this module. Importing the package there would crash the app, even inside a try.
   const manipulator = requireOptionalNativeModule<typeof ImageManipulator>("ExpoImageManipulator");
@@ -40,11 +42,12 @@ export async function shrinkListingPhoto(asset: ImagePickerAsset, contentType: s
     smaller = new File((await rendered.saveAsync({ compress: QUALITY })).uri);
     const saved = await smaller.bytes();
     // A phone without free space can save half a photo and report no error.
-    if (saved[saved.length - 2] !== 0xff || saved[saved.length - 1] !== 0xd9) throw new Error("The small photo is cut off.");
+    const picture = firstPicture(saved);
+    if (!picture) throw new Error("The small photo is cut off.");
     // Renters are told when a photo was taken, so the date stays. The location does not.
-    const dated = withCaptureDate(saved, asset.exif?.DateTimeOriginal);
-    if (dated) smaller.write(dated);
-    if (smaller.size === (dated ?? saved).length && (heic || smaller.size < byteSize)) return smaller;
+    const ready = withCaptureDate(picture, asset.exif?.DateTimeOriginal) ?? picture;
+    if (ready !== saved) smaller.write(ready);
+    if (smaller.size === ready.length && (heic || turned || smaller.size < byteSize)) return smaller;
   } catch {
     // The original is sent instead.
   } finally {

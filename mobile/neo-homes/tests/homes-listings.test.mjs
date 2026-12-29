@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
@@ -140,7 +141,8 @@ function loadNativeModule(path, dependencies) {
   return exports;
 }
 
-const smallJpeg = Uint8Array.from([255, 216, 255, 219, 0, 3, 1, 255, 217]);
+// The start, one scan with a byte of picture data, and the end.
+const smallJpeg = Uint8Array.from([255, 216, 255, 218, 0, 8, 1, 1, 0, 0, 63, 0, 1, 255, 217]);
 
 function pickerFor({
   granted = true, canceled = false, size = 100, type = 'image/jpeg', failure = false,
@@ -259,13 +261,67 @@ test('an iPhone HEIC photo becomes a JPEG at any size', async () => {
 });
 
 test('screenshots, WebP, videos and small photos are sent as they are', async () => {
-  for (const options of [{type: 'image/png'}, {type: 'image/webp'}, {type: 'video/mp4'}, {width: 1600, height: 1200}, {width: 900, height: 1600}]) {
+  for (const options of [{type: 'image/png'}, {type: 'image/webp'}, {type: 'video/mp4'}, {width: 1600, height: 1200}, {width: 900, height: 1600}, {width: 900, height: 1600, exif: {Orientation: 1}}, {width: 900, height: 1600, exif: {Orientation: 0}}]) {
     const picker = pickerFor({resizer: true, ...options});
     const sent = await picker.pick();
     assert.equal(sent.ok, true);
     assert.equal(sent.media.dataBase64, 'aGVsbG8=');
     assert.equal(sent.media.contentType, options.type ?? 'image/jpeg');
     assert.equal(picker.resize.loads.length, 0);
+  }
+});
+
+test('a small photo that has to be turned is made upright, even when the file grows', async () => {
+  for (const Orientation of [2, 3, 4, 5, 6, 7, 8]) {
+    const picker = pickerFor({resizer: true, width: 900, height: 1200, size: 5, exif: {Orientation}});
+    const {media} = await picker.pick();
+    assert.equal(media.dataBase64, Buffer.from(smallJpeg).toString('base64'));
+    assert.deepEqual([...picker.files.keys()], ['file:///picked-media']);
+  }
+  // Without the native module, or when turning fails, the original goes as before.
+  for (const options of [{resizer: false}, {resizer: true, broken: 'load'}]) {
+    const photo = await pickerFor({...options, width: 900, height: 1200, exif: {Orientation: 6}}).pick();
+    assert.equal(photo.media.dataBase64, 'aGVsbG8=');
+  }
+});
+
+test('the second picture that Android adds to an HDR photo is not sent', async () => {
+  const hdr = Uint8Array.from([...smallJpeg, ...smallJpeg]);
+  // Also when the phone was full before the second picture was complete.
+  for (const smallBytes of [hdr, hdr.slice(0, -3)]) {
+    const {media} = await pickerFor({resizer: true, smallBytes}).pick();
+    assert.equal(media.dataBase64, Buffer.from(smallJpeg).toString('base64'));
+    assert.equal(media.byteSize, smallJpeg.length);
+    const dated = await pickerFor({resizer: true, smallBytes, exif: {DateTimeOriginal: '2026:10:06 12:00:00'}}).pick();
+    assert.equal(dated.media.byteSize, smallJpeg.length + 74);
+  }
+});
+
+test('the first picture is found by reading the file, not by looking for its last bytes', () => {
+  const {firstPicture} = mediaPolicy;
+  const header = [255, 218, 0, 8, 1, 1, 0, 0, 63, 0];
+  // Data, a stuffed 255, and a restart marker with and without padding before it.
+  const [start, scan, end] = [[255, 216], [...header, 1, 255, 0, 255, 208, 1, 255, 255, 255, 209, 1], [255, 217]];
+  const file = (...parts) => Uint8Array.from(parts.flat());
+  // An end and a new start inside a comment or an APP part, also between two scans, belong to that part.
+  for (const kind of [225, 226, 239, 254]) {
+    const part = [255, kind, 0, 6, ...end, ...start];
+    for (const whole of [file(start, part, scan, end), file(start, scan, part, scan, end), file(start, [255], part, scan, end)]) {
+      assert.equal(firstPicture(whole), whole);
+      assert.deepEqual(firstPicture(file([...whole], start, scan, end)), whole);
+    }
+    assert.equal(firstPicture(file(start, part, scan)), undefined);
+    assert.equal(firstPicture(file(start, part).slice(0, 8)), undefined);
+  }
+  const photo = file(start, scan, end);
+  for (let length = 0; length < photo.length; length += 1) assert.equal(firstPicture(photo.slice(0, length)), undefined);
+  // A scan without picture data, or with a header that is too short, is not a picture.
+  for (const empty of [header, [...header, 255], [...header, 255, 208], [255, 218, 0, 2], [255, 218, 0, 2, 1]]) {
+    assert.equal(firstPicture(file(start, empty, end, [5])), undefined);
+  }
+  // No scan, impossible lengths, stray bytes, another format.
+  for (const broken of [file(start, end), file(start, [255, 225, 0, 1], scan, end), file(start, [255, 225, 255, 255], scan, end), file(start, [0], scan, end), file([137, 80, 78, 71])]) {
+    assert.equal(firstPicture(broken), undefined);
   }
 });
 
