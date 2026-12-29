@@ -310,6 +310,7 @@ export async function replaceActiveBuyerCart(
 export async function createOrderFromVariant(
   db: AppDatabase,
   input: {
+    id?: string;
     buyerId: string;
     merchantId: string;
     storeId: string;
@@ -343,7 +344,7 @@ export async function createOrderFromVariant(
     discount: input.discount ?? 0,
   });
   const now = new Date().toISOString();
-  const orderId = randomUUID();
+  const orderId = input.id ?? randomUUID();
   const orderNumber = createOrderReference();
 
   return await db.transaction(async (transaction) => {

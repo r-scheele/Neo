@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { processWhatsAppPaymentEvent } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { listBuyerOrders } from "../src/commerce/buyer-retention";
 import { createProduct, createProductVariant, publishProduct, type CatalogueSearchResult } from "../src/commerce/catalog";
-import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
+import { createAddress, createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { buyerOrderRefundEligibility, createOrderFromVariant, getOrder, transitionOrderStatus } from "../src/commerce/orders";
 import { decideChargedTwice, deliverPaymentRefundCommand, getPaymentAdjustmentAttempt, paymentAdjustmentOperationsPage, pollPaymentAdjustmentAttempt, processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
@@ -20,6 +20,7 @@ import { deliverWhatsAppOutboxCommand, receivePaymentCallback } from "../src/sha
 import { retentionMetrics, recordExactFollowUpConversion } from "../src/shared/retention-metrics";
 import { rankPersonalisedDiscovery } from "../src/shared/retention-personalization";
 import { merchantRiskContext } from "../src/shared/risk";
+import { deliverShipmentQuoteCommand, mockLogisticsProvider, queueShipmentQuote } from "../src/shared/shipments";
 import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, deliverPaymentInitializationCommand, getPayment, initiatePayment, initiatePaymentAsync, mockPaymentProvider, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, reconcilePaymentManually, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentRecord } from "../src/shared/payments";
 
@@ -1248,4 +1249,181 @@ test("staff are asked again when the provider names the other charge than they c
     assert.deepEqual(await heldFor(payment.id), []);
     assert.deepEqual(await stateOf(order.id, payment.id), expected, "the last answer is the one that counts");
   }
+});
+
+/** A queued payment that the provider made, but whose answer never arrived. `sent` false: no worker took the command yet. */
+async function queuedAnswerLost({ orderId = "", sent = true, provider = paystack as PaymentProvider } = {}) {
+  const order = orderId ? await getOrder(db, orderId) : await placeOrder();
+  const payment = await queuePaymentInitialization(db, { orderId: order.id, provider, actor: system, traceId: randomUUID() });
+  const command = await commandFor(payment.id);
+  if (sent) await db.execute("UPDATE outbox_commands SET attempts = 1, status = 'dead_letter' WHERE id = $1", [command.id]);
+  return { order, payment, command, reference: command.idempotencyKey };
+}
+/** A signed Paystack event about that reference. */
+function paystackSends(order: { id: string; orderNumber: string; total: number }, reference: string, { session = db, transaction = randomInt(1e9, 2e9), amount = order.total, failed = false } = {}) {
+  const rawBody = JSON.stringify({ event: failed ? "charge.failed" : "charge.success", data: { id: transaction, reference, status: failed ? "failed" : "success", amount, currency: "NGN", fees: 100, customer: { first_name: "Late", last_name: "Payer" }, metadata: { orderId: order.id, orderNumber: order.orderNumber } } });
+  return processPaymentWebhook(session, { provider: paystack, payload: { rawBody, signature: createHmac("sha512", "test-key").update(rawBody).digest("hex") } });
+}
+
+test("a queued payment whose answer was lost pays its order once when the provider confirms it", async () => {
+  for (let round = 0; round < 5; round++) {
+    const { order, payment, reference } = await queuedAnswerLost();
+    const transaction = randomInt(1e9, 2e9);
+    const results = await Promise.all([db, peer].map((session) => paystackSends(order, reference, { session, transaction })));
+    assert.deepEqual(results.map((result) => result.duplicate).sort(), [false, true], "the same event at the same moment counts once");
+    assert.deepEqual([(await getOrder(db, order.id)).status, (await getOrder(db, order.id)).paymentId], ["paid", payment.id]);
+    assert.deepEqual(await paymentsOf(order.id), [{ id: payment.id, status: "confirmed" }]);
+  }
+});
+
+test("the provider's normal answer and its success at the same moment keep one payment", async () => {
+  const { order, payment, command, reference } = await queuedAnswerLost();
+  const provider: PaymentProvider = { ...paystack, initiatePayment: async () => {
+    await paystackSends(order, reference, { session: peer });
+    return { providerReference: reference, method: "payment_link", status: "pending", checkoutUrl: "https://checkout.invalid/late" };
+  } };
+  await deliverPaymentInitializationCommand(db, command, provider);
+  assert.equal((await getOrder(db, order.id)).status, "paid");
+  assert.deepEqual(await paymentsOf(order.id), [{ id: payment.id, status: "confirmed" }]);
+});
+
+test("a success is refused unless a worker attempted exactly that payment", async () => {
+  const lost = await queuedAnswerLost();
+  const waiting = await queuedAnswerLost({ sent: false });
+  const elsewhere = await queuedAnswerLost({ provider: flutterwave });
+  const direct = await placeOrder();
+  for (const [attempt, reason] of [
+    [() => paystackSends(waiting.order, waiting.reference), /Payment not found/],
+    [() => paystackSends(elsewhere.order, elsewhere.reference), /Payment not found/],
+    [() => paystackSends(direct, `${direct.orderNumber}-P1`), /Payment not found/],
+    [() => paystackSends(lost.order, lost.reference, { failed: true }), /Payment not found/],
+    [() => paystackSends(direct, lost.reference), /Payment order id mismatch/],
+    [() => paystackSends(lost.order, lost.reference, { amount: lost.order.total - 1 }), /Payment amount mismatch/],
+  ] as const) await assert.rejects(attempt(), reason);
+  for (const { order, payment } of [lost, waiting, elsewhere]) assert.deepEqual([await getPayment(db, payment.id), (await getOrder(db, order.id)).status], [payment, "payment_pending"]);
+  assert.deepEqual(await paymentsOf(direct.id), []);
+});
+
+test("a late lost payment of a paid order is held, and payouts keep the order's own payment", async () => {
+  await openShop();
+  const { order, payment: extra, reference } = await queuedAnswerLost();
+  await reconcilePaymentManually(db, { actor: admin, decision: "fail", paymentId: extra.id, reason: "Closed" });
+  const paying = await open(order.id);
+  await send(db, paying, "confirmed");
+  await advance(order.id, "completed");
+  const before = (await payoutFor(order.id))!.payout.amount;
+  await paystackSends(order, reference);
+  assert.deepEqual([(await paymentForOrder(db, order.id))!.id, (await getOrder(db, order.id)).paymentId, (await payoutFor(order.id))!.payout.amount], [paying.id, paying.id, before]);
+  assert.deepEqual((await alertsFor(extra.id)).map((alert) => alert.alert_type), ["duplicate_order_payment"]);
+});
+
+test("a late lost payment does not bring back the name of an erased buyer", async () => {
+  await openShop();
+  const { order, payment, reference } = await queuedAnswerLost();
+  await db.execute("UPDATE users SET phone_number = $1 WHERE id = $2", [`deleted:${randomUUID()}`, order.buyerId]);
+  const rawBody = JSON.stringify({ event: "charge.success", data: { id: randomInt(1e9, 2e9), reference, status: "success", amount: order.total, currency: "NGN", customer: { first_name: "Late", last_name: "Payer" }, metadata: { orderId: order.id, orderNumber: order.orderNumber } } });
+  const { event } = await receivePaymentCallback(db, { provider: paystack, payload: { rawBody, signature: createHmac("sha512", "test-key").update(rawBody).digest("hex") }, rawBody });
+  await paystackSends(order, reference);
+  const stored = await db.query("SELECT payer_name AS a, webhook_payload AS b FROM payments WHERE id = $1 UNION ALL SELECT payload_json, NULL FROM payment_webhook_events WHERE payment_id = $1 UNION ALL SELECT payload_json, NULL FROM inbox_events WHERE id = $2 UNION ALL SELECT after_snapshot, NULL FROM audit_logs WHERE entity_id = $1", [payment.id, event.id]);
+  assert.ok(stored.length >= 4);
+  assert.doesNotMatch(JSON.stringify(stored), /Late|Payer/);
+  assert.equal((await getPayment(db, payment.id)).status, "confirmed");
+});
+
+test("a queued request does not reach the provider when the order is already paid or cancelled", async () => {
+  for (const status of ["paid", "cancelled"] as const) {
+    const { order, payment } = await queuedAnswerLost();
+    await reconcilePaymentManually(db, { actor: admin, decision: "fail", paymentId: payment.id, reason: "Closed" });
+    const second = await queue(db, order.id);
+    await transitionOrderStatus(db, order.id, status, system);
+    let asked = 0;
+    const provider: PaymentProvider = { ...mockPaymentProvider, initiatePayment: () => { asked += 1; throw new Error("unused"); } };
+    await assert.rejects(deliverPaymentInitializationCommand(db, await commandFor(second.id), provider), new RegExp(`Cannot initiate payment for order in ${status} status`));
+    assert.equal(asked, 0);
+  }
+});
+
+/** Runs the worker until nothing is due, so prepare one order at a time. Counts what this order asks of the payment provider and the courier. */
+async function quoteFor(order: { id: string; buyerId: string }) {
+  const { id: addressId } = await createAddress(db, { userId: order.buyerId, recipientName: "Ada", phoneNumber: shop.buyerPhone, line1: "4 Street", city: "Yaba", state: "Lagos" });
+  const { id } = await queueShipmentQuote(db, { orderId: order.id, pickupAddressId: addressId, deliveryAddressId: addressId, actor: system, provider: mockLogisticsProvider, idempotencyKey: randomUUID(), traceId: randomUUID() });
+  let payments = 0, couriers = 0;
+  const provider: PaymentProvider = { ...mockPaymentProvider, initiatePayment: () => { payments += 1; throw new Error("unused"); } };
+  const logistics = { ...mockLogisticsProvider, quoteShipment: (request: Parameters<typeof mockLogisticsProvider.quoteShipment>[0]) => { couriers += 1; return mockLogisticsProvider.quoteShipment(request); } };
+  // Far enough ahead that nothing of this order still waits for its next try.
+  const now = new Date(Date.now() + 3_600_000).toISOString();
+  for (let claimed = true; claimed;) {
+    claimed = Boolean((await runDurableWorkerOnce(db, { inbox: () => undefined, outbox: async (command) => {
+      if (command.aggregateId !== order.id) return {};
+      return command.commandType === "logistics_quote" ? await deliverShipmentQuoteCommand(db, command as never, logistics)
+        : await deliverPaymentInitializationCommand(db, command as never, { ...provider, name: command.provider as "mock" });
+    } }, { now })).outbox);
+  }
+  const { status, errorMessage } = await getOutboxCommand(db, id);
+  return { status, errorMessage, payments, couriers };
+}
+const requestsOf = async (orderId: string) => (await db.query<{ status: string }>("SELECT status FROM outbox_commands WHERE command_type = 'payment_initialize' AND aggregate_id = $1 ORDER BY ordering_sequence", [orderId])).map((row) => row.status);
+const closePayment = (payment: PaymentRecord) => reconcilePaymentManually(db, { actor: admin, decision: "fail", paymentId: payment.id, reason: "Closed" });
+
+test("a courier quote for a paid order does not wait for its old payment requests, and nothing is asked of the payment provider", async () => {
+  const lateSuccess = async (second: boolean) => {
+    const { order, payment, reference } = await queuedAnswerLost();
+    if (second) { await closePayment(payment); await queue(db, order.id); }
+    await paystackSends(order, reference);
+    return order;
+  };
+  const uncertain = async () => {
+    const { order, payment } = await queuedAnswerLost();
+    await closePayment(payment);
+    await send(db, await open(order.id), "confirmed");
+    return order;
+  };
+  const skipped = async () => {
+    const order = await placeOrder();
+    const old = await open(order.id);
+    await closePayment(old);
+    await queue(db, order.id);
+    await send(db, old, "confirmed");
+    return order;
+  };
+  // A request with a lost answer stays visible for staff, also when the order is paid, and so does a request that waits behind it.
+  for (const [name, prepare, requests] of [["found", () => lateSuccess(false), ["dead_letter"]], ["waiting", () => lateSuccess(true), ["dead_letter", "pending"]], ["uncertain", uncertain, ["dead_letter"]], ["skipped", skipped, ["dead_letter"]]] as const) {
+    const order = await prepare();
+    assert.equal((await getOrder(db, order.id)).status, "paid", name);
+    assert.deepEqual(await quoteFor(order), { status: "completed", errorMessage: undefined, payments: 0, couriers: 1 }, name);
+    assert.deepEqual(await requestsOf(order.id), requests, name);
+  }
+});
+
+test("a cancelled order gets no courier quote and no payment link, and its lost payment stays visible", async () => {
+  for (const sent of [true, false]) {
+    const { order } = await queuedAnswerLost({ sent });
+    await transitionOrderStatus(db, order.id, "cancelled", system);
+    assert.deepEqual(await quoteFor(order), { status: "dead_letter", errorMessage: "Cannot create shipment for order in cancelled status.", payments: 0, couriers: 0 });
+    assert.deepEqual(await requestsOf(order.id), ["dead_letter"]);
+    assert.equal((await quoteFor(order)).status, "pending", "quotes still wait for each other");
+  }
+});
+
+test("a new payment request still waits for one whose answer is unknown", async () => {
+  const { order, payment } = await queuedAnswerLost();
+  await closePayment(payment);
+  await queue(db, order.id);
+  assert.deepEqual(await quoteFor(order), { status: "dead_letter", errorMessage: "Cannot create shipment for order in payment_pending status.", payments: 0, couriers: 0 });
+  assert.deepEqual(await requestsOf(order.id), ["dead_letter", "pending"]);
+});
+
+test("Flutterwave gets our key with other characters, so its lost answer is refused and its saved one is accepted", async () => {
+  const lost = await queuedAnswerLost({ provider: flutterwave });
+  const sentAs = lost.reference.replaceAll(":", "-");
+  await assert.rejects(flutterwaveSends({ ...lost.payment, providerReference: sentAs }, randomInt(1e9, 2e9), "successful"), /Payment not found/);
+  assert.deepEqual([await getPayment(db, lost.payment.id), await requestsOf(lost.order.id)], [lost.payment, ["dead_letter"]]);
+  const order = await placeOrder();
+  const queued = await queuePaymentInitialization(db, { orderId: order.id, provider: flutterwave, callbackUrl: "https://neo.invalid/paid", actor: system, traceId: randomUUID() });
+  const command = await commandFor(queued.id);
+  await answering({ status: "success", data: { link: "https://checkout.invalid/x" } }, () => deliverPaymentInitializationCommand(db, command, flutterwave));
+  const saved = await getPayment(db, queued.id);
+  assert.equal(saved.providerReference, command.idempotencyKey.replaceAll(":", "-"));
+  await flutterwaveSends(saved, randomInt(1e9, 2e9), "successful");
+  assert.equal((await getOrder(db, order.id)).status, "paid");
 });

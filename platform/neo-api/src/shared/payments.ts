@@ -1044,6 +1044,8 @@ export async function deliverPaymentInitializationCommand(
     } };
   }
   const order = await getOrder(db, command.payload.orderId);
+  // An earlier link may have paid the order, or it may be cancelled, since this was queued.
+  if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new Error(`Cannot initiate payment for order in ${order.status} status.`);
   const request = {
     ...await paymentProviderRequest(db, order, command.payload.method, command.payload.callbackUrl),
     commandId: command.id,
@@ -1194,7 +1196,7 @@ async function persistInitiatedPayment(
 }
 
 /** The checkout this order already has. A failed or expired one can be replaced. */
-async function openPaymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
+export async function openPaymentForOrder(db: AppDatabase, orderId: string): Promise<PaymentRecord | undefined> {
   // Not "the newest payment": servers' clocks differ, so a closed one can have a later time than the open one.
   const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE order_id = $1 AND status NOT IN ('failed', 'expired') ORDER BY created_at DESC, id DESC LIMIT 1", [orderId]);
   return row ? mapPayment(row) : undefined;
@@ -1213,7 +1215,8 @@ function paymentAttemptKey(order: OrderRecord, attempt: number): string {
 export async function withoutErasedPayer<T extends PaymentProviderEvent>(db: AppDatabase, provider: PaymentProviderName, event: T): Promise<T> {
   const erased = await db.queryOne(
     `SELECT payments.id FROM payments JOIN orders ON orders.id = payments.order_id JOIN users buyer ON buyer.id = orders.buyer_id
-     WHERE payments.provider = $1 AND payments.provider_reference = $2 AND buyer.phone_number LIKE 'deleted:%'`, [provider, event.providerReference]);
+     WHERE payments.provider = $1 AND buyer.phone_number LIKE 'deleted:%' AND payments.provider_reference IN ($2,
+       (SELECT 'outbox:' || id FROM outbox_commands WHERE command_type = 'payment_initialize' AND idempotency_key = $2))`, [provider, event.providerReference]);
   if (!erased) return event;
   const { payerName: _payerName, rawPayload: _rawPayload, ...kept } = event as PaymentWebhookEvent;
   return kept as T;
@@ -1247,7 +1250,8 @@ export async function processPaymentWebhookEvent(
 
   const result = await db.transaction(async (transaction) => {
     // Locked before the duplicate check, so a repeated event that arrives together with the first one is seen as a duplicate.
-    const lockedPayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference });
+    const lockedPayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference })
+      ?? await queuedPaymentWithLostAnswer(transaction, providerName, event, actor);
     const duplicate = await transaction.queryOne<WebhookEventRow>(
       "SELECT payment_id FROM payment_webhook_events WHERE provider = $1 AND provider_event_id = $2",
       [providerName, event.eventId],
@@ -1449,6 +1453,26 @@ const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   partially_refunded: ["refunded"],
   refunded: [],
 };
+
+/**
+ * A queued payment that the provider made, but whose answer was lost: its reference is still the one of Neo's command. The provider knows it by
+ * the key of that command, which nobody else has. Only a command that a worker has attempted counts, and the payment keeps its place and time.
+ */
+async function queuedPaymentWithLostAnswer(db: AppDatabase, provider: PaymentProviderName, event: PaymentWebhookEvent, actor: AuditActor): Promise<PaymentRecord | undefined> {
+  if (event.status !== "confirmed") return undefined;
+  const command = await db.queryOne<{ payment_id: string | null; reference: string }>(
+    `SELECT action_id AS payment_id, 'outbox:' || id AS reference FROM outbox_commands
+     WHERE command_type = 'payment_initialize' AND idempotency_key = $1 AND provider = $2 AND attempts > 0`, [event.providerReference, provider]);
+  if (!command?.payment_id) return undefined;
+  const before = await lockPaymentWithOrder(db, { id: command.payment_id });
+  // The answer, or another event, may have saved the reference while this one waited for the lock.
+  if (before?.provider === provider && before.providerReference === event.providerReference) return before;
+  if (before?.provider !== provider || before.providerReference !== command.reference) return undefined;
+  await db.execute("UPDATE payments SET provider_reference = $1, updated_at = $2 WHERE id = $3", [event.providerReference, new Date().toISOString(), before.id]);
+  const after = await getPayment(db, before.id);
+  await insertAuditLogAsync(db, { actor, action: "payment.found_by_provider_event", entityType: "payment", entityId: before.id, before, after });
+  return after;
+}
 
 async function paymentByProviderReference(db: AppDatabase, provider: PaymentProviderName, providerReference: string): Promise<PaymentRecord> {
   const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE provider = $1 AND provider_reference = $2", [provider, providerReference]);

@@ -1,7 +1,7 @@
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,6 +65,7 @@ import {
   catalogueSummaryForStore,
   createProduct,
   createProductVariant,
+  getOrderedProductPage,
   getPublicProductPage,
   getPublicStorefront,
   hideProductForStore,
@@ -92,6 +93,7 @@ import {
   type SellerFollowUpTemplate,
 } from "../commerce/customers";
 import { externalCheckoutDestination } from "../commerce/commerce-supply";
+import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { documentationPath, documentationResponseForPath } from "../shared/documentation";
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
@@ -121,6 +123,7 @@ import {
   getMerchantOrderByNumber,
   getOrder,
   getOrderByNumber,
+  lockOrder,
   ordersForMerchant,
   transitionOrderStatus,
   type OrderRecord,
@@ -131,6 +134,7 @@ import {
   initiatePaymentAsync,
   queuePaymentInitialization,
   latestPaymentReceiptForPayment,
+  openPaymentForOrder,
   paymentForOrder,
   reconcilePaymentManually,
   reviewPaymentReceipt,
@@ -252,6 +256,8 @@ type CheckoutInput = {
   quantity?: number;
   paymentMethod: PaymentMethod;
   affiliateCode?: string;
+  /** New on every page Neo shows, so the same form sent twice can be told from a second order. */
+  checkoutKey?: string;
 };
 
 type DisputeInput = {
@@ -702,7 +708,10 @@ export async function webResponseForRequest(
   }
 
   if (parts.length === 5 && parts[2] === "products" && parts[4] === "checkout") {
-    const productPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    const listedPage = await getPublicProductPage(db, parts[1] ?? "", parts[3] ?? "");
+    const affiliateCode = optionalText(url.searchParams.get("ref") ?? undefined);
+    // Looked up after the listed page: the form's own order may have just taken the last item.
+    const productPage = (method === "GET" ? undefined : await pageOrderedWithSameForm(db, parts[1] ?? "", parts[3] ?? "", textBody, affiliateCode)) ?? listedPage;
 
     if (!productPage) {
       return notFoundResponse("We could not find that product for checkout.");
@@ -717,12 +726,14 @@ export async function webResponseForRequest(
       if (env.APP_ENV !== "staging") await assertClosedBetaPhoneAllowed(db, env, input.phoneNumber);
       const checkout = await submitCheckoutForEnv(db, env, productPage, {
         ...input,
-        affiliateCode: input.affiliateCode ?? optionalText(url.searchParams.get("ref") ?? undefined),
+        affiliateCode: input.affiliateCode ?? affiliateCode,
       }, request?.paymentProvider);
       return { status: 201, contentType: "text/html; charset=utf-8", body: renderCheckoutConfirmationPage(productPage, checkout, env.PUBLIC_WHATSAPP_PHONE_NUMBER) };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Checkout failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(productPage, message, url.searchParams.get("ref") ?? undefined) };
+      if (error instanceof CheckoutAlreadySentError && !listedPage) return notFoundResponse(error.message);
+      if (error instanceof CheckoutWithoutPaymentError) return checkoutTryAgainResponse(productPage, error.message, affiliateCode, new URLSearchParams(textBody));
+      const message = error instanceof CheckoutAlreadySentError ? `${error.message} Press "Create order" only if you want to order again.` : error instanceof Error ? error.message : "Checkout failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderCheckoutPage(listedPage ?? productPage, message, url.searchParams.get("ref") ?? undefined) };
     }
   }
 
@@ -1504,6 +1515,7 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
         <section class="checkout-layout">
           <form class="checkout-form" method="post" action="${escapeAttr(checkoutPath(page, affiliateCode))}">
             ${hiddenAffiliateCode}
+            <input type="hidden" name="checkoutKey" value="${randomUUID()}">
             <p class="eyebrow">Checkout</p>
             <h1>${escapeHtml(product.title)}</h1>
             ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
@@ -1542,6 +1554,23 @@ export function renderCheckoutPage(page: PublicProductPage, error?: string, affi
       </main>
     `,
   );
+}
+
+/** Sends exactly the same form again. It holds the buyer's name, phone and address, so no cache may keep it. */
+function checkoutTryAgainResponse(page: PublicProductPage, message: string, affiliateCode: string | undefined, form: URLSearchParams): WebResponse {
+  const fields = [...form].map(([name, value]) => `<input type="hidden" name="${escapeAttr(name)}" value="${escapeAttr(value)}">`).join("");
+  const body = pageShell(`Checkout ${page.selected.product.title}`, `
+      <main>
+        <nav class="crumb"><a href="${escapeAttr(productPath(page, affiliateCode))}">Back to product</a></nav>
+        <form class="checkout-form" method="post" action="${escapeAttr(checkoutPath(page, affiliateCode))}">
+          ${fields}
+          <h1>${escapeHtml(page.selected.product.title)}</h1>
+          <p class="error" role="alert">${escapeHtml(message)}</p>
+          <button class="primary submit" type="submit">Try again</button>
+        </form>
+      </main>
+    `);
+  return { status: 400, contentType: "text/html; charset=utf-8", body, headers: { "Cache-Control": "private, no-store" } };
 }
 
 export function renderCheckoutConfirmationPage(page: PublicProductPage, checkout: CheckoutResult, neoWhatsAppPhoneNumber?: string): string {
@@ -4022,8 +4051,57 @@ export async function submitOrderDispute(db: AppDatabase, page: OrderDisputePage
   });
 }
 
+/** The same form sent again, by a second tap or a reload, has the same order id. A changed form or a new page has another one. */
+function checkoutOrderId(productId: string, input: CheckoutInput): string | undefined {
+  if (!input.checkoutKey) return undefined;
+  const hash = createHash("sha256").update(JSON.stringify([productId, input])).digest("hex");
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+class CheckoutAlreadySentError extends Error {
+  constructor(order: OrderRecord) {
+    super(`You already sent this form, and it made order ${order.orderNumber}, which is now ${titleCase(order.status).toLowerCase()}. No new order was made.`);
+  }
+}
+
+/** The order stays, so sending the same form again asks for a payment for this order and not for a new one. */
+class CheckoutWithoutPaymentError extends Error {
+  constructor(order: OrderRecord) {
+    super(`We could not get a payment link for order ${order.orderNumber}. Your order is kept. Try again to get a link for the same order.`);
+  }
+}
+
+/** The page of the order that this form already made. Its buyer must reach that order also when it took the last item. */
+async function pageOrderedWithSameForm(db: AppDatabase, storeSlug: string, productId: string, rawBody: string, affiliateCode?: string): Promise<PublicProductPage | undefined> {
+  let input: CheckoutInput;
+  try { input = parseCheckoutForm(rawBody); } catch { return undefined; } // The form is read again below, and that tells the buyer what is wrong.
+  const id = checkoutOrderId(productId, { ...input, affiliateCode: input.affiliateCode ?? affiliateCode });
+  // The address in the browser is not proof: the order must be of the store, seller and product that it names.
+  const item = id ? await db.queryOne<{ product_variant_id: string }>(
+    `SELECT order_items.product_variant_id FROM orders JOIN order_items ON order_items.order_id = orders.id JOIN stores ON stores.id = orders.store_id AND stores.merchant_id = orders.merchant_id
+     WHERE orders.id = $1 AND stores.slug = $2 AND order_items.product_id = $3`, [id, storeSlug, productId]) : undefined;
+  return item ? await getOrderedProductPage(db, storeSlug, item.product_variant_id) : undefined;
+}
+
+/** The order that this form already made. Call it in the transaction that makes the order: a second tap then waits for the first. */
+async function orderFromSameForm(db: AppDatabase, id: string | undefined, page: PublicProductPage): Promise<Omit<CheckoutResult, "payment"> | undefined> {
+  if (!id) return undefined;
+  const earlier = await db.withAdvisoryLock(`web-checkout:${id}`, () => db.queryOne("SELECT id FROM orders WHERE id = $1", [id]));
+  if (!earlier) return undefined;
+  // Locked, so a tap that fails now either sees this one or has already cancelled the order.
+  const order = await lockOrder(db, id);
+  if (order.storeId !== page.store.id || order.merchantId !== page.selected.merchantId || order.items[0]?.productId !== page.selected.product.id) {
+    throw new Error("This page is out of date. Check the product and the seller before you order.");
+  }
+  if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new CheckoutAlreadySentError(order);
+  return { buyer: await getUser(db, order.buyerId), deliveryAddressId: order.deliveryAddressId ?? "", order };
+}
+
 export async function submitCheckout(db: AppDatabase, page: PublicProductPage, input: CheckoutInput): Promise<CheckoutResult> {
   return await db.transaction(async () => {
+    const id = checkoutOrderId(page.selected.product.id, input);
+    const earlier = await orderFromSameForm(db, id, page);
+    if (earlier) return { ...earlier, payment: await initiatePayment(db, { orderId: earlier.order.id, method: input.paymentMethod, actor: { actorType: "user", actorId: earlier.buyer.id } }) };
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = await createAddress(db, {
       userId: buyer.id,
@@ -4034,6 +4112,7 @@ export async function submitCheckout(db: AppDatabase, page: PublicProductPage, i
       state: input.state,
     });
     const order = await createOrderFromVariant(db, {
+      id,
       buyerId: buyer.id,
       merchantId: page.selected.merchantId,
       storeId: page.store.id,
@@ -4088,7 +4167,14 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
   }
   const provider = providerForWebSideEffect(env, injectedPaymentProvider, () => createPaymentProviderFromEnv(env), "payment");
 
+  const tap = randomUUID();
   const created = await db.transaction(async () => {
+    const id = checkoutOrderId(page.selected.product.id, input);
+    const earlier = await orderFromSameForm(db, id, page);
+    if (earlier) {
+      await recordCheckoutTap(db, earlier.order.id, tap, "checkout.payment_asked");
+      return earlier;
+    }
     const buyer = await findOrCreateBuyer(db, input.phoneNumber, input.buyerName);
     const address = await createAddress(db, {
       userId: buyer.id,
@@ -4099,6 +4185,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
       state: input.state,
     });
     const order = await createOrderFromVariant(db, {
+      id,
       buyerId: buyer.id,
       merchantId: page.selected.merchantId,
       storeId: page.store.id,
@@ -4108,6 +4195,7 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
       actor: { actorType: "user", actorId: buyer.id },
     });
     await attributeCheckoutOrder(db, input.affiliateCode, order.id, buyer.id);
+    await recordCheckoutTap(db, order.id, tap, "checkout.payment_asked");
 
     return { buyer, deliveryAddressId: address.id, order };
   });
@@ -4130,14 +4218,15 @@ export async function submitCheckoutForEnv(db: AppDatabase, env: RuntimeEnv, pag
           actor: { actorType: "user", actorId: created.buyer.id },
         });
 
+    await recordCheckoutTap(db, created.order.id, tap, "checkout.payment_answered");
     return {
       ...created,
       order: await getOrder(db, created.order.id),
       payment,
     };
   } catch (error) {
-    await cancelCheckoutOrder(db, created.order.id, created.buyer.id);
-    throw error;
+    const payment = await paymentFromAnotherTap(db, created.order.id, created.buyer.id, tap, error);
+    return { ...created, order: await getOrder(db, created.order.id), payment };
   }
 }
 
@@ -4160,15 +4249,52 @@ async function attributeCheckoutOrder(db: AppDatabase, affiliateCode: string | u
   });
 }
 
-async function cancelCheckoutOrder(db: AppDatabase, orderId: string, buyerId: string): Promise<void> {
-  const order = await getOrder(db, orderId);
+async function recordCheckoutTap(db: AppDatabase, orderId: string, tap: string, action: "checkout.payment_asked" | "checkout.payment_answered"): Promise<void> {
+  await insertAuditLogAsync(db, { actor: { actorType: "system", actorId: "web-checkout" }, action, entityType: "order", entityId: orderId, before: null, after: { tap } });
+}
 
-  if (order.status === "cancelled") {
-    return;
-  }
+/** A provider gets 10 seconds to answer. A tap older than this has ended without saying so, for example in a restart. No tap waits longer than this. */
+const CHECKOUT_TAP_ENDS_AFTER_MS = 30_000;
 
-  if (["awaiting_payment", "payment_pending"].includes(order.status)) {
-    await transitionOrderStatus(db, orderId, "cancelled", { actorType: "system", actorId: `checkout:${buyerId}` });
+/** True while the order has no open payment and another tap of its form is still asking for one. One read, no lock. */
+async function anotherTapIsAsking(db: AppDatabase, orderId: string): Promise<boolean> {
+  const asking = await db.queryOne(
+    `SELECT asked.id FROM audit_logs asked JOIN orders ON orders.id = asked.entity_id AND orders.status IN ('awaiting_payment', 'payment_pending')
+     WHERE asked.entity_type = 'order' AND asked.entity_id = $1 AND asked.action = 'checkout.payment_asked' AND asked.created_at > $2
+       AND NOT EXISTS (SELECT 1 FROM audit_logs answered WHERE answered.entity_type = 'order' AND answered.entity_id = $1 AND answered.action = 'checkout.payment_answered'
+         AND answered.after_snapshot = asked.after_snapshot)
+       AND NOT EXISTS (SELECT 1 FROM payments WHERE payments.order_id = $1 AND payments.status NOT IN ('failed', 'expired')) LIMIT 1`,
+    [orderId, new Date(Date.now() - CHECKOUT_TAP_ENDS_AFTER_MS).toISOString()]);
+  return asking !== undefined;
+}
+
+/**
+ * This tap got no payment, but another tap of the same form may still get one: the provider can refuse the second of two equal requests.
+ * Waits for that one. When no tap is left, a new order is cancelled. An order that had a payment before stays, because its old link can still be paid.
+ */
+async function paymentFromAnotherTap(db: AppDatabase, orderId: string, buyerId: string, tap: string, failure: unknown): Promise<PaymentRecord> {
+  await recordCheckoutTap(db, orderId, tap, "checkout.payment_answered");
+  const waitsUntil = performance.now() + CHECKOUT_TAP_ENDS_AFTER_MS;
+  for (let pause = 100; ; pause = Math.min(pause * 1.5, 1_000)) {
+    const last = performance.now() >= waitsUntil;
+    if (last || !await anotherTapIsAsking(db, orderId)) {
+      const payment = await db.transaction(async (transaction) => {
+        const order = await lockOrder(transaction, orderId);
+        if (order.status === "cancelled") throw failure;
+        if (!["awaiting_payment", "payment_pending"].includes(order.status)) throw new CheckoutAlreadySentError(order);
+        const open = await openPaymentForOrder(transaction, orderId);
+        if (open) return open;
+        // Asked again under the lock: a tap may have joined since.
+        const asking = await anotherTapIsAsking(transaction, orderId);
+        if (asking && !last) return undefined;
+        if (asking || order.status === "payment_pending") throw new CheckoutWithoutPaymentError(order);
+        await transitionOrderStatus(transaction, orderId, "cancelled", { actorType: "system", actorId: `checkout:${buyerId}` });
+        return "cancelled" as const;
+      });
+      if (payment === "cancelled") throw failure;
+      if (payment) return payment;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pause));
   }
 }
 
@@ -6402,6 +6528,7 @@ function parseCheckoutForm(rawBody: string): CheckoutInput {
     quantity: checkoutQuantity(Number(form.get("quantity") ?? "1")),
     paymentMethod,
     affiliateCode: optionalText(form.get("affiliateCode") ?? undefined),
+    checkoutKey: optionalText(form.get("checkoutKey") ?? undefined),
   };
 }
 

@@ -239,6 +239,10 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
+/**
+ * Claims the next due command. Commands of one aggregate run in order, and an unresolved one holds back the later ones. A courier quote does not
+ * wait for payment requests: its handler needs a paid order, and an old request that was skipped or lost its answer says nothing about that.
+ */
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
 } = {}): Promise<OutboxCommand | undefined> {
@@ -273,6 +277,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+               AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
            )
            ORDER BY command.priority, command.created_at, command.ordering_sequence
            FOR UPDATE SKIP LOCKED LIMIT 1
@@ -311,6 +316,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
       [now, now, options.includeScheduledActions === true],

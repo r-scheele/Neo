@@ -186,6 +186,8 @@ Payment initialization uses a stable key tied to the order and attempt. Duplicat
 
 An order has one open checkout. Two requests at the same moment get the same one, and only a failed or expired one can be replaced.
 
+The web order form has a key that is new on every page. The same form sent twice, by a second tap or a reload, makes one order and shows its payment again, also when it took the last item. If the provider refuses one of two taps, that tap waits for the other one, for 30 seconds at most. When neither gets a payment, a new order is cancelled. An order that had a payment before is kept, and the buyer can try again for the same order. The order is shown only under its own store. If that order is already paid or cancelled, the buyer is told so and gets a new form. A changed form or a newly opened page makes another order.
+
 A buyer can still pay an old link at the provider. If the order is unpaid, that money pays it. If another payment already paid the order, the new one is an extra payment: it is recorded as confirmed and booked as owed to the buyer, never to the seller, and the order does not change. Operations sees a critical alert under Refunds and chargebacks and decides on the refund, and the buyer is told once that the extra money is held and being checked. Nothing is refunded automatically. A refund or chargeback of an extra payment does not touch the order or the seller's payout.
 
 Four cases need a person or have to wait:
