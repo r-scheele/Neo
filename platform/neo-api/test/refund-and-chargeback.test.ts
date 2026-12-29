@@ -12,11 +12,11 @@ import { createAppServer } from "../src/entry/dev-server";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { OrderStatus } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
-import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, type PaymentProvider, type PaymentRecord, type PaymentRefundStatusResult } from "../src/shared/payments";
+import { createFlutterwavePaymentProvider, createPaystackPaymentProvider, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhookEvent, RefundMismatchError, type PaymentProvider, type PaymentRecord, type PaymentRefundStatusResult } from "../src/shared/payments";
 import { createRuntimeWorkerHandlers, type RuntimeWorkerDependencies } from "../src/shared/provider-runtime";
 import { createDomainQueueDirectory, defineDomainQueueRegistration, dispatchDomainOutbox } from "../src/shared/platform/domain-queue";
 import { runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
-import { postPayoutTransferJournal } from "../src/shared/finance/ledger";
+import { payoutWaitReason, postPayoutTransferJournal } from "../src/shared/finance/ledger";
 import { queuePayoutTransfer } from "../src/shared/payout-execution";
 import { createMockPayoutProvider } from "../src/shared/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
@@ -105,6 +105,8 @@ const attemptOf = async (queued: Awaited<ReturnType<typeof ask>>) => await getPa
 
 /** Runs the queue until nothing is due, as the worker does. `later` moves its clock. */
 async function work(at: Bank, { later = 0, enabled = true, on = db } = {}) {
+  // An unfinished search is that much older then.
+  if (later) await on.execute("UPDATE financial_operations_alerts SET created_at = $1 WHERE entity_id LIKE '%:search:%' AND status = 'open'", [new Date(Date.now() - later).toISOString()]);
   for (let turn = 0; turn < 20; turn++) {
     const now = new Date(Date.now() + later + 5_000).toISOString();
     const { outbox } = await runDurableWorkerOnce(on, { inbox: () => undefined, outbox: async (command) => command.commandType === "payment_refund"
@@ -2275,7 +2277,8 @@ test("before a repeat is sent, Neo looks once more for the refund that staff end
     assert.equal((await since()).searchingSince, searchingSince);
     at.provider.getRefundBalance = getRefundBalance;
     await work(at, { later: 2 * HOUR });
-    assert.deepEqual([at.sent.length, search.asked.length], [1, 2], "the repeat is not sent after the first failed search");
+    // Neo also looked while the balance was down, because a search that began must end before anything else can end the repeat.
+    assert.deepEqual([at.sent.length, search.asked.length], [1, 3], "the repeat is not sent after the first failed search");
   });
   await t.test("the payment is not locked meanwhile, and an event that comes then stops the repeat", async () => {
     const { sale, at, queued, repeat, search } = await again();
@@ -2303,6 +2306,573 @@ test("before a repeat is sent, Neo looks once more for the refund that staff end
       assert.deepEqual([at.sent.length, (await attemptOf(queued)).status, (await attemptOf(repeat)).status], found ? [1, "reconciling", "failed"] : [2, "failed", "reconciling"], `call ${call}`);
     }
     assert.ok(call > 10);
+  });
+});
+
+test("the search before a repeat finds what only a person can judge: the seller's payout waits until staff close the alert", async (t) => {
+  const NOTE = "Paystack has more than one refund with Neo's note: 96, 97", ASIDE = 1_000_00;
+  /** Staff ended a small refund. Then a chargeback took PART, so the rest could be paid to the seller. Now a repeat waits, and the search finds more than Neo sent. */
+  const unclear = async () => {
+    const { sale, at, queued } = await noResult({ amount: ASIDE });
+    await db.execute("UPDATE orders SET status = 'completed' WHERE id = $1", [sale.order.id]);
+    await report(sale, "opened");
+    await report(sale, "lost", { amount: PART });
+    await settle(queued, at, "absent");
+    assert.equal((await stateOf(sale)).payout, LEFT, "without the repeat the seller can be paid");
+    at.answer = "pending";
+    at.provider.findRefund = async () => { throw new RefundMismatchError(NOTE); };
+    return { sale, at, repeat: await ask(sale, at, ASIDE) };
+  };
+  const isHeld = async (sale: Sale) => {
+    const { payout, reserves } = await stateOf(sale);
+    assert.deepEqual([payout, reserves, Boolean(await payoutWaitReason(db, sale.payment.id)), (await alertsFor(sale, WHICH)).length], [0, 0, true, 1]);
+  };
+  await t.test("it waits, no other refund is sent, and closing the alert frees it", async () => {
+    const { sale, at, repeat } = await unclear();
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status], [1, "failed"]);
+    await isHeld(sale);
+    const shown = (await alertOf(sale, WHICH))!;
+    assert.equal(shown.facts, undefined, "Neo does not know an amount, so it offers none to count");
+    assert.match(shown.message, /more than one refund with Neo's note: 96, 97\. .*The seller's payout and refunds of this payment wait while this alert is open\./);
+    const next = await ask(sale, at, ASIDE);
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(next)).status], [1, "queued"]);
+    assert.match((await attemptOf(next)).failureReason!, /^Waiting: first check the amount/);
+    await refuses(sale, () => answer(sale, WHICH, "count"), /There is nothing to count here/);
+    await answer(sale, WHICH, "close");
+    // The provider still shows the same, so the next repeat stops too, with its own alert that can be closed as well.
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(next)).status], [1, "failed"]);
+    await isHeld(sale);
+    await answer(sale, WHICH, "close");
+    assert.deepEqual(await stateOf(sale), { order: "completed", payout: LEFT, seller: LEFT, reserves: 0 });
+  });
+  for (const [name, change] of [
+    ["the balance became too small", (at: Bank) => { at.provider.getRefundBalance = (currency) => ({ currency, available: 0, observedAt: new Date().toISOString() }); }],
+    ["the balance cannot be read", (at: Bank) => { at.provider.getRefundBalance = () => { throw new Error("Bad Gateway"); }; }],
+  ] as const) await t.test(`also when ${name} during the search`, async () => {
+    const { sale, at, repeat } = await unclear();
+    at.provider.findRefund = async () => { change(at); throw new RefundMismatchError(NOTE); };
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status], [1, "failed"]);
+    assert.match((await alertsFor(sale, "refund_not_sent", repeat.attempt.id))[0]!.message, /The buyer may already have that money/);
+    await isHeld(sale);
+  });
+  for (const kind of ["before", "after"] as const) await t.test(`an error at any database call after the search never frees the payout: ${kind}`, async () => {
+    let call = 1;
+    for (; call < 150; call++) {
+      const { sale, at, repeat } = await unclear();
+      let broken: ReturnType<typeof breakDatabase> | undefined;
+      at.provider.findRefund = async () => { broken ??= breakDatabase(kind, call); throw new RefundMismatchError(NOTE); };
+      await work(at).catch((error: Error) => assert.match(error.message, /^Connection terminated/)).finally(() => broken!.repair());
+      if (!broken!.state.isHit) break;
+      assert.equal((await stateOf(sale)).payout, 0, `call ${call}: right after the error`);
+      for (const later of [90_000, HOUR]) await work(at, { later });
+      assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status], [1, "failed"], `call ${call}`);
+      await isHeld(sale);
+    }
+    assert.ok(call > 5 && call < 150, `every call was broken once (${call})`);
+  });
+  await t.test("on an extra payment only its own refunds wait, and the order's seller is paid", async () => {
+    const other = await sell(), extra = await payAgain(other), { queued, at } = await noResult({ target: extra });
+    await settle(queued, at, "absent");
+    at.provider.findRefund = async () => { throw new RefundMismatchError(NOTE); };
+    const repeat = await ask(extra, at);
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, (await alertsFor(extra, WHICH)).length], [1, "failed", 1]);
+    assert.deepEqual(await stateOf(other), { order: "completed", payout: SELLER, seller: SELLER, reserves: 0 });
+  });
+});
+
+test("what the search before a repeat finds unclear holds the payout, however the repeat ends", async (t) => {
+  const NOTE = "Paystack has more than one refund with Neo's note: 96, 97", ASIDE = 1_000_00, OTHER = 2_000_00;
+  type Found = "unclear" | "pending" | "failing" | "nothing";
+  /** Staff ended two refunds, and a chargeback took PART. Now a repeat waits. `found` is what the search says about the older and the newer one. */
+  const two = async (...found: [Found, Found]) => {
+    const { sale, at, queued: older } = await noResult({ amount: ASIDE });
+    await settle(older, at, "absent");
+    const newer = await ask(sale, at, OTHER);
+    await work(at);
+    await askedAgo(newer, 25);
+    await settle(newer, at, "absent");
+    await db.execute("UPDATE orders SET status = 'completed' WHERE id = $1", [sale.order.id]);
+    await report(sale, "opened");
+    await report(sale, "lost", { amount: PART });
+    assert.equal((await stateOf(sale)).payout, LEFT, "without the repeat the seller can be paid");
+    at.answer = "pending";
+    const search = { found, count: 0, during: (_asked: Queued) => undefined as unknown };
+    at.provider.findRefund = async ({ idempotencyKey }) => {
+      const queued = [older, newer].find((ended) => ended.attempt.idempotencyKey === idempotencyKey)!, says = search.found[queued === older ? 0 : 1];
+      search.count++;
+      await search.during(queued);
+      if (says === "unclear") throw new RefundMismatchError(NOTE);
+      if (says === "failing") throw new Error("Paystack refund list failed: Bad Gateway");
+      return says === "pending" ? { providerReference: refOf(queued), status: "pending", observedAt: new Date().toISOString(), rawPayload: {} } : undefined;
+    };
+    return { sale, at, older, newer, search, repeat: await ask(sale, at, ASIDE) };
+  };
+  const holds = async (sale: Sale) => [(await stateOf(sale)).payout, Boolean(await payoutWaitReason(db, sale.payment.id)), (await alertsFor(sale, WHICH)).length];
+  const longAgo = (repeat: Queued) => db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: new Date(Date.now() - 2 * HOUR - 1_000).toISOString() }), repeat.command.id]);
+
+  for (const found of [["unclear", "pending"], ["pending", "unclear"]] as Array<[Found, Found]>) await t.test(`another refund is pending and ends the repeat: ${found}`, async () => {
+    const { sale, at, older, newer, repeat } = await two(...found), [unclear, pending] = found[0] === "unclear" ? [older, newer] : [newer, older];
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, (await attemptOf(unclear)).status, (await attemptOf(pending)).status], [2, "failed", "failed", "reconciling"]);
+    await say(sale, "failed", { ref: refOf(pending), amount: pending.attempt.amount });
+    assert.deepEqual([(await attemptOf(pending)).status, ...await holds(sale)], ["failed", 0, true, 1], "nothing but the alert holds the payout now");
+    await answer(sale, WHICH, "close");
+    assert.deepEqual(await stateOf(sale), { order: "completed", payout: LEFT, seller: LEFT, reserves: 0 });
+  });
+  for (const [kind, ...found] of [["before", "unclear", "nothing"], ["before", "pending", "unclear"], ["after", "pending", "unclear"], ["gone", "pending", "unclear"]] as Array<[Fault, Found, Found]>) await t.test(`an error at any database call after the search, two hours after the first try: ${kind}, ${found}`, async () => {
+    let call = 1;
+    for (; call < 150; call++) {
+      const { sale, at, older, newer, repeat, search } = await two(...found);
+      await longAgo(repeat);
+      let broken: ReturnType<typeof breakDatabase> | undefined;
+      search.during = (asked) => { if (asked === newer) broken ??= breakDatabase(kind, call); };
+      await work(at).catch((error: Error) => assert.match(error.message, /^Connection terminated/)).finally(() => broken!.repair());
+      if (!broken!.state.isHit) break;
+      const step = `call ${call}`;
+      assert.equal((await stateOf(sale)).payout, 0, `${step}: right after the error`);
+      for (const later of [90_000, HOUR]) await work(at, { later });
+      if ((await attemptOf(older)).status === "reconciling") await say(sale, "failed", { ref: refOf(older), amount: ASIDE });
+      const [payout, waits, alerts] = await holds(sale);
+      // With the database gone, the alert about the search can stay as well: the repeat is over, so nothing searches again.
+      assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, payout, waits, kind === "gone" ? Math.min(Number(alerts), 1) : alerts], [2, "failed", 0, true, 1], step);
+
+    }
+    assert.ok(call > 3 && call < 150, `every call was broken once (${call})`);
+  });
+
+  /** The first run finds something unclear, and the alert cannot be saved. In the stop alone, or at all. */
+  const alertsFail = async (at: Bank, search: { count: number }, where: "in the stop" | "everywhere") => {
+    const real = { execute: db.execute, transaction: db.transaction }, inTransaction = new AsyncLocalStorage<true>();
+    db.execute = async (sql, values) => {
+      if (search.count && /INSERT INTO financial_operations_alerts/.test(sql) && (where === "everywhere" || inTransaction.getStore())) throw new Error("Connection terminated unexpectedly");
+      return await real.execute.call(db, sql, values);
+    };
+    db.transaction = async (action, options) => await real.transaction.call(db, async (on) => await inTransaction.run(true, async () => await action(on)), options) as never;
+    try { await work(at); } finally { for (const key of ["execute", "transaction"]) delete (db as unknown as Record<string, unknown>)[key]; }
+  };
+  for (const next of ["the worker", "the check for old refunds"] as const) await t.test(`the alert could not be saved, and later the search fails and two hours are over: ${next} still holds the payout`, async () => {
+    const { sale, at, repeat, search } = await two("unclear", "nothing");
+    await longAgo(repeat);
+    await alertsFail(at, search, "everywhere");
+    assert.deepEqual([(await attemptOf(repeat)).status, (await stateOf(sale)).payout], ["queued", 0]);
+    search.found = ["failing", "failing"];
+    at.provider.getRefundBalance = () => { throw new Error("Bad Gateway"); };
+    if (next === "the worker") await work(at, { later: 90_000 });
+    else {
+      await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [repeat.command.id]);
+      assert.equal(await recoverStuckRefunds(db), 1);
+    }
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "failed", 0, true, 1]);
+    assert.match((await alertOf(sale, WHICH))!.message, /with Neo's note: 96, 97/, "staff read what the first search found");
+  });
+  await t.test("the alert could not be saved, and then the search fails for an hour: the repeat is still not sent", async () => {
+    const { sale, at, repeat, search } = await two("unclear", "nothing"), hourAgo = new Date(Date.now() - HOUR).toISOString();
+    await alertsFail(at, search, "everywhere");
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ ...(await getOutboxCommand(db, repeat.command.id)).response as object, searchingSince: hourAgo }), repeat.command.id]);
+    search.found = ["failing", "failing"];
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "failed", 0, true, 1]);
+  });
+  await t.test("a chargeback made the order disputed, and an event ends the repeat during the search: the order comes back", async () => {
+    const { sale, at, newer, search, repeat } = await two("nothing", "nothing"), ref = `case-2-${sale.payment.id}`;
+    for (const status of ["opened", "lost"] as const) await report(sale, status, { amount: ASIDE, ref });
+    assert.equal((await stateOf(sale)).order, "disputed", "the repeat still waits");
+    await db.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1 WHERE id = $2", [refOf(newer), newer.attempt.id]);
+    search.during = async (asked) => { if (asked === newer) for (const status of ["pending", "failed"] as const) await say(sale, status, { ref: refOf(newer), amount: OTHER }); };
+    await work(at);
+    const { order, reserves } = await stateOf(sale);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, order, reserves, (await holds(sale))[1]], [2, "failed", "completed", 0, false]);
+  });
+  await t.test("staff close the alert before the repeat could be stopped: it stops then, and the alert does not come back", async () => {
+    const { sale, at, search, repeat } = await two("unclear", "nothing");
+    await alertsFail(at, search, "in the stop");
+    assert.deepEqual([(await attemptOf(repeat)).status, ...await holds(sale)], ["queued", 0, true, 1]);
+    await answer(sale, WHICH, "close");
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "failed", LEFT, false, 0]);
+  });
+  await t.test("both are unclear: each has its alert, and the payout waits for both answers", async () => {
+    const { sale, at, repeat } = await two("unclear", "unclear");
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "failed", 0, true, 2]);
+    assert.match((await alertOf(sale, WHICH))!.message, /the paid and the pending ones\. Close this alert only if none is pending and Neo has counted all that are paid\./);
+    await answer(sale, WHICH, "close");
+    assert.deepEqual(await holds(sale), [0, true, 1]);
+    await answer(sale, WHICH, "close");
+    assert.deepEqual(await holds(sale), [LEFT, false, 0]);
+  });
+  for (const found of [["unclear", "failing"], ["failing", "unclear"]] as Array<[Found, Found]>) await t.test(`the search for the other one fails: ${found}`, async () => {
+    const { sale, at, repeat } = await two(...found);
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "failed", 0, true, 1]);
+  });
+
+  /** The provider reports this refund as pending and then as failed, in events of their own. Then somebody asks if the seller can be paid. */
+  const reported = async (sale: Sale, queued: Queued) => {
+    await say(sale, "pending", { ref: refOf(queued), amount: queued.attempt.amount });
+    await say(sale, "failed", { ref: refOf(queued), amount: queued.attempt.amount });
+    return await holds(sale);
+  };
+  for (const [found, slow, about, reference] of [[["unclear", "nothing"], "second", "second", "known"], [["nothing", "unclear"], "second", "first", "known"], [["nothing", "unclear"], "first", "first", "known"], [["nothing", "nothing"], "second", "second", "known"],
+    [["unclear", "nothing"], "second", "second", "new"]] as Array<[[Found, Found], string, string, string]>)
+    await t.test(`the ${slow} search is slow, and meanwhile the provider reports the ${about} refund as pending and failed, with a ${reference} reference: ${found}`, async () => {
+      const { sale, at, older, newer, search, repeat } = await two(...found), told = about === "first" ? older : newer;
+      // Neo has the reference of a refund that was open again before staff ended it once more. Then an event about it is no question for staff.
+      if (reference === "known") await db.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1 WHERE id = $2", [refOf(told), told.attempt.id]);
+      let meanwhile: { states: string[]; holds: Awaited<ReturnType<typeof holds>> } | undefined;
+      search.during = async (asked) => {
+        if (asked !== (slow === "first" ? older : newer)) return;
+        const now = await reported(sale, told);
+        meanwhile = { states: [(await attemptOf(repeat)).status, (await attemptOf(told)).status], holds: now };
+      };
+      await work(at);
+      assert.deepEqual(meanwhile!.holds.slice(0, 2), [0, true], `before the search is over: ${JSON.stringify(meanwhile)}`);
+      assert.deepEqual(meanwhile!.states, [reference === "known" ? "failed" : "queued", "failed"]);
+      assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, (await attemptOf(told)).status], [2, "failed", "failed"]);
+      const questions = Number(found.includes("unclear")) + Number(reference === "new");
+      assert.deepEqual((await holds(sale))[2], questions);
+      for (let answered = 0; answered < questions; answered++) await answer(sale, WHICH, "close");
+      assert.deepEqual([await stateOf(sale), await holds(sale)], [{ order: "completed", payout: LEFT, seller: LEFT, reserves: 0 }, [LEFT, false, 0]], "nothing else holds it");
+    });
+  /** The database goes away when the search begins, for this run and the next tries, and nothing of the search is saved. */
+  const outage = async (at: Bank, search: { during: (asked: Queued) => unknown }) => {
+    let broken: ReturnType<typeof breakDatabase> | undefined;
+    search.during = () => { broken ??= breakDatabase("gone", 1); };
+    for (let turn = 0; turn < 3; turn++) await assert.rejects(work(at), /^Error: Connection terminated/);
+    broken!.repair();
+    search.during = () => undefined;
+  };
+  for (const says of ["unclear", "nothing", "failing"] as const) await t.test(`the database is gone for the whole search, and then two hours are over and the balance cannot be read: the next search says ${says}`, async () => {
+    const { sale, at, search, repeat } = await two("unclear", "nothing");
+    await longAgo(repeat);
+    await outage(at, search);
+    assert.deepEqual([(await attemptOf(repeat)).status, ...await holds(sale)], ["queued", 0, true, 1]);
+    const asked = search.count;
+    search.found = [says, "nothing"];
+    at.provider.getRefundBalance = () => { throw new Error("Bad Gateway"); };
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, search.count - asked], [2, "failed", 2], "it searched before it ended");
+    // Without an answer the alert about the search stays. With one, only what staff must judge holds the payout.
+    assert.deepEqual(await holds(sale), says === "nothing" ? [LEFT, false, 0] : [0, true, 1]);
+    if (says === "failing") {
+      await assert.rejects(answer(sale, WHICH, "close"), /^Error: Neo still looks at the provider/);
+      await db.execute("UPDATE financial_operations_alerts SET created_at = $1 WHERE entity_id LIKE $2 AND status = 'open'", [new Date(Date.now() - 2 * 60_000).toISOString(), `${sale.payment.id}:search:%`]);
+    }
+    if (says !== "nothing") await answer(sale, WHICH, "close");
+    assert.deepEqual(await stateOf(sale), { order: "completed", payout: LEFT, seller: LEFT, reserves: 0 });
+  });
+  await t.test("the search fails for an hour: the repeat is sent as before, and no alert stays", async () => {
+    const { sale, at, repeat } = await two("failing", "nothing");
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, ...await holds(sale)], [2, "queued", 0, true, 1]);
+    const hourAgo = new Date(Date.now() - HOUR).toISOString();
+    await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ retryingSince: hourAgo, searchingSince: hourAgo }), repeat.command.id]);
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, (await alertsFor(sale, WHICH)).length], [3, "reconciling", 0]);
+  });
+  await t.test("nothing is found: the repeat is sent once, also when it has to search twice", async () => {
+    const { sale, at, search, repeat } = await two("nothing", "nothing");
+    at.answer = "too many requests";
+    await work(at);
+    assert.deepEqual([at.sent.length, (await attemptOf(repeat)).status, (await alertsFor(sale, WHICH)).length], [3, "queued", 0]);
+    at.answer = "pending";
+    await work(at, { later: HOUR });
+    assert.deepEqual([at.sent.length, search.count, (await attemptOf(repeat)).status, (await alertsFor(sale, WHICH)).length], [4, 4, "reconciling", 0]);
+  });
+  await t.test("staff cannot close the alert about the search while it runs, and what it then finds unclear holds the payout", async () => {
+    const { sale, at, newer, search } = await two("nothing", "unclear");
+    search.during = async (asked) => { if (asked === newer) await assert.rejects(answer(sale, WHICH, "close"), /^Error: Neo still looks at the provider/); };
+    await work(at);
+    assert.deepEqual([at.sent.length, ...await holds(sale)], [2, 0, true, 1]);
+  });
+});
+
+test("two workers and one repeat: no search ends the hold of another search, and an old page of staff does not either", async (t) => {
+  const NOTE = "Paystack has more than one refund with Neo's note: 96, 97", ASIDE = 1_000_00, SECOND = 1_000, MINUTE = 60 * SECOND, RealDate = Date;
+  let shift = 0;
+  /** Moves every clock of this process, because the queue here uses its own clock and its real time limit. */
+  class MovedDate extends RealDate {
+    constructor(...input: unknown[]) { if (input.length) super(...(input as [number])); else super(RealDate.now() + shift); }
+    static now() { return RealDate.now() + shift; }
+  }
+  const door = () => { let open!: () => void; const opened = new Promise<void>((resolve) => { open = resolve; }); return { open, opened }; };
+  type Says = "nothing" | "unclear" | "failing";
+  type Look = (index: number) => Promise<Says> | Says;
+  /** Staff ended some refunds and a chargeback took PART. Now a repeat waits. Neo knows the reference of the first of them. */
+  const start = async (count: number) => {
+    const { sale, at, queued } = await noResult({ amount: ASIDE }), ended = [queued];
+    await settle(queued, at, "absent");
+    for (let more = 1; more < count; more++) { const next = await ask(sale, at, ASIDE); await work(at); await askedAgo(next, 25); await settle(next, at, "absent"); ended.push(next); }
+    await db.execute("UPDATE orders SET status = 'completed' WHERE id = $1", [sale.order.id]);
+    await report(sale, "opened");
+    await report(sale, "lost", { amount: PART });
+    await db.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1 WHERE id = $2", [refOf(ended[0]!), ended[0]!.attempt.id]);
+    at.answer = "pending";
+    const before = at.sent.length, repeat = await ask(sale, at, ASIDE);
+    /** One worker of its own process: it takes work from the queue until a refund comes, and its searches say what `look` says. */
+    const worker = async (name: string, on: AppDatabase, look: Look) => {
+      let took = false;
+      const provider: PaymentProvider = { ...at.provider, findRefund: async ({ idempotencyKey }) => {
+        const says = await look(ended.findIndex((one) => one.attempt.idempotencyKey === idempotencyKey));
+        if (says === "unclear") throw new RefundMismatchError(NOTE);
+        if (says === "failing") throw new Error("Bad Gateway");
+        return undefined;
+      } };
+      for (let turn = 0; turn < 20 && !took; turn++) {
+        const { outbox } = await runDurableWorkerOnce(on, { inbox: () => undefined, outbox: async (command) => {
+          if (command.commandType !== "payment_refund") return undefined;
+          took = true;
+          // The real worker gives its handler a copy, too.
+          return await deliverPaymentRefundCommand(on, structuredClone(command) as OutboxCommand<PaymentRefundCommandPayload>, provider, true);
+        } }, { workerId: name });
+        if (!outbox) break;
+      }
+      return took;
+    };
+    /** The provider reports the first refund as pending and then as failed. That ends a repeat that still waits. */
+    let isTold = false;
+    const tell = async () => { if (isTold) return; isTold = true; for (const status of ["pending", "failed"] as const) await say(sale, status, { ref: refOf(ended[0]!), amount: ASIDE }); };
+    const now = async () => ({ repeat: (await attemptOf(repeat)).status, payout: (await stateOf(sale)).payout, alerts: (await alertsFor(sale, WHICH)).length });
+    return { sale, at, ended, repeat, worker, tell, now, sent: () => at.sent.length - before };
+  };
+  const scene = async (name: string, run: () => Promise<void>) => await t.test(name, async () => {
+    shift = 0;
+    globalThis.Date = MovedDate as DateConstructor;
+    try { await run(); } finally { globalThis.Date = RealDate; }
+  });
+  /** The first worker hangs in its last search for longer than its claim lasts, so another worker can take the refund. */
+  const slowFirst = async (says: Says) => {
+    const made = await start(3), last = door(), answer = door();
+    const first = made.worker("first", db, async (index) => { if (index < 2) { shift += 9 * SECOND; return "nothing"; } last.open(); await answer.opened; return says; });
+    await Promise.race([last.opened, first]);
+    shift += 31 * SECOND;
+    return { ...made, first, answer };
+  };
+
+  await scene("the second one is done first, and then the first one finds something unclear", async () => {
+    const { first, answer, worker, tell, now, sent } = await slowFirst("unclear");
+    let looked = 0;
+    const took = await worker("second", peer, async () => { looked++; await tell(); return "nothing" as const; });
+    await tell();
+    const during = await now();
+    answer.open();
+    await first;
+    assert.deepEqual({ took, looked, during, after: await now(), sent: sent() },
+      { took: true, looked: 0, during: { repeat: "failed", payout: 0, alerts: 1 }, after: { repeat: "failed", payout: 0, alerts: 1 }, sent: 0 });
+  });
+  await scene("the first one is done first and finds nothing, while the second one still searches", async () => {
+    const { first, answer, worker, tell, now, sent } = await slowFirst("nothing"), looks = door(), end = door();
+    let isSearching = false;
+    const second = worker("second", peer, async () => { isSearching = true; looks.open(); await end.opened; isSearching = false; return "unclear" as const; });
+    await Promise.race([looks.opened, second]);
+    await tell();
+    answer.open();
+    await first;
+    const during = { isSearching, ...await now() };
+    end.open();
+    await second;
+    assert.deepEqual({ during, after: await now(), sent: sent() },
+      { during: { isSearching: false, repeat: "failed", payout: LEFT, alerts: 0 }, after: { repeat: "failed", payout: LEFT, alerts: 0 }, sent: 0 });
+  });
+  for (const [name, firstSays] of [["the refund had to wait after it, because the provider was busy", "nothing"], ["it failed", "failing"]] as Array<[string, Says]>)
+    await scene(`staff answer a page about an earlier search during the next one, and ${name}`, async () => {
+      const { sale, at, worker, tell, now } = await start(1);
+      let page: Shown | undefined, refused = "", during: unknown;
+      at.answer = "too many requests";
+      await worker("first", db, async () => { page = await alertOf(sale, WHICH); return firstSays; });
+      shift += 16 * MINUTE;
+      await worker("second", peer, async () => {
+        await decideChargedTwice(db, { actor: admin, alertId: page!.id, decision: "close", note: "None is pending." }).catch((error: Error) => { refused = error.message; });
+        await tell();
+        during = await now();
+        return "unclear" as const;
+      });
+      assert.deepEqual({ refused, during, after: await now() },
+        { refused: "This alert is already closed.", during: { repeat: "failed", payout: 0, alerts: 1 }, after: { repeat: "failed", payout: 0, alerts: 1 } });
+    });
+  for (const says of ["nothing", "unclear"] as const) await scene(`the first one is gone for good, and the next search says ${says}`, async () => {
+    const { sale, worker, now, sent } = await slowFirst("nothing");
+    const looks = new Array<number>(), look = async (index: number) => { looks.push(index); return says; };
+    await worker("second", peer, look);
+    const waits = { looks: looks.length, ...await now() };
+    shift += 2 * MINUTE;
+    await worker("second", peer, look);
+    assert.deepEqual({ waits, looks, after: await now(), sent: sent() }, says === "nothing"
+      ? { waits: { looks: 0, repeat: "queued", payout: 0, alerts: 1 }, looks: [0, 1, 2], after: { repeat: "reconciling", payout: 0, alerts: 0 }, sent: 1 }
+      : { waits: { looks: 0, repeat: "queued", payout: 0, alerts: 1 }, looks: [0, 1, 2], after: { repeat: "failed", payout: 0, alerts: 3 }, sent: 0 });
+    if (says === "nothing") return;
+    for (let answered = 0; answered < 3; answered++) await answer(sale, WHICH, "close");
+    assert.deepEqual([(await stateOf(sale)).payout, (await alertsFor(sale, WHICH)).length], [LEFT, 0]);
+  });
+  await scene("a search of many refunds takes more than two minutes, and no other worker takes over", async () => {
+    const { worker, now, sent } = await start(3), last = door(), end = door();
+    const first = worker("first", db, async (index): Promise<Says> => { if (index < 2) shift += 80 * SECOND; else { last.open(); await end.opened; } return "nothing"; });
+    await Promise.race([last.opened, first]);
+    let looked = 0;
+    const second = async () => await worker("second", peer, () => { looked++; return "nothing"; });
+    assert.equal(await second(), false, "the first one still has the refund");
+    shift += 31 * SECOND;
+    assert.equal(await second(), true, "it hangs, but it gave a sign a moment ago");
+    end.open();
+    await first;
+    assert.deepEqual([looked, await now(), sent()], [0, { repeat: "reconciling", payout: 0, alerts: 0 }, 1]);
+  });
+  await scene("the first one slept for minutes, and another one took over: it stops, and what it had asked still counts", async () => {
+    const { worker, tell, now, sent, ...made } = await start(3), asked = door(), answered = door(), second = { looks: door(), end: door() };
+    const looks = new Array<number>();
+    const first = worker("first", db, async (index): Promise<Says> => { looks.push(index); asked.open(); await answered.opened; return "unclear"; });
+    await Promise.race([asked.opened, first]);
+    shift += 3 * MINUTE;
+    const other = worker("second", peer, async (index): Promise<Says> => { if (index === 2) { second.looks.open(); await second.end.opened; } return "nothing"; });
+    await Promise.race([second.looks.opened, other]);
+    await tell();
+    const during = await now();
+    answered.open();
+    await first;
+    const stopped = await now();
+    second.end.open();
+    await other;
+    assert.deepEqual({ looks, during, stopped, after: await now(), sent: sent() }, { looks: [0], during: { repeat: "failed", payout: 0, alerts: 1 },
+      stopped: { repeat: "failed", payout: 0, alerts: 2 }, after: { repeat: "failed", payout: 0, alerts: 1 }, sent: 0 });
+    await answer(made.sale, WHICH, "close");
+    assert.equal((await stateOf(made.sale)).payout, LEFT, "nothing else holds it");
+  });
+  await scene("each of four searches fails after nine seconds: no other worker takes the refund, and the repeat is sent after an hour, not before", async () => {
+    const { repeat, worker, now, sent } = await start(4), minutes = new Array<number>(), from = Date.now();
+    for (let run = 0; run < 8 && !sent(); run++) {
+      let tookToo = false;
+      await worker("first", db, async (index): Promise<Says> => { shift += 9 * SECOND; if (index === 3) tookToo = await worker("second", peer, () => "nothing"); return "failing"; });
+      assert.deepEqual([tookToo, (await now()).payout], [false, 0]);
+      if (!sent()) assert.ok(((await getOutboxCommand(db, repeat.command.id)).response as { searchingSince?: string }).searchingSince, "the hour goes on");
+      minutes.push(Math.round((Date.now() - from) / MINUTE));
+      shift += 16 * MINUTE;
+    }
+    assert.deepEqual([minutes, await now(), sent()], [[1, 17, 34, 50, 67], { repeat: "reconciling", payout: 0, alerts: 0 }, 1]);
+  });
+  await scene("a run that hung cannot end the claim of a later run, also when both have the same worker name", async () => {
+    const { repeat, worker, now, sent } = await start(3), looks = [door(), door()] as const, ends = [door(), door()] as const;
+    const run = (index: 0 | 1, on: AppDatabase, says: Says) => worker("same", on, async () => { looks[index].open(); await ends[index].opened; return says; });
+    const first = run(0, db, "failing");
+    await Promise.race([looks[0].opened, first]);
+    shift += 3 * MINUTE;
+    const second = run(1, peer, "nothing");
+    await Promise.race([looks[1].opened, second]);
+    const claim = async () => { const { status, leaseOwner, leaseExpiresAt, response } = await getOutboxCommand(db, repeat.command.id); return { status, leaseOwner, leaseExpiresAt, response }; };
+    const before = await claim();
+    ends[0].open();
+    await first;
+    assert.deepEqual([before.status, await claim()], ["processing", before]);
+    ends[1].open();
+    await second;
+    assert.deepEqual([await now(), sent()], [{ repeat: "reconciling", payout: 0, alerts: 0 }, 1]);
+  });
+  /** The seller asks for the payout now. The bank account is approved. */
+  const askPayout = async (sale: Sale) => {
+    const seller = { actorType: "user" as const, actorId: (await db.queryOne<{ id: string }>("SELECT owner_user_id AS id FROM merchants WHERE id = $1", [sale.merchantId]))!.id }, payouts = createMockPayoutProvider();
+    await payoutLedgerForMerchant(db, sale.merchantId);
+    const { id } = (await db.queryOne<{ id: string }>("SELECT id FROM payouts WHERE order_id = $1", [sale.order.id]))!;
+    const { attempt } = await queuePayoutTransfer(db, { actor: seller, payoutId: id, provider: payouts, transfersEnabled: true }).catch(() => ({ attempt: undefined }));
+    return attempt ? attempt.amount : 0;
+  };
+  const approveBank = async (sale: Sale) => {
+    await db.execute("UPDATE payments SET provider_fee = 0 WHERE id = $1", [sale.payment.id]);
+    const { id } = (await db.queryOne<{ id: string }>("SELECT owner_user_id AS id FROM merchants WHERE id = $1", [sale.merchantId]))!;
+    const seen = { actor: { actorType: "user" as const, actorId: id }, encryptionSecret: "refund-test-secret-with-32-characters", ownerId: sale.merchantId, ownerType: "merchant" as const, provider: createMockPayoutProvider() };
+    const { attempt } = await startPayoutVerification(db, { ...seen, callbackUrl: "https://app.example.test/payout-verification", consent: true, source: "web" });
+    await refreshPayoutVerification(db, { ...seen, attemptId: attempt.id });
+    await reviewPayoutVerification(db, { actor: admin, attemptId: attempt.id, decision: "approve", notes: "Approved.", ownerId: sale.merchantId, ownerType: "merchant" });
+  };
+  const closeNow = async (sale: Sale) => await answer(sale, WHICH, "close").then(() => "closed", (error: Error) => error.message.replace(/Z\b.*/, "Z").replace(/\d{4}-\S+Z/, "TIME"));
+  for (const order of ["staff, then the events", "the events, then staff"] as const) await scene(`staff close the alert of a search that runs now, from a new page: ${order}`, async () => {
+    const { sale, worker, tell, now, sent } = await start(2);
+    await approveBank(sale);
+    let during: unknown, page: Shown | undefined;
+    await worker("first", db, async (index): Promise<Says> => {
+      if (index < 1) return "nothing";
+      page = await alertOf(sale, WHICH);
+      if (order === "the events, then staff") await tell();
+      const said = await closeNow(sale);
+      await tell();
+      during = { said, ...await now(), paidOut: await askPayout(sale) };
+      return "unclear";
+    });
+    assert.deepEqual({ during, after: await now(), sent: sent() }, { during: { said: "Neo still looks at the provider for the earlier refunds of this payment. You can answer this alert from TIME", repeat: "failed", payout: 0, alerts: 1, paidOut: 0 },
+      after: { repeat: "failed", payout: 0, alerts: 1 }, sent: 0 });
+    assert.match(page!.waitsFor!, /^Neo still looks at the provider/, "the page shows no buttons");
+    assert.equal(await closeNow(sale), "closed", "the search is over, so staff can answer what it found");
+    assert.deepEqual([(await now()).payout, await askPayout(sale)], [LEFT, LEFT]);
+  });
+  for (const isEnded of [true, false]) await scene(`staff close the alert of a search that stopped, and ${isEnded ? "the repeat has ended" : "the repeat still waits"}: the old search does not go on`, async () => {
+    const { sale, worker, tell, now, sent } = await start(3), asked = door(), end = door(), looks = new Array<number>();
+    const first = worker("first", db, async (index): Promise<Says> => { looks.push(index); asked.open(); await end.opened; return "nothing"; });
+    await Promise.race([asked.opened, first]);
+    if (isEnded) await tell();
+    shift += 3 * MINUTE;
+    assert.equal(await closeNow(sale), "closed");
+    const closed = await now();
+    end.open();
+    await first;
+    assert.deepEqual({ looks, closed, after: await now(), sent: sent() }, isEnded
+      ? { looks: [0], closed: { repeat: "failed", payout: LEFT, alerts: 0 }, after: { repeat: "failed", payout: LEFT, alerts: 0 }, sent: 0 }
+      : { looks: [0], closed: { repeat: "queued", payout: 0, alerts: 0 }, after: { repeat: "queued", payout: 0, alerts: 0 }, sent: 0 });
+    if (isEnded) return;
+    shift += 2 * MINUTE;
+    await worker("first", db, () => "nothing");
+    assert.deepEqual([await now(), sent()], [{ repeat: "reconciling", payout: 0, alerts: 0 }, 1]);
+  });
+  await scene("a search that hung goes on at the very moment when staff close its alert: its sign waits, and then it stops", async () => {
+    const { sale, worker, tell, now, sent } = await start(3), asked = door(), end = door(), looks = new Array<number>();
+    const first = worker("first", peer, async (index): Promise<Says> => { looks.push(index); asked.open(); await end.opened; return "nothing"; });
+    await Promise.race([asked.opened, first]);
+    await tell();
+    shift += 3 * MINUTE;
+    const { queryOne } = db;
+    let isWaiting: unknown;
+    // Between the check and the end of the staff action, the worker gets its answer and wants to go on.
+    db.queryOne = async (sql, values) => {
+      const row = await queryOne.call(db, sql, values);
+      if (/^SELECT created_at FROM financial_operations_alerts WHERE id = /.test(sql)) {
+        end.open();
+        isWaiting = await Promise.race([first.then(() => "went on"), new Promise((resolve) => { setTimeout(resolve, 500, "waits"); })]);
+      }
+      return row as never;
+    };
+    const page = (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE entity_id LIKE $1 AND status = 'open'", [`${sale.payment.id}:search:%`]))!;
+    try { await decideChargedTwice(db, { actor: admin, alertId: page.id, decision: "close", note: "None is pending." }); } finally { db.queryOne = queryOne; end.open(); }
+    await first;
+    assert.deepEqual({ isWaiting, looks, ...await now(), sent: sent() }, { isWaiting: "waits", looks: [0], repeat: "failed", payout: LEFT, alerts: 0, sent: 0 });
+  });
+  for (const [firstSays, secondSays, order] of [["nothing", "unclear", "first"], ["nothing", "unclear", "second"], ["nothing", "nothing", "first"], ["nothing", "nothing", "second"], ["failing", "unclear", "first"]] as Array<[Says, Says, string]>)
+    await scene(`the first one hangs in its last search until another one took over: it says ${firstSays}, the other ${secondSays}, and the ${order} one is done first`, async () => {
+      const { repeat, worker, now, sent } = await start(3), looks = [door(), door()] as const, ends = [door(), door()] as const;
+      // The hour of failed searches is over. So a search that fails does not stop the repeat any more.
+      if (firstSays === "failing") await db.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ searchingSince: new Date(Date.now() - 2 * HOUR).toISOString() }), repeat.command.id]);
+      const run = (name: string, on: AppDatabase, own: 0 | 1, says: Says) => worker(name, on, async (index): Promise<Says> => { if (index < 2) return "nothing"; looks[own].open(); await ends[own].opened; return says; });
+      const first = run("first", db, 0, firstSays);
+      await Promise.race([looks[0].opened, first]);
+      shift += 3 * MINUTE;
+      const second = run("second", peer, 1, secondSays);
+      await Promise.race([looks[1].opened, second]);
+      const all = [first, second] as const, [one, other] = order === "first" ? [0, 1] as const : [1, 0] as const;
+      ends[one].open();
+      await all[one];
+      const between = { ...await now(), sent: sent() };
+      ends[other].open();
+      await all[other];
+      const isSent = secondSays === "nothing", done = isSent ? { repeat: "reconciling", payout: 0, alerts: 0, sent: 1 } : { repeat: "failed", payout: 0, alerts: 1, sent: 0 };
+      assert.deepEqual({ between, after: { ...await now(), sent: sent() } }, { between: order === "first" ? { repeat: "queued", payout: 0, alerts: 1, sent: 0 } : done, after: done });
+    });
+  await scene("one worker, and nothing is unclear: the repeat is sent at once, and nothing holds the payout when it has failed", async () => {
+    const { sale, repeat, worker, now, sent } = await start(3);
+    await worker("first", db, () => "nothing");
+    assert.deepEqual([await now(), sent()], [{ repeat: "reconciling", payout: 0, alerts: 0 }, 1]);
+    await say(sale, "failed", { ref: `refund-${repeat.attempt.idempotencyKey}`, amount: ASIDE });
+    assert.deepEqual(await now(), { repeat: "failed", payout: LEFT, alerts: 0 });
   });
 });
 

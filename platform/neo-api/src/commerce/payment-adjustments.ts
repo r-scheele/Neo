@@ -5,7 +5,7 @@ import { insertAuditLogAsync, type AuditActor } from "../shared/audit";
 import { getMerchant, getUser } from "./commerce";
 import { latestReturnCaseForOrder } from "./disputes";
 import type { AppDatabase } from "../shared/db";
-import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, keepRefundClaim, type InboxEvent, type OutboxCommand } from "../shared/durable-queue";
 import { isErasedPhone, type Currency, type PaymentProviderName } from "../shared/domain";
 import { alertStaff, amountText, CHARGED_TWICE_ALERT, isExtraPayment, mayBeSecondCharge, orderIsClosed, postExtraPaymentAdjustment } from "../shared/finance/extra-payments";
 import {
@@ -195,10 +195,10 @@ async function closeEndedRefundCommands(db: AppDatabase, paymentId: string, now:
 }
 
 /** Why a refund may not be sent yet: a chargeback can still take the same money back, and then the buyer would get it twice. */
-async function refundWaitsFor(db: AppDatabase, paymentId: string): Promise<string | undefined> {
+async function refundWaitsFor(db: AppDatabase, paymentId: string, except?: string): Promise<string | undefined> {
   if ((await openedOnOrder(db, paymentId)).length) return "Waiting: a chargeback on this payment is open. Neo sends the refund when the chargeback has ended, if the money is still there.";
   if (await hasUnreadAdjustment(db, await getPayment(db, paymentId))) return "Waiting: Neo did not process another refund or chargeback message about this payment yet. If that message failed, staff must replay it first.";
-  const unsure = await whyMoneyIsUnsure(db, paymentId);
+  const unsure = await whyMoneyIsUnsure(db, paymentId, except);
   return unsure && `Waiting: first ${unsure === "question" ? "answer the open question about this payment" : 'check the amount on this payment that Neo could not count, and close its alert "payment_adjustment_conflict"'} under Open operations alerts. Neo sends the refund after that, if the money is still there.`;
 }
 
@@ -211,6 +211,8 @@ const REFUND_SEARCH_MS = 24 * 60 * 60_000;
 const REFUND_CHECK_MS = 60 * 60_000;
 /** How soon Neo tries again when even the error could not be saved, for example because the database restarts. */
 const REFUND_ERROR_MS = 60_000;
+/** A search that gave no sign for this long has stopped. Each look at the provider ends after ten seconds. */
+const REFUND_SIGN_MS = 2 * 60_000;
 
 /** The refund ended, so its command has nothing left to do. */
 class RefundEndedError extends Error {}
@@ -490,6 +492,79 @@ async function alertRefundAfterAll(db: AppDatabase, input: { ended: PaymentAdjus
     details: { provider: ended.provider, eventId: event.eventId, amount: event.amount, currency: event.currency } });
 }
 
+/**
+ * The provider shows something about earlier refunds that only a person can judge. Each gets an alert that keeps the payout and new refunds of the
+ * payment waiting, whatever becomes of the refund that Neo was about to send. It names no event, so staff can only close it. Once closed, it does
+ * not come back for the same command.
+ */
+async function holdForStaff(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, unclear: UnclearRefund[]): Promise<void> {
+  const { attemptId, paymentId, orderId } = command.payload;
+  for (const { attemptId: endedId, reason } of unclear) {
+    const entityId = `${paymentId}:unclear:${endedId}:${attemptId}`;
+    if (await db.queryOne("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND entity_id = $2 LIMIT 1", [CONFLICT_ALERT, entityId])) continue;
+    await createOperationsAlert(db, { type: CONFLICT_ALERT, entityType: "payment", entityId, severity: "critical",
+      message: `${unclearProblem([{ attemptId: endedId, reason }]).reason}. This is payment ${paymentId} for order ${(await getOrder(db, orderId)).orderNumber}. The buyer may already have that money, and Neo did not count it. Look at all refunds of this payment at the provider, the paid and the pending ones. Close this alert only if none is pending and Neo has counted all that are paid. If one is pending, wait for its result. If Neo did not count a paid one, leave this alert open and tell a developer. ${waitsText(await isExtraPayment(db, paymentId))}`,
+      details: { attemptId: endedId, repeatId: attemptId } });
+  }
+}
+
+/**
+ * The alert that keeps the payout waiting while Neo looks for earlier refunds. It is saved before the first call to the provider, because an event
+ * can end the refund that waits during a slow search, and the database can be gone when the answer comes. It closes when Neo knows the answer.
+ */
+const searchAlertId = ({ payload }: OutboxCommand<PaymentRefundCommandPayload>) => `${payload.paymentId}:search:${payload.attemptId}`;
+
+/** The open alert of the last search before this refund, and until when that search can still run. */
+async function lastSearch(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>): Promise<{ runsUntil: number } | undefined> {
+  const search = await db.queryOne<{ created_at: string }>(
+    "SELECT created_at FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND starts_with(entity_id, $2) AND status = 'open' ORDER BY created_at DESC LIMIT 1", [CONFLICT_ALERT, searchAlertId(command)]);
+  return search && { runsUntil: Date.parse(search.created_at) + REFUND_SIGN_MS };
+}
+
+/** Each search has an alert of its own, so the end of one, or an answer that staff give to an old page, never closes the alert of another. */
+async function startSearch(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, order: OrderRecord, run: RefundRun): Promise<void> {
+  const { attemptId, paymentId } = command.payload, entityId = `${searchAlertId(command)}:${randomUUID()}`;
+  await createOperationsAlert(db, { type: CONFLICT_ALERT, entityType: "payment", entityId, severity: "critical",
+    message: `Before a new refund, Neo looks at the provider for earlier refunds on payment ${paymentId} for order ${order.orderNumber}, which staff had recorded as not made. It has not finished. This alert closes by itself when it has. If it stays open for more than an hour, look at all refunds of this payment at the provider, the paid and the pending ones. Close it only if none is pending and Neo has counted all that are paid. If one is pending, wait for its result. If Neo did not count a paid one, leave this alert open and tell a developer. ${waitsText(await isExtraPayment(db, paymentId))}`,
+    details: { repeatId: attemptId } });
+  run.search = entityId;
+  // Only now, so that one is always open. The earlier search has ended without an answer.
+  await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND starts_with(entity_id, $3) AND entity_id <> $4 AND status = 'open'",
+    [new Date().toISOString(), CONFLICT_ALERT, searchAlertId(command), entityId]);
+}
+
+/** Before each look at the provider. Without this sign another worker takes the refund, and then this one stops. */
+async function keepSearching(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, run: RefundRun): Promise<void> {
+  if (!await keepRefundClaim(db, command)) throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), "Another worker has this refund now.");
+  const { changes } = await db.execute("UPDATE financial_operations_alerts SET created_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND entity_id = $3 AND status = 'open'", [new Date().toISOString(), CONFLICT_ALERT, run.search]);
+  if (Number(changes) !== 1) throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), "Staff closed the alert of this search after it had stopped. Neo searches again if the refund still waits.");
+}
+
+/** Closes the alert of this run's own search. Another one can belong to another worker that still searches. */
+async function finishSearch(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, run: RefundRun): Promise<void> {
+  if (!run.search || !await db.queryOne("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND entity_type = 'payment' AND entity_id = $2 AND status = 'open'", [CONFLICT_ALERT, run.search])) return;
+  const { paymentId, orderId } = command.payload;
+  await withOrderPayoutLocks(db, paymentId, orderId, async () => await db.transaction(async (transaction) => {
+    const payment = await lockPaymentWithOrder(transaction, { id: paymentId }) ?? await getPayment(transaction, paymentId);
+    await transaction.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type = $2 AND entity_type = 'payment' AND entity_id = $3 AND status = 'open'",
+      [new Date().toISOString(), CONFLICT_ALERT, run.search]);
+    // As in closeConflict: what ended during the search could not give the order back.
+    if (payment.status === "partially_refunded" && !await isExtraPayment(transaction, paymentId)) await restoreOrderAfterChargeback(transaction, paymentId, { actorType: "system", actorId: "refund-worker" });
+  }));
+}
+
+/** What an earlier run found, or this one before an error. After this the alert about the search itself is not needed. */
+async function saveUnclear(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, run: RefundRun): Promise<void> {
+  if (!run.unclear) return;
+  await holdForStaff(db, command, run.unclear);
+  await finishSearch(db, command, run);
+}
+
+const waitsText = (isExtra: boolean) => isExtra ? "Refunds of this extra payment wait while this alert is open." : "The seller's payout and refunds of this payment wait while this alert is open.";
+
+const unclearProblem = (unclear: UnclearRefund[]): RefundProblem => ({ reason: `Neo first looked for the earlier refund on this payment, which staff had recorded as not made: ${unclear.map(({ reason }) => reason).join(". ")}`,
+  advice: "The buyer may already have that money. Check it at the provider before anybody sends money again. Neo stops each new refund of this payment while the provider shows this." });
+
 async function closeUnknownRefund(db: AppDatabase, attemptId: string): Promise<void> {
   await db.execute("UPDATE financial_operations_alerts SET status = 'resolved', resolved_at = $1 WHERE alert_type IN ($2, $3) AND entity_type = 'payment_adjustment_attempt' AND entity_id = $4 AND status = 'open'",
     [new Date().toISOString(), REFUND_UNKNOWN_ALERT, REFUND_STUCK_ALERT, attemptId]);
@@ -538,7 +613,7 @@ async function reopenReportedRefund(db: AppDatabase, paymentId: string): Promise
 type RefundProblem = { reason: string; isWaiting?: boolean; advice?: string; alert?: { type: string; details: unknown } };
 
 /** Why this refund is not sent now, read under the payment lock just before it would be. */
-async function refundProblem(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord; payment: PaymentRecord; provider: PaymentProvider; refundsEnabled: boolean }): Promise<RefundProblem | undefined> {
+async function refundProblem(db: AppDatabase, input: { attempt: PaymentAdjustmentAttempt; order: OrderRecord; payment: PaymentRecord; provider: PaymentProvider; refundsEnabled: boolean; ownAlertId: string }): Promise<RefundProblem | undefined> {
   const { attempt, order, payment } = input;
   if (!input.refundsEnabled) return { reason: "Payment refunds are disabled by the independent refund kill switch." };
   const misfit = await refundNoLongerFits(db, attempt, order, payment);
@@ -551,7 +626,7 @@ async function refundProblem(db: AppDatabase, input: { attempt: PaymentAdjustmen
        AND counted.provider_status = 'succeeded' AND counted.outcome = 'applied' LIMIT 1`, [payment.id, attempt.id, attempt.createdAt, REFUND_AFTER_ALL_ALERT]);
   if (earlier) return { reason: `an earlier refund of ${amountText({ amount: earlier.amount, currency: payment.currency })} on this payment, which ${earlier.by_staff ? "staff had recorded as not made" : "the provider had reported as failed"}, succeeded after all`,
     advice: "The buyer has the money of that earlier refund. Queue a new refund only if the buyer should get more." };
-  const waiting = await refundWaitsFor(db, payment.id);
+  const waiting = await refundWaitsFor(db, payment.id, input.ownAlertId);
   if (waiting) return { reason: waiting, isWaiting: true };
   const providerBalance = await input.provider.getRefundBalance!(payment.currency);
   const platformBalance = await platformClearingBalance(db, payment.currency);
@@ -574,7 +649,10 @@ async function refundNoLongerFits(db: AppDatabase, attempt: PaymentAdjustmentAtt
 type RefundDelivery = { providerReference: string; response: unknown };
 /** What this run knows and the database may not: the mark it set while nothing was sent yet, or what the provider answered. */
 type RefundRun = { unsentMark?: string; result?: PaymentRefundResult; providerReference?: string;
-  /** Neo looked for the earlier refunds that staff ended. */ hasChecked?: boolean; /** Since when that search fails. */ searchingSince?: string; /** What the search found that only a person can judge. */ mismatch?: string };
+  /** Neo looked for the earlier refunds that staff ended. */ hasChecked?: boolean; /** Since when that search fails. */ searchingSince?: string; /** What the search found about these refunds, that only a person can judge. */ unclear?: UnclearRefund[]; /** The id of the alert about its search. */ search?: string };
+type UnclearRefund = { attemptId: string; reason: string };
+/** What an earlier run saved when it ended. */
+const storedRun = ({ response }: OutboxCommand): RefundRun => { const { searchingSince, unclear, search } = (response ?? {}) as RefundRun; return { searchingSince, unclear, search }; };
 
 /**
  * Sends a refund once. An error at any point, also of the database, never ends it silently: before the call it is sent later, and
@@ -586,11 +664,12 @@ export async function deliverPaymentRefundCommand(
   provider: PaymentProvider,
   refundsEnabled = false,
 ): Promise<RefundDelivery> {
-  const run: RefundRun = { searchingSince: (command.response as { searchingSince?: string } | undefined)?.searchingSince };
+  const run = storedRun(command);
   try {
+    await saveUnclear(db, command, run);
     let next = await sendRefund(db, command, provider, refundsEnabled, run);
     if ("checkFirst" in next) {
-      for (const ended of next.checkFirst) await lookForEndedRefund(db, ended, next.payment, provider, run);
+      await lookForEndedRefunds(db, command, { ended: next.checkFirst, payment: next.payment, provider, run });
       run.hasChecked = true;
       next = await sendRefund(db, command, provider, refundsEnabled, run);
     }
@@ -606,7 +685,7 @@ export async function deliverPaymentRefundCommand(
       if (isDecided(again)) throw again;
       const since = retryingSince(command);
       if (Date.now() - Date.parse(since) >= REFUND_RETRY_MS) await alertStuckRefund(db, command.payload.attemptId, again).catch(() => undefined);
-      throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), errorCause(again), { retryingSince: since, searchingSince: run.searchingSince });
+      throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), errorCause(again), { retryingSince: since, searchingSince: run.searchingSince, unclear: run.unclear, search: run.search });
     }
   }
 }
@@ -616,16 +695,29 @@ export async function deliverPaymentRefundCommand(
  * repeat. So does a finding that only a person can judge. Call it without a lock. When the search itself fails, the repeat is tried again
  * later, but for an hour at most: staff looked before.
  */
-async function lookForEndedRefund(db: AppDatabase, ended: PaymentAdjustmentAttempt, payment: PaymentRecord, provider: PaymentProvider, run: RefundRun): Promise<void> {
-  let found: PaymentRefundStatusResult | undefined;
-  try { found = await provider.findRefund?.({ idempotencyKey: ended.idempotencyKey, amount: ended.amount, currency: ended.currency, startedAt: ended.startedAt ?? ended.createdAt }); }
-  catch (error) {
-    if (error instanceof RefundMismatchError) { run.mismatch = errorCause(error); return; }
-    run.searchingSince ??= new Date().toISOString();
-    if (Date.now() - Date.parse(run.searchingSince) >= REFUND_CHECK_MS) return;
-    throw new Error(`Neo first looks for the earlier refund that staff ended, and that search failed: ${errorCause(error)}`);
+async function lookForEndedRefunds(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, { ended: all, payment, provider, run }: { ended: PaymentAdjustmentAttempt[]; payment: PaymentRecord; provider: PaymentProvider; run: RefundRun }): Promise<void> {
+  let failure: unknown;
+  for (const ended of all) {
+    await keepSearching(db, command, run);
+    let found: PaymentRefundStatusResult | undefined;
+    try { found = await provider.findRefund?.({ idempotencyKey: ended.idempotencyKey, amount: ended.amount, currency: ended.currency, startedAt: ended.startedAt ?? ended.createdAt }); }
+    catch (error) {
+      if (error instanceof RefundMismatchError) {
+        (run.unclear ??= []).push({ attemptId: ended.id, reason: errorCause(error) });
+        await holdForStaff(db, command, run.unclear);
+      } else failure ??= error;
+      continue;
+    }
+    if (found) await recordEndedRefund(db, ended, payment, found);
   }
-  if (!found || !["pending", "succeeded"].includes(found.status) || await isCountedForAnother(db, ended, found)) return;
+  if (failure === undefined || run.unclear) return await finishSearch(db, command, run);
+  run.searchingSince ??= new Date().toISOString();
+  if (Date.now() - Date.parse(run.searchingSince) >= REFUND_CHECK_MS) return;
+  throw new Error(`Neo first looks for the earlier refund that staff ended, and that search failed: ${errorCause(failure)}`);
+}
+
+async function recordEndedRefund(db: AppDatabase, ended: PaymentAdjustmentAttempt, payment: PaymentRecord, found: PaymentRefundStatusResult): Promise<void> {
+  if (!["pending", "succeeded"].includes(found.status) || await isCountedForAnother(db, ended, found)) return;
   const { providerReference, status, observedAt, rawPayload } = found;
   await withOrderPayoutLocks(db, ended.paymentId, ended.orderId, async () => await db.transaction(async (transaction) => {
     await transaction.execute("UPDATE payment_adjustment_attempts SET provider_reference = $1, provider_case_reference = COALESCE(provider_case_reference, $1) WHERE id = $2 AND status = 'failed' AND provider_reference IS NULL", [providerReference, ended.id]);
@@ -648,12 +740,15 @@ async function refundOfCommand(db: AppDatabase, command: OutboxCommand<PaymentRe
 /** After an error or a search: what is stored now, and what this run knows, say if the refund can be sent later or may exist already. */
 async function settleRefundRun(db: AppDatabase, command: OutboxCommand<PaymentRefundCommandPayload>, provider: PaymentProvider, run: RefundRun, error: unknown): Promise<RefundDelivery> {
   return await db.withAdvisoryLock(`payment-adjustment:${command.payload.paymentId}`, async () => {
+    // First of all, because something else can have ended this refund meanwhile.
+    await saveUnclear(db, command, run);
     const { attempt, done } = await refundOfCommand(db, command);
     if (done) {
       if (run.result && attempt.status === "reconciling") await recordRefundAnswer(db, attempt, run.result);
       return done;
     }
     const order = await getOrder(db, attempt.orderId);
+    if (run.unclear && !mayBeSent(attempt)) return await stopRefund(db, { attempt, order, ...unclearProblem(run.unclear) });
     // Another worker can have sent it meanwhile. Only this run's own mark proves that it did not.
     if (!mayBeSent(attempt) || (run.unsentMark && attempt.startedAt === run.unsentMark)) return await sendRefundLater(db, { attempt, order, command, run, error });
     return await waitForRefundOutcome(db, { attempt, order, provider, reason: errorCause(error), providerReference: run.providerReference });
@@ -686,6 +781,7 @@ export async function recoverStuckRefunds(db: AppDatabase, limit = 5): Promise<n
         if (!attempt.outboxCommandId || attempt.providerReference || !isOpenRefund(attempt)) return;
         const command = await getOutboxCommand(transaction, attempt.outboxCommandId);
         if (!["dead_letter", "reconciling"].includes(command.status)) return;
+        await saveUnclear(transaction, command as OutboxCommand<PaymentRefundCommandPayload>, storedRun(command));
         if (!mayBeSent(attempt)) return await endUnsentRefund(transaction, { attempt, order: await getOrder(transaction, orderId),
           reason: `an error had stopped it before it was sent${command.errorMessage ? ` (${errorCause(command.errorMessage)})` : ""}` });
         const now = new Date().toISOString();
@@ -723,20 +819,33 @@ async function sendRefund(
     const payment = await getPayment(db, attempt.paymentId);
     const order = await getOrder(db, attempt.orderId);
     if (mayBeSent(attempt)) return { lookFor: attempt, payment };
+    // Before any other reason to stop or to wait, because staff must read this one.
+    if (run.unclear) return await stopRefund(db, { attempt, order, ...unclearProblem(run.unclear) });
+    const ended = provider.findRefund && !run.hasChecked ? (await db.query<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status = 'failed' AND failure_reason = $2 ORDER BY created_at, id", [payment.id, NOT_AT_PROVIDER])).map(mapAttempt) : [];
+    const last = ended.length ? await lastSearch(db, command) : undefined;
+    // Two searches at once could give two answers. So this one waits until the other has ended, or has stopped.
+    if (last && last.runsUntil > Date.now()) throw new DeferredCommandError(new Date(last.runsUntil).toISOString(), "Another worker still looks for the earlier refunds.");
+    // An earlier run began the search and could not save what it found. So look again before anything else can end this refund.
+    if (last) {
+      await startSearch(db, command, order, run);
+      return { checkFirst: ended, payment };
+    }
     let problem: RefundProblem | undefined;
-    try { problem = await refundProblem(db, { attempt, order, payment, provider, refundsEnabled }); }
+    try { problem = await refundProblem(db, { attempt, order, payment, provider, refundsEnabled, ownAlertId: searchAlertId(command) }); }
     catch (error) { return await sendRefundLater(db, { attempt, order, command, run, error }); }
     if (problem?.isWaiting) {
       await db.execute("UPDATE payment_adjustment_attempts SET failure_reason = $1, updated_at = $2 WHERE id = $3", [problem.reason, new Date().toISOString(), attempt.id]);
       throw new DeferredCommandError(new Date(Date.now() + REFUND_WAIT_MS).toISOString(), problem.reason, {});
     }
     if (problem) return await stopRefund(db, { attempt, order, ...problem });
-    if (run.mismatch) return await stopRefund(db, { attempt, order, reason: `Neo first looked for the earlier refund on this payment, which staff had recorded as not made: ${run.mismatch}`,
-      advice: "The buyer may already have that money. Check it at the provider before anybody sends money again. Neo stops each new refund of this payment while the provider shows this." });
-    if (provider.findRefund && !run.hasChecked) {
-      const ended = await db.query<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status = 'failed' AND failure_reason = $2 ORDER BY created_at, id", [payment.id, NOT_AT_PROVIDER]);
-      if (ended.length) return { checkFirst: ended.map(mapAttempt), payment };
+    if (ended.length) {
+      await startSearch(db, command, order, run);
+      return { checkFirst: ended, payment };
     }
+    // Still open only when the search failed for an hour. From here on the refund itself holds the payout.
+    await finishSearch(db, command, run);
+    // This one hung, and another worker took over and still searches. Only that one may send the refund then.
+    if (run.hasChecked && await lastSearch(db, command)) throw new DeferredCommandError(new Date(Date.now() + REFUND_ERROR_MS).toISOString(), "Another worker still looks for the earlier refunds.");
     let result: PaymentRefundResult | undefined;
     const mark = new Date().toISOString();
     run.unsentMark = mark;
@@ -1314,6 +1423,11 @@ function refuseOldAmounts(facts: AlertFacts | undefined, input: { decision: Char
  * A refund with a reference has no form to settle it. So after one day without a result, staff can answer the alert all the same.
  */
 async function ownRefundFirst(db: AppDatabase, alert: AlertRow): Promise<{ waitsFor?: string; isOwnRefund?: boolean; /** Said beside the buttons. */ stillOpen?: string }> {
+  if (alert.alert_type === CONFLICT_ALERT && alert.entity_id.split(":")[1] === "search") {
+    const search = await db.queryOne<{ created_at: string }>("SELECT created_at FROM financial_operations_alerts WHERE id = $1", [alert.id]);
+    const until = search ? Date.parse(search.created_at) + REFUND_SIGN_MS : 0;
+    if (until > Date.now()) return { waitsFor: `Neo still looks at the provider for the earlier refunds of this payment. You can answer this alert from ${new Date(until).toISOString()} if it is still open then.` };
+  }
   const open = await db.queryOne<AttemptRow & { is_named: boolean | null }>(
     `SELECT own.*, reported.provider_case_reference IN (own.provider_reference, own.provider_case_reference) AS is_named
      FROM payment_adjustment_attempts own JOIN payment_adjustment_evidence reported ON reported.payment_id = own.payment_id
@@ -1584,7 +1698,8 @@ export async function decideChargedTwice(db: AppDatabase, input: { actor: AuditA
   const { orderId } = await getPayment(db, paymentId);
   await withOrderPayoutLocks(db, paymentId, orderId, async () => await db.transaction(async (transaction) => {
     const payment = await lockPaymentWithOrder(transaction, { id: paymentId }) ?? await getPayment(transaction, paymentId);
-    if (!await transaction.queryOne("SELECT id FROM financial_operations_alerts WHERE id = $1 AND status = 'open'", [input.alertId])) throw new Error("This alert is already closed.");
+    // Locked, so that a search that goes on now cannot give its sign between the check and the end of this.
+    if (!await transaction.queryOne("SELECT id FROM financial_operations_alerts WHERE id = $1 AND status = 'open' FOR UPDATE", [input.alertId])) throw new Error("This alert is already closed.");
     const { waitsFor, isOwnRefund } = await ownRefundFirst(transaction, alert);
     if (waitsFor) throw new Error(`${waitsFor} Nothing was changed.`);
     if (isOwnRefund && input.decision === "close" && (await alertFacts(transaction, alert))?.left) throw new Error("The provider names Neo's own refund here, and that refund has no other result yet. If the buyer got this amount, count it. If not, poll the refund first. Nothing was changed.");

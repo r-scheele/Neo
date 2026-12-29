@@ -389,11 +389,12 @@ export async function isPartlyLost(db: AppDatabase, payment: Pick<PaymentRecord,
  * The open alerts that keep the money of a payment where it is, for its payout and its refunds alike: a question which charge
  * a refund or chargeback is about, and an amount that Neo could not count. Their id is the payment's, alone or before the event's.
  */
-export const UNSURE_MONEY_SQL = `SELECT alert_type, split_part(entity_id, ':', 1) AS payment_id FROM financial_operations_alerts
+export const UNSURE_MONEY_SQL = `SELECT alert_type, entity_id, split_part(entity_id, ':', 1) AS payment_id FROM financial_operations_alerts
   WHERE alert_type IN ('payment_adjustment_held', 'payment_adjustment_conflict') AND entity_type = 'payment' AND status = 'open'`;
 
-export async function whyMoneyIsUnsure(db: AppDatabase, paymentId: string): Promise<"question" | "conflict" | undefined> {
-  const alert = await db.queryOne<{ alert_type: string }>(`SELECT alert_type FROM (${UNSURE_MONEY_SQL}) unsure WHERE payment_id = $1 ORDER BY alert_type DESC LIMIT 1`, [paymentId]);
+/** Alerts whose id starts with `except` do not count. */
+export async function whyMoneyIsUnsure(db: AppDatabase, paymentId: string, except = ""): Promise<"question" | "conflict" | undefined> {
+  const alert = await db.queryOne<{ alert_type: string }>(`SELECT alert_type FROM (${UNSURE_MONEY_SQL}) unsure WHERE payment_id = $1 AND ($2 = '' OR NOT starts_with(entity_id, $2)) ORDER BY alert_type DESC LIMIT 1`, [paymentId, except]);
   return alert && (alert.alert_type === "payment_adjustment_held" ? "question" : "conflict");
 }
 
