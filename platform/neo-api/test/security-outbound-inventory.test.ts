@@ -216,6 +216,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
+    // Internal matching pages carry only a subject ID, version and cursor. They send no message.
+    ["platform/neo-api/src/neo-core/item-match-jobs.ts", "enqueueMatch enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.
     ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Guarded by outbound-disclosure. The text holds only amounts and the order number (and "refunded" or "cancelled"),

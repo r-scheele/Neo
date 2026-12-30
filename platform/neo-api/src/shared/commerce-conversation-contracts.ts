@@ -98,6 +98,8 @@ export type ProductCreationMetadata = {
 export type BuyerDiscoveryMetadata = {
   step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
+  /** The "Save request" button shown with a search that found nothing, the search and what the buyer typed (#976). */
+  saveOffer?: { id: string; query: string; words?: string };
   recommendations?: BuyerRecommendation[];
   externalRecommendations?: ExternalBuyerRecommendation[];
   supplyDemandLedgerId?: string;
@@ -213,6 +215,8 @@ type ConversationPresentationMetadata = {
     orderId?: string;
     orderCard?: string;
   };
+  /** The last publication card that was confirmed, so a later tap on it reports the product instead of running. */
+  lastPublication?: { confirmation: string; productId: string; variantId: string; messageIds: string[] };
 };
 
 /**
@@ -221,11 +225,14 @@ type ConversationPresentationMetadata = {
  */
 export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(metadata: T): T {
   if (!metadata?.presentation) return metadata;
-  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, ...presentation } = metadata.presentation;
+  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, lastPublication, ...presentation } = metadata.presentation;
   return { ...metadata, presentation };
 }
 
 export type ChatMetadata = {
+  personalSalePrompt?: "intent" | "private";
+  /** The next typed message may add details to a saved request under review. */
+  savedRequestPrompt?: string;
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
   sellerOrders?: SellerOrdersMetadata;

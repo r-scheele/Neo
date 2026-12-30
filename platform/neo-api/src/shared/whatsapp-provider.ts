@@ -5,6 +5,7 @@ import type { RuntimeEnv } from "./env";
 import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
 import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
 import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
+import { sendOnce } from "./send-once";
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
   try {
@@ -173,6 +174,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
           body,
         },
         message.commandContext?.timeoutMs ?? requestTimeoutMs,
+        sendOnce,
       );
       const payload = await responseJsonOrText(response);
       if (!response.ok) {
@@ -1013,13 +1015,13 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
   return payload;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number, send: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    return await fetch(url, { ...init, signal });
+    return await send(url, { ...init, signal });
   } finally {
     clearTimeout(timeout);
   }

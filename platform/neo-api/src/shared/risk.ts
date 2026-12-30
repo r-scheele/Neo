@@ -44,34 +44,32 @@ export async function merchantRiskContext(db: AppDatabase, merchantId: string): 
        WHERE o.merchant_id = $1 AND p.status IN ('failed', 'expired')`,
     [merchant.id],
   );
-  const openDisputeCount = await count(
-    db,
-    `SELECT COUNT(*) AS count
-       FROM return_cases
-       WHERE merchant_id = $1 AND status NOT IN ('approved', 'rejected', 'refunded', 'replacement_pending', 'closed')`,
-    [merchant.id],
-  );
   const orderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1", [merchant.id]);
-  const paidRefundReviewCount = await count(
-    db,
-    `SELECT COUNT(DISTINCT o.id) AS count
-       FROM orders o
-       JOIN payments p ON p.order_id = o.id
-       WHERE o.merchant_id = $1
-         AND o.status IN ('cancelled', 'refund_requested', 'refunded')
-         AND p.status IN ('confirmed', 'refunded', 'partially_refunded')`,
+  const recentOrderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1 AND created_at >= $2", [merchant.id, recentCutoff]);
+  // Last and together: these two hold payouts, and a payout is sent right after this read.
+  const holds = await db.queryOne<{ disputes: number; refunds: number }>(
+    `SELECT
+       (SELECT COUNT(*)
+          FROM return_cases
+          WHERE merchant_id = $1 AND status NOT IN ('approved', 'rejected', 'refunded', 'replacement_pending', 'closed')) AS disputes,
+       (SELECT COUNT(DISTINCT o.id)
+          FROM orders o
+          JOIN payments p ON p.order_id = o.id
+          WHERE o.merchant_id = $1
+            AND o.status IN ('cancelled', 'refund_requested', 'refunded')
+            AND p.status IN ('confirmed', 'refunded', 'partially_refunded')) AS refunds`,
     [merchant.id],
   );
-  const recentOrderCount = await count(db, "SELECT COUNT(*) AS count FROM orders WHERE merchant_id = $1 AND created_at >= $2", [merchant.id, recentCutoff]);
+  if (!holds) throw new Error("Could not count merchant risk records.");
 
   return {
     businessName: merchant.businessName,
     failedPaymentCount,
     merchantId: merchant.id,
     merchantStatus: merchant.status,
-    openDisputeCount,
+    openDisputeCount: holds.disputes,
     orderCount,
-    paidRefundReviewCount,
+    paidRefundReviewCount: holds.refunds,
     recentOrderCount,
     verificationStatus: merchant.verificationStatus,
   };

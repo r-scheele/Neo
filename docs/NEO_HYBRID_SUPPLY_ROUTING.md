@@ -2,7 +2,7 @@
 
 ## Decision
 
-Neo Commerce is seller-first, not seller-only. A buyer first sees a current Neo seller offer. When the native catalogue has no current result, Neo can present a clearly labelled external option and route the buyer to that provider's checkout. Neo does not create an order, take payment, reserve stock, promise delivery, or claim external availability.
+Rank eligible offers by match, availability evidence, price and delivery time. Checkout location gives no ranking advantage. The existing comparison flag still controls whether external sources can be queried alongside Neo results. WhatsApp keeps checkout choices separate and ranks results before selecting up to three external options. A provider handoff creates no Neo order, payment, stock reservation or delivery promise.
 
 The code path is deliberately small:
 
@@ -68,7 +68,7 @@ Every adapter returns the same structured offer:
 - optional delivery range; and
 - one route: `neo_checkout`, approved `external_deep_link`, or future `operator_assisted`.
 
-Low-confidence matches and unavailable offers are never presented. Duplicate provider results are collapsed. Ranking exposes best-overall, cheapest-reliable, fastest-delivery, and alternative signals; a native offer receives a small preference only when it is within the configured price tolerance of the cheapest reliable option. Unexpired provider results are cached per adapter/query, so a rate-limited repeat can reuse a fresh result rather than inventing a no-stock state. Provider search calls are bounded as a group, retry at most twice by default, and apply a per-provider minimum interval.
+Low-confidence matches and unavailable offers are never presented. Duplicate provider results are collapsed. Ranking exposes best-overall, cheapest-reliable, fastest-delivery, and alternative signals; compare equally suitable offers with different checkout routes in `platform/neo-api/test/commerce-supply.test.ts` to verify that the cheaper one wins. Unexpired provider results are cached per adapter/query, so a rate-limited repeat can reuse a fresh result rather than inventing a no-stock state. Provider search calls are bounded as a group, retry at most twice by default, and apply a per-provider minimum interval.
 
 ## Demand and operations
 

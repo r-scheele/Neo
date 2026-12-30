@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -10,7 +10,8 @@ import { payoutLedgerForMerchant } from "../src/commerce/payouts";
 import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
-import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook, queuePaymentInitialization, reconcilePaymentManually, reviewPaymentReceipt, submitPaymentReceipt, type PaymentProviderInitiation } from "../src/shared/payments";
+import { getOutboxCommand } from "../src/shared/durable-queue";
+import { createPaystackPaymentProvider, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook, queuePaymentInitialization, reconcilePaymentManually, reviewPaymentReceipt, submitPaymentReceipt, type PaymentProviderInitiation } from "../src/shared/payments";
 import { createShipment, processTrackingWebhook } from "../src/shared/shipments";
 import { createPrivateUploadPath } from "./helpers/private-upload";
 
@@ -233,6 +234,80 @@ for (const kind of ["pay", "reconcile"] as const) {
     assert.deepEqual(await stock(fixture.variant.id), { available: 10, reserved: 2, status: "active" });
   });
 }
+
+test("a callback cannot pay a cancelled order when its reference appears after a lock miss", async (t) => {
+  const { variant, order } = await placeOrder();
+  const secretKey = "sk_test_race";
+  const provider = createPaystackPaymentProvider({ secretKey });
+  const payment = await queuePaymentInitialization(db, { orderId: order.id, provider, actor: system, traceId: "race" });
+  const command = await getOutboxCommand<PaymentInitializeCommandPayload>(db, payment.providerReference.slice("outbox:".length));
+  const reference = randomUUID();
+  const rawBody = JSON.stringify({ event: "charge.success", data: { reference, status: "success", amount: payment.amount,
+    currency: payment.currency, metadata: { orderId: order.id, orderNumber: order.orderNumber } } });
+  const payload = { rawBody, signature: createHmac("sha512", secretKey).update(rawBody).digest("hex") };
+  const cancel = () => cancelUnpaidOrderByBuyer(db, { orderId: order.id, buyerId: shop.buyerId, expectedOrderStatus: "payment_pending",
+    expectedPaymentId: payment.id, expectedPaymentStatus: "pending", reason: "Changed my mind" });
+
+  // Commit initialization after the callback misses. If it reads the order unlocked, cancel before it writes.
+  const read = peer.queryOne.bind(peer);
+  let initialized = false;
+  let cancelled = false;
+  t.mock.method(peer, "queryOne", async (sql: string, params?: unknown[]) => {
+    const row = await read(sql, params);
+    if (!initialized && sql.includes("FOR NO KEY UPDATE OF payments, orders")) {
+      assert.equal(row, undefined);
+      await recoverPaymentInitializationCommand(db, command, { providerReference: reference, method: payment.method, status: "pending" });
+      initialized = true;
+    } else if (initialized && !cancelled && sql === "SELECT * FROM orders WHERE id = $1") {
+      await cancel();
+      cancelled = true;
+    }
+    return row;
+  });
+  const callback = () => processPaymentWebhook(peer, { provider, payload });
+  const result = await callback().then(() => "accepted", (error: Error) => error.message);
+  t.mock.restoreAll();
+  assert.ok(initialized);
+  if (!cancelled) await cancel();
+  assert.deepEqual({
+    order: (await getOrder(db, order.id)).status,
+    payment: (await getPayment(db, payment.id)).status,
+    events: await count("payment_webhook_events WHERE payment_id = $1", [payment.id]),
+    reserved: (await stock(variant.id)).reserved,
+  }, { order: "cancelled", payment: "pending", events: 0, reserved: 0 });
+  assert.equal(result, `Payment not found for provider reference: ${reference}`);
+  await assert.rejects(callback, /cancelled/);
+});
+
+test("a manual lock miss cannot confirm a payment that commits immediately afterwards", async (t) => {
+  const { order } = await placeOrder();
+  let missed!: () => void;
+  const miss = new Promise<void>((resolve) => { missed = resolve; });
+  let committed!: () => void;
+  const commit = new Promise<void>((resolve) => { committed = resolve; });
+  const read = peer.queryOne.bind(peer);
+  t.mock.method(peer, "queryOne", async (sql: string, params?: unknown[]) => {
+    const row = await read(sql, params);
+    if (sql.includes("FOR NO KEY UPDATE OF payments, orders")) {
+      missed();
+      assert.equal(row, undefined);
+      await commit;
+    }
+    return row;
+  });
+  let result!: Promise<string>;
+  const payment = await db.transaction(async (session) => {
+    const pending = await queuePaymentInitialization(session, { orderId: order.id, provider: mockPaymentProvider, actor: system, traceId: "race" });
+    result = reconcilePaymentManually(peer, { actor: { actorType: "admin", actorId: shop.adminId }, decision: "confirm",
+      paymentId: pending.id, reason: "Provider dashboard shows settlement." }).then(() => "accepted", (error: Error) => error.message);
+    await Promise.race([miss, result]);
+    return pending;
+  });
+  committed();
+  assert.equal(await result, `Payment not found: ${payment.id}`);
+  assert.equal((await getPayment(db, payment.id)).status, "pending");
+  assert.equal((await getOrder(db, order.id)).status, "payment_pending");
+});
 
 test("the same payment event twice at once is applied once and answered as a duplicate", async () => {
   const fixture = await pendingPayment();

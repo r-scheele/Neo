@@ -13,7 +13,7 @@ const callbackPrefix = "neo-notification:";
 
 export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
   return {
-    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility, report }) {
+    prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility, report, itemLink }) {
       const [first] = intents;
       const body = notificationBody(intents, report);
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
@@ -21,6 +21,9 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
       const components: Array<Record<string, unknown>> = [];
       if (template?.bodyParameters.length) {
         components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
+      }
+      if (template && itemLink) {
+        components.push({ type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: itemLink }] });
       }
       for (const choice of choices) {
         components.push({

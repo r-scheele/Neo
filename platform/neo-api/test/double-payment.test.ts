@@ -923,7 +923,7 @@ test("the WhatsApp adapter refuses an erased number, and the queue ends such a m
   const erased = "deleted:2348-0123-abcd-4567-89ef";
   const requests: string[] = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init: { body: string }) => { requests.push(init.body); return Response.json({ messages: [{ id: `wamid.${randomUUID()}` }] }); }) as typeof fetch;
+  globalThis.fetch = (async (_url, init) => { requests.push(await new Response(init?.body).text()); return Response.json({ messages: [{ id: `wamid.${randomUUID()}` }] }); }) as typeof fetch;
   try {
     const meta = createMetaWhatsAppProvider({ appSecret: "test", accessToken: "test", phoneNumberId: "1", graphApiBaseUrl: "https://whatsapp.invalid" });
     const message = { messageType: "text" as const, body: "Hello" };
