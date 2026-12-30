@@ -437,6 +437,46 @@ test("a dead-lettered wake or expiry does not leave its task live past the deadl
   });
 });
 
+// The parent has no wake rule, so nothing here expires it (#522). Its deadline still has to stop its child.
+test("a child cannot run or take a late signal past a parent deadline the sweep does not enforce", async () => {
+  await withDb(async (db) => {
+    const root = await task(db, { root: true, deadlineAt: deadline });
+    const timer = await task(db, { parentId: root.id, wait: "scheduled" });
+    const queued = await task(db, { parentId: root.id, wait: "scheduled" });
+    const vendor = await task(db, { parentId: root.id, wait: "vendor" });
+    await save(db, timer, { kind: "one_off", at: late });
+    await save(db, queued, { kind: "one_off", at: monday });
+    const rule = { ...registration("vendor-inherited"), deadlineAt: "2025-06-02T12:00:00.000Z" } as unknown as ReturnType<typeof registration>;
+    const timely = await task(db, { parentId: root.id, wait: "vendor" });
+    const timelyRule = { ...rule, sourceId: "vendor-timely" };
+    const timelyWake = await save(db, timely, timelyRule);
+    const wake = await save(db, vendor, rule);
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+
+    // Queued in time but handled at the parent's deadline: refused.
+    assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "fenced" });
+    const { ingress, issue } = signalIngress();
+    assert.equal(await ingress(db, issue(await stamped(db, vendor, rule, wake, deadline))), "late");
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+    await assert.rejects(change(db, vendor, { operation: "wait_timeout", evidence: { kind: "wait_timeout", id: "synthetic" } }, late));
+    for (const [target, state] of [[timer, "waiting_timer"], [queued, "waiting_timer"], [vendor, "waiting_signal"]] as const) {
+      const current = await getNeoTask(db, actor, target.id);
+      assert.deepEqual([current.state, current.version], [state, target.version]);
+    }
+
+    // A receipt that arrived in time is still settled afterwards. It records the wait's end and permits no further step.
+    assert.equal(await ingress(db, issue(await stamped(db, timely, timelyRule, timelyWake, monday))), "accepted");
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 1);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "signal" });
+    const settled = await getNeoTask(db, actor, timely.id);
+    assert.equal(settled.state, "running");
+    await assert.rejects(change(db, settled, { operation: "wait", reason: "vendor" }, late));
+    await saveNeoTaskWake(db, actor, { taskId: timely.id, expectedTaskVersion: settled.version, expectedRevision: 1,
+      rule: { kind: "immediate" } }, late);
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+  });
+});
+
 test("an abandoned deadline or dead-lettered occurrence cannot block another child, and erasure scrubs queued work", async () => {
   await withDb(async (db) => {
     const root = await task(db, { root: true });
