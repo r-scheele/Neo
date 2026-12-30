@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import type { AssistantTurnInput } from "../src/shared/assistant-turn";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -8760,7 +8761,13 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
       fetchedAt: "2026-08-12T10:00:00.000Z",
       expiresAt: "2030-01-01T00:00:00.000Z",
     };
-    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([fixture])] });
+    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([
+      ...[1, 2, 3].map((index) => ({
+        ...fixture, externalProductId: `higher-${index}`, providerLabel: "Higher price", price: fixture.price + index * 100_000,
+        checkoutRoute: { type: "external_deep_link" as const, url: `https://external-supply.fixture.test/higher-${index}` },
+      })),
+      fixture,
+    ])] });
     const planner = (selectionIndex = 0): ConversationPlanner => ({
       name: "supply-comparison-planner",
       plan() {
@@ -8782,10 +8789,10 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
 
     assert.equal(comparison.session.state, "buyer_supply_comparison_results");
     assert.equal(((comparison.session.metadata as { buyerDiscovery?: { recommendations?: unknown[]; externalRecommendations?: unknown[] } }).buyerDiscovery?.recommendations ?? []).length, 1);
-    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 1);
+    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 3);
     assert.match(comparison.outboundMessage?.body ?? "", /Neo checkout applies only to Neo seller options/i);
     assert.deepEqual(options?.sections?.map((section) => section.title), ["Neo sellers", "External checkout"]);
-    assert.deepEqual(boundReplies(comparison.session, options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []) ?? []), ["1", "2"]);
+    assert.deepEqual(boundReplies(comparison.session, options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []) ?? []), ["1", "2", "3", "4"]);
     assert.match(options?.sections?.[1]?.rows?.[0]?.description ?? "", /External supplier/);
 
     const selected = await ingestMockWhatsApp(db, "supply-comparison-external", "2", phone, {
@@ -8793,6 +8800,9 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
     });
     assert.equal(selected.session.state, "buyer_external_checkout_ready");
     assert.match(selected.outboundMessage?.body ?? "", /complete checkout with the provider/i);
+    const cta = (selected.outboundMessage?.rawPayload as { interactive: { url: string } }).interactive;
+    const eventId = new URL(cta.url).pathname.split("/").at(-1)!;
+    assert.equal(await externalCheckoutDestination(db, eventId), "https://external-supply.fixture.test/airpods-pro-2-usbc");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   });
 });
@@ -9503,6 +9513,67 @@ test("with assistant tools on, the model sees the conversation and answers chat 
     await db.execute("UPDATE users SET identity_state = 'suspended' WHERE phone_number = $1", [phone]);
     await send(11, "what does Chowdeck do").catch(() => undefined);
     assert.equal(turns.length, before);
+  });
+});
+
+test("with assistant tools on, a name survives a long chat and a photo reaches the model", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299932";
+    const turns: AssistantTurnInput[] = [];
+    const planner: ConversationPlanner = {
+      name: "assistant-name-photo",
+      plan: () => ({ ...testPlan({ intent: "unknown", roleContext: "unknown" }), conversationalAct: "chat" }),
+      checkReply: approveReply,
+      converse: async () => "Here is a chat answer.",
+      assist: async (turn) => { turns.push(turn); return { reply: "Seen.", toolsUsed: [], sourceUrls: [], latencyMs: 1 }; },
+    };
+    const provider: WhatsAppProvider = { ...mockWhatsAppProvider, downloadMedia: async () => ({ data: Buffer.from("photo"), contentType: "image/jpeg", fileName: "photo.jpg" }) };
+    const send = (index: number, body: string, options: Parameters<typeof ingestMockWhatsApp>[4] = {}) =>
+      ingestMockWhatsApp(db, `name-photo-${index}`, body, phone, { conversationPlanner: planner, assistantToolsEnabled: true, provider, ...options });
+
+    await send(0, "Hello there friend");
+    await send(1, "My name is Ada");
+    for (let index = 2; index < 20; index += 1) await send(index, `Tell me fact ${index}`);
+    for (const [index, body] of ["call me tomorrow", "can the rider call me when he arrives", "call me back"].entries()) await send(30 + index, body);
+    await send(20, "What is my name?");
+    const asked = turns.at(-1)!.history!;
+    assert.equal(asked.recent.some((entry) => entry.text === "My name is Ada"), false);
+    assert.deepEqual(asked.aboutThemselves, ["My name is Ada"]);
+
+    const photo = await send(21, "What is this?", { messageType: "image", media: { id: "photo-1", kind: "image", mimeType: "image/jpeg" } });
+    assert.equal(photo.outboundMessage?.body, "Seen.");
+    assert.equal(turns.at(-1)!.message, "What is this?");
+    assert.equal(turns.at(-1)!.image?.contentType, "image/jpeg");
+
+    const before = turns.length;
+    await send(22, "What is this?", { messageType: "image", media: { id: "photo-2", kind: "image" }, provider: { ...provider, downloadMedia: async () => { throw new Error("gone"); } } });
+    assert.equal(turns.length, before);
+  });
+});
+
+test("with assistant tools on, the assistant takes a failed plan, an unnamed product and another shop", async () => {
+  await withWhatsAppDb(async (db) => {
+    let productQuery: string | undefined;
+    let broken = false;
+    const planner: ConversationPlanner = {
+      name: "assistant-follow-up",
+      plan: () => {
+        if (broken) throw new Error("planner down");
+        return { ...testPlan({ intent: "buyer_discovery", roleContext: "buyer" }), extractedEntities: productQuery ? { productQuery } : {} };
+      },
+      checkReply: approveReply,
+      converse: async () => "Here is a chat answer.",
+      assist: async (turn) => ({ reply: `Assistant: ${turn.message}`, toolsUsed: [], sourceUrls: [], latencyMs: 1 }),
+    };
+    const send = async (index: number, body: string) => (await ingestMockWhatsApp(db, `follow-up-${index}`, body, "+2348022299933", {
+      conversationPlanner: planner, assistantToolsEnabled: true,
+    })).outboundMessage?.body;
+
+    assert.equal(await send(1, "I'd like to buy something similar"), "Assistant: I'd like to buy something similar");
+    productQuery = "black sneakers";
+    assert.equal(await send(2, "black sneakers like these on Jumia"), "Assistant: black sneakers like these on Jumia");
+    broken = true;
+    assert.equal(await send(3, "Need to know the price"), "Assistant: Need to know the price");
   });
 });
 

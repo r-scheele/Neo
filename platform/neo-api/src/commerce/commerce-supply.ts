@@ -72,16 +72,14 @@ export type CommerceSupplyOrchestrator = {
 const NATIVE_PROVIDER_ID = "neo-native";
 const DEFAULT_TIMEOUT_MS = 1_500;
 const MINIMUM_RECOMMENDATION_MATCH = 0.8;
-const NATIVE_PREFERENCE_PRICE_TOLERANCE = 5_000_00;
 
-export function createCommerceSupplyOrchestrator(input: { providers?: CommerceSupplyProvider[]; providerTimeoutMs?: number; providerMaxAttempts?: number; nativePreferencePriceTolerance?: number } = {}): CommerceSupplyOrchestrator {
+export function createCommerceSupplyOrchestrator(input: { providers?: CommerceSupplyProvider[]; providerTimeoutMs?: number; providerMaxAttempts?: number } = {}): CommerceSupplyOrchestrator {
   const configuredProviders = input.providers ?? [];
   const providers = configuredProviders.some((provider) => provider.kind === "neo_native_seller")
     ? configuredProviders
     : [nativeSupplyProvider(), ...configuredProviders];
   const timeoutMs = input.providerTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxAttempts = Math.max(1, Math.min(input.providerMaxAttempts ?? 2, 3));
-  const nativePreferencePriceTolerance = input.nativePreferencePriceTolerance ?? NATIVE_PREFERENCE_PRICE_TOLERANCE;
   const lastAttemptAtByProvider = new Map<string, number>();
   const resultCache = new Map<string, { offers: CommerceSupplyOffer[]; expiresAt: string }>();
 
@@ -112,7 +110,7 @@ export function createCommerceSupplyOrchestrator(input: { providers?: CommerceSu
       };
     },
     rank(offers) {
-      return rankCommerceSupplyOffers(offers, nativePreferencePriceTolerance);
+      return rankCommerceSupplyOffers(offers);
     },
   };
 }
@@ -193,12 +191,12 @@ export function createExternalSampleFixtureProvider(now?: string): CommerceSuppl
   return createExternalFixtureProvider(externalSampleFixtureOffers(now));
 }
 
-export function rankCommerceSupplyOffers(offers: CommerceSupplyOffer[], nativePreferencePriceTolerance = NATIVE_PREFERENCE_PRICE_TOLERANCE): RankedCommerceSupplyOffer[] {
+export function rankCommerceSupplyOffers<T extends CommerceSupplyOffer>(offers: T[]): (T & RankedCommerceSupplyOffer)[] {
   const eligible = deduplicateOffers(offers).filter((offer) => offer.matchConfidence >= MINIMUM_RECOMMENDATION_MATCH && offer.availability !== "unavailable" && offer.availability !== "unknown");
   const cheapest = eligible.filter((offer) => offer.availabilityConfidence >= 0.6).sort(compareByPrice)[0];
-  const best = [...eligible].sort((left, right) => scoreOffer(right, cheapest, nativePreferencePriceTolerance) - scoreOffer(left, cheapest, nativePreferencePriceTolerance) || compareByPrice(left, right))[0];
+  const best = [...eligible].sort((left, right) => scoreOffer(right, cheapest) - scoreOffer(left, cheapest) || compareByPrice(left, right))[0];
   const fastest = eligible.filter((offer) => offer.deliveryDays).sort((left, right) => (left.deliveryDays!.maximum - right.deliveryDays!.maximum) || compareByPrice(left, right))[0];
-  const picked = new Map<string, Omit<RankedCommerceSupplyOffer, "rank" | "signals"> & { signals: SupplyRankingReason[] }>();
+  const picked = new Map<string, T & { reason: SupplyRankingReason; signals: SupplyRankingReason[] }>();
   for (const [offer, reason] of [[best, "best_overall"], [cheapest, "cheapest_reliable"], [fastest, "fastest_delivery"]] as const) {
     if (!offer) continue;
     const key = offerKey(offer);
@@ -206,7 +204,7 @@ export function rankCommerceSupplyOffers(offers: CommerceSupplyOffer[], nativePr
     if (existing) existing.signals.push(reason);
     else picked.set(key, { ...offer, reason, signals: [reason] });
   }
-  const remaining = eligible.filter((offer) => !picked.has(offerKey(offer))).sort((left, right) => scoreOffer(right, cheapest, nativePreferencePriceTolerance) - scoreOffer(left, cheapest, nativePreferencePriceTolerance) || compareByPrice(left, right));
+  const remaining = eligible.filter((offer) => !picked.has(offerKey(offer))).sort((left, right) => scoreOffer(right, cheapest) - scoreOffer(left, cheapest) || compareByPrice(left, right));
   return [...picked.values(), ...remaining.map((offer) => ({ ...offer, reason: "alternative" as const, signals: ["alternative" as const] }))]
     .map((offer, index) => ({ ...offer, rank: index + 1 }));
 }
@@ -535,21 +533,20 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
-function scoreOffer(offer: CommerceSupplyOffer, cheapest: CommerceSupplyOffer | undefined, nativePreferencePriceTolerance: number): number {
+function scoreOffer(offer: CommerceSupplyOffer, cheapest: CommerceSupplyOffer | undefined): number {
   const priceScore = cheapest && offer.price > 0 ? Math.min(1, cheapest.price / offer.price) * 2_000 : 0;
   const availabilityScore = offer.availabilityConfidence * 1_000;
   const matchScore = offer.matchConfidence * 3_000;
   const deliveryScore = offer.deliveryDays ? Math.max(0, 500 - offer.deliveryDays.maximum * 50) : 0;
-  const nativeBonus = offer.providerKind === "neo_native_seller" && cheapest && offer.price <= cheapest.price + nativePreferencePriceTolerance ? 600 : 0;
-  return matchScore + availabilityScore + priceScore + deliveryScore + nativeBonus;
+  return matchScore + availabilityScore + priceScore + deliveryScore;
 }
 
 function compareByPrice(left: CommerceSupplyOffer, right: CommerceSupplyOffer): number {
-  return left.price - right.price || right.availabilityConfidence - left.availabilityConfidence || left.providerId.localeCompare(right.providerId) || left.title.localeCompare(right.title);
+  return left.price - right.price || right.availabilityConfidence - left.availabilityConfidence || left.providerId.localeCompare(right.providerId) || left.title.localeCompare(right.title) || offerKey(left).localeCompare(offerKey(right));
 }
 
-function deduplicateOffers(offers: CommerceSupplyOffer[]): CommerceSupplyOffer[] {
-  const deduplicated = new Map<string, CommerceSupplyOffer>();
+function deduplicateOffers<T extends CommerceSupplyOffer>(offers: T[]): T[] {
+  const deduplicated = new Map<string, T>();
   for (const offer of offers) {
     validateOffer(offer);
     const key = offerKey(offer);

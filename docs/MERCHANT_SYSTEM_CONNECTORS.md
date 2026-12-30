@@ -1,6 +1,6 @@
 # Merchant-system connectors
 
-This contract covers continuous connections to merchant systems such as Fisco and a future Bumpa adapter. It does not cover Meta catalogue import, payment providers, marketplaces, logistics, or wholesalers.
+This contract covers continuous connections to merchant systems. It does not cover Meta catalogue import, payment providers, marketplaces, logistics, or wholesalers.
 
 ## Ownership
 
@@ -47,36 +47,14 @@ Missing capabilities return `capability_unsupported` before a provider call. Con
 
 Provider reads are bounded to 20 pages and 500 records per page, validate every response, and use a ten-second timeout. Provider webhooks must verify the raw body, bind the external account to one exact connection, enter the durable inbox before processing, and deduplicate by provider event ID. Replay uses frozen normalized results and performs zero provider calls and zero database effects.
 
-The deterministic adapters in tests prove the contract. They are not a Fisco or Bumpa implementation, sandbox qualification, deployment evidence, or production certification.
+The deterministic adapters in tests prove the contract. They are not a provider implementation, sandbox qualification, deployment evidence, or production certification.
 
-## Fisco API expectation matrix
+## Status
 
-On 31 August 2026, Fisco's official public pricing page advertised enterprise API access but did not publish an endpoint, authentication, webhook, pagination, rate-limit, or sandbox contract usable by Neo. Neo therefore has no live Fisco adapter and makes no guessed request. Exact paths, methods, schemas, scopes, and error codes remain awaiting Fisco's official contract.
+No live adapter exists and no partner integration is planned ([#954](https://github.com/r-scheele/Neo/issues/954)). No composition root passes a connector registry, so no running service calls a provider. The foundation and migration `084_merchant_system_connectors.sql` stay because the Commerce seller-read bridge imports them and their records remain subject to privacy and deletion rules.
 
-| Required official contract | Status | Exact evidence Neo still needs |
-| --- | --- | --- |
-| Authorization | Unknown or awaiting Fisco confirmation | Authorization grant, required scopes, account binding, request/response schema |
-| Token refresh | Unknown or awaiting Fisco confirmation | Refresh endpoint or documented non-refresh credential lifecycle |
-| Revocation | Unknown or awaiting Fisco confirmation | Revocation endpoint, success evidence, retry and status lookup |
-| Merchant/account identity | Unknown or awaiting Fisco confirmation | Account endpoint and stable merchant/account identifiers |
-| Stores or locations | Unknown or awaiting Fisco confirmation | List/detail operations, stable IDs, timezone, active state |
-| Products and variants | Unknown or awaiting Fisco confirmation | List/detail operations, variant model, publication state, update ordering |
-| Prices and currencies | Unknown or awaiting Fisco confirmation | Minor-unit rules, supported currencies, tax/discount semantics |
-| Inventory | Unknown or awaiting Fisco confirmation | Stock read, availability meaning, location scope, adjustment behavior if any |
-| Orders, items, status, payment state | Unknown or awaiting Fisco confirmation | List/detail/filter operations and canonical status vocabulary |
-| Sales summaries | Unknown or awaiting Fisco confirmation | Time-range summary or order filters, timezone and inclusive/exclusive boundaries |
-| Customers | Unknown or awaiting Fisco confirmation | List/search operations, stable IDs, consent-safe contact fields |
-| Order creation | Unknown or awaiting Fisco confirmation | Create operation, validation errors, idempotency-key support and retention window |
-| Payment reminder | Unknown or awaiting Fisco confirmation | Whether an official reminder operation exists, template/consent requirements, delivery status |
-| Webhooks | Unknown or awaiting Fisco confirmation | Event types, raw-body signature scheme, event ID, ordering, retries and replay |
-| Pagination | Unknown or awaiting Fisco confirmation | Cursor/page contract, limits, stable ordering and stale-cursor response |
-| Rate limits | Unknown or awaiting Fisco confirmation | Per-operation limits, headers, retry guidance and burst policy |
-| Sandbox/test environment | Unknown or awaiting Fisco confirmation | Base URL, test accounts, reset behavior and production separation |
-| Error format | Unknown or awaiting Fisco confirmation | HTTP status mapping, safe machine codes, field errors and request IDs |
-| Ambiguous-write status lookup | Unknown or awaiting Fisco confirmation | Lookup by idempotency key for orders and reminders |
-
-Official public reference: [Fisco pricing](https://www.usefisco.com/pricing). That page establishes only that an API offering is advertised; it is not an API contract.
+To check the contract, run `test/merchant-system-connectors.test.ts` from `platform/neo-api` against a test database.
 
 ## Adding a provider
 
-Add one adapter, register it in the composition root, validate environment configuration, run the shared contract tests, and add provider-specific documentation. Do not branch on the provider throughout `src/whatsapp.ts` or duplicate commerce rules.
+Adding one needs a new product decision first. An approved adapter is registered in the composition root, validates its environment configuration, passes the shared contract tests, and has its own documentation. Do not branch on the provider throughout the WhatsApp channel code or duplicate commerce rules.
