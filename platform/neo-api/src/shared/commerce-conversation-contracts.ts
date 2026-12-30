@@ -98,6 +98,8 @@ export type ProductCreationMetadata = {
 export type BuyerDiscoveryMetadata = {
   step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
+  /** The "Save request" button shown with a search that found nothing, the search and what the buyer typed (#976). */
+  saveOffer?: { id: string; query: string; words?: string };
   recommendations?: BuyerRecommendation[];
   externalRecommendations?: ExternalBuyerRecommendation[];
   supplyDemandLedgerId?: string;

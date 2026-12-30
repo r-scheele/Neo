@@ -2090,7 +2090,8 @@ export async function ingestWhatsAppWebhook(
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       const saved = (await handleSavedRequestTurn(transaction, {
-        ...savedRequestTurn, participantId: user.id, tenantId: event.channelRoute?.tenantId ?? "neo",
+        ...savedRequestTurn, participantId: user.id,
+        offer: metadata.buyerDiscovery?.recommendations?.length ? undefined : metadata.buyerDiscovery?.saveOffer, tenantId: event.channelRoute?.tenantId ?? "neo",
         routeBinding: routeConversationIdentity ?? session.id, inboundEventId: event.eventId,
       }))!;
       if (saved.prompt) nextMetadata = { ...metadata, savedRequestPrompt: saved.prompt };
@@ -2998,6 +2999,7 @@ export async function ingestWhatsAppWebhook(
         buyerCheckoutFlowEnabled: input.buyerCheckoutFlowEnabled,
         retentionSavedIntentsEnabled: input.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: input.retentionAlertsEnabled,
+        savedRequestOffer: savedRequestsOpen,
         flowTokenSecret: input.identityHashSecret,
         uploadStorage: input.uploadStorage,
         conversationAction: route.action,
@@ -4688,6 +4690,7 @@ async function advanceBuyerDiscovery(
     buyerCheckoutFlowEnabled?: boolean;
     retentionSavedIntentsEnabled?: boolean;
     retentionAlertsEnabled?: boolean;
+    savedRequestOffer?: boolean;
     flowTokenSecret?: string;
     uploadStorage?: UploadStorage;
     conversationAction?: ConversationAction;
@@ -6628,6 +6631,12 @@ async function advanceBuyerDiscovery(
   if (recommendations.length === 0) {
     const offerAvailabilityAlert = Boolean(input.retentionSavedIntentsEnabled && input.retentionAlertsEnabled);
     const listed = offerAvailabilityAlert ? undefined : await listedCatalogue(db, input.now);
+    // With alerts on, "Notify me" already leads to the private request.
+    const saveOffer = input.savedRequestOffer && listed ? randomUUID() : undefined;
+    const recovery = (body: string) => withSaveRequest(noStockRecoveryMessage(body, listed), saveOffer);
+    // The buyer's own words are kept apart from the search, which drops punctuation and may add a formatted cap.
+    const words = input.event.messageType === "text" ? input.event.body?.trim().slice(0, 500) : undefined;
+    const offered = saveOffer ? { saveOffer: { id: saveOffer, query: searchQuery, ...(words ? { words } : {}) } } : {};
     if (input.groundedResponseEnabled) {
       const responseComposition = composeGroundedBuyerDiscoveryResponse({
         purpose: "catalogue_no_results",
@@ -6639,13 +6648,13 @@ async function advanceBuyerDiscovery(
         browseAvailable: offerAvailabilityAlert || Boolean(listed?.productCount),
       });
       return {
-        buyerDiscovery: { step: "results", query: groundedSearch?.query ?? searchQuery, recommendations },
+        buyerDiscovery: { step: "results", query: groundedSearch?.query ?? searchQuery, recommendations, ...offered },
         state: "buyer_discovery_no_results",
         outboundMessage: await insertOutboundWhatsAppMessage(
           db,
           input.session,
           input.provider,
-          noStockRecoveryMessage(responseComposition.body, listed),
+          recovery(responseComposition.body),
           input.now,
         ),
         recommendations,
@@ -6653,13 +6662,13 @@ async function advanceBuyerDiscovery(
       };
     }
     return {
-      buyerDiscovery: { step: "results", query: searchQuery, recommendations },
+      buyerDiscovery: { step: "results", query: searchQuery, recommendations, ...offered },
       state: "buyer_discovery_no_results",
       outboundMessage: await insertOutboundWhatsAppMessage(
         db,
         input.session,
         input.provider,
-        noStockRecoveryMessage(withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery)), listed),
+        recovery(withDialoguePolicyNotice(input.dialoguePolicyNotice, noInStockMatchMessage(searchQuery))),
         input.now,
       ),
       recommendations,
@@ -6717,6 +6726,20 @@ function noStockRecoveryMessage(body: string, listed: CatalogueOverview | undefi
         { id: "Notify me", title: "Notify me" },
         { id: "No thanks", title: "No thanks" },
       ]);
+}
+
+/** Adds the private "Save request" button to a no-result menu, inside WhatsApp's ten rows. */
+export function withSaveRequest(content: WhatsAppOutboundMessageContent, offerId: string | undefined): WhatsAppOutboundMessageContent {
+  if (!offerId) return content;
+  const save = { id: `saved-request:offer:${offerId}`, title: "Save request" };
+  if (typeof content === "string") return interactiveButtons(content, [save]);
+  const menu = content.messageType === "interactive" ? content.interactive : undefined;
+  if (menu?.type !== "list") return interactiveButtons(content.body ?? "", [save]);
+  const [first, ...rest] = menu.sections;
+  const extra = menu.sections.reduce((total, section) => total + section.rows.length, 0) - 9;
+  // Deals stays last; only a ninth category makes room, and it can still be typed.
+  const rows = extra > 0 ? [...first!.rows.slice(0, -1 - extra), first!.rows.at(-1)!] : first!.rows;
+  return { ...content, interactive: { ...menu, sections: [{ ...first!, rows }, ...rest, { title: "Keep looking", rows: [save] }] } } as WhatsAppOutboundMessageContent;
 }
 
 async function stagePendingPlaceOrderAction(

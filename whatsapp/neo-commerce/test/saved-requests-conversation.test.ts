@@ -4,7 +4,7 @@ import { after, before, beforeEach, test } from "node:test";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { createMockWhatsAppSignature } from "../../../platform/neo-api/src/shared/whatsapp-provider";
-import { ingestWhatsAppWebhook, mockConversationPlanner } from "../src/commerce-conversation";
+import { ingestWhatsAppWebhook, mockConversationPlanner, withSaveRequest } from "../src/commerce-conversation";
 
 /** #976A through signed webhooks and the whole conversation handler, with a planner that counts its calls. */
 
@@ -22,12 +22,12 @@ before(async () => { db = openTestDatabase(); await runMigrations(db); });
 after(async () => { await db?.close(); });
 beforeEach(async () => { planned = []; await db.execute("TRUNCATE neo_item_matches, neo_demand_reviews, neo_demand_requests, neo_demand_request_sources"); });
 
-async function send(body: string, options: { from?: string; tap?: boolean; route?: string; forwarded?: boolean } = {}): Promise<Result> {
+async function send(body: string, options: { from?: string; tap?: boolean; route?: string; forwarded?: boolean; off?: boolean } = {}): Promise<Result> {
   const eventId = randomUUID();
   const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-message`, fromPhoneNumber: options.from ?? BUYER,
     messageType: options.tap ? "interactive" : "text", body, ...(options.forwarded ? { forwarded: true } : {}) });
   return ingestWhatsAppWebhook(db, {
-    rawBody, signature: createMockWhatsAppSignature(rawBody), savedRequestsEnabled: true, identityHashSecret: "saved-request-test-key-0123456789",
+    rawBody, signature: createMockWhatsAppSignature(rawBody), savedRequestsEnabled: !options.off, identityHashSecret: "saved-request-test-key-0123456789",
     ...(options.route ? { inboxEvent: { id: eventId, conversationKey: options.route, occurredAt: new Date().toISOString(), receiptOrder: ++order } } : {}),
     conversationPlanner: { name: "spy", plan: (input) => { planned.push(input.body ?? ""); return mockConversationPlanner.plan(input); } },
   });
@@ -132,4 +132,26 @@ test("a forwarded tap of a current button changes nothing, and the real tap stil
   assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM neo_demand_reviews WHERE status = 'pending'"))!.count, 0);
   assert.deepEqual(await states(), ["active"]);
   assert.deepEqual(planned, []);
+});
+
+test("a search offer is private to its chat, never forwarded and absent when the feature is off", async () => {
+  const search = "Find me an iPhone 13, 128GB, below ₦370k around Tanke.";
+  assert.ok(!choices(await send(search, { off: true })).some((item) => item.title === "Save request"));
+  const offer = await send(search);
+  const save = control(offer, "Save request");
+  assert.match(save, /^cpick-/);
+  await send(save, { tap: true, forwarded: true });
+  await send(save, { tap: true, from: OTHER });
+  await send(save, { tap: true, off: true });
+  assert.deepEqual(await rows(), []);
+});
+
+test("a full category menu keeps Deals and stays within ten rows", () => {
+  const row = (title: string) => ({ id: title, title });
+  const full = [...Array.from({ length: 9 }, (_, index) => row(`Category ${index + 1}`)), row("Deals")];
+  const menu = withSaveRequest({ messageType: "interactive", body: "Nothing yet",
+    interactive: { type: "list", body: "Nothing yet", buttonText: "Browse categories", sections: [{ title: "Shop by category", rows: full }] } }, "offer");
+  const sections = (menu as { interactive: { sections: Array<{ rows: Choice[] }> } }).interactive.sections;
+  assert.deepEqual(sections.flatMap((section) => section.rows).map((item) => item.title),
+    [...full.slice(0, 8).map((item) => item.title), "Deals", "Save request"]);
 });

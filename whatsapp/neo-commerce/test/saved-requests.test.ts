@@ -5,7 +5,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { createUser } from "../../../platform/neo-api/src/commerce/commerce";
 import { changeDemandRequest, createDemandRequest, listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
-import { handleSavedRequestTurn, parseNaira, parseRequestDetails, savedRequestIntent } from "../src/saved-requests";
+import { handleSavedRequestTurn, parseNaira, parseRequestDetails, searchDetails, savedRequestIntent } from "../src/saved-requests";
 
 const NOW = Date.parse("2026-12-30T12:00:00.000Z");
 const SAVE = "Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000";
@@ -269,4 +269,37 @@ test("pause and resume wait for a named confirmation, which clears alerts; Keep 
     assert.match((await press(owner, fresh, "Confirm"))!.replyText, /out of date/);
     assert.match((await press(owner, listed, action))!.replyText, /out of date/);
   }
+});
+
+test("a search that found nothing keeps every word it cannot store, and a strict budget", () => {
+  const ceiling = (amount: number, boundary: "below" | "at_most") => ({ amountMinor: amount * 100, currency: "NGN" as const, boundary });
+  assert.deepEqual(searchDetails("an iPhone 13 128GB below ₦370k around Tanke under ₦370,000"),
+    { requirements: { product: "iPhone 13", storageGb: 128, priceCeiling: ceiling(370_000, "below") }, unsupported: [], around: "Tanke" });
+  assert.deepEqual(searchDetails("a used laptop in black with charger maximum ₦300k").requirements,
+    { product: "laptop in black with charger", condition: "used", priceCeiling: ceiling(300_000, "at_most") });
+  // The search drops the comma of a grouped amount.
+  assert.deepEqual(searchDetails("a PlayStation 5 under ₦200 000 under ₦200,000").requirements,
+    { product: "PlayStation 5", priceCeiling: ceiling(200_000, "below") });
+  assert.deepEqual(searchDetails("a sofa below 1 200 000").requirements, { product: "sofa", priceCeiling: ceiling(1_200_000, "below") });
+  assert.deepEqual(searchDetails("iPhone 13 128GB").requirements, { product: "iPhone 13", storageGb: 128 });
+  // The buyer's words outrank the cap the search formatted for itself.
+  assert.deepEqual(searchDetails("a PlayStation 5 at most ₦400 000 under ₦400,000", "Find me a PlayStation 5, at most ₦400,000").requirements,
+    { product: "PlayStation 5", priceCeiling: ceiling(400_000, "at_most") });
+  assert.deepEqual(searchDetails("an iPhone 13 128GB below ₦370k around Tanke under ₦370,000", "Find me an iPhone 13, 128GB, below ₦370k around Tanke."),
+    { requirements: { product: "iPhone 13", storageGb: 128, priceCeiling: ceiling(370_000, "below") }, unsupported: [], around: "Tanke" });
+  assert.deepEqual(searchDetails("PlayStation 5 under ₦300,000", "make it under 300k").requirements,
+    { product: "PlayStation 5", priceCeiling: ceiling(300_000, "below") });
+  // Mixed limits keep the strictest one.
+  for (const query of ["iPhone 13 up to ₦380k below ₦370k", "iPhone 13 below ₦370k up to ₦380k", "iPhone 13 maximum ₦370k under ₦370,000"]) {
+    assert.deepEqual(searchDetails(query).requirements.priceCeiling, ceiling(370_000, "below"), query);
+  }
+  assert.deepEqual(searchDetails("iPhone 13 up to ₦370k below ₦380k").requirements.priceCeiling, ceiling(370_000, "at_most"));
+  // "Max" stays in the name, and the limit stays exclusive.
+  for (const query of ["iPhone 15 Pro Max below ₦900k", "iPhone 15 Pro Max ₦900k under ₦900,000", "iPhone 15 Pro Max under ₦900k under ₦900,000"]) {
+    assert.deepEqual(searchDetails(query).requirements, { product: "iPhone 15 Pro Max", priceCeiling: ceiling(900_000, "below") }, query);
+  }
+  // Two sizes are not guessed between, and "new" alone may be part of a name.
+  assert.deepEqual(searchDetails("New Balance shoes").requirements, { product: "New Balance shoes" });
+  assert.deepEqual(searchDetails("a phone 8GB 128GB").requirements, { product: "phone 8GB 128GB" });
+  assert.deepEqual(searchDetails("a fridge between ₦100k and ₦200k").unsupported, ["a minimum price"]);
 });
