@@ -6,6 +6,8 @@ This chapter explains the main commerce lifecycles and why their boundaries exis
 
 ## Personal items
 
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+
 The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
 
 1. Use `savePersonalItemDraft` to save supplied facts privately. Pass the previous reference and version to update a draft. `readPersonalItem` returns the owner's draft and missing fields.

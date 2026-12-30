@@ -2330,6 +2330,39 @@ test("semantic human-support intent opens a case for a non-regex paraphrase", as
   });
 });
 
+test("personal sale prompts keep photos, voice and corrections out of listings and preserve shopping", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348011111179";
+    const calls: string[] = [];
+    const send = (id: string, body: string, kind?: "image" | "audio") =>
+      ingestMockWhatsApp(db, id, body, phone, {
+        messageType: kind ?? "text", media: kind && { id: "private-media", kind },
+        assistantToolsEnabled: true,
+        provider: { ...mockWhatsAppProvider, async downloadMedia() { calls.push("download"); throw new Error(); } },
+        conversationPlanner: { name: "private", plan() { calls.push("plan"); throw new Error(); },
+          async assist() { calls.push("assist"); throw new Error(); } },
+      });
+    const photo = await send("private-photo", "", "image");
+    assert.match(photo.outboundMessage?.body ?? "", /buy or sell/i);
+    assert.match((await send("private-buy", "Buy")).outboundMessage?.body ?? "", /type the item name/);
+    assert.match((await send("private-audio", "", "audio")).outboundMessage?.body ?? "", /please type/i);
+    const sale = await send("private-sale", "Sell my private-marker for ₦300,000", "image");
+    assert.match(sale.outboundMessage?.body ?? "", /prepare privately/);
+    assert.equal((await send("private-sale", "Sell my private-marker for ₦300,000", "image")).duplicate, true);
+    for (const text of ["Actually ₦250,000", "Publish", "Yes"]) {
+      const result = await send("private-" + text, text);
+      assert.match(result.outboundMessage?.body ?? "", /Nothing was listed/);
+      assert.doesNotMatch(JSON.stringify([result.session.metadata, result.outboundMessage?.body]), /private-marker|private-media|250,000|300,000|https?:/);
+    }
+    const cancelled = await send("private-cancel", "Cancel");
+    assert.match(cancelled.outboundMessage?.body ?? "", /closed this prompt/);
+    assert.equal((cancelled.session.metadata as { personalSalePrompt?: string }).personalSalePrompt, undefined);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await db.query("SELECT reference FROM neo_personal_items"), []);
+    assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
+  });
+});
+
 test("starting to sell after a wig search preserves the buyer without opening a shop", async () => {
   await withWhatsAppDb(async (db) => {
     await seedListedProducts(db, [["Lagos glow wig", "fashion", 18_500_00]]);
