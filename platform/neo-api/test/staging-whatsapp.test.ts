@@ -265,6 +265,7 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
       }
       const afterStatus = await counts();
       assert.deepEqual(await businessRows(db), originalBusinessRows);
+      let rejectedSignatures = 0;
       for (const [path, expected] of [
         ["/webhooks/whatsapp/flows", 432], ["/webhooks/paystack", 401],
         ["/webhooks/payout", 401], ["/webhooks/flutterwave", 400],
@@ -273,7 +274,8 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
         const response = await fetch(`${url}${path}`, { method: "POST", body: JSON.stringify({ event: "charge.success" }) });
         assert.equal(response.status, expected, path);
         await response.text();
-        assert.deepEqual(await counts(), afterStatus, path);
+        if (expected === 401 || expected === 432) rejectedSignatures++;
+        assert.deepEqual(await counts(), { ...afterStatus, buckets: Number(afterStatus?.buckets) + rejectedSignatures }, path);
         assert.deepEqual(await businessRows(db), originalBusinessRows, path);
       }
       const body = JSON.stringify({ event: "charge.success", data: {
@@ -286,7 +288,7 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
       });
       assert.equal(verified.status, 200, await verified.text());
       const after = await counts();
-      assert.equal(Number(after?.buckets), Number(afterStatus?.buckets) + 1);
+      assert.equal(Number(after?.buckets), Number(afterStatus?.buckets) + rejectedSignatures);
       assert.equal(Number(after?.inbox), Number(afterStatus?.inbox) + 1);
     } finally {
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -297,7 +299,7 @@ test("staging checks the whole signed Meta envelope before any callback or inbox
 });
 
 
-test("staging callbacks verify the selected provider before consuming a durable rate limit", async () => {
+test("signed staging callbacks reach durable receipt when invalid signatures are throttled", async () => {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -330,7 +332,8 @@ test("staging callbacks verify the selected provider before consuming a durable 
         providers: { payoutProvider: paystack }, payload: { event: "transfer.pending", data: { reference: "staging-payout",
           transfer_code: "TRF_staging_fixture", status: "pending", amount: 10_000, currency: "NGN", updatedAt: now } } },
     ] as const) {
-      const server = createAppServer({ db, env: runtime, ...fixture.providers });
+      const server = createAppServer({ db, env: runtime, ...fixture.providers, workerEnabled: () => false,
+        rateLimitNow: () => new Date("2026-12-22T09:00:00.000Z") });
       try {
         server.listen(0, "127.0.0.1");
         await once(server, "listening");
@@ -343,11 +346,22 @@ test("staging callbacks verify the selected provider before consuming a durable 
         const refused = await send("incorrect");
         assert.equal(refused.status, 401, fixture.path);
         await refused.text();
-        assert.deepEqual(await counts(), before);
+        for (let attempt = 1; attempt < 20; attempt++) {
+          const invalid = await send("incorrect");
+          assert.equal(invalid.status, 401, fixture.path);
+          await invalid.text();
+        }
+        const blocked = await send("incorrect");
+        assert.equal(blocked.status, 429, fixture.path);
+        assert.equal(blocked.headers.get("retry-after"), "60");
+        await blocked.text();
+        assert.deepEqual(await counts(), { ...before, buckets: before.buckets + 1 });
         assert.deepEqual(await businessRows(db), originalBusinessRows, fixture.path);
         const signature = createHmac(fixture.algorithm, fixture.key).update(body).digest(fixture.encoding);
-        const accepted = await send(signature);
+        const [accepted, invalidDuringReceipt] = await Promise.all([send(signature), send("incorrect")]);
         assert.equal(accepted.status, 200, `${fixture.path}: ${await accepted.text()}`);
+        assert.equal(invalidDuringReceipt.status, 429, fixture.path);
+        await invalidDuringReceipt.arrayBuffer();
         assert.deepEqual(await counts(), { buckets: before.buckets + 1, inbox: before.inbox + 1 }, fixture.path);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -20,7 +20,7 @@ for (const mockPayments of [true, false]) test(mockPayments
     MOCK_WHATSAPP_PROVIDER:true,MOCK_AI_PROVIDER:true,MOCK_PAYMENT_PROVIDER:mockPayments,MOCK_LOGISTICS_PROVIDER:true,MOCK_IDENTITY_PROVIDER:true,MOCK_UPLOAD_PROVIDER:true,
     AUTH_SESSION_SECRET:"local-integration-fixture-only",PAYSTACK_SECRET_KEY:key,CLOSED_BETA_REAL_MONEY_ENABLED:false,PAYOUT_TRANSFERS_ENABLED:false};
   let workerEnabled=false;
-  const server=createAppServer({db:f.db,env,workerEnabled:()=>workerEnabled});
+  const server=createAppServer({db:f.db,env,workerEnabled:()=>workerEnabled,rateLimitNow:()=>new Date("2026-12-22T09:00:00.000Z")});
   server.listen(0,"127.0.0.1");await once(server,"listening");
   const address=server.address();assert.ok(address&&typeof address!=="string");
   const base=`http://127.0.0.1:${address.port}`;
@@ -85,9 +85,21 @@ for (const mockPayments of [true, false]) test(mockPayments
     const reward=await f.db.queryOne<{provider_reference:string}>("SELECT provider_reference FROM homes_mover_rewards WHERE id=$1",[rewardId]);
     const raw=JSON.stringify({event:"charge.success",data:{id:"offline-integration-charge",reference:reward!.provider_reference,status:"success",amount:sandboxAmountMinorUnits,fees:0,currency:"NGN",metadata:{orderId:rewardId,orderNumber:reward!.provider_reference},paid_at:new Date().toISOString()}});
     const callback=async(signature:string)=>fetch(base+"/api/homes/mover-rewards/provider/paystack",{method:"POST",headers:{"content-type":"application/json","x-paystack-signature":signature},body:raw});
-    assert.equal((await callback("invalid")).status,400);
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const invalid = await callback("invalid");
+      assert.equal(invalid.status, 400);
+      await invalid.arrayBuffer();
+    }
+    const throttled = await callback("invalid");
+    assert.equal(throttled.status, 429);
+    assert.equal(throttled.headers.get("retry-after"), "60");
+    await throttled.arrayBuffer();
     const signature=createHmac("sha512",key).update(raw).digest("hex");
-    assert.equal((await callback(signature)).status,200);
+    const [accepted, invalidDuringReceipt] = await Promise.all([callback(signature), callback("invalid")]);
+    assert.equal(accepted.status, 200);
+    assert.equal(invalidDuringReceipt.status, 429);
+    await accepted.arrayBuffer();
+    await invalidDuringReceipt.arrayBuffer();
     assert.equal((await request(`/api/homes/mover-rewards/status?rewardId=${rewardId}`,undefined,seeker)).data.seekerState,"secure_payment_pending");
     workerEnabled=true;
     let state="";

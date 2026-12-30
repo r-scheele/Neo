@@ -66,7 +66,7 @@ export type WhatsAppSendCommandPayload = {
 };
 
 export class WebhookReceiptError extends Error {
-  constructor(readonly status: 400 | 401 | 503, message: string) { super(message); this.name = "WebhookReceiptError"; }
+  constructor(readonly status: 400 | 401 | 409 | 503, message: string) { super(message); this.name = "WebhookReceiptError"; }
 }
 
 class UnregisteredWhatsAppNumberError extends WebhookReceiptError {
@@ -702,7 +702,7 @@ export function parseVerifiedPaymentCallback(provider: PaymentProvider, payload:
   try {
     return provider.parseWebhook(payload);
   } catch (error) {
-    const signature = /signature/i.test(error instanceof Error ? error.message : String(error));
+    const signature = !(error instanceof SyntaxError) && /signature/i.test(error instanceof Error ? error.message : String(error));
     throw new WebhookReceiptError(signature ? 401 : 400, signature ? "Invalid payment webhook signature." : "Malformed signed payment event.");
   }
 }

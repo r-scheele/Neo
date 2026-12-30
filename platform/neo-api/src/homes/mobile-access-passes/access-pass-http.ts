@@ -15,6 +15,7 @@ import {
   activateHomesAccessCheckout,
   applyHomesAccessCheckoutWebhook,
   createSandboxHomesAccessCheckoutProvider,
+  HomesAccessWebhookError,
   getHomesAccessCheckout,
   listHomesAccessCheckouts,
   startHomesAccessCheckout,
@@ -36,7 +37,7 @@ export type HomesAccessPassRequest = {
   participantId?: string;
 };
 
-export type HomesAccessPassResponse = { status: number; body: unknown };
+export type HomesAccessPassResponse = { status: number; body: unknown; signatureRejected?: true };
 
 /**
  * Local preview only: when the mock payment provider is selected and a sandbox
@@ -75,6 +76,7 @@ export async function handleHomesMobileAccessPassRoute(ctx: HomesMobileRouteCont
       body: rawBody,
       headers,
     });
+    if (response.signatureRejected && await ctx.callback?.rejectInvalidSignature()) return true;
     ctx.sendJson(response.status, response.body);
     return true;
   }
@@ -221,6 +223,9 @@ export function createHomesAccessPassRoutes(options: HomesAccessPassRouteOptions
       return { status: 404, body: { error: "Homes access route was not found." } };
     } catch (error) {
       const code = error instanceof Error ? error.message : "Unknown error";
+      if (error instanceof HomesAccessWebhookError && (error.code === "invalid_signature" || error.code === "missing_signature")) {
+        return { status: 400, body: { error: code }, signatureRejected: true };
+      }
       if (code.includes("was not found for this participant") || code.includes("Checkout was not found")) {
         return { status: 404, body: { error: code } };
       }

@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+
+import { createAppServer } from "../src/entry/dev-server";
+import { createObservability } from "../src/shared/observability";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
@@ -621,3 +626,45 @@ async function seedActiveSearch(db: AppDatabase, phone: string): Promise<void> {
     traceId: `trace:search-activate:${phone}`, now: "2026-08-03T11:03:00.000Z",
   });
 }
+
+test("the signed Homes access callback records payment during invalid-signature throttling", async () => {
+  const db = openTestDatabase();
+  const server = createAppServer({ db, rateLimitNow: () => new Date("2026-12-22T09:00:00.000Z"),
+    env: { APP_ENV: "local", APP_URL: "http://127.0.0.1", PROCESS_ROLE: "web", RUN_LIVE_INTEGRATION_TESTS: false,
+      MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true,
+      MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, HOMES_ACCESS_SANDBOX_SECRET: SANDBOX_SECRET },
+    observability: createObservability({ enabled: false }) });
+  try {
+    await runMigrations(db);
+    const participant = await getOrCreateHomesParticipant(db, { tenantId: TENANT, phoneNumber: "+2348000000098" });
+    const offer = await seedOffer(db);
+    const checkout = await startHomesAccessCheckout(db, {
+      enabled: true, tenantId: TENANT, participantId: participant.id, offerId: offer.id,
+      provider: sandbox().provider, traceId: "synthetic-http-sandbox-access", now: "2026-08-03T10:00:00.000Z",
+    });
+    const signed = signedConfirmation(checkout, "synthetic-http-access-callback");
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/homes/access-passes/webhook`;
+    const post = (valid: boolean) => fetch(endpoint, { method: "POST", body: signed.rawBody,
+      headers: { "content-type": "application/json", ...(valid ? signed.headers : {}) } });
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const invalid = await post(false);
+      assert.equal(invalid.status, 400);
+      await invalid.arrayBuffer();
+    }
+    const throttled = await post(false);
+    assert.equal(throttled.status, 429);
+    assert.equal(throttled.headers.get("retry-after"), "60");
+    await throttled.arrayBuffer();
+    const [valid, invalidDuringReceipt] = await Promise.all([post(true), post(false)]);
+    assert.equal(valid.status, 200);
+    assert.deepEqual(await valid.json(), { ok: true, duplicate: false, status: "paid" });
+    assert.equal(invalidDuringReceipt.status, 429);
+    await invalidDuringReceipt.arrayBuffer();
+    assert.equal((await getHomesAccessCheckout(db, { tenantId: TENANT, participantId: participant.id, checkoutId: checkout.id }))?.status, "paid");
+  } finally {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+  }
+});

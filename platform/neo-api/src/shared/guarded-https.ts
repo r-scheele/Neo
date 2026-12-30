@@ -51,6 +51,18 @@ export function isPublicOutboundAddress(address: string): boolean {
   return isPublicAddress({ address, family: isIP(address) });
 }
 
+/** Build a matcher from validated, normalized subnet addresses and prefix lengths. */
+export function createIpRangeMatcher(subnets: ReadonlyArray<readonly [address: string, prefix: number]>): (address: string) => boolean {
+  const ranges = new BlockList();
+  for (const [address, prefix] of subnets) {
+    ranges.addSubnet(address, prefix, isIP(address) === 4 ? "ipv4" : "ipv6");
+  }
+  return (address) => {
+    const family = isIP(address);
+    return family !== 0 && ranges.check(address, family === 4 ? "ipv4" : "ipv6");
+  };
+}
+
 // Manifest validation checks both DNS families directly. Guarded fetch keeps the OS lookup used for connection pinning.
 export async function resolveDualStackDns(hostname: string): Promise<string[]> {
   const resolver = new dns.Resolver({ timeout: 1500, tries: 1 });

@@ -1,7 +1,9 @@
 import type { IncomingMessage } from "node:http";
+import { createHmac } from "node:crypto";
 import { isIP } from "node:net";
 
 import type { AppDatabase } from "./db";
+import { createIpRangeMatcher } from "./guarded-https";
 
 export type RateLimitRule = { max: number; name: string; windowMs: number };
 export type RateLimitDecision = { allowed: boolean; retryAfterSeconds: number; count: number; resetAt: string };
@@ -20,10 +22,10 @@ export async function consumeRateLimit(
      ON CONFLICT (bucket_key) DO UPDATE SET
        window_started_at = CASE WHEN rate_limit_buckets.reset_at <= $2 THEN $2 ELSE rate_limit_buckets.window_started_at END,
        reset_at = CASE WHEN rate_limit_buckets.reset_at <= $2 THEN $3 ELSE rate_limit_buckets.reset_at END,
-       request_count = CASE WHEN rate_limit_buckets.reset_at <= $2 THEN 1 ELSE rate_limit_buckets.request_count + 1 END,
+       request_count = CASE WHEN rate_limit_buckets.reset_at <= $2 THEN 1 ELSE LEAST(rate_limit_buckets.request_count + 1, $4) END,
        updated_at = $2
      RETURNING request_count, reset_at`,
-    [bucketKey, nowIso, resetAt],
+    [bucketKey, nowIso, resetAt, rule.max + 1],
   ));
   if (!row) throw new Error("Rate-limit bucket update did not return a row.");
   return {
@@ -34,24 +36,71 @@ export async function consumeRateLimit(
   };
 }
 
-/** The operator must ensure every request traverses exactly this many trusted proxies. */
-export function rateLimitClientAddress(request: IncomingMessage, trustedProxyHops = 0): string {
-  const peer = request.socket.remoteAddress ?? "unknown";
-  const forwarded = request.headers["x-forwarded-for"];
-  if (!forwarded || !Number.isSafeInteger(trustedProxyHops) || trustedProxyHops < 1) return addressBucket(peer);
-
-  const chain = (Array.isArray(forwarded) ? forwarded.join(",") : forwarded).split(",").map((entry) => entry.trim());
-  const suffix = chain.slice(-trustedProxyHops);
-  if (suffix.length !== trustedProxyHops || suffix.some((entry) => entry.includes("%") || !isIP(entry))) return addressBucket(peer);
-
-  return addressBucket(suffix[0]!);
+export function rateLimitDigest(secret: string | Buffer, ...identity: string[]): string {
+  return createHmac("sha256", secret).update(JSON.stringify(identity)).digest("hex");
 }
 
-function addressBucket(client: string): string {
-  if (isIP(client) !== 6) return client;
+export async function sweepExpiredRateLimits(db: AppDatabase, now: Date): Promise<void> {
+  await db.execute(`DELETE FROM rate_limit_buckets WHERE bucket_key IN (
+    SELECT bucket_key FROM rate_limit_buckets WHERE reset_at <= $1
+    ORDER BY reset_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+  )`, [now.toISOString()]);
+}
 
-  // The URL parser serializes mapped IPv4 addresses as two hexadecimal groups.
-  const address = new URL(`http://[${client.split("%")[0]}]`).hostname.slice(1, -1);
+export function proxyRanges(setting = "127.0.0.0/8,::1/128"): (address: string) => boolean {
+  const subnets: Array<[address: string, prefix: number]> = [];
+  if (!setting) return createIpRangeMatcher(subnets);
+  for (const entry of setting.split(",")) {
+    const [ip, prefix, ...extra] = entry.trim().split("/");
+    const address = ip && normalizeAddress(ip);
+    const family = address && isIP(address);
+    if (!address || !family || !prefix || !/^\d{1,3}$/.test(prefix) || extra.length) throw new Error("Invalid proxy CIDR");
+    const bits = Number(prefix) - (family === 4 && isIP(ip!) === 6 ? 96 : 0);
+    if (bits < 1 || bits > (family === 4 ? 32 : 128)) throw new Error("Invalid proxy CIDR");
+    subnets.push([address, bits]);
+  }
+  return createIpRangeMatcher(subnets);
+}
+
+const localProxies = proxyRanges();
+const legacyProxyPeers = proxyRanges("127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7");
+
+function forwardedChain(request: IncomingMessage): string[] {
+  const fields = request.headersDistinct["x-forwarded-for"];
+  const forwarded = request.headers["x-forwarded-for"];
+  return (!fields || fields.length === 1) && typeof forwarded === "string" ? forwarded.split(",") : [];
+}
+
+export function socketAddress(request: IncomingMessage): string {
+  return normalizeAddress(request.socket.remoteAddress?.split("%")[0] ?? "") ?? "unknown";
+}
+
+export function resolveClientIp(request: IncomingMessage, isTrusted = localProxies): string {
+  const peer = socketAddress(request);
+  if (!isTrusted(peer)) return peer;
+  const chain = forwardedChain(request);
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const address = normalizeAddress(chain[i]!.trim());
+    if (!address) return peer;
+    if (!isTrusted(address)) return address;
+  }
+  return peer;
+}
+
+/** Compatibility for existing Neo Core operators with a fixed private proxy chain. */
+export function legacyProxyClientIp(request: IncomingMessage, hops: number): string {
+  const peer = socketAddress(request);
+  if (!legacyProxyPeers(peer) || !Number.isSafeInteger(hops) || hops < 1) return peer;
+  const chain = forwardedChain(request).slice(-hops).map((address) => normalizeAddress(address.trim()));
+  return chain.length === hops && chain.every(Boolean) ? chain[0]! : peer;
+}
+
+function normalizeAddress(client: string): string | undefined {
+  if (client.includes("%")) return undefined;
+  const family = isIP(client);
+  if (!family) return undefined;
+  if (family === 4) return client;
+  const address = new URL(`http://[${client}]`).hostname.slice(1, -1);
   const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
   if (mapped) {
     return mapped.slice(1).flatMap((group) => {
@@ -60,7 +109,12 @@ function addressBucket(client: string): string {
     }).join(".");
   }
 
-  const [left, right] = address.split("::");
+  return address;
+}
+
+export function addressBucket(client: string): string {
+  if (isIP(client) !== 6) return client;
+  const [left, right] = client.split("::");
   const groups = left ? left.split(":") : [];
   if (right !== undefined) {
     const tail = right ? right.split(":") : [];
