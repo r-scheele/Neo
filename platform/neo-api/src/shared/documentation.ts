@@ -92,7 +92,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "seller-journey",
         title: "A seller's journey",
-        body: `<ol><li>The seller chooses <strong>Sell on Neo</strong> in WhatsApp.</li><li>They start a new shop. When the Meta shop connection is switched on, an existing seller can choose to connect that shop instead.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
+        body: `<ol><li>An existing seller can check their shop and orders in WhatsApp. WhatsApp does not open new shops.</li><li>When the Meta shop connection is available, the owner can connect an existing catalogue.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
       },
       {
         id: "other-people",

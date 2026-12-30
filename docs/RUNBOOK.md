@@ -64,6 +64,56 @@ The mock WhatsApp provider returns the verification code in the challenge
 response, and the sign-in screen fills it automatically. Use a canonical number
 that exists in the database; the local demo participant is `0800 000 0071`.
 
+## Personal item owner sign-in (`/sell`, local and test only)
+
+`npm run dev` does not serve `/sell`: it supplies no delivery adapter. A composition must pass `ownerSession: { delivery, routes }` to `createAppServer`, with a mock `delivery.deliver` and one enabled Commerce WhatsApp route. See [Selling one personal item](handbook/05-commerce-workflows.md#selling-one-personal-item) for the other conditions and the refusals.
+
+Check it against the test database (set `NEO_TEST_POSTGRES_URL` for a different one):
+
+```bash
+cd platform/neo-api
+npm run db:test:ensure
+APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+  node --import tsx --test test/owner-session.test.ts
+```
+
+To clean up, sign out on the page. To end every owner session and pending code in a local database:
+
+```sql
+UPDATE commerce_web_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+DELETE FROM commerce_web_challenges;
+```
+
+To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
+
+## Personal item review (local and test only)
+
+The `/sell` item pages and `/admin/personal-items` use the same composition as `/sell` sign-in. To add photos, it also passes `images: { processor: createPersonalImageProcessor(), storage }`. A reviewer needs a local super admin session and a grant:
+
+```sql
+INSERT INTO personal_review_grants (tenant_id, user_id, granted_until) VALUES ('neo', '<staff user id>', now() + interval '1 day');
+UPDATE personal_review_grants SET revoked_at = now() WHERE user_id = '<staff user id>';
+```
+
+After pulling this change run `npm ci` once: it installs the `sharp` binaries for your platform. If `require("sharp")` then reports a missing libvips library, the optional download failed; run `npm ci` again. Until it loads, photo uploads are refused and nothing is stored.
+
+```bash
+cd platform/neo-api
+npm run db:test:ensure
+APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts
+```
+
+Failed photo uploads are cleared by the running dev server. To see any that are still waiting:
+
+```sql
+SELECT id, attempts, not_before FROM personal_web_upload_intents ORDER BY not_before;
+```
+
+A rising `attempts` means storage is refusing removal. Fix storage and leave the rows: a later pass retries them.
+
+To switch it off, stop supplying the composition. Keep the tables, the approval check and privacy handling: removing the check would expose unapproved items.
+
 ## Sandbox payment callback (local only)
 
 The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the
@@ -110,6 +160,15 @@ Then refresh the checkout screen in the app and tap Activate.
   `neo_homes_mobile_dev`.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).
+
+### Saved requests (Lab only)
+
+Private saved requests (#976) answer in the local WhatsApp Lab only. Staging and production do not offer them.
+Operator check after a Lab journey: `neo_demand_requests` holds the request with `requirements.notify` = `none`,
+and `neo_notification_permissions`, `neo_notification_intents` and `buyer_saved_intents` gain no row. Expired
+rows in `neo_demand_reviews` should disappear while a worker runs; `Demand review cleanup failed` in the worker log
+means they are not. To roll
+back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure step and classification entries.
 
 ## Canonical participant cutover (migrations 172 and 173)
 

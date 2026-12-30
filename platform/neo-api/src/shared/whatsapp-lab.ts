@@ -201,6 +201,7 @@ export async function startWhatsAppLab(options: {
       paymentProvider: capture.paymentProvider,
       logisticsProvider: capture.logisticsProvider,
       conversationPlanner: labConversationPlanner,
+      savedRequestsEnabled: true,
       workerEnabled: () => !resetting,
       onWorkerStateChange: (running) => { runtimeWorkerRunning = running; },
     });

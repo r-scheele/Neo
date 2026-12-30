@@ -113,6 +113,7 @@ export type RuntimeWorkerDependencies = {
   retentionReorderEnabled?: boolean;
   retentionSavedIntentsEnabled?: boolean;
   retentionAlertsEnabled?: boolean;
+  savedRequestsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
   supplyOrchestrator?: CommerceSupplyOrchestrator;
   supplyComparisonEnabled?: boolean;
@@ -834,6 +835,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionReorderEnabled: dependencies.retentionReorderEnabled,
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
+        savedRequestsEnabled: dependencies.savedRequestsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
         supplyOrchestrator: dependencies.supplyOrchestrator,
         supplyComparisonEnabled: dependencies.supplyComparisonEnabled,
@@ -1126,7 +1128,10 @@ async function isLateConversationEvent(db: AppDatabase, event: InboxEvent): Prom
     [`whatsapp:${event.conversationKey}`],
   );
   if (!row?.latest_processed_occurred_at) return false;
-  if (event.providerSequence && row.latest_processed_sequence) return event.providerSequence <= row.latest_processed_sequence;
+  // WhatsApp counts whole seconds, so two messages can share a sequence. Then the order of arrival decides.
+  if (event.providerSequence && row.latest_processed_sequence && event.providerSequence !== row.latest_processed_sequence) {
+    return event.providerSequence < row.latest_processed_sequence;
+  }
   if (event.occurredAt !== row.latest_processed_occurred_at) return event.occurredAt < row.latest_processed_occurred_at;
   return event.receiptOrder <= (row.latest_processed_receipt_order ?? -1);
 }

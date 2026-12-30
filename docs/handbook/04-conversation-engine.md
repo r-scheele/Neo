@@ -268,11 +268,21 @@ A tap changes nothing and gets an out-of-date reply when it comes from another c
 
 Only message ids are kept for this. A reply is rebuilt from its outbox command, which erasure empties, or in local direct delivery from what the mock provider echoed. A direct delivery through another provider keeps no content to resend, so it falls to step 3.
 
+**A confirmation that was already carried out** can be tapped again at any time. Nothing runs, no draft or basket changes, and a pending payment stays pending.
+
+| Button | What a later tap is told |
+| --- | --- |
+| Confirm request (delete my data) | The status of the request it submitted, with the same reference |
+| Confirm publish or its Cancel | The product is already published, with its price and stock now. If the first answer is still queued, that one is left to arrive |
+| Pay Now, its Cancel or Edit Checkout, and Confirm join | The confirmation has already been used or is no longer available |
+
+Only the chat's last confirmed publication is remembered. An older publication card, one whose product is no longer published, or one without a draft gets the out-of-date reply; if another draft is waiting for review, that draft is shown again. In the same way, a checkout that is still open is shown again after a tap on an earlier one. An expired, cancelled or foreign Confirm request is still refused, and nothing is submitted.
+
 A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before. While support holds a chat, a tap runs nothing and the history records the label that was tapped.
 
-Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers and last tap are left out of the planner's context and of a support case's resume point.
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers, last tap and last publication are left out of the planner's context and of a support case's resume point.
 
-To check: `test/commerce-bound-choices.test.ts` in `platform/neo-api`.
+To check: `test/commerce-bound-choices.test.ts` and `test/whatsapp-second-tap.test.ts` in `platform/neo-api`.
 
 ## Workflow management
 

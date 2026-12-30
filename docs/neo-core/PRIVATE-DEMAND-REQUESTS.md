@@ -1,0 +1,150 @@
+# Private product requests (#955)
+
+A participant can ask for a product before anyone is selling it. The request is stored for them alone and
+later read by server-side matching. The domain is `platform/neo-api/src/neo-core/demand-requests.ts` and the
+table is `neo_demand_requests` (migration 195). A chat handler (below) is connected in the local WhatsApp Lab only. No
+production or staging WhatsApp entry, and no web entry, calls it.
+
+## What a request holds
+
+| Field | Values |
+| --- | --- |
+| `product` | Required text. |
+| `variant`, `size` | Optional text. |
+| `storageGb` | Optional whole number. |
+| `condition` | `new`, `used`, `refurbished` or `any`. |
+| `location` | `area` with `flexibility`: `this_area`, `within_radius` (with `radiusKm`, 1 to 500) or `anywhere`. |
+| `priceCeiling` | `amountMinor` in NGN with `boundary` `below` (strictly less) or `at_most` (equal allowed). `null` means no limit. |
+| `notify` | Saved as `none`. `each_match` and `daily_digest` are reserved for alert choices, which do not exist yet. |
+| `expiresAt` | 30 days by default, at most 180. |
+
+Absent means not asked yet. `product` is needed to save; `condition`, `location` and `priceCeiling` (which may be
+`null`) are needed to confirm. Unknown keys, unclear values, and phone numbers or email addresses written into a
+text field are refused.
+
+## Life of a request
+
+`draft` → `active` (confirm) ⇄ `paused` → `cancelled` or `fulfilled`. An open request past its expiry reads as
+`expired`, stops matching and cannot be resumed; editing cannot revive it.
+
+- Edit and every action need the version the participant was shown, so one delivered late cannot undo a later
+  choice. An action whose outcome already holds succeeds without a change. On a conflict, read the request again
+  and ask; do not retry automatically. Notification opt-out is separate and unconditional.
+- A want already open (same product, variant, storage, size, condition and area) returns the existing request.
+- Every source event is remembered in `neo_demand_request_sources` with the request it created or was answered
+  with. Delivering it again returns that request, even after a cancel or an edit. A new event for a cancelled
+  want creates a new draft. The keys are erased with the request.
+- Listing returns up to 100 requests, open ones first, so finished history never hides an open one.
+- At most 20 requests can be open per participant.
+- Another participant's request answers as not found.
+
+## Alerts stay off
+
+- Creating and editing always store `notify: none`. A repeated create returns the earlier request unchanged.
+- Confirm, pause and resume set `none` in the same write, before matching sees the request, including a draft or a
+  paused row saved before this rule. A repeated pause or
+  resume changes nothing. Other requests are not touched.
+- `silenceDemandRequest(db, participantId, id, inboundEventId)` turns alerts off without a version, so a late
+  first delivery of "stop" wins over a newer choice. Delivering the same inbound event again changes nothing,
+  even after the participant opted in again. It does not replace the purpose-wide STOP.
+
+## Reviews
+
+`neo_demand_reviews` (migration 200) holds a proposal for 15 minutes, bound to the participant and the route it
+was shown on. There is one open review per request. `confirm` approves a draft, `replace` holds new details for a
+saved request, `pause`, `resume`, `cancel` and `fulfil` hold a change of state, and `incomplete` keeps a want with a condition that cannot be
+saved yet. Approval applies once, needs the version shown and keeps the expiry. Discarding a proposal about a draft
+that was never saved cancels that draft, so it does not keep one of the 20 slots; a saved request stays as it was,
+and declining a cancellation keeps the draft. Any change to the request supersedes its review.
+
+Content is cleared when a review stops being open. `purgeExpiredDemandReviews` deletes expired rows, 100 at most
+each time: the worker runs it in its 30-second cleanup pass and every new review runs it too. No fixed deletion
+time is promised, and nothing is deleted while neither runs. Account erasure deletes all of them.
+
+## Chat handler (local Lab only)
+
+`whatsapp/neo-commerce/src/saved-requests.ts` answers these turns without a model, provider or alert:
+
+- `Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000`
+- `my requests`, `cancel my request`, `stop request alerts`
+- a tap on its own buttons, and a typed reply to an open prompt
+
+### Save request after a search that finds nothing
+
+With alerts off, a search that finds nothing keeps its usual menu and adds **Save request** (with alerts on, "Notify me"
+already leads to the private path). The button belongs to that search: a newer search retires it, and typing its title,
+forwarding it or tapping it from another chat saves nothing. A tap makes a draft under review, never a saved request,
+and asks for no consent.
+
+The draft is read without a model from what the buyer typed, kept apart from the search text (which drops punctuation and
+may add its own "under" cap). The buyer's limit wins; a follow-up that does not name the product takes it from the search. Only these are taken out: the price limit, one storage
+size, "used", "refurbished" or "brand new", and a closing "around …" or "near …". Every other word stays in the product
+name, so nothing is silently widened. The limit is exclusive ("below") unless the buyer wrote "maximum", "at most",
+"up to" or "not more than". The word "max" is left in the product name, because many names end in it. Where the buyer states two limits, the
+lowest wins and is exclusive if either wording of it is; reply with the price to change it on the review. A minimum price cannot be saved yet. "Around Tanke" is not an area rule: Neo asks for "Tanke only", a radius or
+"anywhere", and for the condition if it was not stated. With nine or more categories on the menu, the ninth makes
+room for the button and can still be typed.
+
+To check it in the Lab, send `Find me an iPhone 13, 128GB, below ₦370k around Tanke.`, tap **Save request**, reply
+`used, within 5km of Tanke` and tap **Confirm**.
+
+Buttons are Neo's bound, expiring controls. A button id that is typed, quoted, forwarded, tapped from another chat,
+route or person, changed, or older than the latest offer does nothing, and a typed button word is not a tap.
+Confirm, pause, resume, cancel and "Mark found" name the request and wait for Confirm: a typed or tapped cancel
+changes nothing until then. A forwarded tap is refused even for a current button. STOP needs no review and stays in
+force whatever is confirmed afterwards.
+
+A prompt is tied to the one review it was shown with. While it is open, typed text answers it and does not reach a
+model. STOP and other alert commands, support requests, greetings, checkout, order and account commands keep their
+own meaning. A condition that cannot be saved withdraws the confirmation until the details are sent again or the
+proposal is discarded. If the review has closed, the reply says so and no other review is used instead.
+
+A list shows nine requests and "More", so all 20 can be opened or cancelled. An alert choice saved before alerts
+were held back is shown as it is, with "Alerts off" for that request only (the title is deliberately not a STOP phrase). Chat never turns an alert on.
+Sending the same want again while it is still unsaved updates its details for review.
+
+Details are separated by commas or semicolons. Amounts need `₦`, `NGN`, `naira`, `k` or `m`. "Under" and "below"
+exclude the amount; "maximum", "at most" and "up to" include it. A condition it cannot read is named and nothing
+is saved or changed. The caller must resolve the participant and route, put STOP, support and safety first, and
+run it in the same transaction as inbound deduplication and the reply. In
+`commerce-conversation.ts` these turns skip the model, never create a shop, and replace the old saved-search write
+and its alert consent for the old "notify me" button. `savedRequestsEnabled` is set only by the Lab; the server also
+refuses it on staging or with a real WhatsApp provider, and no environment variable sets it. A late (out of order)
+message is not handled.
+
+To try it: start the Lab (see the runbook), send the `Save request:` line above as the buyer, tap Confirm, then send
+`my requests`.
+
+A request is not messaging consent. `notify` records a preference; sending still needs the consent held by
+[notifications](../specs/DESIGN-SPEC-0515-notification-delivery.md), which #515 owns.
+
+## Contract for matching (#959)
+
+- `listMatchableDemand(db, { after, limit, now })` pages active, unexpired requests of participants who are not
+  being erased: `requestId`, `participantId`, `version`, `requirements`, `expiresAt`.
+- `lockCurrentDemand(tx, requestId, version, now)` must be called in the transaction that records or sends a
+  match. It returns nothing if the request changed or stopped since it was read.
+- `withinPriceCeiling(ceiling, priceMinor)` applies the price boundary.
+- In the same transaction the matcher must also lock the listing with
+  `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)`. [Personal matching](PERSONAL-MATCHING.md)
+  checks approval under that lock. Approval is not connected yet, so no live pairs or alerts are created.
+- Keep one pair per request and item, recording both versions on each successful evaluation.
+- A stop control must send the version the participant was shown and, on conflict, show the request again.
+
+The matcher must exclude listings owned by `participantId`, treat unknown offer attributes as unverified, and
+never show a seller any requester, requirement or budget.
+
+## Privacy and rollback
+
+Audit records hold the action, state and version, never the contents. Jobs and receipts must not carry review content. A deletion request hides the participant's
+rows at once, and account erasure deletes them. Finished requests are kept until then. Requests are not yet part
+of a data access export.
+
+The 30 and 180 day lives, the limit of 20 and keeping finished rows until erasure are provisional internal
+defaults. Nothing is activated for live use.
+
+Rollback: disable new writes first (remove callers; make create, edit, confirm and resume refuse). Keep the table,
+the erasure step and the classification entry for as long as rows can exist.
+
+Check: `npm test` in `platform/neo-api`, or `test/neo-demand-requests.test.ts` and
+`test/privacy-fulfilment.test.ts` alone, plus `whatsapp/neo-commerce/test/saved-requests.test.ts`.
