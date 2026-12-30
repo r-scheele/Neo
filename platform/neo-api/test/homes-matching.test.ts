@@ -1099,6 +1099,73 @@ test("MV-05 a match alert with an unknown outcome holds up only what depends on 
   } finally { await run.db.close(); }
 });
 
+test("MV-05 a refused match alert that its receipt reports as failed lets other homes go and stays as it was", async (context) => {
+  const refused = () => new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400);
+  for (const [name, answers, receipts, others] of [
+    ["one receipt", [refused], [[1, "failed"]], 2],
+    ["a late \"sent\"", [refused], [[1, "failed"], [1, "sent"]], 2],
+    ["after a rate limit", [rateLimited, refused], [[2, "failed"]], 2],
+    ["only the attempt before it failed", [rateLimited, refused], [[1, "failed"]], 0],
+    ["no receipt", [refused], [], 0],
+  ] as const) {
+    const tries: WhatsAppOutboundMessage[] = [];
+    let id = "";
+    const run = await alertDelivery(context, 3, (_, message) => {
+      if (message.commandContext!.commandId !== id) return;
+      tries.push(message);
+      const answer = answers[tries.length - 1];
+      if (answer) throw answer();
+    });
+    try {
+      id = (await run.db.queryOne<{ id: string }>("SELECT id FROM outbox_commands ORDER BY ordering_sequence LIMIT 1"))!.id;
+      for (let attempt = 0; attempt < answers.length; attempt++) { await run.work(); run.wait(61_000); }
+      const refusedAt = (await getOutboxCommand(run.db, id)).updatedAt;
+      for (const [attempt, status] of receipts) { await run.receipt(tries[attempt - 1]!, `wamid.${attempt}`, status); run.wait(1_000); }
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      assert.equal(run.sends.length - tries.length, others, `${name}: other homes`);
+      // Staff and the operations scan see the refused alert as before, with the time at which it was refused.
+      const entry = await getOutboxCommand(run.db, id);
+      assert.deepEqual([entry.status, entry.reconciliationStatus, entry.updatedAt, await run.alert({ id })], ["dead_letter", "none", refusedAt, "pending"], name);
+      await replayOutboxCommand(run.db, id, { actorType: "admin", actorId: "staff" });
+      assert.deepEqual([(await run.work())!.id, tries.length, await run.alert({ id })], [id, answers.length + 1, "delivered"], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+/** Five alerts of one search. WhatsApp refuses the first or leaves its outcome unknown. Then the owner changes that home, and the alert at place `newer` is about its new version. */
+async function changedHome(context: TestContext, outcome: "refused" | "unknown", newer: number) {
+  let id = "";
+  const run = await alertDelivery(context, 5, (_, message) => {
+    if (message.commandContext!.commandId === id) throw outcome === "refused" ? new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400) : timedOut();
+  });
+  const alerts = await run.db.query<{ id: string; match: string }>("SELECT id, canonical_payload_json::jsonb ->> 'matchId' AS match FROM outbox_commands ORDER BY ordering_sequence");
+  id = alerts[0]!.id;
+  assert.equal((await run.work())!.status, outcome === "refused" ? "dead_letter" : "reconciling");
+  await run.db.execute("UPDATE homes_listings SET version = version + 1 WHERE id = (SELECT listing_id FROM homes_matches WHERE id = $1)", [alerts[0]!.match]);
+  await run.db.execute(`UPDATE homes_matches SET (listing_id, listing_version) = (SELECT l.id, l.version FROM homes_listings l JOIN homes_matches m ON m.listing_id = l.id WHERE m.id = $1)
+    WHERE id = $2`, [alerts[0]!.match, alerts[newer]!.match]);
+  if (outcome === "refused") await run.receipt(run.sends[0]!, "wamid.1", "failed");
+  return { ...run, id, alerts, newer: alerts[newer]!.id };
+}
+
+test("MV-05 a newer version of a home waits for the refused or unknown alert about that home, and so do the alerts queued after it", { timeout: 60_000 }, async (context) => {
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  for (const outcome of ["refused", "unknown"] as const) for (const [newer, others] of [[1, 0], [2, 1], [4, 3]] as const) {
+    const run = await changedHome(context, outcome, newer);
+    const name = `${outcome}, newer version at place ${newer}`;
+    try {
+      for (let pass = 0; pass < 6; pass++) { await run.work(); run.wait(61_000); }
+      const waiting = await getOutboxCommand(run.db, run.newer);
+      assert.deepEqual([run.sends.length - 1, waiting.status, waiting.attempts], [others, "pending", 0], name);
+      // Only staff let it go: the replay drops the alert about the old version, or they record that it did not arrive.
+      if (outcome === "refused") await replayOutboxCommand(run.db, run.id, staff);
+      else await resolveOutboxReconciliation(run.db, run.id, { outcome: "failed", actor: staff, note: "Not in the WhatsApp log" });
+      for (let pass = 0; pass < 6; pass++) await run.work();
+      assert.deepEqual(run.sends.map((message) => message.commandContext!.commandId).sort(), run.alerts.map((alert) => alert.id).sort(), `${name}: every alert left once`);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
 test("MV-05 staff can send a match alert again only once its outcome is known", async (context) => {
   const run = await alertDelivery(context, 1, (n) => { if (n === 1) throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
   const staff = { actorType: "admin", actorId: "staff" } as const;

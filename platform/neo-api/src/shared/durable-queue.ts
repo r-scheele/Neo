@@ -325,10 +325,12 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
                -- Alerts of one search about different homes do not depend on each other, so one with an unknown outcome waits alone.
-               AND NOT CASE WHEN earlier.status = 'reconciling' AND earlier.tenant_id = command.tenant_id
+               -- So does a refused one about which WhatsApp sent a receipt. Its queue entry stays as it is, for staff and for the operations scan.
+               AND NOT CASE WHEN earlier.status IN ('reconciling', 'dead_letter') AND earlier.tenant_id = command.tenant_id
                    AND command.aggregate_type = 'homes_subscription' AND (earlier.domain, earlier.command_type) = ('homes', 'domain_notification')
                    AND (command.domain, command.command_type) = ('homes', 'domain_notification')
-                 THEN EXISTS (SELECT 1 FROM homes_matches unknown JOIN homes_matches next ON next.tenant_id = unknown.tenant_id AND next.listing_id <> unknown.listing_id
+                 THEN (earlier.status = 'reconciling' OR earlier.response_json::jsonb #>> '{receipt,status}' IS NOT NULL)
+                   AND EXISTS (SELECT 1 FROM homes_matches unknown JOIN homes_matches next ON next.tenant_id = unknown.tenant_id AND next.listing_id <> unknown.listing_id
                    WHERE unknown.tenant_id = command.tenant_id AND unknown.id = earlier.canonical_payload_json::jsonb ->> 'matchId'
                      AND next.id = command.canonical_payload_json::jsonb ->> 'matchId')
                  ELSE FALSE END
