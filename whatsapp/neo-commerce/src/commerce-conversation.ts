@@ -8,7 +8,7 @@ import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buy
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
 import { catalogueOverview, catalogueSummaryForStore, getProductVariant, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
-import { createExternalCheckoutRoute, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
+import { createExternalCheckoutRoute, rankCommerceSupplyOffers, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
@@ -1786,7 +1786,7 @@ export async function ingestWhatsAppWebhook(
         })
       : undefined;
     const plannedExternalRecommendations = recordedSupply && (!recordedSupply.demand.nativeSupplyAvailable || input.supplyComparisonEnabled === true)
-      ? recordedSupply.offers
+      ? rankCommerceSupplyOffers(recordedSupply.offers)
           .filter((offer) => offer.providerKind !== "neo_native_seller" && (offer.availability === "listed" || offer.availability === "in_stock"))
           .slice(0, 3)
           .map(externalBuyerRecommendation)
