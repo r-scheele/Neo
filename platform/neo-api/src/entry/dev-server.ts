@@ -435,6 +435,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const workerId = randomUUID();
   let workerRunning = false;
   let shuttingDown = false;
+  let homesMediaCleanupRunning = false;
   let lastHomesMediaCleanup = 0;
   let lastNeoDocumentCleanup = 0;
   let lastNeoCampaignSweep = 0;
@@ -450,12 +451,16 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   const runWorker = async () => {
     if (workerRunning || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     workerRunning = true;
-    input.onWorkerStateChange?.(true);
+    if (!homesMediaCleanupRunning) input.onWorkerStateChange?.(true);
     try {
       await guardDurableWorkerPass(async () => {
-        if (Date.now() - lastHomesMediaCleanup >= 30_000) {
+        if (!homesMediaCleanupRunning && Date.now() - lastHomesMediaCleanup >= 30_000) {
           lastHomesMediaCleanup = Date.now();
-          await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+          homesMediaCleanupRunning = true;
+          void drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined).finally(() => {
+            homesMediaCleanupRunning = false;
+            if (!workerRunning) input.onWorkerStateChange?.(false);
+          });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
           lastNeoDocumentCleanup = Date.now();
@@ -530,7 +535,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
       }, env.APP_ENV === "test" ? undefined : console.error);
     } finally {
       workerRunning = false;
-      input.onWorkerStateChange?.(false);
+      if (!homesMediaCleanupRunning) input.onWorkerStateChange?.(false);
     }
   };
   const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
@@ -1132,7 +1137,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     if (workerInterval) clearInterval(workerInterval);
     if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
-      if (workerRunning) { setTimeout(closeWhenIdle, 5); return; }
+      if (workerRunning || homesMediaCleanupRunning) { setTimeout(closeWhenIdle, 5); return; }
       void stopTelemetry().then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }

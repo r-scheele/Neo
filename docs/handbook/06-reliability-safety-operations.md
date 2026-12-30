@@ -114,6 +114,12 @@ then writes nothing. A listing's itemised cost breakdown (`rental_costs_json`), 
 lister's charge names, explanations and description, is cleared to NULL rather than parsed or
 stubbed; counterparties then see the rent and the fee rows without the itemised breakdown.
 
+Every 30 seconds each server running a worker can start a Homes media cleanup batch if its previous
+batch has finished. Database locks keep workers from claiming the same keys. Each batch checks up to
+three keys queued for at least a minute. Replies and later worker passes can proceed while storage
+is busy. A failed deletion or a three-second timeout leaves the key queued for retry. The worker
+reports idle and finishes shutdown only after both the message pass and the cleanup batch finish.
+
 Free text and JSON are covered by one registry, `HOMES_PARTICIPANT_ERASURE_CLASSIFICATION` in
 `src/neo-core/data-classification.ts`. Every text and JSON column of every `homes_*` table and of the
 shared queue, confirmation and audit tables, and every other column that can hold text (anything but
