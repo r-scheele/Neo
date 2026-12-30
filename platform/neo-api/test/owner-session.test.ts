@@ -362,7 +362,7 @@ test("real HTTP sign-in, forged and cross-site posts, sign-out and unchanged oth
     assert.match(await (await fetch(`${base}/sell`, { headers: { cookie: `neo_owner_session=${homes.token}` } })).text(), /Sign in to sell/);
 
     assert.equal((await post("/sell/signout", session, { csrf })).status, 403, "another form's proof");
-    const signOutProof = field(signedIn, "csrf");
+    const signOutProof = field(signedIn.slice(signedIn.indexOf('action="/sell/signout"')), "csrf");
     assert.equal((await post("/sell/signout", session, { csrf: signOutProof })).status, 303);
     assert.match(await (await fetch(`${base}/sell`, { headers: { cookie: session } })).text(), /Sign in to sell/);
     assert.ok(await resolveHomesMobileSession(db, { token: homes.token }), "the Homes session is untouched");

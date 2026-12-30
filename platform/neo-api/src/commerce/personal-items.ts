@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { confirmationWebHandoffStore } from "../shared/platform/web-handoff-store";
 import { planScopedWebHandoffSubmit } from "../shared/presentation/web-handoff";
 import { enqueueMatch } from "../neo-core/item-match-jobs";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../shared/identity";
+import { bindApproval, findApproval, isApprovedPublication, publicationDigest } from "./publication-approval";
 
 export type PersonalItemFacts = {
   name: string;
@@ -75,7 +76,8 @@ async function imagesEligible(db: AppDatabase, user: string, ids: string[] = [])
   return images.length === ids.length;
 }
 
-const eligibleOwner = `u.identity_state='active'
+/** An active account with no erasure under way. Staff reviewers are held to the same rule. */
+export const eligibleOwner = `u.identity_state='active'
   AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants e WHERE e.participant_id=u.id)
   AND NOT EXISTS (SELECT 1 FROM privacy_requests p WHERE p.user_id=u.id AND p.request_type='deletion'
     AND p.status IN ('pending','in_review','fulfilment_blocked'))`;
@@ -102,18 +104,28 @@ async function record(db: AppDatabase, user: string, item: Item, action: string)
 }
 
 export function savePersonalItemDraft(db: AppDatabase, context: CanonicalParticipantContext, patch: Draft,
-  previous?: { reference: string; version: number }) {
+  previous?: { reference: string; version: number }, origin: "chat" | "web" = "chat") {
   return db.transaction(async tx => {
     const user = await owner(tx, context);
     const current = previous && await owned(tx, user, previous.reference);
     if (current && (current.state !== "draft" || current.version !== previous?.version)) throw new Error("Stale draft.");
+    // A draft stays with the channel that made it.
+    if (current && Boolean(await tx.queryOne("SELECT 1 AS web FROM personal_web_submissions WHERE reference=$1", [current.reference]))
+      !== (origin === "web")) throw new Error("Stale draft.");
     const facts = { ...current?.facts, ...patch };
     validate(facts);
     if (!await imagesEligible(tx, user, facts.imageIds)) throw new Error("Ineligible item image.");
     const reference = current?.reference ?? randomUUID();
-    if (current) await tx.execute(`UPDATE neo_personal_items SET facts=$2, version=version+1, review=NULL, review_until=NULL
-      WHERE reference=$1`, [reference, JSON.stringify(facts)]);
-    else await tx.execute("INSERT INTO neo_personal_items(reference,participant_id,facts) VALUES ($1,$2,$3)", [reference, user, JSON.stringify(facts)]);
+    if (current) {
+      await tx.execute(`UPDATE neo_personal_items SET facts=$2, version=version+1, review=NULL, review_until=NULL
+        WHERE reference=$1`, [reference, JSON.stringify(facts)]);
+    } else await tx.execute("INSERT INTO neo_personal_items(reference,participant_id,facts) VALUES ($1,$2,$3)", [reference, user, JSON.stringify(facts)]);
+    // Any saved web edit is a new revision: staff approval of an earlier one never returns, even if the edit is undone.
+    if (current && origin === "web") {
+      await tx.execute("UPDATE personal_web_submissions SET revision=revision+1 WHERE reference=$1", [reference]);
+      await tx.execute(`DELETE FROM personal_web_reviews r USING personal_web_submissions s
+        WHERE s.id=r.submission_id AND s.reference=$1 AND r.decision='pending'`, [reference]);
+    }
     return record(tx, user, await owned(tx, user, reference), "draft");
   });
 }
@@ -128,9 +140,7 @@ export function readPersonalItem(db: AppDatabase, context: CanonicalParticipantC
 // A separate authenticated web publisher issues this receipt after collecting its own facts
 // and fresh media. A chat draft, upload ID or client-supplied source label is never a receipt.
 type WebSubmission = { receipt: string; facts: PersonalItemFacts };
-export function personalItemSubmissionDigest(facts: PersonalItemFacts) {
-  return createHash("sha256").update(JSON.stringify(facts, Object.keys(facts).sort())).digest("hex");
-}
+export const personalItemSubmissionDigest: (facts: PersonalItemFacts) => string = publicationDigest;
 
 export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipantContext, reference: string,
   action: Action, submission?: WebSubmission) {
@@ -163,6 +173,8 @@ export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipan
       if (receipt.status !== "accepted") throw new Error("Invalid web submission.");
       review.publication = facts;
     }
+    if ((action === "publish" || action === "price" || action === "resume")
+      && !await findApproval(tx, reference, review.publication ?? item.facts)) throw new Error("Staff approval required.");
     await tx.execute(`UPDATE neo_personal_items SET review=$2, review_until=clock_timestamp()+interval '15 minutes'
       WHERE reference=$1`, [reference, JSON.stringify(review)]);
     return { ...item, facts: review.publication ?? item.facts, review };
@@ -185,6 +197,8 @@ export function confirmPersonalItem(db: AppDatabase, context: CanonicalParticipa
       WHERE reference=$1 AND review_until > clock_timestamp() AND (expires_at IS NULL OR expires_at > clock_timestamp())`,
     [reference, state, JSON.stringify(facts), facts.durationDays]);
     if (!result.changes) throw new Error("Stale personal item review.");
+    if ((action === "publish" || action === "price" || action === "resume") && !await bindApproval(tx, reference, facts, item.version + 1))
+      throw new Error("Staff approval required.");
     const saved = await owned(tx, user, reference);
     if (state === "published") await enqueueMatch(tx, { reference, version: saved.version, after: "" });
     return record(tx, user, saved, action);
@@ -209,7 +223,8 @@ export async function getPublicPersonalItem(db: AppDatabase, reference: string, 
      AND expires_at > clock_timestamp() AND ($2::int IS NULL OR version=$2)
      AND participant_id IS DISTINCT FROM $3::text
      AND EXISTS (SELECT 1 FROM users u WHERE u.id=i.participant_id AND ${eligibleOwner})`, [reference, expectedVersion, excludeParticipantId]);
-  if (!item || !await imagesEligible(db, item.participant_id, item.facts.imageIds)) return;
+  if (!item || !await imagesEligible(db, item.participant_id, item.facts.imageIds)
+    || !await isApprovedPublication(db, reference, item.version)) return;
   const { version, facts, expires_at } = item;
   const { name, condition, area, priceKobo, quantity, acceptsOffers, fulfilment, faults, model, size, variant, storageGB, batteryHealthPercent } = facts;
   return { reference, version, name, condition, area, priceKobo, quantity, acceptsOffers, fulfilment, faults,

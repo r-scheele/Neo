@@ -17,6 +17,7 @@ import { createNotificationWhatsAppAdapter } from "../src/shared/notifications/w
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
+import { approvePersonalItem } from "./personal-approval-fixture";
 
 const route = defineChannelRoute({
   schemaVersion: "neo-channel-route-v1", routeId: "commerce-test", channel: "whatsapp", provider: "meta",
@@ -112,6 +113,8 @@ async function item(priceKobo = 500000, reference: string = randomUUID(), versio
   await db.execute(`INSERT INTO neo_personal_items(reference, participant_id, version, state, facts, web_facts, expires_at)
     VALUES ($1,$2,$3,'published','{}',$4,$5) ON CONFLICT (reference) DO UPDATE SET version=$3, web_facts=$4`,
   [reference, owner, version, JSON.stringify(facts), later(7200)]);
+  // The real public read requires a staff approval bound to this exact version.
+  await approvePersonalItem(db, reference, facts, "neo", version);
   await enqueueMatch(db, { reference, version, after: "" });
   return reference;
 }

@@ -25,6 +25,8 @@ import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationT
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { itemMatchingQueue } from "../commerce/item-matching";
+import { sweepPersonalUploads } from "../commerce/owner-publication";
+import { isApprovedPublication } from "../commerce/publication-approval";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { configuredDocumentScanner } from "./neo-document-scanner";
@@ -354,7 +356,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
   let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
-      itemMatchingQueue(),
+      itemMatchingQueue(isApprovedPublication),
       ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
         recipients: env.STAGING_OPEN_ACCESS_ENABLED ? undefined : new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
@@ -445,6 +447,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
   let lastIdentityProofPurge = 0;
+  let lastPersonalUploadSweep = 0;
   const checkpoint = () => {
     if (shuttingDown || input.workerEnabled?.() === false) return;
     telemetryWriter?.checkpoint(workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date().toISOString());
@@ -493,6 +496,12 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
             if (sweep.overdue.count > 0) console.warn("Homes erasure holds overdue", sweep.overdue.count, sweep.overdue.holdIds.filter(isOpaqueHoldId));
           }).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Homes erasure hold sweep failed", durableWorkerFailureCode(error));
+          });
+        }
+        if (input.ownerSession?.images && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastPersonalUploadSweep >= 60_000) {
+          lastPersonalUploadSweep = Date.now();
+          await sweepPersonalUploads(db, input.ownerSession.images.storage).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Personal photo cleanup failed", durableWorkerFailureCode(error));
           });
         }
         if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastWorkflowDeadlineSweep >= 30_000) {
@@ -1078,7 +1087,14 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
       }
 
       const contentType = headerValue(request.headers["content-type"]);
-      const webBody = request.method === "POST" ? await readWebBody(request, contentType) : undefined;
+      // One binary photo per post, only where a decoder is composed. Repeated headers or a query void the form proof.
+      const photo = Boolean(input.ownerSession?.images) && request.method === "POST"
+        && /^\/sell\/items\/[0-9a-f-]{36}\/media$/.test(url.pathname);
+      const sent = (name: string) => request.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length;
+      const formProof = photo && !url.search && sent("content-type") === 1 && sent("x-neo-form-proof") === 1
+        ? headerValue(request.headers["x-neo-form-proof"]) : undefined;
+      const webBody = request.method !== "POST" ? undefined
+        : photo ? await readBodyBuffer(request, 6_000_000) : await readWebBody(request, contentType);
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
         authorization,
@@ -1087,6 +1103,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
         ownerSession: input.ownerSession,
+        formProof,
         origin: headerValue(request.headers.origin),
         fetchSite: headerValue(request.headers["sec-fetch-site"]),
         programmeSandboxPayments,

@@ -24,7 +24,7 @@ The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses th
 
 Use `getPublicPersonalItem` for a current card. It excludes the owner ID, description, upload IDs and review data. Only eligible product images included in the confirmed listing receive version-specific references. Those references do not grant file access.
 
-Real matching must stay off until #975 can verify current staff approval for the exact published version. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
+Matching relies on #975's staff approval of the exact published version; the server's matching queue is given `isApprovedPublication`. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
 
 1. Take the buyer's canonical participant advisory lock with `withNotificationParticipant` before any row lock.
 2. Call `lockCurrentDemand` to lock the buyer's user row and check the current request.
@@ -106,7 +106,7 @@ The existing registered seller catalogue, attention, and order reads can receive
 
 ## Selling one personal item
 
-Only the first part of this exists: a person without a shop can sign in as themselves on the web. Nothing can be listed, reviewed, published or sold through it, and no WhatsApp entry offers it.
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. Publishing it, confirming a resume and changing a live price have no web step yet, and no WhatsApp entry offers any of this.
 
 `/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
 
@@ -128,6 +128,41 @@ The person enters a WhatsApp number, then a 6-digit code. Signing in uses the ex
 A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
 
 Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.
+
+### Preparing and reviewing an item
+
+The signed-in `/sell` page lists the person's web items and adds new ones. The item itself is stored by the personal item service; the web submission only records that this draft came from the web. A web draft cannot be changed from chat, a chat draft cannot be changed from the web, and nothing is copied between them.
+
+| Step | Rule |
+| --- | --- |
+| New item | The form carries a server-issued key. Sending it again returns the same draft; sending it with other details is refused. |
+| Faults | One per step, up to 20. |
+| Private description | Added up to 400 characters at a time, 2000 in all. A repeat is ignored; a gap, a changed repeat or overflow is refused. |
+| Photos | One binary JPEG, PNG or WebP per request, up to 5 MB and 16 million pixels, ten per item. Only where the composition supplies a decoder. |
+| Removing a photo | The photo leaves the draft. Its original and processed copy stay stored until account erasure. An item keeps at most 30 photos in all, removed ones included. |
+| Review | The owner sends the saved content. Without photos they must choose to continue without them. Every saved edit starts a new revision: it drops a pending request and ends any earlier approval, even if the edit is later undone. |
+
+`/admin/personal-items` lists up to 50 waiting reviews, oldest first, and the approvals in force, newest first, 20 to a page. It shows only what buyers would see and leaves out stale, expired or superseded reviews. A reviewer needs an active super admin session and an unexpired, unrevoked row in `personal_review_grants` for the item's tenant. Nothing grants one automatically. Nobody reviews their own item. The reviewer and the owner must both be active with no erasure under way; this is checked for the queue, each photo and each decision, and again under the decision's locks. Every approval, rejection and withdrawal that a staff member makes writes an audit log entry that keeps the earlier reviewer. Suspending an owner revokes approvals automatically: that changes the state of the review and records no staff decision entry. When two staff members review each other's items at the same moment, one is told to retry.
+
+### Publication needs a current approval
+
+`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume after an unapproved price proposal needs a new review of the current price. A live version also disappears when any later review is withdrawn. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
+
+An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed resume binds it again. Withdrawing approval or its expiry hides the item. Suspending the owner pauses published items and withdraws every approval: coming back needs a new review and a confirmed resume.
+
+The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
+
+### Photos and the decoder
+
+`src/commerce/personal-image-processor.ts` uses `sharp` 0.35.6 (pinned; libvips 8.18.8). It blocks every libvips loader except JPEG, PNG and WebP for the whole process, refuses animated, damaged and oversized images, applies orientation and writes a copy without EXIF, XMP or colour profile. The original upload is kept privately and can never be published.
+
+No application entry builds this decoder: only the test composition does. `sharp` is Apache-2.0, and its prebuilt libvips packages are LGPL-3.0-or-later. Licence and redistribution review, with notices retained, is required before any external delivery or production use.
+
+If `sharp` or its native library cannot load, every photo is refused and nothing is stored; the server still starts and text-only items still work.
+
+Before a photo is written, `personal_web_upload_intents` records its storage key in its own committed transaction. The upload removes the record as it commits. A failed second write or a rollback removes the objects at once. If that removal fails, the dev server retries while photos are composed, with a growing delay; if the process stops, the retry starts after 15 minutes. Account erasure removes anything still recorded. A committed upload is never removed by this cleanup.
+
+Not built: cleanup of abandoned drafts after their 30 days, and a limit on drafts per person.
 
 ### Before real code delivery
 

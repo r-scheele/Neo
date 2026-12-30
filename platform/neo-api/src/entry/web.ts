@@ -233,6 +233,7 @@ type WebRequestContext = {
   ownerSession?: OwnerSessionComposition;
   origin?: string;
   fetchSite?: string;
+  formProof?: string;
 };
 
 export type WebResponse = {
@@ -496,9 +497,10 @@ export async function webResponseForRequest(
     });
   }
   const textBody = bodyText(rawBody);
-  if (request?.ownerSession && (url.pathname === "/sell" || url.pathname.startsWith("/sell/"))) {
+  if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
     const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+      formProof: request.formProof, rawBody: Buffer.isBuffer(rawBody) ? rawBody : undefined,
     }, pageShell);
     if (owner) return owner;
   }
