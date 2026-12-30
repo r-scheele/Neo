@@ -677,12 +677,16 @@ export async function ingestWhatsAppWebhook(
         activeWorkflow: greetingActiveWorkflow,
       })
     : undefined;
+  const privateReply = commerceEnabled && !input.lateEvent && !conversationSupportHold
+    && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    ? personalSaleGuidance(event, existingSession, now) : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
   if (lexicalSupportRequested || explicitSupportInteraction || (conversationSupportHold && !pureGreetingRequested)) {
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
-  } else if (pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
+  } else if (privateReply || pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
     planned = groundGreetingPlan(planningSession);
   } else if (sellerForwardedMetaReference) {
     planned = groundSellerEntryPlan();
@@ -847,10 +851,8 @@ export async function ingestWhatsAppWebhook(
   // The buyer may append any question or description after naming the seller.
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
-  const personalSale = commerceEnabled && openTurn && !event.forwarded
-    && /^(?:i (?:want to |wanna )?(?:start )?sell(?:ing)?|sell my|i wan sell)\b/i.test(event.body?.trim() ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
-  const directReply = jobTurn || sellerContact || personalSale;
+  const directReply = jobTurn || sellerContact || Boolean(privateReply);
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -870,7 +872,7 @@ export async function ingestWhatsAppWebhook(
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
-  const photoCandidate = input.assistantToolsEnabled && conversationPlanner.assist
+  const photoCandidate = !privateReply && input.assistantToolsEnabled && conversationPlanner.assist
     && event.messageType === "image" && event.media && !event.forwarded && !input.lateEvent
     && !supportRequested && !conversationSupportHold && !awaitingTypedStep && !nativePaymentReceipt && !nativeReturnContinuation
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
@@ -962,7 +964,7 @@ export async function ingestWhatsAppWebhook(
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
-          : personalSale ? noShopReply
+          : privateReply ? privateReply.body
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
@@ -1665,6 +1667,10 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
+    if (metadata.personalSalePrompt) {
+      metadata = { ...metadata };
+      delete metadata.personalSalePrompt;
+    }
     let nextMetadata = metadata;
     let outboundMessage: MessageEventRecord | undefined;
     let greetingSource: "model" | "fallback" | undefined;
@@ -2412,6 +2418,7 @@ export async function ingestWhatsAppWebhook(
         roleContext = roleContextForUser(user);
         state = "identified";
       }
+      if (privateReply?.prompt) nextMetadata = { ...metadata, personalSalePrompt: privateReply.prompt };
       let reply = conversationalReply.body;
       if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
         const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
@@ -11950,6 +11957,28 @@ function isSupportContinueRequest(body: string | undefined): boolean {
     || value === "continue with neo"
     || value === "continue current task"
     || value === "keep using neo";
+}
+
+// Only the prompt survives the turn. Chat details and attachments never become listing inputs.
+function personalSaleGuidance(event: WhatsAppInboundWebhookEvent, session: ChatSessionRecord | undefined, now: string):
+  { body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined {
+  if (event.forwarded || event.flowResponse || event.catalogOrder || event.referredProduct || event.location
+    || hasSensitiveIdentityEvent(event) || !["text", "image", "audio"].includes(event.messageType)) return;
+  const metadata = session && activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+  if (session && metadata && (session.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(session, metadata, now))) return;
+
+  const prompt = metadata?.personalSalePrompt;
+  const text = event.body?.trim() ?? "";
+  if (event.messageType === "audio") return { prompt: "intent", body: "I can’t use voice notes for this. Please type what you want to buy or sell." };
+  if (event.messageType === "image" && !text) return { prompt: "intent", body: "Do you want to buy or sell this item? Please type Buy or Sell." };
+  if (prompt && /^cancel$/i.test(text)) return { body: "I’ve closed this prompt. Nothing was listed." };
+  if (prompt === "intent" && /^buy$/i.test(text)) return { body: "What would you like to buy? Please type the item name." };
+  if (/^(?:i (?:want to |wanna )?(?:start )?sell(?:ing)?|sell my|i wan sell)\b/i.test(text) || (prompt && /^sell$/i.test(text))) {
+    return { prompt: "private", body: "I haven’t opened a shop. Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price. Keep your details and photos with you. Type Cancel to close this prompt." };
+  }
+  if (prompt === "private" && (event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
+    return { prompt, body: "Nothing was listed. You’ll need to enter details and upload photos separately when the listing site is available." };
+  }
 }
 
 function isSellerEntryRequest(body: string | undefined): boolean {

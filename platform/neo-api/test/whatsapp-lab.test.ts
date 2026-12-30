@@ -67,7 +67,15 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const sale = await post("/api/messages", { phoneNumber: "+2348090000102", text: "I want to start selling" });
   assert.equal(sale.response.status, 200);
   state = await snapshot();
-  assert.match(state.outbound.at(-1)?.body ?? "", /haven’t opened a shop/);
+  assert.match(state.outbound.at(-1)?.body ?? "", /haven’t opened a shop.*prepare privately/);
+  for (const text of ["Actually ₦215,000", "Publish", "Cancel"]) {
+    const response = await post("/api/messages", { phoneNumber: "+2348090000102", text });
+    assert.equal(response.response.status, 200);
+    state = await snapshot();
+    assert.match(state.outbound.at(-1)?.body ?? "", /Nothing was listed/);
+    assert.doesNotMatch(state.outbound.at(-1)?.body ?? "", /215,000|https?:/);
+  }
+  assert.deepEqual(await lab.db.query("SELECT reference FROM neo_personal_items"), []);
   assert.deepEqual(await buyerState(), beforeSale);
 
   const countBeforeInvalidReply = state.inbound.length;

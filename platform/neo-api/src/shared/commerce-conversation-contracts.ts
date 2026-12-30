@@ -228,6 +228,7 @@ export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(meta
 }
 
 export type ChatMetadata = {
+  personalSalePrompt?: "intent" | "private";
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
   sellerOrders?: SellerOrdersMetadata;
