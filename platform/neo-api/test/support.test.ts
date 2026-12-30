@@ -13,6 +13,7 @@ import {
   resumeSupportCase,
   supportCaseEvents,
   supportCasesForQueue,
+  supportQueueItems,
   supportSlaDueAt,
 } from "../src/shared/support";
 
@@ -199,6 +200,43 @@ test("support automation scope escalates safely without blocking unrelated work"
       (await auditLogsForEntity(db, "support_case", ordinary.supportCase.id)).map((audit) => audit.action),
       ["support_case.opened", "support_case.scope_changed", "support_case.scope_changed"],
     );
+  } finally {
+    await db.close();
+  }
+});
+
+test("support queue batches cases without sharing checkpoints or losing empty transcripts", async (t) => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    assert.deepEqual(await supportQueueItems(db), []);
+    const buyer = await createUser(db, { phoneNumber: "+2348000000421", roles: ["buyer"] });
+    const first = "2026-07-15T08:00:00.000Z";
+    const second = "2026-07-15T09:00:00.000Z";
+    await db.execute(
+      `INSERT INTO chat_sessions (id, channel, user_id, phone_number, role_context, current_intent, state, metadata_json,
+        started_at, last_message_at, conversation_identity, state_version, state_schema_version, automation_status)
+       VALUES ('chat', 'whatsapp', $1, $2, 'buyer', 'buyer_discovery', 'buyer_discovery_results', '{}', $3, $3, $4, 1, 1, 'active')`,
+      [buyer.id, buyer.phoneNumber, first, `whatsapp:${buyer.phoneNumber}`],
+    );
+    const input = { chatSessionId: "chat", requesterUserId: buyer.id, reason: "Delivery help" };
+    const earlier = await openSupportCase(db, { ...input, now: first });
+    await db.execute("UPDATE support_cases SET status = 'closed' WHERE id = $1", [earlier.supportCase.id]);
+    await db.execute(
+      `INSERT INTO message_events (id, chat_session_id, provider, direction, provider_message_id, message_type, body, raw_payload, created_at)
+       SELECT 'm' || n, 'chat', 'mock', 'inbound', 'p' || n, 'text', NULL, '{}', $1 FROM generate_series(10, 30) n`,
+      [second],
+    );
+    const later = await openSupportCase(db, { ...input, now: second });
+    const reads = t.mock.method(db, "query");
+    const items = await supportQueueItems(db);
+    assert.equal(reads.mock.callCount(), 2);
+    assert.deepEqual(items.map((item) => item.supportCase.id), [later.supportCase.id, earlier.supportCase.id]);
+    assert.equal(items[0].requesterPhone, buyer.phoneNumber);
+    assert.deepEqual(items[0].messages, Array.from({ length: 20 }, (_, i) => ({
+      id: `m${11 + i}`, direction: "inbound", body: undefined, createdAt: second,
+    })));
+    assert.deepEqual(items[1].messages, []);
   } finally {
     await db.close();
   }
