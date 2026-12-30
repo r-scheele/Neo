@@ -4,7 +4,7 @@ import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getMerchant, getUser } from "../commerce/commerce";
 import { getCreatorProfile } from "../commerce/creators";
 import type { AppDatabase } from "./db";
-import { AmbiguousProviderError, enqueueOutboxCommand, getOutboxCommand, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, isRetryablePostgresError, type OutboxCommand } from "./durable-queue";
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "../commerce/disputes";
 import { amountOwedByOwner, ensurePaymentSettlement, lockOwnerDebt, postPayoutTransferJournal, recipientSettlementBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
@@ -227,6 +227,8 @@ export async function queuePayoutTransfer(
   });
 }
 
+const PAYOUT_LOCK_RETRY_MS = 5_000;
+
 export async function deliverPayoutTransferCommand(
   db: AppDatabase,
   command: OutboxCommand<PayoutTransferCommandPayload>,
@@ -264,6 +266,8 @@ async function deliverPayoutTransferCommandLocked(
     if (current.status === "processing" || current.status === "reconciling" || current.startedAt !== undefined) {
       return await reconcile(error, current);
     }
+    // Postgres undid the marker because a lock was not free, so the same queued attempt can run again.
+    if (isRetryablePostgresError(error)) throw new DeferredCommandError(new Date(Date.now() + PAYOUT_LOCK_RETRY_MS).toISOString(), "The payout waits for a lock.");
     await failPayoutTransferAttempt(db, attempt.id, error instanceof Error ? error.message : String(error));
     throw error;
   };
@@ -489,7 +493,7 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
   )) throw new Error("An earlier transfer attempt of this payout may have reached the provider.");
   const balance = await recipientSettlementBalance(db, { paymentId: payload.paymentId, recipientType: payload.ownerType, recipientId: payload.ownerId, currency: payload.currency });
   if (balance.held !== 0 || balance.available !== payload.amount) throw new Error("Funded payout balance changed before provider delivery.");
-  // Last, because these can start without waiting for any lock taken here.
+  // Last, because an earlier version can start these without waiting for any lock taken here.
   await assertFinancialReconciliationClear(db, payload.currency);
   await executeOperationalEffect(db, { effectType: "payout_transfer", scopes: payoutEffectScopes(payload) }, () => undefined);
   if (payload.ownerType === "merchant") {
@@ -508,16 +512,20 @@ async function markProviderCallStarted(db: AppDatabase, attempt: PayoutTransferA
   const { id } = attempt;
   const now = new Date().toISOString();
   await db.transaction(async (transaction) => {
+    await transaction.execute("SET LOCAL lock_timeout = '1s'");
     await lockOwnerDebt(transaction, attempt);
-    // A changed bank account and a suspended seller update these rows, so they wait for the marker.
+    // A changed bank account and a suspended seller update these rows, and a refund or dispute locks the seller's, so they wait too.
     await transaction.queryOne("SELECT id FROM payout_eligibilities WHERE owner_type = $1 AND owner_id = $2 FOR SHARE", [payload.ownerType, payload.ownerId]);
-    if (payload.ownerType === "merchant") await transaction.queryOne("SELECT id FROM merchants WHERE id = $1 FOR SHARE", [payload.ownerId]);
+    if (payload.ownerType === "merchant") await transaction.queryOne("SELECT id FROM merchants WHERE id = $1 FOR NO KEY UPDATE", [payload.ownerId]);
     const started = await transaction.execute(
       "UPDATE payout_transfer_attempts SET status = 'processing', started_at = $1, failure_reason = NULL, updated_at = $2 WHERE id = $3 AND status = 'queued' AND started_at IS NULL",
       [now, now, id],
     );
     if (started.changes !== 1) throw new Error("Payout transfer attempt cannot enter processing with a fresh call marker.");
     await insertAttemptEvent(transaction, id, "processing", { actorType: "system", actorId: "payout-worker" }, "Payout worker is calling the provider.", undefined, now);
+    // New operations blocks and reconciliation cases wait for the marker. After the other locks and without waiting, because a scan
+    // can keep these tables for long, and a payout that waits while it holds or wants them would stop every other write to them.
+    await transaction.execute("LOCK TABLE operations_effect_blocks, financial_reconciliation_cases IN SHARE MODE NOWAIT");
     if (await amountOwedByOwner(transaction, attempt) > 0) throw new Error("Outstanding negative settlement balance blocks payout delivery.");
     await revalidateAttemptForDelivery(transaction, payload, provider);
   }, { requireTopLevel: true });

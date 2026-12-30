@@ -699,6 +699,7 @@ export async function requestOrderRefundByBuyer(
       "UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held', 'dispute_held', 'processing', 'failed')",
       ["Buyer refund request is awaiting finance operations review.", now, before.id],
     );
+    await lockSellerForHold(transaction, before.merchantId);
     const changed = await transaction.execute(
       "UPDATE orders SET status = 'refund_requested', updated_at = $1 WHERE id = $2 AND status = $3",
       [now, before.id, before.status],
@@ -783,6 +784,14 @@ export async function withAdvisoryLocks<T>(db: AppDatabase, keys: string[], acti
   return key ? await db.withAdvisoryLock(key, () => withAdvisoryLocks(db, remaining, action)) : await action();
 }
 
+/**
+ * Call this before a change that can hold the seller's payouts, last in the transaction. A payout that is being marked as sent
+ * keeps this row until its marker is saved, so the change is saved either before the payout's last check or after the marker.
+ */
+export async function lockSellerForHold(transaction: AppDatabase, merchantId: string): Promise<void> {
+  await transaction.queryOne("SELECT id FROM merchants WHERE id = $1 FOR SHARE", [merchantId]);
+}
+
 export async function transitionOrderStatus(db: AppDatabase, orderId: string, nextStatus: OrderStatus, actor: AuditActor): Promise<OrderRecord> {
   assertOrderStatus(nextStatus);
 
@@ -798,6 +807,7 @@ export async function transitionOrderStatus(db: AppDatabase, orderId: string, ne
       await releaseOrderReservations(transaction, before);
     }
 
+    if (["refund_requested", "refunded", "disputed"].includes(nextStatus)) await lockSellerForHold(transaction, before.merchantId);
     await transaction.execute("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3", [nextStatus, new Date().toISOString(), orderId]);
     const after = await getOrder(transaction, orderId);
     await insertAuditLogAsync(transaction, {

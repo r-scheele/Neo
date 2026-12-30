@@ -9,6 +9,7 @@ import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliate
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
 import { createMerchant, createStore, createUser, getMerchant, getUser, updateMerchantStatus } from "../src/commerce/commerce";
 import { createCreatorProfile, updateCreatorVerificationStatus } from "../src/commerce/creators";
+import { getReturnCase, resolveReturnCase } from "../src/commerce/disputes";
 import { createOrderFromVariant, getOrder, requestOrderRefundByBuyer, transitionOrderStatus } from "../src/commerce/orders";
 import { processPaymentAdjustmentEvent, queuePaymentRefund } from "../src/commerce/payment-adjustments";
 import { creatorPayoutForOrder, creatorPayoutsForCreator, getPayout, merchantPayoutReadSnapshot, payoutLedgerForMerchant } from "../src/commerce/payouts";
@@ -19,7 +20,8 @@ import { PAYOUT_STATUSES } from "../src/shared/domain";
 import { AmbiguousProviderError, getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { createCreatorAuthChallenge, creatorSessionCookie, verifyCreatorAuthChallenge } from "../src/shared/creator-auth";
 import type { RuntimeEnv } from "../src/shared/env";
-import { amountOwedByOwner, ensurePaymentSettlement, platformClearingBalance, postJournalTransaction, recipientSettlementBalance, releaseSettlementReserve, settlementNegativeBalance } from "../src/shared/finance/ledger";
+import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
+import { amountOwedByOwner, ensurePaymentSettlement, lockOwnerDebt, platformClearingBalance, postJournalTransaction, recipientSettlementBalance, releaseSettlementReserve, settlementNegativeBalance } from "../src/shared/finance/ledger";
 import { operationsConvergenceCases, runOperationsConvergenceScan } from "../src/shared/operations/convergence-scanner";
 import { getPayment, initiatePayment, mockPaymentProvider, processPaymentWebhook } from "../src/shared/payments";
 import { payoutTransferAttemptsForPayout, queuePayoutTransfer } from "../src/shared/payout-execution";
@@ -1111,11 +1113,68 @@ const lateStops: Record<string, (ready: Payout) => Promise<() => Promise<unknown
        VALUES ($1, 'partial_effect', 'payout', $1, 'critical', 'open', $2, 'payout_transfer', 'payout', $1, 1, 'Test', '{}', $3, $3, $3, $3)`, [ready.id, ready.adminId, now()]);
     await other.execute("INSERT INTO operations_effect_blocks (case_id, effect_type, scope_type, scope_id, status, activated_at, updated_at) VALUES ($1, 'payout_transfer', 'payout', $1, 'active', $2, $2)", [ready.id, now()]);
   },
+  "a failed books check": async (ready) => async () => {
+    const period = await reconcileFinancialPeriod(other, {
+      actor: admin(ready), environment: ready.id, provider: "mock", currency: "NGN", periodStart: "2020-01-01T00:00:00.000Z", periodEnd: "2020-01-02T00:00:00.000Z",
+      providerOpeningBalance: 1, providerMovementTotal: 0, providerClosingBalance: 1, providerReference: ready.id, operationsOwnerId: ready.adminId, evidence: {},
+    });
+    assert.equal(period.status, "divergent");
+  },
 };
+/** The payout did not reach the provider and is exactly as it was before the worker took it. */
+async function assertBackInQueue(ready: Payout, command: Awaited<ReturnType<typeof deliver>>["outbox"]): Promise<void> {
+  assert.deepEqual([command?.status, command?.attempts, command?.leaseOwner, command?.errorType], ["pending", 0, undefined, undefined]);
+  assert.ok(Date.parse(command!.nextAttemptAt) > Date.now());
+  assert.deepEqual(ready.calls, []);
+  const [attempt, ...more] = await payoutTransferAttemptsForPayout(db, ready.id);
+  assert.deepEqual([attempt!.status, attempt!.startedAt, attempt!.failureReason, more.length], ["queued", undefined, undefined, 0]);
+  assert.equal(await count("SELECT COUNT(*) AS count FROM payout_transfer_events WHERE payout_transfer_attempt_id = $1", attempt!.id), 1);
+  assert.equal((await getPayout(db, ready.id)).status, "processing");
+}
+/** Fails instead of hanging when a payout waits for a lock without a limit. */
+async function givesUp<T>(turn: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("the payout must stop waiting for the lock")), 8_000); });
+  return await Promise.race([turn, limit]).finally(() => clearTimeout(timer));
+}
+const afterRetryDelay = () => new Date(Date.now() + 10_000).toISOString();
+
+const tableStops = ["an operations block", "a failed books check"];
+/** A failed books check stops every payout, so the next test needs it closed. */
+const closeBooksCheck = async (ready: Payout) => await db.execute("UPDATE financial_reconciliation_cases SET status = 'resolved' WHERE environment = $1", [ready.id]);
+
+/** The other ways a merchant's sale can hold all of that merchant's payouts. */
+const sellerHolds: typeof lateStops = {
+  "a buyer's refund request": async (ready) => {
+    const sale = await openSale(ready);
+    return async () => await requestRefund(sale);
+  },
+  "a dispute": async (ready) => {
+    const sale = await openSale(ready);
+    return async () => await transitionOrderStatus(other, sale.orderId, "disputed", { actorType: "user", actorId: ready.buyerId });
+  },
+  "a refund completed by the provider": async (ready) => {
+    const sale = await openSale(ready);
+    const payment = await getPayment(db, sale.paymentId);
+    return async () => assert.equal((await processPaymentAdjustmentEvent(other, { provider: "mock", event: {
+      kind: "adjustment", eventId: `refund-${sale.paymentId}`, providerReference: payment.providerReference!, providerCaseReference: `refund-${sale.paymentId}`,
+      adjustmentType: "refund", status: "succeeded", amount: payment.amount, currency: "NGN", occurredAt: now(), rawPayload: { synthetic: true },
+    } })).outcome, "applied");
+  },
+  "a won chargeback on a sale with a refund request": async (ready) => {
+    const sale = await openSale(ready);
+    await requestRefund(sale);
+    await chargeback(sale, "opened");
+    return async () => await chargeback(sale, "won", { on: other });
+  },
+};
+async function requestRefund(sale: Payout) {
+  return await requestOrderRefundByBuyer(other, { orderId: sale.orderId, buyerId: sale.buyerId, expectedOrderStatus: "paid", expectedPaymentId: sale.paymentId, expectedPaymentStatus: "confirmed", reason: "Broken." });
+}
 
 for (const owner of ["merchant", "creator"] as const) {
   for (const [stop, prepare] of Object.entries(lateStops)) {
-    if (owner === "creator" && stop === "a hold on the seller") continue;
+    if (tableStops.includes(stop) || (owner === "creator" && stop === "a hold on the seller")) continue;
     test(`${stop} saved while a ${owner} payout waits for the lock stops it`, async () => {
       const ready = await executablePayout(owner);
       await queue(ready);
@@ -1136,35 +1195,73 @@ for (const owner of ["merchant", "creator"] as const) {
     });
   }
 
-  for (const [stop, prepare] of Object.entries(lateStops)) {
-    if (stop === "a revoked recipient" || (owner === "creator" && stop === "a hold on the seller")) continue;
-    test(`${stop} saved while a ${owner} payout is being marked as sent stops it`, async () => {
-      // The second one is the last read before the seller's holds.
-      for (const statement of [/UPDATE payout_transfer_attempts SET status = 'processing'/, ...(stop === "a hold on the seller" ? [/orders WHERE merchant_id = \$1 AND created_at/] : [])]) {
-        const ready = await executablePayout(owner);
-        await queue(ready);
-        await deliver(ready, { on: beforeExecute(db, statement, await prepare(ready)) });
-        assert.deepEqual(ready.calls, []);
-        assert.deepEqual((await payoutTransferAttemptsForPayout(db, ready.id)).map((attempt) => [attempt.status, attempt.neverSent]), [["failed", true]]);
-      }
+  for (const stop of tableStops) {
+    test(`${stop} that is being saved puts a ${owner} payout back in the queue, and then stops it`, async () => {
+      const ready = await executablePayout(owner);
+      await queue(ready);
+      const save = await lateStops[stop]!(ready);
+      await other.transaction(async () => {
+        await save();
+        const turn = deliver(ready);
+        assert.notEqual(await Promise.race([turn, isWaitingForRow()]), true, "the payout must not wait for these tables");
+        await assertBackInQueue(ready, (await turn).outbox);
+      });
+      await deliver(ready, { at: afterRetryDelay() });
+      await closeBooksCheck(ready);
+      assert.deepEqual(ready.calls, []);
+      assert.deepEqual((await payoutTransferAttemptsForPayout(db, ready.id)).map((attempt) => [attempt.status, attempt.neverSent]), [["failed", true]]);
     });
   }
 
-  test(`a revoked recipient or suspended owner waits while a ${owner} payout is being marked as sent`, async () => {
-    const changes = { revoked: lateStops["a revoked recipient"]!, ...(owner === "merchant" && { suspended: async (ready: Payout) => async () => await updateMerchantStatus(other, ready.ownerId, "suspended", admin(ready)) }) };
-    for (const prepare of Object.values(changes)) {
+  const heldRows: Record<string, (ready: Payout) => Promise<unknown>> = {
+    "debt": async (ready) => await lockOwnerDebt(other, { ownerType: owner, ownerId: ready.ownerId, currency: "NGN" }),
+    "bank account": async (ready) => await other.queryOne("SELECT id FROM payout_eligibilities WHERE owner_type = $1 AND owner_id = $2 FOR UPDATE", [owner, ready.ownerId]),
+    ...(owner === "merchant" && { "seller": async (ready: Payout) => await other.queryOne("SELECT id FROM merchants WHERE id = $1 FOR UPDATE", [ready.ownerId]) }),
+  };
+  for (const [row, hold] of Object.entries(heldRows)) {
+    test(`a ${owner} payout goes back in the queue while the ${row} row is held, stops no other write, and is sent once afterwards`, async () => {
+      const ready = await executablePayout(owner);
+      await queue(ready);
+      const writer = openDatabase(postgresUrl, { schema, dropSchemaOnClose: false });
+      try {
+        await other.transaction(async () => {
+          await hold(ready);
+          let isDone = false;
+          const turn = deliver(ready).finally(() => { isDone = true; });
+          assert.ok(await isWaitingForRow());
+          await writer.transaction(async (transaction) => { await transaction.execute("LOCK TABLE operations_effect_blocks, financial_reconciliation_cases IN ROW EXCLUSIVE MODE NOWAIT"); });
+          assert.equal(isDone, false, "the other write must finish while the payout waits");
+          await assertBackInQueue(ready, (await givesUp(turn)).outbox);
+        });
+      } finally {
+        await writer.close();
+      }
+      await deliver(ready, { at: afterRetryDelay() });
+      await assertMoney(ready, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+      await assertNoSecondAttempt(ready);
+    });
+  }
+
+  const suspended = async (ready: Payout) => async () => await updateMerchantStatus(other, ready.ownerId, "suspended", admin(ready));
+  const { "a hold on the seller": lostChargeback, ...ownerStops } = lateStops;
+  for (const [stop, prepare] of Object.entries({ ...ownerStops, ...(owner === "merchant" && { "a suspension": suspended, "a lost chargeback on another sale": lostChargeback!, ...sellerHolds }) })) {
+    test(`${stop} waits while a ${owner} payout is being marked as sent`, async () => {
       const ready = await executablePayout(owner);
       await queue(ready);
       const save = await prepare(ready);
       let late: Promise<unknown> | undefined;
-      await deliver(ready, { on: beforeExecute(db, /UPDATE payout_transfer_attempts SET status = 'processing'/, async () => {
-        late = save();
+      let isSaved = false;
+      // The first check after all locks.
+      await deliver(ready, { on: beforeExecute(db, /SELECT \(GREATEST\(/, async () => {
+        late = save().then(() => { isSaved = true; });
         assert.ok(await isWaitingForRow());
+        assert.equal(isSaved, false);
       }) });
       await late;
+      await closeBooksCheck(ready);
       assert.equal(ready.calls.length, 1);
-    }
-  });
+    });
+  }
 
   test(`no transaction is open while the provider is called for a ${owner} payout`, async () => {
     const paid = await paidPayout(owner);
@@ -1184,6 +1281,75 @@ for (const owner of ["merchant", "creator"] as const) {
     await assertBooks(paid);
   });
 }
+
+for (const first of ["rejection", "request for evidence"] as const) {
+  test(`two people decide the same dispute, the ${first} first: the second is checked against the first`, async () => {
+    const sale = await openSale(await executablePayout());
+    const returnCaseId = crypto.randomUUID();
+    await db.execute(
+      `INSERT INTO return_cases (id, order_id, buyer_id, merchant_id, type, status, buyer_claim, evidence_urls_json, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'damaged', 'opened', 'Broken.', '[]', $5, $5)`, [returnCaseId, sale.orderId, sale.buyerId, sale.ownerId, now()]);
+    const reject = (on: AppDatabase) => resolveReturnCase(on, { actor: admin(sale), nextStatus: "rejected", resolution: "No fault found.", returnCaseId });
+    const ask = (on: AppDatabase) => resolveReturnCase(on, { actor: admin(sale), nextStatus: "evidence_requested", resolution: "Send photos.", returnCaseId });
+    const [early, late] = first === "rejection" ? [reject, ask] : [ask, reject];
+    let second: ReturnType<typeof settle> | undefined;
+    // The first decision has read the case and is not saved yet.
+    await early(beforeExecute(db, /UPDATE return_cases/, async () => {
+      second = settle(late(other));
+      await Promise.race([second, isWaitingForRow()]);
+    }));
+    const { error } = await second!;
+    const trail = (await db.query<{ before: string; after: string }>("SELECT before_snapshot AS before, after_snapshot AS after FROM audit_logs WHERE entity_type = 'return_case' AND entity_id = $1 ORDER BY created_at, id", [returnCaseId]))
+      .map((entry) => [JSON.parse(entry.before).status, JSON.parse(entry.after).status]);
+    if (first === "rejection") {
+      assert.match(String(error), /Cannot move case from rejected to evidence_requested/);
+      assert.deepEqual(trail, [["opened", "rejected"]]);
+    } else {
+      assert.equal(error, undefined);
+      assert.deepEqual(trail, [["opened", "evidence_requested"], ["evidence_requested", "rejected"]]);
+    }
+    assert.equal((await getReturnCase(db, returnCaseId)).status, "rejected");
+  });
+}
+
+for (const status of ["succeeded", "pending"] as const) {
+  test(`a payout that a second worker takes while the first one gives up on a lock is sent once, provider answers ${status}`, async () => {
+    const ready = await executablePayout();
+    await queue(ready);
+    const call = async (send: Send) => ({ ...await send(), status });
+    let taken: ReturnType<typeof settle> | undefined;
+    await other.transaction(async () => {
+      await lockOwnerDebt(other, { ownerType: "merchant", ownerId: ready.ownerId, currency: "NGN" });
+      const slow = deliver(ready, { call });
+      assert.ok(await isWaitingForRow());
+      // The first worker's lease has ended, so a second one takes the same command and waits for the payment.
+      taken = settle(deliver(ready, { at: new Date(Date.now() + 60_000).toISOString(), call }));
+      assert.ok(await isWaitingForPayment(ready));
+      await givesUp(slow);
+    });
+    // The first worker has put the command back, so the second one can send but not settle it. The next turn does.
+    await taken;
+    for (let turn = 1; turn <= 3; turn++) await deliver(ready, { at: new Date(Date.now() + turn * 120_000).toISOString(), call });
+    assert.equal(ready.calls.length, 1);
+    const [attempt, ...more] = await payoutTransferAttemptsForPayout(db, ready.id);
+    assert.deepEqual([attempt!.status, more.length], [status === "succeeded" ? "paid" : "reconciling", 0]);
+    assert.equal((await getOutboxCommand(db, attempt!.outboxCommandId!)).status, status === "succeeded" ? "completed" : "reconciling");
+    if (status === "pending") await providerCallback(ready, "succeeded", { key: attempt!.idempotencyKey });
+    await assertMoney(ready, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+  });
+}
+
+test("a hold that an earlier version saves while a merchant payout is being marked as sent stops it", async () => {
+  // The second one is the last read before the seller's holds. An earlier version does not lock the seller.
+  for (const statement of [/UPDATE payout_transfer_attempts SET status = 'processing'/, /orders WHERE merchant_id = \$1 AND created_at/]) {
+    const ready = await executablePayout();
+    await queue(ready);
+    const sale = await openSale(ready);
+    await deliver(ready, { on: beforeExecute(db, statement, async () => { await other.execute("UPDATE orders SET status = 'refund_requested' WHERE id = $1", [sale.orderId]); }) });
+    assert.deepEqual(ready.calls, []);
+    assert.deepEqual((await payoutTransferAttemptsForPayout(db, ready.id)).map((attempt) => [attempt.status, attempt.neverSent]), [["failed", true]]);
+  }
+});
 
 test("a creator who posts a payout request without opening the page is not paid while a debt is hidden", async () => {
   const paid = await paidPayout("creator");
