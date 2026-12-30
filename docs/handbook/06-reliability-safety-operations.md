@@ -71,7 +71,12 @@ Node's `fetch` sends a request a second time by itself when a server answers HTT
 
 `sendOnce` cannot follow a 307, 308, 301 or 302 redirect, because the body cannot be read again. The request fails and is treated like a dropped connection.
 
-This stops the resend inside one attempt only. What happens to an unknown outcome afterwards is unchanged, and has known gaps: a direct courier booking can be confirmed again, and recovering an unknown checkout or booking needs a stored provider response.
+This stops the resend inside one attempt only. Before, a 421 was resent automatically; now it needs the handling for an unknown outcome, which has known gaps:
+
+- A refund whose outcome is unknown stays `reconciling` with no provider reference, so it cannot be polled or asked for again. Only a signed refund webhook moves it. Check the provider dashboard.
+- A queued checkout whose outcome is unknown leaves the order `payment_pending` with no payment link and no message to the buyer. Staff must establish the outcome with the provider, mark the payment failed, and run `npm run queue:ops -- reconcile-failed <commandId> --note=<reason>` before a new checkout is sent.
+- A queued WhatsApp message with an unknown outcome holds back later queued messages in that conversation until it is reconciled.
+- A direct courier booking can be confirmed again, and recovering an unknown checkout or booking needs a stored provider response.
 
 ## Idempotency layers
 
