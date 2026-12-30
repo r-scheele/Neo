@@ -70,7 +70,7 @@ jobs:
           fetch-depth: 2
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
           cache: npm
@@ -128,7 +128,7 @@ jobs:
       - name: Start PostgreSQL
         run: bash ../../.github/scripts/start-ci-postgres.sh
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
           cache: npm
@@ -199,7 +199,7 @@ jobs:
       - name: Start PostgreSQL
         run: bash ../../.github/scripts/start-ci-postgres.sh
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
           cache: npm
