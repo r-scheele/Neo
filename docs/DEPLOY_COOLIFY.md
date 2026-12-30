@@ -240,6 +240,94 @@ curl -fsS https://docs.withneo.app/api-reference | grep -q 'id="swagger-ui"'
 The certification plan is read-only and does not certify a deployment. The canary command is intentionally absent from routine deployment checks because it contacts live providers and may create an external action. It refuses implicit local/test environments or missing/unversioned credential labels before provider contact. After deployment, follow [the live-provider certification runbook](PROVIDER_CERTIFICATION.md) for deliberately approved canary drills, reviewed observations, immutable recording, expiry, rotation, revocation, and rollback. Recording independently requires the evidence's embedded capability and complete target to match the current deployment; configuration changes require a new drill, not relabelled evidence. Do not enable a capability merely because its deterministic tests pass.
 
 
+### A release that changes how stock or money is locked
+
+Row locks only protect stock and orders when every running server takes them. The release that adds them (#866), and a rollback to a version without them, must therefore never overlap with the other version. All writing stops, the records are checked, and only then may the other version start.
+
+Do not rely on these alone:
+
+- **Container naming "Consistent name".** Coolify then stops the old container first, but starts the new one straight after it. Nobody has checked anything yet.
+- **Waiting for `/ready`.** The new container then already takes requests and starts on the queued work within a second, before anyone can check.
+
+**Before the pause, while Neo still runs**
+
+1. Run the record check below. Investigate every row and keep the output as the list of known rows. Run it again if a row looks like work in progress.
+2. List everything that writes to this database: every web and worker application, scheduled task and script. Keep Coolify’s raw push auto-deploy disabled throughout and afterwards. Have the release owner record the previous value of `PRODUCTION_AUTOMATIC_DEPLOY_ENABLED` in GitHub’s `production-promotion` environment and set it to `false`. Freeze other deployments. Wait for all queued and running production workflows and Coolify deployments to finish before stopping writers. If you cannot confirm this, postpone the release.
+
+**The pause**
+
+3. Press **Stop** on every application in that list, and stop the scripts. Neo is now offline: no pages, no checkouts, no callbacks, no worker. Queued work stays in the database. Do not press Deploy, Start or Restart yet.
+4. Run the session check from your own database client until it returns no rows. A server that was stopped by force can leave a write behind that still lands later, so an active, waiting or idle session of Neo means: wait. If one does not go away, stay offline and ask the person who runs the database.
+
+   ```sql
+   -- session check
+   SELECT pid, usename, application_name, client_addr, backend_start, state, wait_event_type, left(query, 80) AS query
+   FROM pg_stat_activity
+   WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+   ORDER BY backend_start;
+   ```
+
+5. Run the record check again and compare it with the known rows. **Any new or changed row: do not start either version.** Go to "When a row appears".
+
+**Open again**
+
+6. Only after a successful check with no new or changed rows, deploy the exact authorized release or rollback target under the gates above, one application at a time. Never run both versions.
+7. When `/ready` answers, run the record check again and compare it with the known rows. If the check fails or any row is new or changed, stop all writers immediately, keep automatic deployments disabled, repeat step 4 and follow "When a row appears". Only after all applications pass their release checks, the comparison is clean and no other deployment is pending may the release owner restore the previous GitHub setting and lift the freeze. Keep Coolify’s raw push auto-deploy disabled.
+
+```sql
+-- record check: reads only
+WITH needed AS (
+  SELECT i.product_variant_id AS id, SUM(i.quantity) AS held
+  FROM order_items i JOIN orders o ON o.id = i.order_id
+  WHERE o.status <> 'cancelled' GROUP BY 1
+), ledger AS (
+  SELECT product_variant_id AS id,
+    COALESCE(SUM(quantity_delta) FILTER (WHERE type IN ('initial_stock', 'manual_adjustment', 'dispatched')), 0) AS stock,
+    COALESCE(SUM(quantity_delta) FILTER (WHERE type IN ('order_reserved', 'order_cancelled', 'dispatched')), 0) AS held
+  FROM inventory_ledger GROUP BY 1
+)
+SELECT 'stock does not match' AS problem, v.id,
+  format('stock %s, ledger %s; held %s, ledger %s, open orders %s', v.quantity_available, COALESCE(l.stock, 0),
+    v.reserved_quantity, COALESCE(l.held, 0), COALESCE(n.held, 0)) AS details
+FROM product_variants v LEFT JOIN needed n ON n.id = v.id LEFT JOIN ledger l ON l.id = v.id
+WHERE v.status <> 'inactive'
+  AND NOT EXISTS (SELECT 1 FROM merchant_system_variant_projections s WHERE s.neo_variant_id = v.id)
+  AND (v.reserved_quantity <> COALESCE(n.held, 0) OR v.reserved_quantity <> COALESCE(l.held, 0)
+    OR v.quantity_available <> COALESCE(l.stock, 0))
+UNION ALL
+SELECT 'payment confirmed, order not paid', o.id, format('order %s', o.status)
+FROM orders o
+WHERE o.status IN ('cancelled', 'awaiting_payment', 'payment_pending')
+  AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'confirmed')
+UNION ALL
+SELECT 'order paid, no confirmed payment', o.id,
+  format('order %s, payments: %s', o.status, COALESCE((SELECT string_agg(p.status, ', ' ORDER BY p.status) FROM payments p WHERE p.order_id = o.id), 'none'))
+FROM orders o
+WHERE o.status IN ('paid', 'accepted', 'preparing', 'ready_for_dispatch', 'dispatched', 'in_transit', 'delivered', 'completed')
+  AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id
+    AND (p.status IN ('confirmed', 'partially_refunded') OR (p.status = 'refunded' AND o.status <> 'paid')))
+ORDER BY 1, 2;
+```
+
+**When a row appears**
+
+A row only says that two records disagree. It does not say which one is wrong, what caused it, or how to repair it.
+
+- Do not edit stock, orders or payments in the database to make the row go away.
+- Stay offline. Both versions would change the records you need to look at.
+- Compare the stock ledger, the order, its payments and callbacks, the audit log and the payment provider's own record. Write down what happened.
+- Repair it through Neo's normal reviewed actions, after a person agreed. Those need a running server, so opening again with a known row is a decision for the owner. Add the row and the reason to the list of known rows first.
+
+**Limits**
+
+- Neo Homes, the API and the documentation run in the same container, so they are offline too. The pause includes the build of the image. Its length on Coolify has not been measured; pick a quiet moment.
+- The GitHub setting does not stop a deployment that already passed its control check. A manual deployment can also end the pause.
+- Callbacks from Meta and the payment provider are only handled if the provider sends them again. Afterwards, compare the provider's payments for the time of the pause with Neo's.
+- The record check does not see money that Neo has no record of. It leaves out inactive sizes and products from a connected shop system.
+- Behind a connection pooler the session check shows the pooler's sessions. Check for waiting writes in the pooler as well.
+- A message or callback that was being handled when a server was stopped by force is taken up again after about 30 seconds. Another one for the same order can go first, so a payment that came before a cancellation can end up refused. Look for it when you compare payments with the provider.
+- A command that was on its way to a provider when a server was stopped by force can be in doubt. Follow "Deployment and rollback" in the [reliability handbook](handbook/06-reliability-safety-operations.md) for it.
+
 ### Staging environment
 
 Use the [staging template](../platform/neo-api/deploy/coolify/staging.env.example) and set `APP_ENV=staging` explicitly. A staged deployment requires the `staging-` certification label, a maintained list of production targets that staging must refuse, and an E.164 allowlist of approved WhatsApp test recipients. Keep PostgreSQL, private storage, the Meta sender ID and checkout Flow, and payment callback credentials separate. Production still uses `APP_ENV=production`.

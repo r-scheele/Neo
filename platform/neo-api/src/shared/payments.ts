@@ -690,7 +690,8 @@ export async function reconcilePaymentManually(
   },
 ): Promise<ManualPaymentReconciliationResult> {
   return await db.transaction(async (transaction) => {
-    const beforePayment = await getPayment(transaction, input.paymentId);
+    const beforePayment = await lockPaymentWithOrder(transaction, { id: input.paymentId });
+    if (!beforePayment) throw new Error(`Payment not found: ${input.paymentId}`);
     const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     assertManualPaymentReconciliationAllowed({
@@ -852,12 +853,13 @@ export async function reviewPaymentReceipt(
     }
 
     const now = new Date().toISOString();
-    await transaction.execute(
+    const reviewed = await transaction.execute(
       `UPDATE payment_receipts
        SET status = $1, reviewed_by_user_id = $2, review_note = $3, reviewed_at = $4, updated_at = $5
-       WHERE id = $6`,
+       WHERE id = $6 AND status = 'pending_review'`,
       [input.decision === "confirm" ? "confirmed" : "rejected", input.actor.actorId, reason, now, now, before.id],
     );
+    if (reviewed.changes !== 1) throw new Error("Payment proof has already been reviewed.");
 
     const receipt = await getPaymentReceipt(transaction, before.id);
     await insertAuditLogAsync(transaction, {
@@ -998,7 +1000,11 @@ export async function queuePaymentInitialization(
       ) VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, $9, $10)`,
       [paymentId, order.id, input.provider.name, method, order.total, order.currency, `outbox:${command.id}`, order.orderNumber, now, now],
     );
-    await transaction.execute("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3", [paymentId, now, order.id]);
+    const changed = await transaction.execute(
+      "UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3 AND status IN ('awaiting_payment', 'payment_pending')",
+      [paymentId, now, order.id],
+    );
+    if (changed.changes !== 1) throw new Error(`Cannot initiate payment for order in ${(await getOrder(transaction, order.id)).status} status.`);
     const payment = await getPayment(transaction, paymentId);
     await insertAuditLogAsync(transaction, { actor: input.actor, action: "payment.initialization_queued", entityType: "payment", entityId: payment.id, before: null, after: { ...payment, commandId: command.id } });
     return payment;
@@ -1118,7 +1124,7 @@ async function persistInitiatedPayment(
   assertPaymentStatus(providerPayment.status);
   assertPaymentMethod(providerPayment.method);
 
-  return await db.transaction(async (transaction) => {
+  const { payment, cancelled } = await db.transaction(async (transaction) => {
     await transaction.execute(
       `INSERT INTO payments (
         id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference,
@@ -1130,7 +1136,10 @@ async function persistInitiatedPayment(
     );
 
     const payment = await getPayment(transaction, paymentId);
-    await transaction.execute("UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3", [payment.id, now, order.id]);
+    const changed = await transaction.execute(
+      "UPDATE orders SET status = 'payment_pending', payment_id = $1, updated_at = $2 WHERE id = $3 AND status IN ('awaiting_payment', 'payment_pending')",
+      [payment.id, now, order.id],
+    );
     const updatedOrder = await getOrder(transaction, order.id);
 
     await insertAuditLogAsync(transaction, {
@@ -1141,6 +1150,10 @@ async function persistInitiatedPayment(
       before: null,
       after: payment,
     });
+    // The provider already has this payment, so its reference is kept with the cancelled order and money sent to it can be traced.
+    // On a paid order nothing is saved: the newest payment decides refunds and payouts, and that must stay the confirmed one.
+    if (changed.changes !== 1 && updatedOrder.status === "cancelled") return { payment, cancelled: true };
+    if (changed.changes !== 1) throw new Error(`Cannot initiate payment for order in ${updatedOrder.status} status.`);
     await insertAuditLogAsync(transaction, {
       actor: input.actor,
       action: "order.status_changed",
@@ -1149,8 +1162,10 @@ async function persistInitiatedPayment(
       before: order,
       after: updatedOrder,
     });
-    return payment;
+    return { payment, cancelled: false };
   });
+  if (cancelled) throw new Error("Cannot initiate payment for order in cancelled status.");
+  return payment;
 }
 
 async function paymentAttemptNumber(db: AppDatabase, orderId: string): Promise<number> {
@@ -1188,6 +1203,8 @@ export async function processPaymentWebhookEvent(
   }
 
   return await db.transaction(async (transaction) => {
+    // Locked before the duplicate check, so a repeated event that arrives together with the first one is seen as a duplicate.
+    const beforePayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference });
     const duplicate = await transaction.queryOne<WebhookEventRow>(
       "SELECT payment_id FROM payment_webhook_events WHERE provider = $1 AND provider_event_id = $2",
       [providerName, event.eventId],
@@ -1199,7 +1216,8 @@ export async function processPaymentWebhookEvent(
       return { payment, order, duplicate: true };
     }
 
-    const beforePayment = await paymentByProviderReference(transaction, providerName, event.providerReference);
+    // Initialization can commit after a lock miss. A plain reread would see the payment without locking its order.
+    if (!beforePayment) throw new Error(`Payment not found for provider reference: ${event.providerReference}`);
     const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     if (providerName === "paystack" && (event.amount === undefined || event.currency === undefined || (event.status === "confirmed" && (!event.orderId || !event.orderNumber)))) {
@@ -1292,6 +1310,21 @@ export async function getPayment(db: AppDatabase, id: string): Promise<PaymentRe
   return mapPayment(row);
 }
 
+/** Locks a payment and then its order until the transaction ends, so neither status can change before it is written. */
+export async function lockPaymentWithOrder(
+  db: AppDatabase,
+  by: { id: string } | { provider: PaymentProviderName; providerReference: string },
+): Promise<PaymentRecord | undefined> {
+  const [condition, params] = "id" in by
+    ? ["payments.id = $1", [by.id]]
+    : ["payments.provider = $1 AND payments.provider_reference = $2", [by.provider, by.providerReference]];
+  const row = await db.queryOne<PaymentRow>(
+    `SELECT payments.* FROM payments JOIN orders ON orders.id = payments.order_id WHERE ${condition} FOR NO KEY UPDATE OF payments, orders`,
+    params,
+  );
+  return row ? mapPayment(row) : undefined;
+}
+
 export async function getPaymentReceipt(db: AppDatabase, id: string): Promise<PaymentReceiptRecord> {
   const row = await db.queryOne<PaymentReceiptRow>("SELECT * FROM payment_receipts WHERE id = $1", [id]);
 
@@ -1329,16 +1362,6 @@ const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   partially_refunded: ["refunded"],
   refunded: [],
 };
-
-async function paymentByProviderReference(db: AppDatabase, provider: PaymentProviderName, providerReference: string): Promise<PaymentRecord> {
-  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE provider = $1 AND provider_reference = $2", [provider, providerReference]);
-
-  if (!row) {
-    throw new Error(`Payment not found for provider reference: ${providerReference}`);
-  }
-
-  return mapPayment(row);
-}
 
 function mapPayment(row: PaymentRow): PaymentRecord {
   return {
