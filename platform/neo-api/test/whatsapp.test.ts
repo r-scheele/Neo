@@ -8648,7 +8648,13 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
       fetchedAt: "2026-08-12T10:00:00.000Z",
       expiresAt: "2030-01-01T00:00:00.000Z",
     };
-    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([fixture])] });
+    const supplyOrchestrator = createCommerceSupplyOrchestrator({ providers: [createExternalFixtureProvider([
+      ...[1, 2, 3].map((index) => ({
+        ...fixture, externalProductId: `higher-${index}`, providerLabel: "Higher price", price: fixture.price + index * 100_000,
+        checkoutRoute: { type: "external_deep_link" as const, url: `https://external-supply.fixture.test/higher-${index}` },
+      })),
+      fixture,
+    ])] });
     const planner = (selectionIndex = 0): ConversationPlanner => ({
       name: "supply-comparison-planner",
       plan() {
@@ -8670,10 +8676,10 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
 
     assert.equal(comparison.session.state, "buyer_supply_comparison_results");
     assert.equal(((comparison.session.metadata as { buyerDiscovery?: { recommendations?: unknown[]; externalRecommendations?: unknown[] } }).buyerDiscovery?.recommendations ?? []).length, 1);
-    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 1);
+    assert.equal(((comparison.session.metadata as { buyerDiscovery?: { externalRecommendations?: unknown[] } }).buyerDiscovery?.externalRecommendations ?? []).length, 3);
     assert.match(comparison.outboundMessage?.body ?? "", /Neo checkout applies only to Neo seller options/i);
     assert.deepEqual(options?.sections?.map((section) => section.title), ["Neo sellers", "External checkout"]);
-    assert.deepEqual(boundReplies(comparison.session, options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []) ?? []), ["1", "2"]);
+    assert.deepEqual(boundReplies(comparison.session, options?.sections?.flatMap((section) => section.rows?.map((row) => row.id) ?? []) ?? []), ["1", "2", "3", "4"]);
     assert.match(options?.sections?.[1]?.rows?.[0]?.description ?? "", /External supplier/);
 
     const selected = await ingestMockWhatsApp(db, "supply-comparison-external", "2", phone, {
@@ -8681,6 +8687,9 @@ test("controlled supply comparison keeps Neo checkout and provider checkout as s
     });
     assert.equal(selected.session.state, "buyer_external_checkout_ready");
     assert.match(selected.outboundMessage?.body ?? "", /complete checkout with the provider/i);
+    const cta = (selected.outboundMessage?.rawPayload as { interactive: { url: string } }).interactive;
+    const eventId = new URL(cta.url).pathname.split("/").at(-1)!;
+    assert.equal(await externalCheckoutDestination(db, eventId), "https://external-supply.fixture.test/airpods-pro-2-usbc");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);
   });
 });
