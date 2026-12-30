@@ -69,6 +69,8 @@ Node's `fetch` sends a request a second time by itself when a server answers HTT
 | Model, web search, map and canary requests | `fetch` | No business action in normal operation; a repeat costs provider usage |
 | Public reads and Firecrawl | `shared/guarded-https.ts` (Node `https`) | `https` does not resend |
 
+`test/send-once.test.ts` checks that the adapters send once. `test/send-once-state.test.ts` follows a 421 through the queue for a checkout, a refund and a WhatsApp message: the command ends `reconciling`, the records stay unsettled, and nothing is sent again. Both use a local server only.
+
 `sendOnce` cannot follow a 307, 308, 301 or 302 redirect, because the body cannot be read again. The request fails and is treated like a dropped connection.
 
 This stops the resend inside one attempt only. Before, a 421 was resent automatically; now it needs the handling for an unknown outcome, which has known gaps:
