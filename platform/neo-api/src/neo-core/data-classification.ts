@@ -1040,6 +1040,14 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     legalHold: "not_applicable",
   },
   {
+    table: "personal_item_links", category: "workspace_metadata",
+    privacySensitiveFields: fields("alias reference"),
+    nonSensitiveFields: fields("tenant_id first_published_at revoked_at allow_status sold_at"),
+    retention: { kind: "while_active", note: "Keep a current link through publication and at most seven days of permitted status." },
+    deletion: { method: "participant_erase", note: "Revoke on pending deletion and erase with the web submission." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "personal_web_submissions", category: "workspace_metadata",
     privacySensitiveFields: fields("user_id creation_key input_digest reference description_chunks"),
     nonSensitiveFields: fields("id tenant_id revision draft_until created_at"),
