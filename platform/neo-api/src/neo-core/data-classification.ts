@@ -92,6 +92,22 @@ const fields = (list: string) => [...cols(list)];
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_personal_items", category: "workspace_metadata",
+    privacySensitiveFields: fields("reference participant_id facts web_facts review"),
+    nonSensitiveFields: fields("version state expires_at review_until"),
+    retention: { kind: "while_active", note: "Keep the owner's listing until participant erasure." },
+    deletion: { method: "participant_erase", note: "Delete on owner erasure or deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_personal_item_versions", category: "audit",
+    privacySensitiveFields: fields("reference facts"),
+    nonSensitiveFields: fields("version state expires_at recorded_at"),
+    retention: { kind: "while_active", note: "Keep revision history with the listing." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased listing." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_notification_attempts", category: "audit",
     privacySensitiveFields: fields("id delivery_id claim provider_reference"),
     nonSensitiveFields: fields("provider account_id address_id environment mode state estimated_minor currency observed_minor started_at updated_at"),
