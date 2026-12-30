@@ -338,7 +338,7 @@ test("eviction skips fully arrived reads and displaces the oldest unfinished rea
   await rejected;
 });
 
-test("signed malformed or unknown WhatsApp events return 400, changed replay 409, and receipt outage 503", async () => {
+test("signed malformed or unknown WhatsApp events return 400, rebatched or changed replays are acknowledged, and receipt outage 503", async () => {
   const db = openTestDatabase();
   const appSecret = "synthetic-meta-callback-errors";
   const provider = createMetaWhatsAppProvider({ appSecret, accessToken: "synthetic-offline-token", phoneNumberId: "synthetic-meta-phone" });
@@ -357,21 +357,29 @@ test("signed malformed or unknown WhatsApp events return 400, changed replay 409
     const send = (body: string) => post(origin, "/webhooks/whatsapp", body, {
       "x-hub-signature-256": `sha256=${createHmac("sha256", appSecret).update(body).digest("hex")}`,
     });
-    const envelope = (phone: string, message?: string) => JSON.stringify({ object: "whatsapp_business_account",
+    const message = (id: string, body: string) => ({ from: "2348000000042", id, timestamp: "1797930000", type: "text", text: { body } });
+    const envelope = (phone: string, ...messages: ReturnType<typeof message>[]) => JSON.stringify({ object: "whatsapp_business_account",
       entry: [{ id: "synthetic-meta-account", changes: [{ field: "messages", value: {
         messaging_product: "whatsapp", metadata: { phone_number_id: phone },
-        ...(message ? { messages: [{ from: "2348000000042", id: "wamid.synthetic-replay", timestamp: "1797930000",
-          type: "text", text: { body: message } }] } : {}),
+        ...(messages.length ? { messages } : {}),
       } }] }],
     });
     assert.equal((await send("{")).status, 400);
     assert.equal((await send(envelope("synthetic-unknown-phone"))).status, 400);
-    const original = envelope("synthetic-meta-phone", "Synthetic original");
+    const one = message("wamid.synthetic-replay", "Synthetic original");
+    const two = message("wamid.synthetic-second", "Synthetic second");
+    const original = envelope("synthetic-meta-phone", one);
     const first = await send(original);
     assert.equal(first.status, 200, first.body);
     assert.equal(JSON.parse((await send(original)).body).duplicate, true);
-    assert.equal((await send(envelope("synthetic-meta-phone", "Synthetic changed"))).status, 409);
-    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 1);
+    const stored = await db.query("SELECT payload_json, payload_hash FROM inbox_events");
+    for (const redelivery of [[one, two], [one, two], [two, one], [{ ...one, text: { body: "Synthetic changed" } }]]) {
+      const reply = await send(envelope("synthetic-meta-phone", ...redelivery));
+      assert.equal(reply.status, 200, reply.body);
+    }
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS count FROM inbox_events"))?.count, 2);
+    assert.deepEqual(await db.query("SELECT payload_json, payload_hash FROM inbox_events ORDER BY receipt_order LIMIT 1"), stored);
+    await db.execute("DELETE FROM inbox_events WHERE provider_event_id LIKE '%wamid.synthetic-second'");
     await db.execute(`UPDATE inbox_events SET payload_json = '{}', payload_hash = 'erased', privacy_erased_at = $1`, [fixedTime]);
     const erasedReplay = await send(original);
     assert.equal(erasedReplay.status, 200);
