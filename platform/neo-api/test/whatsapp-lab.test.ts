@@ -672,3 +672,92 @@ test("WhatsApp Lab renders the engine consent offer and a tap consents, with a s
   const transcript = await snapshot();
   console.log("HOMES_CONSENT_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
 });
+
+test("WhatsApp Lab keeps a private Tanke request through signed messages, taps and a role switch", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_saved_requests"), appPort: 4326, port: 4327 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const buyer = "+2348090000102";
+  const last = async (phone = buyer) => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  };
+  const text = async (value: string, eventId?: string) => await post("/api/messages", { phoneNumber: buyer, text: value, ...(eventId ? { eventId } : {}) });
+  const tap = async (message: Outbound, title: string) => {
+    const choices = message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    const choice = choices.find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const requests = async () => await lab.db.query<{ state: string; requirements: { notify: string }; version: number }>(
+    "SELECT state, requirements, version FROM neo_demand_requests");
+
+  await text("Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000", "tanke-1");
+  const review = await last();
+  assert.match(review.body ?? "", /not saved yet/);
+  await text("Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000", "tanke-1");
+  assert.equal((await requests()).length, 1);
+  assert.equal((await requests())[0]!.state, "draft");
+
+  await tap(review, "Confirm");
+  assert.match((await last()).body ?? "", /^Saved privately\./);
+  await tap(review, "Confirm");
+  assert.deepEqual((await requests()).map((row) => [row.state, row.requirements.notify, row.version]), [["active", "none", 2]]);
+
+  await text("View orders", "tanke-role");
+  await post("/api/messages", { phoneNumber: "+2348090000101", text: "my requests" });
+  assert.match((await last("+2348090000101")).body ?? "", /no open saved requests/);
+
+  await text("my requests");
+  await tap(await last(), "Pause");
+  assert.match((await last()).body ?? "", /^Pause this request\?/);
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /Status: paused\. Alerts: off/);
+  await tap(await last(), "Resume");
+  assert.match((await last()).body ?? "", /^Resume this request\?/);
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /Status: active\. Alerts: off/);
+  await tap(await last(), "Edit");
+  await text("under ₦400,000");
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /below ₦400,000/);
+  await text("my requests");
+  const listed = await last();
+  await text("cancel request");
+  const ending = await last();
+  assert.match(ending.body ?? "", /^Cancel this request\?/);
+  const [row] = await lab.db.query<{ id: string; version: number }>("SELECT id, version FROM neo_demand_requests");
+  await text(`saved-request:cancel:${row!.id}:${row!.version}`);
+  assert.match((await last()).body ?? "", /Use the buttons above/);
+  await tap(listed, "Cancel request");
+  assert.match((await last()).body ?? "", /out of date/);
+  assert.equal((await requests())[0]!.state, "active");
+  await tap(ending, "Confirm");
+  assert.match((await last()).body ?? "", /^Cancelled\./);
+  await tap(ending, "Confirm");
+  assert.equal((await requests())[0]!.state, "cancelled");
+
+  for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) {
+    assert.equal((await lab.db.queryOne<{ count: number }>(`SELECT count(*)::int AS count FROM ${table}`))!.count, 0, table);
+  }
+
+  // STOP needs no review and wins over a pending control; the opt-out is durable and a later confirmation keeps it.
+  await text("Save request: Galaxy S23, used, anywhere, no limit");
+  await tap(await last(), "Confirm");
+  await text("my requests");
+  await tap(await last(), "Pause");
+  const pending = await last();
+  await text("STOP");
+  const optedOut = async () => (await lab.db.queryOne<{ opted_out: boolean }>(
+    "SELECT preferences.opted_out FROM neo_notification_preferences preferences JOIN users ON users.id = preferences.participant_id WHERE users.phone_number = $1",
+    [buyer]))?.opted_out;
+  assert.equal(await optedOut(), true);
+  await tap(pending, "Confirm");
+  assert.equal(await optedOut(), true);
+  assert.ok((await requests()).every((row) => row.requirements.notify === "none"));
+});

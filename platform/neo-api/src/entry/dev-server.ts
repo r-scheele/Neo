@@ -30,6 +30,7 @@ import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campai
 import { configuredDocumentScanner } from "./neo-document-scanner";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
+import { purgeExpiredDemandReviews } from "../neo-core/demand-requests";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
 import { HOMES_PRIVACY_NOTIFICATIONS_FEATURE_HANDLER } from "../homes/mobile-privacy-notifications/routes";
@@ -149,7 +150,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; ownerSession?: import("./owner-publication").OwnerSessionComposition; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; ownerSession?: import("./owner-publication").OwnerSessionComposition; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -406,6 +407,8 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
     retentionReorderEnabled: env.RETENTION_REORDER_ENABLED ?? false,
     retentionSavedIntentsEnabled: env.RETENTION_SAVED_INTENTS_ENABLED ?? false,
     retentionAlertsEnabled: env.RETENTION_ALERTS_ENABLED ?? false,
+    // No environment variable turns this on: only the local Lab passes it (#976 phase A).
+    savedRequestsEnabled: input.savedRequestsEnabled === true && env.APP_ENV !== "staging" && env.MOCK_WHATSAPP_PROVIDER === true,
     retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
     supplyOrchestrator: env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED ? input.supplyOrchestrator : undefined,
     supplyComparisonEnabled: Boolean(
@@ -463,6 +466,9 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
           lastNeoDocumentCleanup = Date.now();
           await purgeExpiredProfileMemory(db).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Profile memory cleanup failed", durableWorkerFailureCode(error));
+          });
+          await purgeExpiredDemandReviews(db).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Demand review cleanup failed", durableWorkerFailureCode(error));
           });
           const logCleanupFailure = (error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", durableWorkerFailureCode(error));

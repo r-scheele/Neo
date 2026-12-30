@@ -68,6 +68,8 @@ import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { handleSavedRequestTurn, savedRequestIntent } from "./saved-requests";
+import { parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -443,6 +445,8 @@ export async function ingestWhatsAppWebhook(
     retentionSavedIntentsEnabled?: boolean;
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
+    /** Private product requests (#976). Only the local Lab turns this on. */
+    savedRequestsEnabled?: boolean;
     supplyOrchestrator?: CommerceSupplyOrchestrator;
     supplyComparisonEnabled?: boolean;
     conversationReadPlanExecutor?: typeof executeConversationReadPlan;
@@ -677,7 +681,28 @@ export async function ingestWhatsAppWebhook(
         activeWorkflow: greetingActiveWorkflow,
       })
     : undefined;
-  const privateReply = commerceEnabled && !input.lateEvent && !conversationSupportHold
+  // Only a tap on a control this chat was sent counts; the same id typed or forwarded does not.
+  const savedRequestControl = boundChoice.kind === "matched" && boundChoice.tapped && event.messageType === "interactive"
+    && event.body?.startsWith("saved-request:") ? event.body : undefined;
+  const savedRequestPrompt = event.messageType === "text" && !event.forwarded && existingSession
+    ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).savedRequestPrompt : undefined;
+  const savedRequestTurn = {
+    body: event.body,
+    controlId: savedRequestControl,
+    forwarded: Boolean(event.forwarded),
+    // Commands that belong to another part of Neo are never read as an answer to the prompt.
+    prompt: savedRequestPrompt && !pureGreetingRequested && !requestedPostPurchaseOperation && !categoryBrowseRequested
+      && !sellerEntryRequested && !sellerHandoffRequested && !checkoutRetryRequested && !buyerItemTrackingRequested
+      && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
+  };
+  // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
+  const savedRequestOwned = Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
+    && Boolean(savedRequestIntent(savedRequestTurn));
+  const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
+    && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
+  const savedRequest = savedRequestsOpen && savedRequestOwned;
+  const privateReply = commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? personalSaleGuidance(event, existingSession, now) : undefined;
@@ -686,7 +711,7 @@ export async function ingestWhatsAppWebhook(
   const plannerStartedAt = performance.now();
   if (lexicalSupportRequested || explicitSupportInteraction || (conversationSupportHold && !pureGreetingRequested)) {
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
-  } else if (privateReply || pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
+  } else if (savedRequestOwned || privateReply || pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
     planned = groundGreetingPlan(planningSession);
   } else if (sellerForwardedMetaReference) {
     planned = groundSellerEntryPlan();
@@ -852,7 +877,7 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
-  const directReply = jobTurn || sellerContact || Boolean(privateReply);
+  const directReply = jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -1667,9 +1692,10 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
-    if (metadata.personalSalePrompt) {
+    if (metadata.personalSalePrompt || metadata.savedRequestPrompt) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
+      delete metadata.savedRequestPrompt;
     }
     let nextMetadata = metadata;
     let outboundMessage: MessageEventRecord | undefined;
@@ -2011,7 +2037,17 @@ export async function ingestWhatsAppWebhook(
       const unavailableQuery = metadata.buyerDiscovery?.step === "results" && !metadata.buyerDiscovery.recommendations?.length
         ? metadata.buyerDiscovery.query?.trim()
         : undefined;
-      if (savedIntentChoice === "decline") {
+      if (savedIntentChoice === "notify" && savedRequestsOpen) {
+        // The private path asks again and grants no alert consent.
+        const saved = unavailableQuery ? await handleSavedRequestTurn(transaction, {
+          participantId: user.id, tenantId: event.channelRoute?.tenantId ?? "neo", routeBinding: routeConversationIdentity ?? session.id,
+          inboundEventId: event.eventId, body: `Save request: ${unavailableQuery}`,
+        }) : undefined;
+        state = "buyer_saved_request";
+        if (saved?.prompt) nextMetadata = { ...metadata, savedRequestPrompt: saved.prompt };
+        outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
+          savedRequestMessage(saved ?? { replyText: "Search for the product first, then ask me to save it.", controls: [] }), now);
+      } else if (savedIntentChoice === "decline") {
         state = "buyer_saved_intent_declined";
         outboundMessage = await insertOutboundWhatsAppMessage(
           transaction,
@@ -2047,6 +2083,18 @@ export async function ingestWhatsAppWebhook(
           now,
         );
       }
+    } else if (savedRequest) {
+      currentIntent = "buyer_discovery";
+      roleContext = "buyer";
+      state = "buyer_saved_request";
+      nextMetadata = metadata;
+      commerceState = previousCommerceState;
+      const saved = (await handleSavedRequestTurn(transaction, {
+        ...savedRequestTurn, participantId: user.id, tenantId: event.channelRoute?.tenantId ?? "neo",
+        routeBinding: routeConversationIdentity ?? session.id, inboundEventId: event.eventId,
+      }))!;
+      if (saved.prompt) nextMetadata = { ...metadata, savedRequestPrompt: saved.prompt };
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, savedRequestMessage(saved), now);
     } else if (notificationControl) {
       currentIntent = "buyer_discovery";
       roleContext = "buyer";
@@ -12825,6 +12873,12 @@ async function resolveTurnChoice(
     ? offers.find((item) => item.offerId === offerIdFromControlId(body))
     : await isLatestReply(db, session!.id, presentation?.choiceMessageId) ? current : undefined;
   const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
+  // Saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
+  // forwarded tap changes nothing.
+  if (choice?.status === "resolved" && choice.reply.startsWith("saved-request:")) {
+    if (!choice.tapped) return { kind: "none" };
+    if (event.forwarded) return { kind: "stale_tap", label };
+  }
   if (choice?.status === "resolved") {
     return { kind: "matched", reply: choice.reply, label, controlId: body, offerId: offer!.offerId, tapped: choice.tapped, retire: choice.retire, orderCard: choice.orderCard };
   }
@@ -14676,6 +14730,20 @@ function responseSurfaceForContent(content: WhatsAppOutboundMessageContent): Gro
   if (type === "list") return "option_list";
   if (type === "button") return "buttons";
   return "text";
+}
+
+/** Typed commands that keep their own meaning while a saved request is waiting for details. */
+function leavesSavedRequestPrompt(body: string | undefined): boolean {
+  return Boolean(parseNotificationCommand(body) || parsePendingActionConfirmation(body) || parsePendingPrivacyDeletionConfirmation(body)
+    || parsePendingPrivacyDeletionCancellation(body) || parsePendingOrderRemedyConfirmation(body)
+    || parsePendingGroupDealParticipationConfirmation(body) || buyerOrderRemedyRequest(body) || isPrivacyDeletionStatusRequest(body, undefined))
+    || /^\s*(?:menu|help|checkout|check out|pay|cart|orders?|view (?:my )?(?:cart|orders?)|my (?:cart|orders?)|track(?: my)? order)\b/i.test(body ?? "");
+}
+
+function savedRequestMessage(saved: { replyText: string; controls: { id: string; title: string }[] }): WhatsAppOutboundMessageContent {
+  if (!saved.controls.length) return textInputPrompt(saved.replyText);
+  return saved.controls.length <= 3 ? interactiveButtons(saved.replyText, saved.controls)
+    : interactiveList(saved.replyText, "Choose", [{ rows: saved.controls }]);
 }
 
 function interactiveButtons(body: string, buttons: { id: string; title: string }[], footerText?: string): WhatsAppOutboundMessageContent {

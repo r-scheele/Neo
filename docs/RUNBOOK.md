@@ -133,6 +133,15 @@ Then refresh the checkout screen in the app and tap Activate.
 - For concurrent worktrees (unique `NEO_TEST_POSTGRES_URL`, HTTP `PORT`, and Expo Metro `--port`),
   follow [the engineering workflow](ENGINEERING_WORKFLOW.md).
 
+### Saved requests (Lab only)
+
+Private saved requests (#976) answer in the local WhatsApp Lab only. Staging and production do not offer them.
+Operator check after a Lab journey: `neo_demand_requests` holds the request with `requirements.notify` = `none`,
+and `neo_notification_permissions`, `neo_notification_intents` and `buyer_saved_intents` gain no row. Expired
+rows in `neo_demand_reviews` should disappear while a worker runs; `Demand review cleanup failed` in the worker log
+means they are not. To roll
+back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure step and classification entries.
+
 ## Canonical participant cutover (migrations 172 and 173)
 
 Migrations run at server start, each in its own transaction. 172 is inert. 173 links Homes
