@@ -313,8 +313,15 @@ test("paid-work guard isolates verified participants and queues one notice acros
     const notices = await db.query<{ id: string; aggregate_id: string; canonical_payload_json: string; idempotency_key: string; trace_id: string }>(
       "SELECT id, aggregate_id, canonical_payload_json, idempotency_key, trace_id FROM outbox_commands");
     assert.equal(notices.length, 1);
-    assert.equal(JSON.parse(notices[0]!.canonical_payload_json).message.toPhoneNumber, phone);
-    assert.match(JSON.parse(notices[0]!.canonical_payload_json).message.body, /reached the limit.*try again/);
+    const cooldown = JSON.parse(notices[0]!.canonical_payload_json) as WhatsAppSendCommandPayload;
+    assert.equal(cooldown.sourceEventId, denied);
+    assert.equal(cooldown.routeId, route.routeId);
+    assert.deepEqual(cooldown.message, {
+      toPhoneNumber: phone,
+      channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId, routeId: route.routeId },
+      messageType: "text",
+      body: "I couldn't process this message because you've reached the limit. Please try again in about a minute.",
+    });
     assert.equal(notices[0]!.aggregate_id, actor.id);
     assert.match(notices[0]!.trace_id, /^trace_[a-f0-9-]{36}$/);
     assert.notEqual(notices[0]!.trace_id, denied);

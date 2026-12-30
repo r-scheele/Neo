@@ -214,6 +214,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
     // that includes personal data must pass the disclosure guard itself.
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
+    // Fixed cooldown text goes back to the canonical participant on the verified inbound route.
+    ["platform/neo-api/src/shared/whatsapp-rate-limit.ts", "decideWhatsAppPaidWork enqueueOutboxCommand"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.

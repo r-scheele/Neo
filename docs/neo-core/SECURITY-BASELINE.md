@@ -93,9 +93,11 @@ these limits and the `Retry-After` response with synthetic providers on PostgreS
 
 The WhatsApp paid-work guard can record 10 AI turns or 5 speech jobs per
 participant per minute, with one cooldown notice. Retries reuse the inbox
-decision. The queue assigns the cooldown notice its trace and removes it on
-erasure along with the decision. Commerce AI and speech callers still need to
-invoke the guard before paid work.
+decision. The cooldown notice sends fixed text back to the participant through
+the verified inbound route. The outbound inventory tracks its queue and send
+calls. The queue assigns the notice its trace and removes it on erasure along
+with the decision. Commerce AI and speech callers still need to invoke the guard
+before paid work.
 
 Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
 
