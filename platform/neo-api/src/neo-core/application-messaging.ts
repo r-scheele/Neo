@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AppDatabase } from "../shared/db";
 import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, lockMessageClaim, NEO_APPLICATION_MESSAGE, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand } from "../shared/durable-queue";
 import type { AppEnv } from "../shared/env";
+import { measureProviderCall, providerStatusOutcome } from "../shared/observability";
 import type { ChannelRouteDirectory } from "../shared/platform/channel-routing";
 import { defineDomainQueueRegistration } from "../shared/platform/domain-queue";
 import { StagingWhatsAppDispatchError, type MetaWhatsAppStatusReceipt } from "../shared/whatsapp-provider";
@@ -23,7 +24,8 @@ type Submission = { workspaceId: string; instanceId: string; submissionId: strin
 type ProgrammeFacts = { definition_id: string; version_id: string; status: string; submission_status: string; closes_at: string | null };
 type ChannelPolicy = { enabled: boolean; route_key: string; currency: string; estimated_minor_units: number; limit_minor_units: number };
 type StagingWhatsAppPolicy = {
-  recipients: ReadonlySet<string>;
+  /** Undefined lets staging message any recipient. */
+  recipients?: ReadonlySet<string>;
   certifyRoute?: (db: AppDatabase, routeId: string) => Promise<void>;
 };
 
@@ -519,7 +521,7 @@ type MessageRow = {
 
 export type NeoMessageSourceEligibility = (
   db: AppDatabase, source: Submission & { kind: ReminderSource["kind"]; id: string; now: string },
-) => Promise<boolean>;
+) => Promise<boolean | { instruction: string }>;
 
 async function campaignRecipientBounced(db: AppDatabase, workspaceId: string, channel: Channel, recipientId: string) {
   const row = await db.queryOne<{ bounced: boolean }>(
@@ -552,14 +554,10 @@ function beginMessageSend(
       resolve({ status: "reconciling" });
     }, 10_000);
   });
-  let attempt: Promise<AdapterResult>;
-  try {
-    attempt = adapter.send({ ...input, signal: controller.signal });
-  } catch (error) {
-    clearTimeout(timer);
-    return Promise.resolve<AdapterResult>({ status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling" });
-  }
-  return Promise.race([attempt, timeout]).catch((error: unknown): AdapterResult => ({
+  return measureProviderCall("messaging",
+    () => Promise.race([adapter.send({ ...input, signal: controller.signal }), timeout]),
+    (result) => providerStatusOutcome(result.status),
+  ).catch((error: unknown): AdapterResult => ({
     status: error instanceof StagingWhatsAppDispatchError ? "failed" : "reconciling",
   })).finally(() => clearTimeout(timer));
 }
@@ -639,7 +637,7 @@ export async function dispatchNeoApplicationMessage(
       "SELECT body FROM neo_application_message_templates WHERE workspace_id = $1 AND id = $2 AND version_id = $3",
       [message.workspace_id, message.template_id, programme?.version_id ?? null],
     );
-    const body = programme && template ? renderMessage(template.body, programme) : undefined;
+    const rendered = programme && template ? renderMessage(template.body, programme) : undefined;
     const now = clock().toISOString();
     const campaign = message.source_kind === "campaign" && await tx.queryOne<{
       next_send_at: string; interval_seconds: number; unit_ceiling: number; ends_at: string;
@@ -662,6 +660,8 @@ export async function dispatchNeoApplicationMessage(
       workspaceId: message.workspace_id, instanceId: message.instance_id, submissionId: message.submission_id,
       kind: message.source_kind, id: message.source_id, now,
     }));
+    const body = rendered && currentSource && typeof currentSource === "object" && "instruction" in currentSource
+      ? `${rendered}\n\n${currentSource.instruction}` : rendered;
     const adapter = message.source_kind === "campaign"
       ? getNeoCampaignMockAdapter(campaignAdapters, command.provider, message.workspace_id, message.channel)
       : adapters.get(command.provider);
@@ -718,7 +718,7 @@ export async function dispatchNeoApplicationMessage(
     if (!adapter) throw new NeoApplicationMessagingError("blocked", "The channel adapter is unavailable.");
     if (stagingWhatsApp && current.channel === "whatsapp") {
       const recipient = await tx.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id = $1 FOR SHARE", [current.recipient_user_id]);
-      if (!recipient || !stagingWhatsApp.recipients.has(recipient.phone_number)) {
+      if (!recipient || (stagingWhatsApp.recipients && !stagingWhatsApp.recipients.has(recipient.phone_number))) {
         await tx.execute(
           "UPDATE neo_application_messages SET status = 'failed', dispatch_token = NULL, actual_minor_units = 0 WHERE workspace_id = $1 AND id = $2",
           identity,

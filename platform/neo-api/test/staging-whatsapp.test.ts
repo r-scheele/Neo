@@ -1,3 +1,5 @@
+import { stagingCommerceWriteRefusal } from "../src/commerce/staging-writes";
+import { closedBetaPolicy, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
@@ -64,7 +66,7 @@ test("staging Meta dispatch refuses unapproved recipients and production senders
 type StagingReply = { to: string; status: string; error_message: string | null };
 
 /** Sends a signed "hi" from each sender through the real staging server and worker, then returns every reply command and Meta send. */
-async function stagingReplies(t: TestContext, options: { senders: string[]; testers: string[]; stagingRecipients: string[]; openBeta: boolean }) {
+async function stagingReplies(t: TestContext, options: { senders: string[]; testers: string[]; stagingRecipients: string[]; openBeta: boolean; openAccess?: boolean }) {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -79,8 +81,8 @@ async function stagingReplies(t: TestContext, options: { senders: string[]; test
     const server = createAppServer({
       db,
       env: { ...runtime, PROCESS_ROLE: "all", AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
-        COMMERCE_OPEN_BETA_ENABLED: options.openBeta, CLOSED_BETA_PHONE_NUMBERS: options.testers, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients },
-      whatsappProvider: createMetaWhatsAppProviderFromEnv({ ...env, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients }),
+        COMMERCE_OPEN_BETA_ENABLED: options.openBeta, CLOSED_BETA_PHONE_NUMBERS: options.testers, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients, STAGING_OPEN_ACCESS_ENABLED: options.openAccess },
+      whatsappProvider: createMetaWhatsAppProviderFromEnv({ ...env, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients, STAGING_OPEN_ACCESS_ENABLED: options.openAccess }),
     });
     try {
       server.listen(0, "127.0.0.1");
@@ -133,6 +135,39 @@ test("staging replies to an allowlisted closed-beta tester without certification
   const { replies, metaSends } = await stagingReplies(t, { senders: [tester, stagingOnly], testers: [tester], stagingRecipients: [tester, stagingOnly], openBeta: false });
   assertTesterReplied(replies, metaSends, tester);
   assert.equal(replies.filter((reply) => reply.to === stagingOnly).length, 0, "a sender outside the tester allowlist gets no reply");
+});
+
+test("staging open access answers a sender outside the allowlist but never use a production sender", async (t) => {
+  const tester = "+2348000000001";
+  const outsider = "+2348000000005";
+  const { replies, metaSends } = await stagingReplies(t, { senders: [outsider], testers: [tester], stagingRecipients: [tester], openBeta: true, openAccess: true });
+  assert.ok(replies.length > 0, "the outsider got no reply command");
+  assert.deepEqual(replies.map((reply) => [reply.to, reply.status]), replies.map(() => [outsider, "completed"]), replies.map((reply) => reply.error_message).join("; "));
+  assert.ok(metaSends.length > 0 && metaSends.every((to) => to === outsider));
+  const provider = createMetaWhatsAppProviderFromEnv({ ...env, STAGING_OPEN_ACCESS_ENABLED: true });
+  await assert.rejects(async () => provider.sendMessage({ messageType: "text", body: "help", toPhoneNumber: outsider,
+    channelAddress: { businessAccountId: "10001", phoneNumberId: "20001" } }), /Staging WhatsApp/);
+});
+
+test("staging open access lifts every tester-only gate, and only on staging", async () => {
+  const outsider = "+447700900123";
+  const open: RuntimeEnv = { ...runtime, AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+    CLOSED_BETA_PHONE_NUMBERS: ["+2348000000001"], STAGING_OPEN_ACCESS_ENABLED: true };
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    assert.equal(await stagingCommerceWriteRefusal(db, open, outsider), undefined);
+    assert.match((await stagingCommerceWriteRefusal(db, { ...open, AUTOMATED_COMMERCE_WRITES_ENABLED: false }, outsider))!, /disabled/);
+    assert.match((await stagingCommerceWriteRefusal(db, { ...open, STAGING_OPEN_ACCESS_ENABLED: false }, "+2348000000005"))!, /approved/);
+    assert.equal(await isClosedBetaPhoneAuthorized(db, closedBetaPolicy(open), outsider), true);
+    assert.equal(await isClosedBetaPhoneAuthorized(db, commerceWhatsAppAccessPolicy(open), outsider), true);
+    assert.equal(await isClosedBetaPhoneAuthorized(db, closedBetaPolicy({ ...open, APP_ENV: "production" }), outsider), false);
+    const homes = { ...open, HOMES_CLOSED_BETA_ENABLED: true };
+    assert.equal(await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy(homes), outsider), true);
+    assert.equal(await isClosedBetaPhoneAuthorized(db, homesClosedBetaPolicy({ ...homes, APP_ENV: "production" }), outsider), false);
+  } finally {
+    await db.close();
+  }
 });
 
 test("staging open beta still refuses any reply outside the staging recipient allowlist", async (t) => {

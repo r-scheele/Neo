@@ -48,6 +48,19 @@ restricted operational data. It changes when the
 session secret rotates. Scheduled completion measures the durable worker result,
 including work that settles without a provider handoff.
 
+Queued operation traces use a server-owned ID and an exact tenant match.
+Workspace lookup requires an active operator permission, and the global queue
+view requires a platform operations administrator. Trace records contain fixed
+stages, outcomes, times and attempt counts. Provider summaries use only the
+runtime environment, capability and outcome as dimensions. HTTP 429 events
+include the fixed rate-limit rule. Erasure sweep warnings include only a count
+and opaque hold IDs.
+
+Erasure retires queue traces and removes their queue telemetry. Linked
+lifecycle evidence outside the queue is kept with its source, identity,
+provider, trace links and metadata removed. This also applies to the previous
+Commerce release's deleted-key updates and in-flight lifecycle inserts.
+
 | Surface | Limit per minute, per caller and method |
 | --- | ---: |
 | Registration, resume and status or checkout | 60 |

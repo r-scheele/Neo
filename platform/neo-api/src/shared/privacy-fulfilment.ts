@@ -1,10 +1,12 @@
+import { eraseParticipantNotifications } from "./notifications/store";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
+import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, stopPersonalNeoTasks } from "../neo-core/task-privacy";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { isCanonicalHomesPhone } from "./identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
@@ -151,6 +153,14 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM closed_beta_enrollments
           WHERE phone_number = $4)
         + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM neo_notification_intents WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_deliveries WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
+        + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -165,6 +175,9 @@ const identityHandler = defineHandler({
       "DELETE FROM web_checkout_identity_proofs WHERE canonical_participant_phone_key(canonical_phone) = canonical_participant_phone_key($1)",
       [subject.phoneNumber],
     );
+    await eraseParticipantNotifications(db, subject.userId, now);
+    await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -189,7 +202,7 @@ const identityHandler = defineHandler({
           OR ((position($4 in COALESCE(before_snapshot, '')) > 0
             OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS})`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber, HOMES_STAFF_AUDIT_ENTITY_TYPES,
-        isCanonicalHomesPhone(subject.phoneNumber) ? subject.phoneNumber.slice(-10) : null],
+        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber) : null],
     );
     await db.execute(
       `UPDATE users
@@ -222,6 +235,14 @@ const identityHandler = defineHandler({
             OR ((position($4 in COALESCE(before_snapshot, '')) > 0
               OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS}))
         + (SELECT COUNT(*) FROM users WHERE id = $1 AND identity_state <> 'erased')
+        + (SELECT COUNT(*) FROM neo_notification_intents WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_deliveries WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_permissions WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_preferences WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
+        + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -245,11 +266,19 @@ const conversationHandler = defineHandler({
             OR position($2 in COALESCE(response_json, '')) > 0) AS count`,
       [subject.userId, subject.phoneNumber],
     );
-    return Number(row?.count ?? 0) > 0
+    const inventory: PrivacyInventoryItem[] = Number(row?.count ?? 0) > 0
       ? [{ operation: "anonymise", subjectReference: `user:${subject.userId}` }]
       : [];
+    if (await hasPersonalNeoTasks(db, subject.userId)) {
+      inventory.push({ operation: "delete", subjectReference: neoTaskPrivacyReference(subject.userId) });
+    }
+    return inventory;
   },
-  async execute(db, { subject }) {
+  async execute(db, { subject, task }) {
+    if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
+      await erasePersonalNeoTasks(db, subject.userId);
+      return;
+    }
     await db.execute(
       `DELETE FROM whatsapp_webhook_events
        WHERE message_event_id IN (
@@ -262,7 +291,7 @@ const conversationHandler = defineHandler({
     await db.execute(
       `UPDATE outbox_commands
        SET canonical_payload_json = '{}', response_json = CASE WHEN response_json IS NULL THEN NULL ELSE '{}' END,
-           error_message = NULL,
+           error_message = NULL, trace_id = '[erased]',
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
@@ -273,7 +302,7 @@ const conversationHandler = defineHandler({
     await db.execute(
       `UPDATE inbox_events
        SET conversation_key = 'deleted:' || $1 || ':' || receipt_order,
-           payload_json = '{}',
+           trace_id = '[erased]', payload_json = '{}',
            payload_hash = '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
            result_json = CASE WHEN result_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL
@@ -283,7 +312,10 @@ const conversationHandler = defineHandler({
     );
     await db.execute("DELETE FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [subject.userId, subject.phoneNumber]);
   },
-  async postcondition(db, { subject }) {
+  async postcondition(db, { subject, task }) {
+    if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
+      return outcomeForCount(Number(await hasPersonalNeoTasks(db, subject.userId)));
+    }
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
@@ -731,6 +763,18 @@ export const privacyFulfilmentRegistry: readonly PrivacyDomainHandler[] = [
 ];
 
 export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
+  if (!input.executionEnabled) return await fulfilPrivacyRequest(db, input);
+  const { userId, requestId, phoneNumber } = input.subject;
+  const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
+    await stopPersonalNeoTasks(transaction, userId, requestId, input.now, canonicalPhone);
+    return await fulfilPrivacyRequest(transaction, input);
+  };
+  return canonicalParticipantPhoneKeyOf(phoneNumber)
+    ? await withCanonicalParticipantLock(db, phoneNumber, run)
+    : await db.transaction(run);
+}
+
+async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
   const lifecycle = createPlatformLifecycleRecorder(db, {
     traceId: `privacy:${input.subject.requestId}`,
     tenantId: "neo",
@@ -971,7 +1015,7 @@ export async function applyPrivacyLegalHold(
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     createdAt: now,
   };
-  await db.transaction(async (transaction) => {
+  const persistHold = () => db.transaction(async (transaction) => {
     await transaction.execute(
       `INSERT INTO privacy_legal_holds (
         id, privacy_request_id, category, policy_version, legal_basis, scope_reference, status,
@@ -997,6 +1041,18 @@ export async function applyPrivacyLegalHold(
       after: hold,
     });
   });
+  if (hold.category === "conversation_records" && hold.scopeReference.startsWith("neo-tasks:")) {
+    await db.withAdvisoryLock(`privacy-request:${hold.requestId}`, async () => {
+      const request = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM privacy_requests WHERE id = $1", [hold.requestId]);
+      if (request && canonicalParticipantPhoneKeyOf(request.phone_number)) {
+        await withCanonicalParticipantLock(db, request.phone_number, persistHold);
+      } else {
+        await persistHold();
+      }
+    });
+  } else {
+    await persistHold();
+  }
   return hold;
 }
 

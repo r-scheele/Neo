@@ -52,7 +52,7 @@ Introduction remains the WhatsApp discovery handoff. The Neo app and its Homes A
 
 Normal users should not need another application. The primary surfaces are WhatsApp text, images, video, voice notes, shared locations, buttons, lists, and narrowly scoped WhatsApp Flows where structured review is materially clearer than chat.
 
-A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`. A clear free-text request bypasses that menu. `List an apartment` covers both someone moving out and an agent representing the listing; Neo asks which situation only if a later answer genuinely depends on it.
+A greeting or `Help` offers `Find an apartment` and `List an apartment` only once the owner has confirmed them in `CONFIRMED_FEATURES` (`platform/neo-api/src/shared/confirmed-features.ts`); until then Neo names no feature. A clear free-text request bypasses that menu. `List an apartment` covers both someone moving out and an agent representing the listing; Neo asks which situation only if a later answer genuinely depends on it.
 
 Web surfaces are reserved for protected operations or evidence that WhatsApp cannot safely handle. A web dashboard is not part of normal listing or search onboarding.
 
