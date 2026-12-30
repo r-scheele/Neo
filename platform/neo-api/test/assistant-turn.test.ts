@@ -100,3 +100,14 @@ test("a cut-off model reply is not sent", async () => {
   const cut = (async () => new Response(JSON.stringify({ status: "incomplete", output: [say("Chowdeck is a")] }), { status: 200 })) as typeof fetch;
   assert.equal(await run(cut, []), undefined);
 });
+
+test("a photo goes to the model with the caption, and the stated name with the history", async () => {
+  const seen: Body[] = [];
+  await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("A blue bag.")]], seen) })({
+    message: "", image: { contentType: "image/png", data: Buffer.from("png") }, tools: [], now: "2026-12-28T08:00:00.000Z",
+    history: { aboutThemselves: ["My name is Ada"], recent: [] },
+  });
+  const [text, image] = seen[0]!.input[0]!.content as Array<{ type: string; text?: string; image_url?: string }>;
+  assert.match(text!.text!, /My name is Ada/);
+  assert.deepEqual(image, { type: "input_image", image_url: `data:image/png;base64,${Buffer.from("png").toString("base64")}` });
+});

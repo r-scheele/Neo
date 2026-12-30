@@ -891,8 +891,8 @@ function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[],
   const values = Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean)));
   if (values.length > 20) issues.push(`${label} supports at most 20 testers.`);
   for (const phoneNumber of values) {
-    if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
-      issues.push(`${label} must contain canonical Nigerian WhatsApp numbers such as +2348012345678.`);
+    if (!/^\+(?:234[789]\d{9}|(?!234)[1-9]\d{7,14})$/.test(phoneNumber)) {
+      issues.push(`${label} must contain WhatsApp numbers with their country code, such as +2348012345678.`);
       break;
     }
   }
