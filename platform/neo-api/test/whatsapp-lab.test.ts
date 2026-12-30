@@ -843,3 +843,81 @@ test("WhatsApp Lab offers to keep a search that found nothing, and saves only on
   assert.match((await last()).body ?? "", /not saved yet:\nNintendo Switch, at most ₦400,000\n/);
   await silentTables();
 });
+
+test("WhatsApp Lab separates home searches, new products and genuine budget refinements", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_context_0535"), appPort, port });
+  context.after(async () => await lab.close());
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const buyer = "+2348090000102";
+  const last = async (phone = buyer) => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  };
+  const text = async (value: string, eventId?: string) => await post("/api/messages", { phoneNumber: buyer, text: value, ...(eventId ? { eventId } : {}) });
+  const tap = async (message: Outbound, title: string) => {
+    const choices = message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    const choice = choices.find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const ask = async (value: string) => {
+    const before = (await last())?.id;
+    await text(value);
+    const result = await last();
+    assert.ok(result && result.id !== before, value);
+    context.diagnostic(JSON.stringify([value, result.body]));
+    return result;
+  };
+  const draft = async (message: Outbound) => {
+    await tap(message, "Save request");
+    const review = await last();
+    const row = await lab.db.queryOne<{ requirements: { product: string; priceCeiling?: unknown; notify: string } }>(
+      "SELECT requirements FROM neo_demand_requests WHERE state='draft'");
+    assert.ok(row);
+    context.diagnostic(JSON.stringify(row.requirements));
+    await tap(review, "Discard");
+    return row.requirements;
+  };
+  const housing = async (value: string) => {
+    const response = await ask(value);
+    assert.match(response.body ?? "", /Neo Homes/);
+    assert.doesNotMatch(response.body ?? "", /stock|₦/);
+    assert.equal(response.interactive, undefined);
+    assert.equal(await lab.db.queryOne("SELECT 1 FROM neo_demand_requests WHERE state='draft'"), undefined);
+  };
+  await housing("Save a request for an apartment in Tanke");
+  await housing("Save request: apartment, Tanke only, under ₦500k");
+  await housing("Find me an apartment in Tanke.");
+  await text("iPhone");
+  await housing("2-bed in Gwarinpa");
+  await post("/api/reset", {});
+  await housing("Find me an apartment in Tanke.");
+  assert.match((await ask("iPhone under 1.2m")).body ?? "", /iPhone under ₦1,200,000/i);
+  await housing("2-bed in Gwarinpa");
+  const consoleSearch = await ask("Find me a PlayStation 5");
+  assert.doesNotMatch(consoleSearch.body ?? "", /₦|under/);
+  assert.deepEqual(await draft(consoleSearch), { product: "PlayStation 5", notify: "none" });
+  assert.match((await ask("iPhone under 1.2m")).body ?? "", /iPhone under ₦1,200,000/i);
+  const unlimited = await ask("Find me a PlayStation 5 at any price");
+  assert.doesNotMatch(unlimited.body ?? "", /widened|under|₦|any price/i);
+  assert.deepEqual(await draft(unlimited), { product: "PlayStation 5", notify: "none", priceCeiling: null });
+  const capped = await ask("Find me a PlayStation 5, at most ₦400,000");
+  assert.match(capped.body ?? "", /at most ₦400,000/);
+  assert.equal(capped.body?.match(/₦/g)?.length, 1);
+  assert.deepEqual((await draft(capped)).priceCeiling, { amountMinor: 40000000, currency: "NGN", boundary: "at_most" });
+  const phone = await ask("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  assert.equal(phone.body?.match(/₦/g)?.length, 1);
+  const storage = await ask("only 256GB");
+  assert.match(storage.body ?? "", /iPhone 13.*256GB.*under ₦370,000/i);
+  assert.doesNotMatch(storage.body ?? "", /128GB/);
+  const refined = await ask("make it under 300k");
+  assert.match(refined.body ?? "", /iPhone 13.*under ₦300,000/i);
+  assert.deepEqual((await draft(refined)).priceCeiling, { amountMinor: 30000000, currency: "NGN", boundary: "below" });
+  for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) {
+    assert.equal(await lab.db.queryOne(`SELECT 1 FROM ${table}`), undefined);
+  }
+});
