@@ -881,7 +881,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
               return await stageMerchantNinFlowSubmission(db, event, { encryptionSecret: requiredSecret(env.AUTH_SESSION_SECRET, "AUTH_SESSION_SECRET"), provider: ninVerificationProvider });
             },
           });
-          await checkCallbackReplay(db, result, rawBody);
+          // No body comparison here: Meta can resend a message in a different batch. Its message ID deduplicates it.
           recordProviderEvent({ ok: true, operation: "webhook.receive", provider: "whatsapp", status: 200 });
           send(200, "application/json", JSON.stringify(!result || result.event.eventType === "whatsapp_status"
             ? { ok: true, ignored: true }
