@@ -57,6 +57,19 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
   assert.ok(resultAction);
 
+  const buyerState = () => lab.db.queryOne(
+    `SELECT users.roles_json, chat_sessions.role_context, (SELECT count(*) FROM merchants) AS merchants,
+       (SELECT count(*) FROM stores) AS stores FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
+       WHERE users.phone_number = $1`, ["+2348090000102"],
+  );
+  const beforeSale = await buyerState();
+  assert.equal(beforeSale?.role_context, "buyer");
+  const sale = await post("/api/messages", { phoneNumber: "+2348090000102", text: "I want to start selling" });
+  assert.equal(sale.response.status, 200);
+  state = await snapshot();
+  assert.match(state.outbound.at(-1)?.body ?? "", /haven’t opened a shop/);
+  assert.deepEqual(await buyerState(), beforeSale);
+
   const countBeforeInvalidReply = state.inbound.length;
   const invalidReply = await post("/api/interactions", { outboundId: results.id, actionId: "not-a-choice" });
   assert.equal(invalidReply.response.status, 500);

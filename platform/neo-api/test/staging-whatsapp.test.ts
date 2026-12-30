@@ -1,3 +1,4 @@
+import { seedExistingSeller } from "./support/existing-seller";
 import { stagingCommerceWriteRefusal } from "../src/commerce/staging-writes";
 import { closedBetaPolicy, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";
 import assert from "node:assert/strict";
@@ -376,7 +377,7 @@ test("the staging worker refuses a signed WhatsApp checkout confirmation before 
         logisticsProvider: mockLogisticsProvider,
       });
     };
-    await ingest({ eventId: "staging-seller-1", fromPhoneNumber: sellerPhone, body: "I want to start selling" }, planner("seller_registration", "seller"));
+    await seedExistingSeller(db, sellerPhone);
     await ingest({ eventId: "staging-product-1", fromPhoneNumber: sellerPhone, body: "Add product: Lagos glow wig ₦18,500, 5 pieces available" }, planner("product_creation", "seller"));
     const review = await ingest({ eventId: "staging-product-2", fromPhoneNumber: sellerPhone, body: "publish" });
     const publish = ((review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])

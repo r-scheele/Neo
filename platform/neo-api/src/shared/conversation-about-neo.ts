@@ -462,11 +462,11 @@ export function reviewConversationalReply(input: Pick<ConversationalReplyContext
 
 const PERK_WORDING = /\b(?:free(?!\s+to\s+(?:chat|talk|ask|message|reach|help|tell))|discounts?|promo(?:tion)?s?|coupons?|vouchers?|deals?|cashback|bonus(?:es)?|rewards?|guarantee\w*|cheap\w*|lowest|best\s+prices?|instant\w*|same[-\s]day|no\s+(?:delivery\s+)?(?:fees?|charges?)|pay\s+nothing)\b|%\s*off\b|\boff\s+(?:your|the|all|every|any)\b/i;
 /** Abilities that exist in code but are not wired at runtime: availability alerts, group-deal creation and payout transfers. */
-const UNWIRED_ABILITY = /\b(?:alert\w*|notif\w*|remind\w*|ping\w*|back\s+in\s+stock|restock\w*|keep\s+an\s+eye\s+out|(?:I|we|Neo)\s+go\s+(?:remind|alert|notify|tell|buzz|hala|holla|ping|text|message|call|update|let|remember|keep|send|book|order|pay|reserve|check)|(?:buzz|hala|holla)\s+(?:you|u)|(?:let|tell|text|message|ping|notify|update)\s+you\s+(?:know\s+)?(?:when|once|if|as\s+soon\s+as)|(?:send|give)\s+you\s+updates|(?:I['’]?ll|I\s+will|we['’]?ll|we\s+will)\s+(?:remember|keep\s+(?:that|it|this)\s+in\s+mind)|updates?\s+(?:when|once|if)|group[-\s]?(?:deals?|buy\w*)|transfer\w*|(?:move|send)\s+(?:the\s+|your\s+)?money|bank\s+account)\b/i;
+const UNWIRED_ABILITY = /\b(?:(?:open|create|register|set up)\s+(?:(?:a|your|new|own)\s+)*shop|start\s+selling|alert\w*|notif\w*|remind\w*|ping\w*|back\s+in\s+stock|restock\w*|keep\s+an\s+eye\s+out|(?:I|we|Neo)\s+go\s+(?:remind|alert|notify|tell|buzz|hala|holla|ping|text|message|call|update|let|remember|keep|send|book|order|pay|reserve|check)|(?:buzz|hala|holla)\s+(?:you|u)|(?:let|tell|text|message|ping|notify|update)\s+you\s+(?:know\s+)?(?:when|once|if|as\s+soon\s+as)|(?:send|give)\s+you\s+updates|(?:I['’]?ll|I\s+will|we['’]?ll|we\s+will)\s+(?:remember|keep\s+(?:that|it|this)\s+in\s+mind)|updates?\s+(?:when|once|if)|group[-\s]?(?:deals?|buy\w*)|transfer\w*|(?:move|send)\s+(?:the\s+|your\s+)?money|bank\s+account)\b/i;
 /** Wording that names a switchable ability, so it may appear only while that capability is live. */
 const SWITCHED_ABILITIES: ReadonlyArray<readonly [string, RegExp]> = [
   ["catalogue_discovery", /\b(?:find\s+products|browse\s+categories|sellers\s+on\s+neo|shop\s+on\s+neo|help\s+(?:people|you)\b[^.!?\n]{0,30}\bbuy\b|buy\s+(?:things|items|products|goods|here|on\s+neo)|sell\s+(?:things|items|products|goods|here|on\s+neo|on\s+whatsapp))\b/i],
-  ["seller_registration", /\b(?:open\s+a\s+shop|start\s+selling|seller\s+workspace)\b/i],
+  ["seller_registration", /\b(?:seller\s+workspace)\b/i],
   ["product_creation", /\b(?:add\s+products\s+to\s+your\s+shop|list\s+products\s+for\s+sale)\b/i],
   ["order_tracking", /\b(?:track\s+(?:your\s+)?orders?)\b/i],
   ["seller_payouts", /\b(?:payout\s+summary)\b/i],
