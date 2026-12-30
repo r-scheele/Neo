@@ -1,8 +1,9 @@
 import { openDatabase, runMigrations } from "../src/shared/db";
 import {
   closeDurableOutboxReconciliationUnknown, closeErasedDurableOutboxReconciliation, getInboxEvent,
-  durableProviderOutcome, getOutboxCommand, previewDurableOutboxClose, queueSnapshot, replayInboxEvent, replayOutboxCommand, resolveOutboxReconciliation,
+  durableProviderOutcome, getOutboxCommand, NEO_NOTIFICATION, previewDurableOutboxClose, queueSnapshot, replayInboxEvent, replayOutboxCommand, resolveOutboxReconciliation,
 } from "../src/shared/durable-queue";
+import { closeUnknownNotification, listUnknownNotifications } from "../src/shared/notifications/dispatch";
 import { readEnv } from "../src/shared/env";
 import { reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
 
@@ -19,7 +20,7 @@ const db = openDatabase(readEnv().DATABASE_URL);
 try {
   if (!closesCase) await runMigrations(db);
   if (command === "inspect") {
-    console.log(JSON.stringify(await queueSnapshot(db), null, 2));
+    console.log(JSON.stringify({ ...await queueSnapshot(db), unknownNotifications: await listUnknownNotifications(db) }, null, 2));
   } else if (command === "show-inbox" && id) {
     console.log(JSON.stringify(await getInboxEvent(db, id), null, 2));
   } else if (command === "show-outbox" && id) {
@@ -45,9 +46,13 @@ try {
     } else {
       if (!operatorId?.trim() || !operatorNote?.trim() || !revision) throw new Error("Apply requires --actor=<ops-admin-id>, --note=<reason> and --revision=<preview-revision>.");
       const actor = { actorType: "admin", actorId: operatorId } as const;
-      const result = command === "close-erased"
-        ? await closeErasedDurableOutboxReconciliation(db, id, actor, operatorNote, undefined, revision)
-        : await closeDurableOutboxReconciliationUnknown(db, id, actor, operatorNote, undefined, revision);
+      const notification = command === "close-unknown" && (await getOutboxCommand(db, id)).commandType === NEO_NOTIFICATION
+        ? await db.queryOne<{ id: string }>("SELECT id FROM neo_notification_deliveries WHERE outbox_id = $1", [id]) : undefined;
+      const result = notification
+        ? { closed: await closeUnknownNotification(db, notification.id, actor, operatorNote, undefined, revision) }
+        : command === "close-erased"
+          ? await closeErasedDurableOutboxReconciliation(db, id, actor, operatorNote, undefined, revision)
+          : await closeDurableOutboxReconciliationUnknown(db, id, actor, operatorNote, undefined, revision);
       console.log(JSON.stringify(result, null, 2));
     }
   } else {

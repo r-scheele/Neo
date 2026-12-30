@@ -5,7 +5,7 @@ import test from "node:test";
 import { openTestDatabase, runMigrations } from "../../../platform/neo-api/src/shared/db";
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { processHomesConversation, processHomesSupplyConversation } from "../src/homes-conversation";
-import { mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppProvider } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
 import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
@@ -27,12 +27,11 @@ test("Homes entry gives seekers, movers, and agents one plain-language starting 
     const phone = "+2348000000048";
     const menu = await invoke(phone, "entry-help", "help", "interactive");
     assert.equal(menu.outcome, "homes_entry_menu");
-    assert.equal(menu.message.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
-    assert.equal(menu.message.messageType, "interactive");
-    assert.deepEqual(menu.message.interactive?.type === "button" ? menu.message.interactive.buttons.map((button) => button.title) : [], ["Find an apartment", "List an apartment", "Help"]);
+    assert.equal(menu.message.body, "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
+    assert.equal(menu.message.messageType, "text", "no unconfirmed feature is offered as a button");
 
     const clarification = await invoke(phone, "entry-clarification", "What can you do?");
-    assert.equal(clarification.message.body, "I’m Neo. I can help you find an apartment or list one you are moving out of or represent. Tap a choice or tell me what you need.");
+    assert.equal(clarification.message.body, menu.message.body);
 
     const agent = await invoke(phone, "entry-list", "List an apartment", "interactive");
     assert.equal(agent.outcome, "homes_listing_started");
@@ -244,6 +243,35 @@ test("signed Homes WhatsApp entry links the canonical Neo identity Commerce reso
       { canonical_phone: "+2348000074002", user_id: null }, { canonical_phone: "+2348000074003", user_id: null },
     ]);
     assert.equal(Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM users"))?.count), 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a template quick reply normalises to interactive and is accepted by the Homes draft-search", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
+    const rawBody = JSON.stringify({
+      object: "whatsapp_business_account",
+      entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: "p" }, messages: [{ id: "wamid.btn", from: "2348000000048", type: "button", button: { payload: "Find an apartment", text: "Find an apartment" } }] } }] }],
+    });
+    const event = provider.parseInboundWebhook(rawBody);
+    assert.equal(event.messageType, "interactive");
+    assert.equal(event.body, "Find an apartment");
+
+    const result = await processHomesConversation(db, {
+      tenantId: "neo-homes",
+      conversationIdentity: "homes-primary:+2348000000048",
+      routeId: "homes-primary",
+      sourceEventId: "btn",
+      traceId: "trace:btn",
+      event,
+      provider: mockWhatsAppProvider,
+      now: "2026-08-11T10:00:00.000Z",
+    });
+    assert.notEqual(result.outcome, "homes_search_input_unsupported");
   } finally {
     await db.close();
   }

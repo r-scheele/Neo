@@ -91,7 +91,7 @@ type SearchRow = {
   activated_at: string | null; paused_at: string | null; expires_at: string | null; deleted_at: string | null; created_at: string; updated_at: string;
 };
 
-const SEARCH_ACTIONS = defineDomainConfirmationRegistration<"homes", HomesSearchAction, HomesSearchActionPayload>({
+export const SEARCH_ACTIONS = defineDomainConfirmationRegistration<"homes", HomesSearchAction, HomesSearchActionPayload>({
   schemaVersion: "neo-domain-confirmation-registration-v1",
   domain: "homes",
   actionContractVersion: "neo-homes-search-actions-v1",

@@ -6,8 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { testPostgresDatabaseUrl } from "../src/shared/db";
-import { partition, runWorker, testGlobs } from "../scripts/test-postgres-sharded";
+import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
+import { partition, runWorker, slice, testGlobs } from "../scripts/test-postgres-sharded";
 
 test("PostgreSQL shards cover the serial suite once and keep fixed resources together", () => {
   const serial = JSON.parse(readFileSync("package.json", "utf8")).scripts["test:postgres"];
@@ -22,6 +22,34 @@ test("PostgreSQL shards cover the serial suite once and keep fixed resources tog
   const fixed = shards.find((shard) => shard.includes("test/whatsapp-lab.test.ts"));
   for (const file of ["neo-core-application-verification-privacy", "neo-core-booking-worker", "neo-core-browser-runtime"]) {
     assert.ok(fixed?.includes(`test/${file}.test.ts`));
+  }
+});
+
+test("CI slices cover every file exactly once", () => {
+  const files = [...new Set(globSync(testGlobs))].sort();
+  const slices = [1, 2, 3, 4].map((index) => slice(files, `${index}/4`));
+  assert.deepEqual(slices.flat().sort(), files);
+  assert.deepEqual(slice(files, undefined), files);
+  for (const bad of ["0/4", "5/4", "1", "a/b"]) assert.throws(() => slice(files, bad), /such as 1\/4/);
+});
+
+test("an untouched test schema is copied from the template and a second connection finds it", {
+  skip: !process.env.NEO_TEST_POSTGRES_TEMPLATE && "only the sharded runner provides a template database",
+}, async () => {
+  const db = openTestDatabase();
+  let peer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    const here = await db.queryOne<{ database: string; schema: string }>("SELECT current_database() AS database, current_schema() AS schema");
+    assert.match(here!.database, /^neo_test_copy_/);
+    // Functions that pin their schema by name have to follow the rename.
+    const stale = await db.query("SELECT proname FROM pg_proc WHERE array_to_string(proconfig, ',') LIKE '%neo_template%'");
+    assert.deepEqual(stale, []);
+    peer = openDatabase(testPostgresDatabaseUrl(), { schema: here!.schema, dropSchemaOnClose: false });
+    assert.deepEqual(await peer.queryOne("SELECT current_database() AS database, current_schema() AS schema"), here);
+  } finally {
+    await peer?.close();
+    await db.close();
   }
 });
 
@@ -68,7 +96,7 @@ test("the PostgreSQL runner exits non-zero when one of its workers fails", async
   const script = fileURLToPath(new URL("../scripts/test-postgres-sharded.ts", import.meta.url));
   const child = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), script], {
     cwd: dir,
-    env: { ...process.env, NEO_TEST_POSTGRES_WORKERS: workers, NODE_TEST_CONTEXT: undefined },
+    env: { ...process.env, NEO_TEST_POSTGRES_WORKERS: workers, NEO_TEST_POSTGRES_SHARD: undefined, NODE_TEST_CONTEXT: undefined },
     encoding: "utf8",
     timeout: 60_000,
   });
