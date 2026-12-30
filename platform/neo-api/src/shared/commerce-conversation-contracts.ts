@@ -213,6 +213,8 @@ type ConversationPresentationMetadata = {
     orderId?: string;
     orderCard?: string;
   };
+  /** The last publication card that was confirmed, so a later tap on it reports the product instead of running. */
+  lastPublication?: { confirmation: string; productId: string; variantId: string; messageIds: string[] };
 };
 
 /**
@@ -221,7 +223,7 @@ type ConversationPresentationMetadata = {
  */
 export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(metadata: T): T {
   if (!metadata?.presentation) return metadata;
-  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, ...presentation } = metadata.presentation;
+  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, lastPublication, ...presentation } = metadata.presentation;
   return { ...metadata, presentation };
 }
 
