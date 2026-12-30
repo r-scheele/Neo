@@ -102,3 +102,32 @@ test("canonical profile photo validates bytes, strips metadata, isolates owners 
     assert.equal(objects.size, 0, "existing deletion cleans up the sanitized profile image");
   } finally { await new Promise<void>((resolve,reject) => server.close(error => error ? reject(error) : resolve())); await rm(directory, { recursive:true, force:true }); }
 });
+
+test("rotate failed cleanup keys behind eligible photos without resetting their age", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const old = new Date(Date.now() - 120_000).toISOString();
+  const eligible = new Date(Date.now() - 90_000).toISOString();
+  await db.execute(`INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES
+    ('a/1','neo-homes','1',$1), ('a/2','neo-homes','2',$1), ('a/3','neo-homes','3',$1),
+    ('b/photo','neo-homes','4',$2), ('fresh','neo-homes','5',$3)`, [old, eligible, new Date().toISOString()]);
+  const attempts: string[] = [];
+  let offline = true;
+  const storage: UploadStorage = {
+    async put() {},
+    async get() { throw new Error("unexpected read"); },
+    async remove(key) {
+      attempts.push(key);
+      if (offline && key.startsWith("a/")) throw new Error("offline");
+    },
+  };
+  assert.equal(await drainHomesMediaCleanup(db, storage, 3), 0);
+  assert.equal(await drainHomesMediaCleanup(db, storage, 3), 1);
+  assert.equal(attempts.length, 6);
+  assert.equal(attempts[3], "b/photo");
+  assert.equal((await db.query("SELECT storage_key FROM homes_media_cleanup WHERE created_at=$1", [old])).length, 3);
+  offline = false;
+  assert.equal(await drainHomesMediaCleanup(db, storage, 3), 3);
+  assert.deepEqual(await db.query("SELECT storage_key FROM homes_media_cleanup"), [{ storage_key: "fresh" }]);
+});
