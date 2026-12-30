@@ -13,6 +13,8 @@ import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../sr
 import {
   applyPrivacyLegalHold,
   createPrivacyDeletionRequest,
+  getPrivacyRequest,
+  privacyRequestsForReview,
   privacyFulfilmentRegistry,
   privacyFulfilmentTasksForRequest,
   recordPrivacyProviderFulfilmentEvidence,
@@ -20,6 +22,35 @@ import {
   reviewPrivacyRequest,
 } from "../src/shared/privacy";
 import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/shared/uploads";
+
+test("privacy review loads the same latest assessments as individual reads in one query", async (t) => {
+  await withPrivacyDb(async (db) => {
+    const query = t.mock.method(db, "query");
+    assert.deepEqual(await privacyRequestsForReview(db), []);
+    assert.equal(query.mock.callCount(), 1);
+
+    const buyer = await createUser(db, { phoneNumber: "+2348011100001", roles: ["buyer"] });
+    await db.execute(
+      `INSERT INTO privacy_requests (id, user_id, phone_number, request_type, status, confirmation_code, requested_at)
+       VALUES ('a', $1, $2, 'deletion', 'completed', 'first', '2026-01-01'),
+              ('b', $1, $2, 'deletion', 'pending', 'second', '2026-01-02'),
+              ('c', $1, $2, 'deletion', 'rejected', 'third', '2026-01-01')`,
+      [buyer.id, buyer.phoneNumber],
+    );
+    await db.execute(
+      `INSERT INTO privacy_fulfilment_assessments (id, privacy_request_id, plan_version, outcome, category_results_json, assessed_at)
+       VALUES ('z', 'a', 'v1', 'blocked', '[]', '2026-01-01'),
+              ('x', 'a', 'v2', 'blocked', '[]', '2026-01-02'),
+              ('y', 'a', 'v3', 'complete', '[{"category":"identity_profile"}]', '2026-01-02'),
+              ('w', 'c', 'v1', 'review_required', '[]', '2026-01-03')`,
+    );
+    const expected = await Promise.all(["b", "a", "c"].map((id) => getPrivacyRequest(db, id)));
+    assert.equal(expected[1].fulfilmentAssessment?.id, "y");
+    query.mock.resetCalls();
+    assert.deepEqual(await privacyRequestsForReview(db), expected);
+    assert.equal(query.mock.callCount(), 1);
+  });
+});
 
 test("privacy fulfilment registry covers every required category with versioned handlers", () => {
   assert.deepEqual(
