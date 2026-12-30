@@ -82,7 +82,7 @@ export function decideNotificationDelivery(input: {
   if (quiet) return defer(quiet, "quiet_hours");
   if (preferences.dailyCap === 0) return block({ disposition: "hold_in_history", reasonCode: "daily_cap" });
   if (input.sentToday >= preferences.dailyCap) return defer(notificationDay(now, timezone).end, "daily_cap");
-  if (isNotificationWindowOpen(input.lastInboundAt, now)) return { eligibility: { mode: "in_session" } };
+  if (!intents.some(intent => intent.eventType === "item_match") && isNotificationWindowOpen(input.lastInboundAt, now)) return { eligibility: { mode: "in_session" } };
   if (intents.some((intent) => intent.sensitivity === "private")) {
     return block({ disposition: "hold_in_history", reasonCode: "private_outside_window" });
   }
