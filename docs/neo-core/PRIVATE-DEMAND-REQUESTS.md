@@ -69,6 +69,25 @@ time is promised, and nothing is deleted while neither runs. Account erasure del
 - `my requests`, `cancel my request`, `stop request alerts`
 - a tap on its own buttons, and a typed reply to an open prompt
 
+### Save request after a search that finds nothing
+
+With alerts off, a search that finds nothing keeps its usual menu and adds **Save request** (with alerts on, "Notify me"
+already leads to the private path). The button belongs to that search: a newer search retires it, and typing its title,
+forwarding it or tapping it from another chat saves nothing. A tap makes a draft under review, never a saved request,
+and asks for no consent.
+
+The draft is read without a model from what the buyer typed, kept apart from the search text (which drops punctuation and
+may add its own "under" cap). The buyer's limit wins; a follow-up that does not name the product takes it from the search. Only these are taken out: the price limit, one storage
+size, "used", "refurbished" or "brand new", and a closing "around …" or "near …". Every other word stays in the product
+name, so nothing is silently widened. The limit is exclusive ("below") unless the buyer wrote "maximum", "at most",
+"up to" or "not more than". The word "max" is left in the product name, because many names end in it. Where the buyer states two limits, the
+lowest wins and is exclusive if either wording of it is; reply with the price to change it on the review. A minimum price cannot be saved yet. "Around Tanke" is not an area rule: Neo asks for "Tanke only", a radius or
+"anywhere", and for the condition if it was not stated. With nine or more categories on the menu, the ninth makes
+room for the button and can still be typed.
+
+To check it in the Lab, send `Find me an iPhone 13, 128GB, below ₦370k around Tanke.`, tap **Save request**, reply
+`used, within 5km of Tanke` and tap **Confirm**.
+
 Buttons are Neo's bound, expiring controls. A button id that is typed, quoted, forwarded, tapped from another chat,
 route or person, changed, or older than the latest offer does nothing, and a typed button word is not a tap.
 Confirm, pause, resume, cancel and "Mark found" name the request and wait for Confirm: a typed or tapped cancel

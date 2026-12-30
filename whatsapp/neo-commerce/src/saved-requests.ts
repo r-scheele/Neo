@@ -10,6 +10,7 @@ import {
   getDemandRequest, getDemandReview, listDemandRequests, openDemandReview, silenceDemandRequest,
   type DemandRequest, type DemandRequirements, type DemandReview,
 } from "../../../platform/neo-api/src/neo-core/demand-requests";
+import { parseNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 
 export type SavedRequestControl = { id: string; title: string };
@@ -20,7 +21,7 @@ export type SavedRequestReply = {
   prompt?: string;
 };
 
-const CONTROL = /^saved-request:(?:(page|pick):([1-9]\d?)|(confirm|discard|show|edit|pause|resume|cancel|fulfil|silence):([0-9a-f-]{36})(?::([1-9]\d{0,8}))?)$/;
+const CONTROL = /^saved-request:(?:(page|pick):([1-9]\d?)|(confirm|discard|show|edit|pause|resume|cancel|fulfil|silence|offer):([0-9a-f-]{36})(?::([1-9]\d{0,8}))?)$/;
 const SAVE = /^\s*save\s+(?:a\s+|this\s+)?request\s*(?::|for\b)/i;
 const LIST = /^\s*(?:(?:show|list)\s+)?(?:my\s+(?:saved\s+)?|saved\s+)requests\s*[.!?]?$/i;
 const CANCEL = /^\s*cancel\s+(?:my\s+|the\s+)?(?:saved\s+)?request\s*[.!?]?$/i;
@@ -90,6 +91,73 @@ export function parseRequestDetails(text: string, first: "product" | "detail"): 
   return { requirements, unsupported: unsupported.slice(0, 10) };
 }
 
+type SearchDetails = { requirements: DemandRequirements; unsupported: string[]; around?: string };
+
+/**
+ * One search that found nothing, as request details. `words` is what the buyer typed and `query` is what was
+ * searched, which may carry a cap Neo formatted itself. The buyer's own words and limit win. The query supplies
+ * the product only when those words do not name it (a follow-up such as "make it under 300k").
+ */
+export function searchDetails(query: string, words?: string): SearchDetails {
+  const searched = readSearch(query);
+  if (!words) return searched;
+  const typed = readSearch(words);
+  const tokens = (value = ""): string[] => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const named = tokens(words);
+  const priceCeiling = typed.requirements.priceCeiling ?? searched.requirements.priceCeiling;
+  const found = searched.requirements.product && tokens(searched.requirements.product).every((token) => named.includes(token))
+    ? typed : { ...searched, unsupported: [...new Set([...searched.unsupported, ...typed.unsupported])] };
+  return { ...found, requirements: { ...found.requirements, ...(priceCeiling ? { priceCeiling } : {}) } };
+}
+
+/**
+ * Only a price, one storage size, a stated condition and a closing "around X" are taken out. Every other word
+ * stays in the product, so nothing is widened.
+ */
+function readSearch(query: string): SearchDetails {
+  const requirements: DemandRequirements = {};
+  const unsupported: string[] = [];
+  // The search drops commas, so "₦200,000" arrives as "₦200 000". Only an amount after a price mark is rejoined.
+  let text = query.trim().replace(/\s+/g, " ").replace(
+    /((?:₦|\bngn|\bn(?=\d)|\b(?:under|below|less than|maximum|max|at most|up to|not more than|budget|between|and|from))\s?\d{1,3})((?: \d{3})+)(?![\w.])/gi,
+    (_, head: string, groups: string) => head + groups.replace(/ /g, ""));
+  const ceilings: { naira: number; boundary: "below" | "at_most" }[] = [];
+  for (let price = parseNigerianPriceConstraint(text); price; price = parseNigerianPriceConstraint(text)) {
+    // "Max" is part of many product names, so it is never taken out. That can only make the request narrower.
+    const start = price.start + (/^max\b/i.exec(price.matchedText)?.[0].length ?? 0);
+    const before = /(?:\b(?:under|below|less than|maximum|at most|up to|not more than))?\W*$/i.exec(text.slice(0, start))![0];
+    // Without a clear "at most", the limit is exclusive.
+    const boundary = /\b(?:maximum|at most|up to|not more than)\b/i.test(before + price.matchedText) ? "at_most" : "below";
+    if (price.minimumPriceNaira !== undefined) unsupported.push("a minimum price");
+    if (price.maximumPriceNaira !== undefined) ceilings.push({ naira: price.maximumPriceNaira, boundary });
+    text = `${text.slice(0, start - before.length)} ${text.slice(price.end)}`.replace(/\s+/g, " ").trim();
+  }
+  if (ceilings.length) {
+    // Mixed limits keep the strictest: the lowest amount, and exclusive if any wording of it is.
+    const lowest = Math.min(...ceilings.map((ceiling) => ceiling.naira));
+    const exclusive = ceilings.some((ceiling) => ceiling.naira === lowest && ceiling.boundary === "below");
+    requirements.priceCeiling = { amountMinor: lowest * 100, currency: "NGN", boundary: exclusive ? "below" : "at_most" };
+  }
+  const sizes = [...text.matchAll(/\b(\d{1,4})\s?(gb|tb)\b/gi)];
+  if (sizes.length === 1) {
+    requirements.storageGb = Number(sizes[0]![1]) * (sizes[0]![2]!.toLowerCase() === "tb" ? 1024 : 1);
+    text = text.replace(sizes[0]![0], " ");
+  }
+  const condition = /\b(brand new|used|refurbished)\b/i.exec(text);
+  if (condition) {
+    requirements.condition = condition[1]!.toLowerCase() === "brand new" ? "new" : condition[1]!.toLowerCase() as "used";
+    text = text.replace(condition[0], " ");
+  }
+  // Removing a detail leaves its commas behind.
+  text = text.replace(/\s+/g, " ").replace(/(?:\s*[,;])+(?=\s*[,;])/g, "").replace(/\s+(?=[,;])/g, "").replace(/[,;.!?\s]+$/, "");
+  const around = /\s(?:around|near)\s+([^,;]{2,60})$/i.exec(text);
+  if (around) text = text.slice(0, around.index);
+  const product = text.replace(/^(?:(?:please|pls|abeg|hi|hello|can you|could you|help me)[\s,]+)*/i, "").replace(/^(?:(?:find|get|show)\s+(?:me\s+)?|i\s+(?:want|need)\s+|(?:i(?:'|’| a)m\s+)?looking\s+for\s+)?(?:(?:an?|the|some)\s+)?/i, "")
+    .replace(/[\s,;]+$/, "");
+  if (product) requirements.product = product;
+  return { requirements, unsupported, ...(around ? { around: around[1]!.trim() } : {}) };
+}
+
 const naira = (kobo: number) => `₦${Math.floor(kobo / 100).toLocaleString("en-NG")}${kobo % 100 ? `.${String(kobo % 100).padStart(2, "0")}` : ""}`;
 const until = (iso: string) => new Intl.DateTimeFormat("en-NG", { timeZone: "Africa/Lagos", dateStyle: "medium", timeStyle: "short" }).format(new Date(iso));
 
@@ -139,6 +207,8 @@ const summary = (request: DemandRequest) =>
 type Turn = {
   participantId: string; tenantId: string; routeBinding: string; inboundEventId: string;
   body?: string; controlId?: string; forwarded?: boolean; prompt?: string; now?: number;
+  /** The current search that found nothing, and the id of the button shown with it. */
+  offer?: { id: string; query: string; words?: string };
 };
 
 const STALE = "That option is out of date, so nothing changed. Send “my requests” to see the current ones.";
@@ -243,6 +313,26 @@ async function answer(tx: AppDatabase, turn: Turn, now: number): Promise<SavedRe
     { requirements: next, expectedVersion: held.expectedVersion! }, now), now);
 }
 
+/** Keeps what was asked as a draft under review. Nothing is saved until Confirm. */
+async function propose(tx: AppDatabase, turn: Turn, { requirements, unsupported }: { requirements: DemandRequirements; unsupported: string[] },
+  now: number): Promise<SavedRequestReply> {
+  const { participantId } = turn;
+  if (unsupported.length) {
+    const held = await openDemandReview(tx, participantId, { ...scope(turn), action: "incomplete", requirements, unsupported }, now);
+    return reply(`I can’t save these conditions yet: ${unsupported.join("; ")}.\nNothing was saved. Send the request again without them only if that still suits you.`,
+      [control("discard", held.id, "Discard")], held.id);
+  }
+  const { request, duplicate } = await createDemandRequest(tx, participantId, { requirements, sourceKey: turn.inboundEventId }, now);
+  if (!duplicate) return await review(tx, turn, request, now);
+  if (request.state !== "draft") return reply(`You already have this request.\n${summary(request)}`, actions(request));
+  // The same want with a new budget or radius updates the unsaved draft, so the review shows what was just asked.
+  const next = { ...request.requirements, ...requirements, notify: request.requirements.notify };
+  // Stored JSON does not keep key order, so compare values.
+  return await review(tx, turn, !isDeepStrictEqual(next, request.requirements)
+    ? await editDemandRequest(tx, participantId, request.id, { requirements: next, expectedVersion: request.version }, now)
+    : request, now);
+}
+
 async function dispatch(tx: AppDatabase, turn: Turn, intent: "control" | "save" | "list" | "cancel" | "silence" | "details",
   now: number): Promise<SavedRequestReply> {
   const { participantId, routeBinding } = turn;
@@ -263,6 +353,16 @@ async function dispatch(tx: AppDatabase, turn: Turn, intent: "control" | "save" 
       const { draftCancelled } = await discardDemandReview(tx, participantId, id!, routeBinding, now);
       return reply(draftCancelled ? "Discarded. That unsaved draft is gone." : "Discarded. Your saved requests are unchanged.");
     }
+    if (action === "offer") {
+      // Only the button of the search on screen: a newer search replaces the id.
+      if (turn.offer?.id !== id) return reply("That search has moved on, so nothing was saved. Search again to get a new button.");
+      const { around, ...parsed } = searchDetails(turn.offer.query, turn.offer.words);
+      if (!parsed.requirements.product) return reply("Send it like this: Save request: iPhone 13, 128GB, used, Tanke only, under ₦370,000");
+      const shown = await propose(tx, turn, parsed, now);
+      return around && shown.prompt && !parsed.unsupported.length
+        ? { ...shown, replyText: `${shown.replyText}\nYou wrote “around ${around}”. Choose “${around} only”, “within 5km of ${around}” (any distance) or “anywhere”.` }
+        : shown;
+    }
     if (!version) return reply(STALE);
     const request = await getDemandRequest(tx, participantId, id!, now);
     if (action === "show") return reply(summary(request), actions(request));
@@ -282,22 +382,9 @@ async function dispatch(tx: AppDatabase, turn: Turn, intent: "control" | "save" 
   }
 
   if (intent === "save") {
-    const { requirements, unsupported } = parseRequestDetails(turn.body!.trim().replace(SAVE, ""), "product");
-    if (!requirements.product) return reply("Send it like this: Save request: iPhone 13, 128GB, used, Tanke only, under ₦370,000");
-    if (unsupported.length) {
-      const held = await openDemandReview(tx, participantId, { ...scope(turn), action: "incomplete", requirements, unsupported }, now);
-      return reply(`I can’t save these conditions yet: ${unsupported.join("; ")}.\nNothing was saved. Send the request again without them only if that still suits you.`,
-        [control("discard", held.id, "Discard")], held.id);
-    }
-    const { request, duplicate } = await createDemandRequest(tx, participantId, { requirements, sourceKey: turn.inboundEventId }, now);
-    if (!duplicate) return await review(tx, turn, request, now);
-    if (request.state !== "draft") return reply(`You already have this request.\n${summary(request)}`, actions(request));
-    // The same want with a new budget or radius updates the unsaved draft, so the review shows what was just asked.
-    const next = { ...request.requirements, ...requirements, notify: request.requirements.notify };
-    // Stored JSON does not keep key order, so compare values.
-    return await review(tx, turn, !isDeepStrictEqual(next, request.requirements)
-      ? await editDemandRequest(tx, participantId, request.id, { requirements: next, expectedVersion: request.version }, now)
-      : request, now);
+    const parsed = parseRequestDetails(turn.body!.trim().replace(SAVE, ""), "product");
+    if (!parsed.requirements.product) return reply("Send it like this: Save request: iPhone 13, 128GB, used, Tanke only, under ₦370,000");
+    return await propose(tx, turn, parsed, now);
   }
 
   if (intent === "details") return await answer(tx, turn, now);

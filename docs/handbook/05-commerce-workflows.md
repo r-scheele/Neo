@@ -7,7 +7,7 @@ This chapter explains the main commerce lifecycles and why their boundaries exis
 ## Private saved requests
 
 In the local WhatsApp Lab a buyer can keep a private request for something nobody is selling yet: it is shown back,
-saved only on confirmation, and can be edited, paused, resumed, marked found or cancelled. Pausing, resuming, marking found and cancelling
+saved only on confirmation (a search that finds nothing offers **Save request**), and can be edited, paused, resumed, marked found or cancelled. Pausing, resuming, marking found and cancelling
 are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
 available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
 

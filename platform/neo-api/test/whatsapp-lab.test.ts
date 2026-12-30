@@ -761,3 +761,85 @@ test("WhatsApp Lab keeps a private Tanke request through signed messages, taps a
   assert.equal(await optedOut(), true);
   assert.ok((await requests()).every((row) => row.requirements.notify === "none"));
 });
+
+test("WhatsApp Lab offers to keep a search that found nothing, and saves only on confirmation", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_save_offer"), appPort: 4328, port: 4329 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Choice = { id: string; title: string };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { buttons?: Choice[]; sections?: Array<{ rows: Choice[] }> } };
+  const buyer = "+2348090000102";
+  const last = async () => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === buyer).at(-1)!;
+  };
+  const text = async (value: string) => await post("/api/messages", { phoneNumber: buyer, text: value });
+  const choices = (message: Outbound) => message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+  const tap = async (message: Outbound, title: string) => {
+    const choice = choices(message).find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const count = async (table: string) => (await lab.db.queryOne<{ count: number }>(`SELECT count(*)::int AS count FROM ${table}`))!.count;
+  const silentTables = async () => {
+    for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) assert.equal(await count(table), 0, table);
+  };
+
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  const older = await last();
+  assert.match(older.body ?? "", /couldn’t find/);
+  assert.ok(choices(older).some((item) => item.title === "Deals"), "the old routes stay");
+  assert.ok(choices(older).some((item) => item.title === "Save request"), JSON.stringify(older));
+  assert.equal(await count("neo_demand_requests"), 0);
+
+  // A newer search retires the earlier button, and typing its title is not a tap.
+  await text("Find me a PlayStation 5 under ₦200,000");
+  const newer = await last();
+  await tap(older, "Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  const offer = await last();
+  await text("Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+  await tap(newer, "Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  await tap(await last(), "Save request");
+  const review = await last();
+  assert.match(review.body ?? "", /not saved yet:\niPhone 13, 128GB, below ₦370,000\n/);
+  assert.match(review.body ?? "", /Still needed: condition.*area/);
+  assert.match(review.body ?? "", /You wrote “around Tanke”/);
+  assert.ok(!choices(review).some((item) => item.title === "Confirm"));
+  const rows = async () => await lab.db.query<{ state: string; requirements: Record<string, unknown> }>("SELECT state, requirements FROM neo_demand_requests");
+  assert.deepEqual((await rows()).map((row) => row.state), ["draft"]);
+  assert.equal((await rows())[0]!.requirements.location, undefined);
+
+  await text("used, within 5km of Tanke");
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /^Saved privately\./);
+  const [saved] = await rows();
+  assert.equal(saved!.state, "active");
+  assert.equal(saved!.requirements.notify, "none");
+  assert.deepEqual(saved!.requirements.priceCeiling, { amountMinor: 37_000_000, currency: "NGN", boundary: "below" });
+  await silentTables();
+
+  await tap(offer, "Save request");
+  assert.equal(await count("neo_demand_requests"), 1);
+
+  // The search text loses the comma in ₦200,000; the draft must not lose the thousands.
+  await text("Find me a PlayStation 5 under ₦200,000");
+  await tap(await last(), "Save request");
+  assert.match((await last()).body ?? "", /not saved yet:\nPlayStation 5, below ₦200,000\n/);
+
+  // An inclusive limit stays inclusive, though the search adds its own "under".
+  await tap(await last(), "Discard");
+  await text("Find me a Nintendo Switch, at most ₦400,000");
+  await tap(await last(), "Save request");
+  assert.match((await last()).body ?? "", /not saved yet:\nNintendo Switch, at most ₦400,000\n/);
+  await silentTables();
+});
